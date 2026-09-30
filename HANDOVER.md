@@ -4,6 +4,36 @@ The viewer's public name is **ROZT — Rusty OmeZarr Tiles**. The GUI, browser
 title and root README use this name; `newvolim-*` crate and protocol identifiers
 remain internal names and have deliberately not been renamed.
 
+## 2026-09-30 — toggle review, exact gating, and pane layouts
+
+`GATING_TOGGLE_DESIGN.md` is implemented. Segmentations are first-class label/table pairings;
+object IDs remain exact `u64`; source `toggled`/`deleted` columns and a Zarr v3 review overlay form
+durable logical state. The server uses a writable user-state sidecar by default, so read-only
+datasets work. Mutations reload under an OS file lock, compare revisions, fsync their replacement,
+and recover an interrupted swap. Markers and label masks share All, Toggled, and Gated filters.
+Labels-only results support sparse ID review without scanning the mask.
+
+The Gate pane provides exact 1D range and 2D rectangle/polygon membership, deterministic sampled
+points, a full-population density grid, click-to-centre navigation, and atomic replace/include/
+exclude updates through revision-bound gate tokens. The five design presets and persisted draggable
+splits are active, including real 2D gate and line-profile panes. Exports cover all/toggled/gated/
+deleted populations with provenance. Whole segmentation results use a recoverable trash journal.
+The UI polls review revisions across clients, aborts superseded gate plot requests, and invalidates
+only the changed result. Shared strict query types in `newvolim-protocol` prevent silent camel-case
+contract drift. Native `ngff-object-table` Zarr tables are read directly.
+
+Evidence: server feature-store tests 9/9, UI tests 15/15, residency tests 4/4, wasm32 check,
+release server build, and release Trunk build pass. A live audit on port 9877 verified the
+camel-case `toggledOnly` route (IDs 2 and 3 only), exact item inspection, delete/restore revisions,
+stale gate-token HTTP 409, gate apply/undo, non-duplicated provenance export, review persistence,
+and trash/restore persistence. Headless Chromium mounted the release page and showed the recursive
+40-dataset tree. Full legacy server/portable suites still have their known missing external
+fixture failures.
+
+The rebuilt server is running on `0.0.0.0:9876` with
+`--allow-root /husky/otherdataset/teresa --dataset-dir /husky/otherdataset/teresa`; the user
+explicitly authorized exposing this data. Health, page, and dataset discovery returned HTTP 200.
+
 ## 2026-09-19 update — read this first
 
 Every item on the previous "Immediate next action" list is done; the detailed per-item notes
@@ -132,7 +162,7 @@ filters, column coloring, and exact row inspection. Label-ID CSV/Parquet feature
 and filter their matching label image. `image-label.properties` and dataset-local
 `atlas.jsonl`, `ontology.jsonl`, or `ABA_annotation_last.jsonl` supply region names, and the
 Regions action counts an object table by label ID using a tiled label-read cache.
-Object layers now start hidden. A viewport above 5,000 objects returns no points and asks the
+Object layers now start hidden. A viewport above 100,000 objects returns no points and asks the
 user to zoom in; the server never retains more than the requested number while counting a dense
 view. Navigation requests wait 140 ms and stale requests cannot replace a newer result. Numeric
 CSV object tables are imported once into a validated `.rozt-object-cache` sidecar with contiguous columns and
@@ -146,10 +176,58 @@ Label tiles now retain the last completely decoded set while a new pyramid level
 the complete level at once. Their transparent pixels no longer inherit the generic tile's dark
 CSS background. Layer opacity is applied by browser compositing, so the slider changes alpha
 immediately without regenerating label PNGs; label ID zero remains RGBA zero.
+Hovering the XY pane now inspects visible label layers after a 60 ms settle and prints each
+nonzero label ID, plus an atlas name or acronym when available, in the bottom status bar. Stale
+hover replies are discarded and leaving the pane clears the readout.
+Object-table markers now render into one high-DPI canvas instead of one SVG circle per object.
+The canvas redraw preserves fixed screen-space marker size, filters, measurement coloring,
+opacity, rings, selection highlighting and viewport culling. On `yolo-dapi`, representative
+server queries were already 2–5 ms; a 2,000×2,000 viewport returned 2,933 objects and 280 KB of
+JSON, identifying thousands of SVG nodes and their reactive reconstruction as the immediate
+client bottleneck. Editable annotations remain in the SVG overlay above the object canvas.
+The object card distinguishes rows loaded from markers actually drawn when filtering or viewport
+clipping makes those counts differ. An independent CSV scan over the measured 2,000×2,000 YOLO
+viewport found 2,933 rows, exactly matching the spatial-index query; all 2,933 centers were also
+unique at whole-pixel precision. Apparent undercounting at lower zoom is therefore primarily
+visual overlap, and the user confirmed the count becomes plausible at higher zoom. The object
+cutoff was subsequently raised from 5,000 to 100,000. A 10,000×10,000 `yolo-dapi` viewport
+returned all 41,137 rows as 3.94 MB of JSON in 69 ms warm (0.92 s on the first measured request),
+while the full 468,345-row extent still returned the 44-byte dense response in 13 ms.
+
+**3D TIFF imports (2026-09-29):** `img2omezarr` in the adjacent repository now defaults to
+64×64×32 chunks, Zstd level 3 and average downsampling. Its generated pyramids coarsen axes
+according to physical voxel spacing: anisotropic stacks retain coarse axes until the finer axes
+catch up, then coarsen all three. All 25 TIFFs in `teresa/nedal_data/raw` and both PBMC OME-TIFFs
+in `teresa/single/raw` were converted one TIFF per store. All 27 outputs passed shape, dtype,
+chunk, transform and coarsest-level metadata validation; ROZT also decoded a representative
+coarse tile. The image group is at `<store>/0` because `img2omezarr` writes the standard
+bioformats2raw container layout. The server now accepts repeatable `--dataset-dir DIR` arguments
+and recursively discovers actual NGFF multiscale image groups. It prunes array chunk trees and
+does not list child label pyramids; generated names encode the relative path, while an explicit
+`--dataset NAME=PATH` alias suppresses the discovered entry for that same path. A local scan of
+the Teresa root found 39 images, including all 27 imports, and opened a Nedal channel successfully.
+The user explicitly approved external exposure of the recursively discovered Teresa datasets.
+The public server now combines `--dataset-dir /husky/otherdataset/teresa` with the eight old
+explicit aliases, preserving existing links while exposing all 39 discovered images. Dataset
+discovery also returns safe relative path components; the front-page browser renders these as the
+actual disk directory hierarchy while route keys and deep links remain stable. Directories start
+collapsed, the compact left-aligned browser can expand them independently, and its Rescan button
+calls `POST /v1/datasets/rescan` to atomically replace the live registry. Clicking ROZT returns to
+the browser without closing the current dataset; opened datasets remain available as tabs.
+
+**Scalar image types (2026-09-29):** portable admission now supports Float32 directly and converts
+Float64, signed integers, UInt64 and booleans into display-safe Float32 or unsigned page words.
+The scalar encoding reaches Palace's CPU scene and WGSL scene metadata, so float bits are
+classified as numeric float values. Float or signed datasets without an OMERO window sample a
+bounded coarse level and start at its 1st/99th percentile. Verified on all three Teresa Float32 EM
+stores: `Position_3_AreTomo` opened at 14.25–20.14, both TS stores at 0.617–0.794; a 96×96 AreTomo
+volume and sharded TS_01 volume both rendered successfully.
 Time-series datasets now expose a T slider; the selected timepoint reaches every server and
 browser render path, and decoded-chunk and packed-page cache keys include T. Orthogonal panes
 show scale bars from the finest NGFF spatial calibration. Channels without an OMERO display
-window get a bounded 0.5/99.5-percentile estimate from the coarsest pyramid array.
+window use their full dtype range when that range is finite; Float32/64 and signed types use the
+bounded coarse-level percentile sample above. For the uint8 Teresa channels the initial window is
+`0–255`.
 The socket response reports `pyramidLevels` and every pyramid shape; the UI status
 displays the selected levels. The 2D zoom has a 0.25× lower bound and no upper bound.
 After the first viewport frame, a true 2D XY view switches to progressive 512×512

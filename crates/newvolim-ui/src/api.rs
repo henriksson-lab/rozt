@@ -7,6 +7,7 @@
 //! key spelling is pinned by tests here. This module is plain `serde` and compiles natively so
 //! those tests run with the workspace.
 
+use newvolim_protocol::{LabelTileQuery, ObjectsQuery};
 use newvolim_scene::qupath::Annotation;
 use serde::{Deserialize, Serialize};
 
@@ -160,6 +161,14 @@ pub struct LayerRequest {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct DatasetList {
     pub datasets: Vec<String>,
+    #[serde(default)]
+    pub entries: Vec<DatasetListEntry>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct DatasetListEntry {
+    pub name: String,
+    pub path: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -168,6 +177,29 @@ pub struct FeatureManifest {
     pub labels: Vec<LabelSummary>,
     pub objects: Vec<ObjectSummary>,
     pub tables: Vec<MeasurementSummary>,
+    pub segmentations: Vec<SegmentationSummary>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentationSummary {
+    pub name: String,
+    pub label: Option<String>,
+    pub objects: Option<String>,
+    pub reviewable: bool,
+    #[serde(default)]
+    pub identity_column: Option<String>,
+    #[serde(default)]
+    pub label_identity: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashEntry {
+    pub id: String,
+    pub name: String,
+    pub labels: bool,
+    pub objects: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -186,6 +218,7 @@ pub struct ObjectSummary {
     pub count: usize,
     pub has_z: bool,
     pub columns: Vec<ObjectColumn>,
+    pub identity_column: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -209,10 +242,12 @@ pub struct MeasurementSummary {
 #[serde(rename_all = "camelCase")]
 pub struct ObjectPoint {
     pub row: usize,
+    pub id: Option<u64>,
     pub x: f64,
     pub y: f64,
     pub z: f64,
     pub values: Vec<Option<f64>>,
+    pub toggled: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -221,6 +256,170 @@ pub struct ObjectQueryResult {
     pub points: Vec<ObjectPoint>,
     pub total: usize,
     pub too_dense: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewSummary {
+    pub revision: u64,
+    pub total: usize,
+    pub toggled: usize,
+    pub deleted: usize,
+    pub reviewable: bool,
+    pub recently_deleted: Vec<u64>,
+    pub can_undo: bool,
+    #[serde(default = "default_true")]
+    pub total_known: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReviewOperation {
+    Include,
+    Exclude,
+    Delete,
+    Restore,
+    Undo,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewMutation {
+    pub expected_revision: u64,
+    pub ids: Vec<u64>,
+    pub operation: ReviewOperation,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct GateDefinition {
+    pub all: Vec<GateClause>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum GateClause {
+    Range { range: RangeGate },
+    Polygon { polygon: PolygonGate },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct RangeGate {
+    pub column: String,
+    pub min: f64,
+    pub max: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct PolygonGate {
+    pub x: String,
+    pub y: String,
+    pub vertices: Vec<[f64; 2]>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GatePlotKind {
+    Histogram,
+    Scatter,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatePlotRequest {
+    pub kind: GatePlotKind,
+    pub x: String,
+    pub y: Option<String>,
+    pub bins: usize,
+    pub gate: GateDefinition,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GateReviewOperation {
+    Replace,
+    Include,
+    Exclude,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GateReviewMutation {
+    pub expected_revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate: Option<GateDefinition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate_token: Option<String>,
+    pub operation: GateReviewOperation,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct GateEvaluateRequest {
+    pub gate: GateDefinition,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GateEvaluateResponse {
+    pub matching: usize,
+    pub changed_if_replaced: usize,
+    pub gate_token: String,
+    pub review_revision: u64,
+    pub expires_in_seconds: u64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExportPopulation {
+    All,
+    Toggled,
+    Gated,
+    Deleted,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportRequest {
+    pub population: ExportPopulation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate: Option<GateDefinition>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HistogramBin {
+    pub min: f64,
+    pub max: f64,
+    pub count: usize,
+    pub gated: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScatterPoint {
+    pub id: u64,
+    pub x: f64,
+    pub y: f64,
+    pub centroid: [f64; 3],
+    pub toggled: bool,
+    pub gated: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GatePlotResponse {
+    pub total: usize,
+    pub matching: usize,
+    pub missing: usize,
+    pub x_range: [f64; 2],
+    pub y_range: Option<[f64; 2]>,
+    pub histogram: Vec<HistogramBin>,
+    pub points: Vec<ScatterPoint>,
+    pub density_size: Option<[usize; 2]>,
+    pub density: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -256,19 +455,52 @@ pub fn label_tile_url(
     opacity: f64,
     z: u32,
     measurement: Option<(&str, usize, [f64; 2])>,
+    review: Option<(
+        &str,
+        bool,
+        u64,
+        Option<&GateDefinition>,
+        Option<&GateDefinition>,
+    )>,
 ) -> String {
-    let selected = selected
-        .map(|v| format!("&selected={v}"))
-        .unwrap_or_default();
-    let measurement = measurement
+    let (table, column, min, max) = measurement
         .map(|(table, column, [min, max])| {
-            format!(
-                "&table={}&column={column}&min={min}&max={max}",
-                encode_path(table)
+            (Some(table.to_owned()), Some(column), Some(min), Some(max))
+        })
+        .unwrap_or((None, None, None, None));
+    let (objects, toggled_only, review_revision, gate, highlight_gate) = review
+        .map(|(objects, toggled_only, revision, gate, highlight_gate)| {
+            (
+                Some(objects.to_owned()),
+                toggled_only,
+                Some(revision),
+                gate.and_then(|gate| serde_json::to_string(gate).ok()),
+                highlight_gate.and_then(|gate| serde_json::to_string(gate).ok()),
             )
         })
-        .unwrap_or_default();
-    format!("{origin}/v1/datasets/{}/labels/{}/tiles/xy/{level}/{tile_x}/{tile_y}?v={generation}&outline={outline}&opacity={opacity}&z={z}{selected}{measurement}",encode_path(dataset),encode_path(label))
+        .unwrap_or((None, false, None, None, None));
+    let query = serde_urlencoded::to_string(LabelTileQuery {
+        v: generation,
+        outline,
+        selected,
+        opacity: opacity as f32,
+        z,
+        table,
+        column,
+        min,
+        max,
+        objects,
+        toggled_only,
+        review_revision,
+        gate,
+        highlight_gate,
+    })
+    .expect("label tile query contains only serializable scalar values");
+    format!(
+        "{origin}/v1/datasets/{}/labels/{}/tiles/xy/{level}/{tile_x}/{tile_y}?{query}",
+        encode_path(dataset),
+        encode_path(label)
+    )
 }
 pub fn label_value_url(origin: &str, dataset: &str, label: &str, x: u32, y: u32, z: u32) -> String {
     format!(
@@ -277,17 +509,30 @@ pub fn label_value_url(origin: &str, dataset: &str, label: &str, x: u32, y: u32,
         encode_path(label)
     )
 }
-pub fn objects_url(origin: &str, dataset: &str, objects: &str, b: [f64; 6]) -> String {
+pub fn objects_url(
+    origin: &str,
+    dataset: &str,
+    objects: &str,
+    b: [f64; 6],
+    toggled_only: bool,
+    gate: Option<&GateDefinition>,
+) -> String {
+    let query = serde_urlencoded::to_string(ObjectsQuery {
+        x0: b[0],
+        x1: b[1],
+        y0: b[2],
+        y1: b[3],
+        z0: Some(b[4]),
+        z1: Some(b[5]),
+        max: newvolim_protocol::DEFAULT_OBJECT_LIMIT,
+        toggled_only,
+        gate: gate.and_then(|gate| serde_json::to_string(gate).ok()),
+    })
+    .expect("object query contains only serializable scalar values");
     format!(
-        "{origin}/v1/datasets/{}/objects/{}?x0={}&x1={}&y0={}&y1={}&z0={}&z1={}&max=5000",
+        "{origin}/v1/datasets/{}/objects/{}?{query}",
         encode_path(dataset),
-        encode_path(objects),
-        b[0],
-        b[1],
-        b[2],
-        b[3],
-        b[4],
-        b[5]
+        encode_path(objects)
     )
 }
 pub fn object_row_url(origin: &str, dataset: &str, objects: &str, row: usize) -> String {
@@ -295,6 +540,78 @@ pub fn object_row_url(origin: &str, dataset: &str, objects: &str, row: usize) ->
         "{origin}/v1/datasets/{}/objects/{}/rows/{row}",
         encode_path(dataset),
         encode_path(objects)
+    )
+}
+pub fn object_item_url(origin: &str, dataset: &str, objects: &str, id: u64) -> String {
+    format!(
+        "{origin}/v1/datasets/{}/objects/{}/items/{id}",
+        encode_path(dataset),
+        encode_path(objects)
+    )
+}
+pub fn object_review_url(origin: &str, dataset: &str, objects: &str) -> String {
+    format!(
+        "{origin}/v1/datasets/{}/objects/{}/review",
+        encode_path(dataset),
+        encode_path(objects)
+    )
+}
+pub fn label_review_url(origin: &str, dataset: &str, label: &str) -> String {
+    format!(
+        "{origin}/v1/datasets/{}/labels/{}/review",
+        encode_path(dataset),
+        encode_path(label)
+    )
+}
+pub fn label_review_item_url(origin: &str, dataset: &str, label: &str, id: u64) -> String {
+    format!("{}/{id}", label_review_url(origin, dataset, label))
+}
+pub fn object_gate_plot_url(origin: &str, dataset: &str, objects: &str) -> String {
+    format!(
+        "{origin}/v1/datasets/{}/objects/{}/gate/plot",
+        encode_path(dataset),
+        encode_path(objects)
+    )
+}
+pub fn object_gate_evaluate_url(origin: &str, dataset: &str, objects: &str) -> String {
+    format!(
+        "{origin}/v1/datasets/{}/objects/{}/gate/evaluate",
+        encode_path(dataset),
+        encode_path(objects)
+    )
+}
+pub fn object_export_url(origin: &str, dataset: &str, objects: &str) -> String {
+    format!(
+        "{origin}/v1/datasets/{}/objects/{}/export",
+        encode_path(dataset),
+        encode_path(objects)
+    )
+}
+pub fn object_review_from_gate_url(origin: &str, dataset: &str, objects: &str) -> String {
+    format!(
+        "{origin}/v1/datasets/{}/objects/{}/review/from-gate",
+        encode_path(dataset),
+        encode_path(objects)
+    )
+}
+pub fn segmentation_url(origin: &str, dataset: &str, name: &str) -> String {
+    format!(
+        "{origin}/v1/datasets/{}/segmentations/{}",
+        encode_path(dataset),
+        encode_path(name)
+    )
+}
+pub fn segmentation_trash_url(origin: &str, dataset: &str) -> String {
+    format!(
+        "{origin}/v1/datasets/{}/segmentations/trash",
+        encode_path(dataset)
+    )
+}
+pub fn segmentation_restore_url(origin: &str, dataset: &str, id: &str) -> String {
+    format!(
+        "{origin}/v1/datasets/{}/segmentations/trash/{}/restore",
+        encode_path(dataset),
+        encode_path(id)
     )
 }
 pub fn regions_url(origin: &str, dataset: &str, label: &str, objects: &str) -> String {
@@ -457,6 +774,10 @@ pub fn datasets_url(origin: &str) -> String {
     format!("{origin}/v1/datasets")
 }
 
+pub fn datasets_rescan_url(origin: &str) -> String {
+    format!("{origin}/v1/datasets/rescan")
+}
+
 pub fn channels_url(origin: &str, dataset: &str) -> String {
     format!("{origin}/v1/datasets/{}/channels", encode_path(dataset))
 }
@@ -506,6 +827,23 @@ pub struct LineProfileResponse {
     pub physical_unit: Option<String>,
     pub samples: Vec<ProfileSample>,
     pub channels: Vec<ProfileChannel>,
+}
+
+/// Scale every profile channel independently so its largest finite intensity is one.
+pub fn normalize_profile_channels(channels: &mut [ProfileChannel]) {
+    for channel in channels {
+        let maximum = channel
+            .values
+            .iter()
+            .copied()
+            .filter(|value| value.is_finite())
+            .fold(f32::NEG_INFINITY, f32::max);
+        if maximum.is_finite() && maximum > 0.0 {
+            for value in &mut channel.values {
+                *value /= maximum;
+            }
+        }
+    }
 }
 
 pub fn xy_profile_url(
@@ -1157,5 +1495,22 @@ mod tests {
         assert_eq!(parse_color_hex("#FF0010"), Some([255, 0, 16]));
         assert_eq!(parse_color_hex("ff0010"), None);
         assert_eq!(parse_color_hex("#ff00"), None);
+    }
+
+    #[test]
+    fn profile_normalization_uses_each_channels_own_maximum() {
+        let mut channels = vec![
+            ProfileChannel {
+                index: 0,
+                values: vec![0.0, 5.0, 10.0],
+            },
+            ProfileChannel {
+                index: 1,
+                values: vec![2.0, 4.0, 8.0],
+            },
+        ];
+        normalize_profile_channels(&mut channels);
+        assert_eq!(channels[0].values, vec![0.0, 0.5, 1.0]);
+        assert_eq!(channels[1].values, vec![0.25, 0.5, 1.0]);
     }
 }

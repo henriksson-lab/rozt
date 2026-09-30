@@ -420,6 +420,9 @@ pub enum PortableScalarType {
     Uint8,
     Uint16,
     Uint32,
+    /// Each storage word contains the IEEE-754 bits of one finite/native `f32` sample. Wider
+    /// floats and signed integers are converted to this representation during admission.
+    Float32,
 }
 
 /// The one selected channel's declared display transfer. Values stay in native sample units;

@@ -2307,16 +2307,7 @@ impl LocalSession {
                     "chunk plan source does not match its layer's canonical dataset root".into(),
                 ));
             }
-            let bytes_per_element = match plan.request.source.dtype.as_str() {
-                "uint8" | "|u1" => 1_u64,
-                "uint16" | "<u2" => 2,
-                "uint32" | "<u4" => 4,
-                dtype => {
-                    return Err(SessionError::LayerSource(format!(
-                        "native chunk loader supports uncompressed uint8/uint16/uint32, not {dtype}"
-                    )))
-                }
-            };
+            let bytes_per_element = portable_dtype_width(&plan.request.source.dtype)? as u64;
             for address in &plan.chunks {
                 let expected = address
                     .logical_extent
@@ -3164,7 +3155,7 @@ fn image_layer_for_dataset(
         "uint8" | "|u1" => 255.0,
         "uint16" | "<u2" => 65_535.0,
         "uint32" | "<u4" => u32::MAX as f64,
-        _ => 65_535.0,
+        _ => 1.0,
     };
     let disabled_window = ChannelWindow::new(0.0, dtype_max)
         .map_err(|error| SessionError::LayerSource(error.to_string()))?;
@@ -3200,11 +3191,7 @@ fn image_layer_for_dataset(
             let window = display
                 .and_then(|channel| channel.window)
                 .map(|window| [window.start, window.end])
-                .or_else(|| {
-                    estimate_channel_window(root, metadata, index)
-                        .ok()
-                        .flatten()
-                })
+                .or_else(|| sampled_float_window(root, metadata, index))
                 .unwrap_or([0.0, dtype_max]);
             let selected_window = ChannelWindow::new(window[0], window[1]).map_err(|error| {
                 SessionError::LayerSource(format!("invalid OME display window: {error}"))
@@ -3225,84 +3212,63 @@ fn image_layer_for_dataset(
     Ok((Layer::image(layer_id, name, transform, channels), source))
 }
 
-/// Estimate a useful display window from a bounded region of the coarsest pyramid array.
-/// Coarsest-level sampling represents the whole image cheaply and avoids making initial dataset
-/// opening proportional to the finest array. The 0.5/99.5 percentiles reject isolated hot pixels;
-/// degenerate sparse or constant samples fall back to their actual range.
-fn estimate_channel_window(
+/// Choose a useful initial window for scalar types without a finite dtype range. Read one bounded
+/// coarse level and use its 1st/99th percentiles, so float microscopy and tomography data do not
+/// start as an all-black or all-white image merely because OMERO display metadata is absent.
+fn sampled_float_window(
     root: &Path,
     metadata: &DatasetMetadata,
     channel: usize,
-) -> Result<Option<[f64; 2]>, SessionError> {
-    const MAX_SAMPLE_WORDS: u64 = 1_048_576;
-    let multiscale = metadata
-        .multiscales
-        .first()
-        .ok_or_else(|| SessionError::LayerSource("dataset has no multiscale metadata".into()))?;
-    let level = multiscale
-        .datasets
-        .len()
-        .checked_sub(1)
-        .ok_or_else(|| SessionError::LayerSource("multiscale has no dataset levels".into()))?;
-    let source = LocalOmeZarrSource::for_level(root, metadata, level as u32)?;
-    if source
-        .channel_axis
-        .is_some_and(|axis| channel as u64 >= source.shape[axis as usize])
-    {
-        return Ok(None);
+) -> Option<[f64; 2]> {
+    let finest = LocalOmeZarrSource::for_level(root, metadata, 0).ok()?;
+    if portable_scalar_type(&finest.dtype).ok()? != PortableScalarType::Float32 {
+        return None;
     }
+    let levels = metadata.multiscales.first()?.datasets.len();
+    let source = (0..levels)
+        .rev()
+        .filter_map(|level| LocalOmeZarrSource::for_level(root, metadata, level as u32).ok())
+        .find(|source| {
+            let samples = source
+                .spatial_axes_xyz
+                .iter()
+                .filter(|axis| **axis != VIRTUAL_SPATIAL_AXIS)
+                .try_fold(1_u64, |count, axis| {
+                    count.checked_mul(source.shape[*axis as usize])
+                });
+            samples.is_some_and(|samples| (4_096..=1_048_576).contains(&samples))
+        })?;
     let mut start = vec![0_u64; source.shape.len()];
-    let mut extent = source.shape.clone();
+    let mut shape = source.shape.clone();
     if let Some(axis) = source.channel_axis {
         start[axis as usize] = channel as u64;
-        extent[axis as usize] = 1;
-    } else if channel != 0 {
-        return Ok(None);
+        shape[axis as usize] = 1;
     }
     if let Some(axis) = source.time_axis {
-        extent[axis as usize] = 1;
+        shape[axis as usize] = 1;
     }
-    while extent
-        .iter()
-        .try_fold(1_u64, |n, value| n.checked_mul(*value))
-        .unwrap_or(u64::MAX)
-        > MAX_SAMPLE_WORDS
-    {
-        let Some(axis) = (0..extent.len())
-            .filter(|axis| {
-                Some(*axis as u32) != source.channel_axis && Some(*axis as u32) != source.time_axis
-            })
-            .max_by_key(|axis| extent[*axis])
-        else {
-            break;
-        };
-        let next = extent[axis].div_ceil(2).max(1);
-        start[axis] = (source.shape[axis] - next) / 2;
-        extent[axis] = next;
+    let bytes = read_array_region(root, &source.array_path, &start, &shape).ok()?;
+    let mut samples = portable_words(&bytes, &source.dtype)
+        .ok()?
+        .into_iter()
+        .map(f32::from_bits)
+        .filter(|value| value.is_finite())
+        .collect::<Vec<_>>();
+    if samples.is_empty() {
+        return None;
     }
-    let bytes = read_array_region(root, &source.array_path, &start, &extent).map_err(|error| {
-        SessionError::LayerSource(format!("automatic contrast sample: {error}"))
-    })?;
-    let mut values = portable_words(&bytes, &source.dtype)?;
-    if values.is_empty() {
-        return Ok(None);
+    samples.sort_unstable_by(f32::total_cmp);
+    let percentile =
+        |numerator: usize| samples[(samples.len().saturating_sub(1) * numerator) / 100] as f64;
+    let mut window = [percentile(1), percentile(99)];
+    if window[0] >= window[1] {
+        window = [samples[0] as f64, *samples.last()? as f64];
     }
-    values.sort_unstable();
-    let last = values.len().saturating_sub(1);
-    let mut low = values[(last * 5) / 1000] as f64;
-    let mut high = values[(last * 995).div_ceil(1000)] as f64;
-    if high <= low {
-        low = values[0] as f64;
-        high = *values.last().unwrap_or(&values[0]) as f64;
+    if window[0] >= window[1] {
+        let margin = window[0].abs().max(1.0) * 0.01;
+        window = [window[0] - margin, window[1] + margin];
     }
-    if high <= low {
-        if high > 0.0 {
-            low = 0.0;
-        } else {
-            return Ok(None);
-        }
-    }
-    Ok((low.is_finite() && high.is_finite() && low < high).then_some([low, high]))
+    Some(window)
 }
 
 fn portable_axis_aligned_transform(
@@ -3454,47 +3420,103 @@ fn color_from_channel_name(label: &str) -> Option<[u8; 3]> {
 }
 
 fn portable_words(bytes: &[u8], dtype: &str) -> Result<Vec<u32>, SessionError> {
-    let width = match dtype {
-        "uint8" | "|u1" => 1,
-        "uint16" | "<u2" => 2,
-        "uint32" | "<u4" => 4,
-        dtype => {
-            return Err(SessionError::LayerSource(format!(
-                "portable page admission supports uint8/uint16/uint32, not {dtype}"
-            )))
-        }
-    };
+    let width = portable_dtype_width(dtype)?;
     if !bytes.len().is_multiple_of(width) {
         return Err(SessionError::LayerSource(format!(
             "{dtype} chunk has {} bytes, not a multiple of {width}",
             bytes.len()
         )));
     }
-    Ok(match width {
-        1 => bytes.iter().map(|&value| u32::from(value)).collect(),
-        2 => bytes
-            .as_chunks::<2>()
-            .0
+    let words = match dtype {
+        "uint8" | "|u1" | "bool" | "|b1" => bytes.iter().map(|&value| u32::from(value)).collect(),
+        "int8" | "|i1" => bytes
             .iter()
-            .map(|value| u32::from(u16::from_le_bytes([value[0], value[1]])))
+            .map(|&value| f32::from(value as i8).to_bits())
             .collect(),
-        4 => bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|value| u32::from_le_bytes([value[0], value[1], value[2], value[3]]))
+        "uint16" | "<u2" => bytes
+            .chunks_exact(2)
+            .map(|v| u32::from(u16::from_le_bytes([v[0], v[1]])))
             .collect(),
-        _ => unreachable!(),
-    })
+        ">u2" => bytes
+            .chunks_exact(2)
+            .map(|v| u32::from(u16::from_le_bytes([v[0], v[1]])))
+            .collect(),
+        "int16" | "<i2" | ">i2" => bytes
+            .chunks_exact(2)
+            .map(|v| {
+                let value = i16::from_le_bytes([v[0], v[1]]);
+                f32::from(value).to_bits()
+            })
+            .collect(),
+        "uint32" | "<u4" | ">u4" => bytes
+            .chunks_exact(4)
+            .map(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+            .collect(),
+        "int32" | "<i4" | ">i4" => bytes
+            .chunks_exact(4)
+            .map(|v| {
+                let value = i32::from_le_bytes([v[0], v[1], v[2], v[3]]);
+                (value as f32).to_bits()
+            })
+            .collect(),
+        "float32" | "<f4" | ">f4" => bytes
+            .chunks_exact(4)
+            .map(|v| {
+                let bits = u32::from_le_bytes([v[0], v[1], v[2], v[3]]);
+                f32::from_bits(bits).to_bits()
+            })
+            .collect(),
+        "uint64" | "<u8" | ">u8" => bytes
+            .chunks_exact(8)
+            .map(|v| {
+                let bytes: [u8; 8] = v.try_into().expect("eight-byte chunk");
+                let value = u64::from_le_bytes(bytes);
+                (value as f32).to_bits()
+            })
+            .collect(),
+        "int64" | "<i8" | ">i8" => bytes
+            .chunks_exact(8)
+            .map(|v| {
+                let bytes: [u8; 8] = v.try_into().expect("eight-byte chunk");
+                let value = i64::from_le_bytes(bytes);
+                (value as f32).to_bits()
+            })
+            .collect(),
+        "float64" | "<f8" | ">f8" => bytes
+            .chunks_exact(8)
+            .map(|v| {
+                let bytes: [u8; 8] = v.try_into().expect("eight-byte chunk");
+                let bits = u64::from_le_bytes(bytes);
+                (f64::from_bits(bits) as f32).to_bits()
+            })
+            .collect(),
+        _ => unreachable!("validated portable dtype"),
+    };
+    Ok(words)
 }
 
-fn portable_scalar_type(dtype: &str) -> Result<PortableScalarType, SessionError> {
+fn portable_dtype_width(dtype: &str) -> Result<usize, SessionError> {
     match dtype {
-        "uint8" | "|u1" => Ok(PortableScalarType::Uint8),
-        "uint16" | "<u2" => Ok(PortableScalarType::Uint16),
-        "uint32" | "<u4" => Ok(PortableScalarType::Uint32),
+        "uint8" | "|u1" | "int8" | "|i1" | "bool" | "|b1" => Ok(1),
+        "uint16" | "<u2" | ">u2" | "int16" | "<i2" | ">i2" => Ok(2),
+        "uint32" | "<u4" | ">u4" | "int32" | "<i4" | ">i4" | "float32" | "<f4" | ">f4" => Ok(4),
+        "uint64" | "<u8" | ">u8" | "int64" | "<i8" | ">i8" | "float64" | "<f8" | ">f8" => Ok(8),
         dtype => Err(SessionError::LayerSource(format!(
-            "portable volume admission supports uint8/uint16/uint32, not {dtype}"
+            "portable chunk loader does not support scalar dtype {dtype}"
+        ))),
+    }
+}
+
+pub(crate) fn portable_scalar_type(dtype: &str) -> Result<PortableScalarType, SessionError> {
+    match dtype {
+        "uint8" | "|u1" | "bool" | "|b1" => Ok(PortableScalarType::Uint8),
+        "uint16" | "<u2" | ">u2" => Ok(PortableScalarType::Uint16),
+        "uint32" | "<u4" | ">u4" => Ok(PortableScalarType::Uint32),
+        "int8" | "|i1" | "int16" | "<i2" | ">i2" | "int32" | "<i4" | ">i4" | "int64" | "<i8"
+        | ">i8" | "uint64" | "<u8" | ">u8" | "float32" | "<f4" | ">f4" | "float64" | "<f8"
+        | ">f8" => Ok(PortableScalarType::Float32),
+        dtype => Err(SessionError::LayerSource(format!(
+            "portable volume admission does not support scalar dtype {dtype}"
         ))),
     }
 }
@@ -3663,7 +3685,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn timepoints_have_distinct_cache_entries_and_missing_windows_use_coarsest_data() {
+    fn timepoints_have_distinct_cache_entries_and_missing_windows_use_dtype_range() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("time-series.zarr");
         fs::create_dir_all(root.join("0")).unwrap();
@@ -3701,7 +3723,7 @@ mod tests {
         assert_eq!(session.timepoint_count(), 2);
         assert_eq!(session.timepoint(), 0);
         let channel = &session.layer_channels()[0].channels[0];
-        assert_eq!([channel.window_start, channel.window_end], [0.0, 30.0]);
+        assert_eq!([channel.window_start, channel.window_end], [0.0, 65_535.0]);
         assert_eq!(
             session.spatial_calibration().unwrap(),
             (
@@ -4281,6 +4303,50 @@ mod tests {
         assert_eq!(assembled, vec![0, 4, 1, 5, 2, 6, 3, 7]);
         assert_eq!(dimensions, [2, 2, 2]);
         assert_eq!(origin, [0, 0, 0]);
+    }
+
+    #[test]
+    fn portable_words_preserve_float_samples_and_convert_signed_and_wide_scalars() {
+        let floats = [0.25_f32, -3.5, 1024.125];
+        let bytes = floats
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>();
+        let words = portable_words(&bytes, "float32").unwrap();
+        assert_eq!(
+            words
+                .iter()
+                .copied()
+                .map(f32::from_bits)
+                .collect::<Vec<_>>(),
+            floats
+        );
+        assert_eq!(
+            portable_scalar_type("float32").unwrap(),
+            PortableScalarType::Float32
+        );
+
+        let signed = [-2_i16, 7];
+        let bytes = signed
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>();
+        let words = portable_words(&bytes, "int16").unwrap();
+        assert_eq!(
+            words.into_iter().map(f32::from_bits).collect::<Vec<_>>(),
+            [-2.0, 7.0]
+        );
+
+        let wide = [1.5_f64, 2.25];
+        let bytes = wide
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>();
+        let words = portable_words(&bytes, "float64").unwrap();
+        assert_eq!(
+            words.into_iter().map(f32::from_bits).collect::<Vec<_>>(),
+            [1.5, 2.25]
+        );
     }
 
     #[test]

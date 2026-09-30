@@ -64,6 +64,110 @@ pub enum ViewMode {
     Volume,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PanePreset {
+    VolumeReview,
+    VolumeGate,
+    TwoDReview,
+    TwoDGate,
+    TwoDProfile,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SplitAxis {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PaneContent {
+    Slice(Plane),
+    Volume3D,
+    GateEditor,
+    LineProfile,
+    #[allow(dead_code)] // Reserved for user-created panes in the authoritative split tree.
+    Empty,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PaneId(pub u8);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PaneSplitId {
+    GridX,
+    GridY,
+    Analysis,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PaneLayout {
+    Leaf {
+        id: PaneId,
+        content: PaneContent,
+    },
+    Split {
+        id: PaneSplitId,
+        axis: SplitAxis,
+        ratio: f64,
+        first: Box<PaneLayout>,
+        second: Box<PaneLayout>,
+    },
+}
+
+impl PanePreset {
+    fn layout(self, analysis_ratio: f64, grid_ratio: [f64; 2]) -> PaneLayout {
+        let leaf = |id, content| {
+            Box::new(PaneLayout::Leaf {
+                id: PaneId(id),
+                content,
+            })
+        };
+        match self {
+            Self::VolumeReview | Self::VolumeGate => PaneLayout::Split {
+                id: PaneSplitId::GridX,
+                axis: SplitAxis::Horizontal,
+                ratio: grid_ratio[0],
+                first: Box::new(PaneLayout::Split {
+                    id: PaneSplitId::GridY,
+                    axis: SplitAxis::Vertical,
+                    ratio: grid_ratio[1],
+                    first: leaf(0, PaneContent::Slice(Plane::Xy)),
+                    second: leaf(1, PaneContent::Slice(Plane::Xz)),
+                }),
+                second: Box::new(PaneLayout::Split {
+                    id: PaneSplitId::GridY,
+                    axis: SplitAxis::Vertical,
+                    ratio: grid_ratio[1],
+                    first: leaf(2, PaneContent::Slice(Plane::Yz)),
+                    second: leaf(
+                        3,
+                        if self == Self::VolumeGate {
+                            PaneContent::GateEditor
+                        } else {
+                            PaneContent::Volume3D
+                        },
+                    ),
+                }),
+            },
+            Self::TwoDReview => *leaf(0, PaneContent::Slice(Plane::Xy)),
+            Self::TwoDGate => PaneLayout::Split {
+                id: PaneSplitId::Analysis,
+                axis: SplitAxis::Horizontal,
+                ratio: analysis_ratio,
+                first: leaf(0, PaneContent::Slice(Plane::Xy)),
+                second: leaf(1, PaneContent::GateEditor),
+            },
+            Self::TwoDProfile => PaneLayout::Split {
+                id: PaneSplitId::Analysis,
+                axis: SplitAxis::Vertical,
+                ratio: analysis_ratio,
+                first: leaf(0, PaneContent::Slice(Plane::Xy)),
+                second: leaf(1, PaneContent::LineProfile),
+            },
+        }
+    }
+}
+
 impl ViewMode {
     /// The one slice plane shown alone, if this mode is a single slice.
     pub fn single_plane(self) -> Option<Plane> {
@@ -222,9 +326,32 @@ pub struct Slices {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LineProfileView {
     pub line: [[f64; 2]; 2],
+    pub level: u32,
     pub response: Option<LineProfileResponse>,
     pub loading: bool,
     pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GateEditorState {
+    pub object_name: String,
+    pub kind: GatePlotKind,
+    pub x: String,
+    pub y: Option<String>,
+    pub gate: GateDefinition,
+    pub response: Option<GatePlotResponse>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObjectContextMenu {
+    pub client: [i32; 2],
+    pub object_name: String,
+    pub id: u64,
+    pub toggled: bool,
+    pub centroid: [f64; 3],
+    pub label_only: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -235,6 +362,8 @@ pub struct LabelUiState {
     pub outline: bool,
     pub isolate: bool,
     pub selected: Option<LabelInspection>,
+    pub review: Option<ReviewSummary>,
+    pub toggled_only: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -252,6 +381,15 @@ pub struct ObjectUiState {
     pub total_in_view: usize,
     pub too_dense: bool,
     pub selected: Option<serde_json::Value>,
+    pub review: Option<ReviewSummary>,
+    pub display_mode: ObjectDisplayMode,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ObjectDisplayMode {
+    All,
+    Toggled,
+    Gated,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -324,21 +462,56 @@ struct Socket {
     _closures: Vec<Closure<dyn FnMut(JsValue)>>,
 }
 
+fn saved_analysis_split_ratio() -> f64 {
+    window()
+        .local_storage()
+        .ok()
+        .flatten()
+        .and_then(|storage| storage.get_item("rozt.analysisSplitRatio").ok().flatten())
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0.5_f64)
+        .clamp(0.2, 0.8)
+}
+
+fn saved_grid_split_ratio() -> [f64; 2] {
+    let storage = window().local_storage().ok().flatten();
+    ["rozt.gridSplitX", "rozt.gridSplitY"].map(|key| {
+        storage
+            .as_ref()
+            .and_then(|storage| storage.get_item(key).ok().flatten())
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0.5_f64)
+            .clamp(0.2, 0.8)
+    })
+}
+
 /// Everything the page knows, as signals; `Copy` so every component and closure can hold it.
 #[derive(Clone, Copy)]
 pub struct Session {
     pub origin: RwSignal<String>,
     pub origin_entry: RwSignal<String>,
     pub datasets: RwSignal<Vec<String>>,
+    pub dataset_entries: RwSignal<Vec<DatasetListEntry>>,
     pub dataset: RwSignal<Option<String>>,
+    pub open_datasets: RwSignal<Vec<String>>,
+    pub show_browser: RwSignal<bool>,
     pub layers: RwSignal<Vec<LayerChannelSummary>>,
     pub annotation_layers: RwSignal<Vec<AnnotationLayer>>,
+    pub annotation_loading: RwSignal<bool>,
+    pub annotation_loading_count: RwSignal<Option<usize>>,
+    pub feature_loading: RwSignal<bool>,
     pub label_layers: RwSignal<Vec<LabelUiState>>,
+    pub hovered_labels: RwSignal<Vec<(String, LabelInspection)>>,
     pub object_layers: RwSignal<Vec<ObjectUiState>>,
+    pub object_drawn_counts: RwSignal<HashMap<String, usize>>,
     pub measurement_tables: RwSignal<Vec<MeasurementUiState>>,
+    pub segmentations: RwSignal<Vec<SegmentationSummary>>,
+    pub segmentation_trash: RwSignal<Vec<TrashEntry>>,
     pub region_counts: RwSignal<Vec<RegionCount>>,
     pub feature_generation: RwSignal<u64>,
-    object_query_generation: StoredValue<u64>,
+    object_query_generations: StoredValue<HashMap<String, u64>>,
+    last_object_bounds: StoredValue<Option<[f64; 6]>>,
+    label_hover_generation: StoredValue<u64>,
     pub annotation_roi_tables: RwSignal<Vec<RoiTableSummary>>,
     pub annotation_layer: RwSignal<Option<u64>>,
     pub annotation_tool: RwSignal<AnnotationTool>,
@@ -359,6 +532,13 @@ pub struct Session {
     pub annotation_slab: RwSignal<f64>,
     pub annotation_draft: RwSignal<Vec<[f64; 2]>>,
     pub line_profile: RwSignal<Option<LineProfileView>>,
+    pub gate_editor: RwSignal<Option<GateEditorState>>,
+    pub gate_polygon_draft: RwSignal<Vec<[f64; 2]>>,
+    pub object_context_menu: RwSignal<Option<ObjectContextMenu>>,
+    pub review_undo_toast: RwSignal<Option<(String, u64)>>,
+    gate_generation: StoredValue<u64>,
+    gate_abort: StoredValue<Option<web_sys::AbortController>>,
+    pub profile_normalize: RwSignal<bool>,
     profile_generation: StoredValue<u64>,
     annotation_create_inflight: StoredValue<bool>,
     queued_annotations: StoredValue<Vec<Annotation>>,
@@ -388,6 +568,10 @@ pub struct Session {
     pub layout_tick: RwSignal<u32>,
     pub camera: RwSignal<Camera>,
     pub view_mode: RwSignal<ViewMode>,
+    pub pane_preset: RwSignal<PanePreset>,
+    previous_preset: StoredValue<Option<PanePreset>>,
+    pub analysis_split_ratio: RwSignal<f64>,
+    pub grid_split_ratio: RwSignal<[f64; 2]>,
     pub renderer: RwSignal<Renderer>,
     pub slices: RwSignal<Option<Slices>>,
     pub volume_png: RwSignal<Option<String>>,
@@ -438,15 +622,27 @@ impl Session {
             origin: RwSignal::new(String::new()),
             origin_entry: RwSignal::new(String::new()),
             datasets: RwSignal::new(Vec::new()),
+            dataset_entries: RwSignal::new(Vec::new()),
             dataset: RwSignal::new(None),
+            open_datasets: RwSignal::new(Vec::new()),
+            show_browser: RwSignal::new(true),
             layers: RwSignal::new(Vec::new()),
             annotation_layers: RwSignal::new(Vec::new()),
+            annotation_loading: RwSignal::new(false),
+            annotation_loading_count: RwSignal::new(None),
+            feature_loading: RwSignal::new(false),
             label_layers: RwSignal::new(Vec::new()),
+            hovered_labels: RwSignal::new(Vec::new()),
             object_layers: RwSignal::new(Vec::new()),
+            object_drawn_counts: RwSignal::new(HashMap::new()),
             measurement_tables: RwSignal::new(Vec::new()),
+            segmentations: RwSignal::new(Vec::new()),
+            segmentation_trash: RwSignal::new(Vec::new()),
             region_counts: RwSignal::new(Vec::new()),
             feature_generation: RwSignal::new(0),
-            object_query_generation: StoredValue::new(0),
+            object_query_generations: StoredValue::new(HashMap::new()),
+            last_object_bounds: StoredValue::new(None),
+            label_hover_generation: StoredValue::new(0),
             annotation_roi_tables: RwSignal::new(Vec::new()),
             annotation_layer: RwSignal::new(None),
             annotation_tool: RwSignal::new(AnnotationTool::Pan),
@@ -467,6 +663,13 @@ impl Session {
             annotation_slab: RwSignal::new(8.0),
             annotation_draft: RwSignal::new(Vec::new()),
             line_profile: RwSignal::new(None),
+            gate_editor: RwSignal::new(None),
+            gate_polygon_draft: RwSignal::new(Vec::new()),
+            object_context_menu: RwSignal::new(None),
+            review_undo_toast: RwSignal::new(None),
+            gate_generation: StoredValue::new(0),
+            gate_abort: StoredValue::new(None),
+            profile_normalize: RwSignal::new(false),
             profile_generation: StoredValue::new(0),
             annotation_create_inflight: StoredValue::new(false),
             queued_annotations: StoredValue::new(Vec::new()),
@@ -487,6 +690,10 @@ impl Session {
             layout_tick: RwSignal::new(0),
             camera: RwSignal::new(Camera::default()),
             view_mode: RwSignal::new(ViewMode::Grid),
+            pane_preset: RwSignal::new(PanePreset::VolumeReview),
+            previous_preset: StoredValue::new(None),
+            analysis_split_ratio: RwSignal::new(saved_analysis_split_ratio()),
+            grid_split_ratio: RwSignal::new(saved_grid_split_ratio()),
             renderer: RwSignal::new(Renderer::Server),
             slices: RwSignal::new(None),
             volume_png: RwSignal::new(None),
@@ -530,7 +737,9 @@ impl Session {
             || self.ortho_inflight.get_value().is_some()
             || self.browser_busy.get_value()
             || self.channel_inflight.get_value()
-            || self.settings_inflight.get_value();
+            || self.settings_inflight.get_value()
+            || self.annotation_loading.get_untracked()
+            || self.feature_loading.get_untracked();
         self.busy.set(busy);
     }
 
@@ -554,7 +763,7 @@ impl Session {
                     // A deep link: `?dataset=name` opens that dataset straight away.
                     let wanted =
                         query_parameter("dataset").filter(|name| list.datasets.contains(name));
-                    self.datasets.set(list.datasets);
+                    self.apply_dataset_list(list);
                     if let Some(name) = wanted {
                         if self.dataset.get_untracked().is_none() {
                             self.open(name);
@@ -566,14 +775,57 @@ impl Session {
         });
     }
 
+    fn apply_dataset_list(self, list: DatasetList) {
+        let entries = if list.entries.is_empty() {
+            list.datasets
+                .iter()
+                .map(|name| DatasetListEntry {
+                    name: name.clone(),
+                    path: vec![name.clone()],
+                })
+                .collect()
+        } else {
+            list.entries
+        };
+        self.datasets.set(list.datasets);
+        self.dataset_entries.set(entries);
+    }
+
+    pub fn rescan_datasets(self) {
+        let origin = self.origin.get_untracked();
+        self.status.set("Rescanning datasets…".into());
+        spawn_local(async move {
+            match post_json::<DatasetList, _>(&datasets_rescan_url(&origin), &()).await {
+                Ok(list) => {
+                    let count = list.datasets.len();
+                    self.apply_dataset_list(list);
+                    self.status.set(format!("Found {count} datasets"));
+                }
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
     pub fn open(self, name: String) {
+        if self.dataset.get_untracked().as_ref() == Some(&name) {
+            self.show_browser.set(false);
+            return;
+        }
         if !self.close() {
             return;
         }
+        self.open_datasets.update(|datasets| {
+            if !datasets.contains(&name) {
+                datasets.push(name.clone());
+            }
+        });
+        self.show_browser.set(false);
         self.dataset.set(Some(name.clone()));
         // The first orthogonal response decides whether this dataset has a volume. Starting from
         // Grid makes a later 3D dataset predictable without speculatively rendering one now.
         self.view_mode.set(ViewMode::Grid);
+        self.pane_preset.set(PanePreset::VolumeReview);
+        self.previous_preset.set_value(None);
         self.error.set(None);
         self.status.set(format!("Opening {name}…"));
         self.refresh_layers();
@@ -612,17 +864,28 @@ impl Session {
         self.select_annotation_layer(None);
         self.annotation_styles.set_value(HashMap::new());
         self.annotation_layers.set(Vec::new());
+        self.annotation_loading.set(false);
+        self.annotation_loading_count.set(None);
+        self.feature_loading.set(false);
         self.label_layers.set(Vec::new());
+        self.clear_hovered_labels();
         self.object_layers.set(Vec::new());
-        self.object_query_generation
-            .update_value(|v| *v = v.wrapping_add(1));
+        self.object_drawn_counts.set(HashMap::new());
+        self.object_query_generations.set_value(HashMap::new());
+        self.last_object_bounds.set_value(None);
         self.measurement_tables.set(Vec::new());
+        self.segmentations.set(Vec::new());
+        self.segmentation_trash.set(Vec::new());
         self.region_counts.set(Vec::new());
         self.annotation_roi_tables.set(Vec::new());
         self.selected_annotation.set(None);
         self.annotation_tool.set(AnnotationTool::Pan);
         self.annotation_draft.set(Vec::new());
         self.line_profile.set(None);
+        self.gate_editor.set(None);
+        self.gate_polygon_draft.set(Vec::new());
+        self.object_context_menu.set(None);
+        self.review_undo_toast.set(None);
         self.profile_generation
             .update_value(|generation| *generation = generation.wrapping_add(1));
         self.annotation_create_inflight.set_value(false);
@@ -646,6 +909,22 @@ impl Session {
         self.channel_tile_dirty.set_value(false);
         self.update_busy();
         true
+    }
+
+    pub fn close_tab(self, name: String) {
+        let active = self.dataset.get_untracked().as_ref() == Some(&name);
+        if active && !self.close() {
+            return;
+        }
+        self.open_datasets
+            .update(|datasets| datasets.retain(|dataset| dataset != &name));
+        if active {
+            if let Some(next) = self.open_datasets.get_untracked().last().cloned() {
+                self.open(next);
+            } else {
+                self.show_browser.set(true);
+            }
+        }
     }
 
     fn refresh_layers(self) {
@@ -681,9 +960,15 @@ impl Session {
             return;
         };
         let url = features_url(&self.origin.get_untracked(), &dataset);
+        self.feature_loading.set(true);
+        self.update_busy();
         spawn_local(async move {
             match get_json::<FeatureManifest>(&url).await {
                 Ok(manifest) => {
+                    if self.dataset.get_untracked().as_ref() != Some(&dataset) {
+                        return;
+                    }
+                    self.segmentations.set(manifest.segmentations.clone());
                     self.label_layers.set(
                         manifest
                             .labels
@@ -695,6 +980,8 @@ impl Session {
                                 outline: false,
                                 isolate: false,
                                 selected: None,
+                                review: None,
+                                toggled_only: false,
                             })
                             .collect(),
                     );
@@ -718,6 +1005,8 @@ impl Session {
                                     total_in_view: 0,
                                     too_dense: false,
                                     selected: None,
+                                    review: None,
+                                    display_mode: ObjectDisplayMode::All,
                                 }
                             })
                             .collect(),
@@ -735,47 +1024,720 @@ impl Session {
                     );
                     self.feature_generation
                         .update(|value| *value = value.wrapping_add(1));
+                    self.refresh_object_reviews();
+                    self.refresh_label_reviews();
+                    self.refresh_segmentation_trash();
+                    request_animation_frame(move || {
+                        if self.dataset.get_untracked().as_ref() == Some(&dataset) {
+                            self.feature_loading.set(false);
+                            self.update_busy();
+                        }
+                    });
                 }
-                Err(message) => self.fail(format!("feature layers: {message}")),
+                Err(message) => {
+                    if self.dataset.get_untracked().as_ref() == Some(&dataset) {
+                        self.feature_loading.set(false);
+                        self.update_busy();
+                        self.fail(format!("feature layers: {message}"));
+                    }
+                }
+            }
+        });
+    }
+
+    fn refresh_object_reviews(self) {
+        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
+        else {
+            return;
+        };
+        for name in self
+            .object_layers
+            .get_untracked()
+            .into_iter()
+            .map(|layer| layer.summary.name)
+        {
+            let url = object_review_url(&origin, &dataset, &name);
+            spawn_local(async move {
+                match get_json::<ReviewSummary>(&url).await {
+                    Ok(review) => {
+                        let mut changed = false;
+                        self.object_layers.update(|layers| {
+                            if let Some(layer) =
+                                layers.iter_mut().find(|layer| layer.summary.name == name)
+                            {
+                                changed = layer
+                                    .review
+                                    .as_ref()
+                                    .is_some_and(|old| old.revision != review.revision);
+                                layer.review = Some(review);
+                            }
+                        });
+                        if changed {
+                            self.reload_object_layer(name.clone());
+                            self.tile_generation
+                                .update(|value| *value = value.wrapping_add(1));
+                        }
+                    }
+                    Err(message) => self.fail(format!("object review: {message}")),
+                }
+            });
+        }
+    }
+
+    fn refresh_label_reviews(self) {
+        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
+        else {
+            return;
+        };
+        let labels = self
+            .segmentations
+            .get_untracked()
+            .into_iter()
+            .filter(|result| result.objects.is_none())
+            .filter_map(|result| result.label)
+            .collect::<Vec<_>>();
+        for name in labels {
+            let url = label_review_url(&origin, &dataset, &name);
+            spawn_local(async move {
+                if let Ok(review) = get_json::<ReviewSummary>(&url).await {
+                    let changed = self
+                        .label_layers
+                        .get_untracked()
+                        .iter()
+                        .find(|layer| layer.summary.name == name)
+                        .and_then(|layer| layer.review.as_ref())
+                        .is_some_and(|old| old.revision != review.revision);
+                    self.label_layers.update(|layers| {
+                        if let Some(layer) =
+                            layers.iter_mut().find(|layer| layer.summary.name == name)
+                        {
+                            layer.review = Some(review);
+                        }
+                    });
+                    if changed {
+                        self.tile_generation
+                            .update(|value| *value = value.wrapping_add(1));
+                    }
+                }
+            });
+        }
+    }
+
+    fn mutate_label_review(self, name: String, ids: Vec<u64>, operation: ReviewOperation) {
+        let (Some(dataset), Some(review)) = (
+            self.dataset.get_untracked(),
+            self.label_layers
+                .get_untracked()
+                .iter()
+                .find(|layer| layer.summary.name == name)
+                .and_then(|layer| layer.review.clone()),
+        ) else {
+            return;
+        };
+        let url = label_review_url(&self.origin.get_untracked(), &dataset, &name);
+        spawn_local(async move {
+            match patch_json::<ReviewSummary, _>(
+                &url,
+                &ReviewMutation {
+                    expected_revision: review.revision,
+                    ids,
+                    operation,
+                },
+            )
+            .await
+            {
+                Ok(updated) => {
+                    self.label_layers.update(|layers| {
+                        if let Some(layer) =
+                            layers.iter_mut().find(|layer| layer.summary.name == name)
+                        {
+                            layer.review = Some(updated);
+                        }
+                    });
+                    self.tile_generation
+                        .update(|value| *value = value.wrapping_add(1));
+                }
+                Err(message) => {
+                    self.fail(message);
+                    self.refresh_label_reviews();
+                }
+            }
+        });
+    }
+
+    fn mutate_object_review(self, name: String, ids: Vec<u64>, operation: ReviewOperation) {
+        let (Some(dataset), Some(review)) = (
+            self.dataset.get_untracked(),
+            self.object_layers
+                .get_untracked()
+                .iter()
+                .find(|layer| layer.summary.name == name)
+                .and_then(|layer| layer.review.clone()),
+        ) else {
+            return;
+        };
+        let deleted_id = (operation == ReviewOperation::Delete)
+            .then(|| ids.first().copied())
+            .flatten();
+        let url = object_review_url(&self.origin.get_untracked(), &dataset, &name);
+        spawn_local(async move {
+            match patch_json::<ReviewSummary, _>(
+                &url,
+                &ReviewMutation {
+                    expected_revision: review.revision,
+                    ids,
+                    operation,
+                },
+            )
+            .await
+            {
+                Ok(updated) => {
+                    self.object_layers.update(|layers| {
+                        if let Some(layer) =
+                            layers.iter_mut().find(|layer| layer.summary.name == name)
+                        {
+                            layer.review = Some(updated);
+                            layer.selected = None;
+                        }
+                    });
+                    self.reload_object_layer(name.clone());
+                    if let Some(id) = deleted_id {
+                        self.review_undo_toast.set(Some((name.clone(), id)));
+                    } else if operation == ReviewOperation::Restore {
+                        self.review_undo_toast.set(None);
+                    }
+                }
+                Err(message) => {
+                    self.fail(message);
+                    self.refresh_object_reviews();
+                    self.reload_object_layer(name);
+                }
+            }
+        });
+    }
+
+    fn trash_segmentation(self, name: String) {
+        let segmentation = self
+            .segmentations
+            .get_untracked()
+            .into_iter()
+            .find(|segmentation| segmentation.name == name);
+        let contents = segmentation
+            .map(|segmentation| {
+                let mut groups = Vec::new();
+                if let Some(label) = segmentation.label {
+                    groups.push(format!("labels/{label}"));
+                }
+                if let Some(objects) = segmentation.objects {
+                    groups.push(format!("tables/{objects} (including review state)"));
+                }
+                groups.join(" and ")
+            })
+            .filter(|groups| !groups.is_empty())
+            .unwrap_or_else(|| "its label, object, and review groups".into());
+        if !window()
+            .confirm_with_message(&format!(
+                "Move segmentation result ‘{name}’ to this dataset's trash?\n\nThis moves {contents}."
+            ))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let Some(dataset) = self.dataset.get_untracked() else {
+            return;
+        };
+        let url = segmentation_url(&self.origin.get_untracked(), &dataset, &name);
+        spawn_local(async move {
+            match delete_request(&url).await {
+                Ok(()) => {
+                    if self
+                        .gate_editor
+                        .get_untracked()
+                        .is_some_and(|editor| editor.object_name == name)
+                    {
+                        self.close_gate_editor();
+                    }
+                    self.refresh_features();
+                    self.refresh_segmentation_trash();
+                }
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn refresh_segmentation_trash(self) {
+        let Some(dataset) = self.dataset.get_untracked() else {
+            return;
+        };
+        let url = segmentation_trash_url(&self.origin.get_untracked(), &dataset);
+        spawn_local(async move {
+            match get_json::<Vec<TrashEntry>>(&url).await {
+                Ok(entries) => self.segmentation_trash.set(entries),
+                Err(message) => self.fail(format!("segmentation trash: {message}")),
+            }
+        });
+    }
+
+    fn restore_segmentation(self, id: String) {
+        let Some(dataset) = self.dataset.get_untracked() else {
+            return;
+        };
+        let url = segmentation_restore_url(&self.origin.get_untracked(), &dataset, &id);
+        spawn_local(async move {
+            match post_json::<TrashEntry, _>(&url, &()).await {
+                Ok(_) => {
+                    self.refresh_features();
+                    self.refresh_segmentation_trash();
+                }
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn open_gate_editor(self, name: String) {
+        let Some(layer) = self
+            .object_layers
+            .get_untracked()
+            .into_iter()
+            .find(|layer| layer.summary.name == name)
+        else {
+            return;
+        };
+        let numeric = layer
+            .summary
+            .columns
+            .iter()
+            .filter(|column| column.numeric)
+            .map(|column| column.name.clone())
+            .collect::<Vec<_>>();
+        let Some(x) = numeric.first().cloned() else {
+            self.fail("gating requires a numeric column");
+            return;
+        };
+        let y = numeric.get(1).cloned().or_else(|| Some(x.clone()));
+        self.gate_polygon_draft.set(Vec::new());
+        self.gate_editor.set(Some(GateEditorState {
+            object_name: name,
+            kind: GatePlotKind::Histogram,
+            x,
+            y,
+            gate: GateDefinition::default(),
+            response: None,
+            loading: true,
+            error: None,
+        }));
+        self.previous_preset
+            .set_value(Some(self.pane_preset.get_untracked()));
+        if self
+            .voxel_shape
+            .get_untracked()
+            .is_some_and(|shape| shape[2] > 1)
+        {
+            self.view_mode.set(ViewMode::Grid);
+            self.pane_preset.set(PanePreset::VolumeGate);
+        } else {
+            self.view_mode.set(ViewMode::Xy);
+            self.pane_preset.set(PanePreset::TwoDGate);
+        }
+        self.relayout();
+        self.request_gate_plot();
+    }
+
+    fn close_gate_editor(self) {
+        self.gate_editor.set(None);
+        self.gate_polygon_draft.set(Vec::new());
+        self.object_layers.update(|layers| {
+            for layer in layers {
+                if layer.display_mode == ObjectDisplayMode::Gated {
+                    layer.display_mode = ObjectDisplayMode::All;
+                }
+            }
+        });
+        let fallback = if self
+            .voxel_shape
+            .get_untracked()
+            .is_some_and(|shape| shape[2] > 1)
+        {
+            PanePreset::VolumeReview
+        } else {
+            PanePreset::TwoDReview
+        };
+        self.set_pane_preset(self.previous_preset.get_value().unwrap_or(fallback));
+        self.previous_preset.set_value(None);
+    }
+
+    fn request_gate_plot(self) {
+        let (Some(dataset), Some(editor)) = (
+            self.dataset.get_untracked(),
+            self.gate_editor.get_untracked(),
+        ) else {
+            return;
+        };
+        let generation = self.gate_generation.get_value().wrapping_add(1);
+        self.gate_generation.set_value(generation);
+        if let Some(previous) = self.gate_abort.get_value() {
+            previous.abort();
+        }
+        let controller = match web_sys::AbortController::new() {
+            Ok(controller) => controller,
+            Err(_) => return,
+        };
+        self.gate_abort.set_value(Some(controller.clone()));
+        self.gate_editor.update(|state| {
+            if let Some(state) = state {
+                state.loading = true;
+                state.error = None;
+            }
+        });
+        let url = object_gate_plot_url(&self.origin.get_untracked(), &dataset, &editor.object_name);
+        let request = GatePlotRequest {
+            kind: editor.kind,
+            x: editor.x,
+            y: (editor.kind == GatePlotKind::Scatter).then_some(editor.y.unwrap_or_default()),
+            bins: 64,
+            gate: editor.gate,
+        };
+        spawn_local(async move {
+            let result =
+                post_json_abortable::<GatePlotResponse, _>(&url, &request, &controller.signal())
+                    .await;
+            if self.gate_generation.get_value() != generation {
+                return;
+            }
+            self.gate_editor.update(|state| {
+                if let Some(state) = state {
+                    state.loading = false;
+                    match result {
+                        Ok(response) => state.response = Some(response),
+                        Err(message) => state.error = Some(message),
+                    }
+                }
+            });
+            self.gate_abort.set_value(None);
+            self.feature_generation
+                .update(|value| *value = value.wrapping_add(1));
+        });
+    }
+
+    fn schedule_gate_plot(self) {
+        let generation = self.gate_generation.get_value().wrapping_add(1);
+        self.gate_generation.set_value(generation);
+        self.gate_editor.update(|editor| {
+            if let Some(editor) = editor {
+                editor.loading = true;
+                editor.error = None;
+            }
+        });
+        spawn_local(async move {
+            gloo_timers::future::TimeoutFuture::new(100).await;
+            if self.gate_generation.get_value() == generation {
+                self.request_gate_plot();
+            }
+        });
+    }
+
+    fn apply_gate_to_review(self, operation: GateReviewOperation) {
+        let (Some(dataset), Some(editor)) = (
+            self.dataset.get_untracked(),
+            self.gate_editor.get_untracked(),
+        ) else {
+            return;
+        };
+        let Some(review) = self
+            .object_layers
+            .get_untracked()
+            .iter()
+            .find(|layer| layer.summary.name == editor.object_name)
+            .and_then(|layer| layer.review.clone())
+        else {
+            return;
+        };
+        let name = editor.object_name;
+        let evaluate_url = object_gate_evaluate_url(&self.origin.get_untracked(), &dataset, &name);
+        let url = object_review_from_gate_url(&self.origin.get_untracked(), &dataset, &name);
+        spawn_local(async move {
+            let evaluated = match post_json::<GateEvaluateResponse, _>(
+                &evaluate_url,
+                &GateEvaluateRequest {
+                    gate: editor.gate.clone(),
+                },
+            )
+            .await
+            {
+                Ok(evaluated) => evaluated,
+                Err(message) => {
+                    self.fail(message);
+                    return;
+                }
+            };
+            if evaluated.review_revision != review.revision {
+                self.fail("Review state changed while evaluating the gate; try again.");
+                self.refresh_object_reviews();
+                return;
+            }
+            let changed = evaluated.changed_if_replaced;
+            if operation == GateReviewOperation::Replace
+                && changed >= 1_000
+                && !window()
+                    .confirm_with_message(&format!(
+                        "Replace the toggled population with {} gated objects? This changes at least {changed} objects.",
+                        evaluated.matching
+                    ))
+                    .unwrap_or(false)
+            {
+                return;
+            }
+            match post_json::<ReviewSummary, _>(
+                &url,
+                &GateReviewMutation {
+                    expected_revision: review.revision,
+                    gate: None,
+                    gate_token: Some(evaluated.gate_token),
+                    operation,
+                },
+            )
+            .await
+            {
+                Ok(updated) => {
+                    self.object_layers.update(|layers| {
+                        if let Some(layer) =
+                            layers.iter_mut().find(|layer| layer.summary.name == name)
+                        {
+                            layer.review = Some(updated);
+                        }
+                    });
+                    self.reload_object_layer(name.clone());
+                    self.request_gate_plot();
+                }
+                Err(message) => {
+                    self.fail(message);
+                    self.refresh_object_reviews();
+                    self.reload_object_layer(name);
+                }
+            }
+        });
+    }
+
+    fn export_objects(self, name: String, population: ExportPopulation) {
+        let Some(dataset) = self.dataset.get_untracked() else {
+            return;
+        };
+        let gate = (matches!(population, ExportPopulation::Gated))
+            .then(|| self.gate_editor.get_untracked())
+            .flatten()
+            .filter(|editor| editor.object_name == name)
+            .map(|editor| editor.gate);
+        if matches!(population, ExportPopulation::Gated) && gate.is_none() {
+            self.fail("Open a gate for this segmentation before exporting gated objects.");
+            return;
+        }
+        let url = object_export_url(&self.origin.get_untracked(), &dataset, &name);
+        spawn_local(async move {
+            match post_bytes(&url, &ExportRequest { population, gate }).await {
+                Ok(bytes) => {
+                    if let Err(message) = download_bytes(&bytes, &format!("{name}-objects.csv")) {
+                        self.fail(message);
+                    }
+                }
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn set_gate_kind(self, kind: GatePlotKind) {
+        self.gate_editor.update(|editor| {
+            if let Some(editor) = editor {
+                editor.kind = kind;
+            }
+        });
+        self.request_gate_plot();
+    }
+
+    fn set_gate_axis(self, axis: usize, column: String) {
+        self.gate_editor.update(|editor| {
+            if let Some(editor) = editor {
+                if axis == 0 {
+                    editor.x = column;
+                } else {
+                    editor.y = Some(column);
+                }
+            }
+        });
+        self.request_gate_plot();
+    }
+
+    fn set_range_gate(self, endpoint: usize, value: f64) {
+        self.gate_editor.update(|editor| {
+            if let Some(editor) = editor {
+                let fallback = editor
+                    .response
+                    .as_ref()
+                    .map(|response| response.x_range)
+                    .unwrap_or([value, value]);
+                let mut range = editor
+                    .gate
+                    .all
+                    .iter()
+                    .find_map(|clause| match clause {
+                        GateClause::Range { range } if range.column == editor.x => {
+                            Some([range.min, range.max])
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(fallback);
+                range[endpoint] = value;
+                let column = editor.x.clone();
+                editor.gate.all.retain(|clause| {
+                    !matches!(clause, GateClause::Range { range } if range.column == column)
+                });
+                editor.gate.all.push(GateClause::Range {
+                    range: RangeGate {
+                        column,
+                        min: range[0].min(range[1]),
+                        max: range[0].max(range[1]),
+                    },
+                });
+            }
+        });
+        self.schedule_gate_plot();
+    }
+
+    fn set_polygon_gate(self, vertices: Vec<[f64; 2]>) {
+        self.gate_editor.update(|editor| {
+            if let Some(editor) = editor {
+                if let Some(y) = editor.y.clone() {
+                    let x = editor.x.clone();
+                    editor.gate.all.retain(|clause| {
+                        !matches!(clause, GateClause::Polygon { polygon } if polygon.x == x && polygon.y == y)
+                    });
+                    editor.gate.all.push(GateClause::Polygon {
+                        polygon: PolygonGate { x, y, vertices },
+                    });
+                }
+            }
+        });
+        self.schedule_gate_plot();
+    }
+
+    fn remove_gate_clause(self, index: usize) {
+        self.gate_editor.update(|editor| {
+            if let Some(editor) = editor {
+                if index < editor.gate.all.len() {
+                    editor.gate.all.remove(index);
+                }
+            }
+        });
+        self.schedule_gate_plot();
+    }
+
+    fn centre_object(self, centroid: [f64; 3]) {
+        self.set_focus(centroid);
+        if self.uses_xy_tile_cache() {
+            self.tile_generation
+                .update(|value| *value = value.wrapping_add(1));
+        }
+    }
+
+    fn select_and_centre_object(self, name: String, id: u64, centroid: [f64; 3]) {
+        self.centre_object(centroid);
+        self.inspect_object_id(name, id);
+    }
+
+    fn inspect_object_id(self, name: String, id: u64) {
+        let Some(dataset) = self.dataset.get_untracked() else {
+            return;
+        };
+        let url = object_item_url(&self.origin.get_untracked(), &dataset, &name, id);
+        spawn_local(async move {
+            match get_json::<serde_json::Value>(&url).await {
+                Ok(item) => self.object_layers.update(|layers| {
+                    if let Some(layer) = layers.iter_mut().find(|layer| layer.summary.name == name)
+                    {
+                        layer.selected = Some(item);
+                    }
+                }),
+                Err(message) => self.fail(format!("object inspection: {message}")),
             }
         });
     }
 
     fn load_objects(self, bounds: [f64; 6]) {
-        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
-        else {
+        self.last_object_bounds.set_value(Some(bounds));
+        for name in self
+            .object_layers
+            .get_untracked()
+            .into_iter()
+            .filter(|layer| layer.visible)
+            .map(|layer| layer.summary.name)
+        {
+            self.load_object_layer(name, bounds, 140);
+        }
+    }
+
+    fn reload_object_layer(self, name: String) {
+        if let Some(bounds) = self.last_object_bounds.get_value() {
+            self.load_object_layer(name, bounds, 0);
+        }
+    }
+
+    fn load_object_layer(self, name: String, bounds: [f64; 6], delay_ms: u32) {
+        let (Some(dataset), origin, Some(layer)) = (
+            self.dataset.get_untracked(),
+            self.origin.get_untracked(),
+            self.object_layers
+                .get_untracked()
+                .into_iter()
+                .find(|layer| layer.visible && layer.summary.name == name),
+        ) else {
             return;
         };
-        let generation = self.object_query_generation.get_value().wrapping_add(1);
-        self.object_query_generation.set_value(generation);
-        let layers = self.object_layers.get_untracked();
-        for layer in layers.into_iter().filter(|v| v.visible) {
-            let name = layer.summary.name.clone();
-            let url = objects_url(&origin, &dataset, &name, bounds);
-            spawn_local(async move {
-                gloo_timers::future::TimeoutFuture::new(140).await;
-                if self.object_query_generation.get_value() != generation {
-                    return;
-                }
-                match get_json::<ObjectQueryResult>(&url).await {
-                    Ok(result) if self.object_query_generation.get_value() == generation => {
-                        self.object_layers.update(|layers| {
-                            if let Some(layer) = layers.iter_mut().find(|v| v.summary.name == name)
-                            {
-                                layer.points = result.points;
-                                layer.total_in_view = result.total;
-                                layer.too_dense = result.too_dense;
-                            }
-                        })
-                    }
-                    Ok(_) => {}
-                    Err(message) if self.object_query_generation.get_value() == generation => {
-                        self.fail(format!("objects {name}: {message}"))
-                    }
-                    Err(_) => {}
-                }
+        let generation = self
+            .object_query_generations
+            .try_update_value(|generations| {
+                let generation = generations.entry(name.clone()).or_default();
+                *generation = generation.wrapping_add(1);
+                *generation
             });
-        }
+        let gate = (layer.display_mode == ObjectDisplayMode::Gated)
+            .then(|| self.gate_editor.get_untracked())
+            .flatten()
+            .filter(|editor| editor.object_name == name)
+            .map(|editor| editor.gate);
+        let url = objects_url(
+            &origin,
+            &dataset,
+            &name,
+            bounds,
+            layer.display_mode == ObjectDisplayMode::Toggled,
+            gate.as_ref(),
+        );
+        spawn_local(async move {
+            if delay_ms > 0 {
+                gloo_timers::future::TimeoutFuture::new(delay_ms).await;
+            }
+            let current = || {
+                self.object_query_generations
+                    .get_value()
+                    .get(&name)
+                    .copied()
+                    == generation
+            };
+            if !current() {
+                return;
+            }
+            match get_json::<ObjectQueryResult>(&url).await {
+                Ok(result) if current() => self.object_layers.update(|layers| {
+                    if let Some(layer) = layers.iter_mut().find(|v| v.summary.name == name) {
+                        layer.points = result.points;
+                        layer.total_in_view = result.total;
+                        layer.too_dense = result.too_dense;
+                    }
+                }),
+                Ok(_) => {}
+                Err(message) if current() => self.fail(format!("objects {name}: {message}")),
+                Err(_) => {}
+            }
+        });
     }
 
     fn inspect_features(self, x: u32, y: u32, z: u32, world_per_screen: f64) {
@@ -837,6 +1799,142 @@ impl Session {
         }
     }
 
+    fn inspect_hovered_labels(self, x: u32, y: u32, z: u32) {
+        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
+        else {
+            return;
+        };
+        let names = self
+            .label_layers
+            .get_untracked()
+            .into_iter()
+            .filter(|layer| layer.visible)
+            .map(|layer| layer.summary.name)
+            .collect::<Vec<_>>();
+        let generation = self.label_hover_generation.get_value().wrapping_add(1);
+        self.label_hover_generation.set_value(generation);
+        spawn_local(async move {
+            gloo_timers::future::TimeoutFuture::new(60).await;
+            if self.label_hover_generation.get_value() != generation {
+                return;
+            }
+            self.hovered_labels.set(Vec::new());
+            for name in names {
+                let url = label_value_url(&origin, &dataset, &name, x, y, z);
+                spawn_local(async move {
+                    let Ok(value) = get_json::<LabelInspection>(&url).await else {
+                        return;
+                    };
+                    if self.label_hover_generation.get_value() != generation {
+                        return;
+                    }
+                    self.hovered_labels.update(|labels| {
+                        labels.retain(|(layer, _)| layer != &name);
+                        if value.id != 0 {
+                            labels.push((name, value));
+                            labels.sort_by(|a, b| a.0.cmp(&b.0));
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    fn open_label_context(self, x: u32, y: u32, z: u32, client: [i32; 2]) {
+        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
+        else {
+            return;
+        };
+        let segmentations = self.segmentations.get_untracked();
+        for label in self
+            .label_layers
+            .get_untracked()
+            .into_iter()
+            .filter(|layer| layer.visible)
+        {
+            let Some(result) = segmentations
+                .iter()
+                .find(|result| result.label.as_deref() == Some(&label.summary.name))
+            else {
+                continue;
+            };
+            let objects = result.objects.clone();
+            let label_name = label.summary.name.clone();
+            let value_url = label_value_url(&origin, &dataset, &label.summary.name, x, y, z);
+            let item_origin = origin.clone();
+            let item_dataset = dataset.clone();
+            spawn_local(async move {
+                let Ok(label) = get_json::<LabelInspection>(&value_url).await else {
+                    return;
+                };
+                if label.id == 0 {
+                    return;
+                }
+                let Some(objects) = objects else {
+                    let status_url =
+                        label_review_item_url(&item_origin, &item_dataset, &label_name, label.id);
+                    let toggled = get_json::<serde_json::Value>(&status_url)
+                        .await
+                        .ok()
+                        .and_then(|value| value.get("toggled").and_then(|value| value.as_bool()))
+                        .unwrap_or(true);
+                    self.object_context_menu.set(Some(ObjectContextMenu {
+                        client,
+                        object_name: label_name,
+                        id: label.id,
+                        toggled,
+                        centroid: [x as f64, y as f64, z as f64],
+                        label_only: true,
+                    }));
+                    return;
+                };
+                let url = object_item_url(&item_origin, &item_dataset, &objects, label.id);
+                match get_json::<serde_json::Value>(&url).await {
+                    Ok(item) => {
+                        let centroid = [
+                            item.get("x")
+                                .and_then(|value| value.as_f64())
+                                .unwrap_or(x as f64),
+                            item.get("y")
+                                .and_then(|value| value.as_f64())
+                                .unwrap_or(y as f64),
+                            item.get("z")
+                                .and_then(|value| value.as_f64())
+                                .unwrap_or(z as f64),
+                        ];
+                        let toggled = item
+                            .get("toggled")
+                            .and_then(|value| value.as_bool())
+                            .unwrap_or(true);
+                        self.object_context_menu.set(Some(ObjectContextMenu {
+                            client,
+                            object_name: objects.clone(),
+                            id: label.id,
+                            toggled,
+                            centroid,
+                            label_only: false,
+                        }));
+                        self.object_layers.update(|layers| {
+                            if let Some(layer) = layers
+                                .iter_mut()
+                                .find(|layer| layer.summary.name == objects)
+                            {
+                                layer.selected = Some(item);
+                            }
+                        });
+                    }
+                    Err(message) => self.fail(format!("label object inspection: {message}")),
+                }
+            });
+        }
+    }
+
+    fn clear_hovered_labels(self) {
+        self.label_hover_generation
+            .update_value(|generation| *generation = generation.wrapping_add(1));
+        self.hovered_labels.set(Vec::new());
+    }
+
     fn count_regions(self, label: String, objects: String) {
         let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
         else {
@@ -856,9 +1954,17 @@ impl Session {
             return;
         };
         let url = annotation_layers_url(&self.origin.get_untracked(), &dataset);
+        let annotation_dataset = dataset.clone();
+        self.annotation_loading.set(true);
+        self.annotation_loading_count.set(None);
+        self.update_busy();
         spawn_local(async move {
             match get_json::<Vec<AnnotationLayer>>(&url).await {
                 Ok(layers) => {
+                    if self.dataset.get_untracked().as_ref() != Some(&annotation_dataset) {
+                        return;
+                    }
+                    let annotation_count = layers.iter().map(|layer| layer.annotations.len()).sum();
                     let has_annotations = layers
                         .iter()
                         .any(|layer| layer.visible && !layer.annotations.is_empty());
@@ -869,6 +1975,7 @@ impl Session {
                             .or_else(|| layers.first().map(|layer| layer.id)),
                     );
                     self.annotation_layers.set(layers);
+                    self.annotation_loading_count.set(Some(annotation_count));
                     if has_annotations
                         && self
                             .voxel_shape
@@ -877,8 +1984,24 @@ impl Session {
                     {
                         self.request_volume();
                     }
+                    request_animation_frame(move || {
+                        request_animation_frame(move || {
+                            if self.dataset.get_untracked().as_ref() == Some(&annotation_dataset) {
+                                self.annotation_loading.set(false);
+                                self.annotation_loading_count.set(None);
+                                self.update_busy();
+                            }
+                        })
+                    });
                 }
-                Err(message) => self.fail(message),
+                Err(message) => {
+                    if self.dataset.get_untracked().as_ref() == Some(&annotation_dataset) {
+                        self.annotation_loading.set(false);
+                        self.annotation_loading_count.set(None);
+                        self.update_busy();
+                        self.fail(message);
+                    }
+                }
             }
         });
         let tables_url = annotation_roi_tables_url(&self.origin.get_untracked(), &dataset);
@@ -1040,6 +2163,16 @@ impl Session {
         ) else {
             return;
         };
+        if self
+            .voxel_shape
+            .get_untracked()
+            .is_some_and(|shape| shape[2] == 1)
+            && self.pane_preset.get_untracked() != PanePreset::TwoDProfile
+        {
+            self.previous_preset
+                .set_value(Some(self.pane_preset.get_untracked()));
+            self.set_pane_preset(PanePreset::TwoDProfile);
+        }
         let channels = layer
             .channels
             .iter()
@@ -1049,6 +2182,7 @@ impl Session {
         if channels.is_empty() {
             self.line_profile.set(Some(LineProfileView {
                 line,
+                level,
                 response: None,
                 loading: false,
                 error: Some("No enabled image channels to sample".into()),
@@ -1059,6 +2193,7 @@ impl Session {
         self.profile_generation.set_value(generation);
         self.line_profile.set(Some(LineProfileView {
             line,
+            level,
             response: None,
             loading: true,
             error: None,
@@ -1086,6 +2221,25 @@ impl Session {
                 }
             });
         });
+    }
+
+    fn close_line_profile(self) {
+        self.line_profile.set(None);
+        self.annotation_draft.set(Vec::new());
+        if self.pane_preset.get_untracked() == PanePreset::TwoDProfile {
+            self.set_pane_preset(
+                self.previous_preset
+                    .get_value()
+                    .unwrap_or(PanePreset::TwoDReview),
+            );
+            self.previous_preset.set_value(None);
+        }
+    }
+
+    fn refresh_line_profile(self) {
+        if let Some(profile) = self.line_profile.get_untracked() {
+            self.request_line_profile(profile.line, profile.level);
+        }
     }
 
     fn create_annotation_layer(self, name: String) {
@@ -1481,7 +2635,7 @@ impl Session {
         self.tile_generation
             .update(|generation| *generation = generation.wrapping_add(1));
         self.chunk_cache.set_value(None);
-        self.line_profile.set(None);
+        self.close_line_profile();
         self.profile_generation
             .update_value(|generation| *generation = generation.wrapping_add(1));
         self.queue_settings();
@@ -1532,6 +2686,7 @@ impl Session {
                 self.ortho_dirty.set_value(false);
                 self.request_orthogonal();
                 self.request_volume();
+                self.refresh_line_profile();
             }
         });
     }
@@ -2009,8 +3164,10 @@ impl Session {
                         capture.focus_xyz = crosshair_xyz.map(|value| value as f64 + 0.5);
                         capture.zooms = [1.0; 3];
                         if voxel_shape_xyz[2] == 1 {
+                            self.pane_preset.set(PanePreset::TwoDReview);
                             self.set_view_mode(ViewMode::Xy);
                         } else {
+                            self.pane_preset.set(PanePreset::VolumeReview);
                             self.request_volume();
                         }
                         // Keep the provisional grid hidden until its final pane visibility and
@@ -2148,6 +3305,20 @@ impl Session {
     pub fn set_view_mode(self, mode: ViewMode) {
         self.notice.set(None);
         self.view_mode.set(mode);
+        if self.gate_editor.get_untracked().is_none()
+            && self.pane_preset.get_untracked() != PanePreset::TwoDProfile
+        {
+            if mode == ViewMode::Grid {
+                self.pane_preset.set(PanePreset::VolumeReview);
+            } else if mode == ViewMode::Xy
+                && self
+                    .voxel_shape
+                    .get_untracked()
+                    .is_some_and(|shape| shape[2] == 1)
+            {
+                self.pane_preset.set(PanePreset::TwoDReview);
+            }
+        }
         // The mode's classes and hidden panes must reach browser layout before anything reads
         // clientWidth/clientHeight for the replacement geometry.
         request_animation_frame(move || {
@@ -2155,6 +3326,45 @@ impl Session {
             self.request_orthogonal();
             self.request_volume();
         });
+    }
+
+    fn relayout(self) {
+        request_animation_frame(move || {
+            self.layout_tick.update(|tick| *tick += 1);
+            self.request_orthogonal();
+            self.request_volume();
+        });
+    }
+
+    fn pane_layout(self) -> PaneLayout {
+        let preset = self.pane_preset.get();
+        if matches!(preset, PanePreset::TwoDGate | PanePreset::TwoDProfile)
+            || self.view_mode.get() == ViewMode::Grid
+        {
+            return preset.layout(self.analysis_split_ratio.get(), self.grid_split_ratio.get());
+        }
+        let content = match self.view_mode.get() {
+            ViewMode::Grid => unreachable!(),
+            ViewMode::Xy => PaneContent::Slice(Plane::Xy),
+            ViewMode::Xz => PaneContent::Slice(Plane::Xz),
+            ViewMode::Yz => PaneContent::Slice(Plane::Yz),
+            ViewMode::Volume => PaneContent::Volume3D,
+        };
+        PaneLayout::Leaf {
+            id: PaneId(0),
+            content,
+        }
+    }
+
+    fn set_pane_preset(self, preset: PanePreset) {
+        self.pane_preset.set(preset);
+        match preset {
+            PanePreset::VolumeReview | PanePreset::VolumeGate => self.view_mode.set(ViewMode::Grid),
+            PanePreset::TwoDReview | PanePreset::TwoDGate | PanePreset::TwoDProfile => {
+                self.view_mode.set(ViewMode::Xy)
+            }
+        }
+        self.relayout();
     }
 
     /// One channel edit: shown at once, sent latest-only, then both frames follow.
@@ -2403,6 +3613,24 @@ fn projected_annotations_from_words(
 
 // ---- HTTP -------------------------------------------------------------------------------
 
+fn download_bytes(bytes: &[u8], filename: &str) -> Result<(), String> {
+    let array = js_sys::Uint8Array::from(bytes);
+    let parts = js_sys::Array::new();
+    parts.push(&array);
+    let blob = web_sys::Blob::new_with_u8_array_sequence(&parts).map_err(js_error)?;
+    let url = web_sys::Url::create_object_url_with_blob(&blob).map_err(js_error)?;
+    let document = window().document().ok_or("browser has no document")?;
+    let anchor = document
+        .create_element("a")
+        .map_err(js_error)?
+        .dyn_into::<web_sys::HtmlAnchorElement>()
+        .map_err(|_| "could not create a download link".to_owned())?;
+    anchor.set_href(&url);
+    anchor.set_download(filename);
+    anchor.click();
+    web_sys::Url::revoke_object_url(&url).map_err(js_error)
+}
+
 async fn post_bytes<B: serde::Serialize>(url: &str, body: &B) -> Result<Vec<u8>, String> {
     let request = gloo_net::http::Request::post(url)
         .json(body)
@@ -2466,6 +3694,32 @@ async fn post_json<T: serde::de::DeserializeOwned, B: serde::Serialize>(
         .map_err(|error| format!("POST {url}: {error}"))
 }
 
+async fn post_json_abortable<T: serde::de::DeserializeOwned, B: serde::Serialize>(
+    url: &str,
+    body: &B,
+    signal: &web_sys::AbortSignal,
+) -> Result<T, String> {
+    let request = gloo_net::http::Request::post(url)
+        .abort_signal(Some(signal))
+        .json(body)
+        .map_err(|error| format!("POST {url}: {error}"))?;
+    let response = request
+        .send()
+        .await
+        .map_err(|error| format!("POST {url}: {error}"))?;
+    if !response.ok() {
+        return Err(format!(
+            "POST {url}: {} {}",
+            response.status(),
+            response.text().await.unwrap_or_default()
+        ));
+    }
+    response
+        .json::<T>()
+        .await
+        .map_err(|error| format!("POST {url}: {error}"))
+}
+
 async fn put_json<T: serde::de::DeserializeOwned, B: serde::Serialize>(
     url: &str,
     body: &B,
@@ -2488,6 +3742,30 @@ async fn put_json<T: serde::de::DeserializeOwned, B: serde::Serialize>(
         .json::<T>()
         .await
         .map_err(|error| format!("PUT {url}: {error}"))
+}
+
+async fn patch_json<T: serde::de::DeserializeOwned, B: serde::Serialize>(
+    url: &str,
+    body: &B,
+) -> Result<T, String> {
+    let request = gloo_net::http::Request::patch(url)
+        .json(body)
+        .map_err(|error| format!("PATCH {url}: {error}"))?;
+    let response = request
+        .send()
+        .await
+        .map_err(|error| format!("PATCH {url}: {error}"))?;
+    if !response.ok() {
+        return Err(format!(
+            "PATCH {url}: {} {}",
+            response.status(),
+            response.text().await.unwrap_or_default()
+        ));
+    }
+    response
+        .json::<T>()
+        .await
+        .map_err(|error| format!("PATCH {url}: {error}"))
 }
 
 async fn put_geojson(url: &str, text: String) -> Result<AnnotationLayer, String> {
@@ -2573,6 +3851,15 @@ pub fn App() -> impl IntoView {
     let session = Session::new();
     provide_context(session);
     session.connect();
+    spawn_local(async move {
+        loop {
+            gloo_timers::future::TimeoutFuture::new(3_000).await;
+            if session.dataset.get_untracked().is_some() {
+                session.refresh_object_reviews();
+                session.refresh_label_reviews();
+            }
+        }
+    });
     window_event_listener(leptos::ev::resize, move |_| {
         session.layout_tick.update(|tick| *tick += 1);
         if session.dataset.get_untracked().is_some() {
@@ -2594,7 +3881,11 @@ pub fn App() -> impl IntoView {
             session.undo_annotations();
         } else if ev.key() == "Escape" {
             session.annotation_draft.set(Vec::new());
+            session.gate_polygon_draft.set(Vec::new());
             session.annotation_tool.set(AnnotationTool::Pan);
+        } else if ev.key() == "Enter" && session.gate_polygon_draft.get_untracked().len() >= 3 {
+            session.set_polygon_gate(session.gate_polygon_draft.get_untracked());
+            session.gate_polygon_draft.set(Vec::new());
         } else if ev.key() == "Enter"
             && matches!(
                 session.annotation_tool.get_untracked(),
@@ -2624,17 +3915,26 @@ pub fn App() -> impl IntoView {
     view! {
         <div class="workspace">
             <nav class="workspace-tabs">
-                <span class="brand" title="Rusty OmeZarr Tiles">"ROZT"</span>
-                <Show when=move || session.dataset.get().is_some()>
-                    <span class="tab">
-                        {move || session.dataset.get().unwrap_or_default()}
-                        <button class="tab-close" title="Close dataset" on:click=move |_| { session.close(); }>"✕"</button>
-                    </span>
-                </Show>
+                <button class="brand" title="Show datasets" on:click=move |_| session.show_browser.set(true)>"ROZT"</button>
+                <For
+                    each=move || session.open_datasets.get()
+                    key=|name| name.clone()
+                    children=move |name| {
+                        let open_name = name.clone();
+                        let close_name = name.clone();
+                        let active_name = name.clone();
+                        view! {
+                            <span class="tab" class:active=move || session.dataset.get().as_ref() == Some(&active_name) && !session.show_browser.get() on:click=move |_| session.open(open_name.clone())>
+                                {name}
+                                <button class="tab-close" title="Close dataset" on:click=move |ev| { ev.stop_propagation(); session.close_tab(close_name.clone()); }>"✕"</button>
+                            </span>
+                        }
+                    }
+                />
                 <span class="spacer"></span>
                 <span class="origin">{move || session.origin.get()}</span>
             </nav>
-            <Show when=move || session.dataset.get().is_some() fallback=move || view! { <FrontPage/> }>
+            <Show when=move || session.dataset.get().is_some() && !session.show_browser.get() fallback=move || view! { <FrontPage/> }>
                 <div class="app-container" class:probing=move || !session.dataset_layout_ready.get()>
                     <ViewerShell/>
                     <button
@@ -2664,6 +3964,7 @@ pub fn App() -> impl IntoView {
 #[component]
 fn FrontPage() -> impl IntoView {
     let session = expect_context::<Session>();
+    let expanded = RwSignal::new(HashSet::<String>::new());
     view! {
         <div class="front-page">
             <div class="front-browser">
@@ -2671,24 +3972,34 @@ fn FrontPage() -> impl IntoView {
                 <div class="subtitle">"Rusty OmeZarr Tiles — volume images rendered on the server or in this browser."</div>
                 <div class="browser-list">
                     {move || {
-                        let datasets = session.datasets.get();
-                        if datasets.is_empty() {
+                        let entries = session.dataset_entries.get();
+                        if entries.is_empty() {
                             view! { <div class="hint">"No datasets listed. Configure the server with --dataset name=path, or point this page at another server below."</div> }.into_any()
                         } else {
-                            datasets.into_iter().map(|name| {
-                                let open_name = name.clone();
-                                view! {
-                                    <button class="browser-row" on:click=move |_| session.open(open_name.clone())>
-                                        <span class="icon">"▣"</span>
+                            dataset_browser_rows(entries, &expanded.get()).into_iter().map(|row| match row {
+                                DatasetBrowserRow::Folder { name, key, depth, open } => view! {
+                                    <button class="browser-folder" style=format!("--tree-indent:{}px", depth * 14) on:click=move |_| expanded.update(|folders| { if !folders.remove(&key) { folders.insert(key.clone()); } })>
+                                        <span class="icon">{if open { "▾" } else { "▸" }}</span>
                                         <span class="name">{name}</span>
-                                        <span class="kind">"OME-Zarr"</span>
                                     </button>
+                                }.into_any(),
+                                DatasetBrowserRow::Dataset { entry, depth } => {
+                                    let open_name = entry.name.clone();
+                                    let label = entry.path.last().cloned().unwrap_or_else(|| entry.name.clone());
+                                    view! {
+                                        <button class="browser-row" style=format!("--tree-indent:{}px", depth * 14) title=entry.path.join("/") on:click=move |_| session.open(open_name.clone())>
+                                            <span class="icon">"▣"</span>
+                                            <span class="name">{label}</span>
+                                            <span class="kind">"OME-Zarr"</span>
+                                        </button>
+                                    }.into_any()
                                 }
                             }).collect_view().into_any()
                         }
                     }}
                 </div>
                 <div class="connect">
+                    <button class="accent-button" on:click=move |_| session.connect()>"Connect"</button>
                     <input
                         type="url"
                         placeholder="server URL (empty = this page's origin)"
@@ -2696,7 +4007,7 @@ fn FrontPage() -> impl IntoView {
                         on:input=move |ev| session.origin_entry.set(event_target_value(&ev))
                         on:keydown=move |ev: web_sys::KeyboardEvent| if ev.key() == "Enter" { session.connect() }
                     />
-                    <button class="accent-button" on:click=move |_| session.connect()>"Connect"</button>
+                    <button class="plain-button" title="Scan configured directories again" on:click=move |_| session.rescan_datasets()>"Rescan"</button>
                 </div>
                 <div class="hint">{move || session.status.get()}</div>
                 <Show when=move || session.error.get().is_some()>
@@ -2704,6 +4015,138 @@ fn FrontPage() -> impl IntoView {
                 </Show>
             </div>
         </div>
+    }
+}
+
+enum DatasetBrowserRow {
+    Folder {
+        name: String,
+        key: String,
+        depth: usize,
+        open: bool,
+    },
+    Dataset {
+        entry: DatasetListEntry,
+        depth: usize,
+    },
+}
+
+fn dataset_browser_rows(
+    mut entries: Vec<DatasetListEntry>,
+    expanded: &HashSet<String>,
+) -> Vec<DatasetBrowserRow> {
+    entries.sort_by(|left, right| left.path.cmp(&right.path).then(left.name.cmp(&right.name)));
+    let mut rows = Vec::new();
+    let mut emitted = HashSet::new();
+    for entry in entries {
+        let folders = entry.path[..entry.path.len().saturating_sub(1)].to_vec();
+        let mut visible = true;
+        for (depth, name) in folders.iter().enumerate() {
+            let key = folders[..=depth].join("/");
+            let open = expanded.contains(&key);
+            if visible && emitted.insert(key.clone()) {
+                rows.push(DatasetBrowserRow::Folder {
+                    name: name.clone(),
+                    key,
+                    depth,
+                    open,
+                });
+            }
+            visible &= open;
+        }
+        if visible {
+            rows.push(DatasetBrowserRow::Dataset {
+                depth: folders.len(),
+                entry,
+            });
+        }
+    }
+    rows
+}
+
+#[component]
+fn PaneSplitDivider(axis: SplitAxis, id: PaneSplitId) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let dragging = StoredValue::new(false);
+    let update = move |ev: &web_sys::PointerEvent| {
+        if !dragging.get_value() {
+            return;
+        }
+        let Some(parent) = ev
+            .current_target()
+            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+            .and_then(|element| element.parent_element())
+        else {
+            return;
+        };
+        let rect = parent.get_bounding_client_rect();
+        let ratio = match axis {
+            SplitAxis::Horizontal => (ev.client_x() as f64 - rect.left()) / rect.width().max(1.0),
+            SplitAxis::Vertical => (ev.client_y() as f64 - rect.top()) / rect.height().max(1.0),
+        }
+        .clamp(0.2, 0.8);
+        match id {
+            PaneSplitId::Analysis => session.analysis_split_ratio.set(ratio),
+            PaneSplitId::GridX => session.grid_split_ratio.update(|ratios| ratios[0] = ratio),
+            PaneSplitId::GridY => session.grid_split_ratio.update(|ratios| ratios[1] = ratio),
+        }
+    };
+    let persist = move || {
+        let Ok(Some(storage)) = window().local_storage() else {
+            return;
+        };
+        match id {
+            PaneSplitId::Analysis => {
+                let _ = storage.set_item(
+                    "rozt.analysisSplitRatio",
+                    &session.analysis_split_ratio.get_untracked().to_string(),
+                );
+            }
+            PaneSplitId::GridX | PaneSplitId::GridY => {
+                let ratios = session.grid_split_ratio.get_untracked();
+                let _ = storage.set_item("rozt.gridSplitX", &ratios[0].to_string());
+                let _ = storage.set_item("rozt.gridSplitY", &ratios[1].to_string());
+            }
+        }
+    };
+    view! {
+        <div class="pane-split-divider" class:vertical=axis==SplitAxis::Vertical
+            on:pointerdown=move |ev| { dragging.set_value(true); if let Some(target)=ev.current_target().and_then(|target|target.dyn_into::<web_sys::Element>().ok()){let _=target.set_pointer_capture(ev.pointer_id());} }
+            on:pointermove=move |ev|update(&ev)
+            on:pointerup=move |_|{dragging.set_value(false);persist();session.relayout()}
+            on:pointercancel=move |_|dragging.set_value(false)></div>
+    }
+}
+
+fn pane_layout_view(layout: PaneLayout) -> AnyView {
+    match layout {
+        PaneLayout::Leaf { id, content } => {
+            let content = match content {
+                PaneContent::Slice(plane) => view! { <OrthoPane plane=plane/> }.into_any(),
+                PaneContent::Volume3D => view! { <VolumePane/> }.into_any(),
+                PaneContent::GateEditor => view! { <GatePanel/> }.into_any(),
+                PaneContent::LineProfile => view! { <LineProfilePanel/> }.into_any(),
+                PaneContent::Empty => view! { <section class="pane"><div class="pane-empty">"Empty pane"</div></section> }.into_any(),
+            };
+            view! { <div class="pane-leaf" data-pane-id=id.0>{content}</div> }.into_any()
+        }
+        PaneLayout::Split {
+            id,
+            axis,
+            ratio,
+            first,
+            second,
+        } => {
+            let first = pane_layout_view(*first);
+            let second = pane_layout_view(*second);
+            view! {
+                <div class="pane-split" class:vertical=axis==SplitAxis::Vertical style=format!("--split-ratio:{}%",ratio*100.0)>
+                    <div class="pane-split-child first">{first}</div>
+                    <div class="pane-split-child second">{second}</div>
+                    <PaneSplitDivider axis=axis id=id/>
+                </div>
+            }.into_any()
+        }
     }
 }
 
@@ -2725,10 +4168,23 @@ fn ViewerShell() -> impl IntoView {
         <div class="viewer-shell">
             <div
                 class="viewer-area"
-                class:grid=move || session.view_mode.get() == ViewMode::Grid
-                class:single=move || session.view_mode.get() != ViewMode::Grid
             >
                 <div class="toolbar">
+                    <div class="tool-group">
+                        <select aria-label="Pane layout" title="Pane layout" on:change=move|ev|match event_target_value(&ev).as_str(){
+                            "volume"=>session.set_pane_preset(PanePreset::VolumeReview),
+                            "volume-gate"=>session.set_pane_preset(PanePreset::VolumeGate),
+                            "2d-gate"=>session.set_pane_preset(PanePreset::TwoDGate),
+                            "2d-profile"=>session.set_pane_preset(PanePreset::TwoDProfile),
+                            _=>session.set_pane_preset(PanePreset::TwoDReview),
+                        }>
+                            <Show when=move||!is_2d()><option value="volume" prop:selected=move||session.pane_preset.get()==PanePreset::VolumeReview>"Volume review"</option></Show>
+                            <Show when=move||!is_2d()&&session.gate_editor.get().is_some()><option value="volume-gate" prop:selected=move||session.pane_preset.get()==PanePreset::VolumeGate>"Volume + gate"</option></Show>
+                            <option value="2d" prop:selected=move||session.pane_preset.get()==PanePreset::TwoDReview>"2D review"</option>
+                            <Show when=move||session.gate_editor.get().is_some()><option value="2d-gate" prop:selected=move||session.pane_preset.get()==PanePreset::TwoDGate>"2D + gate"</option></Show>
+                            <Show when=move||session.line_profile.get().is_some()><option value="2d-profile" prop:selected=move||session.pane_preset.get()==PanePreset::TwoDProfile>"2D + profile"</option></Show>
+                        </select>
+                    </div>
                     <div class="tool-group">
                         {mode_button(ViewMode::Xy, "XY")}
                         <Show when=move || !is_2d()>
@@ -2762,16 +4218,25 @@ fn ViewerShell() -> impl IntoView {
                             on:click=move |_| session.undo_annotations()>"↶"</button>
                     </div>
                 </div>
-                <OrthoPane plane=Plane::Xy/>
-                <OrthoPane plane=Plane::Xz/>
-                <OrthoPane plane=Plane::Yz/>
-                <VolumePane/>
+                <div class="pane-layout">{move||pane_layout_view(session.pane_layout())}</div>
+                <ObjectContextMenuView/>
             </div>
             <AxisSliders/>
-            <LineProfilePanel/>
+            <Show when=move || session.pane_preset.get() != PanePreset::TwoDProfile>
+                <LineProfilePanel/>
+            </Show>
+            <Show when=move||session.review_undo_toast.get().is_some()>
+                {move||session.review_undo_toast.get().map(|(name,id)|{let restore_name=name.clone();view!{<div class="undo-toast"><span>{format!("Deleted {name} ID {id}")}</span><button on:click=move|_|session.mutate_object_review(restore_name.clone(),vec![id],ReviewOperation::Restore)>"Undo"</button><button aria-label="Dismiss" on:click=move|_|session.review_undo_toast.set(None)>"×"</button></div>}})}
+            </Show>
             <div class="status-bar">
                 <span class:busy=move || session.busy.get()>{move || if session.busy.get() { "●" } else { "○" }}</span>
                 <span>{move || session.status.get()}</span>
+                <Show when=move || session.feature_loading.get()>
+                    <span class="readout busy">"Loading labels and detections…"</span>
+                </Show>
+                <Show when=move || session.annotation_loading.get()>
+                    <span class="readout busy">{move || session.annotation_loading_count.get().map(|count| format!("Drawing {count} annotations…")).unwrap_or_else(|| "Loading annotations…".into())}</span>
+                </Show>
                 <span class="readout">{move || {
                     let c = session.crosshair.get();
                     match session.voxel_shape.get() {
@@ -2779,6 +4244,12 @@ fn ViewerShell() -> impl IntoView {
                         None => String::new(),
                     }
                 }}</span>
+                <Show when=move || !session.hovered_labels.get().is_empty()>
+                    <span class="readout">{move || session.hovered_labels.get().into_iter().map(|(layer, value)| {
+                        let region = value.acronym.or(value.name).map(|name| format!(" {name}")).unwrap_or_default();
+                        format!("{layer}{region} · ID {}", value.id)
+                    }).collect::<Vec<_>>().join(" | ")}</span>
+                </Show>
                 <Show when=move || !is_2d()>
                     <span class="readout">{move || format!("3D zoom {:.2}", session.camera.get().zoom)}</span>
                 </Show>
@@ -2791,6 +4262,97 @@ fn ViewerShell() -> impl IntoView {
             </div>
         </div>
     }
+}
+
+#[allow(dead_code)]
+#[component]
+fn AnalysisDivider() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let dragging = StoredValue::new(false);
+    let update = move |ev: &web_sys::PointerEvent| {
+        if !dragging.get_value() {
+            return;
+        }
+        let Some(element) = ev
+            .current_target()
+            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+        else {
+            return;
+        };
+        let Some(parent) = element.parent_element() else {
+            return;
+        };
+        let rect = parent.get_bounding_client_rect();
+        let ratio = if session.pane_preset.get_untracked() == PanePreset::TwoDProfile {
+            (ev.client_y() as f64 - rect.top()) / rect.height().max(1.0)
+        } else {
+            (ev.client_x() as f64 - rect.left()) / rect.width().max(1.0)
+        };
+        session.analysis_split_ratio.set(ratio.clamp(0.2, 0.8));
+    };
+    view! {
+        <div class="analysis-divider"
+            class:horizontal=move||session.pane_preset.get()==PanePreset::TwoDProfile
+            style=move||format!("--divider-position:{}%",session.analysis_split_ratio.get()*100.0)
+            on:pointerdown=move |ev| { dragging.set_value(true); if let Some(target) = ev.current_target().and_then(|target| target.dyn_into::<web_sys::Element>().ok()) { let _ = target.set_pointer_capture(ev.pointer_id()); } }
+            on:pointermove=move |ev| update(&ev)
+            on:pointerup=move |_| { dragging.set_value(false); if let Ok(Some(storage)) = window().local_storage() { let _ = storage.set_item("rozt.analysisSplitRatio", &session.analysis_split_ratio.get_untracked().to_string()); } session.relayout(); }
+            on:pointercancel=move |_| dragging.set_value(false)></div>
+    }
+}
+
+#[allow(dead_code)]
+#[component]
+fn GridDivider(axis: usize) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let dragging = StoredValue::new(false);
+    let update = move |ev: &web_sys::PointerEvent| {
+        if !dragging.get_value() {
+            return;
+        }
+        let Some(element) = ev
+            .current_target()
+            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+        else {
+            return;
+        };
+        let Some(parent) = element.parent_element() else {
+            return;
+        };
+        let rect = parent.get_bounding_client_rect();
+        let ratio = if axis == 0 {
+            (ev.client_x() as f64 - rect.left()) / rect.width().max(1.0)
+        } else {
+            (ev.client_y() as f64 - rect.top()) / rect.height().max(1.0)
+        };
+        session
+            .grid_split_ratio
+            .update(|ratios| ratios[axis] = ratio.clamp(0.2, 0.8));
+    };
+    view! {
+        <div class="grid-divider" class:horizontal=axis==1
+            style=move||format!("--divider-position:{}%",session.grid_split_ratio.get()[axis]*100.0)
+            on:pointerdown=move |ev| { dragging.set_value(true); if let Some(target) = ev.current_target().and_then(|target| target.dyn_into::<web_sys::Element>().ok()) { let _ = target.set_pointer_capture(ev.pointer_id()); } }
+            on:pointermove=move |ev| update(&ev)
+            on:pointerup=move |_| { dragging.set_value(false); if let Ok(Some(storage)) = window().local_storage() { let ratios=session.grid_split_ratio.get_untracked(); let _=storage.set_item("rozt.gridSplitX",&ratios[0].to_string()); let _=storage.set_item("rozt.gridSplitY",&ratios[1].to_string()); } session.relayout(); }
+            on:pointercancel=move |_| dragging.set_value(false)></div>
+    }
+}
+
+#[component]
+fn ObjectContextMenuView() -> impl IntoView {
+    let session = expect_context::<Session>();
+    view! { <Show when=move||session.object_context_menu.get().is_some()>
+        {move||session.object_context_menu.get().map(|menu|{let toggle_name=menu.object_name.clone();let inspect_name=menu.object_name.clone();let delete_name=menu.object_name.clone();let centroid=menu.centroid;let toggle_label=menu.label_only;let delete_label=menu.label_only;view!{
+            <div class="object-context-menu" style:left=format!("{}px",menu.client[0]) style:top=format!("{}px",menu.client[1]) on:pointerleave=move|_|session.object_context_menu.set(None)>
+                <div class="context-title">{format!("{} · ID {}",menu.object_name,menu.id)}</div>
+                <button on:click=move|_|{let operation=if menu.toggled{ReviewOperation::Exclude}else{ReviewOperation::Include};if toggle_label {session.mutate_label_review(toggle_name.clone(),vec![menu.id],operation)} else {session.mutate_object_review(toggle_name.clone(),vec![menu.id],operation)};session.object_context_menu.set(None)}>{if menu.toggled{"Exclude"}else{"Include"}}</button>
+                <button on:click=move|_|{session.centre_object(centroid);session.object_context_menu.set(None)}>"Centre in views"</button>
+                <button disabled=menu.label_only on:click=move|_|{session.inspect_object_id(inspect_name.clone(),menu.id);session.object_context_menu.set(None)}>"Inspect measurements"</button>
+                <button class="danger" on:click=move|_|{if delete_label {session.mutate_label_review(delete_name.clone(),vec![menu.id],ReviewOperation::Delete)} else {session.mutate_object_review(delete_name.clone(),vec![menu.id],ReviewOperation::Delete)};session.object_context_menu.set(None)}>"Delete object"</button>
+            </div>
+        }})}
+    </Show> }
 }
 
 fn profile_polyline(
@@ -2876,7 +4438,11 @@ fn LineProfilePanel() -> impl IntoView {
                     view! { <div class="profile-empty">"Sampling…"</div> }.into_any()
                 } else if let Some(error) = profile.error {
                     view! { <div class="profile-error">{error}</div> }.into_any()
-                } else if let Some(response) = profile.response {
+                } else if let Some(mut response) = profile.response {
+                    let normalized = session.profile_normalize.get();
+                    if normalized {
+                        normalize_profile_channels(&mut response.channels);
+                    }
                     let mut y_min = f32::INFINITY;
                     let mut y_max = f32::NEG_INFINITY;
                     for channel in &response.channels {
@@ -2931,10 +4497,15 @@ fn LineProfilePanel() -> impl IntoView {
                                 <h3>"Line profile"</h3>
                                 <div class="profile-channels">{legend}</div>
                             </div>
-                            <button title="Close profile" on:click=move |_| {
-                                session.line_profile.set(None);
-                                session.annotation_draft.set(Vec::new());
-                            }>"×"</button>
+                            <div class="profile-actions">
+                                <button class="profile-normalize" class:active=move || session.profile_normalize.get()
+                                    aria-pressed=move || session.profile_normalize.get().to_string()
+                                    title="Scale each channel by its own largest profile intensity"
+                                    on:click=move |_| session.profile_normalize.update(|value| *value = !*value)>
+                                    "Normalize"
+                                </button>
+                                <button class="profile-close" title="Close profile" on:click=move |_| session.close_line_profile()>"×"</button>
+                            </div>
                         </header>
                         {body}
                     </section>
@@ -3162,6 +4733,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
         Plane::Yz => 2,
     };
     let node_ref = session.ortho_panes[pane_index];
+    let object_canvas = NodeRef::<leptos::html::Canvas>::new();
     let hidden = move || !session.view_mode.get().shows_plane(plane);
     let image = move || {
         session.slices.get().map(|slices| match plane {
@@ -3425,6 +4997,50 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                             .or_else(|| table.summary.columns.get(column)?.range)?;
                         Some((table.summary.name, column, range))
                     });
+                let paired_objects = session
+                    .segmentations
+                    .get()
+                    .into_iter()
+                    .find(|result| result.label.as_deref() == Some(&layer.summary.name))
+                    .and_then(|result| result.objects);
+                let review = session
+                    .object_layers
+                    .get()
+                    .into_iter()
+                    .find(|objects| Some(&objects.summary.name) == paired_objects.as_ref())
+                    .and_then(|objects| {
+                        objects.review.map(|review| {
+                            let current_gate = session
+                                .gate_editor
+                                .get()
+                                .filter(|editor| editor.object_name == objects.summary.name)
+                                .map(|editor| editor.gate);
+                            let gate = (objects.display_mode == ObjectDisplayMode::Gated)
+                                .then(|| current_gate.clone())
+                                .flatten();
+                            let highlight_gate = (objects.display_mode != ObjectDisplayMode::Gated)
+                                .then_some(current_gate)
+                                .flatten();
+                            (
+                                objects.summary.name,
+                                objects.display_mode == ObjectDisplayMode::Toggled,
+                                review.revision,
+                                gate,
+                                highlight_gate,
+                            )
+                        })
+                    })
+                    .or_else(|| {
+                        layer.review.clone().map(|review| {
+                            (
+                                format!("@label:{}", layer.summary.name),
+                                layer.toggled_only,
+                                review.revision,
+                                None,
+                                None,
+                            )
+                        })
+                    });
                 let mut tiles = Vec::new();
                 for ty in min[1]..=max[1] {
                     for tx in min[0]..=max[0] {
@@ -3446,6 +5062,17 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                                 measurement
                                     .as_ref()
                                     .map(|(name, column, range)| (name.as_str(), *column, *range)),
+                                review.as_ref().map(
+                                    |(name, toggled, revision, gate, highlight_gate)| {
+                                        (
+                                            name.as_str(),
+                                            *toggled,
+                                            *revision,
+                                            gate.as_ref(),
+                                            highlight_gate.as_ref(),
+                                        )
+                                    },
+                                ),
                             ),
                             source_x: sx,
                             source_y: sy,
@@ -3567,6 +5194,36 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             z - slab,
             z + slab,
         ]);
+    });
+    Effect::new(move |_| {
+        let _ = session.layout_tick.get();
+        let focus = session.focus.get();
+        let zoom = session.zoom_2d.get()[pane_index];
+        let z = session.crosshair.get()[2] as f64;
+        let Some(canvas) = object_canvas.get() else {
+            return;
+        };
+        if plane != Plane::Xy {
+            return;
+        }
+        let Some((width, height, fit)) = geometry() else {
+            return;
+        };
+        let gate = session.gate_editor.get();
+        let counts = session.object_layers.with(|layers| {
+            draw_object_overlay(
+                &canvas,
+                layers,
+                [width, height],
+                focus,
+                fit * zoom,
+                z,
+                gate.as_ref(),
+            )
+        });
+        if session.object_drawn_counts.get_untracked() != counts {
+            session.object_drawn_counts.set(counts);
+        }
     });
     let last = StoredValue::new(None::<(i32, i32)>);
     let annotation_drag = StoredValue::new(None::<AnnotationDrag>);
@@ -3696,6 +5353,25 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
         }
     };
     let on_move = move |ev: web_sys::PointerEvent| {
+        if plane == Plane::Xy && ev.buttons() == 0 {
+            if let (Some((at, _)), Some(shape)) =
+                (world_at(&ev), session.voxel_shape.get_untracked())
+            {
+                if at[0] >= 0.0
+                    && at[1] >= 0.0
+                    && at[0] < shape[0] as f64
+                    && at[1] < shape[1] as f64
+                {
+                    session.inspect_hovered_labels(
+                        at[0].floor() as u32,
+                        at[1].floor() as u32,
+                        session.crosshair.get_untracked()[2],
+                    );
+                } else {
+                    session.clear_hovered_labels();
+                }
+            }
+        }
         let tool = session.annotation_tool.get_untracked();
         if plane == Plane::Xy && tool != AnnotationTool::Pan {
             if ev.buttons() & 1 == 0 {
@@ -3855,6 +5531,63 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             session.request_orthogonal();
         }
     };
+    let on_context = move |ev: web_sys::MouseEvent| {
+        if plane != Plane::Xy {
+            return;
+        }
+        let Some((width, height, fit)) = geometry() else {
+            return;
+        };
+        let Some(pane) = node_ref.get_untracked() else {
+            return;
+        };
+        let rect = pane.get_bounding_client_rect();
+        let scale = fit * session.zoom_2d.get_untracked()[pane_index];
+        let focus = session.focus.get_untracked();
+        let at = [
+            focus[0] + (ev.client_x() as f64 - rect.left() - width * 0.5) / scale,
+            focus[1] + (ev.client_y() as f64 - rect.top() - height * 0.5) / scale,
+        ];
+        let mut nearest = None::<(f64, ObjectContextMenu)>;
+        for layer in session
+            .object_layers
+            .get_untracked()
+            .into_iter()
+            .filter(|layer| layer.visible)
+        {
+            for point in layer.points {
+                let Some(id) = point.id else { continue };
+                let distance = (point.x - at[0]).hypot(point.y - at[1]);
+                if distance <= layer.size / scale * 1.5
+                    && nearest.as_ref().is_none_or(|nearest| distance < nearest.0)
+                {
+                    nearest = Some((
+                        distance,
+                        ObjectContextMenu {
+                            client: [ev.client_x(), ev.client_y()],
+                            object_name: layer.summary.name.clone(),
+                            id,
+                            toggled: point.toggled,
+                            centroid: [point.x, point.y, point.z],
+                            label_only: false,
+                        },
+                    ));
+                }
+            }
+        }
+        if let Some((_, menu)) = nearest {
+            ev.prevent_default();
+            session.object_context_menu.set(Some(menu));
+        } else if at[0] >= 0.0 && at[1] >= 0.0 {
+            ev.prevent_default();
+            session.open_label_context(
+                at[0].floor() as u32,
+                at[1].floor() as u32,
+                session.crosshair.get_untracked()[2],
+                [ev.client_x(), ev.client_y()],
+            );
+        }
+    };
     view! {
         <div
             class="pane ortho"
@@ -3864,8 +5597,10 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             on:pointermove=on_move
             on:pointerup=on_up
             on:pointercancel=on_up
+            on:pointerleave=move |_| { if plane == Plane::Xy { session.clear_hovered_labels(); } }
             on:dblclick=on_double
             on:wheel=on_wheel
+            on:contextmenu=on_context
         >
             {move || match (image(), is_viewport(), cached_view_placement(), placement()) {
                 (Some(src), true, Some((left, top, width, height)), _) => view! {
@@ -3955,6 +5690,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     }).collect_view()}
                 </div>
             }}).collect_view()}
+            <canvas class="object-overlay" node_ref=object_canvas></canvas>
             {move || {
                 let (Some(shape), Some((left, top, width, height))) = (session.voxel_shape.get(), placement()) else { return view! { <span></span> }.into_any() };
                 if plane != Plane::Xy { return view! { <span></span> }.into_any(); }
@@ -4005,20 +5741,10 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 let profile_path = profile_display.as_ref().map(|display| display.0.clone()).unwrap_or_default();
                 let profile_midpoint = profile_display.as_ref().map(|display| display.1).unwrap_or_default();
                 let profile_label = profile_display.map(|display| display.2).unwrap_or_default();
-                let object_points=session.object_layers.get().into_iter().filter(|layer|layer.visible).flat_map(|layer|{
-                    let selected_row=layer.selected.as_ref().and_then(|v|v.get("row")).and_then(|v|v.as_u64()).map(|v|v as usize);
-                    layer.points.into_iter().filter_map(move|point|{
-                        let passes=layer.filters.iter().enumerate().all(|(i,filter)|filter.is_none_or(|[lo,hi]|point.values.get(i).copied().flatten().is_some_and(|v|v>=lo&&v<=hi)));
-                        if !passes{return None} let fade=if layer.summary.has_z&&layer.slab>0.0{(1.0-(point.z-z as f64).abs()/layer.slab).clamp(0.0,1.0)}else{1.0};if fade<=0.0{return None}
-                        let color=layer.color_by.and_then(|i|layer.summary.columns.get(i).and_then(|c|c.range).zip(point.values.get(i).copied().flatten())).map(|([lo,hi],value)|measurement_color(if hi>lo{(value-lo)/(hi-lo)}else{0.5})).unwrap_or(layer.color);
-                        Some((point.x,point.y,layer.size*0.5/scale,color,layer.opacity*fade,layer.hollow,selected_row==Some(point.row)))
-                    }).collect::<Vec<_>>()
-                }).collect::<Vec<_>>();
                 view! {
                     <svg class="annotation-overlay" style:left=format!("{left}px") style:top=format!("{top}px")
                         style:width=format!("{width}px") style:height=format!("{height}px")
                         viewBox=format!("0 0 {} {}", shape[0], shape[1]) preserveAspectRatio="none">
-                        {object_points.into_iter().map(|(x,y,r,color,opacity,hollow,selected)|{let paint=format!("rgb({},{},{})",color[0],color[1],color[2]);view!{<circle class="object-point" class:selected=selected cx=x cy=y r=r stroke=paint.clone() stroke-width=(if selected{3.0}else{1.5}/scale).to_string() fill=if hollow{"none".into()}else{paint} opacity=opacity.to_string()/>}}).collect_view()}
                         {visible.into_iter().map(|(active, item, style)| {
                             let is_selected = active && selected == Some(item.id) && item.at_plane(z, 0);
                             let color = item.effective_color().unwrap_or_else(|| if style.color_by_class && !item.label.is_empty() { qupath::class_color(&item.label) } else { style.class_color });
@@ -4063,6 +5789,308 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             <span class="pane-label">{plane.label()}</span>
             <span class="pane-zoom">{move || format!("{:.2}×", session.zoom_2d.get()[pane_index])}</span>
         </div>
+    }
+}
+
+fn draw_object_overlay(
+    canvas: &web_sys::HtmlCanvasElement,
+    layers: &[ObjectUiState],
+    viewport: [f64; 2],
+    focus: [f64; 3],
+    pixels_per_voxel: f64,
+    z: f64,
+    gate: Option<&GateEditorState>,
+) -> HashMap<String, usize> {
+    let mut drawn = HashMap::new();
+    let pixel_ratio = window().device_pixel_ratio().max(0.5);
+    let width = viewport[0].max(1.0);
+    let height = viewport[1].max(1.0);
+    let backing_width = (width * pixel_ratio).round() as u32;
+    let backing_height = (height * pixel_ratio).round() as u32;
+    if canvas.width() != backing_width || canvas.height() != backing_height {
+        canvas.set_width(backing_width);
+        canvas.set_height(backing_height);
+    }
+    let Some(context) = canvas
+        .get_context("2d")
+        .ok()
+        .flatten()
+        .and_then(|value| value.dyn_into::<web_sys::CanvasRenderingContext2d>().ok())
+    else {
+        return drawn;
+    };
+    let _ = context.set_transform(pixel_ratio, 0.0, 0.0, pixel_ratio, 0.0, 0.0);
+    context.clear_rect(0.0, 0.0, width, height);
+
+    for layer in layers.iter().filter(|layer| layer.visible) {
+        let mut layer_drawn = 0usize;
+        let selected_row = layer
+            .selected
+            .as_ref()
+            .and_then(|value| value.get("row"))
+            .and_then(|value| value.as_u64())
+            .map(|value| value as usize);
+        let radius = layer.size * 0.5;
+        for point in &layer.points {
+            let gated = gate.is_some_and(|gate| object_point_matches_gate(layer, point, gate));
+            if layer.display_mode == ObjectDisplayMode::Toggled && !point.toggled {
+                continue;
+            }
+            if layer.display_mode == ObjectDisplayMode::Gated && !gated {
+                continue;
+            }
+            if !layer.filters.iter().enumerate().all(|(column, filter)| {
+                filter.is_none_or(|[lo, hi]| {
+                    point
+                        .values
+                        .get(column)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|value| value >= lo && value <= hi)
+                })
+            }) {
+                continue;
+            }
+            let fade = if layer.summary.has_z && layer.slab > 0.0 {
+                (1.0 - (point.z - z).abs() / layer.slab).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let alpha = (layer.opacity * fade).clamp(0.0, 1.0);
+            if alpha <= 0.0 {
+                continue;
+            }
+            let x = width * 0.5 + (point.x - focus[0]) * pixels_per_voxel;
+            let y = height * 0.5 + (point.y - focus[1]) * pixels_per_voxel;
+            if x + radius < 0.0 || y + radius < 0.0 || x - radius > width || y - radius > height {
+                continue;
+            }
+            let color = layer
+                .color_by
+                .and_then(|column| {
+                    layer
+                        .summary
+                        .columns
+                        .get(column)
+                        .and_then(|metadata| metadata.range)
+                        .zip(point.values.get(column).copied().flatten())
+                })
+                .map(|([lo, hi], value)| {
+                    measurement_color(if hi > lo {
+                        (value - lo) / (hi - lo)
+                    } else {
+                        0.5
+                    })
+                })
+                .unwrap_or(layer.color);
+            let paint = format!("rgb({},{},{})", color[0], color[1], color[2]);
+            let selected = selected_row == Some(point.row);
+            context.set_global_alpha(alpha);
+            if selected {
+                context.begin_path();
+                let _ = context.arc(x, y, radius + 2.0, 0.0, std::f64::consts::TAU);
+                context.set_stroke_style_str("white");
+                context.set_line_width(2.0);
+                context.stroke();
+            }
+            context.begin_path();
+            let _ = context.arc(x, y, radius, 0.0, std::f64::consts::TAU);
+            context.set_stroke_style_str(&paint);
+            context.set_line_width(if selected { 3.0 } else { 1.5 });
+            if !layer.hollow {
+                context.set_fill_style_str(&paint);
+                context.fill();
+            }
+            context.stroke();
+            if gated {
+                context.begin_path();
+                let _ = context.arc(x, y, radius + 2.5, 0.0, std::f64::consts::TAU);
+                context.set_stroke_style_str("#ffcf4a");
+                context.set_line_width(1.5);
+                context.stroke();
+            }
+            layer_drawn += 1;
+        }
+        drawn.insert(layer.summary.name.clone(), layer_drawn);
+    }
+    context.set_global_alpha(1.0);
+    drawn
+}
+
+fn object_point_matches_gate(
+    layer: &ObjectUiState,
+    point: &ObjectPoint,
+    editor: &GateEditorState,
+) -> bool {
+    if layer.summary.name != editor.object_name {
+        return false;
+    }
+    let value = |name: &str| {
+        layer
+            .summary
+            .columns
+            .iter()
+            .position(|column| column.name == name)
+            .and_then(|index| point.values.get(index).copied().flatten())
+    };
+    editor.gate.all.iter().all(|clause| match clause {
+        GateClause::Range { range } => value(&range.column).is_some_and(|number| {
+            number.is_finite()
+                && number >= range.min.min(range.max)
+                && number <= range.min.max(range.max)
+        }),
+        GateClause::Polygon { polygon } => value(&polygon.x)
+            .zip(value(&polygon.y))
+            .is_some_and(|point| ui_point_in_polygon([point.0, point.1], &polygon.vertices)),
+    })
+}
+
+fn ui_point_in_polygon(point: [f64; 2], vertices: &[[f64; 2]]) -> bool {
+    if vertices.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut previous = vertices.len() - 1;
+    for current in 0..vertices.len() {
+        let a = vertices[current];
+        let b = vertices[previous];
+        if (a[1] > point[1]) != (b[1] > point[1])
+            && point[0] < (b[0] - a[0]) * (point[1] - a[1]) / (b[1] - a[1]) + a[0]
+        {
+            inside = !inside;
+        }
+        previous = current;
+    }
+    inside
+}
+
+fn current_polygon_vertices(editor: &GateEditorState) -> Vec<[f64; 2]> {
+    let Some(y) = editor.y.as_deref() else {
+        return Vec::new();
+    };
+    editor
+        .gate
+        .all
+        .iter()
+        .find_map(|clause| match clause {
+            GateClause::Polygon { polygon } if polygon.x == editor.x && polygon.y.as_str() == y => {
+                Some(polygon.vertices.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn gate_pointer_value(
+    ev: &web_sys::PointerEvent,
+    x_range: [f64; 2],
+    y_range: [f64; 2],
+) -> Option<[f64; 2]> {
+    let element = ev.current_target()?.dyn_into::<web_sys::Element>().ok()?;
+    let rect = element.get_bounding_client_rect();
+    let x = ((ev.client_x() as f64 - rect.left()) / rect.width()).clamp(0.0, 1.0);
+    let y = (1.0 - (ev.client_y() as f64 - rect.top()) / rect.height()).clamp(0.0, 1.0);
+    Some([
+        x_range[0] + x * (x_range[1] - x_range[0]),
+        y_range[0] + y * (y_range[1] - y_range[0]),
+    ])
+}
+
+#[component]
+fn GatePanel() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let tool = RwSignal::new("rectangle".to_string());
+    let polygon_draft = session.gate_polygon_draft;
+    let drag_start = StoredValue::new(None::<[f64; 2]>);
+    let vertex_drag = StoredValue::new(None::<usize>);
+    let range_drag = StoredValue::new(None::<usize>);
+    view! {
+        <section class="pane gate-pane">
+            {move || session.gate_editor.get().map(|editor| {
+                let columns = session.object_layers.get().into_iter().find(|layer| layer.summary.name == editor.object_name)
+                    .map(|layer| layer.summary.columns.into_iter().filter(|column| column.numeric).map(|column| column.name).collect::<Vec<_>>()).unwrap_or_default();
+                let display_mode = session.object_layers.get().into_iter().find(|layer| layer.summary.name == editor.object_name)
+                    .map(|layer|match layer.display_mode { ObjectDisplayMode::All=>"All", ObjectDisplayMode::Toggled=>"Toggled", ObjectDisplayMode::Gated=>"Gated" }).unwrap_or("All");
+                let response = editor.response.clone();
+                let replace_label = response.as_ref().map(|response|format!("Set toggled = gate ({})",response.matching)).unwrap_or_else(||"Set toggled = gate".into());
+                let clauses = editor.gate.all.iter().enumerate().map(|(index,clause)|{
+                    let description=match clause { GateClause::Range{range}=>format!("{}: {} to {}",range.column,range.min,range.max), GateClause::Polygon{polygon}=>format!("{} × {}: {}-vertex polygon",polygon.x,polygon.y,polygon.vertices.len()) };
+                    view!{<span class="gate-clause">{description}<button title="Remove gate clause" on:click=move|_|session.remove_gate_clause(index)>"×"</button></span>}
+                }).collect_view();
+                let x_range = response.as_ref().map(|response| response.x_range).unwrap_or([0.0, 1.0]);
+                let y_range = response.as_ref().and_then(|response| response.y_range).unwrap_or([0.0, 1.0]);
+                let current_range = editor.gate.all.iter().find_map(|clause| match clause { GateClause::Range { range } => Some([range.min, range.max]), _ => None }).unwrap_or(x_range);
+                let plot = if editor.kind == GatePlotKind::Histogram {
+                    let max_count = response.as_ref().and_then(|response| response.histogram.iter().map(|bin| bin.count).max()).unwrap_or(1).max(1) as f64;
+                    let bars = response.as_ref().map(|response| response.histogram.iter().enumerate().map(|(index, bin)| {
+                        let count = bin.count as f64;
+                        let x = index as f64 * 600.0 / response.histogram.len() as f64;
+                        let width = 600.0 / response.histogram.len() as f64;
+                        let height = count / max_count * 280.0;
+                        view! { <rect x=x y=290.0-height width=width.max(1.0) height=height class="gate-histogram-bar"/> }
+                    }).collect_view()).unwrap_or_default();
+                    let range_x = |value: f64| 10.0 + (value - x_range[0]) / (x_range[1] - x_range[0]) * 580.0;
+                    view! { <div class="gate-plot"><svg class="gate-histogram" viewBox="0 0 600 300" preserveAspectRatio="none"
+                        on:pointerdown=move|ev|{if let Some([value,_])=gate_pointer_value(&ev,x_range,[0.0,1.0]){let end=if(value-current_range[0]).abs()<=(value-current_range[1]).abs(){0}else{1};range_drag.set_value(Some(end));session.set_range_gate(end,value);if let Some(target)=ev.current_target().and_then(|value|value.dyn_into::<web_sys::Element>().ok()){let _=target.set_pointer_capture(ev.pointer_id());}}}
+                        on:pointermove=move|ev|{if let(Some(end),Some([value,_]))=(range_drag.get_value(),gate_pointer_value(&ev,x_range,[0.0,1.0])){session.set_range_gate(end,value)}}
+                        on:pointerup=move|_|range_drag.set_value(None)
+                        on:pointercancel=move|_|range_drag.set_value(None)>
+                        {bars}
+                        <rect x=range_x(current_range[0]) y="0" width=(range_x(current_range[1])-range_x(current_range[0])).abs() height="300" class="gate-range-selection"/>
+                        <line x1=range_x(current_range[0]) x2=range_x(current_range[0]) y1="0" y2="300" class="gate-range-handle"/>
+                        <line x1=range_x(current_range[1]) x2=range_x(current_range[1]) y1="0" y2="300" class="gate-range-handle"/>
+                        </svg>
+                        <div class="gate-range-inputs"><input type="number" step="any" prop:value=current_range[0].to_string() on:change=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.set_range_gate(0,value)}/><span>"to"</span><input type="number" step="any" prop:value=current_range[1].to_string() on:change=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.set_range_gate(1,value)}/></div>
+                    </div> }.into_any()
+                } else {
+                    let object_name = editor.object_name.clone();
+                    let density = response.as_ref().and_then(|response| response.density_size.map(|[width,height]| {
+                        let max = response.density.iter().copied().max().unwrap_or(1).max(1) as f64;
+                        response.density.iter().enumerate().filter(|(_,count)|**count>0).map(|(index,count)| {
+                            let x = index % width;
+                            let y = index / width;
+                            let opacity = (1.0 + *count as f64).ln() / (1.0 + max).ln();
+                            view! { <rect x=10.0+x as f64*580.0/width as f64 y=10.0+(height-1-y) as f64*280.0/height as f64 width=580.0/width as f64+0.4 height=280.0/height as f64+0.4 style=format!("fill:rgba(54,156,255,{})",opacity*0.72)/> }
+                        }).collect_view()
+                    })).unwrap_or_default();
+                    let points = response.as_ref().map(|response| response.points.iter().map(|point| {
+                        let cx = 10.0 + (point.x - x_range[0]) / (x_range[1] - x_range[0]) * 580.0;
+                        let cy = 290.0 - (point.y - y_range[0]) / (y_range[1] - y_range[0]) * 280.0;
+                        let centroid = point.centroid;
+                        let name = object_name.clone();
+                        let id = point.id;
+                        view! { <circle cx=cx cy=cy r="2" class:gate-point=point.gated class:excluded=!point.toggled on:pointerdown=move|ev|ev.stop_propagation() on:click=move|ev|{ev.stop_propagation();session.select_and_centre_object(name.clone(),id,centroid)}/> }
+                    }).collect_view()).unwrap_or_default();
+                    let gate_vertices = current_polygon_vertices(&editor);
+                    let gate_path = (!gate_vertices.is_empty()).then(|| gate_vertices.iter().map(|point| format!("{},{}",10.0+(point[0]-x_range[0])/(x_range[1]-x_range[0])*580.0,290.0-(point[1]-y_range[0])/(y_range[1]-y_range[0])*280.0)).collect::<Vec<_>>().join(" "));
+                    let gate_handles = gate_vertices.iter().enumerate().map(|(index,point)|{let cx=10.0+(point[0]-x_range[0])/(x_range[1]-x_range[0])*580.0;let cy=290.0-(point[1]-y_range[0])/(y_range[1]-y_range[0])*280.0;view!{<circle class="gate-vertex" cx=cx cy=cy r="5" on:pointerdown=move|ev|{ev.stop_propagation();vertex_drag.set_value(Some(index));if let Some(target)=ev.current_target().and_then(|target|target.dyn_into::<web_sys::Element>().ok()){let _=target.set_pointer_capture(ev.pointer_id());}}/>} }).collect_view();
+                    view! { <div class="gate-plot">
+                        <div class="gate-tools"><button class:active=move||tool.get()=="rectangle" on:click=move|_|{tool.set("rectangle".into());polygon_draft.set(Vec::new())}>"Rectangle"</button><button class:active=move||tool.get()=="polygon" on:click=move|_|{tool.set("polygon".into());polygon_draft.set(Vec::new())}>"Polygon"</button><button disabled=move||polygon_draft.get().len()<3 on:click=move|_|{session.set_polygon_gate(polygon_draft.get_untracked());polygon_draft.set(Vec::new())}>"Finish polygon"</button></div>
+                        <svg viewBox="0 0 600 300" preserveAspectRatio="none"
+                            on:pointerdown=move|ev|if tool.get_untracked()=="rectangle"{drag_start.set_value(gate_pointer_value(&ev,x_range,y_range))}else if let Some(point)=gate_pointer_value(&ev,x_range,y_range){polygon_draft.update(|vertices|vertices.push(point))}
+                            on:pointermove=move|ev|if let(Some(index),Some(point))=(vertex_drag.get_value(),gate_pointer_value(&ev,x_range,y_range)){let mut vertices=session.gate_editor.get_untracked().map(|editor|current_polygon_vertices(&editor)).unwrap_or_default();if let Some(vertex)=vertices.get_mut(index){*vertex=point;session.set_polygon_gate(vertices)}}
+                            on:pointerup=move|ev|if vertex_drag.get_value().is_some(){vertex_drag.set_value(None)}else if tool.get_untracked()=="rectangle"{if let(Some(start),Some(end))=(drag_start.get_value(),gate_pointer_value(&ev,x_range,y_range)){session.set_polygon_gate(vec![[start[0],start[1]],[end[0],start[1]],[end[0],end[1]],[start[0],end[1]]])}drag_start.set_value(None)}
+                            on:pointercancel=move|_|{vertex_drag.set_value(None);drag_start.set_value(None)}
+                            >
+                            {density}
+                            {points}
+                            {gate_path.map(|points|view!{<polygon points=points class="gate-boundary"/>})}
+                            {gate_handles}
+                            {move||{let points=polygon_draft.get().iter().map(|point|format!("{},{}",10.0+(point[0]-x_range[0])/(x_range[1]-x_range[0])*580.0,290.0-(point[1]-y_range[0])/(y_range[1]-y_range[0])*280.0)).collect::<Vec<_>>().join(" ");view!{<polyline points=points class="gate-boundary draft"/>}}}
+                        </svg>
+                    </div> }.into_any()
+                };
+                view! { <div class="gate-editor">
+                    <header><div><h3>{format!("Gate · {}",editor.object_name)}</h3>{response.as_ref().map(|response|view!{<span>{format!("{} of {} gated · {} missing · Show {display_mode}",response.matching,response.total,response.missing)}</span>})}</div><button title="Close gate editor" on:click=move|_|session.close_gate_editor()>"×"</button></header>
+                    <div class="gate-controls"><label>"Plot"<select on:change=move|ev|session.set_gate_kind(if event_target_value(&ev)=="scatter"{GatePlotKind::Scatter}else{GatePlotKind::Histogram})><option value="histogram" prop:selected=editor.kind==GatePlotKind::Histogram>"1D histogram"</option><option value="scatter" prop:selected=editor.kind==GatePlotKind::Scatter>"2D scatter"</option></select></label><label>"X"<select on:change=move|ev|session.set_gate_axis(0,event_target_value(&ev))>{columns.iter().map(|column|view!{<option value=column.clone() prop:selected=*column==editor.x>{column.clone()}</option>}).collect_view()}</select></label><Show when=move||editor.kind==GatePlotKind::Scatter><label>"Y"<select on:change=move|ev|session.set_gate_axis(1,event_target_value(&ev))>{columns.iter().map(|column|view!{<option value=column.clone() prop:selected=editor.y.as_ref()==Some(column)>{column.clone()}</option>}).collect_view()}</select></label></Show></div>
+                    <div class="gate-clauses">{clauses}</div>
+                    {plot}
+                    <Show when=move||editor.loading><div class="gate-loading">"Evaluating gate…"</div></Show>
+                    {editor.error.map(|error|view!{<div class="error">{error}</div>})}
+                    <div class="gate-actions"><button class="accent-button" disabled=editor.gate.all.is_empty() on:click=move|_|session.apply_gate_to_review(GateReviewOperation::Replace)>{replace_label}</button><button class="plain-button" disabled=editor.gate.all.is_empty() on:click=move|_|session.apply_gate_to_review(GateReviewOperation::Include)>"Include gated"</button><button class="plain-button" disabled=editor.gate.all.is_empty() on:click=move|_|session.apply_gate_to_review(GateReviewOperation::Exclude)>"Exclude gated"</button></div>
+                </div> }.into_any()
+            })}
+        </section>
     }
 }
 
@@ -4386,11 +6414,13 @@ fn Sidebar() -> impl IntoView {
     let add_choice = RwSignal::new(String::new());
     view! {
         <aside class="control-panel" class:hidden=move || !session.panel_open.get()>
-            <h2>"Layers"</h2>
-            {move || session.layers.get().into_iter().map(|layer| view! { <LayerCard layer=layer/> }).collect_view()}
-            <Show when=move || session.layers.get().is_empty()>
-                <div class="hint">"No image layers yet."</div>
-            </Show>
+            <div class="layer-block layer-block-first">
+                <h3>"Layers"</h3>
+                {move || session.layers.get().into_iter().map(|layer| view! { <LayerCard layer=layer/> }).collect_view()}
+                <Show when=move || session.layers.get().is_empty()>
+                    <div class="hint">"No image layers yet."</div>
+                </Show>
+            </div>
             <Show when=move || session.voxel_shape.get().is_none_or(|shape| shape[2] > 1)>
                 <div class="layer-block">
                     <h3>"Scene"</h3>
@@ -4443,47 +6473,97 @@ fn Sidebar() -> impl IntoView {
 }
 
 #[component]
+fn CardMenu(on_delete: Callback<()>) -> impl IntoView {
+    view! {
+        <details class="card-menu">
+            <summary aria-label="Layer actions" title="Layer actions">"…"</summary>
+            <div class="card-menu-popover">
+                <button title="Remove this block from the current viewer session" on:click=move |_| on_delete.run(())>"Delete"</button>
+            </div>
+        </details>
+    }
+}
+
+#[component]
 fn FeatureControls() -> impl IntoView {
     let session = expect_context::<Session>();
     view! {
         <Show when=move||!session.label_layers.get().is_empty()>
             <div class="layer-block"><h3>"Labels"</h3>
-            {move||session.label_layers.get().into_iter().map(|label|{let name=label.summary.name.clone();let edit_name=name.clone();let opacity_name=name.clone();let outline_name=name.clone();let isolate_name=name.clone();view!{
+            {move||session.label_layers.get().into_iter().map(|label|{let name=label.summary.name.clone();let edit_name=name.clone();let opacity_name=name.clone();let outline_name=name.clone();let isolate_name=name.clone();let toggled_name=name.clone();let restore_name=name.clone();let delete_name=name.clone();let expanded=RwSignal::new(false);view!{
                 <div class="feature-card">
-                    <div class="channel-header"><label><input type="checkbox" prop:checked=label.visible on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==edit_name){v.visible=checked});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>{name.clone()}</label><span class="layer-meta">{if label.summary.has_color_table{"image-label colors"}else{"hashed IDs"}}</span></div>
-                    <label class="compact-control">"Opacity" <input type="range" min="0" max="1" step="0.05" prop:value=label.opacity.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==opacity_name){v.opacity=value});}/></label>
-                    <div class="row"><label><input type="checkbox" prop:checked=label.outline on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==outline_name){v.outline=checked});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>" Outlines"</label><label><input type="checkbox" prop:checked=label.isolate on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==isolate_name){v.isolate=checked});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>" Isolate selected"</label></div>
-                    <div class="feature-inspection">{label.selected.map(|v|format!("ID {}{}",v.id,v.name.map(|name|format!(" · {}{}",v.acronym.map(|a|format!("{a} — ")).unwrap_or_default(),name)).unwrap_or_default())).unwrap_or_else(||"Click the image to inspect an ID".into())}</div>
+                    <div class="card-header">
+                        <button class="card-disclosure" aria-label="Show or hide label settings" aria-expanded=move||expanded.get().to_string() on:click=move|_|expanded.update(|v|*v=!*v)>{move||if expanded.get(){"▼"}else{"▶"}}</button>
+                        <label class="card-title"><input type="checkbox" prop:checked=label.visible on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==edit_name){v.visible=checked});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>{name.clone()}</label>
+                        {label.summary.has_color_table.then(||view!{<span class="layer-meta">"image-label colors"</span>})}
+                        <CardMenu on_delete=Callback::new(move |_|session.trash_segmentation(delete_name.clone()))/>
+                    </div>
+                    <div class="card-content" class:hidden=move||!expanded.get()>
+                        <label class="compact-control">"Opacity" <input type="range" min="0" max="1" step="0.05" prop:value=label.opacity.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==opacity_name){v.opacity=value});}/></label>
+                        <div class="row"><label><input type="checkbox" prop:checked=label.outline on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==outline_name){v.outline=checked});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>" Outlines"</label><label><input type="checkbox" prop:checked=label.isolate on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==isolate_name){v.isolate=checked});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>" Isolate selected"</label></div>
+                        <label><input type="checkbox" prop:checked=label.toggled_only on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==toggled_name){v.toggled_only=checked});session.tile_generation.update(|v|*v=v.wrapping_add(1));}/>" Included IDs only"</label>
+                        {label.review.as_ref().filter(|review|!review.recently_deleted.is_empty()).map(|review|view!{<div class="recently-deleted">{review.recently_deleted.iter().copied().map(|id|{let name=restore_name.clone();view!{<button class="plain-button" on:click=move|_|session.mutate_label_review(name.clone(),vec![id],ReviewOperation::Restore)>{format!("Restore {id}")}</button>}}).collect_view()}</div>})}
+                        {label.selected.map(|v|view!{<div class="feature-inspection">{format!("ID {}{}",v.id,v.name.map(|name|format!(" · {}{}",v.acronym.map(|a|format!("{a} — ")).unwrap_or_default(),name)).unwrap_or_default())}</div>})}
+                    </div>
                 </div>
             }}).collect_view()}</div>
         </Show>
         <Show when=move||!session.measurement_tables.get().is_empty()>
             <div class="layer-block"><h3>"Measurement tables"</h3>
-            {move||session.measurement_tables.get().into_iter().map(|table|{let name=table.summary.name.clone();let color_name=name.clone();view!{
-                <div class="feature-card"><div class="channel-header"><span>{name.clone()}</span><span class="layer-meta">{format!("{} rows{}",table.summary.count,table.summary.region.as_ref().map(|v|format!(" · {v}")).unwrap_or_default())}</span></div>
+            {move||session.measurement_tables.get().into_iter().map(|table|{let name=table.summary.name.clone();let color_name=name.clone();let delete_name=name.clone();let expanded=RwSignal::new(false);view!{
+                <div class="feature-card"><div class="card-header">
+                    <button class="card-disclosure" aria-label="Show or hide measurement settings" aria-expanded=move||expanded.get().to_string() on:click=move|_|expanded.update(|v|*v=!*v)>{move||if expanded.get(){"▼"}else{"▶"}}</button>
+                    <span class="card-title">{name.clone()}</span><span class="layer-meta">{format!("{} rows{}",table.summary.count,table.summary.region.as_ref().map(|v|format!(" · {v}")).unwrap_or_default())}</span>
+                    <CardMenu on_delete=Callback::new(move |_|{session.measurement_tables.update(|tables|tables.retain(|v|v.summary.name!=delete_name));session.feature_generation.update(|v|*v=v.wrapping_add(1));})/>
+                </div>
+                <div class="card-content" class:hidden=move||!expanded.get()>
                 <label class="compact-control">"Paint labels"<select on:change=move|ev|{let selected=event_target_value(&ev).parse::<usize>().ok();session.measurement_tables.update(|tables|if let Some(v)=tables.iter_mut().find(|v|v.summary.name==color_name){v.color_by=selected;v.filter=selected.and_then(|i|v.summary.columns.get(i).and_then(|c|c.range))});session.feature_generation.update(|v|*v=v.wrapping_add(1));}><option value="">"off"</option>{table.summary.columns.iter().enumerate().map(|(i,column)|view!{<option value=i.to_string() prop:selected=table.color_by==Some(i)>{column.name.clone()}</option>}).collect_view()}</select></label>
                 {table.color_by.and_then(|column|table.summary.columns.get(column).and_then(|c|c.range).map(|full|(column,full))).map(|(_column,full)|{let range=table.filter.unwrap_or(full);let low=name.clone();let high=name.clone();view!{<div class="measurement-filter"><span>"visible"</span><input type="number" step="any" prop:value=range[0].to_string() on:change=move|ev|{if let Ok(value)=event_target_value(&ev).parse::<f64>(){session.measurement_tables.update(|tables|if let Some(v)=tables.iter_mut().find(|v|v.summary.name==low){let mut range=v.filter.unwrap_or(full);range[0]=value.min(range[1]);v.filter=Some(range)});session.feature_generation.update(|v|*v=v.wrapping_add(1));}}/><span>"–"</span><input type="number" step="any" prop:value=range[1].to_string() on:change=move|ev|{if let Ok(value)=event_target_value(&ev).parse::<f64>(){session.measurement_tables.update(|tables|if let Some(v)=tables.iter_mut().find(|v|v.summary.name==high){let mut range=v.filter.unwrap_or(full);range[1]=value.max(range[0]);v.filter=Some(range)});session.feature_generation.update(|v|*v=v.wrapping_add(1));}}/></div>}})}
+                </div>
                 </div>
             }}).collect_view()}</div>
         </Show>
         <Show when=move||!session.object_layers.get().is_empty()>
             <div class="layer-block"><h3>"Objects & measurements"</h3>
-            {move||session.object_layers.get().into_iter().map(|layer|{let name=layer.summary.name.clone();let visible_name=name.clone();let color_name=name.clone();let size_name=name.clone();let opacity_name=name.clone();let hollow_name=name.clone();let slab_name=name.clone();let color_by_name=name.clone();view!{
+            {move||session.object_layers.get().into_iter().map(|layer|{let name=layer.summary.name.clone();let drawn=session.object_drawn_counts.get().get(&name).copied().unwrap_or(0);let gated_count=session.gate_editor.get().filter(|editor|editor.object_name==name).and_then(|editor|editor.response.map(|response|response.matching));let visible_name=name.clone();let color_name=name.clone();let size_name=name.clone();let opacity_name=name.clone();let hollow_name=name.clone();let slab_name=name.clone();let color_by_name=name.clone();let mode_name=name.clone();let gate_mode_name=name.clone();let gate_name=name.clone();let delete_name=name.clone();let export_all=name.clone();let export_toggled=name.clone();let export_gated=name.clone();let export_deleted=name.clone();let restore_name=name.clone();let undo_name=name.clone();let expanded=RwSignal::new(false);view!{
                 <div class="feature-card">
-                    <div class="channel-header"><label><input type="checkbox" prop:checked=layer.visible on:change=move|ev|{let checked=event_target_checked(&ev);session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==visible_name){v.visible=checked;if !checked{v.points.clear();v.total_in_view=0;v.too_dense=false}});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>{name.clone()}</label><span class="layer-meta">{format!("{} rows",layer.summary.count)}</span></div>
+                    <div class="card-header">
+                        <button class="card-disclosure" aria-label="Show or hide object settings" aria-expanded=move||expanded.get().to_string() on:click=move|_|expanded.update(|v|*v=!*v)>{move||if expanded.get(){"▼"}else{"▶"}}</button>
+                        <label class="card-title"><input type="checkbox" prop:checked=layer.visible on:change=move|ev|{let checked=event_target_checked(&ev);session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==visible_name){v.visible=checked;if !checked{v.points.clear();v.total_in_view=0;v.too_dense=false}});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>{name.clone()}</label><span class="layer-meta">{format!("{} rows",layer.summary.count)}</span>
+                        <CardMenu on_delete=Callback::new(move |_|session.trash_segmentation(delete_name.clone()))/>
+                    </div>
+                    <div class="card-content" class:hidden=move||!expanded.get()>
                     <div class="row"><label>"Color "<input type="color" prop:value=color_hex(layer.color) on:input=move|ev|if let Some(value)=parse_color_hex(&event_target_value(&ev)){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==color_name){v.color=value})}/></label><label><input type="checkbox" prop:checked=layer.hollow on:change=move|ev|{let value=event_target_checked(&ev);session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==hollow_name){v.hollow=value})}/>" Rings"</label></div>
                     <label class="compact-control">"Size"<input type="range" min="2" max="40" step="1" prop:value=layer.size.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==size_name){v.size=value})}/></label>
                     <label class="compact-control">"Opacity"<input type="range" min="0" max="1" step="0.05" prop:value=layer.opacity.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==opacity_name){v.opacity=value})}/></label>
+                    <label class="compact-control">"Show"<select on:change=move|ev|{let mode=match event_target_value(&ev).as_str(){"toggled"=>ObjectDisplayMode::Toggled,"gated"=>ObjectDisplayMode::Gated,_=>ObjectDisplayMode::All};session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==mode_name){v.display_mode=mode});session.feature_generation.update(|v|*v=v.wrapping_add(1));}><option value="all" prop:selected=layer.display_mode==ObjectDisplayMode::All>"all"</option><option value="toggled" prop:selected=layer.display_mode==ObjectDisplayMode::Toggled>"toggled"</option><option value="gated" disabled=move||session.gate_editor.get().as_ref().is_none_or(|editor|editor.object_name!=gate_mode_name||editor.gate.all.is_empty()) prop:selected=layer.display_mode==ObjectDisplayMode::Gated>"gated"</option></select></label>
+                    {layer.review.as_ref().map(|review|view!{<div class="feature-inspection">{format!("{} total · {} toggled{} · {} deleted",review.total,review.toggled,gated_count.map(|count|format!(" · {count} gated")).unwrap_or_default(),review.deleted)}</div>})}
+                    {layer.review.as_ref().filter(|review|review.can_undo).map(|_|view!{<button class="plain-button" on:click=move|_|session.mutate_object_review(undo_name.clone(),Vec::new(),ReviewOperation::Undo)>"Undo gate application"</button>})}
+                    <button class="plain-button" disabled=layer.summary.identity_column.is_none()||!layer.summary.columns.iter().any(|column|column.numeric) on:click=move|_|session.open_gate_editor(gate_name.clone())>"Open gate editor"</button>
+                    <details><summary>"Export population"</summary><div class="row wrap">
+                        <button class="plain-button" on:click=move|_|session.export_objects(export_all.clone(),ExportPopulation::All)>"All"</button>
+                        <button class="plain-button" on:click=move|_|session.export_objects(export_toggled.clone(),ExportPopulation::Toggled)>"Toggled"</button>
+                        <button class="plain-button" on:click=move|_|session.export_objects(export_gated.clone(),ExportPopulation::Gated)>"Gated"</button>
+                        <button class="plain-button" on:click=move|_|session.export_objects(export_deleted.clone(),ExportPopulation::Deleted)>"Deleted"</button>
+                    </div></details>
+                    {layer.review.as_ref().filter(|review|!review.recently_deleted.is_empty()).map(|review|view!{<details><summary>{format!("Recently deleted ({})",review.recently_deleted.len())}</summary><div class="recently-deleted">{review.recently_deleted.iter().copied().map(|id|{let name=restore_name.clone();view!{<button class="plain-button" on:click=move|_|session.mutate_object_review(name.clone(),vec![id],ReviewOperation::Restore)>{format!("Restore {id}")}</button>}}).collect_view()}</div></details>})}
                     {layer.summary.has_z.then(||view!{<label class="compact-control">"Z slab"<input type="range" min="0" max="64" step="1" prop:value=layer.slab.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==slab_name){v.slab=value});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/></label>})}
                     <label class="compact-control">"Color by"<select on:change=move|ev|{let value=event_target_value(&ev).parse().ok();session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==color_by_name){v.color_by=value})}><option value="">"fixed"</option>{layer.summary.columns.iter().enumerate().filter(|(_,v)|v.numeric).map(|(i,v)|view!{<option value=i.to_string() prop:selected=layer.color_by==Some(i)>{v.name.clone()}</option>}).collect_view()}</select></label>
                     {layer.summary.columns.iter().enumerate().filter_map(|(column,meta)|meta.range.map(|range|{let filter=layer.filters[column].unwrap_or(range);let low_name=name.clone();let high_name=name.clone();view!{<div class="measurement-filter"><span>{meta.name.clone()}</span><input type="number" step="any" prop:value=filter[0].to_string() on:change=move|ev|{if let Ok(value)=event_target_value(&ev).parse::<f64>(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==low_name){let mut f=v.filters[column].unwrap_or(range);f[0]=value.min(f[1]);v.filters[column]=Some(f)})}}/><span>"–"</span><input type="number" step="any" prop:value=filter[1].to_string() on:change=move|ev|{if let Ok(value)=event_target_value(&ev).parse::<f64>(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==high_name){let mut f=v.filters[column].unwrap_or(range);f[1]=value.max(f[0]);v.filters[column]=Some(f)})}}/></div>}})).collect_view()}
-                    <div class="feature-inspection" class:error=layer.too_dense>{if layer.too_dense{format!("{} objects in view · zoom in to show them (limit 5,000)",layer.total_in_view)}else if layer.visible{format!("{} objects in view",layer.points.len())}else{"Hidden · enable when zoomed into the area you want".into()}}</div>
+                    <div class="feature-inspection" class:error=layer.too_dense>{if layer.too_dense{format!("{} detections in view · zoom in to show them (limit 100,000)",layer.total_in_view)}else if layer.visible&&drawn!=layer.points.len(){format!("{drawn} drawn · {} loaded",layer.points.len())}else if layer.visible{format!("{drawn} detections in view")}else{"Hidden · enable when zoomed into the area you want".into()}}</div>
+                    {layer.selected.as_ref().and_then(|selected|selected.get("id").and_then(|id|id.as_u64()).map(|id|(id,selected.get("toggled").and_then(|v|v.as_bool()).unwrap_or(true)))).map(|(id,toggled)|{let toggle_name=name.clone();let delete_object_name=name.clone();view!{<div class="row"><button class="plain-button" on:click=move|_|session.mutate_object_review(toggle_name.clone(),vec![id],if toggled{ReviewOperation::Exclude}else{ReviewOperation::Include})>{if toggled{"Exclude"}else{"Include"}}</button><button class="plain-button" on:click=move|_|session.mutate_object_review(delete_object_name.clone(),vec![id],ReviewOperation::Delete)>"Delete object"</button></div>}})}
                     {layer.selected.as_ref().map(|selected|view!{<pre class="object-inspection">{serde_json::to_string_pretty(selected).unwrap_or_default()}</pre>})}
+                    </div>
                 </div>
             }}).collect_view()}
             <Show when=move||!session.label_layers.get().is_empty()><button class="plain-button" on:click=move|_|{let labels=session.label_layers.get_untracked();let objects=session.object_layers.get_untracked();if let(Some(label),Some(object))=(labels.first(),objects.first()){session.count_regions(label.summary.name.clone(),object.summary.name.clone())}}>"Count objects by atlas region"</button></Show>
             <Show when=move||!session.region_counts.get().is_empty()><div class="region-counts">{move||session.region_counts.get().into_iter().take(100).map(|row|view!{<div><span>{row.acronym.or(row.name).unwrap_or_else(||format!("ID {}",row.id))}</span><strong>{row.count}</strong></div>}).collect_view()}</div></Show>
             </div>
+        </Show>
+        <Show when=move||!session.segmentation_trash.get().is_empty()>
+            <div class="layer-block"><details><summary>"Segmentation trash"</summary>
+                {move||session.segmentation_trash.get().into_iter().map(|entry|{let id=entry.id.clone();view!{<div class="row trash-entry"><span>{format!("{}{}{}",entry.name,if entry.labels{" · labels"}else{""},if entry.objects{" · objects"}else{""})}</span><button class="plain-button" on:click=move|_|session.restore_segmentation(id.clone())>"Restore"</button></div>}}).collect_view()}
+            </details></div>
         </Show>
     }
 }
@@ -4491,7 +6571,7 @@ fn FeatureControls() -> impl IntoView {
 #[component]
 fn AnnotationControls() -> impl IntoView {
     let session = expect_context::<Session>();
-    let new_name = RwSignal::new("manual".to_string());
+    let expanded = RwSignal::new(false);
     let import_text = RwSignal::new(String::new());
     let roi_choice = RwSignal::new(String::new());
     let active = move || {
@@ -4510,13 +6590,23 @@ fn AnnotationControls() -> impl IntoView {
         })
     };
     view! {
-        <h3>"Annotations"</h3>
-        <div class="hint">"Draw in XY. Double-click or Enter finishes a polygon or line. In Select, drag to edit, Alt-click an edge to add a vertex, Shift-click a vertex to remove it. Escape cancels; Ctrl+Z undoes."</div>
-        <div class="row">
-            <input type="text" class="annotation-name" aria-label="New annotation layer name" prop:value=move || new_name.get()
-                on:input=move |ev| new_name.set(event_target_value(&ev)) />
-            <button class="plain-button" on:click=move |_| session.create_annotation_layer(new_name.get_untracked())>"New layer"</button>
+        <div class="card-header section-card-header">
+            <button class="card-disclosure" aria-label="Show or hide annotation settings" aria-expanded=move||expanded.get().to_string() on:click=move|_|expanded.update(|value|*value=!*value)>{move||if expanded.get(){"▼"}else{"▶"}}</button>
+            <h3>"Annotations"</h3>
+            <Show when=move||session.annotation_loading.get()>
+                <span class="layer-meta busy">{move||session.annotation_loading_count.get().map(|count|format!("drawing {count}…")).unwrap_or_else(||"loading…".into())}</span>
+            </Show>
+            <button class="plain-button compact-button" on:click=move |_| {
+                if let Ok(Some(name)) = window().prompt_with_message_and_default("Name for the new annotation layer", "manual") {
+                    let name = name.trim();
+                    if !name.is_empty() { session.create_annotation_layer(name.to_string()); }
+                }
+            }>"New layer"</button>
+            <Show when=move||session.annotation_layer.get().is_some()>
+                <CardMenu on_delete=Callback::new(move |_|session.remove_annotation_layer())/>
+            </Show>
         </div>
+        <Show when=move||expanded.get()>
         <Show when=move || !session.annotation_roi_tables.get().is_empty()>
             <div class="row">
                 <select aria-label="Stored ROI table" on:change=move |ev| roi_choice.set(event_target_value(&ev))>
@@ -4538,8 +6628,6 @@ fn AnnotationControls() -> impl IntoView {
                         <option value=layer.id.to_string() prop:selected=move || session.annotation_layer.get() == Some(layer.id)>{layer.name}</option>
                     }).collect_view()}
                 </select>
-                <button class="plain-button" title="Remove this layer from the session; saved files stay in the dataset"
-                    on:click=move |_| session.remove_annotation_layer()>"Remove layer"</button>
             </div>
             <div class="row">
                 <input type="text" class="annotation-name" aria-label="Annotation save target"
@@ -4694,6 +6782,7 @@ fn AnnotationControls() -> impl IntoView {
                     on:click=move |_| session.import_annotations(import_text.get_untracked())>"Replace layer"</button>
             </details>
         </Show>
+        </Show>
     }
 }
 
@@ -4702,7 +6791,7 @@ fn LayerCard(layer: LayerChannelSummary) -> impl IntoView {
     let layer_id = layer.layer_id;
     let count = layer.channels.len();
     view! {
-        <div class="channel-control">
+        <div class="feature-card image-layer-card">
             <div class="channel-header">
                 <span class="layer-name" title=layer.name.clone()>{layer.name.clone()}</span>
                 <span class="layer-meta">{format!("{count} ch")}</span>

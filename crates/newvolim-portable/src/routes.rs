@@ -6,7 +6,9 @@ use std::{
     sync::Mutex,
 };
 
-use crate::session::{LocalLayerRenderRequest, LocalSession, SpatialChunkRegion};
+use crate::session::{
+    portable_scalar_type, LocalLayerRenderRequest, LocalSession, SpatialChunkRegion,
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use newvolim_render::{
     annotation_overlay, pick_annotation_overlays, project_annotation_overlays, AnnotationProjector,
@@ -1048,7 +1050,7 @@ pub fn palace_slice_payload(
         let transfer = palace_transfer_from_native_volume(volume)?;
         words
             .into_iter()
-            .flat_map(|word| transfer.classify(word as f32))
+            .flat_map(|word| transfer.classify(portable_scalar_value(volume.scalar_type, word)))
             .collect::<Vec<_>>()
     } else {
         let channel_words = (0..volume.channels.len())
@@ -1067,7 +1069,7 @@ pub fn palace_slice_payload(
             .flat_map(|pixel| {
                 let samples = channel_words
                     .iter()
-                    .map(|words| words[pixel] as f64)
+                    .map(|words| f64::from(portable_scalar_value(volume.scalar_type, words[pixel])))
                     .collect::<Vec<_>>();
                 let linear =
                     newvolim_render::composite_portable_scene_samples(&[(&transfers, &samples)])
@@ -1102,6 +1104,30 @@ pub fn portable_linear_premultiplied_to_srgb8(linear: [f32; 4]) -> [u8; 4] {
         encode(linear[2]),
         (alpha * 255.0).round() as u8,
     ]
+}
+
+fn portable_scalar_value(scalar_type: newvolim_render::PortableScalarType, word: u32) -> f32 {
+    match scalar_type {
+        newvolim_render::PortableScalarType::Uint8
+        | newvolim_render::PortableScalarType::Uint16
+        | newvolim_render::PortableScalarType::Uint32 => word as f32,
+        newvolim_render::PortableScalarType::Float32 => f32::from_bits(word),
+    }
+}
+
+fn palace_scalar_encoding(
+    scalar_type: newvolim_render::PortableScalarType,
+) -> palace_core::gpu::PortableScalarEncoding {
+    match scalar_type {
+        newvolim_render::PortableScalarType::Uint8
+        | newvolim_render::PortableScalarType::Uint16
+        | newvolim_render::PortableScalarType::Uint32 => {
+            palace_core::gpu::PortableScalarEncoding::Unsigned
+        }
+        newvolim_render::PortableScalarType::Float32 => {
+            palace_core::gpu::PortableScalarEncoding::Float32
+        }
+    }
 }
 
 /// Compose one portable scene plane in the first layer's physical voxel-center plane. Every
@@ -1219,7 +1245,10 @@ pub fn palace_scene_slice_rgba_with_sampling(
                             let mut remaining = source;
                             for page in pages {
                                 if remaining < page.words().len() {
-                                    return page.words()[remaining] as f64;
+                                    return f64::from(portable_scalar_value(
+                                        layer.scalar_type,
+                                        page.words()[remaining],
+                                    ));
                                 }
                                 remaining -= page.words().len();
                             }
@@ -1584,9 +1613,10 @@ pub fn palace_dvr_scene_from_native_camera(
                 .collect();
             let transfer = palace_core::gpu::PortableTransferFunction::new(lo, hi, lut)
                 .ok_or("scene transfer is invalid")?;
-            channels.push(palace_core::gpu::PortableDvrSceneChannel::new(
-                volume, transfer,
-            ));
+            channels.push(
+                palace_core::gpu::PortableDvrSceneChannel::new(volume, transfer)
+                    .with_scalar_encoding(palace_scalar_encoding(layer.scalar_type)),
+            );
         }
         layers.push(
             palace_core::gpu::PortableDvrSceneLayer::new(channels)
@@ -1905,6 +1935,7 @@ struct DemandLayer {
     channels: Vec<newvolim_render::SelectedChannel>,
     dimensions: [u32; 3],
     grid: palace_core::gpu::PortableChunkGrid,
+    scalar_type: newvolim_render::PortableScalarType,
     transform: newvolim_scene::LayerTransform,
     minimum: [f32; 3],
     maximum: [f32; 3],
@@ -1988,6 +2019,7 @@ fn prepare_demand_scene_inner(
             channels,
             dimensions,
             grid,
+            scalar_type: portable_scalar_type(&source.dtype).map_err(|error| error.to_string())?,
             transform,
             minimum,
             maximum,
@@ -2129,15 +2161,18 @@ pub fn assemble_demand_scene(
                 pages,
             )
             .ok_or("demand-driven scene volume is invalid")?;
-            scene_channels.push(palace_core::gpu::PortableDvrSceneChannel::with_residency(
-                volume,
-                scene.transfers[loop_index].clone(),
-                palace_core::gpu::PortableDvrSceneResidency::new(
-                    layer.grid.chunk_shape_xyz(),
-                    *tag,
+            scene_channels.push(
+                palace_core::gpu::PortableDvrSceneChannel::with_residency(
+                    volume,
+                    scene.transfers[loop_index].clone(),
+                    palace_core::gpu::PortableDvrSceneResidency::new(
+                        layer.grid.chunk_shape_xyz(),
+                        *tag,
+                    )
+                    .ok_or("residency tag is outside the portable key")?,
                 )
-                .ok_or("residency tag is outside the portable key")?,
-            ));
+                .with_scalar_encoding(palace_scalar_encoding(layer.scalar_type)),
+            );
             loop_index += 1;
         }
         scene_layers.push(
