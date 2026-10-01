@@ -46,7 +46,7 @@ use newvolim_portable::{
     },
     session::{LayerChannelSummary, LocalSession},
 };
-use newvolim_protocol::{LabelTileQuery, ObjectsQuery};
+use newvolim_protocol::{LabelTileQuery, ObjectOverlayRequest, ObjectsQuery};
 use newvolim_render::{ColorEncoding, ColorFormat, DepthAttachment, PhysicalExtent, RenderTarget};
 use newvolim_scene::{qupath::Annotation as QuPathAnnotation, qupath_geojson};
 use palace_frame::{
@@ -280,6 +280,8 @@ struct FrameJob {
     dataset: String,
     sessions: SessionStore,
     annotations: AnnotationStore,
+    features: FeatureStore,
+    object_overlays: Vec<ObjectOverlayRequest>,
     root: PathBuf,
     size: FrameSize,
     controls: CameraControls,
@@ -433,6 +435,8 @@ struct FrameRequest {
     slice_axis: u32,
     #[serde(default)]
     slice_zooms: Option<[f64; 3]>,
+    #[serde(default)]
+    object_overlays: Vec<ObjectOverlayRequest>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
@@ -1057,11 +1061,26 @@ async fn annotation_projection(
         .annotations
         .layers(&dataset, &root)
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
-    let visible = layers
+    let mut visible = layers
         .iter()
         .filter(|layer| layer.visible)
         .flat_map(|layer| layer.annotations.iter().cloned())
         .collect::<Vec<_>>();
+    if let Some(encoded) = query.object_overlays.as_deref() {
+        let requests: Vec<ObjectOverlayRequest> =
+            serde_json::from_str(encoded).map_err(|error| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid object overlays: {error}"),
+                )
+            })?;
+        visible.extend(
+            state
+                .features
+                .object_overlay_annotations(&root, &requests)
+                .map_err(|message| (StatusCode::BAD_REQUEST, message))?,
+        );
+    }
     session
         .set_qupath_annotations(&visible)
         .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
@@ -1199,6 +1218,8 @@ struct SceneQuery {
     orientation: Option<String>,
     #[serde(default)]
     focus_xyz: Option<String>,
+    #[serde(default)]
+    object_overlays: Option<String>,
 }
 
 /// Everything a browser uploads to run the desktop's scene shader itself, byte for byte what
@@ -1624,6 +1645,15 @@ async fn rescan_datasets(State(state): State<AppState>) -> Result<Json<DatasetLi
                 "dataset listing lock failed".into(),
             )
         })? = entries;
+        scan_state
+            .features
+            .invalidate_discovery()
+            .map_err(|message| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("feature cache invalidation failed: {message}"),
+                )
+            })?;
         scan_state.dataset_list().map(Json)
     })
     .await
@@ -2667,6 +2697,8 @@ async fn enqueue_render(
             dataset: request.dataset.clone(),
             sessions: state.sessions.clone(),
             annotations: state.annotations.clone(),
+            features: state.features.clone(),
+            object_overlays: request.object_overlays,
             root,
             size,
             controls,
@@ -2975,11 +3007,15 @@ fn start_render(job: FrameJob, completed_tx: &mpsc::UnboundedSender<RenderComple
                     job.annotations
                         .layers(&job.dataset, &job.root)
                         .and_then(|layers| {
-                            let visible = layers
+                            let mut visible = layers
                                 .iter()
                                 .filter(|layer| layer.visible)
                                 .flat_map(|layer| layer.annotations.iter().cloned())
                                 .collect::<Vec<_>>();
+                            visible.extend(
+                                job.features
+                                    .object_overlay_annotations(&job.root, &job.object_overlays)?,
+                            );
                             session
                                 .set_qupath_annotations(&visible)
                                 .map_err(|error| error.to_string())
@@ -3188,6 +3224,8 @@ mod tests {
             dataset: "test".to_owned(),
             sessions: SessionStore::default(),
             annotations: AnnotationStore::default(),
+            features: FeatureStore::default(),
+            object_overlays: Vec::new(),
             root: PathBuf::from("/tmp/test.ome.zarr"),
             size: FrameSize::new(1, 1).unwrap(),
             controls: CameraControls::default(),
@@ -3909,6 +3947,7 @@ mod tests {
             z,
             slice_axis: 2,
             slice_zooms: None,
+            object_overlays: Vec::new(),
         };
         assert_eq!(
             request_crosshair(&request(RenderView::Orthogonal, Some(5), Some(6), Some(7))),
@@ -4817,6 +4856,7 @@ mod tests {
                 z: None,
                 slice_axis: 2,
                 slice_zooms: None,
+                object_overlays: Vec::new(),
             },
         )
         .await
@@ -4854,6 +4894,7 @@ mod tests {
                 z: Some(u32::MAX),
                 slice_axis: 2,
                 slice_zooms: None,
+                object_overlays: Vec::new(),
             },
         )
         .await

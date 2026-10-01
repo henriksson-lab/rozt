@@ -14,6 +14,10 @@ use std::{
 
 use fs2::FileExt;
 use newvolim_io::{read_array_info, read_array_region, read_dataset_metadata};
+use newvolim_protocol::ObjectOverlayRequest;
+use newvolim_scene::qupath::{
+    Annotation as QuPathAnnotation, Geometry as QuPathGeometry, ObjectType, Plane,
+};
 use ngff_object_table::{DType as NativeDType, TableReader as NativeTableReader};
 use serde::{Deserialize, Serialize};
 
@@ -579,6 +583,85 @@ pub struct FeatureStore {
 }
 
 impl FeatureStore {
+    /// Palace accepts 4,096 projected primitives. Object points consume one each; reserve the
+    /// remainder for editable annotations already in the scene.
+    const MAX_3D_OBJECTS: usize = 3_072;
+
+    pub fn invalidate_discovery(&self) -> Result<(), String> {
+        self.datasets
+            .lock()
+            .map_err(|_| "feature cache lock was poisoned")?
+            .clear();
+        self.gates
+            .lock()
+            .map_err(|_| "gate cache lock was poisoned")?
+            .clear();
+        Ok(())
+    }
+
+    pub fn object_overlay_annotations(
+        &self,
+        root: &Path,
+        requests: &[ObjectOverlayRequest],
+    ) -> Result<Vec<QuPathAnnotation>, String> {
+        let mut output = Vec::new();
+        for request in requests {
+            if output.len() >= Self::MAX_3D_OBJECTS {
+                break;
+            }
+            let gate = request
+                .gate
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|error| format!("invalid object overlay gate: {error}"))?;
+            let result = self.query_objects_filtered(
+                root,
+                &request.name,
+                request.bounds,
+                100_000,
+                request.toggled_only,
+                gate.as_ref(),
+            )?;
+            if result.too_dense {
+                continue;
+            }
+            for point in result
+                .points
+                .into_iter()
+                .take(Self::MAX_3D_OBJECTS - output.len())
+            {
+                let color = request
+                    .color_by
+                    .and_then(|column| {
+                        request
+                            .color_range
+                            .zip(point.values.get(column).copied().flatten())
+                    })
+                    .map(|([lo, hi], value)| {
+                        object_measurement_color(if hi > lo {
+                            (value - lo) / (hi - lo)
+                        } else {
+                            0.5
+                        })
+                    })
+                    .unwrap_or(request.color);
+                output.push(QuPathAnnotation {
+                    id: point.id.unwrap_or(point.row as u64 + 1),
+                    geometry: QuPathGeometry::Point([point.x, point.y]),
+                    plane: Plane::at(point.z.floor().max(0.0) as i32, 0),
+                    // Internal marker consumed by the 3D projector. Detection centroids are
+                    // display overlays and must remain visible over an opaque volume surface.
+                    label: format!("\0rozt-object:{}", request.name),
+                    color: Some(color),
+                    object_type: ObjectType::Detection,
+                    locked: true,
+                    ..QuPathAnnotation::default()
+                });
+            }
+        }
+        Ok(output)
+    }
     fn label_review_name(name: &str) -> String {
         format!("label--{name}")
     }
@@ -2175,6 +2258,17 @@ impl FeatureStore {
         result.sort_by(|a, b| b.count.cmp(&a.count).then(a.id.cmp(&b.id)));
         Ok(result)
     }
+}
+
+fn object_measurement_color(value: f64) -> [u8; 3] {
+    let value = value.clamp(0.0, 1.0);
+    let stops = [[42., 24., 98.], [33., 145., 140.], [246., 211., 69.]];
+    let (left, right, t) = if value < 0.5 {
+        (stops[0], stops[1], value * 2.0)
+    } else {
+        (stops[1], stops[2], (value - 0.5) * 2.0)
+    };
+    std::array::from_fn(|axis| (left[axis] + (right[axis] - left[axis]) * t).round() as u8)
 }
 
 impl ObjectTable {

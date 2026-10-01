@@ -7,6 +7,7 @@
 //! key spelling is pinned by tests here. This module is plain `serde` and compiles natively so
 //! those tests run with the workspace.
 
+pub use newvolim_protocol::ObjectOverlayRequest;
 use newvolim_protocol::{LabelTileQuery, ObjectsQuery};
 use newvolim_scene::qupath::Annotation;
 use serde::{Deserialize, Serialize};
@@ -62,6 +63,7 @@ pub fn annotation_projection_url(
     zoom: f32,
     orientation: [f32; 4],
     focus_xyz: Option<[f32; 3]>,
+    object_overlays: &[ObjectOverlayRequest],
 ) -> String {
     let mut url = format!(
         "{}/projection?width={width}&height={height}&zoom={zoom}&orientation={}",
@@ -81,6 +83,12 @@ pub fn annotation_projection_url(
                 .collect::<Vec<_>>()
                 .join(","),
         );
+    }
+    if !object_overlays.is_empty() {
+        url.push_str("&objectOverlays=");
+        url.push_str(&encode_path(
+            &serde_json::to_string(object_overlays).unwrap_or_default(),
+        ));
     }
     url
 }
@@ -656,6 +664,8 @@ pub struct FrameRequest {
     pub slice_axis: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slice_zooms: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub object_overlays: Vec<ObjectOverlayRequest>,
 }
 
 /// A channel edit over the socket: the edit plus the dataset and a request id, flattened.
@@ -1152,6 +1162,7 @@ mod tests {
             z: None,
             slice_axis: 2,
             slice_zooms: None,
+            object_overlays: Vec::new(),
         })
         .unwrap();
         assert_eq!(
@@ -1174,6 +1185,7 @@ mod tests {
             z: Some(3),
             slice_axis: 2,
             slice_zooms: Some([1.0, 2.0, 3.0]),
+            object_overlays: Vec::new(),
         })
         .unwrap();
         assert_eq!(orthogonal["view"], "orthogonal");
@@ -1205,6 +1217,7 @@ mod tests {
             z: None,
             slice_axis: 2,
             slice_zooms: None,
+            object_overlays: Vec::new(),
         };
         assert_eq!(
             serde_json::to_value(&request).unwrap()["orientation"],
@@ -1335,7 +1348,8 @@ mod tests {
             10,
             1.0,
             [0.0, 0.0, 0.0, 1.0],
-            Some([0.25, 0.5, 0.75])
+            Some([0.25, 0.5, 0.75]),
+            &[],
         )
         .ends_with("focusXyz=0.25,0.5,0.75"));
         assert_eq!(frames_socket_url("http://h:1"), "ws://h:1/v1/frames");

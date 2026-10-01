@@ -308,11 +308,21 @@ pub struct DesktopAnnotationProjector<'a> {
 impl DesktopAnnotationProjector<'_> {
     pub fn projection(&self, position: [f64; 3]) -> Option<ProjectedAnnotationVertex> {
         let [x, y, z] = self.session.physical_point_voxel_xyz_f64(position).ok()?;
+        let spacing = self
+            .session
+            .portable_level_spacings()
+            .ok()?
+            .into_iter()
+            .next()?;
         let projection = project_point_for_local_zarr(
             self.root,
             self.size,
             self.controls,
-            [z as f32, y as f32, x as f32],
+            [
+                z as f32 * spacing[2],
+                y as f32 * spacing[1],
+                x as f32 * spacing[0],
+            ],
         )
         .ok()??;
         Some(ProjectedAnnotationVertex {
@@ -351,6 +361,7 @@ impl AnnotationProjector for DesktopAnnotationProjector<'_> {
 struct FittedAnnotationProjector<'a> {
     session: &'a LocalSession,
     basis: palace_frame::CameraRayBasis,
+    spacing_zyx: [f32; 3],
     size: FrameSize,
 }
 
@@ -360,7 +371,11 @@ impl FittedAnnotationProjector<'_> {
         let projection = palace_frame::project_point_with_basis(
             self.basis,
             self.size,
-            [z as f32, y as f32, x as f32],
+            [
+                z as f32 * self.spacing_zyx[0],
+                y as f32 * self.spacing_zyx[1],
+                x as f32 * self.spacing_zyx[2],
+            ],
         )?;
         Some(ProjectedAnnotationVertex {
             pixel: projection.pixel,
@@ -492,13 +507,23 @@ pub fn project_session_annotation_records(
     let projector = FittedAnnotationProjector {
         session,
         basis,
+        spacing_zyx: [spacing[2], spacing[1], spacing[0]],
         size,
     };
     let extent = PhysicalExtent::new(size.width, size.height).map_err(|error| error.to_string())?;
     let mut records = Vec::new();
-    for overlay in &overlays {
+    for (annotation, overlay) in session.annotations().iter().zip(&overlays) {
         match project_annotation_overlays(std::slice::from_ref(overlay), extent, &projector) {
-            Ok(mut projected) => records.append(&mut projected),
+            Ok(mut projected) => {
+                if annotation.label.starts_with("\0rozt-object:") {
+                    for primitive in &mut projected {
+                        for vertex in &mut primitive.vertices {
+                            vertex.ray_distance = 0.0;
+                        }
+                    }
+                }
+                records.append(&mut projected)
+            }
             // When a close camera crosses an annotation plane, a vertex can lie behind the
             // eye. The volume frame remains valid; only that overlay is unavailable.
             Err(
@@ -5603,6 +5628,19 @@ mod tests {
         session.add_point_annotation("point", [16, 21, 4]).unwrap();
         let size = FrameSize::new(160, 120).unwrap();
         let extent = PhysicalExtent::new(size.width, size.height).unwrap();
+        let shape = session.summary().voxel_shape_xyz.unwrap();
+        let centre_voxel = shape.map(|extent| extent as f64 * 0.5);
+        let centre = session.voxel_point_physical_f64(centre_voxel).unwrap();
+        let projected_centre = DesktopAnnotationProjector {
+            session: &session,
+            root: &root,
+            size,
+            controls: CameraControls::default(),
+        }
+        .projection(centre)
+        .unwrap();
+        assert!((projected_centre.pixel[0] - 79.5).abs() < 1e-4);
+        assert!((projected_centre.pixel[1] - 59.5).abs() < 1e-4);
         for controls in [
             CameraControls::default(),
             CameraControls {

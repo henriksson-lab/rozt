@@ -70,6 +70,22 @@ pub struct LabelTileQuery {
     pub highlight_gate: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ObjectOverlayRequest {
+    pub name: String,
+    pub color: [u8; 3],
+    pub bounds: [f64; 6],
+    #[serde(default)]
+    pub toggled_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_by: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_range: Option<[f64; 2]>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,6 +114,36 @@ mod tests {
             "x0=1&x1=2&y0=3&y1=4&toggled_only=true"
         )
         .is_err());
+    }
+
+    #[test]
+    fn object_overlay_has_one_strict_camel_case_wire_contract() {
+        let overlay = ObjectOverlayRequest {
+            name: "detections".into(),
+            color: [1, 2, 3],
+            bounds: [0.0, 10.0, 0.0, 20.0, 0.0, 30.0],
+            toggled_only: true,
+            gate: Some(r#"{"all":[]}"#.into()),
+            color_by: Some(4),
+            color_range: Some([2.0, 8.0]),
+        };
+        let wire = serde_json::to_value(&overlay).unwrap();
+        assert_eq!(wire["toggledOnly"], true);
+        assert_eq!(wire["colorBy"], 4);
+        assert_eq!(wire["colorRange"], serde_json::json!([2.0, 8.0]));
+        assert_eq!(
+            serde_json::from_value::<ObjectOverlayRequest>(wire).unwrap(),
+            overlay
+        );
+        assert!(
+            serde_json::from_value::<ObjectOverlayRequest>(serde_json::json!({
+                "name": "detections",
+                "color": [1, 2, 3],
+                "bounds": [0, 10, 0, 20, 0, 30],
+                "toggled_only": true
+            }))
+            .is_err()
+        );
     }
 
     #[test]

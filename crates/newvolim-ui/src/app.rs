@@ -799,6 +799,9 @@ impl Session {
                 Ok(list) => {
                     let count = list.datasets.len();
                     self.apply_dataset_list(list);
+                    if self.dataset.get_untracked().is_some() {
+                        self.refresh_features();
+                    }
                     self.status.set(format!("Found {count} datasets"));
                 }
                 Err(message) => self.fail(message),
@@ -1201,6 +1204,8 @@ impl Session {
                         }
                     });
                     self.reload_object_layer(name.clone());
+                    self.feature_generation
+                        .update(|value| *value = value.wrapping_add(1));
                     if let Some(id) = deleted_id {
                         self.review_undo_toast.set(Some((name.clone(), id)));
                     } else if operation == ReviewOperation::Restore {
@@ -1672,6 +1677,7 @@ impl Session {
         {
             self.load_object_layer(name, bounds, 140);
         }
+        self.request_volume();
     }
 
     fn reload_object_layer(self, name: String) {
@@ -2844,6 +2850,7 @@ impl Session {
             z: crosshair.map(|c| c[2]),
             slice_axis: [2, 1, 0][pane_index],
             slice_zooms: Some(zooms),
+            object_overlays: Vec::new(),
         };
         self.socket_send(serde_json::to_string(&request).expect("FrameRequest serializes"));
     }
@@ -2894,8 +2901,70 @@ impl Session {
             z: None,
             slice_axis: 2,
             slice_zooms: None,
+            object_overlays: self.object_overlay_requests(),
         };
         self.socket_send(serde_json::to_string(&request).expect("FrameRequest serializes"));
+    }
+
+    fn object_overlay_requests(self) -> Vec<ObjectOverlayRequest> {
+        let shape = self.voxel_shape.get_untracked().unwrap_or([1; 3]);
+        let fallback = [
+            0.0,
+            shape[0] as f64,
+            0.0,
+            shape[1] as f64,
+            0.0,
+            shape[2] as f64,
+        ];
+        let mut viewport = self.last_object_bounds.get_value().unwrap_or(fallback);
+        viewport[4] = 0.0;
+        viewport[5] = shape[2] as f64;
+        let editor = self.gate_editor.get_untracked();
+        self.object_layers
+            .get_untracked()
+            .into_iter()
+            .filter(|layer| layer.visible)
+            .map(|layer| {
+                let mut gate = GateDefinition::default();
+                for (index, range) in layer.filters.iter().enumerate() {
+                    if let (Some([min, max]), Some(column)) =
+                        (range, layer.summary.columns.get(index))
+                    {
+                        gate.all.push(GateClause::Range {
+                            range: RangeGate {
+                                column: column.name.clone(),
+                                min: *min,
+                                max: *max,
+                            },
+                        });
+                    }
+                }
+                if layer.display_mode == ObjectDisplayMode::Gated {
+                    if let Some(current) = editor
+                        .as_ref()
+                        .filter(|editor| editor.object_name == layer.summary.name)
+                    {
+                        gate.all.extend(current.gate.all.clone());
+                    }
+                }
+                ObjectOverlayRequest {
+                    name: layer.summary.name.clone(),
+                    color: layer.color,
+                    bounds: viewport,
+                    toggled_only: layer.display_mode == ObjectDisplayMode::Toggled,
+                    gate: (!gate.all.is_empty())
+                        .then(|| serde_json::to_string(&gate).expect("gate serializes")),
+                    color_by: layer.color_by,
+                    color_range: layer.color_by.and_then(|column| {
+                        layer
+                            .summary
+                            .columns
+                            .get(column)
+                            .and_then(|metadata| metadata.range)
+                    }),
+                }
+            })
+            .collect()
     }
 
     fn render_in_browser(self, dataset: String) {
@@ -3002,11 +3071,13 @@ impl Session {
                         .take(pixels)
                         .flat_map(|word| word.to_le_bytes())
                         .collect();
+                    let object_overlays = self.object_overlay_requests();
                     if self
                         .annotation_layers
                         .get_untracked()
                         .iter()
                         .any(|layer| layer.visible && !layer.annotations.is_empty())
+                        || !object_overlays.is_empty()
                     {
                         let url = annotation_projection_url(
                             origin,
@@ -3016,6 +3087,7 @@ impl Session {
                             camera.zoom,
                             camera.orientation,
                             focus_xyz,
+                            &object_overlays,
                         );
                         let words: Vec<u32> = get_json(&url).await?;
                         let primitives = projected_annotations_from_words(&words)?;
@@ -3851,6 +3923,18 @@ pub fn App() -> impl IntoView {
     let session = Session::new();
     provide_context(session);
     session.connect();
+    Effect::new(move |_| {
+        let _ = session.feature_generation.get();
+        if session.dataset.get_untracked().is_some()
+            && session
+                .object_layers
+                .get_untracked()
+                .iter()
+                .any(|layer| layer.visible)
+        {
+            session.request_volume();
+        }
+    });
     spawn_local(async move {
         loop {
             gloo_timers::future::TimeoutFuture::new(3_000).await;
@@ -6533,7 +6617,7 @@ fn FeatureControls() -> impl IntoView {
                         <CardMenu on_delete=Callback::new(move |_|session.trash_segmentation(delete_name.clone()))/>
                     </div>
                     <div class="card-content" class:hidden=move||!expanded.get()>
-                    <div class="row"><label>"Color "<input type="color" prop:value=color_hex(layer.color) on:input=move|ev|if let Some(value)=parse_color_hex(&event_target_value(&ev)){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==color_name){v.color=value})}/></label><label><input type="checkbox" prop:checked=layer.hollow on:change=move|ev|{let value=event_target_checked(&ev);session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==hollow_name){v.hollow=value})}/>" Rings"</label></div>
+                    <div class="row"><label>"Color "<input type="color" prop:value=color_hex(layer.color) on:input=move|ev|if let Some(value)=parse_color_hex(&event_target_value(&ev)){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==color_name){v.color=value});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/></label><label><input type="checkbox" prop:checked=layer.hollow on:change=move|ev|{let value=event_target_checked(&ev);session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==hollow_name){v.hollow=value})}/>" Rings"</label></div>
                     <label class="compact-control">"Size"<input type="range" min="2" max="40" step="1" prop:value=layer.size.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==size_name){v.size=value})}/></label>
                     <label class="compact-control">"Opacity"<input type="range" min="0" max="1" step="0.05" prop:value=layer.opacity.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==opacity_name){v.opacity=value})}/></label>
                     <label class="compact-control">"Show"<select on:change=move|ev|{let mode=match event_target_value(&ev).as_str(){"toggled"=>ObjectDisplayMode::Toggled,"gated"=>ObjectDisplayMode::Gated,_=>ObjectDisplayMode::All};session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==mode_name){v.display_mode=mode});session.feature_generation.update(|v|*v=v.wrapping_add(1));}><option value="all" prop:selected=layer.display_mode==ObjectDisplayMode::All>"all"</option><option value="toggled" prop:selected=layer.display_mode==ObjectDisplayMode::Toggled>"toggled"</option><option value="gated" disabled=move||session.gate_editor.get().as_ref().is_none_or(|editor|editor.object_name!=gate_mode_name||editor.gate.all.is_empty()) prop:selected=layer.display_mode==ObjectDisplayMode::Gated>"gated"</option></select></label>
@@ -6548,8 +6632,8 @@ fn FeatureControls() -> impl IntoView {
                     </div></details>
                     {layer.review.as_ref().filter(|review|!review.recently_deleted.is_empty()).map(|review|view!{<details><summary>{format!("Recently deleted ({})",review.recently_deleted.len())}</summary><div class="recently-deleted">{review.recently_deleted.iter().copied().map(|id|{let name=restore_name.clone();view!{<button class="plain-button" on:click=move|_|session.mutate_object_review(name.clone(),vec![id],ReviewOperation::Restore)>{format!("Restore {id}")}</button>}}).collect_view()}</div></details>})}
                     {layer.summary.has_z.then(||view!{<label class="compact-control">"Z slab"<input type="range" min="0" max="64" step="1" prop:value=layer.slab.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==slab_name){v.slab=value});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/></label>})}
-                    <label class="compact-control">"Color by"<select on:change=move|ev|{let value=event_target_value(&ev).parse().ok();session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==color_by_name){v.color_by=value})}><option value="">"fixed"</option>{layer.summary.columns.iter().enumerate().filter(|(_,v)|v.numeric).map(|(i,v)|view!{<option value=i.to_string() prop:selected=layer.color_by==Some(i)>{v.name.clone()}</option>}).collect_view()}</select></label>
-                    {layer.summary.columns.iter().enumerate().filter_map(|(column,meta)|meta.range.map(|range|{let filter=layer.filters[column].unwrap_or(range);let low_name=name.clone();let high_name=name.clone();view!{<div class="measurement-filter"><span>{meta.name.clone()}</span><input type="number" step="any" prop:value=filter[0].to_string() on:change=move|ev|{if let Ok(value)=event_target_value(&ev).parse::<f64>(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==low_name){let mut f=v.filters[column].unwrap_or(range);f[0]=value.min(f[1]);v.filters[column]=Some(f)})}}/><span>"–"</span><input type="number" step="any" prop:value=filter[1].to_string() on:change=move|ev|{if let Ok(value)=event_target_value(&ev).parse::<f64>(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==high_name){let mut f=v.filters[column].unwrap_or(range);f[1]=value.max(f[0]);v.filters[column]=Some(f)})}}/></div>}})).collect_view()}
+                    <label class="compact-control">"Color by"<select on:change=move|ev|{let value=event_target_value(&ev).parse().ok();session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==color_by_name){v.color_by=value});session.feature_generation.update(|v|*v=v.wrapping_add(1));}><option value="">"fixed"</option>{layer.summary.columns.iter().enumerate().filter(|(_,v)|v.numeric).map(|(i,v)|view!{<option value=i.to_string() prop:selected=layer.color_by==Some(i)>{v.name.clone()}</option>}).collect_view()}</select></label>
+                    {layer.summary.columns.iter().enumerate().filter_map(|(column,meta)|meta.range.map(|range|{let filter=layer.filters[column].unwrap_or(range);let low_name=name.clone();let high_name=name.clone();view!{<div class="measurement-filter"><span>{meta.name.clone()}</span><input type="number" step="any" prop:value=filter[0].to_string() on:change=move|ev|{if let Ok(value)=event_target_value(&ev).parse::<f64>(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==low_name){let mut f=v.filters[column].unwrap_or(range);f[0]=value.min(f[1]);v.filters[column]=Some(f)});session.feature_generation.update(|v|*v=v.wrapping_add(1));}}/><span>"–"</span><input type="number" step="any" prop:value=filter[1].to_string() on:change=move|ev|{if let Ok(value)=event_target_value(&ev).parse::<f64>(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==high_name){let mut f=v.filters[column].unwrap_or(range);f[1]=value.max(f[0]);v.filters[column]=Some(f)});session.feature_generation.update(|v|*v=v.wrapping_add(1));}}/></div>}})).collect_view()}
                     <div class="feature-inspection" class:error=layer.too_dense>{if layer.too_dense{format!("{} detections in view · zoom in to show them (limit 100,000)",layer.total_in_view)}else if layer.visible&&drawn!=layer.points.len(){format!("{drawn} drawn · {} loaded",layer.points.len())}else if layer.visible{format!("{drawn} detections in view")}else{"Hidden · enable when zoomed into the area you want".into()}}</div>
                     {layer.selected.as_ref().and_then(|selected|selected.get("id").and_then(|id|id.as_u64()).map(|id|(id,selected.get("toggled").and_then(|v|v.as_bool()).unwrap_or(true)))).map(|(id,toggled)|{let toggle_name=name.clone();let delete_object_name=name.clone();view!{<div class="row"><button class="plain-button" on:click=move|_|session.mutate_object_review(toggle_name.clone(),vec![id],if toggled{ReviewOperation::Exclude}else{ReviewOperation::Include})>{if toggled{"Exclude"}else{"Include"}}</button><button class="plain-button" on:click=move|_|session.mutate_object_review(delete_object_name.clone(),vec![id],ReviewOperation::Delete)>"Delete object"</button></div>}})}
                     {layer.selected.as_ref().map(|selected|view!{<pre class="object-inspection">{serde_json::to_string_pretty(selected).unwrap_or_default()}</pre>})}
