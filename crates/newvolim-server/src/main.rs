@@ -16,6 +16,7 @@ use std::{
 };
 
 mod annotation_store;
+mod access_policy;
 mod auth_store;
 mod batch_backend;
 mod feature_store;
@@ -25,6 +26,7 @@ mod job_store;
 mod pyramid_job;
 mod sam_mask_store;
 mod sam_worker;
+mod tracking;
 use annotation_store::{
     AnnotationLayer, AnnotationSaveReport, AnnotationStore, RoiSaveReport, RoiTableSummary,
 };
@@ -39,7 +41,7 @@ use axum::{
     body::Body,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        DefaultBodyLimit, Extension, Path as AxumPath, Query, State,
+        DefaultBodyLimit, Extension, MatchedPath, Path as AxumPath, Query, State,
     },
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
@@ -65,6 +67,7 @@ use newvolim_portable::{
     session::{DatasetPixels, LayerChannelSummary, LocalSession},
 };
 use newvolim_protocol::{
+    AccessClass, OperationPolicy,
     decode_sam_mask_patch, encode_sam_preview_binary, AuthSession, JobDetail, JobEventPage,
     JobLabelPreviewSummary, JobLogSlice, JobNotification, JobNotificationReason,
     JobOutputRootSummary, JobRunProgress, JobSubmission, JobSummary, LabelTileQuery, LoginRequest,
@@ -75,7 +78,7 @@ use newvolim_protocol::{
     SAM_MASK_PATCH_CONTENT_TYPE, SAM_PREVIEW_BINARY_CONTENT_TYPE,
 };
 use newvolim_render::{ColorEncoding, ColorFormat, DepthAttachment, PhysicalExtent, RenderTarget};
-use newvolim_residency::points::{MarkerPoint, MarkerSet};
+use newvolim_residency::points::MarkerSet;
 use newvolim_scene::{qupath::Annotation as QuPathAnnotation, qupath_geojson};
 use palace_frame::{
     render_local_zarr_orthogonal_at_png, render_local_zarr_with_camera_attachments, CameraControls,
@@ -270,6 +273,20 @@ enum UserCommand {
         username: String,
         #[arg(long)]
         password_stdin: bool,
+        /// The account may view data but not change it or run jobs.
+        #[arg(long)]
+        readonly: bool,
+    },
+    /// Make an account read-only, or with `--off` lift it.
+    Readonly {
+        username: String,
+        #[arg(long)]
+        off: bool,
+    },
+    /// The passwordless guest account the login page offers.
+    Guest {
+        #[command(subcommand)]
+        command: GuestCommand,
     },
     SetPassword {
         username: String,
@@ -282,10 +299,25 @@ enum UserCommand {
     List,
 }
 
+#[derive(Subcommand)]
+enum GuestCommand {
+    /// Offer passwordless guest access (read-only unless `--writable`).
+    Enable {
+        #[arg(long)]
+        writable: bool,
+    },
+    /// Stop offering guest access and end guest sessions.
+    Disable,
+}
+
 #[derive(Clone)]
 struct AppState {
     /// Browser clients receive only these stable names, never an arbitrary filesystem path.
+    /// Each name maps to the image root its pixels come from.
     datasets: Arc<RwLock<HashMap<String, PathBuf>>>,
+    /// Overlay datasets: name -> the overlay root its labels, tables and review state live
+    /// under. Its pixels come from the image root in `datasets`. See [`discover_overlays`].
+    overlays: Arc<RwLock<HashMap<String, PathBuf>>>,
     /// Browser-safe relative disk paths for the dataset picker.
     dataset_entries: Arc<RwLock<Vec<DatasetListEntry>>>,
     registry_config: RegistryConfig,
@@ -324,6 +356,19 @@ impl AppState {
             )
         })?;
         resolve_frame_dataset(&datasets, name)
+    }
+
+    /// The root a dataset's labels, tables and review state live under: an overlay dataset's
+    /// own root, otherwise the image root.
+    fn resolve_features(&self, name: &str) -> Result<PathBuf, ApiError> {
+        let image_root = self.resolve_dataset(name)?;
+        let overlays = self.overlays.read().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "overlay registry lock failed".into(),
+            )
+        })?;
+        Ok(overlays.get(name).cloned().unwrap_or(image_root))
     }
 
     fn dataset_list(&self) -> Result<DatasetList, ApiError> {
@@ -524,6 +569,8 @@ struct FrameJob {
     features: FeatureStore,
     object_overlays: Vec<ObjectOverlayRequest>,
     root: PathBuf,
+    /// Where the overlays' tables live: `root`, or an overlay dataset's own root.
+    feature_root: PathBuf,
     size: FrameSize,
     controls: CameraControls,
     view: RenderView,
@@ -554,7 +601,7 @@ fn render_volume_frame(
     root: &Path,
     size: FrameSize,
     controls: CameraControls,
-    markers: &[MarkerPoint],
+    markers: &MarkerSet,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>, &'static str), String> {
     if let Some(session) = session {
         let request = NativePortableDrawRequest {
@@ -736,6 +783,13 @@ struct DatasetListEntry {
     name: String,
     /// Safe path components relative to a configured discovery directory.
     path: Vec<String>,
+    /// For an overlay dataset: the name of the image dataset it overlays, when that image is
+    /// itself registered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overlay_of: Option<String>,
+    /// For an image dataset: the overlay datasets that point at it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    overlays: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -846,6 +900,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.secure_cookie,
         args.session_lifetime_hours,
     )?;
+    if auth.required() && auth.enabled_user_count()? == 0 {
+        eprintln!(
+            "warning: login is required but {} has no enabled accounts, so nobody can sign in. \
+             Add one with `newvolim-server --auth-db {} users add <name>` or offer guest access \
+             with `users guest enable`.",
+            auth_db.display(),
+            auth_db.display()
+        );
+    }
     let (render_queue, queue_receiver) = mpsc::channel(8);
     tokio::spawn(render_dispatcher(queue_receiver));
     let policy = LocalSourcePolicy::new(args.allow_root)?;
@@ -867,9 +930,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         listing_roots: listing_roots.clone(),
         policy: policy.clone(),
     };
-    let datasets =
+    let mut datasets =
         parse_dataset_registry(args.dataset, dataset_directories, &output_roots, &policy)?;
-    let dataset_entries = dataset_list_entries(&datasets, &listing_roots);
+    let overlays = register_overlays(&mut datasets, &listing_roots, &policy);
+    let dataset_entries =
+        with_overlay_entries(dataset_list_entries(&datasets, &listing_roots), &datasets, &overlays, &listing_roots);
     let maximum_memory = args.job_max_memory_per_node;
     let sam_checkpoint = args.sam_checkpoint.clone();
     let cellpose = args
@@ -952,6 +1017,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pixels = DatasetPixels::new(maximum_memory, pixel_cache_capacity);
     let state = AppState {
         datasets: Arc::new(RwLock::new(datasets)),
+        overlays: Arc::new(RwLock::new(overlays)),
         dataset_entries: Arc::new(RwLock::new(dataset_entries)),
         registry_config,
         render_queue,
@@ -1015,18 +1081,28 @@ fn run_admin_command(auth: &AuthStore, command: Command) -> Result<(), String> {
             UserCommand::Add {
                 username,
                 password_stdin,
-            } => auth.add_user(&username, &read_password(password_stdin, true)?)?,
+                readonly,
+            } => auth.add_user(&username, &read_password(password_stdin, true)?, readonly)?,
+            UserCommand::Readonly { username, off } => auth.set_readonly(&username, !off)?,
+            UserCommand::Guest { command } => match command {
+                GuestCommand::Enable { writable } => auth.set_guest(true, writable)?,
+                GuestCommand::Disable => auth.set_guest(false, false)?,
+            },
             UserCommand::SetPassword {
                 username,
                 password_stdin,
             } => auth.set_password(&username, &read_password(password_stdin, true)?)?,
             UserCommand::Disable { username } => auth.disable_user(&username)?,
             UserCommand::List => {
-                for (username, enabled) in auth.users()? {
-                    println!(
-                        "{username}\t{}",
-                        if enabled { "enabled" } else { "disabled" }
-                    );
+                for user in auth.users()? {
+                    let mut flags = vec![if user.enabled { "enabled" } else { "disabled" }];
+                    if user.readonly {
+                        flags.push("readonly");
+                    }
+                    if user.passwordless {
+                        flags.push("passwordless-guest");
+                    }
+                    println!("{}\t{}", user.username, flags.join(","));
                 }
             }
         },
@@ -1063,11 +1139,14 @@ fn app_router(
         .route("/health", get(health))
         .route("/v1/auth/session", get(auth_session))
         .route("/v1/auth/login", post(auth_login))
+        .route("/v1/auth/guest", post(auth_guest_login))
         .route("/v1/auth/logout", post(auth_logout))
+        .route("/v1/auth/policy", get(auth_policy))
         .route("/v1/frame", post(render_frame))
         .route("/v1/frames", get(frame_socket))
         .route("/v1/datasets", get(list_datasets))
         .route("/v1/datasets/rescan", post(rescan_datasets))
+        .route("/v1/plates", get(list_plates))
         .route("/v1/job-definitions", get(job_definitions))
         .route("/v1/job-output-roots", get(job_output_roots))
         .route("/v1/jobs", get(list_jobs).post(submit_job))
@@ -1142,6 +1221,34 @@ fn app_router(
         .route(
             "/v1/datasets/{dataset}/objects/{objects}/rows/{row}",
             get(dataset_object_row),
+        )
+        .route(
+            "/v1/datasets/{dataset}/tracking/{objects}/tracks/{track}",
+            get(dataset_tracking_track),
+        )
+        .route(
+            "/v1/datasets/{dataset}/tracking/{objects}/lineage/{track}",
+            get(dataset_tracking_lineage),
+        )
+        .route(
+            "/v1/datasets/{dataset}/tracking/{objects}/overview",
+            get(dataset_tracking_overview),
+        )
+        .route(
+            "/v1/datasets/{dataset}/tracking/{objects}/resolve/{id}",
+            get(dataset_tracking_resolve),
+        )
+        .route(
+            "/v1/datasets/{dataset}/tracking/{objects}/trails",
+            get(dataset_tracking_trails),
+        )
+        .route(
+            "/v1/datasets/{dataset}/tracking/{objects}/series",
+            get(dataset_tracking_series),
+        )
+        .route(
+            "/v1/datasets/{dataset}/tracking/{objects}/band",
+            get(dataset_tracking_band),
         )
         .route(
             "/v1/datasets/{dataset}/objects/{objects}/items/{id}",
@@ -1290,7 +1397,8 @@ fn app_router(
             "/v1/datasets/{dataset}/portable/chunks",
             post(browser_scene_chunks),
         )
-        .layer(middleware::from_fn_with_state(auth, auth_gate))
+        // A route layer, so the gate sees the matched route pattern it looks the policy up by.
+        .route_layer(middleware::from_fn_with_state(auth, auth_gate))
         .with_state(state)
         .layer(
             CorsLayer::new()
@@ -2241,6 +2349,7 @@ async fn dataset_object_markers(
         .min(MAX_3D_OBJECT_BUDGET);
     let _ = query.v;
     let root = state.resolve_dataset(&dataset)?;
+    let feature_root = state.resolve_features(&dataset)?;
     let sessions = state.sessions.clone();
     let features = state.features.clone();
     let started = Instant::now();
@@ -2253,7 +2362,7 @@ async fn dataset_object_markers(
             .next()
             .ok_or("object markers need level-zero spacing")?;
         features
-            .object_markers(&root, &requests, spacing.map(f64::from), budget)
+            .object_markers(&feature_root, &requests, spacing.map(f64::from), budget)
             .map(|set| set.encode())
     })
     .await
@@ -2290,43 +2399,125 @@ async fn health() -> Json<Health> {
     Json(Health { status: "ok" })
 }
 
+/// The access gate: every routed request is checked against the whitelist in
+/// [`access_policy`] before its handler runs. Unlisted operations are refused, read-only
+/// accounts are refused operations that change data or run jobs, and audited operations are
+/// logged with their actor first (a request whose audit record cannot be written is refused).
 async fn auth_gate(
     State(auth): State<AuthStore>,
+    matched: Option<MatchedPath>,
     mut request: Request<Body>,
     next: Next,
 ) -> Response {
-    let path = request.uri().path();
-    if !path.starts_with("/v1/") || path == "/v1/auth/session" || path == "/v1/auth/login" {
+    let method = request.method().as_str().to_owned();
+    let Some(operation) = matched
+        .as_ref()
+        .and_then(|matched| access_policy::lookup(&method, matched.as_str()))
+    else {
+        return (
+            StatusCode::FORBIDDEN,
+            format!(
+                "{method} {} is not an operation in the access policy",
+                request.uri().path()
+            ),
+        )
+            .into_response();
+    };
+    if operation.access == AccessClass::Public {
         return next.run(request).await;
     }
-    match auth.session(request.headers()) {
-        Ok(session) if session.authenticated => {
-            if matches!(
-                *request.method(),
-                axum::http::Method::POST
-                    | axum::http::Method::PUT
-                    | axum::http::Method::PATCH
-                    | axum::http::Method::DELETE
-            ) {
-                match auth.verify_csrf(request.headers()) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return (StatusCode::FORBIDDEN, "missing or invalid CSRF token")
-                            .into_response();
-                    }
-                    Err(message) => {
-                        return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
-                    }
-                }
+    let principal = match auth.principal(request.headers()) {
+        Ok(Some(principal)) => principal,
+        Ok(None) => return (StatusCode::UNAUTHORIZED, "login required").into_response(),
+        Err(message) => return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
+    };
+    if !matches!(method.as_str(), "GET" | "HEAD") {
+        match auth.verify_csrf(request.headers()) {
+            Ok(true) => {}
+            Ok(false) => {
+                return (StatusCode::FORBIDDEN, "missing or invalid CSRF token").into_response();
             }
-            request.extensions_mut().insert(Identity(
-                session.username.unwrap_or_else(|| "anonymous".into()),
-            ));
-            next.run(request).await
+            Err(message) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
+            }
         }
-        Ok(_) => (StatusCode::UNAUTHORIZED, "login required").into_response(),
-        Err(message) => (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
     }
+    if !operation.access.permits(principal.readonly) {
+        return (
+            StatusCode::FORBIDDEN,
+            format!(
+                "read-only account: {} is not permitted",
+                operation.name
+            ),
+        )
+            .into_response();
+    }
+    if operation.audited {
+        if let Err(message) = auth.audit(
+            &principal.username,
+            &format!("op:{}", operation.name),
+            request.uri().path(),
+        ) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
+        }
+    }
+    request.extensions_mut().insert(Identity(principal.username));
+    next.run(request).await
+}
+
+/// `GET /v1/auth/policy`: the whole access policy, and which operations this account may use.
+async fn auth_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<OperationPolicy>>, ApiError> {
+    let readonly = state
+        .auth
+        .principal(&headers)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?
+        .is_some_and(|principal| principal.readonly);
+    Ok(Json(
+        access_policy::OPERATIONS
+            .iter()
+            .map(|operation| OperationPolicy {
+                name: operation.name.to_owned(),
+                method: operation.method.to_owned(),
+                path: operation.path.to_owned(),
+                access: operation.access,
+                audited: operation.audited,
+                allowed: operation.access.permits(readonly),
+            })
+            .collect(),
+    ))
+}
+
+/// `POST /v1/auth/guest`: sign in as the passwordless guest, when the server enables it.
+async fn auth_guest_login(
+    State(state): State<AppState>,
+) -> Result<(HeaderMap, Json<AuthSession>), ApiError> {
+    let (session, cookies) = state
+        .auth
+        .login_guest()
+        .map_err(|message| (StatusCode::UNAUTHORIZED, message))?;
+    session_response(session, cookies)
+}
+
+fn session_response(
+    session: AuthSession,
+    cookies: Vec<String>,
+) -> Result<(HeaderMap, Json<AuthSession>), ApiError> {
+    let mut headers = HeaderMap::new();
+    for cookie in cookies {
+        headers.append(
+            header::SET_COOKIE,
+            HeaderValue::from_str(&cookie).map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("invalid session cookie: {error}"),
+                )
+            })?,
+        );
+    }
+    Ok((headers, Json(session)))
 }
 
 async fn auth_session(
@@ -2348,19 +2539,7 @@ async fn auth_login(
         .auth
         .login(&request.username, &request.password)
         .map_err(|message| (StatusCode::UNAUTHORIZED, message))?;
-    let mut headers = HeaderMap::new();
-    for cookie in cookies {
-        headers.append(
-            header::SET_COOKIE,
-            HeaderValue::from_str(&cookie).map_err(|error| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("invalid session cookie: {error}"),
-                )
-            })?,
-        );
-    }
-    Ok((headers, Json(session)))
+    session_response(session, cookies)
 }
 
 async fn auth_logout(
@@ -2389,6 +2568,15 @@ async fn auth_logout(
             required: state.auth.required(),
             authenticated: !state.auth.required(),
             username: (!state.auth.required()).then(|| "anonymous".into()),
+            readonly: false,
+            guest_available: state
+                .auth
+                .guest_available()
+                .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
+            no_accounts: state
+                .auth
+                .no_accounts()
+                .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
         }),
     ))
 }
@@ -3514,24 +3702,255 @@ fn ellipse_boundary(bounds: [f64; 4], scale: f64) -> Vec<[f64; 2]> {
     boundary
 }
 
+/// An OME-NGFF HCS plate below a browsable root, with each field mapped to its registered
+/// image dataset and the overlay datasets over it.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlateSummary {
+    name: String,
+    /// Safe path components relative to a browsable root.
+    path: Vec<String>,
+    rows: Vec<String>,
+    columns: Vec<String>,
+    wells: Vec<PlateWell>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlateWell {
+    row: String,
+    column: String,
+    fields: Vec<PlateField>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlateField {
+    path: String,
+    dataset: Option<String>,
+    overlays: Vec<PlateOverlay>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlateOverlay {
+    dataset: String,
+    tracks: Option<u64>,
+    detections: Option<u64>,
+}
+
+async fn list_plates(State(state): State<AppState>) -> Result<Json<Vec<PlateSummary>>, ApiError> {
+    let datasets = state
+        .datasets
+        .read()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "dataset registry lock failed".to_owned()))?
+        .clone();
+    let overlays = state
+        .overlays
+        .read()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "overlay registry lock failed".to_owned()))?
+        .clone();
+    let roots = state.registry_config.listing_roots.clone();
+    tokio::task::spawn_blocking(move || Ok(Json(discover_plates(&roots, &datasets, &overlays))))
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "plate listing task failed".to_owned()))?
+}
+
+fn group_attributes(directory: &Path) -> Option<serde_json::Value> {
+    for (file, nested) in [("zarr.json", true), (".zattrs", false)] {
+        let Ok(bytes) = std::fs::read(directory.join(file)) else {
+            continue;
+        };
+        let Ok(metadata) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        return Some(if nested {
+            metadata.get("attributes").cloned().unwrap_or(serde_json::Value::Null)
+        } else {
+            metadata
+        });
+    }
+    None
+}
+
+fn discover_plates(
+    roots: &[PathBuf],
+    datasets: &HashMap<String, PathBuf>,
+    overlays: &HashMap<String, PathBuf>,
+) -> Vec<PlateSummary> {
+    let dataset_of: HashMap<&PathBuf, &String> = datasets
+        .iter()
+        .filter(|(name, _)| !overlays.contains_key(*name))
+        .map(|(name, path)| (path, name))
+        .collect();
+    let mut plates = Vec::new();
+    for root in roots {
+        let mut pending = vec![root.clone()];
+        while let Some(directory) = pending.pop() {
+            let attributes = group_attributes(&directory);
+            let plate = attributes
+                .as_ref()
+                .and_then(|a| a.pointer("/ome/plate").or_else(|| a.get("plate")).cloned());
+            if let Some(plate) = plate {
+                plates.push(plate_summary(root, &directory, &plate, &dataset_of, datasets, overlays));
+                continue;
+            }
+            if declares_multiscales(&directory).unwrap_or(false)
+                || is_zarr_array(&directory).unwrap_or(true)
+                || feature_store::declares_overlay(&directory)
+            {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&directory) else {
+                continue;
+            };
+            let mut children: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry.file_type().is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
+                        && !entry.file_name().to_str().is_some_and(|n| n.starts_with('.'))
+                })
+                .map(|entry| entry.path())
+                .collect();
+            children.sort_unstable();
+            pending.extend(children.into_iter().rev());
+        }
+    }
+    plates.sort_by(|a, b| a.path.cmp(&b.path));
+    plates
+}
+
+fn plate_summary(
+    root: &Path,
+    directory: &Path,
+    plate: &serde_json::Value,
+    dataset_of: &HashMap<&PathBuf, &String>,
+    datasets: &HashMap<String, PathBuf>,
+    overlays: &HashMap<String, PathBuf>,
+) -> PlateSummary {
+    let names = |key: &str| -> Vec<String> {
+        plate
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| item.get("name").and_then(serde_json::Value::as_str).unwrap_or("").to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let rows = names("rows");
+    let columns = names("columns");
+    let mut wells = Vec::new();
+    for well in plate.get("wells").and_then(serde_json::Value::as_array).into_iter().flatten() {
+        let Some(path) = well.get("path").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if Path::new(path).components().any(|c| !matches!(c, Component::Normal(_))) {
+            continue;
+        }
+        let index = |key: &str, names: &[String]| {
+            well.get(key)
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|i| names.get(i as usize).cloned())
+        };
+        let mut parts = path.split('/');
+        let row = index("rowIndex", &rows).unwrap_or_else(|| parts.next().unwrap_or("").to_owned());
+        let column =
+            index("columnIndex", &columns).unwrap_or_else(|| path.split('/').nth(1).unwrap_or("").to_owned());
+        let well_root = directory.join(path);
+        let images = group_attributes(&well_root)
+            .and_then(|a| a.pointer("/ome/well/images").or_else(|| a.pointer("/well/images")).cloned())
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        let mut fields = Vec::new();
+        for image in images {
+            let Some(field) = image.get("path").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let image_root = well_root.join(field).canonicalize().ok();
+            let dataset = image_root.as_ref().and_then(|p| dataset_of.get(p)).map(|n| (*n).clone());
+            let mut field_overlays: Vec<PlateOverlay> = overlays
+                .iter()
+                .filter(|(name, _)| image_root.is_some() && datasets.get(*name) == image_root.as_ref())
+                .map(|(name, overlay_root)| {
+                    let summary = std::fs::read_dir(overlay_root.join("tracking"))
+                        .ok()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Result::ok)
+                        .find_map(|entry| {
+                            std::fs::read(entry.path().join("tracking-summary.json"))
+                                .ok()
+                                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                        });
+                    let count = |key: &str| {
+                        summary
+                            .as_ref()
+                            .and_then(|s| s.pointer(&format!("/counts/{key}")))
+                            .and_then(serde_json::Value::as_u64)
+                    };
+                    PlateOverlay { dataset: name.clone(), tracks: count("tracks"), detections: count("detections") }
+                })
+                .collect();
+            field_overlays.sort_by(|a, b| a.dataset.cmp(&b.dataset));
+            fields.push(PlateField { path: field.to_owned(), dataset, overlays: field_overlays });
+        }
+        wells.push(PlateWell { row, column, fields });
+    }
+    let path = directory
+        .strip_prefix(root)
+        .unwrap_or(directory)
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(v) => v.to_str().map(str::to_owned),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    PlateSummary {
+        name: plate
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| path.last().cloned().unwrap_or_else(|| "plate".into())),
+        path,
+        rows,
+        columns,
+        wells,
+    }
+}
+
 async fn rescan_datasets(State(state): State<AppState>) -> Result<Json<DatasetList>, ApiError> {
     let scan_state = state.clone();
     tokio::task::spawn_blocking(move || {
         let config = &scan_state.registry_config;
-        let datasets = parse_dataset_registry(
+        let mut datasets = parse_dataset_registry(
             config.explicit.clone(),
             config.directories.clone(),
             &config.output_roots,
             &config.policy,
         )
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-        let entries = dataset_list_entries(&datasets, &config.listing_roots);
+        let overlays = register_overlays(&mut datasets, &config.listing_roots, &config.policy);
+        let entries = with_overlay_entries(
+            dataset_list_entries(&datasets, &config.listing_roots),
+            &datasets,
+            &overlays,
+            &config.listing_roots,
+        );
         *scan_state.datasets.write().map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "dataset registry lock failed".into(),
             )
         })? = datasets;
+        *scan_state.overlays.write().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "overlay registry lock failed".into(),
+            )
+        })? = overlays;
         *scan_state.dataset_entries.write().map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -3565,7 +3984,7 @@ async fn dataset_features(
     State(state): State<AppState>,
     AxumPath(dataset): AxumPath<String>,
 ) -> Result<Json<feature_store::FeatureManifest>, ApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     tokio::task::spawn_blocking(move || features.manifest(&root))
         .await
@@ -3584,7 +4003,7 @@ async fn dataset_label_tile(
     AxumPath((dataset, label, level, tile_x, tile_y)): AxumPath<(String, String, usize, u32, u32)>,
     Query(query): Query<LabelTileQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     let gate = query
         .gate
@@ -3604,7 +4023,7 @@ async fn dataset_label_tile(
             )
         })?;
     let png = tokio::task::spawn_blocking(move || {
-        features.label_tile(
+        features.label_tile_at(
             &root,
             &label,
             level,
@@ -3615,6 +4034,7 @@ async fn dataset_label_tile(
             query.selected,
             query.opacity,
             query.z,
+            query.t,
             query
                 .table
                 .as_deref()
@@ -3657,6 +4077,8 @@ struct LabelValueQuery {
     y: u32,
     #[serde(default)]
     z: u32,
+    #[serde(default)]
+    t: u32,
 }
 
 async fn dataset_label_value(
@@ -3664,10 +4086,10 @@ async fn dataset_label_value(
     AxumPath((dataset, label)): AxumPath<(String, String)>,
     Query(query): Query<LabelValueQuery>,
 ) -> Result<Json<feature_store::LabelInspection>, ApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     tokio::task::spawn_blocking(move || {
-        features.inspect_label(&root, &label, query.x, query.y, query.z)
+        features.inspect_label_at(&root, &label, query.x, query.y, query.z, query.t)
     })
     .await
     .map_err(|_| {
@@ -3685,7 +4107,7 @@ async fn dataset_objects(
     AxumPath((dataset, objects)): AxumPath<(String, String)>,
     Query(query): Query<ObjectsQuery>,
 ) -> Result<Json<feature_store::ObjectQueryResult>, ApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     let bounds = [
         query.x0.min(query.x1),
@@ -3709,6 +4131,7 @@ async fn dataset_objects(
             query.max.clamp(1, 100_000),
             query.toggled_only,
             gate.as_ref(),
+            query.t,
         )
     })
     .await
@@ -3722,11 +4145,260 @@ async fn dataset_objects(
     .map_err(|message| (StatusCode::BAD_REQUEST, message))
 }
 
+/// Run a feature-store call for a dataset's feature root on the blocking pool, answering its
+/// error as `400 Bad Request` (or `404` when `not_found`).
+async fn tracking_call<T, F>(state: AppState, dataset: String, not_found: bool, call: F) -> Result<Json<T>, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&FeatureStore, &Path) -> Result<T, String> + Send + 'static,
+{
+    let root = state.resolve_features(&dataset)?;
+    let features = state.features.clone();
+    tokio::task::spawn_blocking(move || call(&features, &root))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "tracking task failed".into(),
+            )
+        })?
+        .map(Json)
+        .map_err(|message| {
+            (
+                if not_found { StatusCode::NOT_FOUND } else { StatusCode::BAD_REQUEST },
+                message,
+            )
+        })
+}
+
+async fn dataset_tracking_track(
+    State(state): State<AppState>,
+    AxumPath((dataset, objects, track)): AxumPath<(String, String, u64)>,
+) -> Result<Json<tracking::TrackDetail>, ApiError> {
+    tracking_call(state, dataset, true, move |features, root| {
+        features.tracking_track(root, &objects, track)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct LineageQuery {
+    up: Option<u32>,
+    down: Option<u32>,
+}
+
+async fn dataset_tracking_lineage(
+    State(state): State<AppState>,
+    AxumPath((dataset, objects, track)): AxumPath<(String, String, u64)>,
+    Query(query): Query<LineageQuery>,
+) -> Result<Json<tracking::LineageResponse>, ApiError> {
+    tracking_call(state, dataset, true, move |features, root| {
+        features.tracking_lineage(root, &objects, track, query.up, query.down)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OverviewQuery {
+    #[serde(default = "one_usize")]
+    min_branches: usize,
+    #[serde(default)]
+    bubbles: bool,
+    #[serde(default = "three_u32")]
+    bubble_frames: u32,
+    #[serde(default = "default_overview_limit")]
+    limit: usize,
+}
+
+fn one_usize() -> usize {
+    1
+}
+fn three_u32() -> u32 {
+    3
+}
+fn default_overview_limit() -> usize {
+    200
+}
+
+async fn dataset_tracking_overview(
+    State(state): State<AppState>,
+    AxumPath((dataset, objects)): AxumPath<(String, String)>,
+    Query(query): Query<OverviewQuery>,
+) -> Result<Json<Vec<tracking::LineageComponent>>, ApiError> {
+    tracking_call(state, dataset, false, move |features, root| {
+        features.tracking_overview(
+            root,
+            &objects,
+            query.min_branches,
+            query.bubbles,
+            query.bubble_frames,
+            query.limit.min(2_000),
+        )
+    })
+    .await
+}
+
+async fn dataset_tracking_resolve(
+    State(state): State<AppState>,
+    AxumPath((dataset, objects, id)): AxumPath<(String, String, u64)>,
+) -> Result<Json<tracking::Resolved>, ApiError> {
+    tracking_call(state, dataset, true, move |features, root| {
+        features.tracking_resolve(root, &objects, id)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TrailsQuery {
+    t: u32,
+    #[serde(default = "five_u32")]
+    back: u32,
+    #[serde(default)]
+    forward: u32,
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    z0: Option<f64>,
+    z1: Option<f64>,
+    #[serde(default)]
+    drift: bool,
+    #[serde(default = "default_trail_tracks")]
+    max: usize,
+    /// Comma-separated track ids: draw only these, wherever they are.
+    tracks: Option<String>,
+}
+
+fn five_u32() -> u32 {
+    5
+}
+fn default_trail_tracks() -> usize {
+    2_000
+}
+
+fn parse_ids(list: &str) -> Result<Vec<u64>, String> {
+    list.split(',')
+        .filter(|part| !part.is_empty())
+        .map(|part| part.trim().parse::<u64>().map_err(|_| format!("bad track id {part}")))
+        .collect()
+}
+
+async fn dataset_tracking_trails(
+    State(state): State<AppState>,
+    AxumPath((dataset, objects)): AxumPath<(String, String)>,
+    Query(query): Query<TrailsQuery>,
+) -> Result<Json<tracking::TrailsResponse>, ApiError> {
+    let bounds = [
+        query.x0.min(query.x1),
+        query.x0.max(query.x1),
+        query.y0.min(query.y1),
+        query.y0.max(query.y1),
+        query.z0.unwrap_or(f64::NEG_INFINITY),
+        query.z1.unwrap_or(f64::INFINITY),
+    ];
+    let only = query
+        .tracks
+        .as_deref()
+        .map(parse_ids)
+        .transpose()
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    tracking_call(state, dataset, false, move |features, root| {
+        features.tracking_trails(
+            root,
+            &objects,
+            query.t,
+            query.back.min(10_000),
+            query.forward.min(10_000),
+            bounds,
+            query.drift,
+            query.max.clamp(1, 20_000),
+            only.as_deref(),
+        )
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct SeriesQuery {
+    tracks: String,
+    column: String,
+}
+
+async fn dataset_tracking_series(
+    State(state): State<AppState>,
+    AxumPath((dataset, objects)): AxumPath<(String, String)>,
+    Query(query): Query<SeriesQuery>,
+) -> Result<Json<Vec<tracking::TrackSeries>>, ApiError> {
+    let tracks = parse_ids(&query.tracks).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    if tracks.len() > 2_000 {
+        return Err((StatusCode::BAD_REQUEST, "at most 2000 tracks per series request".into()));
+    }
+    tracking_call(state, dataset, false, move |features, root| {
+        features.tracking_series(root, &objects, &tracks, &query.column)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BandQuery {
+    column: String,
+    t: u32,
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    z0: Option<f64>,
+    z1: Option<f64>,
+    gate: Option<String>,
+    #[serde(default = "default_band_lines")]
+    lines: usize,
+}
+
+fn default_band_lines() -> usize {
+    50
+}
+
+async fn dataset_tracking_band(
+    State(state): State<AppState>,
+    AxumPath((dataset, objects)): AxumPath<(String, String)>,
+    Query(query): Query<BandQuery>,
+) -> Result<Json<tracking::BandResponse>, ApiError> {
+    let bounds = [
+        query.x0.min(query.x1),
+        query.x0.max(query.x1),
+        query.y0.min(query.y1),
+        query.y0.max(query.y1),
+        query.z0.unwrap_or(f64::NEG_INFINITY),
+        query.z1.unwrap_or(f64::INFINITY),
+    ];
+    let gate = query
+        .gate
+        .as_deref()
+        .map(serde_json::from_str::<feature_store::GateDefinition>)
+        .transpose()
+        .map_err(|error| (StatusCode::BAD_REQUEST, format!("invalid gate: {error}")))?;
+    tracking_call(state, dataset, false, move |features, root| {
+        features.tracking_band(
+            root,
+            &objects,
+            &query.column,
+            query.t,
+            bounds,
+            gate.as_ref(),
+            query.lines.min(500),
+        )
+    })
+    .await
+}
+
 async fn dataset_object_row(
     State(state): State<AppState>,
     AxumPath((dataset, objects, row)): AxumPath<(String, String, usize)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     tokio::task::spawn_blocking(move || features.inspect_object(&root, &objects, row))
         .await
@@ -3744,7 +4416,7 @@ async fn dataset_object_item(
     State(state): State<AppState>,
     AxumPath((dataset, objects, id)): AxumPath<(String, String, u64)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     tokio::task::spawn_blocking(move || features.inspect_object_id(&root, &objects, id))
         .await
@@ -3762,7 +4434,7 @@ async fn dataset_object_review(
     State(state): State<AppState>,
     AxumPath((dataset, objects)): AxumPath<(String, String)>,
 ) -> Result<Json<feature_store::ReviewSummary>, ApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     tokio::task::spawn_blocking(move || features.review_summary(&root, &objects))
         .await
@@ -3780,7 +4452,7 @@ async fn dataset_label_review(
     State(state): State<AppState>,
     AxumPath((dataset, label)): AxumPath<(String, String)>,
 ) -> Result<Json<feature_store::ReviewSummary>, ApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     tokio::task::spawn_blocking(move || features.label_review_summary(&root, &label))
         .await
@@ -3798,7 +4470,7 @@ async fn dataset_label_review_item(
     State(state): State<AppState>,
     AxumPath((dataset, label, id)): AxumPath<(String, String, u64)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     tokio::task::spawn_blocking(move || features.label_review_item(&root, &label, id))
         .await
@@ -3817,7 +4489,7 @@ async fn mutate_dataset_label_review(
     AxumPath((dataset, label)): AxumPath<(String, String)>,
     Json(mutation): Json<feature_store::ReviewMutation>,
 ) -> Result<Json<feature_store::ReviewSummary>, ApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     tokio::task::spawn_blocking(move || features.mutate_label_review(&root, &label, mutation))
         .await
@@ -3843,7 +4515,7 @@ async fn mutate_dataset_object_review(
     AxumPath((dataset, objects)): AxumPath<(String, String)>,
     Json(mutation): Json<feature_store::ReviewMutation>,
 ) -> Result<Json<feature_store::ReviewSummary>, ApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     tokio::task::spawn_blocking(move || features.mutate_review(&root, &objects, mutation))
         .await
@@ -3872,7 +4544,7 @@ async fn dataset_object_gate_plot(
     AxumPath((dataset, objects)): AxumPath<(String, String)>,
     Json(request): Json<feature_store::GatePlotRequest>,
 ) -> Result<Json<feature_store::GatePlotResponse>, ApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     tokio::task::spawn_blocking(move || features.gate_plot(&root, &objects, request))
         .await
@@ -3891,7 +4563,7 @@ async fn dataset_object_gate_evaluate(
     AxumPath((dataset, objects)): AxumPath<(String, String)>,
     Json(request): Json<feature_store::GateEvaluateRequest>,
 ) -> Result<Json<feature_store::GateEvaluateResponse>, ApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     tokio::task::spawn_blocking(move || features.evaluate_gate(&root, &objects, request))
         .await
@@ -3910,7 +4582,7 @@ async fn dataset_object_export(
     AxumPath((dataset, objects)): AxumPath<(String, String)>,
     Json(request): Json<feature_store::ExportRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     let filename = format!("{}-objects.csv", objects.replace(['\"', '\\'], "_"));
     let bytes =
@@ -3941,7 +4613,7 @@ async fn mutate_dataset_object_review_from_gate(
     AxumPath((dataset, objects)): AxumPath<(String, String)>,
     Json(mutation): Json<feature_store::GateReviewMutation>,
 ) -> Result<Json<feature_store::ReviewSummary>, ApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     tokio::task::spawn_blocking(move || features.mutate_review_from_gate(&root, &objects, mutation))
         .await
@@ -3969,7 +4641,7 @@ async fn trash_dataset_segmentation(
     State(state): State<AppState>,
     AxumPath((dataset, name)): AxumPath<(String, String)>,
 ) -> Result<Json<feature_store::TrashEntry>, ApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     tokio::task::spawn_blocking(move || features.trash_segmentation(&root, &name))
         .await
@@ -3987,7 +4659,7 @@ async fn dataset_segmentation_trash(
     State(state): State<AppState>,
     AxumPath(dataset): AxumPath<String>,
 ) -> Result<Json<Vec<feature_store::TrashEntry>>, ApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     tokio::task::spawn_blocking(move || features.trash_entries(&root))
         .await
@@ -4005,7 +4677,7 @@ async fn restore_dataset_segmentation(
     State(state): State<AppState>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
 ) -> Result<Json<feature_store::TrashEntry>, ApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     tokio::task::spawn_blocking(move || features.restore_segmentation(&root, &id))
         .await
@@ -4029,7 +4701,7 @@ async fn dataset_region_counts(
     AxumPath(dataset): AxumPath<String>,
     Query(query): Query<RegionQuery>,
 ) -> Result<Json<Vec<feature_store::RegionCount>>, ApiError> {
-    let root = state.resolve_dataset(&dataset)?;
+    let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     tokio::task::spawn_blocking(move || features.region_counts(&root, &query.label, &query.objects))
         .await
@@ -4322,7 +4994,8 @@ fn discover_datasets(root: &Path) -> Result<Vec<PathBuf>, Box<dyn std::error::Er
             datasets.push(directory);
             continue;
         }
-        if is_zarr_array(&directory)? {
+        // An overlay's labels belong to the overlay dataset, not beside it.
+        if is_zarr_array(&directory)? || feature_store::declares_overlay(&directory) {
             continue;
         }
         let ome_container = declares_ome_container(&directory)?;
@@ -4463,9 +5136,128 @@ fn dataset_list_entries(
             DatasetListEntry {
                 name: name.clone(),
                 path,
+                overlay_of: None,
+                overlays: Vec::new(),
             }
         })
         .collect::<Vec<_>>();
+    entries.sort_by(|left, right| left.path.cmp(&right.path).then(left.name.cmp(&right.name)));
+    entries
+}
+
+/// Overlay datasets below `roots`: Zarr groups declaring an `overlay` attribute
+/// (`{"overlay": {"version": 1, "source": "<path to an image group>"}}`) beside their own
+/// `labels/`, `tables/` and `tracking/`. Each is registered under its own name, mapped to its
+/// source image in `datasets`; the returned map sends the name to the overlay root, where its
+/// features and review state live. A source that does not resolve to an NGFF image inside an
+/// allowed root is refused and reported, never followed.
+fn register_overlays(
+    datasets: &mut HashMap<String, PathBuf>,
+    roots: &[PathBuf],
+    policy: &LocalSourcePolicy,
+) -> HashMap<String, PathBuf> {
+    let mut overlays = HashMap::new();
+    for root in roots {
+        let found = match discover_overlays(root) {
+            Ok(found) => found,
+            Err(error) => {
+                eprintln!("overlay discovery below {} failed: {error}", root.display());
+                continue;
+            }
+        };
+        for overlay in found {
+            let source = match feature_store::overlay_source(&overlay)
+                .ok_or_else(|| "no overlay source".to_owned())
+                .and_then(|source| {
+                    policy
+                        .authorize(&source)
+                        .map_err(|error| format!("source {}: {error}", source.display()))
+                })
+                .and_then(|source| match declares_multiscales(&source) {
+                    Ok(true) => Ok(source),
+                    _ => Err(format!("source {} is not an NGFF image", source.display())),
+                }) {
+                Ok(source) => source,
+                Err(message) => {
+                    eprintln!("overlay {} refused: {message}", overlay.display());
+                    continue;
+                }
+            };
+            let name = discovered_dataset_name(root, &overlay);
+            if datasets.contains_key(&name) || overlays.contains_key(&name) {
+                eprintln!("overlay {} refused: dataset name `{name}` is taken", overlay.display());
+                continue;
+            }
+            datasets.insert(name.clone(), source);
+            overlays.insert(name, overlay);
+        }
+    }
+    overlays
+}
+
+/// Groups below `root` declaring an `overlay` attribute. Like [`discover_datasets`], the walk
+/// does not descend into images, arrays, hidden directories or an overlay itself.
+fn discover_overlays(root: &Path) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+    let mut pending = vec![root.to_owned()];
+    let mut overlays = Vec::new();
+    while let Some(directory) = pending.pop() {
+        if feature_store::declares_overlay(&directory) {
+            overlays.push(directory);
+            continue;
+        }
+        if declares_multiscales(&directory)? || is_zarr_array(&directory)? {
+            continue;
+        }
+        let mut children = std::fs::read_dir(&directory)?
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry.file_type().is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
+                    && !entry.file_name().to_str().is_some_and(|name| name.starts_with('.'))
+            })
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>();
+        children.sort_unstable();
+        pending.extend(children.into_iter().rev());
+    }
+    overlays.sort_unstable();
+    Ok(overlays)
+}
+
+/// List overlay datasets at their own location, and cross-reference them with the image
+/// datasets they overlay.
+fn with_overlay_entries(
+    mut entries: Vec<DatasetListEntry>,
+    datasets: &HashMap<String, PathBuf>,
+    overlays: &HashMap<String, PathBuf>,
+    scan_roots: &[PathBuf],
+) -> Vec<DatasetListEntry> {
+    let plain_by_root: HashMap<&PathBuf, &String> = datasets
+        .iter()
+        .filter(|(name, _)| !overlays.contains_key(*name))
+        .map(|(name, root)| (root, name))
+        .collect();
+    let overlay_paths = dataset_list_entries(overlays, scan_roots);
+    for entry in &mut entries {
+        if let Some(overlay_entry) = overlay_paths.iter().find(|item| item.name == entry.name) {
+            entry.path = overlay_entry.path.clone();
+            entry.overlay_of = datasets
+                .get(&entry.name)
+                .and_then(|root| plain_by_root.get(root))
+                .map(|name| (*name).clone());
+        }
+    }
+    let mut by_image: HashMap<String, Vec<String>> = HashMap::new();
+    for entry in &entries {
+        if let Some(image) = &entry.overlay_of {
+            by_image.entry(image.clone()).or_default().push(entry.name.clone());
+        }
+    }
+    for entry in &mut entries {
+        if let Some(mut names) = by_image.remove(&entry.name) {
+            names.sort_unstable();
+            entry.overlays = names;
+        }
+    }
     entries.sort_by(|left, right| left.path.cmp(&right.path).then(left.name.cmp(&right.name)));
     entries
 }
@@ -4634,6 +5426,7 @@ async fn enqueue_render(
     let crosshair =
         request_crosshair(&request).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     let root = state.resolve_dataset(&request.dataset)?;
+    let feature_root = state.resolve_features(&request.dataset)?;
     let (response, response_receiver) = oneshot::channel();
     state
         .render_queue
@@ -4645,6 +5438,7 @@ async fn enqueue_render(
             features: state.features.clone(),
             object_overlays: request.object_overlays,
             root,
+            feature_root,
             size,
             controls,
             view: request.view,
@@ -5024,7 +5818,7 @@ fn start_render(job: FrameJob, completed_tx: &mpsc::UnboundedSender<RenderComple
                             session_object_markers(
                                 session,
                                 &job.features,
-                                &job.root,
+                                &job.feature_root,
                                 &job.object_overlays,
                             )
                         })
@@ -5038,7 +5832,7 @@ fn start_render(job: FrameJob, completed_tx: &mpsc::UnboundedSender<RenderComple
                             &job.root,
                             job.size,
                             job.controls,
-                            &markers.points,
+                            &markers,
                         )
                         .map(|frame| (frame, markers.shown(), markers.total()))
                     })
@@ -5277,6 +6071,7 @@ mod tests {
             features: FeatureStore::default(),
             object_overlays: Vec::new(),
             root: PathBuf::from("/tmp/test.ome.zarr"),
+            feature_root: PathBuf::from("/tmp/test.ome.zarr"),
             size: FrameSize::new(1, 1).unwrap(),
             controls: CameraControls::default(),
             view: RenderView::Volume,
@@ -5293,6 +6088,104 @@ mod tests {
             u32::from_be_bytes(png[16..20].try_into().unwrap()),
             u32::from_be_bytes(png[20..24].try_into().unwrap()),
         ]
+    }
+
+    #[test]
+    fn plates_map_wells_to_datasets_and_their_tracking_overlays() {
+        let allowed = tempfile::tempdir().unwrap();
+        let plate = allowed.path().join("plate.ome.zarr");
+        let image = plate.join("A/1/0");
+        std::fs::create_dir_all(&image).unwrap();
+        std::fs::write(
+            plate.join("zarr.json"),
+            r#"{"node_type":"group","attributes":{"ome":{"plate":{"name":"P","rows":[{"name":"A"}],"columns":[{"name":"1"},{"name":"2"}],"wells":[{"path":"A/1","rowIndex":0,"columnIndex":0}]}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plate.join("A/1/zarr.json"),
+            r#"{"node_type":"group","attributes":{"ome":{"well":{"images":[{"path":"0"}]}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            image.join("zarr.json"),
+            r#"{"node_type":"group","attributes":{"ome":{"multiscales":[{"datasets":[{"path":"0"}]}]}}}"#,
+        )
+        .unwrap();
+        let overlay = allowed.path().join("results/A-1");
+        std::fs::create_dir_all(overlay.join("tracking/cells")).unwrap();
+        std::fs::write(
+            overlay.join("zarr.json"),
+            r#"{"zarr_format":3,"node_type":"group","attributes":{"overlay":{"version":1,"source":"../../plate.ome.zarr/A/1/0"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            overlay.join("tracking/cells/tracking-summary.json"),
+            r#"{"counts":{"tracks":7,"detections":40}}"#,
+        )
+        .unwrap();
+        let policy = LocalSourcePolicy::new([allowed.path().to_owned()]).unwrap();
+        let roots = vec![allowed.path().canonicalize().unwrap()];
+        let mut datasets = parse_dataset_registry(Vec::new(), roots.clone(), &[], &policy).unwrap();
+        let overlays = register_overlays(&mut datasets, &roots, &policy);
+        let plates = discover_plates(&roots, &datasets, &overlays);
+        assert_eq!(plates.len(), 1);
+        assert_eq!((plates[0].name.as_str(), plates[0].columns.len()), ("P", 2));
+        let field = &plates[0].wells[0].fields[0];
+        assert_eq!((plates[0].wells[0].row.as_str(), plates[0].wells[0].column.as_str()), ("A", "1"));
+        assert_eq!(datasets[field.dataset.as_ref().unwrap()], image.canonicalize().unwrap());
+        assert_eq!(field.overlays.len(), 1);
+        assert_eq!((field.overlays[0].tracks, field.overlays[0].detections), (Some(7), Some(40)));
+    }
+
+    #[test]
+    fn overlay_datasets_are_registered_beside_their_source_image() {
+        let allowed = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let image = allowed.path().join("plate.ome.zarr/A/1/0");
+        std::fs::create_dir_all(&image).unwrap();
+        std::fs::write(
+            image.join("zarr.json"),
+            r#"{"node_type":"group","attributes":{"ome":{"multiscales":[{"datasets":[{"path":"0"}]}]}}}"#,
+        )
+        .unwrap();
+        let foreign = outside.path().join("other.zarr");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::write(foreign.join(".zattrs"), r#"{"multiscales":[{"datasets":[{"path":"0"}]}]}"#).unwrap();
+        let write_overlay = |path: &Path, source: &str| {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::write(
+                path.join("zarr.json"),
+                format!(r#"{{"zarr_format":3,"node_type":"group","attributes":{{"overlay":{{"version":1,"source":"{source}"}}}}}}"#),
+            )
+            .unwrap();
+        };
+        let good = allowed.path().join("results/A-1");
+        write_overlay(&good, "../../plate.ome.zarr/A/1/0");
+        // An overlay pointing outside the allowed roots is refused, not followed.
+        write_overlay(&allowed.path().join("results/escape"), foreign.to_str().unwrap());
+        let policy = LocalSourcePolicy::new([allowed.path().to_owned()]).unwrap();
+        let roots = vec![allowed.path().canonicalize().unwrap()];
+        std::fs::create_dir_all(good.join("labels/cells")).unwrap();
+        std::fs::write(good.join("labels/cells/.zattrs"), r#"{"multiscales":[{"datasets":[{"path":"0"}]}]}"#).unwrap();
+        let mut datasets =
+            parse_dataset_registry(Vec::new(), roots.clone(), &[], &policy).unwrap();
+        assert_eq!(datasets.len(), 1, "an overlay and its labels are not images");
+        let overlays = register_overlays(&mut datasets, &roots, &policy);
+        assert_eq!(overlays.len(), 1);
+        let (name, overlay_root) = overlays.iter().next().unwrap();
+        assert_eq!(overlay_root, &good.canonicalize().unwrap());
+        assert_eq!(datasets[name], image.canonicalize().unwrap());
+        let entries = with_overlay_entries(
+            dataset_list_entries(&datasets, &roots),
+            &datasets,
+            &overlays,
+            &roots,
+        );
+        let overlay_entry = entries.iter().find(|e| &e.name == name).unwrap();
+        assert_eq!(overlay_entry.path, ["results", "A-1"]);
+        let image_name = overlay_entry.overlay_of.clone().unwrap();
+        let image_entry = entries.iter().find(|e| e.name == image_name).unwrap();
+        assert_eq!(image_entry.overlays, [name.clone()]);
     }
 
     #[test]
@@ -5795,7 +6688,7 @@ mod tests {
         .validate()
         .unwrap();
         let (png, pfm, renderer) =
-            render_volume_frame(Some(&session), &root, size, controls, &[]).unwrap();
+            render_volume_frame(Some(&session), &root, size, controls, &MarkerSet::default()).unwrap();
         assert_eq!(renderer, "portable-demand");
         assert_eq!(png_dimensions(&png), [48, 32]);
         let pfm = pfm.expect("portable frames carry the paired depth");
@@ -5827,7 +6720,7 @@ mod tests {
         assert_eq!(distances, frame.attachments.first_opacity_distance);
         assert!(distances.iter().any(|distance| distance.is_finite()));
         // Without a session the same request is Palace's Vulkan frame, as before.
-        let (_, pfm, renderer) = render_volume_frame(None, &root, size, controls, &[]).unwrap();
+        let (_, pfm, renderer) = render_volume_frame(None, &root, size, controls, &MarkerSet::default()).unwrap();
         assert_eq!(renderer, "vulkan");
         assert!(pfm.is_some());
     }
@@ -6258,6 +7151,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_access_gate_enforces_the_policy_readonly_accounts_and_audit() {
+        let (render_queue, _receiver) = mpsc::channel(1);
+        let (jobs, _) = test_services();
+        let root = tempfile::tempdir().unwrap();
+        let auth = AuthStore::open(&root.path().join("auth.sqlite3"), true, false, 1).unwrap();
+        auth.add_user("viewer", "password1", true).unwrap();
+        auth.add_user("editor", "password2", false).unwrap();
+        let state = AppState {
+            datasets: Arc::new(RwLock::new(HashMap::new())),
+            dataset_entries: Arc::new(Vec::new().into()),
+            overlays: Arc::new(RwLock::new(HashMap::new())),
+            registry_config: RegistryConfig::default(),
+            render_queue,
+            next_session_id: Arc::new(AtomicU64::new(1)),
+            sessions: SessionStore::default(),
+            annotations: AnnotationStore::default(),
+            features: FeatureStore::default(),
+            jobs,
+            auth: auth.clone(),
+            sam: None,
+            sam_masks: SamMaskStore::default(),
+        };
+        let app = app_router(state, Vec::new(), None);
+        let call = |method: &str, uri: &str, headers: Option<&HeaderMap>| {
+            let mut request = Request::builder().method(method).uri(uri);
+            if let Some(headers) = headers {
+                for (name, value) in headers {
+                    request = request.header(name, value);
+                }
+            }
+            let body = if method == "GET" {
+                Body::empty()
+            } else {
+                Body::from("{}")
+            };
+            app.clone().oneshot(
+                request
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(body)
+                    .unwrap(),
+            )
+        };
+        // Public operations need no session; others do.
+        assert_eq!(
+            call("GET", "/v1/auth/session", None).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            call("GET", "/v1/datasets", None).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let viewer = auth_store_test_headers(&auth.login("viewer", "password1").unwrap().1);
+        assert_eq!(
+            call("GET", "/v1/datasets", Some(&viewer)).await.unwrap().status(),
+            StatusCode::OK
+        );
+        // Read-only: no jobs, no data changes; display state is fine to reach its handler.
+        let refused = call("POST", "/v1/jobs", Some(&viewer)).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(refused.into_body(), 4096).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("jobs.submit"));
+        for (method, uri) in [
+            ("POST", "/v1/jobs/x/retry"),
+            ("POST", "/v1/datasets/rescan"),
+            ("POST", "/v1/datasets/d/annotations"),
+            ("PATCH", "/v1/datasets/d/objects/o/review"),
+        ] {
+            assert_eq!(
+                call(method, uri, Some(&viewer)).await.unwrap().status(),
+                StatusCode::FORBIDDEN,
+                "{method} {uri}"
+            );
+        }
+        assert_ne!(
+            call("POST", "/v1/datasets/d/settings", Some(&viewer))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // A full account passes the gate, and the audited operation is logged before it runs.
+        let editor = auth_store_test_headers(&auth.login("editor", "password2").unwrap().1);
+        assert_ne!(
+            call("POST", "/v1/datasets/rescan", Some(&editor))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let audited: i64 = rusqlite::Connection::open(root.path().join("auth.sqlite3"))
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_events WHERE actor='editor' AND action='op:datasets.rescan'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(audited, 1);
+
+        // The policy endpoint tells each account what it may do.
+        let policy = call("GET", "/v1/auth/policy", Some(&viewer)).await.unwrap();
+        let body = axum::body::to_bytes(policy.into_body(), 1 << 20).await.unwrap();
+        let policy: Vec<OperationPolicy> = serde_json::from_slice(&body).unwrap();
+        let submit = policy.iter().find(|op| op.name == "jobs.submit").unwrap();
+        assert!(!submit.allowed && submit.audited);
+    }
+
+    fn auth_store_test_headers(cookies: &[String]) -> HeaderMap {
+        let pairs: Vec<&str> = cookies
+            .iter()
+            .map(|cookie| cookie.split(';').next().unwrap())
+            .collect();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&pairs.join("; ")).unwrap(),
+        );
+        let csrf = pairs
+            .iter()
+            .find_map(|pair| pair.strip_prefix("rozt_csrf="))
+            .unwrap();
+        headers.insert(
+            auth_store::CSRF_HEADER_NAME,
+            HeaderValue::from_str(csrf).unwrap(),
+        );
+        headers
+    }
+
+    #[tokio::test]
     async fn cors_allows_only_configured_origins_on_discovery_and_chunk_routes() {
         let (render_queue, _receiver) = mpsc::channel(1);
         let (jobs, auth) = test_services();
@@ -6270,6 +7294,7 @@ mod tests {
                     .unwrap(),
             )]))),
             dataset_entries: Arc::new(Vec::new().into()),
+            overlays: Arc::new(RwLock::new(HashMap::new())),
             registry_config: RegistryConfig::default(),
             render_queue,
             next_session_id: Arc::new(AtomicU64::new(1)),
@@ -6353,6 +7378,7 @@ mod tests {
             AppState {
                 datasets: Arc::new(RwLock::new(HashMap::from([("cells3d".to_owned(), root)]))),
                 dataset_entries: Arc::new(Vec::new().into()),
+                overlays: Arc::new(RwLock::new(HashMap::new())),
                 registry_config: RegistryConfig::default(),
                 render_queue,
                 next_session_id: Arc::new(AtomicU64::new(1)),
@@ -6446,6 +7472,7 @@ mod tests {
                     root.clone(),
                 )]))),
                 dataset_entries: Arc::new(Vec::new().into()),
+                overlays: Arc::new(RwLock::new(HashMap::new())),
                 registry_config: RegistryConfig::default(),
                 render_queue,
                 next_session_id: Arc::new(AtomicU64::new(1)),
@@ -6523,6 +7550,7 @@ mod tests {
         let state = AppState {
             datasets: Arc::new(RwLock::new(HashMap::from([("cells3d".to_owned(), root)]))),
             dataset_entries: Arc::new(Vec::new().into()),
+            overlays: Arc::new(RwLock::new(HashMap::new())),
             registry_config: RegistryConfig::default(),
             render_queue,
             next_session_id: Arc::new(AtomicU64::new(1)),
@@ -6691,6 +7719,7 @@ mod tests {
         let state = AppState {
             datasets: Arc::new(RwLock::new(HashMap::from([("cells3d".into(), root)]))),
             dataset_entries: Arc::new(Vec::new().into()),
+            overlays: Arc::new(RwLock::new(HashMap::new())),
             registry_config: RegistryConfig::default(),
             render_queue,
             next_session_id: Arc::new(AtomicU64::new(1)),
@@ -6860,6 +7889,7 @@ mod tests {
         let state = AppState {
             datasets: Arc::new(RwLock::new(HashMap::from([("cells3d".to_owned(), root)]))),
             dataset_entries: Arc::new(Vec::new().into()),
+            overlays: Arc::new(RwLock::new(HashMap::new())),
             registry_config: RegistryConfig::default(),
             render_queue,
             next_session_id: Arc::new(AtomicU64::new(1)),

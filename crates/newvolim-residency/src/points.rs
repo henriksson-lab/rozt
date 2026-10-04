@@ -109,15 +109,32 @@ pub struct MarkerLayerStats {
     pub shown: u64,
 }
 
-/// The markers of every visible object overlay plus per-overlay counts.
+/// One straight piece of a track trail between two detections.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MarkerSegment {
+    /// Palace-local physical ZYX end points, like [`MarkerPoint::position_zyx`].
+    pub from_zyx: [f32; 3],
+    pub to_zyx: [f32; 3],
+    /// Line width in frame pixels.
+    pub width_pixels: f32,
+    /// Colour; alpha fades the line over whatever lies behind it.
+    pub rgba: [u8; 4],
+}
+
+/// The markers of every visible object overlay plus per-overlay counts, and the trail
+/// segments of overlays that asked for them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MarkerSet {
     pub layers: Vec<MarkerLayerStats>,
     pub points: Vec<MarkerPoint>,
+    pub segments: Vec<MarkerSegment>,
 }
 
-const MARKER_MAGIC: &[u8; 8] = b"RZMARK01";
+/// Version 1 has no segment count and no segments; it is still decoded.
+const MARKER_MAGIC_V1: &[u8; 8] = b"RZMARK01";
+const MARKER_MAGIC: &[u8; 8] = b"RZMARK02";
 const MARKER_BYTES: usize = 24;
+const SEGMENT_BYTES: usize = 32;
 /// The splat never draws a disc larger than this, whatever the camera distance.
 pub const MAX_MARKER_RADIUS_PIXELS: f32 = 48.0;
 /// Nor smaller: a sub-pixel cell still lights one pixel.
@@ -132,14 +149,19 @@ impl MarkerSet {
         self.layers.iter().map(|layer| layer.total).sum()
     }
 
-    /// Little-endian wire form: magic, layer count, point count, per layer (total, shown) as
-    /// `u64`, then per point ZYX position, world radius, pixel radius as `f32` and RGBA.
+    /// Little-endian wire form: magic, layer count, point count, segment count, per layer
+    /// (total, shown) as `u64`, then per point ZYX position, world radius, pixel radius as
+    /// `f32` and RGBA, then per segment both ZYX end points and the width as `f32` and RGBA.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out =
-            Vec::with_capacity(16 + self.layers.len() * 16 + self.points.len() * MARKER_BYTES);
+        let mut out = Vec::with_capacity(
+            20 + self.layers.len() * 16
+                + self.points.len() * MARKER_BYTES
+                + self.segments.len() * SEGMENT_BYTES,
+        );
         out.extend_from_slice(MARKER_MAGIC);
         out.extend_from_slice(&(self.layers.len() as u32).to_le_bytes());
         out.extend_from_slice(&(self.points.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.segments.len() as u32).to_le_bytes());
         for layer in &self.layers {
             out.extend_from_slice(&layer.total.to_le_bytes());
             out.extend_from_slice(&layer.shown.to_le_bytes());
@@ -152,6 +174,13 @@ impl MarkerSet {
             out.extend_from_slice(&point.radius_pixels.to_le_bytes());
             out.extend_from_slice(&point.rgba);
         }
+        for segment in &self.segments {
+            for value in segment.from_zyx.into_iter().chain(segment.to_zyx) {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            out.extend_from_slice(&segment.width_pixels.to_le_bytes());
+            out.extend_from_slice(&segment.rgba);
+        }
         out
     }
 
@@ -161,9 +190,11 @@ impl MarkerSet {
                 .get(at..at.checked_add(len).ok_or("marker offset overflows")?)
                 .ok_or_else(|| "marker set is truncated".to_owned())
         };
-        if take(0, 8)? != MARKER_MAGIC {
-            return Err("not a marker set".into());
-        }
+        let version_one = match take(0, 8)? {
+            magic if magic == MARKER_MAGIC => false,
+            magic if magic == MARKER_MAGIC_V1 => true,
+            _ => return Err("not a marker set".into()),
+        };
         let u32_at = |at: usize| -> Result<u32, String> {
             Ok(u32::from_le_bytes(
                 take(at, 4)?.try_into().expect("four bytes"),
@@ -181,14 +212,26 @@ impl MarkerSet {
         };
         let layer_count = u32_at(8)? as usize;
         let point_count = u32_at(12)? as usize;
-        let points_at = 16 + layer_count * 16;
-        let expected = points_at
+        let (segment_count, header) = if version_one {
+            (0, 16)
+        } else {
+            (u32_at(16)? as usize, 20)
+        };
+        let points_at = header + layer_count * 16;
+        let segments_at = points_at
             .checked_add(
                 point_count
                     .checked_mul(MARKER_BYTES)
                     .ok_or("too many markers")?,
             )
             .ok_or("too many markers")?;
+        let expected = segments_at
+            .checked_add(
+                segment_count
+                    .checked_mul(SEGMENT_BYTES)
+                    .ok_or("too many segments")?,
+            )
+            .ok_or("too many segments")?;
         if bytes.len() != expected {
             return Err(format!(
                 "marker set has {} bytes, expected {expected}",
@@ -197,7 +240,7 @@ impl MarkerSet {
         }
         let mut layers = Vec::with_capacity(layer_count);
         for index in 0..layer_count {
-            let at = 16 + index * 16;
+            let at = header + index * 16;
             layers.push(MarkerLayerStats {
                 total: u64_at(at)?,
                 shown: u64_at(at + 8)?,
@@ -214,8 +257,147 @@ impl MarkerSet {
                 rgba: [rgba[0], rgba[1], rgba[2], rgba[3]],
             });
         }
-        Ok(Self { layers, points })
+        let mut segments = Vec::with_capacity(segment_count);
+        for index in 0..segment_count {
+            let at = segments_at + index * SEGMENT_BYTES;
+            let rgba = take(at + 28, 4)?;
+            segments.push(MarkerSegment {
+                from_zyx: [f32_at(at)?, f32_at(at + 4)?, f32_at(at + 8)?],
+                to_zyx: [f32_at(at + 12)?, f32_at(at + 16)?, f32_at(at + 20)?],
+                width_pixels: f32_at(at + 24)?,
+                rgba: [rgba[0], rgba[1], rgba[2], rgba[3]],
+            });
+        }
+        Ok(Self {
+            layers,
+            points,
+            segments,
+        })
     }
+}
+
+/// Splat a whole marker set: trail segments first, then markers over them.
+pub fn splat_marker_set(
+    rgba: &mut [u8],
+    depth: &mut [f32],
+    width: u32,
+    height: u32,
+    camera: &ProjectionCamera,
+    set: &MarkerSet,
+) -> Result<usize, String> {
+    splat_segments(rgba, depth, width, height, camera, &set.segments)?;
+    splat_markers(rgba, depth, width, height, camera, &set.points)
+}
+
+/// The most stamps one segment may take, so a segment crossing the camera plane cannot stall
+/// a frame.
+const MAX_SEGMENT_STAMPS: usize = 8192;
+
+/// Splat trail segments into a finished frame as depth-tested lines.
+///
+/// The line is stamped once per screen pixel along its length. Each stamp is a 3-D point on the
+/// segment, projected exactly, so its depth is correct under perspective. A stamp pixel is drawn
+/// only in front of `depth`, blended by the segment's alpha, and lowers `depth` so markers
+/// behind a line stay behind it. A segment partly behind the camera is clipped to the part in
+/// front. Returns how many segments covered at least one pixel.
+pub fn splat_segments(
+    rgba: &mut [u8],
+    depth: &mut [f32],
+    width: u32,
+    height: u32,
+    camera: &ProjectionCamera,
+    segments: &[MarkerSegment],
+) -> Result<usize, String> {
+    let pixels = width as usize * height as usize;
+    if rgba.len() != pixels * 4 || depth.len() != pixels {
+        return Err("segment splat needs matching colour and depth attachments".into());
+    }
+    let near = |point: [f32; 3]| {
+        let relative = [
+            point[0] - camera.origin[0],
+            point[1] - camera.origin[1],
+            point[2] - camera.origin[2],
+        ];
+        dot(relative, camera.forward)
+    };
+    let lerp = |a: [f32; 3], b: [f32; 3], s: f32| {
+        [
+            a[0] + (b[0] - a[0]) * s,
+            a[1] + (b[1] - a[1]) * s,
+            a[2] + (b[2] - a[2]) * s,
+        ]
+    };
+    let mut drawn = 0_usize;
+    for segment in segments {
+        if segment.rgba[3] == 0 {
+            continue;
+        }
+        // Clip to the part in front of the camera.
+        let (mut a, mut b) = (segment.from_zyx, segment.to_zyx);
+        let (da, db) = (near(a), near(b));
+        let epsilon = 1e-3_f32;
+        if !da.is_finite() || !db.is_finite() || (da <= epsilon && db <= epsilon) {
+            continue;
+        }
+        if da <= epsilon {
+            a = lerp(a, b, (epsilon - da) / (db - da));
+        } else if db <= epsilon {
+            b = lerp(a, b, (epsilon - da) / (db - da));
+        }
+        let (Some(pa), Some(pb)) = (
+            camera.project(a, width, height),
+            camera.project(b, width, height),
+        ) else {
+            continue;
+        };
+        let length =
+            ((pb.pixel[0] - pa.pixel[0]).powi(2) + (pb.pixel[1] - pa.pixel[1]).powi(2)).sqrt();
+        if !length.is_finite() {
+            continue;
+        }
+        let stamps = (length.ceil() as usize + 1).min(MAX_SEGMENT_STAMPS);
+        let radius = (segment.width_pixels.max(1.0) * 0.5).min(MAX_MARKER_RADIUS_PIXELS);
+        let reach = radius.ceil() as i64;
+        let alpha = f32::from(segment.rgba[3]) / 255.0;
+        let mut any = false;
+        for step in 0..=stamps {
+            let s = step as f32 / stamps as f32;
+            let Some(projection) = camera.project(lerp(a, b, s), width, height) else {
+                continue;
+            };
+            let [cx, cy] = projection.pixel;
+            let (px, py) = (cx.round() as i64, cy.round() as i64);
+            for y in py - reach..=py + reach {
+                if y < 0 || y >= i64::from(height) {
+                    continue;
+                }
+                for x in px - reach..=px + reach {
+                    if x < 0 || x >= i64::from(width) {
+                        continue;
+                    }
+                    let (dx, dy) = (x as f32 - cx, y as f32 - cy);
+                    if dx * dx + dy * dy > radius * radius + 0.25 {
+                        continue;
+                    }
+                    let index = y as usize * width as usize + x as usize;
+                    if projection.ray_distance >= depth[index] {
+                        continue;
+                    }
+                    depth[index] = projection.ray_distance;
+                    let out = &mut rgba[index * 4..index * 4 + 4];
+                    for channel in 0..3 {
+                        out[channel] = (f32::from(segment.rgba[channel]) * alpha
+                            + f32::from(out[channel]) * (1.0 - alpha))
+                            .round() as u8;
+                    }
+                    out[3] = (255.0 * alpha + f32::from(out[3]) * (1.0 - alpha)).round() as u8;
+                    any = true;
+                }
+            }
+        }
+        drawn += usize::from(any);
+    }
+    Ok(drawn)
 }
 
 /// Splat markers into a finished frame.
@@ -448,11 +630,113 @@ mod tests {
                     rgba: [5, 6, 7, 255],
                 },
             ],
+            segments: vec![MarkerSegment {
+                from_zyx: [1.0, 2.0, 3.0],
+                to_zyx: [4.0, 5.0, 6.5],
+                width_pixels: 2.0,
+                rgba: [9, 8, 7, 200],
+            }],
         };
         let bytes = set.encode();
         assert_eq!(MarkerSet::decode(&bytes).unwrap(), set);
         assert!(MarkerSet::decode(&bytes[..bytes.len() - 1]).is_err());
         assert_eq!(set.total(), 500_000);
         assert_eq!(set.shown(), 2);
+    }
+
+    #[test]
+    fn version_one_marker_sets_still_decode() {
+        let set = MarkerSet {
+            layers: vec![MarkerLayerStats { total: 1, shown: 1 }],
+            points: vec![MarkerPoint {
+                position_zyx: [1.0, 2.0, 3.0],
+                radius_world: 0.0,
+                radius_pixels: 2.0,
+                rgba: [1, 2, 3, 255],
+            }],
+            segments: Vec::new(),
+        };
+        let mut bytes = set.encode();
+        bytes[..8].copy_from_slice(MARKER_MAGIC_V1);
+        bytes.drain(16..20);
+        assert_eq!(MarkerSet::decode(&bytes).unwrap(), set);
+    }
+
+    #[test]
+    fn segments_are_depth_tested_blended_and_clipped_at_the_camera() {
+        let (width, height) = (32_u32, 32_u32);
+        let across = MarkerSegment {
+            from_zyx: [0.0, 0.0, -3.0],
+            to_zyx: [0.0, 0.0, 3.0],
+            width_pixels: 2.0,
+            rgba: [0, 0, 255, 255],
+        };
+        let (mut rgba, mut depth) = empty_frame(width, height);
+        assert_eq!(
+            splat_segments(&mut rgba, &mut depth, width, height, &camera(), &[across]).unwrap(),
+            1
+        );
+        // A horizontal line through the centre row, exact depth 10 in the middle.
+        let centre = 16 * 32 + 16;
+        assert_eq!(rgba[centre * 4 + 2], 255);
+        assert!((depth[centre] - 10.0).abs() < 0.05);
+        assert_eq!(
+            rgba[(4 * 32 + 16) * 4 + 2],
+            0,
+            "rows far from the line stay empty"
+        );
+
+        // A marker behind the line does not cover it.
+        let behind = MarkerPoint {
+            position_zyx: [5.0, 0.0, 0.0],
+            radius_world: 0.0,
+            radius_pixels: 4.0,
+            rgba: [255, 0, 0, 255],
+        };
+        let set = MarkerSet {
+            layers: Vec::new(),
+            points: vec![behind],
+            segments: vec![across],
+        };
+        let (mut rgba2, mut depth2) = empty_frame(width, height);
+        splat_marker_set(&mut rgba2, &mut depth2, width, height, &camera(), &set).unwrap();
+        assert_eq!(rgba2[centre * 4 + 2], 255);
+        assert_eq!(rgba2[centre * 4], 0);
+
+        // Half alpha over an empty frame gives half the colour.
+        let faded = MarkerSegment {
+            rgba: [0, 0, 200, 128],
+            ..across
+        };
+        let (mut rgba3, mut depth3) = empty_frame(width, height);
+        splat_segments(&mut rgba3, &mut depth3, width, height, &camera(), &[faded]).unwrap();
+        assert!((99..=101).contains(&rgba3[centre * 4 + 2]));
+
+        // Behind the camera: nothing; crossing it: only the front part.
+        let hidden = MarkerSegment {
+            from_zyx: [-20.0, 0.0, -1.0],
+            to_zyx: [-15.0, 0.0, 1.0],
+            ..across
+        };
+        let crossing = MarkerSegment {
+            from_zyx: [-20.0, 0.0, 0.0],
+            to_zyx: [0.0, 0.0, 0.0],
+            ..across
+        };
+        let (mut rgba4, mut depth4) = empty_frame(width, height);
+        assert_eq!(
+            splat_segments(&mut rgba4, &mut depth4, width, height, &camera(), &[hidden]).unwrap(),
+            0
+        );
+        splat_segments(
+            &mut rgba4,
+            &mut depth4,
+            width,
+            height,
+            &camera(),
+            &[crossing],
+        )
+        .unwrap();
+        assert!(depth4.iter().all(|d| !d.is_finite() || *d > 0.0));
     }
 }

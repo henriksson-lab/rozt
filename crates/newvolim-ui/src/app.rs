@@ -23,6 +23,14 @@ use wasm_bindgen::JsCast;
 use crate::api::*;
 use crate::cube::CubeView;
 
+mod ribbon;
+mod tracking_view;
+use ribbon::Ribbon;
+use tracking_view::{
+    is_identity_column, GateScopeControls, LineagePanel, PlateGrid, SeriesState, TimeSeriesPanel,
+    TrackSelection, TrackingControls, TrailSettings,
+};
+
 const MAX_FRAME_SIDE: u32 = 4096;
 const ZOOM_RANGE: (f32, f32) = (0.25, 4.0);
 const INTERACTION_SETTLE_MS: u32 = 180;
@@ -79,6 +87,10 @@ pub enum PanePreset {
     TwoDReview,
     TwoDGate,
     TwoDProfile,
+    /// XY beside the lineage tree of the selected track.
+    TwoDLineage,
+    /// XY beside measurements over time.
+    TwoDSeries,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -93,6 +105,8 @@ pub enum PaneContent {
     Volume3D,
     GateEditor,
     LineProfile,
+    Lineage,
+    TimeSeries,
     #[allow(dead_code)] // Reserved for user-created panes in the authoritative split tree.
     Empty,
 }
@@ -171,6 +185,20 @@ impl PanePreset {
                 ratio: analysis_ratio,
                 first: leaf(0, PaneContent::Slice(Plane::Xy)),
                 second: leaf(1, PaneContent::LineProfile),
+            },
+            Self::TwoDLineage => PaneLayout::Split {
+                id: PaneSplitId::Analysis,
+                axis: SplitAxis::Horizontal,
+                ratio: analysis_ratio,
+                first: leaf(0, PaneContent::Slice(Plane::Xy)),
+                second: leaf(1, PaneContent::Lineage),
+            },
+            Self::TwoDSeries => PaneLayout::Split {
+                id: PaneSplitId::Analysis,
+                axis: SplitAxis::Horizontal,
+                ratio: analysis_ratio,
+                first: leaf(0, PaneContent::Slice(Plane::Xy)),
+                second: leaf(1, PaneContent::TimeSeries),
             },
         }
     }
@@ -412,6 +440,8 @@ pub struct ObjectUiState {
     /// Numeric column of voxel counts that sizes 3D markers as spheres (radius ∝ ∛count).
     pub size_by: Option<usize>,
     pub filters: Vec<Option<[f64; 2]>>,
+    /// Colour `color_by` as categories (hashed like label ids) instead of on a ramp.
+    pub categorical: bool,
     /// XY pane objects (the ones picking and context menus use).
     pub points: Vec<ObjectPoint>,
     pub total_in_view: usize,
@@ -654,6 +684,21 @@ pub struct Session {
     pub spatial_units: RwSignal<[Option<String>; 3]>,
     pub timepoint: RwSignal<u32>,
     pub timepoint_count: RwSignal<u32>,
+    /// Tracking results of the open dataset, by detections table.
+    pub tracking: RwSignal<Vec<TrackingSummary>>,
+    /// The selected track, followed across timepoints.
+    pub selected_track: RwSignal<Option<TrackSelection>>,
+    /// The lineage around the selected track, for the lineage pane.
+    pub track_lineage: RwSignal<Option<LineageResponse>>,
+    /// Branching lineages of the field, for the lineage pane's overview.
+    pub lineage_overview: RwSignal<Vec<LineageComponent>>,
+    pub trail_settings: RwSignal<TrailSettings>,
+    /// Trail segments of the XY pane, for the current timepoint and viewport.
+    pub trails: RwSignal<Vec<TrailSegment>>,
+    pub series: RwSignal<SeriesState>,
+    /// HCS plates below the server's browsable roots.
+    pub plates: RwSignal<Vec<PlateSummary>>,
+    trail_generation: StoredValue<u64>,
     /// The voxel at the centre of every slice pane: the integer crosshair the slices are cut
     /// at, derived from `focus`.
     pub crosshair: RwSignal<[u32; 3]>,
@@ -835,6 +880,15 @@ impl Session {
             spatial_units: RwSignal::new([None, None, None]),
             timepoint: RwSignal::new(0),
             timepoint_count: RwSignal::new(1),
+            tracking: RwSignal::new(Vec::new()),
+            selected_track: RwSignal::new(None),
+            track_lineage: RwSignal::new(None),
+            lineage_overview: RwSignal::new(Vec::new()),
+            trail_settings: RwSignal::new(TrailSettings::default()),
+            trails: RwSignal::new(Vec::new()),
+            series: RwSignal::new(SeriesState::default()),
+            plates: RwSignal::new(Vec::new()),
+            trail_generation: StoredValue::new(0),
             crosshair: RwSignal::new([0; 3]),
             focus: RwSignal::new([0.0; 3]),
             zoom_2d: RwSignal::new([1.0; 3]),
@@ -970,6 +1024,34 @@ impl Session {
         });
     }
 
+    /// Sign in as the server's passwordless guest.
+    fn login_guest(self) {
+        let origin = self.origin.get_untracked();
+        self.error.set(None);
+        self.status.set("Signing in as guest…".into());
+        spawn_local(async move {
+            match post_json::<AuthSession, _>(&auth_guest_url(&origin), &()).await {
+                Ok(auth) => {
+                    self.auth_session.set(Some(auth));
+                    self.connect();
+                }
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    /// The signed-in account may view but not change data or run jobs; the server refuses
+    /// those operations anyway, this only disables their controls.
+    pub(crate) fn readonly(self) -> bool {
+        self.auth_session.get().is_some_and(|auth| auth.readonly)
+    }
+
+    fn readonly_untracked(self) -> bool {
+        self.auth_session
+            .get_untracked()
+            .is_some_and(|auth| auth.readonly)
+    }
+
     fn logout(self) {
         let origin = self.origin.get_untracked();
         spawn_local(async move {
@@ -992,12 +1074,15 @@ impl Session {
                 .map(|name| DatasetListEntry {
                     name: name.clone(),
                     path: vec![name.clone()],
+                    overlay_of: None,
+                    overlays: Vec::new(),
                 })
                 .collect()
         } else {
             list.entries
         };
         self.datasets.set(list.datasets);
+        self.load_plates();
         self.dataset_entries.set(entries);
     }
 
@@ -2279,6 +2364,12 @@ impl Session {
                         return;
                     }
                     self.segmentations.set(manifest.segmentations.clone());
+                    let tracking = manifest.tracking.clone();
+                    self.tracking.set(tracking.clone());
+                    self.selected_track.set(None);
+                    self.track_lineage.set(None);
+                    self.lineage_overview.set(Vec::new());
+                    self.trails.set(Vec::new());
                     self.label_layers.set(
                         manifest
                             .labels
@@ -2302,15 +2393,27 @@ impl Session {
                             .map(|summary| {
                                 let filters = vec![None; summary.columns.len()];
                                 let size_by = default_size_column(&summary);
+                                // A detections table is coloured by track, in the colours of
+                                // its track-label layer.
+                                let track_column = tracking
+                                    .iter()
+                                    .find(|set| set.detections == summary.name)
+                                    .and_then(|set| {
+                                        summary
+                                            .columns
+                                            .iter()
+                                            .position(|column| column.name == set.track_column)
+                                    });
                                 ObjectUiState {
                                     summary,
                                     visible: false,
                                     color: [255, 190, 45],
                                     opacity: 0.9,
                                     size: 7.0,
-                                    hollow: false,
+                                    hollow: track_column.is_some(),
                                     slab: 8.0,
-                                    color_by: None,
+                                    color_by: track_column,
+                                    categorical: track_column.is_some(),
                                     size_by,
                                     filters,
                                     points: Vec::new(),
@@ -2981,6 +3084,7 @@ impl Session {
 
     fn load_objects(self, bounds: [f64; 6]) {
         self.last_object_bounds.set_value(Some(bounds));
+        self.load_trails(bounds);
         for name in self
             .object_layers
             .get_untracked()
@@ -3068,6 +3172,10 @@ impl Session {
             bounds,
             layer.display_mode == ObjectDisplayMode::Toggled,
             gate.as_ref(),
+            layer
+                .summary
+                .timepoints
+                .map(|_| self.timepoint.get_untracked()),
         );
         spawn_local(async move {
             if delay_ms > 0 {
@@ -3117,10 +3225,19 @@ impl Session {
             .filter(|v| v.visible)
         {
             let name = layer.summary.name.clone();
-            let url = label_value_url(&origin, &dataset, &name, x, y, z);
+            let url = label_value_url(
+                &origin,
+                &dataset,
+                &name,
+                x,
+                y,
+                z,
+                self.timepoint.get_untracked(),
+            );
             spawn_local(async move {
                 match get_json::<LabelInspection>(&url).await {
                     Ok(value) => {
+                        self.select_track_from_label(&name, value.id);
                         self.label_layers.update(|layers| {
                             if let Some(layer) = layers.iter_mut().find(|v| v.summary.name == name)
                             {
@@ -3153,11 +3270,15 @@ impl Session {
             let url = object_row_url(&origin, &dataset, &name, row);
             spawn_local(async move {
                 match get_json::<serde_json::Value>(&url).await {
-                    Ok(value) => self.object_layers.update(|layers| {
-                        if let Some(layer) = layers.iter_mut().find(|v| v.summary.name == name) {
-                            layer.selected = Some(value)
-                        }
-                    }),
+                    Ok(value) => {
+                        self.select_track_from_object(&name, &value);
+                        self.object_layers.update(|layers| {
+                            if let Some(layer) = layers.iter_mut().find(|v| v.summary.name == name)
+                            {
+                                layer.selected = Some(value)
+                            }
+                        })
+                    }
                     Err(message) => self.fail(format!("object inspection: {message}")),
                 }
             })
@@ -3185,7 +3306,15 @@ impl Session {
             }
             self.hovered_labels.set(Vec::new());
             for name in names {
-                let url = label_value_url(&origin, &dataset, &name, x, y, z);
+                let url = label_value_url(
+                    &origin,
+                    &dataset,
+                    &name,
+                    x,
+                    y,
+                    z,
+                    self.timepoint.get_untracked(),
+                );
                 spawn_local(async move {
                     let Ok(value) = get_json::<LabelInspection>(&url).await else {
                         return;
@@ -3225,7 +3354,15 @@ impl Session {
             };
             let objects = result.objects.clone();
             let label_name = label.summary.name.clone();
-            let value_url = label_value_url(&origin, &dataset, &label.summary.name, x, y, z);
+            let value_url = label_value_url(
+                &origin,
+                &dataset,
+                &label.summary.name,
+                x,
+                y,
+                z,
+                self.timepoint.get_untracked(),
+            );
             let item_origin = origin.clone();
             let item_dataset = dataset.clone();
             spawn_local(async move {
@@ -4004,6 +4141,38 @@ impl Session {
         self.profile_generation
             .update_value(|generation| *generation = generation.wrapping_add(1));
         self.queue_settings();
+        self.reload_timed_objects();
+        self.on_tracking_timepoint();
+    }
+
+    /// Re-query every visible timed object layer for the current timepoint, in the XY, XZ and
+    /// YZ panes, and the 3D markers.
+    fn reload_timed_objects(self) {
+        let timed = self
+            .object_layers
+            .get_untracked()
+            .into_iter()
+            .filter(|layer| layer.visible && layer.summary.timepoints.is_some())
+            .map(|layer| layer.summary.name)
+            .collect::<Vec<_>>();
+        if timed.is_empty() {
+            return;
+        }
+        if let Some(bounds) = self.last_object_bounds.get_value() {
+            self.load_objects(bounds);
+        }
+        for (index, bounds) in self
+            .last_side_object_bounds
+            .get_value()
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(bounds) = bounds {
+                for name in &timed {
+                    self.load_object_layer(name.clone(), bounds, 0, index + 1);
+                }
+            }
+        }
     }
 
     fn current_settings(self) -> SceneSettings {
@@ -4323,6 +4492,10 @@ impl Session {
                     }
                 }
                 ObjectOverlayRequest {
+                    t: layer
+                        .summary
+                        .timepoints
+                        .map(|_| self.timepoint.get_untracked()),
                     name: layer.summary.name.clone(),
                     color: layer.color,
                     bounds: extent,
@@ -4331,6 +4504,11 @@ impl Session {
                     toggled_only: layer.display_mode == ObjectDisplayMode::Toggled,
                     gate: (!gate.all.is_empty())
                         .then(|| serde_json::to_string(&gate).expect("gate serializes")),
+                    categorical: layer.categorical && layer.color_by.is_some(),
+                    trails: layer
+                        .summary
+                        .timepoints
+                        .and_then(|_| self.trail_overlay(&layer.summary.name, pixel_ratio)),
                     color_by: layer.color_by,
                     color_range: layer.color_by.and_then(|column| {
                         layer
@@ -4577,13 +4755,13 @@ impl Session {
             };
             let projection = newvolim_residency::points::ProjectionCamera::from(&plan.camera);
             let started = js_sys::Date::now();
-            newvolim_residency::points::splat_markers(
+            newvolim_residency::points::splat_marker_set(
                 &mut rgba,
                 &mut depths,
                 width,
                 height,
                 &projection,
-                &markers.points,
+                &markers,
             )?;
             let (shown, total) = (markers.shown(), markers.total());
             self.object_marker_stats.set(Some((shown, total)));
@@ -4936,8 +5114,13 @@ impl Session {
 
     fn pane_layout(self) -> PaneLayout {
         let preset = self.pane_preset.get();
-        if matches!(preset, PanePreset::TwoDGate | PanePreset::TwoDProfile)
-            || self.view_mode.get() == ViewMode::Grid
+        if matches!(
+            preset,
+            PanePreset::TwoDGate
+                | PanePreset::TwoDProfile
+                | PanePreset::TwoDLineage
+                | PanePreset::TwoDSeries
+        ) || self.view_mode.get() == ViewMode::Grid
         {
             return preset.layout(self.analysis_split_ratio.get(), self.grid_split_ratio.get());
         }
@@ -4958,9 +5141,11 @@ impl Session {
         self.pane_preset.set(preset);
         match preset {
             PanePreset::VolumeReview | PanePreset::VolumeGate => self.view_mode.set(ViewMode::Grid),
-            PanePreset::TwoDReview | PanePreset::TwoDGate | PanePreset::TwoDProfile => {
-                self.view_mode.set(ViewMode::Xy)
-            }
+            PanePreset::TwoDReview
+            | PanePreset::TwoDGate
+            | PanePreset::TwoDProfile
+            | PanePreset::TwoDLineage
+            | PanePreset::TwoDSeries => self.view_mode.set(ViewMode::Xy),
         }
         self.relayout();
     }
@@ -5665,6 +5850,16 @@ pub fn App() -> impl IntoView {
             if session.sam_mode.get_untracked() {
                 session.redo_sam_prompt();
             }
+        } else if matches!(ev.key().as_str(), "[" | "]" | "{" | "}")
+            && session.selected_track.get_untracked().is_some()
+        {
+            ev.prevent_default();
+            match ev.key().as_str() {
+                "[" => session.step_track(-1),
+                "]" => session.step_track(1),
+                "{" => session.jump_lineage(false),
+                _ => session.jump_lineage(true),
+            }
         } else if ev.key() == "Escape" {
             session.annotation_draft.set(Vec::new());
             session.gate_polygon_draft.set(Vec::new());
@@ -5740,7 +5935,10 @@ pub fn App() -> impl IntoView {
                 />
                 <span class="spacer"></span>
                 <Show when=move || session.auth_session.get().is_some_and(|auth| auth.required && auth.authenticated)>
-                    <button class="plain-button" on:click=move |_| session.logout()>{move || session.auth_session.get().and_then(|auth| auth.username).unwrap_or_default()}</button>
+                    <Show when=move || session.readonly()>
+                        <span class="readonly-badge" title="This account can view data but not change it or run jobs">"read-only"</span>
+                    </Show>
+                    <button class="plain-button" title="Sign out" on:click=move |_| session.logout()>{move || session.auth_session.get().and_then(|auth| auth.username).unwrap_or_default()}</button>
                 </Show>
                 <span class="origin">{move || session.origin.get()}</span>
             </nav>
@@ -5823,7 +6021,7 @@ fn auth_blocked(session: Session) -> bool {
 #[component]
 fn LoginPage() -> impl IntoView {
     let session = expect_context::<Session>();
-    let username = RwSignal::new("guest".to_owned());
+    let username = RwSignal::new(String::new());
     let password = RwSignal::new(String::new());
     let submit = move || session.login(username.get_untracked(), password.get_untracked());
     view! {
@@ -5831,9 +6029,23 @@ fn LoginPage() -> impl IntoView {
             <form class="login-card" on:submit=move |ev| { ev.prevent_default(); submit(); }>
                 <h1>"ROZT"</h1>
                 <div class="subtitle">"Sign in to this server"</div>
+                <Show when=move || session.auth_session.get().is_some_and(|auth| auth.no_accounts)>
+                    <div class="login-warning" role="alert">
+                        <strong>"No accounts exist on this server yet."</strong>
+                        " Nobody can sign in until an administrator adds one on the server with "
+                        <code>"newvolim-server users add <name>"</code>
+                        ", or offers guest access with "
+                        <code>"newvolim-server users guest enable"</code>"."
+                    </div>
+                </Show>
                 <label>"User"<input autocomplete="username" prop:value=move || username.get() on:input=move |ev| username.set(event_target_value(&ev))/></label>
                 <label>"Password"<input type="password" autocomplete="current-password" prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev))/></label>
                 <button type="submit" class="accent-button">"Sign in"</button>
+                <Show when=move || session.auth_session.get().is_some_and(|auth| auth.guest_available)>
+                    <div class="login-or">"or"</div>
+                    <button type="button" class="plain-button guest-button" title="No password needed. The guest account may be read-only."
+                        on:click=move |_| session.login_guest()>"Continue as guest"</button>
+                </Show>
                 <Show when=move || session.error.get().is_some()><div class="error">{move || session.error.get().unwrap_or_default()}</div></Show>
             </form>
         </div>
@@ -5865,11 +6077,22 @@ fn FrontPage() -> impl IntoView {
                                 DatasetBrowserRow::Dataset { entry, depth } => {
                                     let open_name = entry.name.clone();
                                     let label = entry.path.last().cloned().unwrap_or_else(|| entry.name.clone());
+                                    let kind = if entry.overlay_of.is_some() {
+                                        "overlay".to_owned()
+                                    } else if !entry.overlays.is_empty() {
+                                        format!("OME-Zarr · {} overlay{}", entry.overlays.len(), if entry.overlays.len() == 1 { "" } else { "s" })
+                                    } else {
+                                        "OME-Zarr".to_owned()
+                                    };
+                                    let title = match &entry.overlay_of {
+                                        Some(image) => format!("{} — labels and tables over {image}", entry.path.join("/")),
+                                        None => entry.path.join("/"),
+                                    };
                                     view! {
-                                        <button class="browser-row" style=format!("--tree-indent:{}px", depth * 14) title=entry.path.join("/") on:click=move |_| session.open(open_name.clone())>
-                                            <span class="icon">"▣"</span>
+                                        <button class="browser-row" style=format!("--tree-indent:{}px", depth * 14) title=title on:click=move |_| session.open(open_name.clone())>
+                                            <span class="icon">{if entry.overlay_of.is_some() { "◫" } else { "▣" }}</span>
                                             <span class="name">{label}</span>
-                                            <span class="kind">"OME-Zarr"</span>
+                                            <span class="kind">{kind}</span>
                                         </button>
                                     }.into_any()
                                 }
@@ -5877,6 +6100,7 @@ fn FrontPage() -> impl IntoView {
                         }
                     }}
                 </div>
+                <PlateGrid/>
                 <div class="connect">
                     <button class="accent-button" on:click=move |_| session.connect()>"Connect"</button>
                     <input
@@ -5951,6 +6175,9 @@ fn JobsPage() -> impl IntoView {
                 <div>
                     <h1>"Jobs"</h1>
                     <div class="subtitle">"Background processing stays available when datasets are closed."</div>
+                    <Show when=move || session.readonly()>
+                        <div class="hint readonly-note">"Read-only account: you can follow jobs but not run or change them."</div>
+                    </Show>
                 </div>
                 <span class="spacer"></span>
                 <select on:change=move |ev| selected_dataset.set(event_target_value(&ev))>
@@ -6002,7 +6229,7 @@ fn JobsPage() -> impl IntoView {
                             <label><input type="checkbox" prop:checked=move || sam_review_before_publish.get()
                                 on:change=move |ev| sam_review_before_publish.set(event_target_checked(&ev))/>" Review before publishing"</label>
                         </div>
-                        <button class="accent-button" disabled=move || session.datasets.get().is_empty() || session.sam_result_name.get().trim().is_empty()
+                        <button class="accent-button" disabled=move || session.readonly() || session.datasets.get().is_empty() || session.sam_result_name.get().trim().is_empty()
                             || (!output_root.get().is_empty() && output_name.get().trim().is_empty())
                             on:click=move |_| {
                                 let dataset = match selected_dataset.get_untracked() {
@@ -6028,7 +6255,7 @@ fn JobsPage() -> impl IntoView {
                             <label>"Channel"<input type="number" min="0" prop:value=move || cellpose_channel.get().to_string()
                                 on:change=move |ev| set_u32_signal(cellpose_channel, &ev)/></label>
                         </div>
-                        <button class="accent-button" disabled=move || session.datasets.get().is_empty() || cellpose_result.get().trim().is_empty()
+                        <button class="accent-button" disabled=move || session.readonly() || session.datasets.get().is_empty() || cellpose_result.get().trim().is_empty()
                             || (!output_root.get().is_empty() && output_name.get().trim().is_empty())
                             on:click=move |_| {
                                 let dataset = match selected_dataset.get_untracked() { value if !value.is_empty() => value,
@@ -6050,7 +6277,7 @@ fn JobsPage() -> impl IntoView {
                             <label>"Channel"<input type="number" min="0" prop:value=move || stardist_channel.get().to_string()
                                 on:change=move |ev| set_u32_signal(stardist_channel, &ev)/></label>
                         </div>
-                        <button class="accent-button" disabled=move || session.datasets.get().is_empty() || stardist_result.get().trim().is_empty()
+                        <button class="accent-button" disabled=move || session.readonly() || session.datasets.get().is_empty() || stardist_result.get().trim().is_empty()
                             || (!output_root.get().is_empty() && output_name.get().trim().is_empty())
                             on:click=move |_| {
                                 let dataset = match selected_dataset.get_untracked() { value if !value.is_empty() => value,
@@ -6152,16 +6379,16 @@ fn JobsPage() -> impl IntoView {
                             <button class="plain-button" on:click=move |_| session.open_job_label_preview(id_preview.clone())>"Preview in viewer"</button>
                         });
                         let review_buttons = awaiting_review.then(|| view! {
-                            <button class="accent-button" on:click=move |_| session.job_action(id_approve.clone(), "approve")>"Publish"</button>
-                            <button class="plain-button danger" on:click=move |_| session.job_action(id_reject.clone(), "reject")>"Reject"</button>
+                            <button class="accent-button" disabled=move || session.readonly() on:click=move |_| session.job_action(id_approve.clone(), "approve")>"Publish"</button>
+                            <button class="plain-button danger" disabled=move || session.readonly() on:click=move |_| session.job_action(id_reject.clone(), "reject")>"Reject"</button>
                         });
                         let supports_pause = session.job_definitions.get_untracked().iter().any(|definition|
                             definition.id == detail.summary.definition_id && definition.supports_pause);
                         let pause_button = (supports_pause && detail.summary.state == JobLifecycleState::Running).then(|| view! {
-                            <button class="plain-button" on:click=move |_| session.job_action(id_pause.clone(), "pause")>"Pause"</button>
+                            <button class="plain-button" disabled=move || session.readonly() on:click=move |_| session.job_action(id_pause.clone(), "pause")>"Pause"</button>
                         });
                         let resume_button = (supports_pause && detail.summary.state == JobLifecycleState::Paused).then(|| view! {
-                            <button class="plain-button" on:click=move |_| session.job_action(id_resume.clone(), "resume")>"Resume"</button>
+                            <button class="plain-button" disabled=move || session.readonly() on:click=move |_| session.job_action(id_resume.clone(), "resume")>"Resume"</button>
                         });
                         let cleanup_failed = detail.summary.state == JobLifecycleState::CleanupFailed;
                         let cancelling = matches!(detail.summary.state,
@@ -6182,7 +6409,7 @@ fn JobsPage() -> impl IntoView {
                         let lifecycle = detail.lifecycle.clone();
                         let cleanup = detail.cleanup.clone();
                         let retry_cleanup_button = cleanup_failed.then(|| view! {
-                            <button class="plain-button" on:click=move |_| session.job_action(id_retry_cleanup.clone(), "retry-cleanup")>"Retry cleanup"</button>
+                            <button class="plain-button" disabled=move || session.readonly() on:click=move |_| session.job_action(id_retry_cleanup.clone(), "retry-cleanup")>"Retry cleanup"</button>
                         });
                         let cleanup_view = cleanup.map(|status| {
                             let removed_count = status.removed_artifacts.len();
@@ -6212,10 +6439,10 @@ fn JobsPage() -> impl IntoView {
                                 {review_buttons}
                                 {pause_button}
                                 {resume_button}
-                                <button class="plain-button" disabled=terminal || cancelling on:click=move |_| session.job_action(id_cancel.clone(), "cancel")>"Cancel"</button>
+                                <button class="plain-button" disabled=terminal || cancelling || session.readonly_untracked() on:click=move |_| session.job_action(id_cancel.clone(), "cancel")>"Cancel"</button>
                                 {retry_cleanup_button}
-                                <button class="plain-button" disabled=!terminal on:click=move |_| session.job_action(id_retry.clone(), "retry")>"Retry"</button>
-                                <button class="plain-button danger" disabled=!terminal on:click=move |_| session.clear_job(id_clear.clone())>"Clear"</button>
+                                <button class="plain-button" disabled=!terminal || session.readonly_untracked() on:click=move |_| session.job_action(id_retry.clone(), "retry")>"Retry"</button>
+                                <button class="plain-button danger" disabled=!terminal || session.readonly_untracked() on:click=move |_| session.clear_job(id_clear.clone())>"Clear"</button>
                             </div>
                             <dl class="job-facts">
                                 <dt>"State"</dt><dd>{job_state_name(detail.summary.state)}</dd>
@@ -6554,6 +6781,8 @@ fn pane_layout_view(layout: PaneLayout) -> AnyView {
                 PaneContent::Volume3D => view! { <VolumePane/> }.into_any(),
                 PaneContent::GateEditor => view! { <GatePanel/> }.into_any(),
                 PaneContent::LineProfile => view! { <LineProfilePanel/> }.into_any(),
+                PaneContent::Lineage => view! { <LineagePanel/> }.into_any(),
+                PaneContent::TimeSeries => view! { <TimeSeriesPanel/> }.into_any(),
                 PaneContent::Empty => view! { <section class="pane"><div class="pane-empty">"Empty pane"</div></section> }.into_any(),
             };
             view! { <div class="pane-leaf" data-pane-id=id.0>{content}</div> }.into_any()
@@ -6582,208 +6811,17 @@ fn pane_layout_view(layout: PaneLayout) -> AnyView {
 fn ViewerShell() -> impl IntoView {
     let session = expect_context::<Session>();
     let is_2d = move || session.voxel_shape.get().is_some_and(|shape| shape[2] == 1);
-    let mode_button = move |mode: ViewMode, label: &'static str| {
-        view! {
-            <button class="tool-button" class:active=move || session.view_mode.get() == mode on:click=move |_| session.set_view_mode(mode)>{label}</button>
-        }
-    };
-    let renderer_button = move |renderer: Renderer, label: &'static str, title: &'static str| {
-        view! {
-            <button class="tool-button" title=title class:active=move || session.renderer.get() == renderer on:click=move |_| session.set_renderer(renderer)>{label}</button>
-        }
-    };
     view! {
         <div class="viewer-shell">
-            <div
-                class="viewer-area"
-            >
-                <div class="toolbar">
-                    <div class="tool-group">
-                        <select aria-label="Pane layout" title="Pane layout" on:change=move|ev|match event_target_value(&ev).as_str(){
-                            "volume"=>session.set_pane_preset(PanePreset::VolumeReview),
-                            "volume-gate"=>session.set_pane_preset(PanePreset::VolumeGate),
-                            "2d-gate"=>session.set_pane_preset(PanePreset::TwoDGate),
-                            "2d-profile"=>session.set_pane_preset(PanePreset::TwoDProfile),
-                            _=>session.set_pane_preset(PanePreset::TwoDReview),
-                        }>
-                            <Show when=move||!is_2d()><option value="volume" prop:selected=move||session.pane_preset.get()==PanePreset::VolumeReview>"Volume review"</option></Show>
-                            <Show when=move||!is_2d()&&session.gate_editor.get().is_some()><option value="volume-gate" prop:selected=move||session.pane_preset.get()==PanePreset::VolumeGate>"Volume + gate"</option></Show>
-                            <option value="2d" prop:selected=move||session.pane_preset.get()==PanePreset::TwoDReview>"2D review"</option>
-                            <Show when=move||session.gate_editor.get().is_some()><option value="2d-gate" prop:selected=move||session.pane_preset.get()==PanePreset::TwoDGate>"2D + gate"</option></Show>
-                            <Show when=move||session.line_profile.get().is_some()><option value="2d-profile" prop:selected=move||session.pane_preset.get()==PanePreset::TwoDProfile>"2D + profile"</option></Show>
-                        </select>
-                    </div>
-                    <div class="tool-group">
-                        {mode_button(ViewMode::Xy, "XY")}
-                        <Show when=move || !is_2d()>
-                            {mode_button(ViewMode::Grid, "Grid")}
-                            {mode_button(ViewMode::Xz, "XZ")}
-                            {mode_button(ViewMode::Yz, "YZ")}
-                            {mode_button(ViewMode::Volume, "3D")}
-                        </Show>
-                    </div>
-                    <Show when=move || !is_2d()>
-                        <div class="tool-group">
-                            {renderer_button(Renderer::Server, "Server", "Volume frames rendered by the server")}
-                            {renderer_button(Renderer::Browser, "WebGPU", "Volume rendered in this browser: it plans residency itself and fetches only the chunks it misses")}
-                        </div>
-                        <div class="tool-group">
-                            <button class="tool-button" title="Reset the camera" on:click=move |_| { session.camera.set(Camera::default()); session.request_volume(); }>"Reset view"</button>
-                        </div>
-                    </Show>
-                    <button class="tool-button sam-mode-button" class:active=move || session.sam_mode.get()
-                        title="Segment with SAM prompts" on:click=move |_| {
-                            session.sam_mode.update(|active| *active = !*active);
-                            session.annotation_draft.set(Vec::new());
-                            session.annotation_tool.set(if session.sam_mode.get_untracked() { AnnotationTool::SamPositive } else { AnnotationTool::Pan });
-                        }>"SAM"</button>
-                    <div class="tool-group annotation-tools" class:hidden=move || session.sam_mode.get() title="Annotation and measurement tools for the XY slice">
-                        {[
-                            AnnotationTool::Pan, AnnotationTool::Select, AnnotationTool::Point,
-                            AnnotationTool::Rectangle, AnnotationTool::Ellipse, AnnotationTool::Polygon,
-                            AnnotationTool::FreehandRegion, AnnotationTool::Polyline, AnnotationTool::FreehandLine,
-                            AnnotationTool::Profile,
-                        ].into_iter().map(|tool| view! {
-                            <button class="tool-button" title=tool.label() aria-label=tool.label()
-                                class:active=move || session.annotation_tool.get() == tool
-                                on:click=move |_| { session.annotation_tool.set(tool); session.annotation_draft.set(Vec::new()); }>{annotation_tool_icon(tool)}</button>
-                        }).collect_view()}
-                        <button class="tool-button" title="Undo the last annotation edit" aria-label="Undo"
-                            on:click=move |_| session.undo_annotations()>"↶"</button>
-                    </div>
-                    <div class="tool-group sam-tools" class:hidden=move || !session.sam_mode.get() title="SAM prompts in level-zero image coordinates">
-                        {[AnnotationTool::SamPositive, AnnotationTool::SamNegative, AnnotationTool::SamBox, AnnotationTool::SamPolygon,
-                            AnnotationTool::SamBrushAdd, AnnotationTool::SamBrushSubtract, AnnotationTool::SamBrushErase]
-                            .into_iter().map(|tool| view! {
-                                <button class="tool-button" title=tool.label() aria-label=tool.label()
-                                    class:active=move || session.annotation_tool.get() == tool
-                                    on:click=move |_| { session.annotation_tool.set(tool); session.annotation_draft.set(Vec::new()); }>{annotation_tool_icon(tool)}</button>
-                            }).collect_view()}
-                        <label class="sam-brush-size" title="Brush radius in level-zero pixels">"r"
-                            <input type="number" min="1" max="256" prop:value=move || session.sam_brush_radius.get().to_string()
-                                on:change=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<f64>() { session.sam_brush_radius.set(value.clamp(1.0,256.0)); } }/>
-                        </label>
-                        <button class="tool-button" title="Undo SAM prompt" on:click=move |_| session.undo_sam_prompt()>"↶"</button>
-                        <button class="tool-button" title="Redo SAM prompt" on:click=move |_| session.redo_sam_prompt()>"↷"</button>
-                        <button class="tool-button" title="Clear SAM prompts" on:click=move |_| session.clear_sam_prompts()>"Clear"</button>
-                        <button class="tool-button primary" disabled=move || session.sam_inference.get()
-                            title="Run SAM for the current prompts" on:click=move |_| session.request_sam_preview()>"Preview"</button>
-                        <label class="sam-z-range" title="Inclusive z range for temporal SAM propagation">"z"
-                            <input type="number" min="0" aria-label="SAM propagation first z"
-                                prop:value=move || session.sam_z_start.get().to_string()
-                                on:change=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<u32>() { session.sam_z_start.set(value); } }/>
-                            <span>"–"</span>
-                            <input type="number" min="0" aria-label="SAM propagation last z"
-                                prop:value=move || session.sam_z_end.get().to_string()
-                                on:change=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<u32>() { session.sam_z_end.set(value); } }/>
-                        </label>
-                        <select aria-label="SAM propagation direction" title="Direction from the prompted slice"
-                            on:change=move |ev| session.sam_direction.set(match event_target_value(&ev).as_str() {
-                                "forward" => SamPropagationDirection::Forward,
-                                "reverse" => SamPropagationDirection::Reverse,
-                                _ => SamPropagationDirection::Both,
-                            })>
-                            <option value="both" prop:selected=move || session.sam_direction.get() == SamPropagationDirection::Both>"Both"</option>
-                            <option value="forward" prop:selected=move || session.sam_direction.get() == SamPropagationDirection::Forward>"Forward"</option>
-                            <option value="reverse" prop:selected=move || session.sam_direction.get() == SamPropagationDirection::Reverse>"Reverse"</option>
-                        </select>
-                        <button class="tool-button primary" disabled=move || { session.sam_inference.get() || session.sam_z_start.get() > session.sam_z_end.get() }
-                            title="Propagate the prompted object through z" on:click=move |_| session.start_sam_propagation()>"Propagate z"</button>
-                        <Show when=move || session.sam_propagation.get().is_some_and(|status| status.state == SamPropagationState::Ready)>
-                            <input class="sam-result-name" aria-label="Propagated SAM result name"
-                                title="New 3D label result name" prop:value=move || session.sam_result_name.get()
-                                on:input=move |ev| session.sam_result_name.set(event_target_value(&ev))/>
-                            <label class="sam-label-id" title="Nonzero label ID for the propagated object">"ID"
-                                <input type="number" min="1" step="1" prop:value=move || session.sam_label_id.get().to_string()
-                                    on:change=move |ev| { if let Ok(value) = event_target_value(&ev).parse::<u64>() { session.sam_label_id.set(value.max(1)); } }/>
-                            </label>
-                            <button class="tool-button" disabled=move || session.sam_inference.get()
-                                title="Correct the propagated object from prompts on this slice"
-                                on:click=move |_| session.correct_sam_propagation()>"Correct z"</button>
-                            <button class="tool-button primary"
-                                disabled=move || session.sam_inference.get() || session.sam_result_name.get().trim().is_empty()
-                                title="Publish all propagated slices as one 3D label object and measurement row"
-                                on:click=move |_| session.commit_sam_propagation()>"Accept 3D"</button>
-                        </Show>
-                        <Show when=move || session.sam_propagation.get().is_some_and(|status| !status.state.terminal())>
-                            <button class="tool-button" title="Cancel z propagation"
-                                on:click=move |_| session.cancel_sam_propagation()>"Cancel"</button>
-                        </Show>
-                        {move || session.sam_propagation.get().map(|status| view! {
-                            <span class="sam-propagation-progress" title=format!("{:?}", status.state)>
-                                {format!("{}/{} z", status.completed, status.total)}
-                            </span>
-                        })}
-                        <Show when=move || session.sam_inference.get()><span class="busy">"●"</span></Show>
-                        {move || session.sam_preview.get().map(|preview| view! {
-                            <span class="sam-candidates">
-                                {preview.candidates.into_iter().map(|candidate| {
-                                    let id = candidate.candidate;
-                                    let score = candidate.score;
-                                    view! {
-                                        <button class="tool-button" class:active=move || session.sam_candidate.get() == id
-                                            title=format!("Candidate {} score {:.3}",id+1,score)
-                                            on:click=move |_| session.sam_candidate.set(id)>{format!("{score:.2}")}</button>
-                                    }
-                                }).collect_view()}
-                            </span>
-                        })}
-                        <Show when=move || session.sam_preview.get().is_some() && session.sam_propagation.get().is_none()>
-                            <select aria-label="SAM commit operation" title="How the selected candidate changes the label result"
-                                on:change=move |ev| {
-                                    let mode = match event_target_value(&ev).as_str() {
-                                        "add" => SamAcceptMode::Add,
-                                        "replace" => SamAcceptMode::Replace,
-                                        "subtract" => SamAcceptMode::Subtract,
-                                        _ => SamAcceptMode::NewResult,
-                                    };
-                                    session.sam_accept_mode.set(mode);
-                                    if mode != SamAcceptMode::NewResult {
-                                        let current = session.sam_result_name.get_untracked();
-                                        let labels = session.label_layers.get_untracked();
-                                        if !labels.iter().any(|label| label.summary.name == current) {
-                                            if let Some(label) = labels.first() {
-                                                session.sam_result_name.set(label.summary.name.clone());
-                                            }
-                                        }
-                                    }
-                                }>
-                                <option value="new" prop:selected=move || session.sam_accept_mode.get() == SamAcceptMode::NewResult>"Accept as new"</option>
-                                <option value="replace" prop:selected=move || session.sam_accept_mode.get() == SamAcceptMode::Replace>"Replace selected"</option>
-                                <option value="add" prop:selected=move || session.sam_accept_mode.get() == SamAcceptMode::Add>"Add to selected"</option>
-                                <option value="subtract" prop:selected=move || session.sam_accept_mode.get() == SamAcceptMode::Subtract>"Subtract from selected"</option>
-                            </select>
-                            <Show when=move || session.sam_accept_mode.get() == SamAcceptMode::NewResult
-                                fallback=move || view! {
-                                    <select class="sam-result-name" aria-label="Existing label result"
-                                        on:change=move |ev| session.sam_result_name.set(event_target_value(&ev))>
-                                        {move || session.label_layers.get().into_iter().map(|label| {
-                                            let name = label.summary.name;
-                                            view! { <option value=name.clone() prop:selected=move || session.sam_result_name.get() == name>{name.clone()}</option> }
-                                        }).collect_view()}
-                                    </select>
-                                    <label class="sam-label-id" title="Nonzero label ID to edit">"ID"
-                                        <input type="number" min="1" step="1" prop:value=move || session.sam_label_id.get().to_string()
-                                            on:change=move |ev| { if let Ok(value) = event_target_value(&ev).parse::<u64>() { session.sam_label_id.set(value.max(1)); } }/>
-                                    </label>
-                                }>
-                                <input class="sam-result-name" aria-label="SAM result name" title="New label result name"
-                                    prop:value=move || session.sam_result_name.get()
-                                    on:input=move |ev| session.sam_result_name.set(event_target_value(&ev))/>
-                            </Show>
-                            <button class="tool-button primary" disabled=move || session.sam_inference.get() || session.sam_result_name.get().trim().is_empty()
-                                title="Commit the selected candidate with the displayed operation"
-                                on:click=move |_| session.accept_sam_preview()>{move || match session.sam_accept_mode.get() {
-                                    SamAcceptMode::NewResult => "Accept as new",
-                                    SamAcceptMode::Add => "Add to selected",
-                                    SamAcceptMode::Replace => "Replace selected",
-                                    SamAcceptMode::Subtract => "Subtract from selected",
-                                }}</button>
-                        </Show>
-                    </div>
+            <Ribbon/>
+            <div class="viewer-row">
+                <div
+                    class="viewer-area"
+                >
+                    <div class="pane-layout">{move||pane_layout_view(session.pane_layout())}</div>
+                    <ObjectContextMenuView/>
                 </div>
-                <div class="pane-layout">{move||pane_layout_view(session.pane_layout())}</div>
-                <ObjectContextMenuView/>
+                <YAxisSlider/>
             </div>
             <AxisSliders/>
             <Show when=move || session.pane_preset.get() != PanePreset::TwoDProfile>
@@ -6913,6 +6951,11 @@ fn ObjectContextMenuView() -> impl IntoView {
                 <button on:click=move|_|{let operation=if menu.toggled{ReviewOperation::Exclude}else{ReviewOperation::Include};if toggle_label {session.mutate_label_review(toggle_name.clone(),vec![menu.id],operation)} else {session.mutate_object_review(toggle_name.clone(),vec![menu.id],operation)};session.object_context_menu.set(None)}>{if menu.toggled{"Exclude"}else{"Include"}}</button>
                 <button on:click=move|_|{session.centre_object(centroid);session.object_context_menu.set(None)}>"Centre in views"</button>
                 <button disabled=menu.label_only on:click=move|_|{session.inspect_object_id(inspect_name.clone(),menu.id);session.object_context_menu.set(None)}>"Inspect measurements"</button>
+                {(!menu.label_only&&session.tracking.get_untracked().iter().any(|set|set.detections==menu.object_name)).then(||{let include_name=menu.object_name.clone();let exclude_name=menu.object_name.clone();let select_name=menu.object_name.clone();view!{
+                    <button on:click=move|_|{session.select_track_by_detection(select_name.clone(),menu.id);session.object_context_menu.set(None)}>"Select track"</button>
+                    <button on:click=move|_|{session.review_whole_track(include_name.clone(),menu.id,ReviewOperation::Include);session.object_context_menu.set(None)}>"Include whole track"</button>
+                    <button on:click=move|_|{session.review_whole_track(exclude_name.clone(),menu.id,ReviewOperation::Exclude);session.object_context_menu.set(None)}>"Exclude whole track"</button>
+                }})}
                 <button class="danger" on:click=move|_|{if delete_label {session.mutate_label_review(delete_name.clone(),vec![menu.id],ReviewOperation::Delete)} else {session.mutate_object_review(delete_name.clone(),vec![menu.id],ReviewOperation::Delete)};session.object_context_menu.set(None)}>"Delete object"</button>
             </div>
         }})}
@@ -7632,6 +7675,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                                 selected,
                                 1.0,
                                 z,
+                                session.timepoint.get(),
                                 measurement
                                     .as_ref()
                                     .map(|(name, column, range)| (name.as_str(), *column, *range)),
@@ -7864,6 +7908,26 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             return;
         };
         let gate = session.gate_editor.get();
+        let trails = session.trails.get();
+        let selection = session.selected_track.get();
+        let highlight_ids: HashSet<u64> = selection
+            .as_ref()
+            .and_then(|selection| selection.detail.as_ref())
+            .map(|detail| detail.detections.iter().filter_map(|d| d.id).collect())
+            .unwrap_or_default();
+        let window = session
+            .trail_settings
+            .get()
+            .back
+            .max(session.trail_settings.get().forward);
+        let overlay = TrackOverlay {
+            trails: &trails,
+            now: session.timepoint.get(),
+            window,
+            highlight: selection
+                .as_ref()
+                .map(|selection| (selection.objects.as_str(), &highlight_ids)),
+        };
         let counts = session.object_layers.with(|layers| {
             draw_object_overlay(
                 &canvas,
@@ -7874,6 +7938,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 plane,
                 cut,
                 gate.as_ref(),
+                &overlay,
             )
         });
         if plane == Plane::Xy && session.object_drawn_counts.get_untracked() != counts {
@@ -8884,6 +8949,17 @@ fn sam_fake_preview(prompts: &SamPromptSet) -> Option<Geometry> {
 /// Draw one slice pane's objects: XY uses each layer's `points`, XZ and YZ their
 /// `side_points`; objects fade out over the slab along the pane's cut axis.
 #[allow(clippy::too_many_arguments)]
+/// What the XY pane draws for tracking: trails, and the selected track's detections.
+pub(crate) struct TrackOverlay<'a> {
+    pub trails: &'a [TrailSegment],
+    /// The timepoint shown, and the trail window behind and ahead of it.
+    pub now: u32,
+    pub window: u32,
+    /// Detections of the selected track, by object table.
+    pub highlight: Option<(&'a str, &'a HashSet<u64>)>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_object_overlay(
     canvas: &web_sys::HtmlCanvasElement,
     layers: &[ObjectUiState],
@@ -8893,6 +8969,7 @@ fn draw_object_overlay(
     plane: Plane,
     cut: f64,
     gate: Option<&GateEditorState>,
+    tracks: &TrackOverlay<'_>,
 ) -> HashMap<String, usize> {
     let (h_axis, v_axis, cut_axis) = plane.axes();
     let mut drawn = HashMap::new();
@@ -8915,6 +8992,44 @@ fn draw_object_overlay(
     };
     let _ = context.set_transform(pixel_ratio, 0.0, 0.0, pixel_ratio, 0.0, 0.0);
     context.clear_rect(0.0, 0.0, width, height);
+
+    // Trails under the markers, in the XY pane: each track in its own (label-palette) colour,
+    // fading with distance in time; connectors from a parent dashed for gaps.
+    if plane == Plane::Xy && !tracks.trails.is_empty() {
+        let screen = |p: &[f64; 4]| {
+            (
+                width * 0.5 + (p[3] - focus[0]) * pixels_per_voxel,
+                height * 0.5 + (p[2] - focus[1]) * pixels_per_voxel,
+            )
+        };
+        context.set_line_width(1.6);
+        for segment in tracks.trails {
+            let [r, g, b] = hashed_color(segment.track);
+            context.set_stroke_style_str(&format!("rgb({r},{g},{b})"));
+            let dashed = segment.kind == Some(3);
+            let dash = js_sys::Array::new();
+            if dashed {
+                dash.push(&JsValue::from_f64(4.0));
+                dash.push(&JsValue::from_f64(3.0));
+            }
+            let _ = context.set_line_dash(&dash);
+            for pair in segment.points.windows(2) {
+                let distance = (pair[1][0] - f64::from(tracks.now))
+                    .abs()
+                    .max((pair[0][0] - f64::from(tracks.now)).abs());
+                let alpha = (1.0 - distance / f64::from(tracks.window + 1)).clamp(0.15, 1.0);
+                context.set_global_alpha(alpha);
+                let (x0, y0) = screen(&pair[0]);
+                let (x1, y1) = screen(&pair[1]);
+                context.begin_path();
+                context.move_to(x0, y0);
+                context.line_to(x1, y1);
+                context.stroke();
+            }
+        }
+        let _ = context.set_line_dash(&js_sys::Array::new());
+        context.set_global_alpha(1.0);
+    }
 
     for layer in layers.iter().filter(|layer| layer.visible) {
         let mut layer_drawn = 0usize;
@@ -8968,25 +9083,46 @@ fn draw_object_overlay(
             if x + radius < 0.0 || y + radius < 0.0 || x - radius > width || y - radius > height {
                 continue;
             }
-            let color = layer
-                .color_by
-                .and_then(|column| {
+            let categorical = layer
+                .categorical
+                .then_some(layer.color_by)
+                .flatten()
+                .and_then(|column| point.values.get(column).copied().flatten())
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .map(|value| hashed_color(value as u64));
+            let color = categorical
+                .or_else(|| {
                     layer
-                        .summary
-                        .columns
-                        .get(column)
-                        .and_then(|metadata| metadata.range)
-                        .zip(point.values.get(column).copied().flatten())
-                })
-                .map(|([lo, hi], value)| {
-                    measurement_color(if hi > lo {
-                        (value - lo) / (hi - lo)
-                    } else {
-                        0.5
-                    })
+                        .color_by
+                        .and_then(|column| {
+                            layer
+                                .summary
+                                .columns
+                                .get(column)
+                                .and_then(|metadata| metadata.range)
+                                .zip(point.values.get(column).copied().flatten())
+                        })
+                        .map(|([lo, hi], value)| {
+                            measurement_color(if hi > lo {
+                                (value - lo) / (hi - lo)
+                            } else {
+                                0.5
+                            })
+                        })
                 })
                 .unwrap_or(layer.color);
             let paint = format!("rgb({},{},{})", color[0], color[1], color[2]);
+            let in_track = tracks.highlight.is_some_and(|(name, ids)| {
+                name == layer.summary.name && point.id.is_some_and(|id| ids.contains(&id))
+            });
+            if in_track {
+                context.set_global_alpha(1.0);
+                context.begin_path();
+                let _ = context.arc(x, y, radius + 5.0, 0.0, std::f64::consts::TAU);
+                context.set_stroke_style_str("#00e5ff");
+                context.set_line_width(2.5);
+                context.stroke();
+            }
             let selected = selected_row == Some(point.row);
             context.set_global_alpha(alpha);
             if selected {
@@ -9045,6 +9181,12 @@ fn object_point_matches_gate(
         GateClause::Polygon { polygon } => value(&polygon.x)
             .zip(value(&polygon.y))
             .is_some_and(|point| ui_point_in_polygon([point.0, point.1], &polygon.vertices)),
+        // Points are already queried for the current timepoint; a frame clause cannot exclude
+        // any of them.
+        GateClause::Frame { .. } => true,
+        // A track statistic needs the whole track, which only the server holds; "Gated" display
+        // mode is filtered by the server, so the local highlight does not exclude here.
+        GateClause::Track { .. } => true,
     })
 }
 
@@ -9117,7 +9259,7 @@ fn GatePanel() -> impl IntoView {
                 let response = editor.response.clone();
                 let replace_label = response.as_ref().map(|response|format!("Set toggled = gate ({})",response.matching)).unwrap_or_else(||"Set toggled = gate".into());
                 let clauses = editor.gate.all.iter().enumerate().map(|(index,clause)|{
-                    let description=match clause { GateClause::Range{range}=>format!("{}: {} to {}",range.column,range.min,range.max), GateClause::Polygon{polygon}=>format!("{} × {}: {}-vertex polygon",polygon.x,polygon.y,polygon.vertices.len()) };
+                    let description=match clause { GateClause::Range{range}=>format!("{}: {} to {}",range.column,range.min,range.max), GateClause::Polygon{polygon}=>format!("{} × {}: {}-vertex polygon",polygon.x,polygon.y,polygon.vertices.len()), GateClause::Frame{frame}=>format!("timepoint {} only",frame.t), GateClause::Track{track}=>format!("track {} of {}: {} to {}",track.stat,if track.stat=="length"{"detections"}else{track.column.as_str()},track.min,track.max) };
                     view!{<span class="gate-clause">{description}<button title="Remove gate clause" on:click=move|_|session.remove_gate_clause(index)>"×"</button></span>}
                 }).collect_view();
                 let x_range = response.as_ref().map(|response| response.x_range).unwrap_or([0.0, 1.0]);
@@ -9187,6 +9329,7 @@ fn GatePanel() -> impl IntoView {
                     <header><div><h3>{format!("Gate · {}",editor.object_name)}</h3>{response.as_ref().map(|response|view!{<span>{format!("{} of {} gated · {} missing · Show {display_mode}",response.matching,response.total,response.missing)}</span>})}</div><button title="Close gate editor" on:click=move|_|session.close_gate_editor()>"×"</button></header>
                     <div class="gate-controls"><label>"Plot"<select on:change=move|ev|session.set_gate_kind(if event_target_value(&ev)=="scatter"{GatePlotKind::Scatter}else{GatePlotKind::Histogram})><option value="histogram" prop:selected=editor.kind==GatePlotKind::Histogram>"1D histogram"</option><option value="scatter" prop:selected=editor.kind==GatePlotKind::Scatter>"2D scatter"</option></select></label><label>"X"<select on:change=move|ev|session.set_gate_axis(0,event_target_value(&ev))>{columns.iter().map(|column|view!{<option value=column.clone() prop:selected=*column==editor.x>{column.clone()}</option>}).collect_view()}</select></label><Show when=move||editor.kind==GatePlotKind::Scatter><label>"Y"<select on:change=move|ev|session.set_gate_axis(1,event_target_value(&ev))>{columns.iter().map(|column|view!{<option value=column.clone() prop:selected=editor.y.as_ref()==Some(column)>{column.clone()}</option>}).collect_view()}</select></label></Show></div>
                     <div class="gate-clauses">{clauses}</div>
+                    <GateScopeControls object_name=editor.object_name.clone()/>
                     {plot}
                     <Show when=move||editor.loading><div class="gate-loading">"Evaluating gate…"</div></Show>
                     {editor.error.map(|error|view!{<div class="error">{error}</div>})}
@@ -9491,40 +9634,60 @@ fn draw_cube(
     }
 }
 
+/// One crosshair axis as a range input.
+fn axis_slider(
+    session: Session,
+    axis: usize,
+    label: &'static str,
+    class: &'static str,
+    show_value: bool,
+) -> impl IntoView {
+    let max = move || {
+        session
+            .voxel_shape
+            .get()
+            .map(|s| s[axis].saturating_sub(1))
+            .unwrap_or(0)
+    };
+    view! {
+        <div class=format!("slider-row {class}")>
+            <span>{label}</span>
+            <input
+                type="range"
+                min="0"
+                max=move || max().to_string()
+                step="1"
+                prop:value=move || session.crosshair.get()[axis].to_string()
+                on:input=move |ev| {
+                    if let Ok(value) = event_target_value(&ev).parse::<u32>() {
+                        let mut next = session.crosshair.get_untracked();
+                        next[axis] = value;
+                        session.move_crosshair(next);
+                    }
+                }
+            />
+            <Show when=move || show_value>
+                <span class="slider-value">{move || format!("{} / {}", session.crosshair.get()[axis], max())}</span>
+            </Show>
+        </div>
+    }
+}
+
+/// The Y slider, docked as a column right of the panes so it never covers one.
+#[component]
+fn YAxisSlider() -> impl IntoView {
+    let session = expect_context::<Session>();
+    view! {
+        <div class="y-axis-dock">{axis_slider(session, 1, "Y", "y-axis", false)}</div>
+    }
+}
+
 #[component]
 fn AxisSliders() -> impl IntoView {
     let session = expect_context::<Session>();
     let has_time = move || session.timepoint_count.get() > 1;
     let slider = move |axis: usize, label: &'static str, class: &'static str, show_value: bool| {
-        let max = move || {
-            session
-                .voxel_shape
-                .get()
-                .map(|s| s[axis].saturating_sub(1))
-                .unwrap_or(0)
-        };
-        view! {
-            <div class=format!("slider-row {class}")>
-                <span>{label}</span>
-                <input
-                    type="range"
-                    min="0"
-                    max=move || max().to_string()
-                    step="1"
-                    prop:value=move || session.crosshair.get()[axis].to_string()
-                    on:input=move |ev| {
-                        if let Ok(value) = event_target_value(&ev).parse::<u32>() {
-                            let mut next = session.crosshair.get_untracked();
-                            next[axis] = value;
-                            session.move_crosshair(next);
-                        }
-                    }
-                />
-                <Show when=move || show_value>
-                    <span class="slider-value">{move || format!("{} / {}", session.crosshair.get()[axis], max())}</span>
-                </Show>
-            </div>
-        }
+        axis_slider(session, axis, label, class, show_value)
     };
     view! {
         <div class="axis-sliders">
@@ -9551,7 +9714,6 @@ fn AxisSliders() -> impl IntoView {
             <Show when=move || session.voxel_shape.get().is_none_or(|shape| shape[2] > 1)>
                 {slider(2, "Z", "z-axis", true)}
             </Show>
-            {slider(1, "Y", "y-axis", false)}
         </div>
     }
 }
@@ -9607,6 +9769,7 @@ fn Sidebar() -> impl IntoView {
                 </div>
             </Show>
             <FeatureControls/>
+            <TrackingControls/>
             <div class="layer-block add-layer">
                 <AnnotationControls/>
             </div>
@@ -9649,6 +9812,7 @@ fn FeatureControls() -> impl IntoView {
                         <button class="card-disclosure" aria-label="Show or hide label settings" aria-expanded=move||expanded.get().to_string() on:click=move|_|expanded.update(|v|*v=!*v)>{move||if expanded.get(){"▼"}else{"▶"}}</button>
                         <label class="card-title"><input type="checkbox" prop:checked=label.visible on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==edit_name){v.visible=checked});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>{name.clone()}</label>
                         {label.summary.has_color_table.then(||view!{<span class="layer-meta">"image-label colors"</span>})}
+                        {(label.summary.timepoints>1).then(||{let count=label.summary.timepoints;view!{<span class="layer-meta">{move||format!("frame {} of {count}",session.timepoint.get().min(count-1)+1)}</span>}})}
                         <CardMenu on_delete=Callback::new(move |_|session.trash_segmentation(delete_name.clone()))/>
                     </div>
                     <div class="card-content" class:hidden=move||!expanded.get()>
@@ -9682,7 +9846,7 @@ fn FeatureControls() -> impl IntoView {
                 <div class="feature-card">
                     <div class="card-header">
                         <button class="card-disclosure" aria-label="Show or hide object settings" aria-expanded=move||expanded.get().to_string() on:click=move|_|expanded.update(|v|*v=!*v)>{move||if expanded.get(){"▼"}else{"▶"}}</button>
-                        <label class="card-title"><input type="checkbox" prop:checked=layer.visible on:change=move|ev|{let checked=event_target_checked(&ev);session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==visible_name){v.visible=checked;if !checked{v.points.clear();v.total_in_view=0;v.too_dense=false;v.decimated=false;v.side_points=[Vec::new(),Vec::new()];v.side_totals=[0,0];v.side_decimated=[false,false]}});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>{name.clone()}</label><span class="layer-meta">{format!("{} rows",layer.summary.count)}</span>
+                        <label class="card-title"><input type="checkbox" prop:checked=layer.visible on:change=move|ev|{let checked=event_target_checked(&ev);session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==visible_name){v.visible=checked;if !checked{v.points.clear();v.total_in_view=0;v.too_dense=false;v.decimated=false;v.side_points=[Vec::new(),Vec::new()];v.side_totals=[0,0];v.side_decimated=[false,false]}});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>{name.clone()}</label><span class="layer-meta">{let timepoints=layer.summary.timepoints;move||match timepoints{Some(count)=>format!("{} · t {}/{}",layer.summary.count,session.timepoint.get()+1,count),None=>format!("{} rows",layer.summary.count)}}</span>
                         <CardMenu on_delete=Callback::new(move |_|session.trash_segmentation(delete_name.clone()))/>
                     </div>
                     <div class="card-content" class:hidden=move||!expanded.get()>
@@ -9701,7 +9865,8 @@ fn FeatureControls() -> impl IntoView {
                     </div></details>
                     {layer.review.as_ref().filter(|review|!review.recently_deleted.is_empty()).map(|review|view!{<details><summary>{format!("Recently deleted ({})",review.recently_deleted.len())}</summary><div class="recently-deleted">{review.recently_deleted.iter().copied().map(|id|{let name=restore_name.clone();view!{<button class="plain-button" on:click=move|_|session.mutate_object_review(name.clone(),vec![id],ReviewOperation::Restore)>{format!("Restore {id}")}</button>}}).collect_view()}</div></details>})}
                     {layer.summary.has_z.then(||view!{<label class="compact-control">"Z slab"<input type="range" min="0" max="64" step="1" prop:value=layer.slab.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==slab_name){v.slab=value});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/></label>})}
-                    <label class="compact-control">"Color by"<select on:change=move|ev|{let value=event_target_value(&ev).parse().ok();session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==color_by_name){v.color_by=value});session.feature_generation.update(|v|*v=v.wrapping_add(1));}><option value="">"fixed"</option>{layer.summary.columns.iter().enumerate().filter(|(_,v)|v.numeric).map(|(i,v)|view!{<option value=i.to_string() prop:selected=layer.color_by==Some(i)>{v.name.clone()}</option>}).collect_view()}</select></label>
+                    {let categorical_name=name.clone();view!{<label title="Colour each value of the column by its own hashed colour (as label ids are) instead of on a ramp"><input type="checkbox" prop:checked=layer.categorical on:change=move|ev|{let value=event_target_checked(&ev);session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==categorical_name){v.categorical=value});session.feature_generation.update(|v|*v=v.wrapping_add(1));session.request_volume();}/>" Categorical colours"</label>}}
+                    <label class="compact-control">"Color by"<select on:change=move|ev|{let value:Option<usize>=event_target_value(&ev).parse().ok();session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==color_by_name){v.color_by=value;let tracked=session.tracking.get_untracked();v.categorical=value.and_then(|i|v.summary.columns.get(i)).is_some_and(|column|is_identity_column(&column.name,&v.summary,&tracked))});session.feature_generation.update(|v|*v=v.wrapping_add(1));}><option value="">"fixed"</option>{layer.summary.columns.iter().enumerate().filter(|(_,v)|v.numeric).map(|(i,v)|view!{<option value=i.to_string() prop:selected=layer.color_by==Some(i)>{v.name.clone()}</option>}).collect_view()}</select></label>
                     <label class="compact-control" title="3D marker size: a numeric voxel-count column draws each object as a sphere of that volume">"3D size by"<select on:change=move|ev|{let value=event_target_value(&ev).parse().ok();session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==size_by_name){v.size_by=value});session.feature_generation.update(|v|*v=v.wrapping_add(1));}><option value="">"fixed (Size)"</option>{layer.summary.columns.iter().enumerate().filter(|(_,v)|v.numeric).map(|(i,v)|view!{<option value=i.to_string() prop:selected=layer.size_by==Some(i)>{v.name.clone()}</option>}).collect_view()}</select></label>
                     {layer.summary.columns.iter().enumerate().filter_map(|(column,meta)|meta.range.map(|range|{let filter=layer.filters[column].unwrap_or(range);let low_name=name.clone();let high_name=name.clone();view!{<div class="measurement-filter"><span>{meta.name.clone()}</span><input type="number" step="any" prop:value=filter[0].to_string() on:change=move|ev|{if let Ok(value)=event_target_value(&ev).parse::<f64>(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==low_name){let mut f=v.filters[column].unwrap_or(range);f[0]=value.min(f[1]);v.filters[column]=Some(f)});session.feature_generation.update(|v|*v=v.wrapping_add(1));}}/><span>"–"</span><input type="number" step="any" prop:value=filter[1].to_string() on:change=move|ev|{if let Ok(value)=event_target_value(&ev).parse::<f64>(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==high_name){let mut f=v.filters[column].unwrap_or(range);f[1]=value.max(f[0]);v.filters[column]=Some(f)});session.feature_generation.update(|v|*v=v.wrapping_add(1));}}/></div>}})).collect_view()}
                     <div class="feature-inspection" class:error=layer.too_dense>{if layer.too_dense{format!("{} detections in view · zoom in to show them (limit 100,000)",layer.total_in_view)}else if layer.visible&&layer.decimated{format!("{drawn} drawn · showing a {} sample of {} in view · zoom in for all",layer.points.len(),layer.total_in_view)}else if layer.visible&&drawn!=layer.points.len(){format!("{drawn} drawn · {} loaded",layer.points.len())}else if layer.visible{format!("{drawn} detections in view")}else{"Hidden".into()}}</div>

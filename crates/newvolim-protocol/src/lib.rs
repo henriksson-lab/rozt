@@ -489,6 +489,57 @@ pub struct AuthSession {
     pub required: bool,
     pub authenticated: bool,
     pub username: Option<String>,
+    /// The account may view and adjust its display, but not change data or run jobs.
+    #[serde(default)]
+    pub readonly: bool,
+    /// The login page may offer passwordless guest access (`POST /v1/auth/guest`).
+    #[serde(default)]
+    pub guest_available: bool,
+    /// Login is required but the account database has no enabled account, so nobody can sign
+    /// in until an administrator adds one with the `users` commands.
+    #[serde(default)]
+    pub no_accounts: bool,
+}
+
+/// What an operation in the server's access policy does. Every API route is one listed
+/// operation; a route missing from the policy is refused.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AccessClass {
+    /// No session needed: health and signing in.
+    Public,
+    /// Viewing data, results and job status.
+    Read,
+    /// Display state (contrast, visibility, render settings, extra layers); no data changes.
+    View,
+    /// Changing data: annotations, review, SAM, segmentations, dataset rescans.
+    Write,
+    /// Submitting and controlling jobs.
+    Jobs,
+}
+
+impl AccessClass {
+    /// Whether an account with this read-only flag may perform the operation.
+    pub const fn permits(self, readonly: bool) -> bool {
+        match self {
+            Self::Public | Self::Read | Self::View => true,
+            Self::Write | Self::Jobs => !readonly,
+        }
+    }
+}
+
+/// One entry of `GET /v1/auth/policy`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OperationPolicy {
+    pub name: String,
+    pub method: String,
+    pub path: String,
+    pub access: AccessClass,
+    /// Every permitted call is written to the audit log.
+    pub audited: bool,
+    /// Whether the requesting account may perform it.
+    pub allowed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1088,6 +1139,9 @@ pub struct ObjectsQuery {
     pub toggled_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<String>,
+    /// Timepoint: a timed table returns only that timepoint's objects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -1104,6 +1158,9 @@ pub struct LabelTileQuery {
     pub opacity: f32,
     #[serde(default)]
     pub z: u32,
+    /// Timepoint of a label with a `t` axis; ignored by one without.
+    #[serde(default)]
+    pub t: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1146,6 +1203,36 @@ pub struct ObjectOverlayRequest {
     /// On-screen marker radius in frame pixels (the minimum radius with `size_by`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius_pixels: Option<f32>,
+    /// Timepoint: a timed table contributes only that timepoint's markers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t: Option<u32>,
+    /// Colour `color_by` as categories (an id hashed to a colour, exactly as label layers hash
+    /// their ids) rather than on a continuous ramp over `color_range`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub categorical: bool,
+    /// Draw the track trails of a tracking detections table in 3D around `t`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trails: Option<TrailOverlay>,
+}
+
+/// Track trails drawn with an object overlay's 3D markers: each track in its categorical
+/// colour, fading with distance from the shown timepoint.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TrailOverlay {
+    /// Timepoints behind and ahead of the overlay's `t`.
+    pub back: u32,
+    pub forward: u32,
+    /// Move every trail point into the shown timepoint's stage position.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drift: bool,
+    /// Line width in frame pixels.
+    pub width_pixels: f32,
+    /// Most tracks drawn; above it a deterministic hash of the track ID picks a subset.
+    pub max_tracks: u32,
+    /// Only these tracks (over the whole window), instead of every track present at `t`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only: Option<Vec<u64>>,
 }
 
 /// Default number of 3D object markers drawn per frame across all overlays; above it, a
@@ -1168,9 +1255,11 @@ mod tests {
             max: 50,
             toggled_only: true,
             gate: None,
+            t: Some(4),
         };
         let wire = serde_urlencoded::to_string(&query).unwrap();
         assert!(wire.contains("toggledOnly=true"));
+        assert!(wire.contains("t=4"));
         assert!(!wire.contains("toggled_only"));
         assert_eq!(
             serde_urlencoded::from_str::<ObjectsQuery>(&wire).unwrap(),
@@ -1194,8 +1283,22 @@ mod tests {
             color_range: Some([2.0, 8.0]),
             size_by: Some(5),
             radius_pixels: Some(3.5),
+            t: Some(2),
+            categorical: true,
+            trails: Some(TrailOverlay {
+                back: 5,
+                forward: 1,
+                drift: true,
+                width_pixels: 2.0,
+                max_tracks: 300,
+                only: Some(vec![7]),
+            }),
         };
         let wire = serde_json::to_value(&overlay).unwrap();
+        assert_eq!(wire["trails"]["widthPixels"], 2.0);
+        assert_eq!(wire["trails"]["maxTracks"], 300);
+        assert_eq!(wire["t"], 2);
+        assert_eq!(wire["categorical"], true);
         assert_eq!(wire["sizeBy"], 5);
         assert_eq!(wire["radiusPixels"], 3.5);
         assert_eq!(wire["toggledOnly"], true);
@@ -1224,6 +1327,7 @@ mod tests {
             selected: None,
             opacity: 0.5,
             z: 3,
+            t: 6,
             table: None,
             column: None,
             min: None,

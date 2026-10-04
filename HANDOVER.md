@@ -4,6 +4,189 @@ The viewer's public name is **ROZT — Rusty OmeZarr Tiles**. The GUI, browser
 title and root README use this name; `newvolim-*` crate and protocol identifiers
 remain internal names and have deliberately not been renamed.
 
+## 2026-10-04 (evening) — read-only accounts, operation whitelist, passwordless guest
+
+**Access policy (whitelist).** `crates/newvolim-server/src/access_policy.rs` lists every API
+route and method as one named operation (`OPERATIONS`). It is the one place to review what users
+are trusted to do. Each operation has:
+
+- an `AccessClass`:
+  - `Public`: health and sign-in;
+  - `Read`;
+  - `View`: display state such as contrast, visibility, render settings and extra layers;
+  - `Write`: annotations, review, SAM, segmentations and rescans;
+  - `Jobs`: submit, cancel, pause, resume, approve, reject, retry and clear;
+- an audit flag. `Write` and `Jobs` are audited, except SAM previews and mask-session edits,
+  which are too frequent; a SAM accept or commit is audited.
+
+`auth_gate` is now a `route_layer`, so it can see the `MatchedPath`. It works in this order:
+
+1. It looks the operation up, and refuses with 403 any route not in the policy.
+2. It lets `Public` operations through.
+3. It requires a session, and a CSRF token for anything other than GET or HEAD.
+4. It refuses read-only accounts any `Write` or `Jobs` operation, with 403
+   "read-only account: <op> is not permitted".
+5. It writes `op:<name>` to `audit_events` before an audited operation runs. If that write
+   fails, the request is refused.
+
+With `--auth off` the actor is `anonymous` with full access, and audited operations are still
+logged. `GET /v1/auth/policy` returns the whole table, with `allowed` set for the caller.
+
+The test `the_policy_and_the_router_name_the_same_operations` reads `app_router`'s source and
+fails if a route has no policy entry or an entry has no route. A new route therefore cannot
+ship unclassified. Another test checks that a GET is only ever `Public` or `Read`.
+
+**Read-only accounts.**
+- The `users.readonly` column is added on open, so old databases keep working.
+- It is read on every request, so changing it applies to existing sessions.
+- `AuthSession.readonly` tells the UI. The UI shows a "read-only" badge and disables:
+  - the Run SAM, Run Cellpose and Run StarDist buttons;
+  - job actions;
+  - SAM mode;
+  - annotation drawing tools.
+
+  The server enforces all of this regardless of the UI.
+
+**Guest.** `users guest enable [--writable]` creates or updates the `guest` account:
+
+- its password hash is empty, so no password opens it;
+- it is enabled, and read-only unless `--writable`.
+
+`users guest disable` disables it and ends its sessions. While it is enabled and
+`--auth required` is on, `AuthSession.guestAvailable` makes the login page offer
+"Continue as guest" (`POST /v1/auth/guest`). Giving the guest a password with `set-password`
+withdraws passwordless access.
+
+**Accounts come only from the account database.**
+- The old `guest`/`guest123` account, created for an empty database, is gone, so an empty
+  database has no accounts.
+- With `--auth required` and no enabled account, the server prints a startup warning naming the
+  `users` commands.
+- `AuthSession.noAccounts` makes the login page say that no accounts exist and how to add one.
+- Accounts that existed before are kept.
+
+**CLI.**
+- `users add <name> [--readonly]`
+- `users readonly <name> [--off]`
+- `users guest enable|disable`
+- `users list` shows the `readonly` and `passwordless-guest` flags.
+
+**Tests.** The server bin has 67 passing (5 new) and the same 11 fixture failures. Protocol
+8/8 and UI 18/18 pass. Checked live with `--auth required`: guest sign-in, the badge, a 403 on
+job submit, and disabled drawing tools.
+
+## 2026-10-04 (later) — ribbon, docked Y slider, 3D trails
+
+**Ribbon.** `app/ribbon.rs` replaces the floating `.toolbar`. It is a strip
+above the panes, part of the layout, so it never covers a pane. It has tabs of
+labelled groups, with the label under each group as in Office:
+
+- **View**: layout, view mode, 3D renderer, camera.
+- **Annotate**: navigate, regions, lines, measure, edit. Choosing a tool here
+  turns SAM off.
+- **SAM**: mode on/off, prompts, prompt history, preview and accept, propagate
+  through z. The SAM markup is the old toolbar's, regrouped. A "SAM on" badge
+  shows in the tab row.
+- **Tracking**, shown only when a tracking result exists:
+  - trails: 2D, 3D (3D datasets only), back/ahead, drift, selected only;
+  - track stepping and parent/child jumps;
+  - lineage and time-series pane presets.
+
+  The trail settings left the sidebar Tracking card.
+
+The ▴ button collapses the ribbon, and a tab click shows it again. The ribbon
+keeps no state in the session.
+
+**Y slider.** `YAxisSlider` is a 30 px column docked beside `.viewer-area`
+(`.viewer-row`). It used to be an absolute overlay that covered the right-hand
+pane.
+
+**3D trails.**
+- `ObjectOverlayRequest.trails: Option<TrailOverlay>` carries back, forward,
+  drift, width in pixels, max tracks and the `only` tracks.
+- `FeatureStore::object_markers` turns `tracking_trails` into
+  `MarkerSet.segments`. These are coloured with the track's `hashed_color` and
+  faded by distance in time, as in 2D.
+- The marker wire format is now `RZMARK02`, which adds a segment count and
+  32-byte segments. `RZMARK01` still decodes.
+- `points::splat_marker_set` draws segments, then markers. It is used by
+  `composite_scene_overlays` (server frames) and by the browser compositor.
+- Segments are depth-tested against the volume's first opacity and clipped at
+  the camera plane. Each segment is stamped once per screen pixel, and each
+  stamp is projected exactly.
+- 3D trails need the detections layer to be visible, because they ride on its
+  marker request.
+
+On a synthetic 3D time-lapse, server frames draw them as expected. The WebGPU
+path calls the same function but was not seen running: headless Chrome had no
+adapter.
+
+**Tests.**
+- `newvolim-residency` 10/10, including segment depth, blend and clip, and v1
+  decode.
+- `newvolim-server` bin 62 passing, with the same 11 fixture failures.
+- `newvolim-portable` lib 51 passing, with the same 29 fixture failures.
+- protocol 8/8 and UI 18/18.
+
+## 2026-10-04 — time-lapse tracking and lineage views (`LINEAGE_PLAN.md` items 1–11)
+
+Not committed. The plan, with its status and known gaps, is in `LINEAGE_PLAN.md`.
+
+**Time.** `ObjectsQuery.t`, `LabelTileQuery.t` and `ObjectOverlayRequest.t` select a
+timepoint. Label tiles and inspection read plane `t` of a `[t,(z,)y,x]` label
+array (`LabelLayer.timepoints`). Object tables that declare a time column (the
+blockflow `tracking` extension's `time_column`, otherwise a `t` coordinate) are
+filtered per frame (`ObjectSummary.timepoints`).
+
+**Overlay datasets.** A zarr group whose attributes contain
+`{"overlay":{"version":1,"source":...}}` is listed as an overlay of its source
+image (`DatasetListEntry.overlayOf/overlays`). It is not listed as a separate
+image. Feature handlers resolve labels and tables through `resolve_features`,
+which reads the overlay root and uses the image's transform. `GET /v1/plates`
+groups HCS wells for the front-page `PlateGrid`.
+
+**Tracking.** `tracking.rs` reads the detections, tracks and links tables, using
+the table extension roles or the legacy `tracking/<name>/tracking-summary.json`.
+The tracks and links tables are hidden from the table list. The routes live
+under `/v1/datasets/{d}/tracking/{objects}/`:
+
+- `tracks/{track}`;
+- `lineage/{track}`;
+- `overview` (lineage bubbles);
+- `resolve/{id}`;
+- `trails`;
+- `series`;
+- `band`.
+
+Gates gain `Frame{t}` and `Track{column,stat,min,max}` clauses. The stat is
+mean, min, max, first, last, delta or length.
+
+Categorical marker colours use the same `hashed_color` as label tiles, so a
+track has one colour in both. The colour constants are pinned in
+`newvolim-ui` tests.
+
+**UI.** The new code is `app/tracking_view.rs`:
+
+- track selection follows the timepoint;
+- keys `[ ]` step a track and `{ }` jump in the lineage;
+- the lineage panel and the time-series panel (with a population band) are panes,
+  presets `TwoDLineage`/`TwoDSeries`;
+- trails appear on the 2-D overlay;
+- the object context menu can select, include or exclude a whole track;
+- the gate panel has frame/track scope controls.
+
+**Tests.** `newvolim-protocol` 8/8 and `newvolim-ui` 18/18 pass. The
+`newvolim-server` bin has 61 passing and 11 failing. The 11 failures predate
+this work: they need missing `test-data` fixtures or `dist`. Build the UI with
+`trunk build --release`. `app.rs` only type-checks for
+`wasm32-unknown-unknown`. `main.rs` was not rustfmt-clean before this work, so
+it was left unformatted. The other touched files are formatted.
+
+**Example data.** Blockflow's `examples/plate-timelapse-tracking` wrote the
+results under
+`/husky/henriksson/tecan-img/ROW1_KIN_30min_Calcium_assay_Aftab_20250226.ome.zarr.tracking/`.
+These are frame-LAP results, and the 12 wells are tagged as overlays.
+
 ## 2026-10-02 — cell detections at cFos scale, hidden image layers
 
 **3D markers.** Object tables are no longer turned into locked QuPath point annotations (that

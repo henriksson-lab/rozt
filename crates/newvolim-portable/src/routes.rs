@@ -1871,10 +1871,10 @@ pub fn composite_scene_overlays(
     session: &LocalSession,
     request: NativePortableDrawRequest,
     mut frame: palace_core::gpu::PortableFrameAttachments,
-    markers: &[newvolim_residency::points::MarkerPoint],
+    markers: &newvolim_residency::points::MarkerSet,
     annotations: bool,
 ) -> Result<palace_core::gpu::PortableFrameAttachments, String> {
-    if markers.is_empty() {
+    if markers.points.is_empty() && markers.segments.is_empty() {
         return if annotations {
             composite_palace_scene_annotations(session, request, frame)
         } else {
@@ -1891,7 +1891,7 @@ pub fn composite_scene_overlays(
     .map_err(|error| error.to_string())?;
     let camera = session_marker_camera(session, controls)?;
     let volume_depth = frame.first_opacity_distance.clone();
-    newvolim_residency::points::splat_markers(
+    newvolim_residency::points::splat_marker_set(
         &mut frame.rgba,
         &mut frame.first_opacity_distance,
         frame.width,
@@ -8708,7 +8708,10 @@ mod tests {
             &session,
             request,
             empty_scene_frame(request).unwrap(),
-            &[marker],
+            &newvolim_residency::points::MarkerSet {
+                points: vec![marker],
+                ..Default::default()
+            },
             true,
         )
         .unwrap();

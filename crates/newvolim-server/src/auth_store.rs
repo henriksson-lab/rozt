@@ -15,6 +15,9 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 const COOKIE_NAME: &str = "rozt_session";
+/// The passwordless guest account. Its stored password hash is empty, which no password
+/// verifies, so the only way in is [`AuthStore::login_guest`] while the account is enabled.
+pub const GUEST_USERNAME: &str = "guest";
 const CSRF_COOKIE_NAME: &str = "rozt_csrf";
 pub const CSRF_HEADER_NAME: &str = "x-rozt-csrf";
 
@@ -26,8 +29,26 @@ pub struct AuthStore {
     session_lifetime_ms: u64,
 }
 
+/// The authenticated actor of a request, as the access gate resolved it.
 #[derive(Clone, Debug)]
 pub struct Identity(pub String);
+
+/// One account as `users list` shows it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UserRecord {
+    pub username: String,
+    pub enabled: bool,
+    pub readonly: bool,
+    /// The guest account in passwordless mode.
+    pub passwordless: bool,
+}
+
+/// Who a request's session belongs to and what it may do.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Principal {
+    pub username: String,
+    pub readonly: bool,
+}
 
 impl AuthStore {
     pub fn open(
@@ -79,17 +100,20 @@ impl AuthStore {
                  );",
             )
             .map_err(|error| format!("initialize auth database: {error}"))?;
-        // Databases created before CSRF enforcement remain usable.
+        // Databases created before CSRF enforcement or read-only accounts remain usable.
         let _ = connection.execute("ALTER TABLE sessions ADD COLUMN csrf_hash TEXT", []);
+        let _ = connection.execute(
+            "ALTER TABLE users ADD COLUMN readonly INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         let store = Self {
             connection: Arc::new(Mutex::new(connection)),
             required,
             secure_cookie,
             session_lifetime_ms: session_lifetime_hours.saturating_mul(60 * 60 * 1000),
         };
-        if required && store.user_count()? == 0 {
-            store.add_user("guest", "guest123")?;
-        }
+        // Accounts come only from the database, created with the `users` commands: an empty
+        // database creates none, so nobody can sign in until an administrator adds one.
         Ok(store)
     }
 
@@ -138,19 +162,102 @@ impl AuthStore {
         Ok(())
     }
 
-    pub fn add_user(&self, username: &str, password: &str) -> Result<(), String> {
+    pub fn add_user(&self, username: &str, password: &str, readonly: bool) -> Result<(), String> {
         let username = normalize_username(username)?;
         validate_password(password)?;
         let hash = password_hash(password)?;
         let now = now_ms();
         self.connection()?
             .execute(
-                "INSERT INTO users(username,password_hash,enabled,created_at_ms,updated_at_ms)
-                 VALUES (?1,?2,1,?3,?3)",
-                params![username, hash, now],
+                "INSERT INTO users(username,password_hash,enabled,readonly,created_at_ms,updated_at_ms)
+                 VALUES (?1,?2,1,?3,?4,?4)",
+                params![username, hash, readonly, now],
             )
             .map_err(|error| format!("add user: {error}"))?;
         Ok(())
+    }
+
+    /// Make an account read-only or lift it. Takes effect on the account's next request:
+    /// sessions are checked against the user row every time.
+    pub fn set_readonly(&self, username: &str, readonly: bool) -> Result<(), String> {
+        let username = normalize_username(username)?;
+        let changed = self
+            .connection()?
+            .execute(
+                "UPDATE users SET readonly=?2,updated_at_ms=?3 WHERE username=?1",
+                params![username, readonly, now_ms()],
+            )
+            .map_err(|error| format!("set read-only: {error}"))?;
+        if changed == 0 {
+            return Err("user does not exist".into());
+        }
+        self.audit(
+            "admin",
+            if readonly {
+                "set_readonly"
+            } else {
+                "clear_readonly"
+            },
+            &username,
+        )
+    }
+
+    /// Turn the passwordless guest account on or off. Enabling creates it when missing, drops
+    /// any password it had, and makes it read-only unless `writable`. Disabling revokes its
+    /// sessions.
+    pub fn set_guest(&self, enabled: bool, writable: bool) -> Result<(), String> {
+        let now = now_ms();
+        let connection = self.connection()?;
+        if enabled {
+            connection
+                .execute(
+                    "INSERT INTO users(username,password_hash,enabled,readonly,created_at_ms,updated_at_ms)
+                     VALUES (?1,'',1,?2,?3,?3)
+                     ON CONFLICT(username) DO UPDATE SET
+                        password_hash='',enabled=1,readonly=excluded.readonly,
+                        updated_at_ms=excluded.updated_at_ms",
+                    params![GUEST_USERNAME, !writable, now],
+                )
+                .map_err(|error| format!("enable guest: {error}"))?;
+        } else {
+            connection
+                .execute(
+                    "UPDATE users SET enabled=0,updated_at_ms=?2 WHERE username=?1",
+                    params![GUEST_USERNAME, now],
+                )
+                .map_err(|error| format!("disable guest: {error}"))?;
+        }
+        connection
+            .execute(
+                "DELETE FROM sessions WHERE username=?1",
+                params![GUEST_USERNAME],
+            )
+            .map_err(|error| format!("revoke guest sessions: {error}"))?;
+        drop(connection);
+        self.audit(
+            "admin",
+            if enabled {
+                "enable_guest"
+            } else {
+                "disable_guest"
+            },
+            if writable { "writable" } else { "readonly" },
+        )
+    }
+
+    /// Whether the login page may offer passwordless guest access.
+    pub fn guest_available(&self) -> Result<bool, String> {
+        if !self.required {
+            return Ok(false);
+        }
+        self.connection()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE username=?1 AND enabled=1 AND password_hash='')",
+                params![GUEST_USERNAME],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|value| value != 0)
+            .map_err(|error| format!("read guest account: {error}"))
     }
 
     pub fn set_password(&self, username: &str, password: &str) -> Result<(), String> {
@@ -191,13 +298,22 @@ impl AuthStore {
         Ok(())
     }
 
-    pub fn users(&self) -> Result<Vec<(String, bool)>, String> {
+    pub fn users(&self) -> Result<Vec<UserRecord>, String> {
         let connection = self.connection()?;
         let mut statement = connection
-            .prepare("SELECT username,enabled FROM users ORDER BY username")
+            .prepare(
+                "SELECT username,enabled,readonly,password_hash='' FROM users ORDER BY username",
+            )
             .map_err(|error| error.to_string())?;
         let rows = statement
-            .query_map([], |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)))
+            .query_map([], |row| {
+                Ok(UserRecord {
+                    username: row.get(0)?,
+                    enabled: row.get::<_, i64>(1)? != 0,
+                    readonly: row.get::<_, i64>(2)? != 0,
+                    passwordless: row.get::<_, i64>(3)? != 0,
+                })
+            })
             .map_err(|error| error.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())
@@ -221,10 +337,38 @@ impl AuthStore {
         let Some((hash, true)) = stored else {
             return Err("invalid username or password".into());
         };
-        let parsed = PasswordHash::new(&hash).map_err(|_| "stored password hash is invalid")?;
+        // The passwordless guest has an empty hash: no password opens it.
+        let parsed =
+            PasswordHash::new(&hash).map_err(|_| "invalid username or password".to_owned())?;
         Argon2::default()
             .verify_password(password.as_bytes(), &parsed)
             .map_err(|_| "invalid username or password".to_owned())?;
+        drop(connection);
+        self.start_session(&username, "login")
+    }
+
+    /// Sign in as the passwordless guest, when it is enabled.
+    pub fn login_guest(&self) -> Result<(AuthSession, Vec<String>), String> {
+        if !self.guest_available()? {
+            return Err("guest access is not enabled on this server".into());
+        }
+        self.start_session(GUEST_USERNAME, "guest_login")
+    }
+
+    fn start_session(
+        &self,
+        username: &str,
+        action: &str,
+    ) -> Result<(AuthSession, Vec<String>), String> {
+        let connection = self.connection()?;
+        let readonly = connection
+            .query_row(
+                "SELECT readonly FROM users WHERE username=?1",
+                params![username],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|error| format!("read user: {error}"))?
+            != 0;
         let token = format!("{}{}", Uuid::new_v4(), Uuid::new_v4());
         let csrf = format!("{}{}", Uuid::new_v4(), Uuid::new_v4());
         let session_token_hash = token_hash(&token);
@@ -244,8 +388,8 @@ impl AuthStore {
             .map_err(|error| format!("create session: {error}"))?;
         connection
             .execute(
-                "INSERT INTO audit_events(at_ms,actor,action,subject) VALUES (?1,?2,'login',?2)",
-                params![now, username],
+                "INSERT INTO audit_events(at_ms,actor,action,subject) VALUES (?1,?2,?3,?2)",
+                params![now, username, action],
             )
             .map_err(|error| format!("audit login: {error}"))?;
         let secure = if self.secure_cookie { "; Secure" } else { "" };
@@ -255,11 +399,15 @@ impl AuthStore {
         );
         let csrf_cookie =
             format!("{CSRF_COOKIE_NAME}={csrf}; Path=/; SameSite=Lax; Max-Age={max_age}{secure}");
+        drop(connection);
         Ok((
             AuthSession {
                 required: self.required,
                 authenticated: true,
-                username: Some(username),
+                username: Some(username.to_owned()),
+                readonly,
+                guest_available: self.guest_available()?,
+                no_accounts: self.no_accounts()?,
             },
             vec![session_cookie, csrf_cookie],
         ))
@@ -282,35 +430,43 @@ impl AuthStore {
     }
 
     pub fn session(&self, headers: &HeaderMap) -> Result<AuthSession, String> {
+        let principal = self.principal(headers)?;
+        Ok(AuthSession {
+            required: self.required,
+            authenticated: principal.is_some(),
+            readonly: principal.as_ref().is_some_and(|p| p.readonly),
+            username: principal.map(|p| p.username),
+            guest_available: self.guest_available()?,
+            no_accounts: self.no_accounts()?,
+        })
+    }
+
+    /// The session's account, or `None` without a valid session. With authentication off every
+    /// request is the full-access `anonymous` principal.
+    pub fn principal(&self, headers: &HeaderMap) -> Result<Option<Principal>, String> {
         if !self.required {
-            return Ok(AuthSession {
-                required: false,
-                authenticated: true,
-                username: Some("anonymous".into()),
-            });
+            return Ok(Some(Principal {
+                username: "anonymous".into(),
+                readonly: false,
+            }));
         }
         let Some(token) = session_cookie(headers) else {
-            return Ok(AuthSession {
-                required: true,
-                authenticated: false,
-                username: None,
-            });
+            return Ok(None);
         };
-        let username = self
-            .connection()?
+        self.connection()?
             .query_row(
-                "SELECT s.username FROM sessions s JOIN users u ON u.username=s.username
+                "SELECT s.username,u.readonly FROM sessions s JOIN users u ON u.username=s.username
                  WHERE s.token_hash=?1 AND s.expires_at_ms>?2 AND u.enabled=1",
                 params![token_hash(token), now_ms()],
-                |row| row.get::<_, String>(0),
+                |row| {
+                    Ok(Principal {
+                        username: row.get(0)?,
+                        readonly: row.get::<_, i64>(1)? != 0,
+                    })
+                },
             )
             .optional()
-            .map_err(|error| format!("read session: {error}"))?;
-        Ok(AuthSession {
-            required: true,
-            authenticated: username.is_some(),
-            username,
-        })
+            .map_err(|error| format!("read session: {error}"))
     }
 
     pub fn verify_csrf(&self, headers: &HeaderMap) -> Result<bool, String> {
@@ -342,9 +498,17 @@ impl AuthStore {
             .map_err(|error| format!("verify CSRF token: {error}"))
     }
 
-    fn user_count(&self) -> Result<u64, String> {
+    /// Login is required and no account can sign in.
+    pub fn no_accounts(&self) -> Result<bool, String> {
+        Ok(self.required && self.enabled_user_count()? == 0)
+    }
+
+    /// Accounts that can currently sign in.
+    pub fn enabled_user_count(&self) -> Result<u64, String> {
         self.connection()?
-            .query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM users WHERE enabled=1", [], |row| {
+                row.get(0)
+            })
             .map_err(|error| error.to_string())
     }
 
@@ -409,4 +573,99 @@ fn now_ms() -> u64 {
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn store(required: bool) -> (tempfile::TempDir, AuthStore) {
+        let root = tempfile::tempdir().unwrap();
+        let store = AuthStore::open(&root.path().join("auth.sqlite3"), required, false, 1).unwrap();
+        (root, store)
+    }
+
+    /// Request headers carrying a login's cookies, as a browser would send them back.
+    fn cookie_headers(cookies: &[String]) -> HeaderMap {
+        let pairs: Vec<&str> = cookies
+            .iter()
+            .map(|cookie| cookie.split(';').next().unwrap())
+            .collect();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            HeaderValue::from_str(&pairs.join("; ")).unwrap(),
+        );
+        let csrf = pairs
+            .iter()
+            .find_map(|pair| pair.strip_prefix(&format!("{CSRF_COOKIE_NAME}=")))
+            .unwrap();
+        headers.insert(CSRF_HEADER_NAME, HeaderValue::from_str(csrf).unwrap());
+        headers
+    }
+
+    #[test]
+    fn readonly_accounts_are_reported_and_can_be_changed_while_signed_in() {
+        let (_root, store) = store(true);
+        store.add_user("viewer", "password1", true).unwrap();
+        store.add_user("editor", "password2", false).unwrap();
+        let (session, cookies) = store.login("viewer", "password1").unwrap();
+        assert!(session.readonly);
+        let headers = cookie_headers(&cookies);
+        assert!(store.principal(&headers).unwrap().unwrap().readonly);
+        // Lifting the flag applies to the existing session.
+        store.set_readonly("viewer", false).unwrap();
+        assert!(!store.principal(&headers).unwrap().unwrap().readonly);
+        assert!(!store.login("editor", "password2").unwrap().0.readonly);
+        assert!(store.set_readonly("nobody", true).is_err());
+        let users = store.users().unwrap();
+        assert!(users
+            .iter()
+            .any(|u| u.username == "editor" && !u.readonly && !u.passwordless));
+    }
+
+    #[test]
+    fn the_passwordless_guest_is_offered_only_while_enabled() {
+        let (_root, store) = store(true);
+        // An empty database has no accounts at all, guest included, and says so.
+        assert_eq!(store.enabled_user_count().unwrap(), 0);
+        assert!(store.session(&HeaderMap::new()).unwrap().no_accounts);
+        assert!(store.users().unwrap().is_empty());
+        assert!(!store.guest_available().unwrap());
+        assert!(store.login_guest().is_err());
+
+        store.set_guest(true, false).unwrap();
+        assert!(store.guest_available().unwrap());
+        assert!(store.session(&HeaderMap::new()).unwrap().guest_available);
+        let (session, cookies) = store.login_guest().unwrap();
+        assert_eq!(session.username.as_deref(), Some(GUEST_USERNAME));
+        assert!(session.readonly, "guest is read-only unless made writable");
+        let headers = cookie_headers(&cookies);
+        assert!(store.principal(&headers).unwrap().is_some());
+        // No password opens the guest account, not even an empty one.
+        assert!(store.login(GUEST_USERNAME, "guest123").is_err());
+        assert!(store.login(GUEST_USERNAME, "").is_err());
+        assert_eq!(store.enabled_user_count().unwrap(), 1);
+        assert!(!store.session(&HeaderMap::new()).unwrap().no_accounts);
+
+        // Disabling ends guest sessions and withdraws the offer.
+        store.set_guest(false, false).unwrap();
+        assert!(store.principal(&headers).unwrap().is_none());
+        assert!(!store.guest_available().unwrap());
+        assert!(store.login_guest().is_err());
+
+        // A writable guest, and giving the guest a password turns passwordless access off.
+        store.set_guest(true, true).unwrap();
+        assert!(!store.login_guest().unwrap().0.readonly);
+        store
+            .set_password(GUEST_USERNAME, "a-real-password")
+            .unwrap();
+        assert!(!store.guest_available().unwrap());
+
+        // With authentication off the login page has nothing to offer.
+        let (_root, open) = self::store(false);
+        open.set_guest(true, false).unwrap();
+        assert!(!open.guest_available().unwrap());
+    }
 }

@@ -4,7 +4,7 @@
 //! an id above 2^24 is never rounded on its way to picking, outlining, or an atlas lookup.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
@@ -15,7 +15,7 @@ use std::{
 use fs2::FileExt;
 use newvolim_io::{read_array_info, read_array_region, read_dataset_metadata};
 use newvolim_protocol::ObjectOverlayRequest;
-use newvolim_residency::points::{MarkerLayerStats, MarkerPoint, MarkerSet};
+use newvolim_residency::points::{MarkerLayerStats, MarkerPoint, MarkerSegment, MarkerSet};
 use ngff_object_table::{DType as NativeDType, TableReader as NativeTableReader};
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +26,8 @@ pub struct FeatureManifest {
     pub objects: Vec<ObjectSummary>,
     pub tables: Vec<MeasurementSummary>,
     pub segmentations: Vec<SegmentationSummary>,
+    /// Tracking results over the object tables, by detections table.
+    pub tracking: Vec<crate::tracking::TrackingSummary>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -59,6 +61,8 @@ pub struct LabelSummary {
     pub shape_xyz: [u32; 3],
     pub levels: Vec<[u32; 3]>,
     pub has_color_table: bool,
+    /// Extent of the label's `t` axis; 1 when it has none.
+    pub timepoints: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -69,6 +73,12 @@ pub struct ObjectSummary {
     pub has_z: bool,
     pub columns: Vec<ObjectColumn>,
     pub identity_column: Option<String>,
+    /// Column whose value is each row's timepoint, when the table is timed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_column: Option<String>,
+    /// One past the largest timepoint, when the table is timed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timepoints: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -140,6 +150,8 @@ struct LabelLayer {
     paths: Vec<String>,
     levels: Vec<[u32; 3]>,
     axes: Vec<String>,
+    /// Extent of the `t` axis, equal at every level; 1 when the label has none.
+    timepoints: u32,
     colors: HashMap<u64, [u8; 4]>,
     properties: HashMap<u64, AtlasEntry>,
 }
@@ -265,6 +277,16 @@ struct ObjectTable {
     /// (`x_um`-style column names, or a native coordinate column with a length unit). Discovery
     /// converts such positions to level-zero voxels and clears this.
     position_unit: Option<String>,
+    /// The column holding each row's timepoint: a native table's `t` index coordinate, or a
+    /// `t` / `t_index` column of a CSV or Parquet table. Set at read time.
+    time_column: Option<String>,
+    /// Each row's timepoint, derived from `time_column` by discovery ([`assign_times`]). `None`
+    /// for a table without time: it is shown at every timepoint, as before.
+    times: Option<Vec<u32>>,
+    /// The table's declared tracking role (`extensions["tracking"]` of a native table).
+    extension: Option<crate::tracking::TrackingExtension>,
+    /// For a detections table: its tracks, lineage and drift, attached by discovery.
+    tracking: Option<Arc<crate::tracking::TrackingSet>>,
 }
 
 #[derive(Clone, Debug)]
@@ -368,6 +390,8 @@ struct DatasetFeatures {
     objects: Vec<ObjectTable>,
     tables: Vec<MeasurementTable>,
     atlas: HashMap<u64, AtlasEntry>,
+    /// Tracking results, one per detections table (which also carries it).
+    tracking: Vec<Arc<crate::tracking::TrackingSet>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -444,8 +468,34 @@ pub struct GateDefinition {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum GateClause {
-    Range { range: RangeGate },
-    Polygon { polygon: PolygonGate },
+    Range {
+        range: RangeGate,
+    },
+    Polygon {
+        polygon: PolygonGate,
+    },
+    /// Rows of one timepoint: the "current frame" scope of gating, review and export.
+    Frame {
+        frame: FrameGate,
+    },
+    /// Rows whose whole track passes: a statistic of `column` over each track's detections.
+    Track {
+        track: TrackGate,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct TrackGate {
+    #[serde(default)]
+    pub column: String,
+    pub stat: crate::tracking::TrackStat,
+    pub min: f64,
+    pub max: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct FrameGate {
+    pub t: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -677,6 +727,7 @@ impl FeatureStore {
                 request.bounds,
                 request.toggled_only,
                 gate.as_ref(),
+                request.t,
             )?;
             selections.push((table, rows));
         }
@@ -705,15 +756,28 @@ impl FeatureStore {
                 if set.points.len() >= budget {
                     break;
                 }
-                let color = color_values
-                    .and_then(|values| request.color_range.zip(Some(values[row])))
-                    .filter(|(_, value)| value.is_finite())
-                    .map(|([lo, hi], value)| {
-                        object_measurement_color(if hi > lo {
-                            (value - lo) / (hi - lo)
-                        } else {
-                            0.5
-                        })
+                let categorical = request
+                    .categorical
+                    .then_some(color_values)
+                    .flatten()
+                    .map(|values| values[row])
+                    .filter(|value| value.is_finite() && *value >= 0.0)
+                    .map(|value| {
+                        let [r, g, b, _] = hashed_color(value as u64);
+                        [r, g, b]
+                    });
+                let color = categorical
+                    .or_else(|| {
+                        color_values
+                            .and_then(|values| request.color_range.zip(Some(values[row])))
+                            .filter(|(_, value)| value.is_finite())
+                            .map(|([lo, hi], value)| {
+                                object_measurement_color(if hi > lo {
+                                    (value - lo) / (hi - lo)
+                                } else {
+                                    0.5
+                                })
+                            })
                     })
                     .unwrap_or(request.color);
                 let radius_world = size_values
@@ -742,10 +806,65 @@ impl FeatureStore {
                 shown: (set.points.len() - before) as u64,
             });
         }
+        for request in requests {
+            if let (Some(trails), Some(t)) = (&request.trails, request.t) {
+                self.push_trail_segments(root, request, trails, t, spacing_xyz, &mut set)?;
+            }
+        }
         Ok(set)
     }
 
-    /// Rows of one table inside `bounds` that pass review mode and gate, in grid order.
+    /// The trails of one tracking overlay as 3D segments, coloured like its categorical track
+    /// markers and fading with distance in time from `t`, as the 2D overlay draws them.
+    fn push_trail_segments(
+        &self,
+        root: &Path,
+        request: &ObjectOverlayRequest,
+        trails: &newvolim_protocol::TrailOverlay,
+        t: u32,
+        spacing_xyz: [f64; 3],
+        set: &mut MarkerSet,
+    ) -> Result<(), String> {
+        let response = self.tracking_trails(
+            root,
+            &request.name,
+            t,
+            trails.back,
+            trails.forward,
+            request.bounds,
+            trails.drift,
+            trails.max_tracks as usize,
+            trails.only.as_deref(),
+        )?;
+        let window = f64::from(trails.back.max(trails.forward) + 1);
+        let place = |p: &[f64; 4]| {
+            [
+                (p[1] * spacing_xyz[2]) as f32,
+                (p[2] * spacing_xyz[1]) as f32,
+                (p[3] * spacing_xyz[0]) as f32,
+            ]
+        };
+        for segment in &response.segments {
+            let [r, g, b, _] = hashed_color(segment.track);
+            for pair in segment.points.windows(2) {
+                let distance = (pair[0][0] - f64::from(t))
+                    .abs()
+                    .max((pair[1][0] - f64::from(t)).abs());
+                let alpha = (1.0 - distance / window).clamp(0.15, 1.0);
+                set.segments.push(MarkerSegment {
+                    from_zyx: place(&pair[0]),
+                    to_zyx: place(&pair[1]),
+                    width_pixels: trails.width_pixels.clamp(0.5, 16.0),
+                    rgba: [r, g, b, (alpha * 255.0).round() as u8],
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Rows of one table inside `bounds` that pass review mode and gate, in grid order. With
+    /// `time` set, a timed table contributes only that timepoint's rows; a timeless table is
+    /// unaffected.
     fn matching_rows(
         &self,
         root: &Path,
@@ -753,7 +872,9 @@ impl FeatureStore {
         bounds: [f64; 6],
         toggled_only: bool,
         gate: Option<&GateDefinition>,
+        time: Option<u32>,
     ) -> Result<Vec<usize>, String> {
+        let frame = time.zip(table.times.as_deref());
         let review = self.review(root, table)?;
         let gate = gate.map(|gate| Self::gate_mask(table, gate)).transpose()?;
         let mut rows = Vec::new();
@@ -763,6 +884,9 @@ impl FeatureStore {
             .map(|v| v as usize)
         {
             let p = &table.positions[row];
+            if frame.is_some_and(|(t, times)| times[row] != t) {
+                continue;
+            }
             let (toggled, deleted) = logical_review_flags(table, &review, row);
             if deleted || (toggled_only && !toggled) || gate.as_ref().is_some_and(|mask| !mask[row])
             {
@@ -923,11 +1047,13 @@ impl FeatureStore {
                     shape_xyz: label.levels[0],
                     levels: label.levels.clone(),
                     has_color_table: !label.colors.is_empty(),
+                    timepoints: label.timepoints,
                 })
                 .collect(),
             objects: data.objects.iter().map(ObjectTable::summary).collect(),
             tables: data.tables.iter().map(MeasurementTable::summary).collect(),
             segmentations,
+            tracking: data.tracking.iter().map(|set| set.summary()).collect(),
         })
     }
 
@@ -1625,6 +1751,32 @@ impl FeatureStore {
                             && point_in_polygon([*x, *y], &polygon.vertices);
                     }
                 }
+                GateClause::Track { track } => {
+                    let set = table
+                        .tracking
+                        .as_ref()
+                        .ok_or("a track gate needs a detections table with tracking")?;
+                    let values = if track.stat == crate::tracking::TrackStat::Length {
+                        vec![0.0; table.positions.len()]
+                    } else {
+                        Self::numeric_column(table, &track.column)?.to_vec()
+                    };
+                    let per_row = set.track_statistic(&values, track.stat);
+                    let lo = track.min.min(track.max);
+                    let hi = track.min.max(track.max);
+                    for (included, value) in mask.iter_mut().zip(per_row) {
+                        *included &= value.is_finite() && value >= lo && value <= hi;
+                    }
+                }
+                GateClause::Frame { frame } => {
+                    let times = table
+                        .times
+                        .as_ref()
+                        .ok_or("a frame gate needs a table with a time column")?;
+                    for (included, t) in mask.iter_mut().zip(times) {
+                        *included &= *t == frame.t;
+                    }
+                }
             }
         }
         Ok(mask)
@@ -1988,6 +2140,7 @@ impl FeatureStore {
         writer.into_inner().map_err(|error| error.to_string())
     }
 
+    #[cfg(test)]
     pub fn label_tile(
         &self,
         root: &Path,
@@ -2000,6 +2153,42 @@ impl FeatureStore {
         selected: Option<u64>,
         opacity: f32,
         z: u32,
+        measurement: Option<(&str, usize, [f64; 2])>,
+        review_filter: Option<(&str, bool, Option<&GateDefinition>, Option<&GateDefinition>)>,
+    ) -> Result<Vec<u8>, String> {
+        self.label_tile_at(
+            root,
+            name,
+            level,
+            tile_x,
+            tile_y,
+            edge,
+            outline,
+            selected,
+            opacity,
+            z,
+            0,
+            measurement,
+            review_filter,
+        )
+    }
+
+    /// [`Self::label_tile`] at timepoint `t` of a label with a time axis (clamped to its extent;
+    /// ignored by a label without one).
+    #[allow(clippy::too_many_arguments)]
+    pub fn label_tile_at(
+        &self,
+        root: &Path,
+        name: &str,
+        level: usize,
+        tile_x: u32,
+        tile_y: u32,
+        edge: u32,
+        outline: bool,
+        selected: Option<u64>,
+        opacity: f32,
+        z: u32,
+        t: u32,
         measurement: Option<(&str, usize, [f64; 2])>,
         review_filter: Option<(&str, bool, Option<&GateDefinition>, Option<&GateDefinition>)>,
     ) -> Result<Vec<u8>, String> {
@@ -2032,6 +2221,7 @@ impl FeatureStore {
             halo_x1 - halo_x0,
             halo_y1 - halo_y0,
             scaled_z,
+            t,
         )?;
         let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
         let mut rgba = vec![0u8; width as usize * height as usize * 4];
@@ -2175,6 +2365,7 @@ impl FeatureStore {
         Ok(open_staged_label(staging)?.levels)
     }
 
+    #[cfg(test)]
     pub fn inspect_label(
         &self,
         root: &Path,
@@ -2183,13 +2374,26 @@ impl FeatureStore {
         y: u32,
         z: u32,
     ) -> Result<LabelInspection, String> {
+        self.inspect_label_at(root, name, x, y, z, 0)
+    }
+
+    /// [`Self::inspect_label`] at timepoint `t`.
+    pub fn inspect_label_at(
+        &self,
+        root: &Path,
+        name: &str,
+        x: u32,
+        y: u32,
+        z: u32,
+        t: u32,
+    ) -> Result<LabelInspection, String> {
         let data = self.dataset(root)?;
         let label = data
             .labels
             .iter()
             .find(|item| item.name == name)
             .ok_or("unknown label layer")?;
-        let (values, _, _) = read_label_region(label, 0, x, y, 1, 1, z)?;
+        let (values, _, _) = read_label_region(label, 0, x, y, 1, 1, z, t)?;
         let id = values[0];
         let atlas = label.properties.get(&id).or_else(|| data.atlas.get(&id));
         Ok(LabelInspection {
@@ -2207,9 +2411,11 @@ impl FeatureStore {
         bounds: [f64; 6],
         max: usize,
     ) -> Result<ObjectQueryResult, String> {
-        self.query_objects_filtered(root, name, bounds, max, false, None)
+        self.query_objects_filtered(root, name, bounds, max, false, None, None)
     }
 
+    /// Objects of one table inside `bounds`; `time` restricts a timed table to that timepoint.
+    #[allow(clippy::too_many_arguments)]
     pub fn query_objects_filtered(
         &self,
         root: &Path,
@@ -2218,6 +2424,7 @@ impl FeatureStore {
         max: usize,
         toggled_only: bool,
         gate: Option<&GateDefinition>,
+        time: Option<u32>,
     ) -> Result<ObjectQueryResult, String> {
         let data = self.dataset(root)?;
         let table = data
@@ -2226,7 +2433,7 @@ impl FeatureStore {
             .find(|item| item.name == name)
             .ok_or("unknown object table")?;
         let review = self.review(root, table)?;
-        let mut matches = self.matching_rows(root, table, bounds, toggled_only, gate)?;
+        let mut matches = self.matching_rows(root, table, bounds, toggled_only, gate, time)?;
         let total = matches.len();
         // Above `max`, show the same deterministic, unbiased subset the 3D view uses instead of
         // nothing: an identity hash below a quantized keep fraction (see `decimation_threshold`).
@@ -2259,6 +2466,312 @@ impl FeatureStore {
             total,
             too_dense: false,
             decimated,
+        })
+    }
+
+    /// The detections table `name` and its tracking set.
+    fn tracked(
+        &self,
+        root: &Path,
+        name: &str,
+    ) -> Result<
+        (
+            Arc<DatasetFeatures>,
+            usize,
+            Arc<crate::tracking::TrackingSet>,
+        ),
+        String,
+    > {
+        let data = self.dataset(root)?;
+        let index = data
+            .objects
+            .iter()
+            .position(|table| table.name == name)
+            .ok_or("unknown object table")?;
+        let set = data.objects[index]
+            .tracking
+            .clone()
+            .ok_or("object table has no tracking result")?;
+        Ok((data, index, set))
+    }
+
+    fn detection_point(
+        table: &ObjectTable,
+        set: &crate::tracking::TrackingSet,
+        row: usize,
+    ) -> crate::tracking::DetectionPoint {
+        let [z, y, x] = table.positions[row];
+        crate::tracking::DetectionPoint {
+            row,
+            id: table.ids.as_ref().and_then(|ids| ids.get(row)).copied(),
+            t: set.time_of_row[row],
+            x,
+            y,
+            z,
+        }
+    }
+
+    /// One track: its detections in time order and its neighbours.
+    pub fn tracking_track(
+        &self,
+        root: &Path,
+        name: &str,
+        track: u64,
+    ) -> Result<crate::tracking::TrackDetail, String> {
+        let (data, index, set) = self.tracked(root, name)?;
+        let table = &data.objects[index];
+        let node = set.tracks.get(&track).ok_or("unknown track")?;
+        Ok(crate::tracking::TrackDetail {
+            track_id: track,
+            t_start: node.t_start,
+            t_end: node.t_end,
+            start_reason: node.start_reason,
+            end_reason: node.end_reason,
+            parents: node.parents.clone(),
+            children: node.children.clone(),
+            detections: node
+                .rows
+                .iter()
+                .map(|&row| Self::detection_point(table, &set, row))
+                .collect(),
+        })
+    }
+
+    pub fn tracking_lineage(
+        &self,
+        root: &Path,
+        name: &str,
+        track: u64,
+        up: Option<u32>,
+        down: Option<u32>,
+    ) -> Result<crate::tracking::LineageResponse, String> {
+        let (_, _, set) = self.tracked(root, name)?;
+        if !set.tracks.contains_key(&track) {
+            return Err("unknown track".into());
+        }
+        Ok(set.lineage(track, up, down, 2_000))
+    }
+
+    pub fn tracking_overview(
+        &self,
+        root: &Path,
+        name: &str,
+        min_branch_events: usize,
+        bubbles_only: bool,
+        bubble_frames: u32,
+        limit: usize,
+    ) -> Result<Vec<crate::tracking::LineageComponent>, String> {
+        let (_, _, set) = self.tracked(root, name)?;
+        Ok(set.overview(min_branch_events, bubbles_only, bubble_frames, limit))
+    }
+
+    /// The track and timepoint of a detection id (an object row or a label pixel value).
+    pub fn tracking_resolve(
+        &self,
+        root: &Path,
+        name: &str,
+        id: u64,
+    ) -> Result<crate::tracking::Resolved, String> {
+        let (data, index, set) = self.tracked(root, name)?;
+        let row = *data.objects[index]
+            .rows_by_id
+            .get(&id)
+            .ok_or("detection id is not in the table")?;
+        Ok(crate::tracking::Resolved {
+            id,
+            row,
+            track_id: set.track_of(row).ok_or("row has no track")?,
+            t: set.time_of_row[row],
+        })
+    }
+
+    /// Track trails around timepoint `t`: every track with a detection inside `bounds` at `t`,
+    /// as a polyline through its detections from `t - back` to `t + forward`, plus connectors
+    /// to parents and children whose ends fall inside that window. With `drift`, every point is
+    /// moved into timepoint `t`'s stage position, so trails show cell motion and not stage
+    /// motion. At most `max_tracks` tracks, chosen deterministically by id hash.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tracking_trails(
+        &self,
+        root: &Path,
+        name: &str,
+        t: u32,
+        back: u32,
+        forward: u32,
+        bounds: [f64; 6],
+        drift: bool,
+        max_tracks: usize,
+        only: Option<&[u64]>,
+    ) -> Result<crate::tracking::TrailsResponse, String> {
+        let (data, index, set) = self.tracked(root, name)?;
+        let table = &data.objects[index];
+        let lo = t.saturating_sub(back);
+        let hi = t.saturating_add(forward);
+        let mut tracks: BTreeSet<u64> = match only {
+            Some(only) => only
+                .iter()
+                .copied()
+                .filter(|id| set.tracks.contains_key(id))
+                .collect(),
+            None => self
+                .matching_rows(root, table, bounds, false, None, Some(t))?
+                .into_iter()
+                .filter_map(|row| set.track_of(row))
+                .collect(),
+        };
+        let total = tracks.len();
+        if tracks.len() > max_tracks {
+            let threshold = decimation_threshold(tracks.len(), max_tracks);
+            tracks.retain(|id| threshold.is_none_or(|limit| splitmix64(*id) < limit));
+            while tracks.len() > max_tracks {
+                tracks.pop_last();
+            }
+        }
+        let drift = drift.then_some(set.drift_voxels.as_ref()).flatten();
+        let place = |row: usize| -> [f64; 4] {
+            let [z, mut y, mut x] = table.positions[row];
+            let tp = set.time_of_row[row];
+            if let Some(offsets) = drift {
+                let at = |time: u32| offsets.get(time as usize).copied().unwrap_or([0.0, 0.0]);
+                let [dy0, dx0] = at(tp);
+                let [dy1, dx1] = at(t);
+                y += dy1 - dy0;
+                x += dx1 - dx0;
+            }
+            [f64::from(tp), z, y, x]
+        };
+        let in_window = |row: usize| (lo..=hi).contains(&set.time_of_row[row]);
+        let mut segments = Vec::new();
+        for track in &tracks {
+            let node = &set.tracks[track];
+            let points: Vec<[f64; 4]> = node
+                .rows
+                .iter()
+                .copied()
+                .filter(|&r| in_window(r))
+                .map(place)
+                .collect();
+            if !points.is_empty() {
+                segments.push(crate::tracking::TrailSegment {
+                    track: *track,
+                    kind: None,
+                    points,
+                });
+            }
+            let first = node.rows[0];
+            for edge in &node.parents {
+                let parent_last = *set.tracks[&edge.track].rows.last().expect("non-empty");
+                if in_window(first) && in_window(parent_last) {
+                    segments.push(crate::tracking::TrailSegment {
+                        track: *track,
+                        kind: Some(edge.kind),
+                        points: vec![place(parent_last), place(first)],
+                    });
+                }
+            }
+        }
+        Ok(crate::tracking::TrailsResponse {
+            t,
+            total_tracks: total,
+            drift_applied: drift.is_some(),
+            segments,
+        })
+    }
+
+    /// A numeric column over time for each of `tracks`.
+    pub fn tracking_series(
+        &self,
+        root: &Path,
+        name: &str,
+        tracks: &[u64],
+        column: &str,
+    ) -> Result<Vec<crate::tracking::TrackSeries>, String> {
+        let (data, index, set) = self.tracked(root, name)?;
+        let table = &data.objects[index];
+        let values = Self::numeric_column(table, column)?;
+        let elapsed = set
+            .elapsed_column
+            .as_deref()
+            .and_then(|c| Self::numeric_column(table, c).ok());
+        tracks
+            .iter()
+            .map(|track| {
+                let node = set
+                    .tracks
+                    .get(track)
+                    .ok_or_else(|| format!("unknown track {track}"))?;
+                Ok(crate::tracking::TrackSeries {
+                    track_id: *track,
+                    points: node
+                        .rows
+                        .iter()
+                        .map(|&row| crate::tracking::SeriesPoint {
+                            t: set.time_of_row[row],
+                            elapsed: elapsed.map(|e| e[row]).filter(|v| v.is_finite()),
+                            value: values[row].is_finite().then_some(values[row]),
+                            id: table.ids.as_ref().map(|ids| ids[row]),
+                        })
+                        .collect(),
+                })
+            })
+            .collect()
+    }
+
+    /// The population band of a column over time: the tracks with a detection inside `bounds`
+    /// at `t` (and passing `gate`), summarised per timepoint as quantiles, plus up to
+    /// `max_lines` of their series for thin lines.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tracking_band(
+        &self,
+        root: &Path,
+        name: &str,
+        column: &str,
+        t: u32,
+        bounds: [f64; 6],
+        gate: Option<&GateDefinition>,
+        max_lines: usize,
+    ) -> Result<crate::tracking::BandResponse, String> {
+        let (data, index, set) = self.tracked(root, name)?;
+        let table = &data.objects[index];
+        let values = Self::numeric_column(table, column)?;
+        let tracks: BTreeSet<u64> = self
+            .matching_rows(root, table, bounds, false, gate, Some(t))?
+            .into_iter()
+            .filter_map(|row| set.track_of(row))
+            .collect();
+        let mut by_time: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
+        for track in &tracks {
+            for &row in &set.tracks[track].rows {
+                if values[row].is_finite() {
+                    by_time
+                        .entry(set.time_of_row[row])
+                        .or_default()
+                        .push(values[row]);
+                }
+            }
+        }
+        let bins = by_time
+            .into_iter()
+            .map(|(t, mut v)| {
+                v.sort_by(f64::total_cmp);
+                let q = |p: f64| v[((p * (v.len() - 1) as f64).round() as usize).min(v.len() - 1)];
+                crate::tracking::BandBin {
+                    t,
+                    count: v.len(),
+                    p10: q(0.1),
+                    p50: q(0.5),
+                    p90: q(0.9),
+                }
+            })
+            .collect();
+        let mut sample: Vec<u64> = tracks.iter().copied().collect();
+        sample.sort_by_key(|id| (splitmix64(*id), *id));
+        sample.truncate(max_lines);
+        sample.sort_unstable();
+        Ok(crate::tracking::BandResponse {
+            tracks: tracks.len(),
+            bins,
+            lines: self.tracking_series(root, name, &sample, column)?,
         })
     }
 
@@ -2357,7 +2870,7 @@ impl FeatureStore {
                 let y0 = key.1 * EDGE;
                 let w = EDGE.min(shape[0] - x0);
                 let h = EDGE.min(shape[1] - y0);
-                let (ids, _, _) = read_label_region(label, 0, x0, y0, w, h, z)?;
+                let (ids, _, _) = read_label_region(label, 0, x0, y0, w, h, z, 0)?;
                 tiles.insert(key, (ids, w));
             }
             let (ids, w) = &tiles[&key];
@@ -2413,6 +2926,7 @@ fn render_staged_label_tile(
         halo_x1 - halo_x0,
         halo_y1 - halo_y0,
         scaled_z,
+        0,
     )?;
     let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
     let mut rgba = vec![0_u8; width as usize * height as usize * 4];
@@ -2515,6 +3029,11 @@ impl ObjectTable {
             count: self.positions.len(),
             has_z: self.has_z,
             identity_column: self.identity_column.clone(),
+            time_column: self.times.as_ref().and(self.time_column.clone()),
+            timepoints: self
+                .times
+                .as_ref()
+                .map(|times| times.iter().copied().max().map_or(0, |t| t + 1)),
             columns: self
                 .columns
                 .iter()
@@ -2776,9 +3295,227 @@ fn discover(root: &Path) -> Result<DatasetFeatures, String> {
             break;
         }
     }
+    attach_tracking(root, &mut out);
     out.labels.sort_by(|a, b| a.name.cmp(&b.name));
     out.objects.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
+}
+
+/// The last path component of a relative reference such as `../cells-tracks`.
+fn reference_name(reference: &str) -> Option<String> {
+    Path::new(reference)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+}
+
+/// Recognise tracking results among the discovered object tables and attach a lineage index to
+/// each detections table. A table's role comes from its `tracking` extension; a table without
+/// one is a detections table only if `tracking/<name>/tracking-summary.json` exists beside the
+/// tables and `<name>-tracks` and `<name>-links` do too (outputs written before the extension
+/// existed). Tracks and links tables are then removed from the overlay list: they are lineage,
+/// not objects to draw. A malformed result is reported and left as plain tables.
+fn attach_tracking(root: &Path, out: &mut DatasetFeatures) {
+    use crate::tracking::TrackingExtension;
+    let mut plans: Vec<(String, TrackingExtension, Option<PathBuf>)> = Vec::new();
+    for table in &out.objects {
+        match &table.extension {
+            Some(extension) if extension.role == "detections" => {
+                let summary = extension
+                    .summary
+                    .as_deref()
+                    .map(|reference| root.join("tables").join(&table.name).join(reference));
+                plans.push((table.name.clone(), extension.clone(), summary));
+            }
+            Some(_) => {}
+            None => {
+                let summary = root
+                    .join("tracking")
+                    .join(&table.name)
+                    .join("tracking-summary.json");
+                let tracks = format!("{}-tracks", table.name);
+                let links = format!("{}-links", table.name);
+                let present = |name: &str| out.objects.iter().any(|t| t.name == name);
+                if summary.is_file() && present(&tracks) && present(&links) {
+                    let label = out.labels.iter().any(|l| l.name == table.name);
+                    let track_label = format!("{}-tracks", table.name);
+                    let track_label = out.labels.iter().any(|l| l.name == track_label);
+                    plans.push((
+                        table.name.clone(),
+                        TrackingExtension {
+                            version: 1,
+                            role: "detections".into(),
+                            track_column: Some("track_id".into()),
+                            time_column: Some("t_index".into()),
+                            elapsed_column: Some("elapsed_seconds".into()),
+                            tracks: Some(format!("../{tracks}")),
+                            links: Some(format!("../{links}")),
+                            label: label.then(|| format!("../../labels/{}", table.name)),
+                            track_label: track_label
+                                .then(|| format!("../../labels/{}-tracks", table.name)),
+                            ..TrackingExtension::default()
+                        },
+                        Some(summary),
+                    ));
+                }
+            }
+        }
+    }
+    let mut hidden: BTreeSet<String> = BTreeSet::new();
+    let mut sets = Vec::new();
+    for (name, extension, summary_path) in plans {
+        match build_tracking(root, out, &name, &extension, summary_path.as_deref()) {
+            Ok((set, tracks, links)) => {
+                hidden.extend(tracks);
+                hidden.extend(links);
+                let set = Arc::new(set);
+                if let Some(table) = out.objects.iter_mut().find(|t| t.name == name) {
+                    table.tracking = Some(set.clone());
+                }
+                sets.push(set);
+            }
+            Err(message) => eprintln!("tracking result {name} in {}: {message}", root.display()),
+        }
+    }
+    // Tables that declare themselves tracks or links are lineage even when their detections
+    // table failed to load.
+    for table in &out.objects {
+        if table
+            .extension
+            .as_ref()
+            .is_some_and(|extension| extension.role == "tracks" || extension.role == "links")
+        {
+            hidden.insert(table.name.clone());
+        }
+    }
+    out.objects.retain(|table| !hidden.contains(&table.name));
+    out.tracking = sets;
+}
+
+#[allow(clippy::type_complexity)]
+fn build_tracking(
+    root: &Path,
+    out: &DatasetFeatures,
+    name: &str,
+    extension: &crate::tracking::TrackingExtension,
+    summary_path: Option<&Path>,
+) -> Result<(crate::tracking::TrackingSet, Option<String>, Option<String>), String> {
+    use crate::tracking::{TrackingInput, TrackingSet};
+    let table = out
+        .objects
+        .iter()
+        .find(|t| t.name == name)
+        .ok_or("detections table vanished")?;
+    let ids = table
+        .ids
+        .as_ref()
+        .ok_or("detections table has no identity column")?;
+    let track_column = extension
+        .track_column
+        .clone()
+        .unwrap_or_else(|| "track_id".into());
+    let track_ids = table
+        .columns
+        .iter()
+        .find(|(column, _)| *column == track_column)
+        .and_then(|(_, values)| values.as_numbers())
+        .ok_or_else(|| format!("detections table has no numeric `{track_column}` column"))?;
+    let times = table.times.clone().unwrap_or_else(|| vec![0; ids.len()]);
+    let numbers = |table: &ObjectTable, column: &str| -> Option<Vec<f64>> {
+        if table.identity_column.as_deref() == Some(column) {
+            return table
+                .ids
+                .as_ref()
+                .map(|ids| ids.iter().map(|id| *id as f64).collect());
+        }
+        table
+            .columns
+            .iter()
+            .find(|(name, _)| name == column)
+            .and_then(|(_, values)| values.as_numbers())
+            .map(<[f64]>::to_vec)
+    };
+    let tracks_name = extension.tracks.as_deref().and_then(reference_name);
+    let links_name = extension.links.as_deref().and_then(reference_name);
+    let mut links = Vec::new();
+    if let Some(links_table) = links_name
+        .as_ref()
+        .and_then(|n| out.objects.iter().find(|t| &t.name == n))
+    {
+        let from = numbers(links_table, "from_id").ok_or("links table has no from_id")?;
+        let to = numbers(links_table, "to_id").ok_or("links table has no to_id")?;
+        let kind = numbers(links_table, "kind").unwrap_or_else(|| vec![0.0; from.len()]);
+        for ((from, to), kind) in from.into_iter().zip(to).zip(kind) {
+            if from.is_finite() && to.is_finite() {
+                links.push((from as u64, to as u64, kind as u8));
+            }
+        }
+    }
+    let mut reasons = HashMap::new();
+    if let Some(tracks_table) = tracks_name
+        .as_ref()
+        .and_then(|n| out.objects.iter().find(|t| &t.name == n))
+    {
+        if let (Some(id), Some(start), Some(end)) = (
+            numbers(tracks_table, "track_id"),
+            numbers(tracks_table, "start_reason"),
+            numbers(tracks_table, "end_reason"),
+        ) {
+            for ((id, start), end) in id.into_iter().zip(start).zip(end) {
+                reasons.insert(id as u64, (start as u8, end as u8));
+            }
+        }
+    }
+    let summary: Option<serde_json::Value> = summary_path
+        .and_then(|path| fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let linker = summary
+        .as_ref()
+        .and_then(|s| s.pointer("/tracking/linker"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let drift_voxels = summary
+        .as_ref()
+        .and_then(|s| s.pointer("/tracking/drift_offsets_physical"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|offsets| {
+            // Physical offsets to level-0 voxels; without image metadata the scale is 1.
+            let scale = level0_physical_transform(root).map_or([1.0; 3], |(scale, _, _)| scale);
+            offsets
+                .iter()
+                .map(|o| {
+                    let dy = o.get(0)?.as_f64()?;
+                    let dx = o.get(1)?.as_f64()?;
+                    Some([dy / scale[1], dx / scale[0]])
+                })
+                .collect::<Option<Vec<_>>>()
+        });
+    let label = extension
+        .label
+        .as_deref()
+        .and_then(reference_name)
+        .filter(|n| out.labels.iter().any(|l| &l.name == n));
+    let track_label = extension
+        .track_label
+        .as_deref()
+        .and_then(reference_name)
+        .filter(|n| out.labels.iter().any(|l| &l.name == n));
+    let set = TrackingSet::build(TrackingInput {
+        detections: name.to_owned(),
+        track_column,
+        time_column: table.time_column.clone(),
+        elapsed_column: extension.elapsed_column.clone(),
+        label,
+        track_label,
+        linker,
+        drift_voxels,
+        ids,
+        track_ids,
+        times: &times,
+        links,
+        reasons,
+    })?;
+    Ok((set, tracks_name, links_name))
 }
 
 /// The length unit a coordinate column name declares by its suffix (`x_um`, `centroid_x_µm`,
@@ -2814,8 +3551,63 @@ fn length_unit_meters(unit: &str) -> Option<f64> {
 /// Level-zero voxel = (physical − translation) / scale, per XYZ axis, from the dataset's NGFF
 /// scale/translation transforms (dataset-level, then multiscale-level), with physical values
 /// expressed in each axis's declared unit (micrometres when undeclared).
+/// The `overlay` attribute of a Zarr group, if it declares one.
+fn overlay_attribute(root: &Path) -> Option<serde_json::Value> {
+    for (file, nested) in [("zarr.json", true), (".zattrs", false)] {
+        let Ok(bytes) = fs::read(root.join(file)) else {
+            continue;
+        };
+        let Ok(metadata) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        let attributes = if nested {
+            metadata
+                .get("attributes")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null)
+        } else {
+            metadata
+        };
+        if let Some(overlay) = attributes.get("overlay") {
+            return Some(overlay.clone());
+        }
+    }
+    None
+}
+
+/// Whether `root` is an overlay dataset: a group with an `overlay` attribute of version 1.
+pub fn declares_overlay(root: &Path) -> bool {
+    overlay_attribute(root)
+        .and_then(|overlay| overlay.get("version").and_then(serde_json::Value::as_u64))
+        == Some(1)
+}
+
+/// The image an overlay dataset at `root` overlays: its `source`, relative to `root` unless
+/// absolute, canonicalised. `None` for a group that is not an overlay or whose source does not
+/// exist. Authorising the path is the caller's job.
+pub fn overlay_source(root: &Path) -> Option<PathBuf> {
+    if !declares_overlay(root) {
+        return None;
+    }
+    let source = overlay_attribute(root)?
+        .get("source")?
+        .as_str()
+        .map(PathBuf::from)?;
+    let source = if source.is_absolute() {
+        source
+    } else {
+        root.join(source)
+    };
+    source.canonicalize().ok()
+}
+
+/// Where a dataset's pixels and their metadata live: an overlay's source, else `root`.
+fn image_root(root: &Path) -> PathBuf {
+    overlay_source(root).unwrap_or_else(|| root.to_owned())
+}
+
 fn level0_physical_transform(root: &Path) -> Result<([f64; 3], [f64; 3], [f64; 3]), String> {
-    let metadata = read_dataset_metadata(root).map_err(|e| e.to_string())?;
+    let metadata = read_dataset_metadata(&image_root(root)).map_err(|e| e.to_string())?;
     let multiscale = metadata
         .multiscales
         .first()
@@ -2876,7 +3668,38 @@ fn level0_physical_transform(root: &Path) -> Result<([f64; 3], [f64; 3], [f64; 3
 /// Convert a table that declared physical positions into level-zero voxels (positions only;
 /// the coordinate columns a native table keeps stay as written). A table that cannot be
 /// converted is dropped from discovery rather than drawn in the wrong place.
+/// Each row's timepoint from the table's time column: the declared one, else a numeric `t` or
+/// `t_index` column. A column with a negative or non-finite value is not a time column, and the
+/// table stays timeless rather than guessing which frame such a row belongs to.
+fn assign_times(table: &mut ObjectTable) {
+    let candidates = match &table.time_column {
+        Some(column) => vec![column.clone()],
+        None => vec!["t".to_owned(), "t_index".to_owned()],
+    };
+    for name in candidates {
+        let Some(values) = table
+            .columns
+            .iter()
+            .find(|(column, _)| *column == name)
+            .and_then(|(_, values)| values.as_numbers())
+        else {
+            continue;
+        };
+        if values
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.0 && *v <= u32::MAX as f64)
+        {
+            table.times = Some(values.iter().map(|v| v.round() as u32).collect());
+            table.time_column = Some(name);
+            return;
+        }
+    }
+    table.times = None;
+    table.time_column = None;
+}
+
 fn positions_to_voxels(root: &Path, mut table: ObjectTable) -> Option<ObjectTable> {
+    assign_times(&mut table);
     let Some(unit) = table.position_unit.take() else {
         return Some(table);
     };
@@ -2934,6 +3757,25 @@ fn open_label(root: &Path, name: String) -> Result<LabelLayer, String> {
     if paths.is_empty() {
         return Err("label has no arrays".into());
     }
+    let timepoints = match axes.iter().position(|axis| axis == "t") {
+        None => 1,
+        Some(axis) => {
+            let mut extent = None;
+            for path in &paths {
+                let shape = read_array_info(root, path)
+                    .map_err(|e| e.to_string())?
+                    .shape;
+                let length = *shape
+                    .get(axis)
+                    .ok_or("label time axis is outside its array")?;
+                if extent.is_some_and(|previous| previous != length) {
+                    return Err("label pyramid changes its t extent between levels".into());
+                }
+                extent = Some(length);
+            }
+            u32::try_from(extent.unwrap_or(1).max(1)).map_err(|_| "label t extent is too large")?
+        }
+    };
     let colors = read_label_colors(root);
     let properties = read_label_properties(root);
     Ok(LabelLayer {
@@ -2942,6 +3784,7 @@ fn open_label(root: &Path, name: String) -> Result<LabelLayer, String> {
         paths,
         levels,
         axes,
+        timepoints,
         colors,
         properties,
     })
@@ -2963,6 +3806,7 @@ fn open_staged_label(root: &Path) -> Result<LabelLayer, String> {
         paths: vec!["0".into()],
         levels: vec![level],
         axes,
+        timepoints: 1,
         colors: HashMap::new(),
         properties: HashMap::new(),
     })
@@ -2989,6 +3833,7 @@ fn read_label_region(
     width: u32,
     height: u32,
     z: u32,
+    t: u32,
 ) -> Result<(Vec<u64>, u32, u32), String> {
     let info = read_array_info(&label.root, &label.paths[level]).map_err(|e| e.to_string())?;
     let mut start = vec![0; info.shape.len()];
@@ -3004,6 +3849,7 @@ fn read_label_region(
                 shape[i] = height as u64
             }
             "z" => start[i] = z.min(label.levels[level][2].saturating_sub(1)) as u64,
+            "t" => start[i] = t.min(label.timepoints.saturating_sub(1)) as u64,
             _ => {}
         }
     }
@@ -3328,7 +4174,19 @@ fn read_native_object_table(path: &Path, name: String) -> Result<ObjectTable, St
         .and_then(|column| column.unit.as_deref())
         .filter(|unit| length_unit_meters(unit).is_some())
         .map(str::to_owned);
+    let time_column = coordinate("t");
+    let extension = spec
+        .extensions
+        .get("tracking")
+        .and_then(|value| {
+            serde_json::from_value::<crate::tracking::TrackingExtension>(value.clone()).ok()
+        })
+        .filter(|extension| extension.version == 1);
     Ok(ObjectTable {
+        time_column,
+        times: None,
+        extension,
+        tracking: None,
         name,
         positions,
         has_z: z_name.is_some(),
@@ -3579,6 +4437,10 @@ fn read_object_cache(path: &Path, source: &Path, name: String) -> Result<ObjectT
     let source_toggled = source_flag(&columns, "toggled", rows, true);
     let source_deleted = source_flag(&columns, "deleted", rows, false);
     Ok(ObjectTable {
+        time_column: None,
+        times: None,
+        extension: None,
+        tracking: None,
         name,
         positions,
         has_z,
@@ -3798,7 +4660,7 @@ fn read_csv_bytes_with_identity(
         .map(str::to_owned);
     let identity_index = identity
         .and_then(|wanted| headers.iter().position(|header| header == wanted))
-        .or_else(|| find(&["label_id", "instance_id", "object_id", "id"]));
+        .or_else(|| find(&["label_id", "instance_id", "object_id", "detection_id", "id"]));
     if identity.is_some() && identity_index.is_none() {
         return Err(format!(
             "declared identity column {} is missing",
@@ -3900,6 +4762,10 @@ fn read_csv_bytes_with_identity(
     let source_toggled = source_flag(&columns, "toggled", positions.len(), true);
     let source_deleted = source_flag(&columns, "deleted", positions.len(), false);
     Ok(ObjectTable {
+        time_column: None,
+        times: None,
+        extension: None,
+        tracking: None,
         name,
         positions,
         has_z: zi.is_some(),
@@ -3977,6 +4843,462 @@ mod tests {
         .unwrap();
         fs::write(root.path().join("atlas.jsonl"),"{\"id\":16777217,\"name\":\"Exact region\",\"acronym\":\"EX\"}\n{\"id\":2,\"name\":\"Other\"}\n").unwrap();
         root
+    }
+
+    /// A `[t, y, x]` label of three frames, each 2 x 2, whose ids encode the frame: frame `t`
+    /// holds `100 * (t + 1) + 1` everywhere except a background pixel.
+    fn timed_fixture() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        let label = root.path().join("labels/cells");
+        fs::create_dir_all(label.join("0")).unwrap();
+        fs::write(label.join(".zattrs"),r#"{"multiscales":[{"axes":[{"name":"t","type":"time"},{"name":"y"},{"name":"x"}],"datasets":[{"path":"0"}]}]}"#).unwrap();
+        fs::write(label.join("0/.zarray"),r#"{"zarr_format":2,"shape":[3,2,2],"chunks":[1,2,2],"dtype":"<u8","compressor":null,"fill_value":0,"order":"C","filters":null}"#).unwrap();
+        for t in 0..3u64 {
+            let id = 100 * (t + 1) + 1;
+            let ids = [0u64, id, id, id];
+            fs::write(
+                label.join(format!("0/{t}.0.0")),
+                ids.into_iter()
+                    .flat_map(u64::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(root.path().join("tables/detections")).unwrap();
+        fs::write(
+            root.path().join("tables/detections/table.csv"),
+            "detection_id,t_index,x,y,track_id,signal\n101,0,1,1,101,5\n201,1,1,1,101,6\n301,2,1,1,101,7\n302,2,0,1,302,1\n",
+        )
+        .unwrap();
+        root
+    }
+
+    #[test]
+    fn a_timed_label_follows_the_requested_timepoint() {
+        let root = timed_fixture();
+        let store = FeatureStore::default();
+        let manifest = store.manifest(root.path()).unwrap();
+        assert_eq!(manifest.labels[0].timepoints, 3);
+        assert_eq!(manifest.labels[0].shape_xyz, [2, 2, 1]);
+        for t in 0..3u32 {
+            let picked = store
+                .inspect_label_at(root.path(), "cells", 1, 0, 0, t)
+                .unwrap();
+            assert_eq!(picked.id, 100 * (u64::from(t) + 1) + 1);
+        }
+        // Beyond the extent clamps to the last frame; a timeless request reads frame 0.
+        assert_eq!(
+            store
+                .inspect_label_at(root.path(), "cells", 1, 0, 0, 9)
+                .unwrap()
+                .id,
+            301
+        );
+        assert_eq!(
+            store
+                .inspect_label(root.path(), "cells", 1, 0, 0)
+                .unwrap()
+                .id,
+            101
+        );
+        // Tiles differ between frames.
+        let tile = |t| {
+            store
+                .label_tile_at(
+                    root.path(),
+                    "cells",
+                    0,
+                    0,
+                    0,
+                    512,
+                    false,
+                    None,
+                    1.0,
+                    0,
+                    t,
+                    None,
+                    None,
+                )
+                .unwrap()
+        };
+        assert_ne!(tile(0), tile(1));
+        assert_eq!(tile(2), tile(7));
+    }
+
+    #[test]
+    fn a_timed_object_table_answers_one_timepoint_at_a_time() {
+        let root = timed_fixture();
+        let store = FeatureStore::default();
+        let manifest = store.manifest(root.path()).unwrap();
+        let summary = &manifest.objects[0];
+        assert_eq!(summary.time_column.as_deref(), Some("t_index"));
+        assert_eq!(summary.timepoints, Some(3));
+        let everywhere = [-10.0, 10.0, -10.0, 10.0, -10.0, 10.0];
+        let ids = |time| {
+            store
+                .query_objects_filtered(
+                    root.path(),
+                    "detections",
+                    everywhere,
+                    100,
+                    false,
+                    None,
+                    time,
+                )
+                .unwrap()
+                .points
+                .into_iter()
+                .filter_map(|p| p.id)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(ids(None).len(), 4, "no timepoint: every row, as before");
+        assert_eq!(ids(Some(0)), [101].into());
+        assert_eq!(ids(Some(2)), [301, 302].into());
+        assert!(ids(Some(5)).is_empty());
+        // The frame clause scopes gating to one timepoint.
+        let gate = GateDefinition {
+            all: vec![GateClause::Frame {
+                frame: FrameGate { t: 2 },
+            }],
+        };
+        let mask = FeatureStore::gate_mask(
+            FeatureStore::table(&store.dataset(root.path()).unwrap(), "detections").unwrap(),
+            &gate,
+        )
+        .unwrap();
+        assert_eq!(mask.iter().filter(|m| **m).count(), 2);
+        // A table without time ignores the timepoint.
+        let timeless = fixture();
+        let all = store
+            .query_objects_filtered(
+                timeless.path(),
+                "cells",
+                everywhere,
+                100,
+                false,
+                None,
+                Some(1),
+            )
+            .unwrap();
+        assert_eq!(all.total, 3);
+    }
+
+    #[test]
+    fn a_native_table_takes_time_from_its_t_index_coordinate() {
+        use ngff_object_table::{
+            ColumnRole, ColumnSpec, CoordinateColumn, DType, SpatialIndexSpec, TableSpec,
+            TableWriter,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let coordinate = |axis: &str| CoordinateColumn {
+            axis: axis.into(),
+            column: axis.into(),
+        };
+        let spec = TableSpec::new(
+            3,
+            8,
+            "../../",
+            "detection_id",
+            vec![
+                ColumnSpec::new("detection_id", DType::U64, ColumnRole::Identity),
+                ColumnSpec::new("t", DType::F64, ColumnRole::Coordinate),
+                ColumnSpec::new("y", DType::F64, ColumnRole::Coordinate),
+                ColumnSpec::new("x", DType::F64, ColumnRole::Coordinate),
+            ],
+            SpatialIndexSpec {
+                coordinates: vec![coordinate("t"), coordinate("y"), coordinate("x")],
+                tile_shape: vec![1, 16, 16],
+                grid_shape: vec![2, 1, 1],
+                tile_order: "row_major".into(),
+                within_tile_order: "lexicographic_coordinates_then_identity".into(),
+                downsample: Some(vec![false, true, true]),
+            },
+        );
+        let writer = TableWriter::create(root.path().join("tables/cells"), spec).unwrap();
+        writer.write_u64("detection_id", 0, &[1, 2, 3]).unwrap();
+        writer.write_f64("t", 0, &[0.0, 0.0, 1.0]).unwrap();
+        writer.write_f64("y", 0, &[1.0, 2.0, 3.0]).unwrap();
+        writer.write_f64("x", 0, &[1.0, 2.0, 3.0]).unwrap();
+        writer
+            .write_identity_index(0, &[1, 2, 3], &[0, 1, 2])
+            .unwrap();
+        writer.write_spatial_index(&[0, 2], &[2, 1]).unwrap();
+        writer.finish().unwrap();
+        let store = FeatureStore::default();
+        let summary = &store.manifest(root.path()).unwrap().objects[0];
+        assert_eq!(summary.time_column.as_deref(), Some("t"));
+        assert_eq!(summary.timepoints, Some(2));
+        let frame1 = store
+            .query_objects_filtered(
+                root.path(),
+                "cells",
+                [0.0, 9.0, 0.0, 9.0, -1.0, 1.0],
+                10,
+                false,
+                None,
+                Some(1),
+            )
+            .unwrap();
+        assert_eq!(
+            frame1.points.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![Some(3)]
+        );
+    }
+
+    #[test]
+    fn an_overlay_dataset_keeps_features_apart_from_its_source_image() {
+        let base = tempfile::tempdir().unwrap();
+        let image = base.path().join("plate.zarr/A/1/0");
+        fs::create_dir_all(&image).unwrap();
+        fs::write(
+            image.join(".zattrs"),
+            r#"{"multiscales":[{"axes":[{"name":"y"},{"name":"x"}],"datasets":[{"path":"0"}]}]}"#,
+        )
+        .unwrap();
+        let overlay = base.path().join("results/A-1");
+        fs::create_dir_all(overlay.join("tables/cells")).unwrap();
+        fs::write(overlay.join("tables/cells/table.csv"), "id,x,y\n1,0,0\n").unwrap();
+        fs::write(
+            overlay.join("zarr.json"),
+            r#"{"zarr_format":3,"node_type":"group","attributes":{"overlay":{"version":1,"source":"../../plate.zarr/A/1/0"}}}"#,
+        )
+        .unwrap();
+        assert!(declares_overlay(&overlay));
+        assert!(!declares_overlay(&image));
+        assert_eq!(
+            overlay_source(&overlay),
+            Some(image.canonicalize().unwrap())
+        );
+        let store = FeatureStore::default();
+        assert_eq!(store.manifest(&overlay).unwrap().objects[0].name, "cells");
+        assert!(store.manifest(&image).unwrap().objects.is_empty());
+        // A source that does not exist resolves to nothing.
+        fs::write(
+            overlay.join("zarr.json"),
+            r#"{"zarr_format":3,"node_type":"group","attributes":{"overlay":{"version":1,"source":"../missing"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(overlay_source(&overlay), None);
+    }
+
+    /// A tracking result as an older tracker wrote it: CSV detections, tracks and links, and a
+    /// `tracking/cells/tracking-summary.json`, no declared roles. Track 1 (t 0-1) divides into
+    /// 2 and 3 (t 2); track 9 lives alone at t 0-2. The stage drifts 2 voxels in x per frame.
+    fn tracking_fixture() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["cells", "cells-tracks", "cells-links"] {
+            fs::create_dir_all(root.path().join("tables").join(name)).unwrap();
+        }
+        fs::write(
+            root.path().join("tables/cells/table.csv"),
+            "detection_id,t_index,x,y,track_id,signal\n1,0,10,10,1,1\n2,1,12,10,1,2\n3,2,10,10,3,5\n4,2,18,10,4,7\n9,0,50,50,9,3\n10,1,52,50,9,3\n11,2,54,50,9,3\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("tables/cells-tracks/table.csv"),
+            "track_id,t,x,y,start_reason,end_reason\n1,0,10,10,0,3\n3,2,10,10,3,0\n4,2,18,10,3,0\n9,0,50,50,0,0\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("tables/cells-links/table.csv"),
+            "link_id,t,x,y,from_id,to_id,kind\n1,0,10,10,1,2,0\n2,1,12,10,2,3,1\n3,1,12,10,2,4,1\n4,0,50,50,9,10,0\n5,1,52,50,10,11,0\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.path().join("tracking/cells")).unwrap();
+        fs::write(
+            root.path().join("tracking/cells/tracking-summary.json"),
+            r#"{"tracking":{"linker":"segment-lap","drift_offsets_physical":[[0,0],[0,2],[0,4]]}}"#,
+        )
+        .unwrap();
+        root
+    }
+
+    #[test]
+    fn a_tracking_result_is_recognised_and_its_lineage_answered() {
+        let root = tracking_fixture();
+        let store = FeatureStore::default();
+        let manifest = store.manifest(root.path()).unwrap();
+        // Tracks and links are lineage, not overlays.
+        assert_eq!(
+            manifest
+                .objects
+                .iter()
+                .map(|o| o.name.as_str())
+                .collect::<Vec<_>>(),
+            ["cells"]
+        );
+        assert_eq!(manifest.tracking.len(), 1);
+        let summary = &manifest.tracking[0];
+        assert_eq!(
+            (summary.tracks, summary.branching_tracks, summary.has_drift),
+            (4, 1, true)
+        );
+        assert_eq!(summary.linker.as_deref(), Some("segment-lap"));
+
+        let track = store.tracking_track(root.path(), "cells", 1).unwrap();
+        assert_eq!(
+            track.detections.iter().map(|d| d.id).collect::<Vec<_>>(),
+            [Some(1), Some(2)]
+        );
+        assert_eq!(track.children.len(), 2);
+        assert_eq!(track.end_reason, Some(3));
+        let lineage = store
+            .tracking_lineage(root.path(), "cells", 3, None, None)
+            .unwrap();
+        assert_eq!(
+            lineage
+                .tracks
+                .iter()
+                .map(|t| t.track_id)
+                .collect::<Vec<_>>(),
+            [1, 3, 4]
+        );
+        let overview = store
+            .tracking_overview(root.path(), "cells", 1, false, 3, 10)
+            .unwrap();
+        assert_eq!((overview.len(), overview[0].root), (1, 1));
+        let resolved = store.tracking_resolve(root.path(), "cells", 10).unwrap();
+        assert_eq!((resolved.track_id, resolved.t), (9, 1));
+
+        // Trails at t=2 over the left half: tracks 3 and 4, each with a connector from 1.
+        let left = [0.0, 30.0, 0.0, 30.0, -1.0, 1.0];
+        let trails = store
+            .tracking_trails(root.path(), "cells", 2, 5, 0, left, false, 100, None)
+            .unwrap();
+        let tracks: BTreeSet<u64> = trails.segments.iter().map(|s| s.track).collect();
+        assert_eq!(tracks, [3, 4].into());
+        assert_eq!(
+            trails.segments.iter().filter(|s| s.kind == Some(1)).count(),
+            2
+        );
+        // With drift removal, frame 1's point (x=12, drift 2) moves into frame 2's position
+        // (drift 4): x = 12 - 2 + 4 = 14.
+        let drifted = store
+            .tracking_trails(root.path(), "cells", 2, 5, 0, left, true, 100, None)
+            .unwrap();
+        assert!(drifted.drift_applied);
+        let connector = drifted.segments.iter().find(|s| s.kind.is_some()).unwrap();
+        assert_eq!(connector.points[0], [1.0, 0.0, 10.0, 14.0]);
+        // Selected tracks only, wherever they are.
+        let only = store
+            .tracking_trails(root.path(), "cells", 2, 5, 0, left, false, 100, Some(&[9]))
+            .unwrap();
+        assert_eq!(only.segments.len(), 1);
+        assert_eq!(only.segments[0].points.len(), 3);
+
+        let series = store
+            .tracking_series(root.path(), "cells", &[1, 9], "signal")
+            .unwrap();
+        assert_eq!(
+            series[0].points.iter().map(|p| p.value).collect::<Vec<_>>(),
+            [Some(1.0), Some(2.0)]
+        );
+        let band = store
+            .tracking_band(root.path(), "cells", "signal", 2, left, None, 10)
+            .unwrap();
+        assert_eq!(band.tracks, 2);
+        assert_eq!(
+            band.bins.iter().map(|b| (b.t, b.count)).collect::<Vec<_>>(),
+            [(2, 2)]
+        );
+
+        // A track-level gate: tracks whose signal rises by at least 1.
+        let gate = GateDefinition {
+            all: vec![GateClause::Track {
+                track: TrackGate {
+                    column: "signal".into(),
+                    stat: crate::tracking::TrackStat::Delta,
+                    min: 1.0,
+                    max: 100.0,
+                },
+            }],
+        };
+        let data = store.dataset(root.path()).unwrap();
+        let mask =
+            FeatureStore::gate_mask(FeatureStore::table(&data, "cells").unwrap(), &gate).unwrap();
+        assert_eq!(mask, [true, true, false, false, false, false, false]);
+        // Without tracking, a track gate is refused.
+        let plain = timed_fixture();
+        let plain_data = store.dataset(plain.path()).unwrap();
+        assert!(FeatureStore::gate_mask(
+            FeatureStore::table(&plain_data, "detections").unwrap(),
+            &gate
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn categorical_marker_colours_are_the_label_palette() {
+        // Pinned; `newvolim-ui`'s `hashed_color` asserts the same values.
+        assert_eq!(hashed_color(42), [185, 162, 187, 255]);
+        assert_eq!(hashed_color(16_777_217), [110, 110, 105, 255]);
+        let root = tracking_fixture();
+        let store = FeatureStore::default();
+        let manifest = store.manifest(root.path()).unwrap();
+        let track_column = manifest.objects[0]
+            .columns
+            .iter()
+            .position(|c| c.name == "track_id");
+        let request = ObjectOverlayRequest {
+            color_by: track_column,
+            categorical: true,
+            ..overlay("cells")
+        };
+        let set = store
+            .object_markers(root.path(), &[request], [1.0; 3], 100)
+            .unwrap();
+        let [r, g, b, _] = hashed_color(9);
+        assert!(set.points.iter().any(|p| p.rgba == [r, g, b, 255]));
+    }
+
+    #[test]
+    fn trail_overlays_add_faded_track_coloured_3d_segments() {
+        let root = tracking_fixture();
+        let store = FeatureStore::default();
+        let request = ObjectOverlayRequest {
+            t: Some(2),
+            trails: Some(newvolim_protocol::TrailOverlay {
+                back: 5,
+                forward: 0,
+                drift: false,
+                width_pixels: 2.0,
+                max_tracks: 100,
+                only: None,
+            }),
+            ..overlay("cells")
+        };
+        let set = store
+            .object_markers(root.path(), &[request.clone()], [0.5, 0.5, 2.0], 100)
+            .unwrap();
+        // Track 9's two steps, and the division connectors from track 1 into 3 and 4.
+        assert_eq!(set.segments.len(), 4);
+        let [r, g, b, _] = hashed_color(9);
+        let nine: Vec<_> = set
+            .segments
+            .iter()
+            .filter(|s| s.rgba[..3] == [r, g, b])
+            .collect();
+        assert_eq!(nine.len(), 2);
+        // Level-0 voxel (x 52, y 50) at frame 1 scaled into physical ZYX.
+        assert!(nine.iter().any(|s| s.to_zyx == [0.0, 25.0, 26.0]));
+        // The older step fades more than the one reaching the shown frame.
+        let alpha = |to_x: f32| nine.iter().find(|s| s.to_zyx[2] == to_x).unwrap().rgba[3];
+        assert!(alpha(26.0) < alpha(27.0));
+        // No timepoint, no trails.
+        let timeless = ObjectOverlayRequest { t: None, ..request };
+        let set = store
+            .object_markers(root.path(), &[timeless], [0.5, 0.5, 2.0], 100)
+            .unwrap();
+        assert!(set.segments.is_empty());
+    }
+
+    #[test]
+    fn a_table_with_track_id_but_no_tracking_declaration_stays_a_plain_overlay() {
+        let root = tracking_fixture();
+        fs::remove_file(root.path().join("tracking/cells/tracking-summary.json")).unwrap();
+        let manifest = FeatureStore::default().manifest(root.path()).unwrap();
+        assert!(manifest.tracking.is_empty());
+        assert_eq!(manifest.objects.len(), 3);
     }
 
     #[test]
@@ -4115,6 +5437,7 @@ mod tests {
                 [-1.0, 3.0, -1.0, 3.0, -1.0, 1.0],
                 10,
                 true,
+                None,
                 None,
             )
             .unwrap();
@@ -4479,6 +5802,7 @@ mod tests {
                 10,
                 true,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -4588,6 +5912,9 @@ mod tests {
             color_range: None,
             size_by: None,
             radius_pixels: Some(2.5),
+            t: None,
+            categorical: false,
+            trails: None,
         }
     }
 

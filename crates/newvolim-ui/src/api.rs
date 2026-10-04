@@ -98,6 +98,10 @@ pub fn auth_login_url(origin: &str) -> String {
     format!("{origin}/v1/auth/login")
 }
 
+pub fn auth_guest_url(origin: &str) -> String {
+    format!("{origin}/v1/auth/guest")
+}
+
 pub fn auth_logout_url(origin: &str) -> String {
     format!("{origin}/v1/auth/logout")
 }
@@ -383,6 +387,12 @@ pub struct DatasetList {
 pub struct DatasetListEntry {
     pub name: String,
     pub path: Vec<String>,
+    /// For an overlay dataset: the image dataset it overlays.
+    #[serde(default, rename = "overlayOf")]
+    pub overlay_of: Option<String>,
+    /// For an image dataset: the overlay datasets that point at it.
+    #[serde(default)]
+    pub overlays: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -392,6 +402,227 @@ pub struct FeatureManifest {
     pub objects: Vec<ObjectSummary>,
     pub tables: Vec<MeasurementSummary>,
     pub segmentations: Vec<SegmentationSummary>,
+    /// Tracking results, one per detections table.
+    #[serde(default)]
+    pub tracking: Vec<TrackingSummary>,
+}
+
+/// A tracking result over one object table (`LINEAGE_PLAN.md` items 5–11).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackingSummary {
+    pub detections: String,
+    pub label: Option<String>,
+    pub track_label: Option<String>,
+    pub track_column: String,
+    pub time_column: Option<String>,
+    pub elapsed_column: Option<String>,
+    pub linker: Option<String>,
+    pub tracks: usize,
+    pub branching_tracks: usize,
+    pub has_drift: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackEdge {
+    pub track: u64,
+    pub kind: u8,
+}
+
+/// Link kind names, as the tracker encodes them.
+pub fn link_kind_name(kind: u8) -> &'static str {
+    match kind {
+        0 => "continue",
+        1 => "divide",
+        2 => "merge",
+        3 => "gap",
+        _ => "link",
+    }
+}
+
+/// Track start/end reason names, as the tracker encodes them.
+pub fn track_reason_name(reason: u8, start: bool) -> &'static str {
+    match (reason, start) {
+        (0, true) => "first frame",
+        (0, false) => "last frame",
+        (1, true) => "appeared",
+        (1, false) => "disappeared",
+        (2, _) => "frame gap",
+        (3, true) => "division",
+        (3, false) => "divides",
+        (4, true) => "merge",
+        (4, false) => "merges",
+        _ => "?",
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectionPoint {
+    pub row: usize,
+    pub id: Option<u64>,
+    pub t: u32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackDetail {
+    pub track_id: u64,
+    pub t_start: u32,
+    pub t_end: u32,
+    pub start_reason: Option<u8>,
+    pub end_reason: Option<u8>,
+    pub parents: Vec<TrackEdge>,
+    pub children: Vec<TrackEdge>,
+    pub detections: Vec<DetectionPoint>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LineageTrack {
+    pub track_id: u64,
+    pub generation: i32,
+    pub t_start: u32,
+    pub t_end: u32,
+    pub detections: usize,
+    pub parents: Vec<TrackEdge>,
+    pub children: Vec<TrackEdge>,
+    pub start_reason: Option<u8>,
+    pub end_reason: Option<u8>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LineageResponse {
+    pub root: u64,
+    pub tracks: Vec<LineageTrack>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LineageComponent {
+    pub root: u64,
+    pub tracks: usize,
+    pub branch_events: usize,
+    pub bubbles: usize,
+    pub t_start: u32,
+    pub t_end: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Resolved {
+    pub id: u64,
+    pub row: usize,
+    pub track_id: u64,
+    pub t: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrailSegment {
+    pub track: u64,
+    pub kind: Option<u8>,
+    /// `[t, z, y, x]` in level-0 voxels.
+    pub points: Vec<[f64; 4]>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrailsResponse {
+    pub t: u32,
+    pub total_tracks: usize,
+    pub drift_applied: bool,
+    pub segments: Vec<TrailSegment>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SeriesPoint {
+    pub t: u32,
+    pub elapsed: Option<f64>,
+    pub value: Option<f64>,
+    pub id: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackSeries {
+    pub track_id: u64,
+    pub points: Vec<SeriesPoint>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BandBin {
+    pub t: u32,
+    pub count: usize,
+    pub p10: f64,
+    pub p50: f64,
+    pub p90: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BandResponse {
+    pub tracks: usize,
+    pub bins: Vec<BandBin>,
+    pub lines: Vec<TrackSeries>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlateSummary {
+    pub name: String,
+    pub path: Vec<String>,
+    pub rows: Vec<String>,
+    pub columns: Vec<String>,
+    pub wells: Vec<PlateWell>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlateWell {
+    pub row: String,
+    pub column: String,
+    pub fields: Vec<PlateField>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlateField {
+    pub path: String,
+    pub dataset: Option<String>,
+    pub overlays: Vec<PlateOverlay>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlateOverlay {
+    pub dataset: String,
+    pub tracks: Option<u64>,
+    pub detections: Option<u64>,
+}
+
+/// The colour the server gives label id `id` when the label has no colour table — and, for a
+/// categorical column, the colour of that value — so a marker coloured by `track_id` and a
+/// `labels/<layer>-tracks` pixel of the same track agree exactly. Must stay identical to
+/// `hashed_color` in `newvolim-server`'s feature store.
+pub fn hashed_color(id: u64) -> [u8; 3] {
+    let mut x = id.wrapping_mul(0x9E3779B97F4A7C15);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58476D1CE4E5B9);
+    x ^= x >> 27;
+    [
+        (80 + (x & 127)) as u8,
+        (80 + ((x >> 8) & 127)) as u8,
+        (80 + ((x >> 16) & 127)) as u8,
+    ]
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -423,6 +654,9 @@ pub struct LabelSummary {
     pub shape_xyz: [u32; 3],
     pub levels: Vec<[u32; 3]>,
     pub has_color_table: bool,
+    /// Extent of the label's `t` axis; 1 when it has none.
+    #[serde(default = "one_timepoint")]
+    pub timepoints: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -433,6 +667,12 @@ pub struct ObjectSummary {
     pub has_z: bool,
     pub columns: Vec<ObjectColumn>,
     pub identity_column: Option<String>,
+    /// Column whose value is each row's timepoint, when the table is timed.
+    #[serde(default)]
+    pub time_column: Option<String>,
+    /// One past the largest timepoint, when the table is timed.
+    #[serde(default)]
+    pub timepoints: Option<u32>,
 }
 
 /// The numeric column that holds each object's voxel count, if the table has a conventional one
@@ -532,8 +772,35 @@ pub struct GateDefinition {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum GateClause {
-    Range { range: RangeGate },
-    Polygon { polygon: PolygonGate },
+    Range {
+        range: RangeGate,
+    },
+    Polygon {
+        polygon: PolygonGate,
+    },
+    /// Rows of one timepoint: the "current frame" scope.
+    Frame {
+        frame: FrameGate,
+    },
+    /// Rows whose whole track passes: a statistic of a column over each track.
+    Track {
+        track: TrackGate,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TrackGate {
+    #[serde(default)]
+    pub column: String,
+    /// `mean`, `min`, `max`, `first`, `last`, `delta` or `length`.
+    pub stat: String,
+    pub min: f64,
+    pub max: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct FrameGate {
+    pub t: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -684,6 +951,7 @@ pub fn label_tile_url(
     selected: Option<u64>,
     opacity: f64,
     z: u32,
+    t: u32,
     measurement: Option<(&str, usize, [f64; 2])>,
     review: Option<(
         &str,
@@ -715,6 +983,7 @@ pub fn label_tile_url(
         selected,
         opacity: opacity as f32,
         z,
+        t,
         table,
         column,
         min,
@@ -732,9 +1001,17 @@ pub fn label_tile_url(
         encode_path(label)
     )
 }
-pub fn label_value_url(origin: &str, dataset: &str, label: &str, x: u32, y: u32, z: u32) -> String {
+pub fn label_value_url(
+    origin: &str,
+    dataset: &str,
+    label: &str,
+    x: u32,
+    y: u32,
+    z: u32,
+    t: u32,
+) -> String {
     format!(
-        "{origin}/v1/datasets/{}/labels/{}/value?x={x}&y={y}&z={z}",
+        "{origin}/v1/datasets/{}/labels/{}/value?x={x}&y={y}&z={z}&t={t}",
         encode_path(dataset),
         encode_path(label)
     )
@@ -746,6 +1023,7 @@ pub fn objects_url(
     b: [f64; 6],
     toggled_only: bool,
     gate: Option<&GateDefinition>,
+    t: Option<u32>,
 ) -> String {
     let query = serde_urlencoded::to_string(ObjectsQuery {
         x0: b[0],
@@ -757,6 +1035,7 @@ pub fn objects_url(
         max: newvolim_protocol::DEFAULT_OBJECT_LIMIT,
         toggled_only,
         gate: gate.and_then(|gate| serde_json::to_string(gate).ok()),
+        t,
     })
     .expect("object query contains only serializable scalar values");
     format!(
@@ -1785,5 +2064,197 @@ mod tests {
         normalize_profile_channels(&mut channels);
         assert_eq!(channels[0].values, vec![0.0, 0.5, 1.0]);
         assert_eq!(channels[1].values, vec![0.25, 0.5, 1.0]);
+    }
+}
+
+fn tracking_base(origin: &str, dataset: &str, objects: &str) -> String {
+    format!(
+        "{origin}/v1/datasets/{}/tracking/{}",
+        encode_path(dataset),
+        encode_path(objects)
+    )
+}
+
+pub fn tracking_track_url(origin: &str, dataset: &str, objects: &str, track: u64) -> String {
+    format!("{}/tracks/{track}", tracking_base(origin, dataset, objects))
+}
+
+pub fn tracking_lineage_url(
+    origin: &str,
+    dataset: &str,
+    objects: &str,
+    track: u64,
+    up: Option<u32>,
+    down: Option<u32>,
+) -> String {
+    let mut query = Vec::new();
+    if let Some(up) = up {
+        query.push(format!("up={up}"));
+    }
+    if let Some(down) = down {
+        query.push(format!("down={down}"));
+    }
+    format!(
+        "{}/lineage/{track}?{}",
+        tracking_base(origin, dataset, objects),
+        query.join("&")
+    )
+}
+
+pub fn tracking_overview_url(
+    origin: &str,
+    dataset: &str,
+    objects: &str,
+    min_branches: usize,
+    bubbles: bool,
+    bubble_frames: u32,
+) -> String {
+    format!(
+        "{}/overview?minBranches={min_branches}&bubbles={bubbles}&bubbleFrames={bubble_frames}&limit=500",
+        tracking_base(origin, dataset, objects)
+    )
+}
+
+pub fn tracking_resolve_url(origin: &str, dataset: &str, objects: &str, id: u64) -> String {
+    format!("{}/resolve/{id}", tracking_base(origin, dataset, objects))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn tracking_trails_url(
+    origin: &str,
+    dataset: &str,
+    objects: &str,
+    t: u32,
+    back: u32,
+    forward: u32,
+    bounds: [f64; 6],
+    drift: bool,
+    tracks: Option<&[u64]>,
+) -> String {
+    let mut url = format!(
+        "{}/trails?t={t}&back={back}&forward={forward}&x0={}&x1={}&y0={}&y1={}&z0={}&z1={}&drift={drift}&max=2000",
+        tracking_base(origin, dataset, objects),
+        bounds[0],
+        bounds[1],
+        bounds[2],
+        bounds[3],
+        bounds[4],
+        bounds[5]
+    );
+    if let Some(tracks) = tracks {
+        url.push_str("&tracks=");
+        url.push_str(
+            &tracks
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    url
+}
+
+pub fn tracking_series_url(
+    origin: &str,
+    dataset: &str,
+    objects: &str,
+    tracks: &[u64],
+    column: &str,
+) -> String {
+    let query = serde_urlencoded::to_string([
+        (
+            "tracks",
+            tracks
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
+        ("column", column.to_owned()),
+    ])
+    .expect("series query serializes");
+    format!("{}/series?{query}", tracking_base(origin, dataset, objects))
+}
+
+pub fn tracking_band_url(
+    origin: &str,
+    dataset: &str,
+    objects: &str,
+    column: &str,
+    t: u32,
+    bounds: [f64; 6],
+    gate: Option<&GateDefinition>,
+) -> String {
+    let mut pairs = vec![
+        ("column".to_owned(), column.to_owned()),
+        ("t".to_owned(), t.to_string()),
+        ("x0".to_owned(), bounds[0].to_string()),
+        ("x1".to_owned(), bounds[1].to_string()),
+        ("y0".to_owned(), bounds[2].to_string()),
+        ("y1".to_owned(), bounds[3].to_string()),
+        ("z0".to_owned(), bounds[4].to_string()),
+        ("z1".to_owned(), bounds[5].to_string()),
+        ("lines".to_owned(), "60".to_owned()),
+    ];
+    if let Some(gate) = gate.and_then(|gate| serde_json::to_string(gate).ok()) {
+        pairs.push(("gate".to_owned(), gate));
+    }
+    let query = serde_urlencoded::to_string(pairs).expect("band query serializes");
+    format!("{}/band?{query}", tracking_base(origin, dataset, objects))
+}
+
+pub fn plates_url(origin: &str) -> String {
+    format!("{origin}/v1/plates")
+}
+
+#[cfg(test)]
+mod tracking_tests {
+    use super::*;
+
+    #[test]
+    fn hashed_colours_match_the_server_label_palette() {
+        // Values pinned from `newvolim-server`'s `hashed_color`; see its matching test.
+        assert_eq!(hashed_color(42), [185, 162, 187]);
+        assert_eq!(hashed_color(16_777_217), [110, 110, 105]);
+    }
+
+    #[test]
+    fn tracking_urls_encode_their_queries() {
+        let url = tracking_trails_url(
+            "o",
+            "d s",
+            "cells",
+            3,
+            5,
+            0,
+            [0.0, 1.0, 2.0, 3.0, -1.0, 1.0],
+            true,
+            Some(&[7, 9]),
+        );
+        assert!(url.starts_with("o/v1/datasets/d%20s/tracking/cells/trails?t=3&back=5"));
+        assert!(url.ends_with("&tracks=7,9"));
+        let band = tracking_band_url("o", "d", "cells", "mean x", 2, [0.0; 6], None);
+        assert!(band.contains("column=mean+x"));
+        let gate: GateClause =
+            serde_json::from_str(r#"{"track":{"column":"s","stat":"delta","min":0,"max":1}}"#)
+                .unwrap();
+        assert!(matches!(gate, GateClause::Track { .. }));
+    }
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::*;
+
+    #[test]
+    fn dataset_entries_read_the_server_overlay_fields() {
+        let entry: DatasetListEntry = serde_json::from_str(
+            r#"{"name":"o","path":["r","o"],"overlayOf":"img","overlays":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(entry.overlay_of.as_deref(), Some("img"));
+        let image: DatasetListEntry =
+            serde_json::from_str(r#"{"name":"img","path":["img"],"overlays":["o"]}"#).unwrap();
+        assert_eq!(image.overlays, ["o"]);
     }
 }
