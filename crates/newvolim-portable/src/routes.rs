@@ -6,6 +6,7 @@ use std::{
     sync::Mutex,
 };
 
+use crate::render_budget::{orthogonal_decode_message, MAX_ORTHOGONAL_VIEW_DECODE_BYTES};
 use crate::session::{
     portable_scalar_type, LocalLayerRenderRequest, LocalSession, SpatialChunkRegion,
 };
@@ -473,17 +474,13 @@ pub fn palace_annotation_primitives(
         .collect()
 }
 
-pub fn project_session_annotation_records(
+/// The fitted camera for the session's level-zero geometry and the level-zero XYZ spacing it
+/// was fitted with. It depends on dataset metadata only — not on which layers are visible — so
+/// overlays keep their placement when the image is hidden.
+fn fitted_session_basis(
     session: &LocalSession,
-    _root: &Path,
-    size: FrameSize,
     controls: CameraControls,
-) -> Result<Vec<newvolim_render::PortableAnnotationPrimitive>, String> {
-    let overlays = session
-        .annotations()
-        .iter()
-        .map(|annotation| annotation_overlay(annotation, ANNOTATION_PICK_STYLE))
-        .collect::<Vec<_>>();
+) -> Result<(palace_frame::CameraRayBasis, [f32; 3]), String> {
     let shape = session
         .summary()
         .voxel_shape_xyz
@@ -504,6 +501,94 @@ pub fn project_session_annotation_records(
         controls,
     )
     .map_err(|error| error.to_string())?;
+    Ok((basis, spacing))
+}
+
+/// The camera that 3D detection markers are projected with: the same level-zero fit as
+/// annotations, so markers and annotations agree on every route.
+pub fn session_marker_camera(
+    session: &LocalSession,
+    controls: CameraControls,
+) -> Result<newvolim_residency::points::ProjectionCamera, String> {
+    let (basis, _) = fitted_session_basis(session, controls)?;
+    Ok(newvolim_residency::points::ProjectionCamera {
+        origin: basis.origin,
+        forward: basis.forward,
+        right: basis.right,
+        up: basis.up,
+        focal_scale: basis.focal_scale,
+    })
+}
+
+/// The 3D frame when no image layer is visible: background colour, no first-opacity hit, the
+/// requested size. Annotations and detection markers are composited over it like over a volume.
+pub fn empty_scene_frame(
+    request: NativePortableDrawRequest,
+) -> Result<palace_core::gpu::PortableFrameAttachments, String> {
+    let size = desktop_frame_size(request.width, request.height, 1)?;
+    let (rgba, depth) = newvolim_residency::points::empty_frame(size.width, size.height);
+    palace_core::gpu::PortableFrameAttachments::new(size.width, size.height, rgba, depth)
+        .ok_or_else(|| "empty frame attachments are invalid".to_owned())
+}
+
+/// The browser plan with no image layer visible: the fitted level-zero camera and scene box and
+/// no layers. A client draws an empty frame from it and composites overlays as usual.
+fn hidden_scene_plan(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+) -> Result<newvolim_residency::ScenePlan, String> {
+    let size = desktop_frame_size(request.width, request.height, 1)?;
+    let controls = CameraControls {
+        focus_xyz: request.focus_xyz,
+        orientation: request.orientation,
+        orbit_delta: [request.orbit_x, request.orbit_y],
+        zoom: request.zoom,
+    }
+    .validate()
+    .map_err(|error| error.to_string())?;
+    let (basis, _) = fitted_session_basis(session, controls)?;
+    let shape = session
+        .summary()
+        .voxel_shape_xyz
+        .ok_or("scene plan needs level-zero XYZ shape")?;
+    let transform = session
+        .portable_level_transform(0)
+        .map_err(|error| error.to_string())?;
+    let dimensions = shape.map(|value| u32::try_from(value).unwrap_or(u32::MAX));
+    let (minimum, maximum) = layer_world_box(transform, [0; 3], dimensions);
+    Ok(newvolim_residency::ScenePlan {
+        width: size.width,
+        height: size.height,
+        camera: newvolim_residency::RayCamera {
+            origin_zyx: basis.origin,
+            forward_zyx: basis.forward,
+            right_zyx: basis.right,
+            up_zyx: basis.up,
+            focal_scale: basis.focal_scale,
+            translation_xyz: transform.translation,
+            minimum,
+            maximum,
+        },
+        levels: Vec::new(),
+        level_counts: Vec::new(),
+        step: 1.0,
+        opacity_reference: 1.0,
+        layers: Vec::new(),
+    })
+}
+
+pub fn project_session_annotation_records(
+    session: &LocalSession,
+    _root: &Path,
+    size: FrameSize,
+    controls: CameraControls,
+) -> Result<Vec<newvolim_render::PortableAnnotationPrimitive>, String> {
+    let overlays = session
+        .annotations()
+        .iter()
+        .map(|annotation| annotation_overlay(annotation, ANNOTATION_PICK_STYLE))
+        .collect::<Vec<_>>();
+    let (basis, spacing) = fitted_session_basis(session, controls)?;
     let projector = FittedAnnotationProjector {
         session,
         basis,
@@ -1516,6 +1601,11 @@ fn scene_route_frame_inner(
     request: NativePortableDrawRequest,
     include_pick_rays: bool,
 ) -> Result<RouteFrame, String> {
+    // Chunks larger than a GPU page at every level defeat every route below; say so at once
+    // instead of failing through each of them.
+    if let Some(reason) = session.three_d_unrenderable() {
+        return Err(reason);
+    }
     let demand_error = match demand_driven_scene_camera_draw_with_rays(session, request) {
         Ok((attachments, rays)) => {
             let rays = if include_pick_rays {
@@ -1770,6 +1860,50 @@ pub fn composite_palace_scene_annotations(
     input.composite_cpu().ok_or_else(|| {
         "portable annotation composite oracle rejected its admitted input".to_owned()
     })
+}
+
+/// Composite the 3D overlays over a finished frame of any route: detection markers splatted
+/// with depth against the frame's first-opacity attachment, then (when `annotations`, i.e. the
+/// route did not draw them itself) the session's annotations, occluded by the volume and by the
+/// markers alike. The returned first-opacity attachment is the volume's own, so picking still
+/// tests against the surface the raymarch produced.
+pub fn composite_scene_overlays(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    mut frame: palace_core::gpu::PortableFrameAttachments,
+    markers: &[newvolim_residency::points::MarkerPoint],
+    annotations: bool,
+) -> Result<palace_core::gpu::PortableFrameAttachments, String> {
+    if markers.is_empty() {
+        return if annotations {
+            composite_palace_scene_annotations(session, request, frame)
+        } else {
+            Ok(frame)
+        };
+    }
+    let controls = CameraControls {
+        focus_xyz: request.focus_xyz,
+        orientation: request.orientation,
+        orbit_delta: [request.orbit_x, request.orbit_y],
+        zoom: request.zoom,
+    }
+    .validate()
+    .map_err(|error| error.to_string())?;
+    let camera = session_marker_camera(session, controls)?;
+    let volume_depth = frame.first_opacity_distance.clone();
+    newvolim_residency::points::splat_markers(
+        &mut frame.rgba,
+        &mut frame.first_opacity_distance,
+        frame.width,
+        frame.height,
+        &camera,
+        markers,
+    )?;
+    if annotations {
+        frame = composite_palace_scene_annotations(session, request, frame)?;
+    }
+    frame.first_opacity_distance = volume_depth;
+    Ok(frame)
 }
 
 /// Acquire a local adapter and composite, returning `None` for every host-capability or recording
@@ -2945,6 +3079,69 @@ pub fn portable_xy_tile_png(
     Ok((palace_png::encode_rgba(&frame), extent))
 }
 
+/// A bounded XY crop composed directly from source chunks for model inference. Bounds use
+/// level-zero voxel coordinates and the output is capped while retaining the crop aspect ratio.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortableXyCrop {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub level: u32,
+    pub origin_xy: [f64; 2],
+    pub extent_xy: [f64; 2],
+    pub voxel_shape_xyz: [u32; 3],
+    pub z: u32,
+}
+
+pub fn portable_xy_crop_rgba(
+    session: &LocalSession,
+    z: u32,
+    bounds: [f64; 4],
+    maximum_side: u32,
+) -> Result<PortableXyCrop, String> {
+    let limits = LayerRenderLimits::new(4, 4);
+    let base = session
+        .local_layer_render_requests(limits)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "no image layer to crop".to_owned())?;
+    let shape0: [u64; 3] = std::array::from_fn(|axis| base.source.spatial_shape(axis));
+    let voxel_shape_xyz = shape0.map(|extent| u32::try_from(extent).unwrap_or(u32::MAX));
+    let x0 = bounds[0].min(bounds[2]).clamp(0.0, shape0[0] as f64);
+    let y0 = bounds[1].min(bounds[3]).clamp(0.0, shape0[1] as f64);
+    let x1 = bounds[0].max(bounds[2]).clamp(0.0, shape0[0] as f64);
+    let y1 = bounds[1].max(bounds[3]).clamp(0.0, shape0[1] as f64);
+    let extent_xy = [(x1 - x0).max(1.0), (y1 - y0).max(1.0)];
+    let output_scale = (maximum_side.max(1) as f64 / extent_xy[0].max(extent_xy[1])).min(1.0);
+    let pane_size = [
+        (extent_xy[0] * output_scale).round().max(1.0) as u32,
+        (extent_xy[1] * output_scale).round().max(1.0) as u32,
+    ];
+    let fit = (pane_size[0] as f64 / shape0[0].max(1) as f64)
+        .min(pane_size[1] as f64 / shape0[1].max(1) as f64);
+    let zoom = (pane_size[0] as f64 / extent_xy[0] / fit).max(0.01);
+    let focus = [(x0 + x1) * 0.5, (y0 + y1) * 0.5, z as f64];
+    let crosshair = [
+        focus[0].round() as u32,
+        focus[1].round() as u32,
+        z.min(voxel_shape_xyz[2].saturating_sub(1)),
+    ];
+    let ((width, height, rgba), level) = portable_orthogonal_view_plane(
+        session, &base, shape0, crosshair, focus, pane_size, zoom, 0,
+    )?;
+    Ok(PortableXyCrop {
+        width,
+        height,
+        rgba,
+        level,
+        origin_xy: [x0, y0],
+        extent_xy,
+        voxel_shape_xyz,
+        z: crosshair[2],
+    })
+}
+
 /// Render one screen-sized orthogonal viewport. Pyramid selection is based on physical output
 /// pixels, while only chunks intersecting the visible rectangle and cut plane are decoded.
 fn portable_orthogonal_view_plane(
@@ -2957,6 +3154,134 @@ fn portable_orthogonal_view_plane(
     zoom: f64,
     plane_index: usize,
 ) -> Result<((u32, u32, Vec<u8>), u32), String> {
+    let plan = plan_orthogonal_views_within_budget(
+        session,
+        base,
+        shape0,
+        crosshair_xyz,
+        focus_xyz,
+        pane_size,
+        &[(plane_index, zoom)],
+    )?
+    .remove(0);
+    render_orthogonal_view_plane(session, &plan)
+}
+
+/// Plan each `(plane, zoom)` at its screen-resolution level; then, while the planes together
+/// would decode more than the per-view budget, step the most expensive plane that still has a
+/// coarser level one level coarser. A view a little below screen resolution beats a refused
+/// one — this is what lets a store whose fine levels have huge shards but whose coarse levels
+/// do not (a pyramid added in place) show its fitted views. Only a view still over budget at
+/// the coarsest levels is refused, with the budget's message.
+fn plan_orthogonal_views_within_budget(
+    session: &LocalSession,
+    base: &LocalLayerRenderRequest,
+    shape0: [u64; 3],
+    crosshair_xyz: [u32; 3],
+    focus_xyz: [f64; 3],
+    pane_size: [u32; 2],
+    planes: &[(usize, f64)],
+) -> Result<Vec<OrthogonalPlanePlan>, String> {
+    let plan = |(plane_index, zoom): (usize, f64), coarsen: u32| {
+        plan_orthogonal_view_plane_coarsened(
+            session,
+            base,
+            shape0,
+            crosshair_xyz,
+            focus_xyz,
+            pane_size,
+            zoom,
+            plane_index,
+            coarsen,
+        )
+    };
+    let mut coarsen = vec![0_u32; planes.len()];
+    let mut plans = planes
+        .iter()
+        .map(|&plane| plan(plane, 0))
+        .collect::<Result<Vec<_>, _>>()?;
+    loop {
+        let refusal = match check_orthogonal_view_decode(session, &plans) {
+            Ok(()) => return Ok(plans),
+            Err(refusal) => refusal,
+        };
+        let Some(index) = (0..plans.len())
+            .filter(|&index| plans[index].level < plans[index].coarsest_level)
+            .max_by_key(|&index| plans[index].decode_voxels())
+        else {
+            return Err(refusal);
+        };
+        coarsen[index] += 1;
+        plans[index] = plan(planes[index], coarsen[index])?;
+    }
+}
+
+/// One orthogonal viewport's level and the chunks it crosses: everything decided before any
+/// chunk is decoded, so a view's total decode can be judged first.
+struct OrthogonalPlanePlan {
+    level: u32,
+    request: LocalLayerRenderRequest,
+    shape0: [u64; 3],
+    shape: [u64; 3],
+    chunk_shape: [u64; 3],
+    chunk_counts: [u64; 3],
+    chunk_indices: Vec<u32>,
+    axes: (usize, usize, usize),
+    cut: u64,
+    scale: f64,
+    focus_xyz: [f64; 3],
+    pane_size: [u32; 2],
+    /// The layer's coarsest level, so a caller knows whether it can coarsen further.
+    coarsest_level: u32,
+}
+
+impl OrthogonalPlanePlan {
+    /// Voxels this plane decodes per channel: its chunks, each clipped to the level.
+    fn decode_voxels(&self) -> u64 {
+        let chunk: u64 = (0..3)
+            .map(|axis| self.chunk_shape[axis].min(self.shape[axis]).max(1))
+            .product();
+        chunk.saturating_mul(self.chunk_indices.len() as u64)
+    }
+}
+
+fn plan_orthogonal_view_plane(
+    session: &LocalSession,
+    base: &LocalLayerRenderRequest,
+    shape0: [u64; 3],
+    crosshair_xyz: [u32; 3],
+    focus_xyz: [f64; 3],
+    pane_size: [u32; 2],
+    zoom: f64,
+    plane_index: usize,
+) -> Result<OrthogonalPlanePlan, String> {
+    plan_orthogonal_view_plane_coarsened(
+        session,
+        base,
+        shape0,
+        crosshair_xyz,
+        focus_xyz,
+        pane_size,
+        zoom,
+        plane_index,
+        0,
+    )
+}
+
+/// [`plan_orthogonal_view_plane`] at `coarsen` levels coarser than the screen asks for
+/// (clamped to the coarsest level).
+#[allow(clippy::too_many_arguments)]
+fn plan_orthogonal_view_plane_coarsened(
+    session: &LocalSession,
+    base: &LocalLayerRenderRequest,
+    shape0: [u64; 3],
+    crosshair_xyz: [u32; 3],
+    focus_xyz: [f64; 3],
+    pane_size: [u32; 2],
+    zoom: f64,
+    plane_index: usize,
+    coarsen: u32,
+) -> Result<OrthogonalPlanePlan, String> {
     let limits = LayerRenderLimits::new(4, 4);
     let (horizontal_axis, vertical_axis, cut_axis) = match plane_index {
         0 => (0, 1, 2),
@@ -2975,7 +3300,8 @@ fn portable_orthogonal_view_plane(
         shape[horizontal_axis] as f64 >= shape0[horizontal_axis] as f64 * scale
             && shape[vertical_axis] as f64 >= shape0[vertical_axis] as f64 * scale
     };
-    let mut chosen = None;
+    let mut candidates = Vec::new();
+    let mut screen_level = 0;
     for level in 0.. {
         let Ok(requests) = session.local_layer_render_requests_at_level(limits, level) else {
             break;
@@ -2986,12 +3312,22 @@ fn portable_orthogonal_view_plane(
         else {
             break;
         };
-        let shape = std::array::from_fn(|axis| request.source.spatial_shape(axis));
-        if chosen.is_none() || meets_screen(shape) {
-            chosen = Some((level, request, shape));
+        let shape: [u64; 3] = std::array::from_fn(|axis| request.source.spatial_shape(axis));
+        if meets_screen(shape) {
+            screen_level = candidates.len();
         }
+        candidates.push((level, request, shape));
     }
-    let (level, request, shape) = chosen.ok_or_else(|| "no pyramid level to slice".to_owned())?;
+    let coarsest_level = candidates
+        .len()
+        .checked_sub(1)
+        .ok_or_else(|| "no pyramid level to slice".to_owned())?;
+    let (level, request, shape) = candidates.swap_remove(
+        screen_level
+            .saturating_add(coarsen as usize)
+            .min(coarsest_level),
+    );
+    let coarsest_level = coarsest_level as u32;
     let chunk_shape: [u64; 3] =
         std::array::from_fn(|axis| request.source.spatial_chunk_shape(axis).max(1));
     let chunk_counts: [u64; 3] =
@@ -3033,6 +3369,93 @@ fn portable_orthogonal_view_plane(
             }
         }
     }
+    Ok(OrthogonalPlanePlan {
+        level,
+        request,
+        shape0,
+        shape,
+        chunk_shape,
+        chunk_counts,
+        chunk_indices,
+        axes: (horizontal_axis, vertical_axis, cut_axis),
+        cut,
+        scale,
+        focus_xyz,
+        pane_size,
+        coarsest_level,
+    })
+}
+
+/// Refuse a view whose planes together would decode more than
+/// [`MAX_ORTHOGONAL_VIEW_DECODE_BYTES`]: distinct chunks (planes share some) × channels × the
+/// chunk's stored bytes. Cheap — shapes only — and run before any chunk is read, so a store
+/// with huge shards and no pyramid is reported instead of decoded for minutes.
+fn check_orthogonal_view_decode(
+    session: &LocalSession,
+    plans: &[OrthogonalPlanePlan],
+) -> Result<(), String> {
+    let Some(first) = plans.first() else {
+        return Ok(());
+    };
+    let width = crate::session::portable_dtype_width(&first.request.source.dtype)
+        .map_err(|error| error.to_string())? as u64;
+    let mut distinct = std::collections::HashSet::new();
+    let mut decode_bytes = 0_u64;
+    let mut largest_chunk = [0_u64; 3];
+    for plan in plans {
+        let channels = plan.request.layer.channels.len().max(1) as u64;
+        let chunk: [u64; 3] =
+            std::array::from_fn(|axis| plan.chunk_shape[axis].min(plan.shape[axis]).max(1));
+        if chunk.iter().product::<u64>() > largest_chunk.iter().product::<u64>() {
+            largest_chunk = chunk;
+        }
+        for &index in &plan.chunk_indices {
+            if distinct.insert((plan.request.layer.layer_id, plan.level, index)) {
+                decode_bytes = decode_bytes
+                    .saturating_add(chunk.iter().product::<u64>().saturating_mul(width) * channels);
+            }
+        }
+    }
+    if decode_bytes <= MAX_ORTHOGONAL_VIEW_DECODE_BYTES {
+        return Ok(());
+    }
+    let (levels, budget) = session
+        .layer_storage(first.request.layer.layer_id)
+        .map_err(|error| error.to_string())?;
+    Err(orthogonal_decode_message(
+        &budget,
+        &levels,
+        distinct.len() as u64,
+        [largest_chunk[2], largest_chunk[1], largest_chunk[0]],
+        largest_chunk.iter().product::<u64>() * width,
+        decode_bytes,
+    ))
+}
+
+fn render_orthogonal_view_plane(
+    session: &LocalSession,
+    plan: &OrthogonalPlanePlan,
+) -> Result<((u32, u32, Vec<u8>), u32), String> {
+    let limits = LayerRenderLimits::new(4, 4);
+    let OrthogonalPlanePlan {
+        level,
+        ref request,
+        shape0,
+        shape,
+        chunk_shape,
+        chunk_counts,
+        ref chunk_indices,
+        axes: (horizontal_axis, vertical_axis, _),
+        cut,
+        scale,
+        focus_xyz,
+        pane_size: [width, height],
+        coarsest_level: _,
+    } = *plan;
+    let source_at = |axis: usize, pixel: f64, extent: u32| {
+        let level_zero = focus_xyz[axis] + (pixel + 0.5 - extent as f64 * 0.5) / scale;
+        (level_zero * shape[axis] as f64 / shape0[axis].max(1) as f64).floor() as i64
+    };
     let channel_words = request
         .layer
         .channels
@@ -3044,7 +3467,7 @@ fn portable_orthogonal_view_plane(
                     request.layer.layer_id,
                     level,
                     channel.source_index,
-                    &chunk_indices,
+                    chunk_indices,
                 )
                 .map_err(|error| error.to_string())
         })
@@ -3115,6 +3538,9 @@ pub fn portable_orthogonal_slice_pngs_for_view(
     zooms: [f64; 3],
     focus_normalized_xyz: Option<[f32; 3]>,
 ) -> Result<([Vec<u8>; 3], PortableOrthogonalViewSlices), String> {
+    if !session.has_visible_image_layer() {
+        return hidden_orthogonal_slices(session, crosshair_xyz, pane_size);
+    }
     let limits = LayerRenderLimits::new(4, 4);
     let base = session
         .local_layer_render_requests(limits)
@@ -3131,19 +3557,18 @@ pub fn portable_orthogonal_slice_pngs_for_view(
     let focus_xyz: [f64; 3] = focus_normalized_xyz
         .map(|focus| std::array::from_fn(|axis| f64::from(focus[axis]) * shape0[axis] as f64))
         .unwrap_or_else(|| crosshair_xyz.map(|value| value as f64 + 0.5));
-    let rendered = (0..3)
-        .map(|plane| {
-            portable_orthogonal_view_plane(
-                session,
-                &base,
-                shape0,
-                crosshair_xyz,
-                focus_xyz,
-                pane_size,
-                zooms[plane],
-                plane,
-            )
-        })
+    let plans = plan_orthogonal_views_within_budget(
+        session,
+        &base,
+        shape0,
+        crosshair_xyz,
+        focus_xyz,
+        pane_size,
+        &[(0, zooms[0]), (1, zooms[1]), (2, zooms[2])],
+    )?;
+    let rendered = plans
+        .iter()
+        .map(|plan| render_orthogonal_view_plane(session, plan))
         .collect::<Result<Vec<_>, _>>()?;
     let levels: [u32; 3] = std::array::from_fn(|plane| rendered[plane].1);
     let planes: [(u32, u32, Vec<u8>); 3] = std::array::from_fn(|plane| rendered[plane].0.clone());
@@ -3165,6 +3590,59 @@ pub fn portable_orthogonal_slice_pngs_for_view(
         pyramid_shapes_xyz: portable_pyramid_shapes_xyz(session)?,
     };
     Ok((pngs, slices))
+}
+
+/// The orthogonal reply with every image layer hidden: the same geometry (level-zero shape,
+/// clamped crosshair, pyramid shapes of the dataset) and transparent pane-sized slices, so the
+/// panes keep their placement and draw overlays on the background alone. Nothing is read.
+fn hidden_orthogonal_slices(
+    session: &LocalSession,
+    crosshair_xyz: Option<[u32; 3]>,
+    pane_size: [u32; 2],
+) -> Result<([Vec<u8>; 3], PortableOrthogonalViewSlices), String> {
+    let shape0 = session
+        .summary()
+        .voxel_shape_xyz
+        .ok_or("no image layer to slice")?;
+    let voxel_shape_xyz: [u32; 3] =
+        std::array::from_fn(|axis| u32::try_from(shape0[axis]).unwrap_or(u32::MAX));
+    let requested = crosshair_xyz.unwrap_or(std::array::from_fn(|axis| voxel_shape_xyz[axis] / 2));
+    let crosshair_xyz: [u32; 3] =
+        std::array::from_fn(|axis| requested[axis].min(voxel_shape_xyz[axis].saturating_sub(1)));
+    let pyramid_shapes_xyz = session
+        .layer_channels()
+        .first()
+        .and_then(|layer| {
+            session
+                .layer_storage(newvolim_scene::LayerId(layer.layer_id))
+                .ok()
+        })
+        .map(|(levels, _)| {
+            levels
+                .iter()
+                .map(|level| {
+                    level
+                        .shape_xyz
+                        .map(|value| u32::try_from(value).unwrap_or(u32::MAX))
+                })
+                .collect()
+        })
+        .unwrap_or_else(|| vec![voxel_shape_xyz]);
+    let [width, height] = pane_size.map(|value| value.max(1));
+    let blank = vec![0_u8; width as usize * height as usize * 4];
+    let frame = palace_png::RgbaFrame::new(width, height, blank.clone())
+        .map_err(|error| error.to_string())?;
+    let png = palace_png::encode_rgba(&frame);
+    Ok((
+        [png.clone(), png.clone(), png],
+        PortableOrthogonalViewSlices {
+            planes: std::array::from_fn(|_| (width, height, blank.clone())),
+            levels: [0; 3],
+            voxel_shape_xyz,
+            crosshair_xyz,
+            pyramid_shapes_xyz,
+        },
+    ))
 }
 
 /// [`full_level_scene_inputs`] at the camera's levels, stepped coarser until every layer's whole
@@ -3248,6 +3726,12 @@ fn demand_scene_plan_inner(
     ),
     String,
 > {
+    if let Some(reason) = session.three_d_unrenderable() {
+        return Err(reason);
+    }
+    if !session.has_visible_image_layer() {
+        return hidden_scene_plan(session, request).map(|plan| (plan, Vec::new()));
+    }
     let size = desktop_frame_size(request.width, request.height, 1)?;
     let controls = CameraControls {
         focus_xyz: request.focus_xyz,
@@ -3406,7 +3890,22 @@ pub fn demand_scene_levels(
     requests
         .iter()
         .map(|request| {
-            demand_scene_layer_level(session, request.layer.layer_id, reference, size, controls)
+            let level = demand_scene_layer_level(
+                session,
+                request.layer.layer_id,
+                reference,
+                size,
+                controls,
+            )?;
+            // Never sample a level whose chunks exceed a GPU page: no 3D route can place them.
+            // A store whose fine levels have huge shards but whose added coarse levels do not
+            // (an in-place pyramid build) then renders zoomed-in from its finest usable level.
+            let finest = session
+                .layer_storage_budget(request.layer.layer_id)
+                .ok()
+                .and_then(|budget| budget.finest_3d_level)
+                .unwrap_or(0);
+            Ok(level.max(finest))
         })
         .collect()
 }
@@ -4157,6 +4656,37 @@ mod tests {
             clone.page_cache_stats().0,
             2,
             "an earlier clone keeps its own dataset cache"
+        );
+    }
+
+    #[test]
+    fn viewer_warmed_xy_chunks_feed_the_same_sam_crop_without_source_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = chunked_two_level_store(dir.path(), [(64, 64, 1), (32, 32, 1)], [1, 1, 32, 32]);
+        let mut session = LocalSession::default();
+        session.open_local_omezarr(&root).unwrap();
+        session.prepare_default_portable_image_layer().unwrap();
+        let cache = session.dataset_pixels().cache();
+
+        let (_, extent) = portable_xy_tile_png(&session, 0, 0, 0, 64, &[]).unwrap();
+        assert_eq!(extent, [64, 64]);
+        let warmed = cache.stats();
+        assert_eq!(
+            warmed.source_reads, 4,
+            "the viewer warms four source chunks"
+        );
+
+        let crop = portable_xy_crop_rgba(&session, 0, [0.0, 0.0, 64.0, 64.0], 64).unwrap();
+        let reused = cache.stats();
+        assert_eq!((crop.width, crop.height, crop.level), (64, 64, 0));
+        assert_eq!(crop.rgba.len(), 64 * 64 * 4);
+        assert_eq!(
+            reused.source_reads, warmed.source_reads,
+            "SAM composition must reuse the viewer's decoded chunks"
+        );
+        assert!(
+            reused.hits_decoded > warmed.hits_decoded,
+            "the SAM crop should register decoded cache hits"
         );
     }
 
@@ -5209,6 +5739,193 @@ mod tests {
                 .unwrap();
         }
         root
+    }
+
+    /// Metadata only, no chunk written: one level shaped like the clearmap autofluorescence store
+    /// (1030×2387×1422 uint16 in 160×640×640 shards). The guards must refuse it without reading
+    /// a chunk, so the missing chunk files are never noticed.
+    fn huge_shard_single_level_store(dir: &std::path::Path) -> std::path::PathBuf {
+        use std::sync::Arc;
+        use zarrs::{
+            array::{ArrayBuilder, DataType, FillValue},
+            filesystem::FilesystemStore,
+        };
+        let root = dir.join("huge-shards.zarr");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("zarr.json"),
+            r#"{"zarr_format":3,"node_type":"group","attributes":{"multiscales":[{"axes":[{"name":"z","type":"space"},{"name":"y","type":"space"},{"name":"x","type":"space"}],"datasets":[{"path":"0","coordinateTransformations":[{"type":"scale","scale":[1.0,1.0,1.0]}]}]}]}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(FilesystemStore::new(&root).unwrap());
+        ArrayBuilder::new(
+            vec![1030, 2387, 1422],
+            DataType::UInt16,
+            vec![160_u64, 640, 640].try_into().unwrap(),
+            FillValue::from(0_u16),
+        )
+        .build(store, "/0")
+        .unwrap()
+        .store_metadata()
+        .unwrap();
+        root
+    }
+
+    /// The real clearmap store after a pyramid was added in place: level 0 keeps its
+    /// 160×640×640 shards, levels 1–4 are unsharded 32×128×128 chunks with half-voxel
+    /// translations. The live store has since been rechunked, so this reads the kept copy of
+    /// that layout. Read-only; skipped on machines without the store.
+    #[test]
+    fn real_clearmap_store_with_added_levels_renders_from_its_coarse_levels() {
+        let root = std::path::Path::new(
+            "/husky/otherdataset/teresa-clearmap-old-sharded/osf-cztq2/autofluorescence.zarr",
+        );
+        if !root.join("4/zarr.json").is_file() {
+            eprintln!("skipped: {} is not available", root.display());
+            return;
+        }
+        let mut session = LocalSession::default();
+        session.open_local_omezarr(root).unwrap();
+        session.prepare_default_portable_image_layer().unwrap();
+        let storage = session.layer_channels()[0].storage.clone().unwrap();
+        assert_eq!(storage.levels, 5);
+        assert_eq!(storage.finest_3d_level, Some(1));
+        assert!(storage.overview_3d);
+        assert_eq!(storage.three_d_error, None);
+        assert_eq!(storage.two_d_error, None);
+        assert_eq!(session.three_d_unrenderable(), None);
+
+        // 3D: fitted and zoomed in, the demand plan never picks level 0's oversized shards.
+        for zoom in [0.25, 1.0, 4.0] {
+            let request = NativePortableDrawRequest {
+                focus_xyz: None,
+                orientation: None,
+                origin_xyz: [0; 3],
+                extent_xyz: [1; 3],
+                width: 512,
+                height: 512,
+                orbit_x: 0,
+                orbit_y: 0,
+                zoom,
+            };
+            let plan = demand_scene_plan_only(&session, request, None).unwrap();
+            assert!(
+                plan.layers[0].level >= 1,
+                "zoom {zoom}: level {}",
+                plan.layers[0].level
+            );
+        }
+
+        // 2D, fitted (zoomed out): a coarse level is chosen and the view is within budget.
+        let base = session
+            .local_layer_render_requests(LayerRenderLimits::new(4, 4))
+            .unwrap()
+            .remove(0);
+        let shape0 = [1422, 2387, 1030];
+        let centre = [711_u32, 1193, 515];
+        // An 800×600 pane asks for level 0 in XZ (level 1 is 711 voxels wide), whose 21
+        // crossed shards would decode 2.75 GB; the planner steps that plane to level 1.
+        let screen = plan_orthogonal_view_plane(
+            &session,
+            &base,
+            shape0,
+            centre,
+            centre.map(|value| value as f64 + 0.5),
+            [800, 600],
+            1.0,
+            1,
+        )
+        .unwrap();
+        assert_eq!(screen.level, 0);
+        let plans = plan_orthogonal_views_within_budget(
+            &session,
+            &base,
+            shape0,
+            centre,
+            centre.map(|value| value as f64 + 0.5),
+            [800, 600],
+            &[(0, 1.0), (1, 1.0), (2, 1.0)],
+        )
+        .unwrap();
+        let levels = plans.iter().map(|plan| plan.level).collect::<Vec<_>>();
+        assert!(levels.iter().all(|&level| level >= 1), "{levels:?}");
+        check_orthogonal_view_decode(&session, &plans).unwrap();
+        // And the fitted views render (decoding only the coarse levels' small chunks).
+        let (pngs, _) =
+            portable_orthogonal_slice_pngs_for_view(&session, None, [256, 256], [1.0; 3], None)
+                .unwrap();
+        assert!(pngs.iter().all(|png| !png.is_empty()));
+    }
+
+    #[test]
+    fn huge_shards_without_a_pyramid_are_refused_up_front_in_3d_and_2d() {
+        use crate::render_budget::{is_unrenderable, UNRENDERABLE_2D, UNRENDERABLE_3D};
+        let dir = tempfile::tempdir().unwrap();
+        let root = huge_shard_single_level_store(dir.path());
+        let mut session = LocalSession::default();
+        session.open_local_omezarr(&root).unwrap();
+        session.prepare_default_portable_image_layer().unwrap();
+
+        let storage = session.layer_channels()[0].storage.clone().unwrap();
+        assert_eq!(storage.levels, 1);
+        assert!(!storage.pyramid);
+        assert_eq!(storage.level0_chunk_zyx, [160, 640, 640]);
+        assert_eq!(storage.finest_3d_level, None);
+
+        let reason = session.three_d_unrenderable().unwrap();
+        assert!(reason.starts_with(UNRENDERABLE_3D), "{reason}");
+        let request = NativePortableDrawRequest {
+            focus_xyz: None,
+            orientation: None,
+            origin_xyz: [0; 3],
+            extent_xyz: [1; 3],
+            width: 64,
+            height: 64,
+            orbit_x: 0,
+            orbit_y: 0,
+            zoom: 1.0,
+        };
+        // Every 3D entry point refuses with the same reason, before any route is tried.
+        let display = scene_route_frame_for_display(&session, request)
+            .err()
+            .unwrap();
+        assert_eq!(display, reason);
+        let plan = demand_scene_plan_only(&session, request, None)
+            .err()
+            .unwrap();
+        assert_eq!(plan, reason);
+
+        // A fitted 2D view crosses 48 distinct shards (6.3 GB); a zoomed-in one stays under the
+        // budget. Only the plans are checked: decoding even a few such shards is slow.
+        let fitted =
+            portable_orthogonal_slice_pngs_for_view(&session, None, [256, 256], [1.0; 3], None)
+                .err()
+                .unwrap();
+        assert!(fitted.starts_with(UNRENDERABLE_2D), "{fitted}");
+        assert!(fitted.contains("48 chunks"), "{fitted}");
+        assert!(is_unrenderable(&fitted));
+        let base = session
+            .local_layer_render_requests(LayerRenderLimits::new(4, 4))
+            .unwrap()
+            .remove(0);
+        let shape0 = [1422, 2387, 1030];
+        let centre = [711, 1193, 515];
+        let zoomed = (0..3)
+            .map(|plane| {
+                plan_orthogonal_view_plane(
+                    &session,
+                    &base,
+                    shape0,
+                    centre,
+                    centre.map(|value| value as f64 + 0.5),
+                    [64, 64],
+                    16.0,
+                    plane,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert!(check_orthogonal_view_decode(&session, &zoomed).is_ok());
     }
 
     /// The browser packet's full-level planning steps coarser the same way: the camera wants
@@ -7931,5 +8648,110 @@ mod tests {
             .decode(pfm)
             .unwrap()
             .starts_with(b"Pf\n32 24\n-1.0\n"));
+    }
+
+    /// With its only image layer hidden, a session still answers every view: the browser plan
+    /// carries the camera and no layers, the 3D frame is the background with markers splatted
+    /// at the fitted camera's projection, and the 2D reply keeps the dataset geometry.
+    #[test]
+    fn hidden_image_layers_give_empty_frames_plans_and_slices_with_markers_on_top() {
+        use newvolim_residency::points::{MarkerPoint, ProjectionCamera, EMPTY_FRAME_RGBA};
+        let dir = tempfile::tempdir().unwrap();
+        let root =
+            chunked_two_level_store(dir.path(), [(32, 32, 16), (16, 16, 8)], [1, 16, 16, 16]);
+        let mut session = LocalSession::default();
+        session.open_local_omezarr(&root).unwrap();
+        session.prepare_default_portable_image_layer().unwrap();
+        let layer = newvolim_scene::LayerId(session.layer_channels()[0].layer_id);
+        assert!(session.has_visible_image_layer());
+        session.set_layer_visible(layer, false).unwrap();
+        assert!(!session.has_visible_image_layer());
+        assert!(!session.layer_channels()[0].visible);
+        assert!(session.three_d_unrenderable().is_none());
+
+        let request = NativePortableDrawRequest {
+            origin_xyz: [0; 3],
+            extent_xyz: [1; 3],
+            width: 48,
+            height: 40,
+            orbit_x: 0,
+            orbit_y: 0,
+            zoom: 1.0,
+            focus_xyz: None,
+            orientation: None,
+        };
+        let plan = demand_scene_plan_only(&session, request, None).unwrap();
+        assert!(plan.layers.is_empty() && plan.levels.is_empty());
+        assert_eq!((plan.width, plan.height), (48, 40));
+        let controls = CameraControls {
+            orbit_delta: [0, 0],
+            zoom: 1.0,
+            focus_xyz: None,
+            orientation: None,
+        }
+        .validate()
+        .unwrap();
+        let camera = session_marker_camera(&session, controls).unwrap();
+        assert_eq!(ProjectionCamera::from(&plan.camera), camera);
+
+        // The volume centre (voxel (15.5, 15.5, 7.5), unit spacing) lands mid-frame.
+        let centre = [7.5_f32, 15.5, 15.5];
+        let projected = camera.project(centre, 48, 40).unwrap();
+        assert!((projected.pixel[0] - 23.5).abs() < 1.0 && (projected.pixel[1] - 19.5).abs() < 1.0);
+        let marker = MarkerPoint {
+            position_zyx: centre,
+            radius_world: 0.0,
+            radius_pixels: 3.0,
+            rgba: [200, 10, 10, 255],
+        };
+        let frame = composite_scene_overlays(
+            &session,
+            request,
+            empty_scene_frame(request).unwrap(),
+            &[marker],
+            true,
+        )
+        .unwrap();
+        let at = |x: f32, y: f32| {
+            let index = (y.round() as usize * 48 + x.round() as usize) * 4;
+            [
+                frame.rgba[index],
+                frame.rgba[index + 1],
+                frame.rgba[index + 2],
+                frame.rgba[index + 3],
+            ]
+        };
+        assert!(at(projected.pixel[0], projected.pixel[1])[0] > 100);
+        assert_eq!(at(0.0, 0.0), EMPTY_FRAME_RGBA);
+        assert!(
+            frame
+                .first_opacity_distance
+                .iter()
+                .all(|value| *value == f32::INFINITY),
+            "markers do not become pickable volume depth"
+        );
+
+        let (pngs, slices) = portable_orthogonal_slice_pngs_for_view(
+            &session,
+            Some([40, 3, 2]),
+            [20, 10],
+            [1.0; 3],
+            None,
+        )
+        .unwrap();
+        assert_eq!(slices.voxel_shape_xyz, [32, 32, 16]);
+        assert_eq!(slices.crosshair_xyz, [31, 3, 2]);
+        assert_eq!(slices.pyramid_shapes_xyz, vec![[32, 32, 16], [16, 16, 8]]);
+        assert!(slices
+            .planes
+            .iter()
+            .all(|(w, h, rgba)| (*w, *h) == (20, 10) && rgba.iter().all(|byte| *byte == 0)));
+        assert!(pngs.iter().all(|png| png.starts_with(b"\x89PNG")));
+
+        session.set_layer_visible(layer, true).unwrap();
+        assert!(!demand_scene_plan_only(&session, request, None)
+            .unwrap()
+            .layers
+            .is_empty());
     }
 }

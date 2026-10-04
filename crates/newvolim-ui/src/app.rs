@@ -7,6 +7,7 @@
 //! newer camera or crosshair only marks the kind dirty, and the reply triggers the next
 //! request, so the page never queues more work than the renderer can drain.
 
+use std::fmt::Write as _;
 use std::rc::Rc;
 use std::{
     cell::RefCell,
@@ -62,6 +63,13 @@ pub enum ViewMode {
     Xz,
     Yz,
     Volume,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkspacePage {
+    Datasets,
+    Jobs,
+    Dataset,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -208,6 +216,13 @@ pub enum AnnotationTool {
     Polyline,
     FreehandLine,
     Profile,
+    SamPositive,
+    SamNegative,
+    SamBox,
+    SamPolygon,
+    SamBrushAdd,
+    SamBrushSubtract,
+    SamBrushErase,
 }
 
 #[derive(Clone)]
@@ -262,6 +277,13 @@ impl AnnotationTool {
             Self::Polyline => "Polyline",
             Self::FreehandLine => "Freehand line",
             Self::Profile => "Line profile",
+            Self::SamPositive => "SAM positive point",
+            Self::SamNegative => "SAM negative point",
+            Self::SamBox => "SAM box",
+            Self::SamPolygon => "SAM polygon mask",
+            Self::SamBrushAdd => "SAM mask brush add",
+            Self::SamBrushSubtract => "SAM mask brush subtract",
+            Self::SamBrushErase => "SAM mask brush erase",
         }
     }
 }
@@ -296,6 +318,17 @@ fn annotation_tool_icon(tool: AnnotationTool) -> AnyView {
                 <path d="M3 5 V15 M17 5 V15 M3 10 H17 M6 8 V12 M10 8 V12 M14 8 V12"/>
             </svg>
         }.into_any(),
+        AnnotationTool::SamPositive => view! { <span class="sam-point positive">"+"</span> }.into_any(),
+        AnnotationTool::SamNegative => view! { <span class="sam-point negative">"−"</span> }.into_any(),
+        AnnotationTool::SamBox => view! {
+            <svg class="tool-icon outline" viewBox="0 0 20 20"><rect x="3" y="4" width="14" height="12" rx="1"/></svg>
+        }.into_any(),
+        AnnotationTool::SamPolygon => view! {
+            <svg class="tool-icon" viewBox="0 0 20 20"><path d="M10 2.5 L17 7 L14.5 16 L5.5 16 L3 7 Z"/></svg>
+        }.into_any(),
+        AnnotationTool::SamBrushAdd => view! { <span class="tool-glyph">"✎+"</span> }.into_any(),
+        AnnotationTool::SamBrushSubtract => view! { <span class="tool-glyph">"✎−"</span> }.into_any(),
+        AnnotationTool::SamBrushErase => view! { <span class="tool-glyph">"⌫"</span> }.into_any(),
     }
 }
 
@@ -376,10 +409,19 @@ pub struct ObjectUiState {
     pub hollow: bool,
     pub slab: f64,
     pub color_by: Option<usize>,
+    /// Numeric column of voxel counts that sizes 3D markers as spheres (radius ∝ ∛count).
+    pub size_by: Option<usize>,
     pub filters: Vec<Option<[f64; 2]>>,
+    /// XY pane objects (the ones picking and context menus use).
     pub points: Vec<ObjectPoint>,
     pub total_in_view: usize,
     pub too_dense: bool,
+    /// `points` is a deterministic sample of `total_in_view`.
+    pub decimated: bool,
+    /// XZ and YZ pane objects, each within the slab around the crosshair's Y and X.
+    pub side_points: [Vec<ObjectPoint>; 2],
+    pub side_totals: [usize; 2],
+    pub side_decimated: [bool; 2],
     pub selected: Option<serde_json::Value>,
     pub review: Option<ReviewSummary>,
     pub display_mode: ObjectDisplayMode,
@@ -485,6 +527,18 @@ fn saved_grid_split_ratio() -> [f64; 2] {
     })
 }
 
+/// A pyramid build submitted from the viewer, as its "Build pyramid" action shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PyramidJobView {
+    pub id: String,
+    pub dataset: String,
+    pub state: JobLifecycleState,
+    pub percent: Option<f64>,
+    pub message: String,
+}
+
+pub const BUILD_PYRAMID_DEFINITION: &str = "dataset.build-pyramid";
+
 /// Everything the page knows, as signals; `Copy` so every component and closure can hold it.
 #[derive(Clone, Copy)]
 pub struct Session {
@@ -494,7 +548,25 @@ pub struct Session {
     pub dataset_entries: RwSignal<Vec<DatasetListEntry>>,
     pub dataset: RwSignal<Option<String>>,
     pub open_datasets: RwSignal<Vec<String>>,
-    pub show_browser: RwSignal<bool>,
+    pub workspace_page: RwSignal<WorkspacePage>,
+    pub auth_session: RwSignal<Option<AuthSession>>,
+    pub auth_checked: RwSignal<bool>,
+    pub jobs: RwSignal<Vec<JobSummary>>,
+    pub job_definitions: RwSignal<Vec<JobDefinitionSummary>>,
+    pub job_output_roots: RwSignal<Vec<JobOutputRootSummary>>,
+    pub selected_job: RwSignal<Option<JobDetail>>,
+    pub selected_job_progress: RwSignal<Option<JobRunProgress>>,
+    pub selected_job_events: RwSignal<Vec<serde_json::Value>>,
+    pub selected_job_stdout: RwSignal<String>,
+    pub selected_job_stderr: RwSignal<String>,
+    pub job_label_preview: RwSignal<Option<JobLabelPreviewSummary>>,
+    /// The `dataset.build-pyramid` job this page submitted, followed until it ends; on success
+    /// the dataset it changed is reopened so the new levels are used.
+    pub pyramid_job: RwSignal<Option<PyramidJobView>>,
+    job_outputs_seen: StoredValue<HashSet<String>>,
+    jobs_refresh_inflight: StoredValue<bool>,
+    jobs_socket: StoredValue<Option<Rc<RefCell<Socket>>>, LocalStorage>,
+    jobs_socket_generation: StoredValue<u64>,
     pub layers: RwSignal<Vec<LayerChannelSummary>>,
     pub annotation_layers: RwSignal<Vec<AnnotationLayer>>,
     pub annotation_loading: RwSignal<bool>,
@@ -511,6 +583,19 @@ pub struct Session {
     pub feature_generation: RwSignal<u64>,
     object_query_generations: StoredValue<HashMap<String, u64>>,
     last_object_bounds: StoredValue<Option<[f64; 6]>>,
+    /// Last query bounds of the XZ and YZ panes, for reloading after a review edit.
+    last_side_object_bounds: StoredValue<[Option<[f64; 6]>; 2]>,
+    /// The 3D overlay request last sent with a volume frame, so a 2D pan does not re-render 3D.
+    last_overlay_key: StoredValue<String>,
+    /// The browser path's 3D marker set, by the URL it was fetched from.
+    object_marker_cache: StoredValue<
+        Option<(
+            String,
+            std::sync::Arc<newvolim_residency::points::MarkerSet>,
+        )>,
+    >,
+    /// 3D detection markers drawn and objects matched, for "showing N of M".
+    pub object_marker_stats: RwSignal<Option<(u64, u64)>>,
     label_hover_generation: StoredValue<u64>,
     pub annotation_roi_tables: RwSignal<Vec<RoiTableSummary>>,
     pub annotation_layer: RwSignal<Option<u64>>,
@@ -531,6 +616,26 @@ pub struct Session {
     pub annotation_point_size: RwSignal<f64>,
     pub annotation_slab: RwSignal<f64>,
     pub annotation_draft: RwSignal<Vec<[f64; 2]>>,
+    pub sam_mode: RwSignal<bool>,
+    pub sam_prompts: RwSignal<SamPromptSet>,
+    pub sam_prompt_undo: RwSignal<Vec<SamPromptSet>>,
+    pub sam_prompt_redo: RwSignal<Vec<SamPromptSet>>,
+    pub sam_mask_session: RwSignal<Option<SamMaskSessionState>>,
+    sam_mask_tiles: StoredValue<HashMap<(u32, u32), SamMaskTilePlanes>>,
+    pub sam_brush_radius: RwSignal<f64>,
+    pub sam_result_name: RwSignal<String>,
+    pub sam_accept_mode: RwSignal<SamAcceptMode>,
+    pub sam_label_id: RwSignal<u64>,
+    pub sam_preview: RwSignal<Option<SamPreviewResponse>>,
+    pub sam_candidate: RwSignal<u32>,
+    pub sam_inference: RwSignal<bool>,
+    pub sam_propagation: RwSignal<Option<SamPropagationStatus>>,
+    pub sam_propagation_preview_z: RwSignal<Option<u32>>,
+    pub sam_propagation_masks: RwSignal<Vec<(u64, u32, SamRleMask)>>,
+    pub sam_z_start: RwSignal<u32>,
+    pub sam_z_end: RwSignal<u32>,
+    pub sam_direction: RwSignal<SamPropagationDirection>,
+    sam_propagation_generation: StoredValue<u64>,
     pub line_profile: RwSignal<Option<LineProfileView>>,
     pub gate_editor: RwSignal<Option<GateEditorState>>,
     pub gate_polygon_draft: RwSignal<Vec<[f64; 2]>>,
@@ -580,6 +685,9 @@ pub struct Session {
     /// A sticky note in the status line (why the renderer fell back), cleared on the next
     /// renderer or view change.
     pub notice: RwSignal<Option<String>>,
+    /// Why no renderer can draw this dataset in 3D (its chunks exceed a GPU page at every
+    /// level), shown in the volume pane instead of a frame. No 3D request is sent while set.
+    pub volume_unrenderable: RwSignal<Option<String>>,
     pub panel_open: RwSignal<bool>,
     pub busy: RwSignal<bool>,
     socket: StoredValue<Option<Rc<RefCell<Socket>>>, LocalStorage>,
@@ -625,7 +733,23 @@ impl Session {
             dataset_entries: RwSignal::new(Vec::new()),
             dataset: RwSignal::new(None),
             open_datasets: RwSignal::new(Vec::new()),
-            show_browser: RwSignal::new(true),
+            workspace_page: RwSignal::new(WorkspacePage::Datasets),
+            auth_session: RwSignal::new(None),
+            auth_checked: RwSignal::new(false),
+            jobs: RwSignal::new(Vec::new()),
+            job_definitions: RwSignal::new(Vec::new()),
+            job_output_roots: RwSignal::new(Vec::new()),
+            selected_job: RwSignal::new(None),
+            selected_job_progress: RwSignal::new(None),
+            selected_job_events: RwSignal::new(Vec::new()),
+            selected_job_stdout: RwSignal::new(String::new()),
+            selected_job_stderr: RwSignal::new(String::new()),
+            job_label_preview: RwSignal::new(None),
+            pyramid_job: RwSignal::new(None),
+            job_outputs_seen: StoredValue::new(HashSet::new()),
+            jobs_refresh_inflight: StoredValue::new(false),
+            jobs_socket: StoredValue::new_local(None),
+            jobs_socket_generation: StoredValue::new(0),
             layers: RwSignal::new(Vec::new()),
             annotation_layers: RwSignal::new(Vec::new()),
             annotation_loading: RwSignal::new(false),
@@ -642,6 +766,10 @@ impl Session {
             feature_generation: RwSignal::new(0),
             object_query_generations: StoredValue::new(HashMap::new()),
             last_object_bounds: StoredValue::new(None),
+            last_side_object_bounds: StoredValue::new([None, None]),
+            last_overlay_key: StoredValue::new(String::new()),
+            object_marker_cache: StoredValue::new(None),
+            object_marker_stats: RwSignal::new(None),
             label_hover_generation: StoredValue::new(0),
             annotation_roi_tables: RwSignal::new(Vec::new()),
             annotation_layer: RwSignal::new(None),
@@ -662,6 +790,33 @@ impl Session {
             annotation_point_size: RwSignal::new(11.0),
             annotation_slab: RwSignal::new(8.0),
             annotation_draft: RwSignal::new(Vec::new()),
+            sam_mode: RwSignal::new(false),
+            sam_prompts: RwSignal::new(SamPromptSet {
+                revision: 0,
+                z: 0,
+                points: Vec::new(),
+                boxes: Vec::new(),
+                mask_strokes: Vec::new(),
+                mask_session: None,
+            }),
+            sam_prompt_undo: RwSignal::new(Vec::new()),
+            sam_prompt_redo: RwSignal::new(Vec::new()),
+            sam_mask_session: RwSignal::new(None),
+            sam_mask_tiles: StoredValue::new(HashMap::new()),
+            sam_brush_radius: RwSignal::new(12.0),
+            sam_result_name: RwSignal::new("sam-result".into()),
+            sam_accept_mode: RwSignal::new(SamAcceptMode::NewResult),
+            sam_label_id: RwSignal::new(1),
+            sam_preview: RwSignal::new(None),
+            sam_candidate: RwSignal::new(0),
+            sam_inference: RwSignal::new(false),
+            sam_propagation: RwSignal::new(None),
+            sam_propagation_preview_z: RwSignal::new(None),
+            sam_propagation_masks: RwSignal::new(Vec::new()),
+            sam_z_start: RwSignal::new(0),
+            sam_z_end: RwSignal::new(0),
+            sam_direction: RwSignal::new(SamPropagationDirection::Both),
+            sam_propagation_generation: StoredValue::new(0),
             line_profile: RwSignal::new(None),
             gate_editor: RwSignal::new(None),
             gate_polygon_draft: RwSignal::new(Vec::new()),
@@ -700,6 +855,7 @@ impl Session {
             status: RwSignal::new("Not connected".into()),
             error: RwSignal::new(None),
             notice: RwSignal::new(None),
+            volume_unrenderable: RwSignal::new(None),
             panel_open: RwSignal::new(true),
             busy: RwSignal::new(false),
             socket: StoredValue::new_local(None),
@@ -754,8 +910,24 @@ impl Session {
         };
         self.origin.set(origin.clone());
         self.error.set(None);
-        self.status.set(format!("Listing datasets at {origin}…"));
+        self.auth_checked.set(false);
+        self.status.set(format!("Connecting to {origin}…"));
         spawn_local(async move {
+            let auth = match get_json::<AuthSession>(&auth_session_url(&origin)).await {
+                Ok(auth) => auth,
+                Err(message) => {
+                    self.auth_checked.set(true);
+                    return self.fail(message);
+                }
+            };
+            self.auth_session.set(Some(auth.clone()));
+            self.auth_checked.set(true);
+            if auth.required && !auth.authenticated {
+                self.status.set("Login required".into());
+                return;
+            }
+            self.open_jobs_socket();
+            self.status.set(format!("Listing datasets at {origin}…"));
             match get_json::<DatasetList>(&datasets_url(&origin)).await {
                 Ok(list) => {
                     self.status
@@ -763,12 +935,50 @@ impl Session {
                     // A deep link: `?dataset=name` opens that dataset straight away.
                     let wanted =
                         query_parameter("dataset").filter(|name| list.datasets.contains(name));
+                    let wanted_page = query_parameter("page");
+                    let wanted_job = query_parameter("job");
                     self.apply_dataset_list(list);
-                    if let Some(name) = wanted {
+                    if wanted_page.as_deref() == Some("jobs") {
+                        self.show_jobs();
+                        if let Some(id) = wanted_job {
+                            self.select_job(id);
+                        }
+                    } else if let Some(name) = wanted {
                         if self.dataset.get_untracked().is_none() {
                             self.open(name);
                         }
                     }
+                }
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn login(self, username: String, password: String) {
+        let origin = self.origin.get_untracked();
+        self.error.set(None);
+        self.status.set("Signing in…".into());
+        spawn_local(async move {
+            let request = LoginRequest { username, password };
+            match post_json::<AuthSession, _>(&auth_login_url(&origin), &request).await {
+                Ok(auth) => {
+                    self.auth_session.set(Some(auth));
+                    self.connect();
+                }
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn logout(self) {
+        let origin = self.origin.get_untracked();
+        spawn_local(async move {
+            match post_json::<AuthSession, _>(&auth_logout_url(&origin), &()).await {
+                Ok(auth) => {
+                    self.auth_session.set(Some(auth));
+                    self.datasets.set(Vec::new());
+                    self.dataset_entries.set(Vec::new());
+                    self.workspace_page.set(WorkspacePage::Datasets);
                 }
                 Err(message) => self.fail(message),
             }
@@ -811,7 +1021,8 @@ impl Session {
 
     pub fn open(self, name: String) {
         if self.dataset.get_untracked().as_ref() == Some(&name) {
-            self.show_browser.set(false);
+            self.workspace_page.set(WorkspacePage::Dataset);
+            update_workspace_url(WorkspacePage::Dataset, Some(&name), None);
             return;
         }
         if !self.close() {
@@ -822,14 +1033,16 @@ impl Session {
                 datasets.push(name.clone());
             }
         });
-        self.show_browser.set(false);
+        self.workspace_page.set(WorkspacePage::Dataset);
         self.dataset.set(Some(name.clone()));
+        update_workspace_url(WorkspacePage::Dataset, Some(&name), None);
         // The first orthogonal response decides whether this dataset has a volume. Starting from
         // Grid makes a later 3D dataset predictable without speculatively rendering one now.
         self.view_mode.set(ViewMode::Grid);
         self.pane_preset.set(PanePreset::VolumeReview);
         self.previous_preset.set_value(None);
         self.error.set(None);
+        self.volume_unrenderable.set(None);
         self.status.set(format!("Opening {name}…"));
         self.refresh_layers();
         self.refresh_features();
@@ -855,6 +1068,15 @@ impl Session {
         {
             return false;
         }
+        let mask_session = self.sam_mask_session.get_untracked();
+        let mask_dataset = self.dataset.get_untracked();
+        let mask_origin = self.origin.get_untracked();
+        if let (Some(session), Some(dataset)) = (mask_session, mask_dataset) {
+            spawn_local(async move {
+                let _ = delete_request(&sam_mask_session_url(&mask_origin, &dataset, &session.id))
+                    .await;
+            });
+        }
         self.volume_preview_generation
             .update_value(|generation| *generation = generation.wrapping_add(1));
         self.volume_preview.set_value(false);
@@ -863,6 +1085,7 @@ impl Session {
         }
         self.socket.set_value(None);
         self.dataset.set(None);
+        self.job_label_preview.set(None);
         self.layers.set(Vec::new());
         self.select_annotation_layer(None);
         self.annotation_styles.set_value(HashMap::new());
@@ -876,6 +1099,10 @@ impl Session {
         self.object_drawn_counts.set(HashMap::new());
         self.object_query_generations.set_value(HashMap::new());
         self.last_object_bounds.set_value(None);
+        self.last_side_object_bounds.set_value([None, None]);
+        self.last_overlay_key.set_value(String::new());
+        self.object_marker_cache.set_value(None);
+        self.object_marker_stats.set(None);
         self.measurement_tables.set(Vec::new());
         self.segmentations.set(Vec::new());
         self.segmentation_trash.set(Vec::new());
@@ -884,6 +1111,30 @@ impl Session {
         self.selected_annotation.set(None);
         self.annotation_tool.set(AnnotationTool::Pan);
         self.annotation_draft.set(Vec::new());
+        self.sam_mode.set(false);
+        self.sam_prompts.set(SamPromptSet {
+            revision: 0,
+            z: 0,
+            points: Vec::new(),
+            boxes: Vec::new(),
+            mask_strokes: Vec::new(),
+            mask_session: None,
+        });
+        self.sam_prompt_undo.set(Vec::new());
+        self.sam_prompt_redo.set(Vec::new());
+        self.sam_mask_session.set(None);
+        self.sam_mask_tiles.set_value(HashMap::new());
+        self.sam_preview.set(None);
+        self.sam_candidate.set(0);
+        self.sam_inference.set(false);
+        self.sam_propagation.set(None);
+        self.sam_propagation_preview_z.set(None);
+        self.sam_propagation_masks.set(Vec::new());
+        self.sam_z_start.set(0);
+        self.sam_z_end.set(0);
+        self.sam_direction.set(SamPropagationDirection::Both);
+        self.sam_propagation_generation
+            .update_value(|value| *value = value.wrapping_add(1));
         self.line_profile.set(None);
         self.gate_editor.set(None);
         self.gate_polygon_draft.set(Vec::new());
@@ -925,9 +1176,1065 @@ impl Session {
             if let Some(next) = self.open_datasets.get_untracked().last().cloned() {
                 self.open(next);
             } else {
-                self.show_browser.set(true);
+                self.workspace_page.set(WorkspacePage::Datasets);
+                update_workspace_url(WorkspacePage::Datasets, None, None);
             }
         }
+    }
+
+    fn show_jobs(self) {
+        self.workspace_page.set(WorkspacePage::Jobs);
+        update_workspace_url(WorkspacePage::Jobs, None, None);
+        self.refresh_jobs();
+    }
+
+    fn refresh_jobs(self) {
+        if self.jobs_refresh_inflight.get_value() {
+            return;
+        }
+        self.jobs_refresh_inflight.set_value(true);
+        let origin = self.origin.get_untracked();
+        let selected_id = self
+            .selected_job
+            .get_untracked()
+            .map(|detail| detail.summary.id);
+        spawn_local(async move {
+            let jobs = get_json::<Vec<JobSummary>>(&jobs_url(&origin)).await;
+            let definitions =
+                get_json::<Vec<JobDefinitionSummary>>(&job_definitions_url(&origin)).await;
+            let output_roots =
+                get_json::<Vec<JobOutputRootSummary>>(&job_output_roots_url(&origin)).await;
+            let datasets = get_json::<DatasetList>(&datasets_url(&origin)).await;
+            match (jobs, definitions, output_roots, datasets) {
+                (Ok(jobs), Ok(definitions), Ok(output_roots), Ok(datasets)) => {
+                    let active_preview = self
+                        .job_label_preview
+                        .get_untracked()
+                        .map(|preview| preview.job_id);
+                    let active_preview_state = active_preview
+                        .as_ref()
+                        .and_then(|id| jobs.iter().find(|job| &job.id == id).map(|job| job.state));
+                    let newly_published = jobs
+                        .iter()
+                        .filter(|job| {
+                            job.state == JobLifecycleState::Succeeded
+                                && job.definition_id == "sam.whole-image"
+                        })
+                        .filter_map(|job| {
+                            if self.job_outputs_seen.get_value().contains(&job.id) {
+                                None
+                            } else {
+                                self.job_outputs_seen.update_value(|seen| {
+                                    seen.insert(job.id.clone());
+                                });
+                                Some(job.input_dataset.clone())
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    self.track_pyramid_job(&jobs);
+                    self.jobs.set(jobs);
+                    self.job_definitions.set(definitions);
+                    self.job_output_roots.set(output_roots);
+                    self.apply_dataset_list(datasets);
+                    if let Some(id) = active_preview {
+                        if matches!(
+                            active_preview_state,
+                            Some(
+                                JobLifecycleState::Starting
+                                    | JobLifecycleState::Running
+                                    | JobLifecycleState::Paused
+                                    | JobLifecycleState::AwaitingReview
+                            )
+                        ) {
+                            if active_preview_state == Some(JobLifecycleState::AwaitingReview) {
+                                if let Ok(preview) = get_json::<JobLabelPreviewSummary>(
+                                    &job_label_preview_url(&origin, &id),
+                                )
+                                .await
+                                {
+                                    self.job_label_preview.set(Some(preview));
+                                }
+                            }
+                            self.tile_generation
+                                .update(|value| *value = value.wrapping_add(1));
+                        } else {
+                            self.job_label_preview.set(None);
+                        }
+                    }
+                    if self.dataset.get_untracked().as_ref().is_some_and(|active| {
+                        newly_published.iter().any(|dataset| dataset == active)
+                    }) {
+                        self.refresh_features();
+                    }
+                    if let Some(id) = selected_id {
+                        self.select_job(id);
+                    }
+                }
+                (Err(message), _, _, _)
+                | (_, Err(message), _, _)
+                | (_, _, Err(message), _)
+                | (_, _, _, Err(message)) => self.fail(message),
+            }
+            self.jobs_refresh_inflight.set_value(false);
+        });
+    }
+
+    fn open_jobs_socket(self) {
+        let generation = self.jobs_socket_generation.get_value().wrapping_add(1);
+        self.jobs_socket_generation.set_value(generation);
+        if let Some(socket) = self.jobs_socket.get_value() {
+            let _ = socket.borrow().ws.close();
+        }
+        let url = jobs_socket_url(&self.origin.get_untracked());
+        let Ok(ws) = web_sys::WebSocket::new(&url) else {
+            return;
+        };
+        let socket = Rc::new(RefCell::new(Socket {
+            ws: ws.clone(),
+            open: false,
+            queued: Vec::new(),
+            _closures: Vec::new(),
+        }));
+        let mut closures = Vec::new();
+        let on_open = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
+            self.refresh_jobs();
+        });
+        ws.set_onopen(Some(on_open.as_ref().unchecked_ref()));
+        closures.push(on_open);
+        let on_message = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
+            let Ok(event) = event.dyn_into::<web_sys::MessageEvent>() else {
+                return;
+            };
+            if event
+                .data()
+                .as_string()
+                .and_then(|text| serde_json::from_str::<JobNotification>(&text).ok())
+                .is_some()
+            {
+                self.refresh_jobs();
+            }
+        });
+        ws.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+        closures.push(on_message);
+        let on_close = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
+            if self.jobs_socket_generation.get_value() != generation {
+                return;
+            }
+            self.jobs_socket.set_value(None);
+            spawn_local(async move {
+                gloo_timers::future::TimeoutFuture::new(1_500).await;
+                if self.jobs_socket_generation.get_value() == generation
+                    && self
+                        .auth_session
+                        .get_untracked()
+                        .is_some_and(|auth| !auth.required || auth.authenticated)
+                {
+                    self.open_jobs_socket();
+                }
+            });
+        });
+        ws.set_onclose(Some(on_close.as_ref().unchecked_ref()));
+        closures.push(on_close);
+        socket.borrow_mut()._closures = closures;
+        self.jobs_socket.set_value(Some(socket));
+    }
+
+    fn inspect_dataset_job(self, dataset: String) {
+        let origin = self.origin.get_untracked();
+        let request = JobSubmission {
+            definition_id: "dataset.inspect".into(),
+            input_dataset: dataset,
+            payload: serde_json::json!({}),
+            output: JobOutputTarget::default(),
+        };
+        spawn_local(async move {
+            match post_json::<JobSummary, _>(&jobs_url(&origin), &request).await {
+                Ok(_) => self.refresh_jobs(),
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    /// Submit `dataset.build-pyramid` for `dataset` and follow it from the viewer.
+    pub fn build_pyramid_job(self, dataset: String) {
+        let origin = self.origin.get_untracked();
+        let request = JobSubmission {
+            definition_id: BUILD_PYRAMID_DEFINITION.into(),
+            input_dataset: dataset.clone(),
+            payload: serde_json::json!({}),
+            output: JobOutputTarget::default(),
+        };
+        self.pyramid_job.set(Some(PyramidJobView {
+            id: String::new(),
+            dataset: dataset.clone(),
+            state: JobLifecycleState::Accepted,
+            percent: None,
+            message: "Submitting…".into(),
+        }));
+        spawn_local(async move {
+            match post_json::<JobSummary, _>(&jobs_url(&origin), &request).await {
+                Ok(summary) => {
+                    self.pyramid_job.set(Some(PyramidJobView {
+                        id: summary.id,
+                        dataset,
+                        state: summary.state,
+                        percent: None,
+                        message: summary.progress.message,
+                    }));
+                    self.refresh_jobs();
+                }
+                Err(message) => {
+                    self.pyramid_job.set(None);
+                    self.fail(message);
+                }
+            }
+        });
+    }
+
+    /// Follow the viewer's pyramid job through a fresh job list: progress while it runs, and on
+    /// success reopen the dataset (the server has already dropped its cached session).
+    fn track_pyramid_job(self, jobs: &[JobSummary]) {
+        let Some(tracked) = self.pyramid_job.get_untracked() else {
+            return;
+        };
+        let Some(job) = jobs.iter().find(|job| job.id == tracked.id) else {
+            return;
+        };
+        let active = !job.state.terminal();
+        if job.state == JobLifecycleState::Succeeded {
+            self.pyramid_job.set(None);
+            self.notice
+                .set(Some(format!("Pyramid built: {}", job.progress.message)));
+            if self.dataset.get_untracked().as_deref() == Some(tracked.dataset.as_str()) {
+                self.reload_dataset();
+            }
+            return;
+        }
+        self.pyramid_job.set(Some(PyramidJobView {
+            state: job.state,
+            message: job
+                .error
+                .clone()
+                .unwrap_or_else(|| job.progress.message.clone()),
+            ..tracked
+        }));
+        if active {
+            let origin = self.origin.get_untracked();
+            let id = job.id.clone();
+            spawn_local(async move {
+                if let Ok(Some(progress)) =
+                    get_json::<Option<JobRunProgress>>(&job_progress_url(&origin, &id)).await
+                {
+                    self.pyramid_job.update(|view| {
+                        if let Some(view) = view.as_mut().filter(|view| view.id == id) {
+                            view.percent = Some(progress.percent);
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    /// Reopen the current dataset from scratch: layers, pyramid shapes, tiles and both views.
+    pub fn reload_dataset(self) {
+        let Some(name) = self.dataset.get_untracked() else {
+            return;
+        };
+        if self.close() {
+            self.open(name);
+        }
+    }
+
+    fn whole_image_sam_job(
+        self,
+        dataset: String,
+        payload: SamWholeImageJobPayload,
+        output: JobOutputTarget,
+    ) {
+        let origin = self.origin.get_untracked();
+        let request = JobSubmission {
+            definition_id: "sam.whole-image".into(),
+            input_dataset: dataset,
+            payload: serde_json::to_value(payload).unwrap_or_default(),
+            output,
+        };
+        spawn_local(async move {
+            match post_json::<JobSummary, _>(&jobs_url(&origin), &request).await {
+                Ok(_) => self.refresh_jobs(),
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn measure_labels_job(
+        self,
+        dataset: String,
+        payload: MeasureLabelsJobPayload,
+        output: JobOutputTarget,
+    ) {
+        let origin = self.origin.get_untracked();
+        let request = JobSubmission {
+            definition_id: "labels.measure".into(),
+            input_dataset: dataset,
+            payload: serde_json::to_value(payload).unwrap_or_default(),
+            output,
+        };
+        spawn_local(async move {
+            match post_json::<JobSummary, _>(&jobs_url(&origin), &request).await {
+                Ok(_) => self.refresh_jobs(),
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn cellpose_job(self, dataset: String, payload: CellposeJobPayload, output: JobOutputTarget) {
+        self.submit_model_job("cellpose.segment", dataset, payload, output);
+    }
+
+    fn stardist_job(self, dataset: String, payload: StardistJobPayload, output: JobOutputTarget) {
+        self.submit_model_job("stardist.segment", dataset, payload, output);
+    }
+
+    fn submit_model_job(
+        self,
+        definition: &str,
+        dataset: String,
+        payload: impl serde::Serialize,
+        output: JobOutputTarget,
+    ) {
+        let origin = self.origin.get_untracked();
+        let request = JobSubmission {
+            definition_id: definition.into(),
+            input_dataset: dataset,
+            payload: serde_json::to_value(payload).unwrap_or_default(),
+            output,
+        };
+        spawn_local(async move {
+            match post_json::<JobSummary, _>(&jobs_url(&origin), &request).await {
+                Ok(_) => self.refresh_jobs(),
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn select_job(self, id: String) {
+        update_workspace_url(WorkspacePage::Jobs, None, Some(&id));
+        let origin = self.origin.get_untracked();
+        spawn_local(async move {
+            let detail = get_json::<JobDetail>(&job_url(&origin, &id)).await;
+            let progress =
+                get_json::<Option<JobRunProgress>>(&job_progress_url(&origin, &id)).await;
+            let events = get_json::<JobEventPage>(&job_events_url(&origin, &id, 0, 200)).await;
+            let stdout =
+                get_json::<JobLogSlice>(&job_log_url(&origin, &id, "stdout", 0, 1024 * 1024)).await;
+            let stderr =
+                get_json::<JobLogSlice>(&job_log_url(&origin, &id, "stderr", 0, 1024 * 1024)).await;
+            match detail {
+                Ok(detail) => {
+                    self.selected_job.set(Some(detail));
+                    self.selected_job_progress.set(progress.unwrap_or(None));
+                    self.selected_job_events
+                        .set(events.map(|page| page.events).unwrap_or_default());
+                    self.selected_job_stdout
+                        .set(stdout.map(|slice| slice.text).unwrap_or_default());
+                    self.selected_job_stderr
+                        .set(stderr.map(|slice| slice.text).unwrap_or_default());
+                }
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn download_job_log(self, id: String, stream: &'static str) {
+        let origin = self.origin.get_untracked();
+        spawn_local(async move {
+            match get_json::<JobLogSlice>(&job_log_url(&origin, &id, stream, 0, 1024 * 1024)).await
+            {
+                Ok(slice) => {
+                    if let Err(message) = download_bytes(
+                        slice.text.as_bytes(),
+                        &format!("rozt-job-{id}-{stream}.log"),
+                    ) {
+                        self.fail(message);
+                    }
+                }
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn open_job_label_preview(self, id: String) {
+        let origin = self.origin.get_untracked();
+        spawn_local(async move {
+            match get_json::<JobLabelPreviewSummary>(&job_label_preview_url(&origin, &id)).await {
+                Ok(preview) => {
+                    let level_zero_tiles = preview.shape_xyz[0].div_ceil(512) as u64
+                        * preview.shape_xyz[1].div_ceil(512) as u64;
+                    self.open(preview.input_dataset.clone());
+                    self.job_label_preview.set(Some(preview));
+                    self.tile_generation
+                        .update(|value| *value = value.wrapping_add(1));
+                    self.status.set(if level_zero_tiles > 64 {
+                        "SAM preview opened; zoom in to load completed regions (at most 64 live tiles at once)".into()
+                    } else {
+                        "Showing the staged SAM result; Publish or Reject it from Jobs".into()
+                    });
+                }
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn job_action(self, id: String, action: &'static str) {
+        let origin = self.origin.get_untracked();
+        spawn_local(async move {
+            let result =
+                post_json::<JobSummary, _>(&job_action_url(&origin, &id, action), &()).await;
+            match result {
+                Ok(_) => {
+                    if self
+                        .job_label_preview
+                        .get_untracked()
+                        .as_ref()
+                        .is_some_and(|preview| preview.job_id == id)
+                    {
+                        self.job_label_preview.set(None);
+                        self.tile_generation
+                            .update(|value| *value = value.wrapping_add(1));
+                    }
+                    self.selected_job.set(None);
+                    self.selected_job_progress.set(None);
+                    self.refresh_jobs();
+                }
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn clear_job(self, id: String) {
+        let origin = self.origin.get_untracked();
+        spawn_local(async move {
+            match delete_request(&job_url(&origin, &id)).await {
+                Ok(()) => {
+                    self.selected_job.set(None);
+                    self.selected_job_progress.set(None);
+                    self.refresh_jobs();
+                }
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn clear_completed_jobs(self) {
+        let origin = self.origin.get_untracked();
+        let ids = self
+            .jobs
+            .get_untracked()
+            .into_iter()
+            .filter(|job| job.state.terminal())
+            .map(|job| job.id)
+            .collect::<Vec<_>>();
+        if ids.is_empty() {
+            return;
+        }
+        spawn_local(async move {
+            for id in ids {
+                if let Err(message) = delete_request(&job_url(&origin, &id)).await {
+                    self.fail(message);
+                    self.refresh_jobs();
+                    return;
+                }
+            }
+            self.selected_job.set(None);
+            self.selected_job_progress.set(None);
+            self.refresh_jobs();
+        });
+    }
+
+    fn remember_sam_prompts(self) {
+        let current = self.sam_prompts.get_untracked();
+        self.sam_prompt_undo.update(|history| {
+            history.push(current);
+            if history.len() > 100 {
+                history.remove(0);
+            }
+        });
+    }
+
+    fn edit_sam_prompts(self, edit: impl FnOnce(&mut SamPromptSet)) {
+        self.remember_sam_prompts();
+        self.sam_prompt_redo.set(Vec::new());
+        self.sam_preview.set(None);
+        let z = self.crosshair.get_untracked()[2];
+        self.sam_prompts.update(|prompts| {
+            prompts.revision = prompts.revision.wrapping_add(1);
+            prompts.z = z;
+            edit(prompts);
+        });
+        self.status.set("SAM prompts changed; press Preview".into());
+    }
+
+    fn undo_sam_prompt(self) {
+        let mut history = self.sam_prompt_undo.get_untracked();
+        if let Some(previous) = history.pop() {
+            self.sam_prompt_undo.set(history);
+            self.sam_prompt_redo
+                .update(|redo| redo.push(self.sam_prompts.get_untracked()));
+            self.sam_prompts.set(previous);
+            self.sam_preview.set(None);
+            self.status.set("SAM prompts changed; press Preview".into());
+        }
+    }
+
+    fn redo_sam_prompt(self) {
+        let mut redo = self.sam_prompt_redo.get_untracked();
+        if let Some(next) = redo.pop() {
+            self.sam_prompt_redo.set(redo);
+            self.sam_prompt_undo
+                .update(|history| history.push(self.sam_prompts.get_untracked()));
+            self.sam_prompts.set(next);
+            self.sam_preview.set(None);
+            self.status.set("SAM prompts changed; press Preview".into());
+        }
+    }
+
+    fn clear_sam_prompts(self) {
+        self.discard_sam_mask_session();
+        self.edit_sam_prompts(|prompts| {
+            prompts.points.clear();
+            prompts.boxes.clear();
+            prompts.mask_strokes.clear();
+        });
+        self.annotation_draft.set(Vec::new());
+    }
+
+    fn discard_sam_mask_session(self) {
+        let session = self.sam_mask_session.get_untracked();
+        self.sam_mask_session.set(None);
+        self.sam_mask_tiles.set_value(HashMap::new());
+        let (Some(session), Some(dataset)) = (session, self.dataset.get_untracked()) else {
+            return;
+        };
+        let origin = self.origin.get_untracked();
+        spawn_local(async move {
+            let _ = delete_request(&sam_mask_session_url(&origin, &dataset, &session.id)).await;
+        });
+    }
+
+    fn finish_sam_polygon(self) {
+        let points = self.annotation_draft.get_untracked();
+        self.annotation_draft.set(Vec::new());
+        if points.len() < 3 {
+            return;
+        }
+        self.edit_sam_prompts(|prompts| {
+            prompts.mask_strokes.push(SamMaskStroke {
+                mode: SamMaskMode::Add,
+                shape: SamMaskShape::Polygon,
+                radius_level_zero: 0.0,
+                points,
+            });
+        });
+    }
+
+    async fn sam_wire_prompts(
+        self,
+        origin: &str,
+        dataset: &str,
+        mut prompts: SamPromptSet,
+    ) -> Result<SamPromptSet, String> {
+        if prompts.mask_strokes.is_empty() {
+            if let Some(session) = self.sam_mask_session.get_untracked() {
+                delete_request(&sam_mask_session_url(origin, dataset, &session.id)).await?;
+                self.sam_mask_session.set(None);
+                self.sam_mask_tiles.set_value(HashMap::new());
+            }
+            prompts.mask_session = None;
+            return Ok(prompts);
+        }
+
+        let shape = self
+            .voxel_shape
+            .get_untracked()
+            .ok_or("image dimensions are unavailable for the SAM mask")?;
+        let wanted = rasterize_sam_mask_tiles(&prompts.mask_strokes, [shape[0], shape[1]]);
+        let mut state = self.sam_mask_session.get_untracked();
+        if state.as_ref().is_some_and(|session| session.z != prompts.z) {
+            if let Some(old) = state.take() {
+                let _ = delete_request(&sam_mask_session_url(origin, dataset, &old.id)).await;
+            }
+            self.sam_mask_session.set(None);
+            self.sam_mask_tiles.set_value(HashMap::new());
+        }
+        if state.is_none() {
+            state = Some(
+                post_json::<SamMaskSessionState, _>(
+                    &sam_mask_sessions_url(origin, dataset),
+                    &SamMaskSessionCreate { z: prompts.z },
+                )
+                .await?,
+            );
+            self.sam_mask_tiles.set_value(HashMap::new());
+        }
+        let mut state = state.expect("SAM mask session was created");
+        let previous = self.sam_mask_tiles.get_value();
+        let mut changed = wanted
+            .keys()
+            .chain(previous.keys())
+            .copied()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .filter(|key| wanted.get(key) != previous.get(key))
+            .collect::<Vec<_>>();
+        changed.sort_unstable_by_key(|&(x, y)| (y, x));
+
+        for keys in changed.chunks(256) {
+            let mut tiles = Vec::with_capacity(keys.len());
+            let mut planes = Vec::with_capacity(keys.len());
+            for &(tile_x, tile_y) in keys {
+                let width = shape[0]
+                    .saturating_sub(tile_x.saturating_mul(SAM_MASK_TILE_SIDE))
+                    .min(SAM_MASK_TILE_SIDE);
+                let height = shape[1]
+                    .saturating_sub(tile_y.saturating_mul(SAM_MASK_TILE_SIDE))
+                    .min(SAM_MASK_TILE_SIDE);
+                if width == 0 || height == 0 {
+                    continue;
+                }
+                let bytes = ((u64::from(width) * u64::from(height) + 7) / 8) as usize;
+                tiles.push(SamMaskTileDescriptor {
+                    tile_x,
+                    tile_y,
+                    width,
+                    height,
+                });
+                planes.push(wanted.get(&(tile_x, tile_y)).cloned().unwrap_or_else(|| {
+                    SamMaskTilePlanes {
+                        foreground: vec![0; bytes],
+                        background: vec![0; bytes],
+                    }
+                }));
+            }
+            if tiles.is_empty() {
+                continue;
+            }
+            let encoded = encode_sam_mask_patch(&SamMaskPatch {
+                header: SamMaskPatchHeader {
+                    expected_revision: state.revision,
+                    z: prompts.z,
+                    tile_size: SAM_MASK_TILE_SIDE,
+                    tiles,
+                },
+                planes,
+            })?;
+            match patch_binary::<SamMaskSessionState>(
+                &sam_mask_session_url(origin, dataset, &state.id),
+                SAM_MASK_PATCH_CONTENT_TYPE,
+                encoded,
+            )
+            .await
+            {
+                Ok(next) => state = next,
+                Err(message) => {
+                    let _ = delete_request(&sam_mask_session_url(origin, dataset, &state.id)).await;
+                    self.sam_mask_session.set(None);
+                    self.sam_mask_tiles.set_value(HashMap::new());
+                    return Err(message);
+                }
+            }
+        }
+        self.sam_mask_tiles.set_value(wanted);
+        self.sam_mask_session.set(Some(state.clone()));
+        prompts.mask_session = Some(SamMaskSessionRef {
+            id: state.id,
+            revision: state.revision,
+        });
+        prompts.mask_strokes.clear();
+        Ok(prompts)
+    }
+
+    fn request_sam_preview(self) {
+        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
+        else {
+            return;
+        };
+        let prompts = self.sam_prompts.get_untracked();
+        let revision = prompts.revision;
+        let image_recipe_revision = self.tile_generation.get_untracked();
+        self.sam_inference.set(true);
+        self.status.set("Updating SAM preview…".into());
+        spawn_local(async move {
+            let prompts = match self.sam_wire_prompts(&origin, &dataset, prompts).await {
+                Ok(prompts) => prompts,
+                Err(message) => {
+                    if revision == self.sam_prompts.get_untracked().revision {
+                        self.sam_inference.set(false);
+                        self.fail(message);
+                    }
+                    return;
+                }
+            };
+            let request = SamPreviewRequest {
+                prompts,
+                image_recipe_revision,
+            };
+            match post_bytes(&sam_preview_url(&origin, &dataset), &request)
+                .await
+                .and_then(|bytes| decode_sam_preview_binary(&bytes))
+            {
+                Ok(response)
+                    if response.prompt_revision == self.sam_prompts.get_untracked().revision =>
+                {
+                    self.sam_candidate.set(response.selected_candidate);
+                    self.sam_preview.set(Some(response));
+                    self.sam_inference.set(false);
+                    self.status.set("SAM preview ready".into());
+                }
+                Ok(_) => {
+                    if revision == self.sam_prompts.get_untracked().revision {
+                        self.sam_inference.set(false);
+                    }
+                }
+                Err(message) => {
+                    if revision == self.sam_prompts.get_untracked().revision {
+                        self.sam_inference.set(false);
+                        self.fail(message);
+                    }
+                }
+            }
+        });
+    }
+
+    fn start_sam_propagation(self) {
+        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
+        else {
+            return;
+        };
+        let prompts = self.sam_prompts.get_untracked();
+        let request = SamPropagationRequest {
+            prompts,
+            image_recipe_revision: self.tile_generation.get_untracked(),
+            z_start: self.sam_z_start.get_untracked(),
+            z_end: self.sam_z_end.get_untracked(),
+            direction: self.sam_direction.get_untracked(),
+            object_id: 1,
+        };
+        let generation = self
+            .sam_propagation_generation
+            .with_value(|value| value.wrapping_add(1));
+        self.sam_propagation_generation.set_value(generation);
+        self.sam_inference.set(true);
+        self.sam_propagation_preview_z.set(None);
+        self.sam_propagation_masks.set(Vec::new());
+        self.status.set("Preparing SAM z propagation…".into());
+        spawn_local(async move {
+            let started = post_json::<SamPropagationStatus, _>(
+                &sam_propagations_url(&origin, &dataset),
+                &request,
+            )
+            .await;
+            let mut status = match started {
+                Ok(status) => status,
+                Err(message) => {
+                    self.sam_inference.set(false);
+                    self.fail(message);
+                    return;
+                }
+            };
+            let id = status.id.clone();
+            self.sam_propagation.set(Some(status.clone()));
+            loop {
+                if self.sam_propagation_generation.get_value() != generation {
+                    return;
+                }
+                let current_z = self.crosshair.get_untracked()[2];
+                let loaded = self.sam_propagation_masks.get_untracked();
+                let next_z = status
+                    .available_z
+                    .iter()
+                    .copied()
+                    .find(|z| {
+                        *z == current_z
+                            && !loaded.iter().any(|(revision, loaded, _)| {
+                                *revision == status.revision && loaded == z
+                            })
+                    })
+                    .or_else(|| {
+                        status.available_z.iter().copied().find(|z| {
+                            !loaded.iter().any(|(revision, loaded, _)| {
+                                *revision == status.revision && loaded == z
+                            })
+                        })
+                    });
+                if let Some(z) = next_z {
+                    match get_bytes(&sam_propagation_slice_url(&origin, &dataset, &id, z))
+                        .await
+                        .and_then(|bytes| decode_sam_preview_binary(&bytes))
+                    {
+                        Ok(preview) => {
+                            if let Some(mask) = preview
+                                .candidates
+                                .iter()
+                                .find(|candidate| candidate.candidate == preview.selected_candidate)
+                                .and_then(|candidate| candidate.mask.clone())
+                            {
+                                self.sam_propagation_masks.update(|masks| {
+                                    masks.retain(|(_, loaded, _)| *loaded != z);
+                                    masks.push((status.revision, z, mask));
+                                    masks.sort_unstable_by_key(|(_, z, _)| *z);
+                                });
+                            }
+                            if z == current_z {
+                                self.sam_candidate.set(preview.selected_candidate);
+                                self.sam_preview.set(Some(preview));
+                                self.sam_propagation_preview_z.set(Some(z));
+                            }
+                        }
+                        Err(message) => self.status.set(message),
+                    }
+                }
+                self.sam_propagation.set(Some(status.clone()));
+                self.status.set(format!(
+                    "SAM z propagation: {}/{} slices ({:?})",
+                    status.completed, status.total, status.state
+                ));
+                let all_previews_loaded = status.available_z.iter().all(|z| {
+                    self.sam_propagation_masks
+                        .get_untracked()
+                        .iter()
+                        .any(|(revision, loaded, _)| *revision == status.revision && loaded == z)
+                });
+                if status.state.terminal() && all_previews_loaded {
+                    self.sam_inference.set(false);
+                    if let Some(message) = status.error.clone() {
+                        self.fail(message);
+                    }
+                    return;
+                }
+                gloo_timers::future::TimeoutFuture::new(if status.state.terminal() {
+                    0
+                } else {
+                    250
+                })
+                .await;
+                match get_json::<SamPropagationStatus>(&sam_propagation_url(&origin, &dataset, &id))
+                    .await
+                {
+                    Ok(next) => status = next,
+                    Err(message) => {
+                        self.sam_inference.set(false);
+                        self.fail(message);
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    fn correct_sam_propagation(self) {
+        let (Some(dataset), Some(current)) = (
+            self.dataset.get_untracked(),
+            self.sam_propagation.get_untracked(),
+        ) else {
+            return;
+        };
+        let origin = self.origin.get_untracked();
+        let correction = SamPropagationCorrection {
+            expected_revision: current.revision,
+            prompts: self.sam_prompts.get_untracked(),
+            direction: self.sam_direction.get_untracked(),
+        };
+        self.sam_inference.set(true);
+        self.sam_propagation_preview_z.set(None);
+        let generation = self
+            .sam_propagation_generation
+            .with_value(|value| value.wrapping_add(1));
+        self.sam_propagation_generation.set_value(generation);
+        spawn_local(async move {
+            match post_json::<SamPropagationStatus, _>(
+                &sam_propagation_correct_url(&origin, &dataset, &current.id),
+                &correction,
+            )
+            .await
+            {
+                Ok(status) => {
+                    // Keep the previous volume preview visible and replace its slices as the
+                    // corrected revision arrives. The current slice is fetched first.
+                    let current_z = self.crosshair.get_untracked()[2];
+                    self.sam_propagation.set(Some(status.clone()));
+                    let mut slices = status.available_z.clone();
+                    slices.sort_unstable_by_key(|z| (*z != current_z, *z));
+                    for z in slices {
+                        if self.sam_propagation_generation.get_value() != generation {
+                            return;
+                        }
+                        if let Ok(preview) = get_bytes(&sam_propagation_slice_url(
+                            &origin,
+                            &dataset,
+                            &current.id,
+                            z,
+                        ))
+                        .await
+                        .and_then(|bytes| decode_sam_preview_binary(&bytes))
+                        {
+                            if let Some(mask) = preview
+                                .candidates
+                                .iter()
+                                .find(|candidate| candidate.candidate == preview.selected_candidate)
+                                .and_then(|candidate| candidate.mask.clone())
+                            {
+                                self.sam_propagation_masks.update(|masks| {
+                                    masks.retain(|(_, loaded, _)| *loaded != z);
+                                    masks.push((status.revision, z, mask));
+                                    masks.sort_unstable_by_key(|(_, z, _)| *z);
+                                });
+                            }
+                            if z == current_z {
+                                self.sam_preview.set(Some(preview));
+                                self.sam_propagation_preview_z.set(Some(z));
+                            }
+                        }
+                    }
+                    self.sam_inference.set(false);
+                    self.status.set("SAM z correction ready".into());
+                }
+                Err(message) => {
+                    self.sam_inference.set(false);
+                    self.fail(message);
+                }
+            }
+        });
+    }
+
+    fn cancel_sam_propagation(self) {
+        let (Some(dataset), Some(current)) = (
+            self.dataset.get_untracked(),
+            self.sam_propagation.get_untracked(),
+        ) else {
+            return;
+        };
+        let origin = self.origin.get_untracked();
+        self.sam_propagation_generation
+            .update_value(|value| *value = value.wrapping_add(1));
+        spawn_local(async move {
+            match delete_json::<SamPropagationStatus>(&sam_propagation_url(
+                &origin,
+                &dataset,
+                &current.id,
+            ))
+            .await
+            {
+                Ok(status) => {
+                    self.sam_propagation.set(Some(status));
+                    self.sam_propagation_masks.set(Vec::new());
+                    self.sam_inference.set(false);
+                    self.status.set("SAM z propagation cancelled".into());
+                }
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn commit_sam_propagation(self) {
+        let (Some(dataset), Some(current)) = (
+            self.dataset.get_untracked(),
+            self.sam_propagation.get_untracked(),
+        ) else {
+            return;
+        };
+        let origin = self.origin.get_untracked();
+        let request = SamPropagationCommitRequest {
+            expected_revision: current.revision,
+            result_name: self.sam_result_name.get_untracked(),
+            label_id: self.sam_label_id.get_untracked(),
+        };
+        self.sam_inference.set(true);
+        self.status.set("Publishing propagated SAM volume…".into());
+        spawn_local(async move {
+            match post_json::<SamAcceptResponse, _>(
+                &sam_propagation_commit_url(&origin, &dataset, &current.id),
+                &request,
+            )
+            .await
+            {
+                Ok(result) => {
+                    self.sam_inference.set(false);
+                    self.sam_propagation.set(None);
+                    self.sam_propagation_preview_z.set(None);
+                    self.sam_propagation_masks.set(Vec::new());
+                    self.sam_preview.set(None);
+                    self.clear_sam_prompts();
+                    self.status.set(format!(
+                        "Published {} as a 3D object ({} foreground voxels)",
+                        result.result_name, result.foreground_voxels
+                    ));
+                    self.refresh_features();
+                }
+                Err(message) => {
+                    self.sam_inference.set(false);
+                    self.fail(message);
+                }
+            }
+        });
+    }
+
+    fn accept_sam_preview(self) {
+        let (Some(dataset), Some(preview)) = (
+            self.dataset.get_untracked(),
+            self.sam_preview.get_untracked(),
+        ) else {
+            return;
+        };
+        let origin = self.origin.get_untracked();
+        let prompts = self.sam_prompts.get_untracked();
+        let prompt_revision = prompts.revision;
+        let candidate = self.sam_candidate.get_untracked();
+        let result_name = self.sam_result_name.get_untracked();
+        let mode = self.sam_accept_mode.get_untracked();
+        let label_id =
+            (mode != SamAcceptMode::NewResult).then(|| self.sam_label_id.get_untracked());
+        self.sam_inference.set(true);
+        self.status.set("Publishing SAM label…".into());
+        spawn_local(async move {
+            let prompts = match self.sam_wire_prompts(&origin, &dataset, prompts).await {
+                Ok(prompts) => prompts,
+                Err(message) => {
+                    if prompt_revision == self.sam_prompts.get_untracked().revision {
+                        self.sam_inference.set(false);
+                        self.fail(message);
+                    }
+                    return;
+                }
+            };
+            let request = SamAcceptRequest {
+                preview: SamPreviewRequest {
+                    prompts,
+                    image_recipe_revision: preview.image_recipe_revision,
+                },
+                candidate,
+                result_name,
+                mode,
+                label_id,
+            };
+            match post_json::<SamAcceptResponse, _>(&sam_accept_url(&origin, &dataset), &request)
+                .await
+            {
+                Ok(result) => {
+                    self.sam_inference.set(false);
+                    self.sam_preview.set(None);
+                    self.clear_sam_prompts();
+                    self.status.set(format!(
+                        "Published {} ({} foreground voxels)",
+                        result.result_name, result.foreground_voxels
+                    ));
+                    self.refresh_features();
+                }
+                Err(message) => {
+                    self.sam_inference.set(false);
+                    self.fail(message);
+                }
+            }
+        });
     }
 
     fn refresh_layers(self) {
@@ -994,6 +2301,7 @@ impl Session {
                             .into_iter()
                             .map(|summary| {
                                 let filters = vec![None; summary.columns.len()];
+                                let size_by = default_size_column(&summary);
                                 ObjectUiState {
                                     summary,
                                     visible: false,
@@ -1003,10 +2311,15 @@ impl Session {
                                     hollow: false,
                                     slab: 8.0,
                                     color_by: None,
+                                    size_by,
                                     filters,
                                     points: Vec::new(),
                                     total_in_view: 0,
                                     too_dense: false,
+                                    decimated: false,
+                                    side_points: [Vec::new(), Vec::new()],
+                                    side_totals: [0, 0],
+                                    side_decimated: [false, false],
                                     selected: None,
                                     review: None,
                                     display_mode: ObjectDisplayMode::All,
@@ -1675,18 +2988,56 @@ impl Session {
             .filter(|layer| layer.visible)
             .map(|layer| layer.summary.name)
         {
-            self.load_object_layer(name, bounds, 140);
+            self.load_object_layer(name, bounds, 140, 0);
         }
-        self.request_volume();
+        // 3D markers cover the whole dataset, independent of the 2D viewport: re-render the
+        // volume only when what the overlays ask for changed.
+        let key = format!(
+            "{}#{}",
+            serde_json::to_string(&self.object_overlay_requests()).unwrap_or_default(),
+            self.feature_generation.get_untracked()
+        );
+        if self.last_overlay_key.get_value() != key {
+            self.last_overlay_key.set_value(key);
+            self.request_volume();
+        }
+    }
+
+    /// Objects of the XZ (`pane` 1) or YZ (`pane` 2) slice.
+    fn load_side_objects(self, pane: usize, bounds: [f64; 6]) {
+        self.last_side_object_bounds
+            .update_value(|stored| stored[pane - 1] = Some(bounds));
+        for name in self
+            .object_layers
+            .get_untracked()
+            .into_iter()
+            .filter(|layer| layer.visible)
+            .map(|layer| layer.summary.name)
+        {
+            self.load_object_layer(name, bounds, 140, pane);
+        }
     }
 
     fn reload_object_layer(self, name: String) {
+        // A review edit changes which objects the 3D markers show as well.
+        self.object_marker_cache.set_value(None);
+        self.request_volume();
         if let Some(bounds) = self.last_object_bounds.get_value() {
-            self.load_object_layer(name, bounds, 0);
+            self.load_object_layer(name.clone(), bounds, 0, 0);
+        }
+        for (index, bounds) in self
+            .last_side_object_bounds
+            .get_value()
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(bounds) = bounds {
+                self.load_object_layer(name.clone(), bounds, 0, index + 1);
+            }
         }
     }
 
-    fn load_object_layer(self, name: String, bounds: [f64; 6], delay_ms: u32) {
+    fn load_object_layer(self, name: String, bounds: [f64; 6], delay_ms: u32, pane: usize) {
         let (Some(dataset), origin, Some(layer)) = (
             self.dataset.get_untracked(),
             self.origin.get_untracked(),
@@ -1697,10 +3048,11 @@ impl Session {
         ) else {
             return;
         };
+        let generation_key = format!("{name}#{pane}");
         let generation = self
             .object_query_generations
             .try_update_value(|generations| {
-                let generation = generations.entry(name.clone()).or_default();
+                let generation = generations.entry(generation_key.clone()).or_default();
                 *generation = generation.wrapping_add(1);
                 *generation
             });
@@ -1724,7 +3076,7 @@ impl Session {
             let current = || {
                 self.object_query_generations
                     .get_value()
-                    .get(&name)
+                    .get(&generation_key)
                     .copied()
                     == generation
             };
@@ -1734,9 +3086,16 @@ impl Session {
             match get_json::<ObjectQueryResult>(&url).await {
                 Ok(result) if current() => self.object_layers.update(|layers| {
                     if let Some(layer) = layers.iter_mut().find(|v| v.summary.name == name) {
-                        layer.points = result.points;
-                        layer.total_in_view = result.total;
-                        layer.too_dense = result.too_dense;
+                        if pane == 0 {
+                            layer.points = result.points;
+                            layer.total_in_view = result.total;
+                            layer.too_dense = result.too_dense;
+                            layer.decimated = result.decimated;
+                        } else {
+                            layer.side_points[pane - 1] = result.points;
+                            layer.side_totals[pane - 1] = result.total;
+                            layer.side_decimated[pane - 1] = result.decimated;
+                        }
                     }
                 }),
                 Ok(_) => {}
@@ -2864,6 +4223,20 @@ impl Session {
         if !self.view_mode.get_untracked().shows_volume() {
             return;
         }
+        // The server's storage assessment already says no route can draw this; trying the
+        // browser, then each server route, only takes minutes to fail.
+        let unrenderable = self
+            .layers
+            .get_untracked()
+            .iter()
+            .filter(|layer| layer.visible)
+            .find_map(|layer| layer.storage.as_ref()?.three_d_error.clone());
+        if self.volume_unrenderable.get_untracked() != unrenderable {
+            self.volume_unrenderable.set(unrenderable.clone());
+        }
+        if unrenderable.is_some() {
+            return;
+        }
         if self.renderer.get_untracked() == Renderer::Browser {
             return self.render_in_browser(dataset);
         }
@@ -2906,19 +4279,21 @@ impl Session {
         self.socket_send(serde_json::to_string(&request).expect("FrameRequest serializes"));
     }
 
+    /// The 3D object overlays: every visible object layer over the whole dataset extent (the
+    /// server decimates above the marker budget), with the layer's colour, size and filters.
     fn object_overlay_requests(self) -> Vec<ObjectOverlayRequest> {
         let shape = self.voxel_shape.get_untracked().unwrap_or([1; 3]);
-        let fallback = [
-            0.0,
-            shape[0] as f64,
-            0.0,
-            shape[1] as f64,
-            0.0,
-            shape[2] as f64,
+        // Objects may sit on the outer voxel faces (or slightly beyond, for physical tables);
+        // a margin keeps them in.
+        let extent = [
+            -1.0,
+            shape[0] as f64 + 1.0,
+            -1.0,
+            shape[1] as f64 + 1.0,
+            -1.0,
+            shape[2] as f64 + 1.0,
         ];
-        let mut viewport = self.last_object_bounds.get_value().unwrap_or(fallback);
-        viewport[4] = 0.0;
-        viewport[5] = shape[2] as f64;
+        let pixel_ratio = window().device_pixel_ratio().max(0.5) as f32;
         let editor = self.gate_editor.get_untracked();
         self.object_layers
             .get_untracked()
@@ -2950,7 +4325,9 @@ impl Session {
                 ObjectOverlayRequest {
                     name: layer.summary.name.clone(),
                     color: layer.color,
-                    bounds: viewport,
+                    bounds: extent,
+                    size_by: layer.size_by,
+                    radius_pixels: Some(layer.size as f32 * 0.5 * pixel_ratio),
                     toggled_only: layer.display_mode == ObjectDisplayMode::Toggled,
                     gate: (!gate.all.is_empty())
                         .then(|| serde_json::to_string(&gate).expect("gate serializes")),
@@ -3004,6 +4381,11 @@ impl Session {
                         self.request_volume();
                     }
                 }
+                Err(message) if is_unrenderable_message(&message) => {
+                    // The server's frames would fail the same way: show why, do not fall back.
+                    self.volume_unrenderable
+                        .set(Some(unrenderable_text(&message)));
+                }
                 Err(message) => {
                     // No WebGPU, or a failed pass: say so and go back to server frames rather
                     // than leave the 3D pane empty.
@@ -3047,6 +4429,17 @@ impl Session {
             None,
         ))
         .await?;
+        // Every image layer hidden: the plan carries only the camera. Draw the overlays on an
+        // empty frame of the same geometry.
+        if plan.layers.is_empty() {
+            let (rgba, depths) = newvolim_residency::points::empty_frame(width, height);
+            let drawn = self
+                .composite_browser_overlays(
+                    origin, dataset, canvas, width, height, camera, focus_xyz, &plan, rgba, depths,
+                )
+                .await?;
+            return Ok(format!("Image hidden · overlays only{drawn}"));
+        }
         let mut ray_words = newvolim_residency::ray_words_for_plan(&plan)?;
         let cache = self
             .chunk_cache
@@ -3066,66 +4459,28 @@ impl Session {
             match client.absorb_requests(&requests)? {
                 StepOutcome::Complete => {
                     let pixels = width as usize * height as usize;
-                    let mut rgba: Vec<u8> = output
+                    let rgba: Vec<u8> = output
                         .iter()
                         .take(pixels)
                         .flat_map(|word| word.to_le_bytes())
                         .collect();
-                    let object_overlays = self.object_overlay_requests();
-                    if self
-                        .annotation_layers
-                        .get_untracked()
+                    let depths: Vec<f32> = output
+                        .get(pixels..pixels * 2)
+                        .ok_or("scene output has no paired depth")?
                         .iter()
-                        .any(|layer| layer.visible && !layer.annotations.is_empty())
-                        || !object_overlays.is_empty()
-                    {
-                        let url = annotation_projection_url(
-                            origin,
-                            dataset,
-                            width,
-                            height,
-                            camera.zoom,
-                            camera.orientation,
-                            focus_xyz,
-                            &object_overlays,
-                        );
-                        let words: Vec<u32> = get_json(&url).await?;
-                        let primitives = projected_annotations_from_words(&words)?;
-                        if !primitives.is_empty() {
-                            let depths = output
-                                .get(pixels..pixels * 2)
-                                .ok_or("scene output has no paired depth")?
-                                .iter()
-                                .map(|bits| f32::from_bits(*bits))
-                                .collect();
-                            let frame = palace_core::gpu::PortableFrameAttachments::new(
-                                width, height, rgba, depths,
-                            )
-                            .ok_or("scene colour and depth cannot form annotation attachments")?;
-                            rgba = palace_core::gpu::PortableAnnotationCompositeInput::new(
-                                frame, primitives,
-                            )
-                            .ok_or("annotation projection exceeds compositor capacity")?
-                            .composite_cpu()
-                            .ok_or("annotation compositor rejected the frame")?
-                            .rgba;
-                        }
-                    }
-                    scene_webgpu_present(
-                        canvas,
-                        js_sys::Uint8ClampedArray::from(&rgba[..]),
-                        width,
-                        height,
-                    )
-                    .await
-                    .map_err(js_error)?;
-                    let hits = output[pixels..(2 * pixels).min(output.len())]
-                        .iter()
-                        .filter(|bits| f32::from_bits(**bits).is_finite())
-                        .count();
+                        .map(|bits| f32::from_bits(*bits))
+                        .collect();
+                    let hits = depths.iter().filter(|depth| depth.is_finite()).count();
+                    let plan = client.plan().clone();
+                    let drawn = self
+                        .composite_browser_overlays(
+                            origin, dataset, canvas, width, height, camera, focus_xyz, &plan, rgba,
+                            depths,
+                        )
+                        .await?;
                     let cache = client.cache();
                     break format!(
-                        "Browser residency: levels {:?}, {passes} passes, {fetched} chunks fetched{}, {hits} of {pixels} pixels hit; cache {} chunks, {} MiB",
+                        "Browser residency: levels {:?}, {passes} passes, {fetched} chunks fetched{}, {hits} of {pixels} pixels hit; cache {} chunks, {} MiB{drawn}",
                         client.plan().levels,
                         if coarsened > 0 { format!(", coarsened {coarsened}×") } else { String::new() },
                         cache.len(),
@@ -3174,12 +4529,122 @@ impl Session {
         Ok(summary)
     }
 
+    /// Finish a browser frame: splat the 3D detection markers with depth against the volume's
+    /// first-opacity attachment (`+∞` everywhere for an empty frame), composite annotations
+    /// occluded by both, and present. Returns a status suffix naming the marker counts.
+    #[allow(clippy::too_many_arguments)]
+    async fn composite_browser_overlays(
+        self,
+        origin: &str,
+        dataset: &str,
+        canvas: &web_sys::HtmlCanvasElement,
+        width: u32,
+        height: u32,
+        camera: Camera,
+        focus_xyz: Option<[f32; 3]>,
+        plan: &newvolim_residency::ScenePlan,
+        mut rgba: Vec<u8>,
+        mut depths: Vec<f32>,
+    ) -> Result<String, String> {
+        let overlays = self.object_overlay_requests();
+        let mut status = String::new();
+        if overlays.is_empty() {
+            self.object_marker_stats.set(None);
+        } else {
+            let url = object_markers_url(
+                origin,
+                dataset,
+                &overlays,
+                newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET,
+                self.feature_generation.get_untracked(),
+            );
+            let cached = self.object_marker_cache.with_value(|cache| {
+                cache
+                    .as_ref()
+                    .filter(|(key, _)| *key == url)
+                    .map(|(_, set)| set.clone())
+            });
+            let markers = match cached {
+                Some(markers) => markers,
+                None => {
+                    let bytes = get_bytes(&url).await?;
+                    let markers =
+                        std::sync::Arc::new(newvolim_residency::points::MarkerSet::decode(&bytes)?);
+                    self.object_marker_cache
+                        .set_value(Some((url, markers.clone())));
+                    markers
+                }
+            };
+            let projection = newvolim_residency::points::ProjectionCamera::from(&plan.camera);
+            let started = js_sys::Date::now();
+            newvolim_residency::points::splat_markers(
+                &mut rgba,
+                &mut depths,
+                width,
+                height,
+                &projection,
+                &markers.points,
+            )?;
+            let (shown, total) = (markers.shown(), markers.total());
+            self.object_marker_stats.set(Some((shown, total)));
+            status = format!(
+                "; {} markers{} in {:.0} ms",
+                shown,
+                if shown < total {
+                    format!(" of {total} (sampled)")
+                } else {
+                    String::new()
+                },
+                js_sys::Date::now() - started
+            );
+        }
+        if self
+            .annotation_layers
+            .get_untracked()
+            .iter()
+            .any(|layer| layer.visible && !layer.annotations.is_empty())
+        {
+            let url = annotation_projection_url(
+                origin,
+                dataset,
+                width,
+                height,
+                camera.zoom,
+                camera.orientation,
+                focus_xyz,
+            );
+            let words: Vec<u32> = get_json(&url).await?;
+            let primitives = projected_annotations_from_words(&words)?;
+            if !primitives.is_empty() {
+                let frame =
+                    palace_core::gpu::PortableFrameAttachments::new(width, height, rgba, depths)
+                        .ok_or("scene colour and depth cannot form annotation attachments")?;
+                rgba = palace_core::gpu::PortableAnnotationCompositeInput::new(frame, primitives)
+                    .ok_or("annotation projection exceeds compositor capacity")?
+                    .composite_cpu()
+                    .ok_or("annotation compositor rejected the frame")?
+                    .rgba;
+            }
+        }
+        scene_webgpu_present(
+            canvas,
+            js_sys::Uint8ClampedArray::from(&rgba[..]),
+            width,
+            height,
+        )
+        .await
+        .map_err(js_error)?;
+        Ok(status)
+    }
+
     fn handle_reply(self, reply: SocketReply) {
         match reply {
             SocketReply::Frame {
                 request_id,
                 render_ms,
                 data_base64,
+                objects_shown,
+                objects_total,
                 ..
             } => {
                 if self.volume_inflight.get_value() == Some(request_id) {
@@ -3187,8 +4652,18 @@ impl Session {
                     self.volume_png
                         .set(Some(format!("data:image/png;base64,{data_base64}")));
                     self.error.set(None);
-                    self.status
-                        .set(format!("Server volume frame in {render_ms:.0} ms"));
+                    let markers = objects_shown.zip(objects_total);
+                    self.object_marker_stats.set(markers);
+                    self.status.set(format!(
+                        "Server volume frame in {render_ms:.0} ms{}",
+                        markers
+                            .map(|(shown, total)| if shown < total {
+                                format!("; {shown} of {total} detections (sampled)")
+                            } else {
+                                format!("; {shown} detections")
+                            })
+                            .unwrap_or_default()
+                    ));
                     self.update_busy();
                     if self.volume_dirty.get_value() {
                         self.request_volume();
@@ -3232,6 +4707,14 @@ impl Session {
                     if first {
                         self.crosshair.set(crosshair_xyz);
                         self.focus.set(crosshair_xyz.map(|v| v as f64 + 0.5));
+                        let z_radius = 16_u32;
+                        self.sam_z_start
+                            .set(crosshair_xyz[2].saturating_sub(z_radius));
+                        self.sam_z_end.set(
+                            crosshair_xyz[2]
+                                .saturating_add(z_radius)
+                                .min(voxel_shape_xyz[2].saturating_sub(1)),
+                        );
                         self.zoom_2d.set([1.0; 3]);
                         capture.focus_xyz = crosshair_xyz.map(|value| value as f64 + 0.5);
                         capture.zooms = [1.0; 3];
@@ -3274,15 +4757,28 @@ impl Session {
                 request_id,
                 status,
                 message,
+                code,
             } => {
-                if request_id.is_some() && self.volume_inflight.get_value() == request_id {
+                let volume = request_id.is_some() && self.volume_inflight.get_value() == request_id;
+                if volume {
                     self.volume_inflight.set_value(None);
                 }
                 if request_id.is_some() && self.ortho_inflight.get_value() == request_id {
                     self.ortho_inflight.set_value(None);
                 }
                 self.update_busy();
-                self.fail(format!("server {status}: {message}"));
+                if code.as_deref() == Some("unrenderable") {
+                    // The dataset's storage rules this view out; the message says what to
+                    // change. A 3D refusal lives in the volume pane, where 2D frames do not
+                    // clear it.
+                    if volume {
+                        self.volume_png.set(None);
+                        self.volume_unrenderable.set(Some(message.clone()));
+                    }
+                    self.fail(message);
+                } else {
+                    self.fail(format!("server {status}: {message}"));
+                }
             }
         }
     }
@@ -3303,6 +4799,7 @@ impl Session {
         self.focus.set(next_focus);
         if clamped != self.crosshair.get_untracked() {
             self.crosshair.set(clamped);
+            self.show_cached_sam_propagation_slice(clamped[2]);
             if !self.uses_xy_tile_cache() {
                 self.request_orthogonal();
             }
@@ -3310,6 +4807,34 @@ impl Session {
         if moved && !self.uses_xy_tile_cache() {
             self.request_interactive_volume();
         }
+    }
+
+    fn show_cached_sam_propagation_slice(self, z: u32) {
+        let Some(status) = self.sam_propagation.get_untracked() else {
+            return;
+        };
+        let Some((_, _, mask)) = self
+            .sam_propagation_masks
+            .get_untracked()
+            .into_iter()
+            .find(|(revision, loaded, _)| *revision == status.revision && *loaded == z)
+        else {
+            return;
+        };
+        self.sam_preview.set(Some(SamPreviewResponse {
+            prompt_revision: status.prompt_revision,
+            image_recipe_revision: self.tile_generation.get_untracked(),
+            candidates: vec![SamMaskCandidate {
+                candidate: 0,
+                score: 1.0,
+                mask: Some(mask),
+                boundary: Vec::new(),
+            }],
+            selected_candidate: 0,
+            predictor: "blockflow-sam2.1-video".into(),
+        }));
+        self.sam_candidate.set(0);
+        self.sam_propagation_preview_z.set(Some(z));
     }
 
     /// Move the focus continuously (a pan): the crosshair follows as its floor, and the slices
@@ -3327,6 +4852,7 @@ impl Session {
         });
         if crosshair != self.crosshair.get_untracked() {
             self.crosshair.set(crosshair);
+            self.show_cached_sam_propagation_slice(crosshair[2]);
             if !self.uses_xy_tile_cache() {
                 self.request_orthogonal();
             }
@@ -3470,6 +4996,41 @@ impl Session {
             return;
         }
         self.post_channel(edit);
+    }
+
+    /// Show or hide one image layer. With every image layer hidden, 3D shows the detection
+    /// markers and annotations on an empty frame and 2D shows overlays on the background.
+    pub fn set_layer_visible(self, layer_id: u64, visible: bool) {
+        let Some(dataset) = self.dataset.get_untracked() else {
+            return;
+        };
+        self.layers.update(|layers| {
+            if let Some(layer) = layers.iter_mut().find(|layer| layer.layer_id == layer_id) {
+                layer.visible = visible;
+            }
+        });
+        let url = layer_visibility_url(&self.origin.get_untracked(), &dataset, layer_id);
+        spawn_local(async move {
+            match put_json::<Vec<LayerChannelSummary>, _>(&url, &LayerVisibility { visible }).await
+            {
+                Ok(layers) => {
+                    self.layers.set(layers);
+                    self.error.set(None);
+                }
+                Err(message) => self.fail(message),
+            }
+            self.volume_unrenderable.set(None);
+            self.tile_generation
+                .update(|generation| *generation = generation.wrapping_add(1));
+            self.request_orthogonal();
+            self.request_volume();
+        });
+    }
+
+    /// Whether any image layer is shown; with none, panes draw overlays alone.
+    pub fn any_image_visible(self) -> bool {
+        self.layers
+            .with(|layers| layers.iter().any(|layer| layer.visible))
     }
 
     pub fn set_slice_window(self, layer_id: u64, channel: usize, window: [f64; 2]) {
@@ -3635,6 +5196,21 @@ async fn fetch_chunks(
     Ok(())
 }
 
+/// The server's storage refusals (`newvolim_portable::render_budget`) start with these; an HTTP
+/// error carries one somewhere in its text.
+fn is_unrenderable_message(message: &str) -> bool {
+    message.contains("Cannot render 3D:") || message.contains("Cannot render 2D:")
+}
+
+/// The refusal itself, without whatever transport prefix an HTTP error put before it.
+fn unrenderable_text(message: &str) -> String {
+    ["Cannot render 3D:", "Cannot render 2D:"]
+        .iter()
+        .find_map(|prefix| message.find(prefix))
+        .map(|start| message[start..].to_owned())
+        .unwrap_or_else(|| message.to_owned())
+}
+
 fn js_error(error: JsValue) -> String {
     error
         .as_string()
@@ -3685,6 +5261,25 @@ fn projected_annotations_from_words(
 
 // ---- HTTP -------------------------------------------------------------------------------
 
+fn csrf_token() -> Option<String> {
+    window()
+        .document()?
+        .dyn_into::<web_sys::HtmlDocument>()
+        .ok()?
+        .cookie()
+        .ok()?
+        .split(';')
+        .map(str::trim)
+        .find_map(|item| item.strip_prefix("rozt_csrf=").map(str::to_owned))
+}
+
+fn mutation_request(request: gloo_net::http::RequestBuilder) -> gloo_net::http::RequestBuilder {
+    match csrf_token() {
+        Some(token) => request.header("x-rozt-csrf", &token),
+        None => request,
+    }
+}
+
 fn download_bytes(bytes: &[u8], filename: &str) -> Result<(), String> {
     let array = js_sys::Uint8Array::from(bytes);
     let parts = js_sys::Array::new();
@@ -3704,7 +5299,7 @@ fn download_bytes(bytes: &[u8], filename: &str) -> Result<(), String> {
 }
 
 async fn post_bytes<B: serde::Serialize>(url: &str, body: &B) -> Result<Vec<u8>, String> {
-    let request = gloo_net::http::Request::post(url)
+    let request = mutation_request(gloo_net::http::Request::post(url))
         .json(body)
         .map_err(|error| format!("POST {url}: {error}"))?;
     let response = request
@@ -3742,11 +5337,29 @@ async fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String
         .map_err(|error| format!("GET {url}: {error}"))
 }
 
+async fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let response = gloo_net::http::Request::get(url)
+        .send()
+        .await
+        .map_err(|error| format!("GET {url}: {error}"))?;
+    if !response.ok() {
+        return Err(format!(
+            "GET {url}: {} {}",
+            response.status(),
+            response.text().await.unwrap_or_default()
+        ));
+    }
+    response
+        .binary()
+        .await
+        .map_err(|error| format!("GET {url}: {error}"))
+}
+
 async fn post_json<T: serde::de::DeserializeOwned, B: serde::Serialize>(
     url: &str,
     body: &B,
 ) -> Result<T, String> {
-    let request = gloo_net::http::Request::post(url)
+    let request = mutation_request(gloo_net::http::Request::post(url))
         .json(body)
         .map_err(|error| format!("POST {url}: {error}"))?;
     let response = request
@@ -3771,7 +5384,7 @@ async fn post_json_abortable<T: serde::de::DeserializeOwned, B: serde::Serialize
     body: &B,
     signal: &web_sys::AbortSignal,
 ) -> Result<T, String> {
-    let request = gloo_net::http::Request::post(url)
+    let request = mutation_request(gloo_net::http::Request::post(url))
         .abort_signal(Some(signal))
         .json(body)
         .map_err(|error| format!("POST {url}: {error}"))?;
@@ -3796,7 +5409,7 @@ async fn put_json<T: serde::de::DeserializeOwned, B: serde::Serialize>(
     url: &str,
     body: &B,
 ) -> Result<T, String> {
-    let request = gloo_net::http::Request::put(url)
+    let request = mutation_request(gloo_net::http::Request::put(url))
         .json(body)
         .map_err(|error| format!("PUT {url}: {error}"))?;
     let response = request
@@ -3820,7 +5433,7 @@ async fn patch_json<T: serde::de::DeserializeOwned, B: serde::Serialize>(
     url: &str,
     body: &B,
 ) -> Result<T, String> {
-    let request = gloo_net::http::Request::patch(url)
+    let request = mutation_request(gloo_net::http::Request::patch(url))
         .json(body)
         .map_err(|error| format!("PATCH {url}: {error}"))?;
     let response = request
@@ -3840,8 +5453,33 @@ async fn patch_json<T: serde::de::DeserializeOwned, B: serde::Serialize>(
         .map_err(|error| format!("PATCH {url}: {error}"))
 }
 
+async fn patch_binary<T: serde::de::DeserializeOwned>(
+    url: &str,
+    content_type: &str,
+    body: Vec<u8>,
+) -> Result<T, String> {
+    let response = mutation_request(gloo_net::http::Request::patch(url))
+        .header("Content-Type", content_type)
+        .body(body)
+        .map_err(|error| format!("PATCH {url}: {error}"))?
+        .send()
+        .await
+        .map_err(|error| format!("PATCH {url}: {error}"))?;
+    if !response.ok() {
+        return Err(format!(
+            "PATCH {url}: {} {}",
+            response.status(),
+            response.text().await.unwrap_or_default()
+        ));
+    }
+    response
+        .json::<T>()
+        .await
+        .map_err(|error| format!("PATCH {url}: {error}"))
+}
+
 async fn put_geojson(url: &str, text: String) -> Result<AnnotationLayer, String> {
-    let response = gloo_net::http::Request::put(url)
+    let response = mutation_request(gloo_net::http::Request::put(url))
         .header("Content-Type", "application/geo+json")
         .body(text)
         .map_err(|error| format!("PUT {url}: {error}"))?
@@ -3862,7 +5500,7 @@ async fn put_geojson(url: &str, text: String) -> Result<AnnotationLayer, String>
 }
 
 async fn delete_request(url: &str) -> Result<(), String> {
-    let response = gloo_net::http::Request::delete(url)
+    let response = mutation_request(gloo_net::http::Request::delete(url))
         .send()
         .await
         .map_err(|error| format!("DELETE {url}: {error}"))?;
@@ -3876,8 +5514,26 @@ async fn delete_request(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+async fn delete_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
+    let response = mutation_request(gloo_net::http::Request::delete(url))
+        .send()
+        .await
+        .map_err(|error| format!("DELETE {url}: {error}"))?;
+    if !response.ok() {
+        return Err(format!(
+            "DELETE {url}: {} {}",
+            response.status(),
+            response.text().await.unwrap_or_default()
+        ));
+    }
+    response
+        .json::<T>()
+        .await
+        .map_err(|error| format!("DELETE {url}: {error}"))
+}
+
 async fn post_empty(url: &str) -> Result<(), String> {
-    let response = gloo_net::http::Request::post(url)
+    let response = mutation_request(gloo_net::http::Request::post(url))
         .send()
         .await
         .map_err(|error| format!("POST {url}: {error}"))?;
@@ -3895,10 +5551,43 @@ async fn post_empty(url: &str) -> Result<(), String> {
 fn query_parameter(name: &str) -> Option<String> {
     let search = window().location().search().ok()?;
     let query = search.strip_prefix('?').unwrap_or(&search);
-    query.split('&').find_map(|pair| {
-        let (key, value) = pair.split_once('=')?;
-        (key == name).then(|| value.replace("%2F", "/").replace('+', " "))
-    })
+    serde_urlencoded::from_str::<HashMap<String, String>>(query)
+        .ok()?
+        .remove(name)
+}
+
+fn update_workspace_url(page: WorkspacePage, dataset: Option<&str>, job: Option<&str>) {
+    let location = window().location();
+    let Ok(pathname) = location.pathname() else {
+        return;
+    };
+    let mut query = Vec::new();
+    match page {
+        WorkspacePage::Datasets => {}
+        WorkspacePage::Jobs => query.push("page=jobs".to_owned()),
+        WorkspacePage::Dataset => {
+            if let Some(dataset) = dataset {
+                let encoded = js_sys::encode_uri_component(dataset)
+                    .as_string()
+                    .unwrap_or_default();
+                query.push(format!("dataset={encoded}"));
+            }
+        }
+    }
+    if let Some(job) = job {
+        let encoded = js_sys::encode_uri_component(job)
+            .as_string()
+            .unwrap_or_default();
+        query.push(format!("job={encoded}"));
+    }
+    let url = if query.is_empty() {
+        pathname
+    } else {
+        format!("{pathname}?{}", query.join("&"))
+    };
+    if let Ok(history) = window().history() {
+        let _ = history.replace_state_with_url(&JsValue::NULL, "", Some(&url));
+    }
 }
 
 /// A pane's size in physical pixels: the renderer's targets are sized in device pixels.
@@ -3962,7 +5651,20 @@ pub fn App() -> impl IntoView {
         }
         if (ev.ctrl_key() || ev.meta_key()) && ev.key().eq_ignore_ascii_case("z") {
             ev.prevent_default();
-            session.undo_annotations();
+            if session.sam_mode.get_untracked() {
+                if ev.shift_key() {
+                    session.redo_sam_prompt();
+                } else {
+                    session.undo_sam_prompt();
+                }
+            } else {
+                session.undo_annotations();
+            }
+        } else if (ev.ctrl_key() || ev.meta_key()) && ev.key().eq_ignore_ascii_case("y") {
+            ev.prevent_default();
+            if session.sam_mode.get_untracked() {
+                session.redo_sam_prompt();
+            }
         } else if ev.key() == "Escape" {
             session.annotation_draft.set(Vec::new());
             session.gate_polygon_draft.set(Vec::new());
@@ -3970,6 +5672,10 @@ pub fn App() -> impl IntoView {
         } else if ev.key() == "Enter" && session.gate_polygon_draft.get_untracked().len() >= 3 {
             session.set_polygon_gate(session.gate_polygon_draft.get_untracked());
             session.gate_polygon_draft.set(Vec::new());
+        } else if ev.key() == "Enter"
+            && session.annotation_tool.get_untracked() == AnnotationTool::SamPolygon
+        {
+            session.finish_sam_polygon();
         } else if ev.key() == "Enter"
             && matches!(
                 session.annotation_tool.get_untracked(),
@@ -3997,9 +5703,26 @@ pub fn App() -> impl IntoView {
         }
     });
     view! {
-        <div class="workspace">
+        <Show when=move || auth_blocked(session)>
+            <LoginPage/>
+        </Show>
+        <div class="workspace" class:auth-blocked=move || auth_blocked(session)>
             <nav class="workspace-tabs">
-                <button class="brand" title="Show datasets" on:click=move |_| session.show_browser.set(true)>"ROZT"</button>
+                <button class="brand" title="Show datasets" on:click=move |_| {
+                    session.workspace_page.set(WorkspacePage::Datasets);
+                    update_workspace_url(WorkspacePage::Datasets, None, None);
+                }>"ROZT"</button>
+                <button class="tab" class:active=move || session.workspace_page.get() == WorkspacePage::Jobs on:click=move |_| session.show_jobs()>
+                    {move || {
+                        let jobs = session.jobs.get();
+                        let active = jobs.iter().filter(|job| !job.state.terminal()).count();
+                        let failed = jobs.iter().filter(|job| matches!(job.state,
+                            JobLifecycleState::Failed | JobLifecycleState::Lost | JobLifecycleState::CleanupFailed)).count();
+                        format!("Jobs{}{}",
+                            (active > 0).then(|| format!(" ({active})")).unwrap_or_default(),
+                            (failed > 0).then(|| format!(" · {failed} failed")).unwrap_or_default())
+                    }}
+                </button>
                 <For
                     each=move || session.open_datasets.get()
                     key=|name| name.clone()
@@ -4008,7 +5731,7 @@ pub fn App() -> impl IntoView {
                         let close_name = name.clone();
                         let active_name = name.clone();
                         view! {
-                            <span class="tab" class:active=move || session.dataset.get().as_ref() == Some(&active_name) && !session.show_browser.get() on:click=move |_| session.open(open_name.clone())>
+                            <span class="tab" class:active=move || session.dataset.get().as_ref() == Some(&active_name) && session.workspace_page.get() == WorkspacePage::Dataset on:click=move |_| session.open(open_name.clone())>
                                 {name}
                                 <button class="tab-close" title="Close dataset" on:click=move |ev| { ev.stop_propagation(); session.close_tab(close_name.clone()); }>"✕"</button>
                             </span>
@@ -4016,31 +5739,103 @@ pub fn App() -> impl IntoView {
                     }
                 />
                 <span class="spacer"></span>
+                <Show when=move || session.auth_session.get().is_some_and(|auth| auth.required && auth.authenticated)>
+                    <button class="plain-button" on:click=move |_| session.logout()>{move || session.auth_session.get().and_then(|auth| auth.username).unwrap_or_default()}</button>
+                </Show>
                 <span class="origin">{move || session.origin.get()}</span>
             </nav>
-            <Show when=move || session.dataset.get().is_some() && !session.show_browser.get() fallback=move || view! { <FrontPage/> }>
-                <div class="app-container" class:probing=move || !session.dataset_layout_ready.get()>
-                    <ViewerShell/>
-                    <button
-                        class="panel-toggle"
-                        class:collapsed=move || !session.panel_open.get()
-                        title="Show or hide the layer panel"
-                        on:click=move |_| session.panel_open.update(|open| *open = !*open)
-                    >
-                        {move || if session.panel_open.get() { "»" } else { "«" }}
-                    </button>
-                    <Sidebar/>
-                    <Show when=move || !session.dataset_layout_ready.get()>
-                        <div class="dataset-loading">
-                            <span class="busy">"●"</span>
-                            <span>{move || session.status.get()}</span>
-                            <Show when=move || session.error.get().is_some()>
-                                <span class="error">{move || session.error.get().unwrap_or_default()}</span>
-                            </Show>
-                        </div>
-                    </Show>
-                </div>
+            <Show when=move || session.workspace_page.get() == WorkspacePage::Jobs fallback=move || view! {
+                <Show when=move || session.dataset.get().is_some() && session.workspace_page.get() == WorkspacePage::Dataset fallback=move || view! { <FrontPage/> }>
+                    <div class="app-container" class:probing=move || !session.dataset_layout_ready.get()>
+                        <ViewerShell/>
+                        <button
+                            class="panel-toggle"
+                            class:collapsed=move || !session.panel_open.get()
+                            title="Show or hide the layer panel"
+                            on:click=move |_| session.panel_open.update(|open| *open = !*open)
+                        >
+                            {move || if session.panel_open.get() { "»" } else { "«" }}
+                        </button>
+                        <Sidebar/>
+                        <Show when=move || !session.dataset_layout_ready.get()>
+                            <div class="dataset-loading">
+                                // A refused first view is an answer, not a wait: no busy dot,
+                                // and the action that fixes the store.
+                                <Show when=move || !dataset_refused(session) fallback=|| view! {
+                                    <span class="refused-title">"This dataset cannot be displayed as stored."</span>
+                                }>
+                                    <span class="busy">"●"</span>
+                                    <span>{move || session.status.get()}</span>
+                                </Show>
+                                <Show when=move || session.error.get().is_some()>
+                                    <span class="error">{move || session.error.get().unwrap_or_default()}</span>
+                                </Show>
+                                // A dataset whose 2D view is refused never finishes loading; say
+                                // what its storage allows in 3D as well.
+                                {move || {
+                                    let shown = session.error.get().unwrap_or_default();
+                                    session.layers.get().into_iter()
+                                        .filter_map(|layer| layer.storage?.three_d_error)
+                                        .filter(|error| *error != shown)
+                                        .map(|error| view! { <span class="error">{error}</span> })
+                                        .collect_view()
+                                }}
+                                <Show when=move || dataset_refused(session)>
+                                    {move || session.dataset.get().map(|dataset| view! { <BuildPyramidAction dataset=dataset/> })}
+                                    <button class="plain-button" on:click=move |_| {
+                                        if let Some(name) = session.dataset.get_untracked() { session.close_tab(name); }
+                                    }>"Close dataset"</button>
+                                </Show>
+                            </div>
+                        </Show>
+                    </div>
+                </Show>
+            }>
+                <JobsPage/>
             </Show>
+        </div>
+    }
+}
+
+/// The opened dataset's first view was refused for its storage (or its storage rules out every
+/// view): the loading overlay then shows why and how to fix it instead of waiting.
+fn dataset_refused(session: Session) -> bool {
+    session
+        .error
+        .get()
+        .is_some_and(|error| is_unrenderable_message(&error))
+        || session.layers.get().iter().any(|layer| {
+            layer
+                .storage
+                .as_ref()
+                .is_some_and(|storage| storage.two_d_error.is_some())
+        })
+}
+
+fn auth_blocked(session: Session) -> bool {
+    session.auth_checked.get()
+        && session
+            .auth_session
+            .get()
+            .is_some_and(|auth| auth.required && !auth.authenticated)
+}
+
+#[component]
+fn LoginPage() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let username = RwSignal::new("guest".to_owned());
+    let password = RwSignal::new(String::new());
+    let submit = move || session.login(username.get_untracked(), password.get_untracked());
+    view! {
+        <div class="login-page">
+            <form class="login-card" on:submit=move |ev| { ev.prevent_default(); submit(); }>
+                <h1>"ROZT"</h1>
+                <div class="subtitle">"Sign in to this server"</div>
+                <label>"User"<input autocomplete="username" prop:value=move || username.get() on:input=move |ev| username.set(event_target_value(&ev))/></label>
+                <label>"Password"<input type="password" autocomplete="current-password" prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev))/></label>
+                <button type="submit" class="accent-button">"Sign in"</button>
+                <Show when=move || session.error.get().is_some()><div class="error">{move || session.error.get().unwrap_or_default()}</div></Show>
+            </form>
         </div>
     }
 }
@@ -4099,6 +5894,555 @@ fn FrontPage() -> impl IntoView {
                 </Show>
             </div>
         </div>
+    }
+}
+
+fn selected_job_output(
+    root: RwSignal<String>,
+    name: RwSignal<String>,
+    replace: RwSignal<bool>,
+) -> JobOutputTarget {
+    let configured_root_id = root.get_untracked();
+    if configured_root_id.is_empty() {
+        JobOutputTarget::default()
+    } else {
+        JobOutputTarget::SeparateDataset {
+            configured_root_id,
+            relative_name: name.get_untracked(),
+            conflict_policy: if replace.get_untracked() {
+                JobOutputConflictPolicy::Replace
+            } else {
+                JobOutputConflictPolicy::Fail
+            },
+        }
+    }
+}
+
+#[component]
+fn JobsPage() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let selected_job_phase = RwSignal::new(None::<usize>);
+    let selected_dataset = RwSignal::new(String::new());
+    let sam_channel = RwSignal::new(0_u32);
+    let sam_timepoint = RwSignal::new(0_u32);
+    let sam_points = RwSignal::new(32_u32);
+    let sam_batch = RwSignal::new(32_u32);
+    let sam_window = RwSignal::new(1024_u32);
+    let sam_overlap = RwSignal::new(128_u32);
+    let sam_minimum_area = RwSignal::new(0_u32);
+    let sam_z_start = RwSignal::new(String::new());
+    let sam_z_end = RwSignal::new(String::new());
+    let sam_review_before_publish = RwSignal::new(true);
+    let measure_label = RwSignal::new(String::new());
+    let measure_result = RwSignal::new(String::new());
+    let measure_channel = RwSignal::new(0_u32);
+    let measure_timepoint = RwSignal::new(0_u32);
+    let measure_replace = RwSignal::new(false);
+    let cellpose_result = RwSignal::new("cellpose".to_owned());
+    let cellpose_channel = RwSignal::new(0_u32);
+    let stardist_result = RwSignal::new("stardist".to_owned());
+    let stardist_channel = RwSignal::new(0_u32);
+    let output_root = RwSignal::new(String::new());
+    let output_name = RwSignal::new(String::new());
+    let output_replace = RwSignal::new(false);
+    view! {
+        <div class="jobs-page">
+            <div class="jobs-toolbar">
+                <div>
+                    <h1>"Jobs"</h1>
+                    <div class="subtitle">"Background processing stays available when datasets are closed."</div>
+                </div>
+                <span class="spacer"></span>
+                <select on:change=move |ev| selected_dataset.set(event_target_value(&ev))>
+                    <option value="">"Select dataset"</option>
+                    <For each=move || session.datasets.get() key=|name| name.clone() children=move |name| view! {
+                        <option value=name.clone()>{name.clone()}</option>
+                    }/>
+                </select>
+                <button class="accent-button" disabled=move || session.datasets.get().is_empty() on:click=move |_| {
+                    let dataset = match selected_dataset.get_untracked() {
+                        value if !value.is_empty() => value,
+                        _ => session.datasets.get_untracked().into_iter().next().unwrap_or_default(),
+                    };
+                    if !dataset.is_empty() { session.inspect_dataset_job(dataset); }
+                }>"Inspect dataset"</button>
+                <Show when=move || !session.job_output_roots.get().is_empty()>
+                    <div class="job-output-target">
+                        <label>"Output"
+                            <select on:change=move |ev| output_root.set(event_target_value(&ev))>
+                                <option value="">"Input dataset"</option>
+                                <For each=move || session.job_output_roots.get() key=|root| root.id.clone() children=move |root| view! {
+                                    <option value=root.id.clone()>{root.display_name}</option>
+                                }/>
+                            </select>
+                        </label>
+                        <Show when=move || !output_root.get().is_empty()>
+                            <label>"Dataset name"
+                                <input placeholder="result.ome.zarr" prop:value=move || output_name.get()
+                                    on:input=move |ev| output_name.set(event_target_value(&ev))/>
+                            </label>
+                            <label><input type="checkbox" prop:checked=move || output_replace.get()
+                                on:change=move |ev| output_replace.set(event_target_checked(&ev))/>" Replace existing dataset"</label>
+                        </Show>
+                    </div>
+                </Show>
+                <Show when=move || session.job_definitions.get().iter().any(|definition| definition.id == "sam.whole-image")>
+                    <details class="job-submit-panel"><summary>"Whole-image SAM"</summary>
+                        <div class="job-submit-grid">
+                            <label>"Result"<input aria-label="SAM result name" prop:value=move || session.sam_result_name.get() on:input=move |ev| session.sam_result_name.set(event_target_value(&ev))/></label>
+                            <label>"Channel"<input type="number" min="0" prop:value=move || sam_channel.get().to_string() on:change=move |ev| set_u32_signal(sam_channel, &ev)/></label>
+                            <label>"Time"<input type="number" min="0" prop:value=move || sam_timepoint.get().to_string() on:change=move |ev| set_u32_signal(sam_timepoint, &ev)/></label>
+                            <label>"Points/side"<input type="number" min="1" prop:value=move || sam_points.get().to_string() on:change=move |ev| set_u32_signal(sam_points, &ev)/></label>
+                            <label>"Batch"<input type="number" min="1" prop:value=move || sam_batch.get().to_string() on:change=move |ev| set_u32_signal(sam_batch, &ev)/></label>
+                            <label>"Window"<input type="number" min="256" max="2048" prop:value=move || sam_window.get().to_string() on:change=move |ev| set_u32_signal(sam_window, &ev)/></label>
+                            <label>"Overlap"<input type="number" min="0" prop:value=move || sam_overlap.get().to_string() on:change=move |ev| set_u32_signal(sam_overlap, &ev)/></label>
+                            <label>"Min area"<input type="number" min="0" prop:value=move || sam_minimum_area.get().to_string() on:change=move |ev| set_u32_signal(sam_minimum_area, &ev)/></label>
+                            <label>"Z start"<input type="number" min="0" placeholder="first" prop:value=move || sam_z_start.get() on:input=move |ev| sam_z_start.set(event_target_value(&ev))/></label>
+                            <label>"Z end"<input type="number" min="1" placeholder="last + 1" prop:value=move || sam_z_end.get() on:input=move |ev| sam_z_end.set(event_target_value(&ev))/></label>
+                            <label><input type="checkbox" prop:checked=move || sam_review_before_publish.get()
+                                on:change=move |ev| sam_review_before_publish.set(event_target_checked(&ev))/>" Review before publishing"</label>
+                        </div>
+                        <button class="accent-button" disabled=move || session.datasets.get().is_empty() || session.sam_result_name.get().trim().is_empty()
+                            || (!output_root.get().is_empty() && output_name.get().trim().is_empty())
+                            on:click=move |_| {
+                                let dataset = match selected_dataset.get_untracked() {
+                                    value if !value.is_empty() => value,
+                                    _ => session.datasets.get_untracked().into_iter().next().unwrap_or_default(),
+                                };
+                                if !dataset.is_empty() { session.whole_image_sam_job(dataset, SamWholeImageJobPayload {
+                                    result_name: session.sam_result_name.get_untracked(), channel: sam_channel.get_untracked(),
+                                    timepoint: sam_timepoint.get_untracked(), points_per_side: sam_points.get_untracked(),
+                                    points_per_batch: sam_batch.get_untracked(), window_size: sam_window.get_untracked(),
+                                    overlap: sam_overlap.get_untracked(), minimum_area: sam_minimum_area.get_untracked(),
+                                    z_start: sam_z_start.get_untracked().parse().ok(), z_end: sam_z_end.get_untracked().parse().ok(),
+                                    review_before_publish: sam_review_before_publish.get_untracked(),
+                                }, selected_job_output(output_root, output_name, output_replace)); }
+                            }>"Run whole-image SAM"</button>
+                    </details>
+                </Show>
+                <Show when=move || session.job_definitions.get().iter().any(|definition| definition.id == "cellpose.segment")>
+                    <details class="job-submit-panel"><summary>"Cellpose"</summary>
+                        <div class="job-submit-grid">
+                            <label>"Result"<input prop:value=move || cellpose_result.get()
+                                on:input=move |ev| cellpose_result.set(event_target_value(&ev))/></label>
+                            <label>"Channel"<input type="number" min="0" prop:value=move || cellpose_channel.get().to_string()
+                                on:change=move |ev| set_u32_signal(cellpose_channel, &ev)/></label>
+                        </div>
+                        <button class="accent-button" disabled=move || session.datasets.get().is_empty() || cellpose_result.get().trim().is_empty()
+                            || (!output_root.get().is_empty() && output_name.get().trim().is_empty())
+                            on:click=move |_| {
+                                let dataset = match selected_dataset.get_untracked() { value if !value.is_empty() => value,
+                                    _ => session.datasets.get_untracked().into_iter().next().unwrap_or_default() };
+                                if !dataset.is_empty() { session.cellpose_job(dataset, CellposeJobPayload {
+                                    result_name: cellpose_result.get_untracked(), channel: cellpose_channel.get_untracked(),
+                                    halo: 64, blocks: vec![512,1024,2048], diameter: None,
+                                    cellprob_threshold: 0.0, flow_threshold: 0.4, minimum_size: 15,
+                                    batch_size: 8, empty_below: 0.0, replace: false,
+                                }, selected_job_output(output_root, output_name, output_replace)); }
+                            }>"Run Cellpose"</button>
+                    </details>
+                </Show>
+                <Show when=move || session.job_definitions.get().iter().any(|definition| definition.id == "stardist.segment")>
+                    <details class="job-submit-panel"><summary>"StarDist"</summary>
+                        <div class="job-submit-grid">
+                            <label>"Result"<input prop:value=move || stardist_result.get()
+                                on:input=move |ev| stardist_result.set(event_target_value(&ev))/></label>
+                            <label>"Channel"<input type="number" min="0" prop:value=move || stardist_channel.get().to_string()
+                                on:change=move |ev| set_u32_signal(stardist_channel, &ev)/></label>
+                        </div>
+                        <button class="accent-button" disabled=move || session.datasets.get().is_empty() || stardist_result.get().trim().is_empty()
+                            || (!output_root.get().is_empty() && output_name.get().trim().is_empty())
+                            on:click=move |_| {
+                                let dataset = match selected_dataset.get_untracked() { value if !value.is_empty() => value,
+                                    _ => session.datasets.get_untracked().into_iter().next().unwrap_or_default() };
+                                if !dataset.is_empty() { session.stardist_job(dataset, StardistJobPayload {
+                                    result_name: stardist_result.get_untracked(), channel: stardist_channel.get_untracked(),
+                                    halo: 64, blocks: vec![512,1024,2048], low: 0.0, high: 255.0,
+                                    probability_threshold: None, nms_threshold: None,
+                                    empty_below: 0.0, replace: false,
+                                }, selected_job_output(output_root, output_name, output_replace)); }
+                            }>"Run StarDist"</button>
+                    </details>
+                </Show>
+                <Show when=move || session.job_definitions.get().iter().any(|definition| definition.id == "labels.measure")>
+                    <details class="job-submit-panel"><summary>"Measure label objects"</summary>
+                        <div class="job-submit-grid">
+                            <label>"Label result"<input placeholder="cellpose" prop:value=move || measure_label.get()
+                                on:input=move |ev| measure_label.set(event_target_value(&ev))/></label>
+                            <label>"Table result"<input placeholder="cellpose-measurements" prop:value=move || measure_result.get()
+                                on:input=move |ev| measure_result.set(event_target_value(&ev))/></label>
+                            <label>"Channel"<input type="number" min="0" prop:value=move || measure_channel.get().to_string()
+                                on:change=move |ev| set_u32_signal(measure_channel, &ev)/></label>
+                            <label>"Time"<input type="number" min="0" prop:value=move || measure_timepoint.get().to_string()
+                                on:change=move |ev| set_u32_signal(measure_timepoint, &ev)/></label>
+                            <label><input type="checkbox" prop:checked=move || measure_replace.get()
+                                on:change=move |ev| measure_replace.set(event_target_checked(&ev))/>" Replace existing table"</label>
+                        </div>
+                        <button class="accent-button" disabled=move || session.datasets.get().is_empty()
+                            || measure_label.get().trim().is_empty() || measure_result.get().trim().is_empty()
+                            || (!output_root.get().is_empty() && output_name.get().trim().is_empty())
+                            on:click=move |_| {
+                                let dataset = match selected_dataset.get_untracked() {
+                                    value if !value.is_empty() => value,
+                                    _ => session.datasets.get_untracked().into_iter().next().unwrap_or_default(),
+                                };
+                                if !dataset.is_empty() { session.measure_labels_job(dataset, MeasureLabelsJobPayload {
+                                    label_name: measure_label.get_untracked(), result_name: measure_result.get_untracked(),
+                                    channel: measure_channel.get_untracked(), timepoint: measure_timepoint.get_untracked(),
+                                    replace: measure_replace.get_untracked(),
+                                }, selected_job_output(output_root, output_name, output_replace)); }
+                            }>"Measure labels"</button>
+                    </details>
+                </Show>
+                <button class="plain-button" on:click=move |_| session.refresh_jobs()>"Refresh"</button>
+                <button class="plain-button danger" disabled=move || !session.jobs.get().iter().any(|job| job.state.terminal())
+                    title="Remove completed job records and logs; published outputs remain"
+                    on:click=move |_| session.clear_completed_jobs()>"Clear completed"</button>
+            </div>
+            <div class="jobs-layout">
+                <div class="job-list">
+                    <Show when=move || !session.jobs.get().is_empty() fallback=|| view! { <div class="jobs-empty">"No jobs yet."</div> }>
+                        <For each=move || session.jobs.get() key=|job| job.id.clone() children=move |job| {
+                            let id = job.id.clone();
+                            let percent = if job.progress.total == 0 { 0 } else { (100 * job.progress.completed / job.progress.total).min(100) };
+                            let timing = job_timing_summary(&job);
+                            view! {
+                                <button class="job-row" class:active=move || session.selected_job.get().as_ref().is_some_and(|detail| detail.summary.id == id) on:click={
+                                    let id = job.id.clone();
+                                    move |_| {
+                                        selected_job_phase.set(None);
+                                        session.select_job(id.clone());
+                                    }
+                                }>
+                                    <span class="job-main">
+                                        <strong>{job.display_name.clone()}</strong>
+                                        <span class="job-meta">{format!("{} · {} · {} · {} → {}", job.definition_id, job.backend, job.submitter,
+                                            job.input_dataset, job_output_name(&job.output))}</span>
+                                        <span class="job-message">{job.progress.message.clone()}</span>
+                                        <span class="job-meta">{format!("{}{}", timing,
+                                            job.last_heartbeat_at_ms.map(|at| format!(" · heartbeat {}", format_job_timestamp(at))).unwrap_or_default())}</span>
+                                    </span>
+                                    <span class=format!("job-state {}", job_state_name(job.state))>{job_state_name(job.state)}</span>
+                                    <progress max="100" value=percent.to_string()></progress>
+                                </button>
+                            }
+                        }/>
+                    </Show>
+                </div>
+                <div class="job-detail">
+                    {move || session.selected_job.get().map(|detail| {
+                        let id_cancel = detail.summary.id.clone();
+                        let id_pause = detail.summary.id.clone();
+                        let id_resume = detail.summary.id.clone();
+                        let id_approve = detail.summary.id.clone();
+                        let id_reject = detail.summary.id.clone();
+                        let id_preview = detail.summary.id.clone();
+                        let id_retry = detail.summary.id.clone();
+                        let id_retry_cleanup = detail.summary.id.clone();
+                        let id_clear = detail.summary.id.clone();
+                        let id_stdout = detail.summary.id.clone();
+                        let id_stderr = detail.summary.id.clone();
+                        let terminal = detail.summary.state.terminal();
+                        let awaiting_review = detail.summary.state == JobLifecycleState::AwaitingReview;
+                        let previewable = detail.summary.definition_id == "sam.whole-image"
+                            && matches!(detail.summary.state, JobLifecycleState::Starting
+                                | JobLifecycleState::Running | JobLifecycleState::Paused
+                                | JobLifecycleState::AwaitingReview);
+                        let preview_button = previewable.then(|| view! {
+                            <button class="plain-button" on:click=move |_| session.open_job_label_preview(id_preview.clone())>"Preview in viewer"</button>
+                        });
+                        let review_buttons = awaiting_review.then(|| view! {
+                            <button class="accent-button" on:click=move |_| session.job_action(id_approve.clone(), "approve")>"Publish"</button>
+                            <button class="plain-button danger" on:click=move |_| session.job_action(id_reject.clone(), "reject")>"Reject"</button>
+                        });
+                        let supports_pause = session.job_definitions.get_untracked().iter().any(|definition|
+                            definition.id == detail.summary.definition_id && definition.supports_pause);
+                        let pause_button = (supports_pause && detail.summary.state == JobLifecycleState::Running).then(|| view! {
+                            <button class="plain-button" on:click=move |_| session.job_action(id_pause.clone(), "pause")>"Pause"</button>
+                        });
+                        let resume_button = (supports_pause && detail.summary.state == JobLifecycleState::Paused).then(|| view! {
+                            <button class="plain-button" on:click=move |_| session.job_action(id_resume.clone(), "resume")>"Resume"</button>
+                        });
+                        let cleanup_failed = detail.summary.state == JobLifecycleState::CleanupFailed;
+                        let cancelling = matches!(detail.summary.state,
+                            JobLifecycleState::Cancelling | JobLifecycleState::Cleaning | JobLifecycleState::CleanupFailed);
+                        let has_result = detail.result.is_some();
+                        let can_open_result = has_result && detail.summary.state == JobLifecycleState::Succeeded;
+                        let result_text = detail.result.as_ref().map(|result| serde_json::to_string_pretty(result).unwrap_or_default());
+                        let has_result_text = result_text.is_some();
+                        let output_dataset = StoredValue::new(
+                            detail
+                                .result
+                                .as_ref()
+                                .and_then(|result| result.get("outputDataset"))
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or(&detail.summary.input_dataset)
+                                .to_owned(),
+                        );
+                        let lifecycle = detail.lifecycle.clone();
+                        let cleanup = detail.cleanup.clone();
+                        let retry_cleanup_button = cleanup_failed.then(|| view! {
+                            <button class="plain-button" on:click=move |_| session.job_action(id_retry_cleanup.clone(), "retry-cleanup")>"Retry cleanup"</button>
+                        });
+                        let cleanup_view = cleanup.map(|status| {
+                            let removed_count = status.removed_artifacts.len();
+                            let owned_count = status.owned_artifacts.len();
+                            let remaining = (!status.remaining_artifacts.is_empty()).then(|| {
+                                let artifacts = status.remaining_artifacts;
+                                view! {
+                                    <div class="error">"Still present or unverified:"</div>
+                                    <ul>{artifacts.into_iter().map(|artifact| view! { <li><code>{artifact}</code></li> }).collect_view()}</ul>
+                                }
+                            });
+                            let cleanup_error = status.error.map(|error| view! { <div class="error">{error}</div> });
+                            view! {
+                                <section class="job-cleanup-detail">
+                                    <h3>"Cancellation cleanup"</h3>
+                                    <div class="hint">{format!("{removed_count} of {owned_count} owned artifacts removed")}</div>
+                                    {remaining}
+                                    {cleanup_error}
+                                </section>
+                            }
+                        });
+                        view! {
+                            <div class="job-detail-header">
+                                <div><h2>{detail.summary.display_name.clone()}</h2><code>{detail.summary.id.clone()}</code></div>
+                                <span class="spacer"></span>
+                                {preview_button}
+                                {review_buttons}
+                                {pause_button}
+                                {resume_button}
+                                <button class="plain-button" disabled=terminal || cancelling on:click=move |_| session.job_action(id_cancel.clone(), "cancel")>"Cancel"</button>
+                                {retry_cleanup_button}
+                                <button class="plain-button" disabled=!terminal on:click=move |_| session.job_action(id_retry.clone(), "retry")>"Retry"</button>
+                                <button class="plain-button danger" disabled=!terminal on:click=move |_| session.clear_job(id_clear.clone())>"Clear"</button>
+                            </div>
+                            <dl class="job-facts">
+                                <dt>"State"</dt><dd>{job_state_name(detail.summary.state)}</dd>
+                                <dt>"Phase"</dt><dd>{detail.summary.progress.phase.clone()}</dd>
+                                <dt>"Dataset"</dt><dd>{detail.summary.input_dataset.clone()}</dd>
+                                <dt>"Profile"</dt><dd>{detail.summary.resources.profile_id.clone()}</dd>
+                                <dt>"Backend"</dt><dd>{detail.summary.resources.backend.clone()}</dd>
+                                <dt>"CPU / GPU"</dt><dd>{format!("{} / {}{}", detail.summary.resources.cpus_per_node,
+                                    detail.summary.resources.gpus_per_node, detail.summary.resources.gpu_kind.as_ref().map(|kind| format!(" ({kind})")).unwrap_or_default())}</dd>
+                                <dt>"Memory ceiling"</dt><dd>{format_bytes(detail.summary.resources.maximum_memory_per_node)}</dd>
+                                <dt>"Scratch"</dt><dd>{format_bytes(detail.summary.resources.scratch_bytes)}</dd>
+                                <dt>"Wall time"</dt><dd>{format!("{} s", detail.summary.resources.wall_time_seconds)}</dd>
+                                <dt>"Submitted"</dt><dd>{format_job_timestamp(detail.summary.submitted_at_ms)}</dd>
+                                <dt>"Started"</dt><dd>{detail.summary.started_at_ms.map(format_job_timestamp).unwrap_or_else(|| "waiting".into())}</dd>
+                                <dt>"Finished"</dt><dd>{detail.summary.finished_at_ms.map(format_job_timestamp).unwrap_or_else(|| "—".into())}</dd>
+                                <dt>"Last heartbeat"</dt><dd>{detail.summary.last_heartbeat_at_ms.map(format_job_timestamp).unwrap_or_else(|| "—".into())}</dd>
+                            </dl>
+                            {cleanup_view}
+                            {move || session.selected_job_progress.get().map(|progress| {
+                                let eta = progress.eta_ms.map(|ms| format!(" · ETA {}", format_duration_ms(ms))).unwrap_or_default();
+                                let selected = selected_job_phase.get();
+                                let phase = selected
+                                    .and_then(|wanted| progress.phases.iter().find(|phase| phase.phase == wanted).cloned())
+                                    .or_else(|| progress.phases.last().cloned());
+                                let phase_options = progress.phases.iter().map(|phase| phase.phase).collect::<Vec<_>>();
+                                let default_phase = phase_options.last().copied();
+                                let has_multiple_phases = phase_options.len() > 1;
+                                view! {
+                                    <section class="job-progress-detail">
+                                        <div class="job-section-heading">
+                                            <h3>{format!("Blockflow progress · {:.1}% · elapsed {}{eta}", progress.percent * 100.0, format_duration_ms(progress.elapsed_ms))}</h3>
+                                            <Show when=move || has_multiple_phases>
+                                                <label>"Phase "
+                                                    <select on:change=move |event| selected_job_phase.set(event_target_value(&event).parse().ok())>
+                                                        {phase_options.clone().into_iter().map(|phase| view! {
+                                                            <option value=phase.to_string() selected=move || selected_job_phase.get().or(default_phase) == Some(phase)>{phase}</option>
+                                                        }).collect_view()}
+                                                    </select>
+                                                </label>
+                                            </Show>
+                                        </div>
+                                        {phase.map(|phase| {
+                                            let (columns, tiles) = aggregate_job_tiles(&phase);
+                                            view! {
+                                                <div class="job-chunk-grid" style=format!("--job-grid-columns:{columns}")>
+                                                    {tiles.into_iter().map(|(index,state)| view! {
+                                                        <span class=format!("job-chunk {}", job_tile_state_name(state))
+                                                            style=format!("grid-column:{};grid-row:{}",index[0]+1,index[1]+1)
+                                                            title=format!("x={} y={} · {}",index[0],index[1],job_tile_state_name(state))></span>
+                                                    }).collect_view()}
+                                                </div>
+                                                <div class="hint">{format!("Phase {} · {}/{} blocks{}", phase.phase, phase.completed, phase.total,
+                                                    if progress.detail_complete { "" } else { " · detail truncated" })}</div>
+                                            }.into_any()
+                                        })}
+                                    </section>
+                                }.into_any()
+                            })}
+                            <h3>"Output"</h3>
+                            <Show when=move || can_open_result>
+                                <button class="accent-button" on:click=move |_| session.open(output_dataset.get_value())>"Open published dataset"</button>
+                                <button class="plain-button" on:click=move |_| session.refresh_features()>"Refresh dataset layers"</button>
+                            </Show>
+                            <Show when=move || has_result_text>
+                                <pre>{result_text.clone().unwrap_or_default()}</pre>
+                            </Show>
+                            <section class="job-log-section">
+                                <div class="job-section-heading"><h3>"Standard output"</h3>
+                                    <button class="plain-button" on:click=move |_| session.download_job_log(id_stdout.clone(), "stdout")>"Download"</button>
+                                </div>
+                                <pre>{move || session.selected_job_stdout.get()}</pre>
+                            </section>
+                            <section class="job-log-section">
+                                <div class="job-section-heading"><h3>"Standard error"</h3>
+                                    <button class="plain-button" on:click=move |_| session.download_job_log(id_stderr.clone(), "stderr")>"Download"</button>
+                                </div>
+                                <Show when=move || !session.selected_job_stderr.get().is_empty() fallback=|| view! { <div class="hint">"No error output."</div> }>
+                                    <pre class="error">{move || session.selected_job_stderr.get()}</pre>
+                                </Show>
+                            </section>
+                            <details open><summary>"Blockflow events"</summary>
+                                <ol class="job-event-list">{move || session.selected_job_events.get().into_iter().map(|event| {
+                                    let kind = event.get("type").and_then(|value| value.as_str()).unwrap_or("event").to_owned();
+                                    let detail = serde_json::to_string(&event).unwrap_or_default();
+                                    view! { <li><strong>{kind}</strong><code>{detail}</code></li> }
+                                }).collect_view()}</ol>
+                            </details>
+                            <details open><summary>"Timeline"</summary>
+                                <ol class="job-timeline">{lifecycle.into_iter().map(|event| {
+                                    let at = event.get("atMs").and_then(|value| value.as_u64()).map(|value| value.to_string()).unwrap_or_default();
+                                    let state = event.get("state").and_then(|value| value.as_str()).unwrap_or("event").to_owned();
+                                    let message = event.get("message").and_then(|value| value.as_str()).unwrap_or_default().to_owned();
+                                    view! { <li><time>{at}</time><strong>{state}</strong><span>{message}</span></li> }
+                                }).collect_view()}</ol>
+                            </details>
+                            <details><summary>"Manifest"</summary><pre>{serde_json::to_string_pretty(&detail.manifest).unwrap_or_default()}</pre></details>
+                        }.into_any()
+                    }).unwrap_or_else(|| view! { <div class="jobs-empty">"Select a job to inspect its progress, logs, and manifest."</div> }.into_any())}
+                </div>
+            </div>
+        </div>
+    }
+}
+
+fn set_u32_signal(signal: RwSignal<u32>, event: &web_sys::Event) {
+    if let Ok(value) = event_target_value(event).parse() {
+        signal.set(value);
+    }
+}
+
+fn format_duration_ms(milliseconds: u64) -> String {
+    let seconds = milliseconds / 1_000;
+    let hours = seconds / 3_600;
+    let minutes = seconds % 3_600 / 60;
+    let seconds = seconds % 60;
+    if hours > 0 {
+        format!("{hours}h {minutes:02}m")
+    } else if minutes > 0 {
+        format!("{minutes}m {seconds:02}s")
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+fn format_job_timestamp(milliseconds: u64) -> String {
+    js_sys::Date::new(&JsValue::from_f64(milliseconds as f64))
+        .to_locale_string("en-GB", &JsValue::UNDEFINED)
+        .as_string()
+        .unwrap_or_else(|| milliseconds.to_string())
+}
+
+fn job_timing_summary(job: &JobSummary) -> String {
+    let now = js_sys::Date::now().max(0.0) as u64;
+    let queued_until = job.started_at_ms.or(job.finished_at_ms).unwrap_or(now);
+    let queue = format_duration_ms(queued_until.saturating_sub(job.submitted_at_ms));
+    let mut parts = vec![format!("queued {queue}")];
+    if let Some(started) = job.started_at_ms {
+        let run_until = job.finished_at_ms.unwrap_or(now);
+        parts.push(format!(
+            "run {}",
+            format_duration_ms(run_until.saturating_sub(started))
+        ));
+    }
+    parts.push(format!(
+        "submitted {}",
+        format_job_timestamp(job.submitted_at_ms)
+    ));
+    parts.join(" · ")
+}
+
+fn job_output_name(output: &JobOutputTarget) -> String {
+    match output {
+        JobOutputTarget::InInputDataset { group_name, .. } => group_name
+            .as_deref()
+            .map(|name| format!("input dataset/{name}"))
+            .unwrap_or_else(|| "input dataset".into()),
+        JobOutputTarget::SeparateDataset {
+            configured_root_id,
+            relative_name,
+            ..
+        } => format!("{configured_root_id}:{relative_name}"),
+    }
+}
+
+fn job_state_name(state: JobLifecycleState) -> &'static str {
+    match state {
+        JobLifecycleState::Accepted => "accepted",
+        JobLifecycleState::Starting => "starting",
+        JobLifecycleState::Running => "running",
+        JobLifecycleState::Paused => "paused",
+        JobLifecycleState::AwaitingReview => "awaiting-review",
+        JobLifecycleState::Cancelling => "cancelling",
+        JobLifecycleState::Cleaning => "cleaning",
+        JobLifecycleState::CleanupFailed => "cleanup-failed",
+        JobLifecycleState::Cancelled => "cancelled",
+        JobLifecycleState::Succeeded => "succeeded",
+        JobLifecycleState::Failed => "failed",
+        JobLifecycleState::Lost => "lost",
+    }
+}
+
+fn job_tile_state_name(state: JobTileState) -> &'static str {
+    match state {
+        JobTileState::Pending => "pending",
+        JobTileState::Running => "running",
+        JobTileState::Computed => "computed",
+        JobTileState::ShortCircuited => "short-circuited",
+    }
+}
+
+fn aggregate_job_tiles(phase: &JobPhaseProgress) -> (usize, Vec<([usize; 2], JobTileState)>) {
+    use std::collections::BTreeMap;
+    let rank = |state| match state {
+        JobTileState::Pending => 0,
+        JobTileState::Running => 1,
+        JobTileState::ShortCircuited => 2,
+        JobTileState::Computed => 3,
+    };
+    let mut aggregate = BTreeMap::<[usize; 2], JobTileState>::new();
+    for tile in &phase.tiles {
+        let index = [tile.index[0], tile.index[1]];
+        aggregate
+            .entry(index)
+            .and_modify(|state| {
+                // Aggregate z by the least complete state, making a partially processed column
+                // visible rather than letting one finished slice hide it.
+                if rank(tile.state) < rank(*state) {
+                    *state = tile.state;
+                }
+            })
+            .or_insert(tile.state);
+    }
+    let columns = aggregate
+        .keys()
+        .map(|index| index[0] + 1)
+        .max()
+        .unwrap_or(1);
+    (columns, aggregate.into_iter().collect())
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
     }
 }
 
@@ -4287,7 +6631,13 @@ fn ViewerShell() -> impl IntoView {
                             <button class="tool-button" title="Reset the camera" on:click=move |_| { session.camera.set(Camera::default()); session.request_volume(); }>"Reset view"</button>
                         </div>
                     </Show>
-                    <div class="tool-group annotation-tools" title="Annotation and measurement tools for the XY slice">
+                    <button class="tool-button sam-mode-button" class:active=move || session.sam_mode.get()
+                        title="Segment with SAM prompts" on:click=move |_| {
+                            session.sam_mode.update(|active| *active = !*active);
+                            session.annotation_draft.set(Vec::new());
+                            session.annotation_tool.set(if session.sam_mode.get_untracked() { AnnotationTool::SamPositive } else { AnnotationTool::Pan });
+                        }>"SAM"</button>
+                    <div class="tool-group annotation-tools" class:hidden=move || session.sam_mode.get() title="Annotation and measurement tools for the XY slice">
                         {[
                             AnnotationTool::Pan, AnnotationTool::Select, AnnotationTool::Point,
                             AnnotationTool::Rectangle, AnnotationTool::Ellipse, AnnotationTool::Polygon,
@@ -4300,6 +6650,136 @@ fn ViewerShell() -> impl IntoView {
                         }).collect_view()}
                         <button class="tool-button" title="Undo the last annotation edit" aria-label="Undo"
                             on:click=move |_| session.undo_annotations()>"↶"</button>
+                    </div>
+                    <div class="tool-group sam-tools" class:hidden=move || !session.sam_mode.get() title="SAM prompts in level-zero image coordinates">
+                        {[AnnotationTool::SamPositive, AnnotationTool::SamNegative, AnnotationTool::SamBox, AnnotationTool::SamPolygon,
+                            AnnotationTool::SamBrushAdd, AnnotationTool::SamBrushSubtract, AnnotationTool::SamBrushErase]
+                            .into_iter().map(|tool| view! {
+                                <button class="tool-button" title=tool.label() aria-label=tool.label()
+                                    class:active=move || session.annotation_tool.get() == tool
+                                    on:click=move |_| { session.annotation_tool.set(tool); session.annotation_draft.set(Vec::new()); }>{annotation_tool_icon(tool)}</button>
+                            }).collect_view()}
+                        <label class="sam-brush-size" title="Brush radius in level-zero pixels">"r"
+                            <input type="number" min="1" max="256" prop:value=move || session.sam_brush_radius.get().to_string()
+                                on:change=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<f64>() { session.sam_brush_radius.set(value.clamp(1.0,256.0)); } }/>
+                        </label>
+                        <button class="tool-button" title="Undo SAM prompt" on:click=move |_| session.undo_sam_prompt()>"↶"</button>
+                        <button class="tool-button" title="Redo SAM prompt" on:click=move |_| session.redo_sam_prompt()>"↷"</button>
+                        <button class="tool-button" title="Clear SAM prompts" on:click=move |_| session.clear_sam_prompts()>"Clear"</button>
+                        <button class="tool-button primary" disabled=move || session.sam_inference.get()
+                            title="Run SAM for the current prompts" on:click=move |_| session.request_sam_preview()>"Preview"</button>
+                        <label class="sam-z-range" title="Inclusive z range for temporal SAM propagation">"z"
+                            <input type="number" min="0" aria-label="SAM propagation first z"
+                                prop:value=move || session.sam_z_start.get().to_string()
+                                on:change=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<u32>() { session.sam_z_start.set(value); } }/>
+                            <span>"–"</span>
+                            <input type="number" min="0" aria-label="SAM propagation last z"
+                                prop:value=move || session.sam_z_end.get().to_string()
+                                on:change=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<u32>() { session.sam_z_end.set(value); } }/>
+                        </label>
+                        <select aria-label="SAM propagation direction" title="Direction from the prompted slice"
+                            on:change=move |ev| session.sam_direction.set(match event_target_value(&ev).as_str() {
+                                "forward" => SamPropagationDirection::Forward,
+                                "reverse" => SamPropagationDirection::Reverse,
+                                _ => SamPropagationDirection::Both,
+                            })>
+                            <option value="both" prop:selected=move || session.sam_direction.get() == SamPropagationDirection::Both>"Both"</option>
+                            <option value="forward" prop:selected=move || session.sam_direction.get() == SamPropagationDirection::Forward>"Forward"</option>
+                            <option value="reverse" prop:selected=move || session.sam_direction.get() == SamPropagationDirection::Reverse>"Reverse"</option>
+                        </select>
+                        <button class="tool-button primary" disabled=move || { session.sam_inference.get() || session.sam_z_start.get() > session.sam_z_end.get() }
+                            title="Propagate the prompted object through z" on:click=move |_| session.start_sam_propagation()>"Propagate z"</button>
+                        <Show when=move || session.sam_propagation.get().is_some_and(|status| status.state == SamPropagationState::Ready)>
+                            <input class="sam-result-name" aria-label="Propagated SAM result name"
+                                title="New 3D label result name" prop:value=move || session.sam_result_name.get()
+                                on:input=move |ev| session.sam_result_name.set(event_target_value(&ev))/>
+                            <label class="sam-label-id" title="Nonzero label ID for the propagated object">"ID"
+                                <input type="number" min="1" step="1" prop:value=move || session.sam_label_id.get().to_string()
+                                    on:change=move |ev| { if let Ok(value) = event_target_value(&ev).parse::<u64>() { session.sam_label_id.set(value.max(1)); } }/>
+                            </label>
+                            <button class="tool-button" disabled=move || session.sam_inference.get()
+                                title="Correct the propagated object from prompts on this slice"
+                                on:click=move |_| session.correct_sam_propagation()>"Correct z"</button>
+                            <button class="tool-button primary"
+                                disabled=move || session.sam_inference.get() || session.sam_result_name.get().trim().is_empty()
+                                title="Publish all propagated slices as one 3D label object and measurement row"
+                                on:click=move |_| session.commit_sam_propagation()>"Accept 3D"</button>
+                        </Show>
+                        <Show when=move || session.sam_propagation.get().is_some_and(|status| !status.state.terminal())>
+                            <button class="tool-button" title="Cancel z propagation"
+                                on:click=move |_| session.cancel_sam_propagation()>"Cancel"</button>
+                        </Show>
+                        {move || session.sam_propagation.get().map(|status| view! {
+                            <span class="sam-propagation-progress" title=format!("{:?}", status.state)>
+                                {format!("{}/{} z", status.completed, status.total)}
+                            </span>
+                        })}
+                        <Show when=move || session.sam_inference.get()><span class="busy">"●"</span></Show>
+                        {move || session.sam_preview.get().map(|preview| view! {
+                            <span class="sam-candidates">
+                                {preview.candidates.into_iter().map(|candidate| {
+                                    let id = candidate.candidate;
+                                    let score = candidate.score;
+                                    view! {
+                                        <button class="tool-button" class:active=move || session.sam_candidate.get() == id
+                                            title=format!("Candidate {} score {:.3}",id+1,score)
+                                            on:click=move |_| session.sam_candidate.set(id)>{format!("{score:.2}")}</button>
+                                    }
+                                }).collect_view()}
+                            </span>
+                        })}
+                        <Show when=move || session.sam_preview.get().is_some() && session.sam_propagation.get().is_none()>
+                            <select aria-label="SAM commit operation" title="How the selected candidate changes the label result"
+                                on:change=move |ev| {
+                                    let mode = match event_target_value(&ev).as_str() {
+                                        "add" => SamAcceptMode::Add,
+                                        "replace" => SamAcceptMode::Replace,
+                                        "subtract" => SamAcceptMode::Subtract,
+                                        _ => SamAcceptMode::NewResult,
+                                    };
+                                    session.sam_accept_mode.set(mode);
+                                    if mode != SamAcceptMode::NewResult {
+                                        let current = session.sam_result_name.get_untracked();
+                                        let labels = session.label_layers.get_untracked();
+                                        if !labels.iter().any(|label| label.summary.name == current) {
+                                            if let Some(label) = labels.first() {
+                                                session.sam_result_name.set(label.summary.name.clone());
+                                            }
+                                        }
+                                    }
+                                }>
+                                <option value="new" prop:selected=move || session.sam_accept_mode.get() == SamAcceptMode::NewResult>"Accept as new"</option>
+                                <option value="replace" prop:selected=move || session.sam_accept_mode.get() == SamAcceptMode::Replace>"Replace selected"</option>
+                                <option value="add" prop:selected=move || session.sam_accept_mode.get() == SamAcceptMode::Add>"Add to selected"</option>
+                                <option value="subtract" prop:selected=move || session.sam_accept_mode.get() == SamAcceptMode::Subtract>"Subtract from selected"</option>
+                            </select>
+                            <Show when=move || session.sam_accept_mode.get() == SamAcceptMode::NewResult
+                                fallback=move || view! {
+                                    <select class="sam-result-name" aria-label="Existing label result"
+                                        on:change=move |ev| session.sam_result_name.set(event_target_value(&ev))>
+                                        {move || session.label_layers.get().into_iter().map(|label| {
+                                            let name = label.summary.name;
+                                            view! { <option value=name.clone() prop:selected=move || session.sam_result_name.get() == name>{name.clone()}</option> }
+                                        }).collect_view()}
+                                    </select>
+                                    <label class="sam-label-id" title="Nonzero label ID to edit">"ID"
+                                        <input type="number" min="1" step="1" prop:value=move || session.sam_label_id.get().to_string()
+                                            on:change=move |ev| { if let Ok(value) = event_target_value(&ev).parse::<u64>() { session.sam_label_id.set(value.max(1)); } }/>
+                                    </label>
+                                }>
+                                <input class="sam-result-name" aria-label="SAM result name" title="New label result name"
+                                    prop:value=move || session.sam_result_name.get()
+                                    on:input=move |ev| session.sam_result_name.set(event_target_value(&ev))/>
+                            </Show>
+                            <button class="tool-button primary" disabled=move || session.sam_inference.get() || session.sam_result_name.get().trim().is_empty()
+                                title="Commit the selected candidate with the displayed operation"
+                                on:click=move |_| session.accept_sam_preview()>{move || match session.sam_accept_mode.get() {
+                                    SamAcceptMode::NewResult => "Accept as new",
+                                    SamAcceptMode::Add => "Add to selected",
+                                    SamAcceptMode::Replace => "Replace selected",
+                                    SamAcceptMode::Subtract => "Subtract from selected",
+                                }}</button>
+                        </Show>
                     </div>
                 </div>
                 <div class="pane-layout">{move||pane_layout_view(session.pane_layout())}</div>
@@ -4642,7 +7122,16 @@ fn annotation_geometry(tool: AnnotationTool, points: &[[f64; 2]]) -> Option<(Geo
             let path = simplify_annotation_points(points);
             (path.len() >= 2).then_some((Geometry::LineString(path), false))
         }
-        AnnotationTool::Pan | AnnotationTool::Select | AnnotationTool::Profile => None,
+        AnnotationTool::Pan
+        | AnnotationTool::Select
+        | AnnotationTool::Profile
+        | AnnotationTool::SamPositive
+        | AnnotationTool::SamNegative
+        | AnnotationTool::SamBox
+        | AnnotationTool::SamPolygon
+        | AnnotationTool::SamBrushAdd
+        | AnnotationTool::SamBrushSubtract
+        | AnnotationTool::SamBrushErase => None,
     }
 }
 
@@ -4886,7 +7375,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
         ))
     };
     let visible_tiles = move || -> Option<SliceTileSet> {
-        if plane != Plane::Xy {
+        if plane != Plane::Xy || !session.any_image_visible() {
             return None;
         }
         let shape0 = session.voxel_shape.get()?;
@@ -5023,7 +7512,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
         let origin = session.origin.get();
         let generation = session.feature_generation.get();
         let z = session.crosshair.get()[2];
-        session
+        let mut sets = session
             .label_layers
             .get()
             .into_iter()
@@ -5173,7 +7662,82 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     tiles,
                 })
             })
-            .collect()
+            .collect::<Vec<_>>();
+        if let Some(preview) = session
+            .job_label_preview
+            .get()
+            .filter(|preview| preview.input_dataset == dataset)
+        {
+            if let Some(pane) = node_ref
+                .get()
+                .map(|element| Into::<web_sys::Element>::into(element))
+            {
+                let physical = physical_size(&pane);
+                let level = xy_tile_level(
+                    preview.shape_xyz,
+                    &preview.levels,
+                    [physical.0, physical.1],
+                    zoom,
+                );
+                if let Some(level_shape) = preview.levels.get(level).copied() {
+                    let source = [
+                        (bounds[0] * level_shape[0] as f64 / base_shape[0].max(1) as f64).floor()
+                            as u32,
+                        (bounds[1] * level_shape[1] as f64 / base_shape[1].max(1) as f64).floor()
+                            as u32,
+                        (bounds[2] * level_shape[0] as f64 / base_shape[0].max(1) as f64)
+                            .ceil()
+                            .min(level_shape[0] as f64) as u32,
+                        (bounds[3] * level_shape[1] as f64 / base_shape[1].max(1) as f64)
+                            .ceil()
+                            .min(level_shape[1] as f64) as u32,
+                    ];
+                    if source[2] > source[0] && source[3] > source[1] {
+                        const TILE: u32 = 512;
+                        let min = [source[0] / TILE, source[1] / TILE];
+                        let max = [
+                            source[2].saturating_sub(1) / TILE,
+                            source[3].saturating_sub(1) / TILE,
+                        ];
+                        let tile_count =
+                            (max[0] - min[0] + 1) as u64 * (max[1] - min[1] + 1) as u64;
+                        if tile_count > 64 {
+                            return sets;
+                        }
+                        let mut tiles = Vec::new();
+                        for ty in min[1]..=max[1] {
+                            for tx in min[0]..=max[0] {
+                                let sx = tx * TILE;
+                                let sy = ty * TILE;
+                                tiles.push(SliceTilePlacement {
+                                    src: job_label_preview_tile_url(
+                                        &origin,
+                                        &preview.job_id,
+                                        level as u32,
+                                        tx,
+                                        ty,
+                                        session.tile_generation.get(),
+                                        z,
+                                    ),
+                                    source_x: sx,
+                                    source_y: sy,
+                                    source_width: TILE.min(level_shape[0] - sx),
+                                    source_height: TILE.min(level_shape[1] - sy),
+                                });
+                            }
+                        }
+                        sets.push(LabelTileSet {
+                            name: format!("@job-preview:{}", preview.job_id),
+                            key: format!("@job-preview:{}:{level}:{generation}", preview.job_id),
+                            level,
+                            level_shape,
+                            tiles,
+                        });
+                    }
+                }
+            }
+        }
+        sets
     };
     let label_transform = move |level_shape: [u32; 3]| -> String {
         let Some(shape0) = session.voxel_shape.get() else {
@@ -5244,7 +7808,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
     });
     Effect::new(move |_| {
         let _ = session.feature_generation.get();
-        if plane != Plane::Xy
+        if hidden()
             || session
                 .object_layers
                 .get_untracked()
@@ -5262,34 +7826,40 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
         let zoom = session.zoom_2d.get()[pane_index];
         let scale = fit * zoom;
         let focus = session.focus.get();
-        let z = session.crosshair.get()[2] as f64;
-        let slab = session
-            .object_layers
-            .get_untracked()
+        let (h_axis, v_axis, cut_axis) = plane.axes();
+        let cut = session.crosshair.get()[cut_axis] as f64;
+        let layers = session.object_layers.get_untracked();
+        // The slab is a distance along the cut axis. XY needs Z positions to use it; the side
+        // panes cut X or Y, which every table has.
+        let slab = layers
             .iter()
-            .filter(|v| v.visible && v.summary.has_z)
+            .filter(|v| v.visible && (plane != Plane::Xy || v.summary.has_z))
             .map(|v| v.slab)
             .fold(0.0, f64::max);
-        session.load_objects([
-            (focus[0] - width * 0.5 / scale).max(0.0),
-            (focus[0] + width * 0.5 / scale).min(shape[0] as f64),
-            (focus[1] - height * 0.5 / scale).max(0.0),
-            (focus[1] + height * 0.5 / scale).min(shape[1] as f64),
-            z - slab,
-            z + slab,
-        ]);
+        let mut bounds = [0.0; 6];
+        bounds[2 * h_axis] = (focus[h_axis] - width * 0.5 / scale).max(0.0);
+        bounds[2 * h_axis + 1] = (focus[h_axis] + width * 0.5 / scale).min(shape[h_axis] as f64);
+        bounds[2 * v_axis] = (focus[v_axis] - height * 0.5 / scale).max(0.0);
+        bounds[2 * v_axis + 1] = (focus[v_axis] + height * 0.5 / scale).min(shape[v_axis] as f64);
+        // Positions are voxel indices, as in the XY pane: a zero slab still keeps the slice.
+        bounds[2 * cut_axis] = cut - slab.max(0.5);
+        bounds[2 * cut_axis + 1] = cut + slab.max(0.5);
+        if plane == Plane::Xy {
+            bounds[4] = cut - slab;
+            bounds[5] = cut + slab;
+            session.load_objects(bounds);
+        } else {
+            session.load_side_objects(pane_index, bounds);
+        }
     });
     Effect::new(move |_| {
         let _ = session.layout_tick.get();
         let focus = session.focus.get();
         let zoom = session.zoom_2d.get()[pane_index];
-        let z = session.crosshair.get()[2] as f64;
+        let cut = session.crosshair.get()[plane.axes().2] as f64;
         let Some(canvas) = object_canvas.get() else {
             return;
         };
-        if plane != Plane::Xy {
-            return;
-        }
         let Some((width, height, fit)) = geometry() else {
             return;
         };
@@ -5301,11 +7871,12 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 [width, height],
                 focus,
                 fit * zoom,
-                z,
+                plane,
+                cut,
                 gate.as_ref(),
             )
         });
-        if session.object_drawn_counts.get_untracked() != counts {
+        if plane == Plane::Xy && session.object_drawn_counts.get_untracked() != counts {
             session.object_drawn_counts.set(counts);
         }
     });
@@ -5406,13 +7977,17 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     plane: AnnotationPlane::at(session.crosshair.get_untracked()[2] as i32, 0),
                     ..Annotation::default()
                 }),
-                AnnotationTool::Polygon | AnnotationTool::Polyline => {
+                AnnotationTool::Polygon | AnnotationTool::Polyline | AnnotationTool::SamPolygon => {
                     let mut points = session.annotation_draft.get_untracked();
-                    if tool == AnnotationTool::Polygon
+                    if matches!(tool, AnnotationTool::Polygon | AnnotationTool::SamPolygon)
                         && points.len() >= 3
                         && (points[0][0] - at[0]).hypot(points[0][1] - at[1]) < 8.0 / scale
                     {
-                        session.finish_annotation_draft();
+                        if tool == AnnotationTool::SamPolygon {
+                            session.finish_sam_polygon();
+                        } else {
+                            session.finish_annotation_draft();
+                        }
                     } else {
                         points.push(at);
                         session.annotation_draft.set(points);
@@ -5424,6 +7999,18 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 AnnotationTool::FreehandRegion | AnnotationTool::FreehandLine => {
                     session.annotation_draft.set(vec![at])
                 }
+                AnnotationTool::SamPositive | AnnotationTool::SamNegative => {
+                    session.edit_sam_prompts(|prompts| {
+                        prompts.points.push(SamPointPrompt {
+                            xy: at,
+                            positive: tool == AnnotationTool::SamPositive,
+                        });
+                    });
+                }
+                AnnotationTool::SamBox => session.annotation_draft.set(vec![at, at]),
+                AnnotationTool::SamBrushAdd
+                | AnnotationTool::SamBrushSubtract
+                | AnnotationTool::SamBrushErase => session.annotation_draft.set(vec![at]),
                 AnnotationTool::Pan => {}
             }
             return;
@@ -5498,6 +8085,21 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                         }
                     })
                 }
+                AnnotationTool::SamBox => session.annotation_draft.update(|points| {
+                    if points.len() == 2 {
+                        points[1] = at;
+                    }
+                }),
+                AnnotationTool::SamBrushAdd
+                | AnnotationTool::SamBrushSubtract
+                | AnnotationTool::SamBrushErase => session.annotation_draft.update(|points| {
+                    if points
+                        .last()
+                        .is_none_or(|last| (last[0] - at[0]).hypot(last[1] - at[1]) >= 0.5)
+                    {
+                        points.push(at);
+                    }
+                }),
                 _ => {}
             }
             return;
@@ -5568,17 +8170,63 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             if session.annotation_draft.get_untracked().len() > 1 {
                 session.finish_annotation_draft();
             }
+        } else if tool == AnnotationTool::SamBox {
+            let points = session.annotation_draft.get_untracked();
+            if points.len() == 2
+                && (points[0][0] - points[1][0]).hypot(points[0][1] - points[1][1]) > 1e-6
+            {
+                let min_xy = [
+                    points[0][0].min(points[1][0]),
+                    points[0][1].min(points[1][1]),
+                ];
+                let max_xy = [
+                    points[0][0].max(points[1][0]),
+                    points[0][1].max(points[1][1]),
+                ];
+                session.edit_sam_prompts(|prompts| {
+                    prompts.boxes.push(SamBoxPrompt { min_xy, max_xy })
+                });
+            }
+            session.annotation_draft.set(Vec::new());
+        } else if matches!(
+            tool,
+            AnnotationTool::SamBrushAdd
+                | AnnotationTool::SamBrushSubtract
+                | AnnotationTool::SamBrushErase
+        ) {
+            let points = session.annotation_draft.get_untracked();
+            if !points.is_empty() {
+                let mode = match tool {
+                    AnnotationTool::SamBrushAdd => SamMaskMode::Add,
+                    AnnotationTool::SamBrushSubtract => SamMaskMode::Subtract,
+                    _ => SamMaskMode::Erase,
+                };
+                let radius_level_zero = session.sam_brush_radius.get_untracked();
+                session.edit_sam_prompts(|prompts| {
+                    prompts.mask_strokes.push(SamMaskStroke {
+                        mode,
+                        shape: SamMaskShape::Brush,
+                        radius_level_zero,
+                        points,
+                    })
+                });
+            }
+            session.annotation_draft.set(Vec::new());
         }
     };
     let on_double = move |ev: web_sys::MouseEvent| {
         if plane == Plane::Xy
             && matches!(
                 session.annotation_tool.get_untracked(),
-                AnnotationTool::Polygon | AnnotationTool::Polyline
+                AnnotationTool::Polygon | AnnotationTool::Polyline | AnnotationTool::SamPolygon
             )
         {
             ev.prevent_default();
-            session.finish_annotation_draft();
+            if session.annotation_tool.get_untracked() == AnnotationTool::SamPolygon {
+                session.finish_sam_polygon();
+            } else {
+                session.finish_annotation_draft();
+            }
         }
     };
     let on_wheel = move |ev: web_sys::WheelEvent| {
@@ -5746,7 +8394,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 let opacity_name=set.name.clone();
                 view!{
                 <div class="slice-tile-layer label-tiles" data-layer=set.key style:transform=label_transform(set.level_shape)
-                    style:opacity=move || session.label_layers.get().iter().find(|layer|layer.summary.name==opacity_name).map(|layer|layer.opacity).unwrap_or(0.0).to_string()>
+                    style:opacity=move || if opacity_name.starts_with("@job-preview:") {"0.72".into()} else {session.label_layers.get().iter().find(|layer|layer.summary.name==opacity_name).map(|layer|layer.opacity).unwrap_or(0.0).to_string()}>
                     {set.tiles.into_iter().map(|tile|view!{<img class="slice-tile loaded" src=tile.src draggable="false" style:left=format!("{}px",tile.source_x) style:top=format!("{}px",tile.source_y) style:width=format!("{}px",tile.source_width) style:height=format!("{}px",tile.source_height)/>}).collect_view()}
                 </div>
             }}).collect_view()}
@@ -5755,7 +8403,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 view!{
                 <div class="slice-tile-layer label-tiles" data-layer=set.key
                     style:transform=label_transform(set.level_shape)
-                    style:opacity=move || if label_tiles_ready.get() {session.label_layers.get().iter().find(|layer|layer.summary.name==opacity_name).map(|layer|layer.opacity).unwrap_or(0.0).to_string()}else{"0".into()}>
+                    style:opacity=move || if label_tiles_ready.get() {if opacity_name.starts_with("@job-preview:") {"0.72".into()} else {session.label_layers.get().iter().find(|layer|layer.summary.name==opacity_name).map(|layer|layer.opacity).unwrap_or(0.0).to_string()}}else{"0".into()}>
                     {set.tiles.into_iter().map(|tile|{
                         let src=tile.src.clone();
                         let transition=label_tile_transition.get_untracked();
@@ -5800,10 +8448,46 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     // Treating every two-point draft as a line made a rectangle appear as a
                     // diagonal until pointer-up, even though pointer-up stored a rectangle.
                     let tool = session.annotation_tool.get();
-                    let geometry = annotation_geometry(tool, &draft).map(|(geometry, _)| geometry)
+                    let preview_tool = match tool {
+                        AnnotationTool::SamBox => AnnotationTool::Rectangle,
+                        AnnotationTool::SamPolygon => AnnotationTool::Polygon,
+                        _ => tool,
+                    };
+                    let geometry = annotation_geometry(preview_tool, &draft).map(|(geometry, _)| geometry)
                         .unwrap_or_else(|| if draft.len() == 1 { Geometry::Point(draft[0]) } else { Geometry::LineString(draft) });
                     annotation_svg_path(&geometry, current_style.point_size * 0.5/scale)
                 };
+                let sam = session.sam_prompts.get();
+                let selected_candidate = session.sam_candidate.get();
+                let server_preview = session.sam_preview.get().and_then(|preview| {
+                    preview.candidates.into_iter().find(|candidate| candidate.candidate == selected_candidate)
+                }).and_then(|candidate| {
+                    candidate.mask.as_ref().and_then(sam_mask_svg_path).or_else(|| {
+                        (!candidate.boundary.is_empty()).then(|| annotation_svg_path(
+                            &Geometry::Polygon(vec![candidate.boundary]), 1.0 / scale,
+                        ))
+                    })
+                });
+                let sam_preview_path = server_preview.or_else(|| {
+                    sam_fake_preview(&sam)
+                        .map(|geometry| annotation_svg_path(&geometry, 1.0 / scale))
+                })
+                    .unwrap_or_default();
+                let sam_strokes = sam.mask_strokes.iter().map(|stroke| {
+                    let geometry = match stroke.shape {
+                        SamMaskShape::Brush => Geometry::LineString(stroke.points.clone()),
+                        SamMaskShape::Polygon => Geometry::Polygon(vec![stroke.points.clone()]),
+                    };
+                    let path = annotation_svg_path(&geometry, stroke.radius_level_zero.max(1.0 / scale));
+                    let (class, color) = match stroke.mode {
+                        SamMaskMode::Add => ("add", "#52e38c"),
+                        SamMaskMode::Subtract => ("subtract", "#ff6b78"),
+                        SamMaskMode::Erase => ("erase", "#dddddd"),
+                    };
+                    let width = match stroke.shape { SamMaskShape::Brush => stroke.radius_level_zero * 2.0, SamMaskShape::Polygon => 2.0 / scale };
+                    let fill = if stroke.shape == SamMaskShape::Polygon { color } else { "none" };
+                    (path, width, class, color, fill)
+                }).collect::<Vec<_>>();
                 let profile_display = session.line_profile.get().map(|profile| {
                     let midpoint = [
                         (profile.line[0][0] + profile.line[1][0]) * 0.5,
@@ -5858,6 +8542,21 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                                 </g>
                             }
                         }).collect_view()}
+                        <path class="sam-preview" d=sam_preview_path fill="#52e38c" fill-opacity="0.22" stroke="#52e38c" stroke-width=(2.0/scale).to_string()/>
+                        {sam.boxes.into_iter().map(|prompt| view! {
+                            <rect class="sam-box" x=prompt.min_xy[0] y=prompt.min_xy[1]
+                                width=(prompt.max_xy[0]-prompt.min_xy[0]).to_string()
+                                height=(prompt.max_xy[1]-prompt.min_xy[1]).to_string()/>
+                        }).collect_view()}
+                        {sam_strokes.into_iter().map(|(path,width,class,color,fill)| view! {
+                            <path class=format!("sam-mask-stroke {class}") d=path stroke=color stroke-width=width.to_string() fill=fill fill-opacity="0.22" stroke-linecap="round" stroke-linejoin="round"/>
+                        }).collect_view()}
+                        {sam.points.into_iter().map(|prompt| view! {
+                            <g class="sam-prompt-point" class:positive=prompt.positive class:negative=!prompt.positive>
+                                <circle cx=prompt.xy[0] cy=prompt.xy[1] r=(6.0/scale).to_string()/>
+                                <text x=prompt.xy[0] y=prompt.xy[1]+3.5/scale font-size=10.0/scale text-anchor="middle">{if prompt.positive { "+" } else { "−" }}</text>
+                            </g>
+                        }).collect_view()}
                         <path class="profile-measurement" d=profile_path stroke="#ffd848" stroke-width="2" fill="none"/>
                         <text class="profile-measurement-label" x=profile_midpoint[0] y=profile_midpoint[1]
                             font-size=12.0/scale text-anchor="middle">{profile_label}</text>
@@ -5876,15 +8575,326 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
     }
 }
 
+/// Trace every exposed edge in the authoritative raster mask. This preserves concavities,
+/// disconnected components, and holes; the old row-hull preview could show pixels that Accept
+/// would never publish.
+fn sam_mask_svg_path(mask: &SamRleMask) -> Option<String> {
+    type Point = (u32, u32);
+
+    let width = mask.width as usize;
+    let height = mask.height as usize;
+    let pixels = width.checked_mul(height)?;
+    if pixels == 0 {
+        return None;
+    }
+    let mut foreground_pixels = vec![false; pixels];
+    let mut cursor = 0usize;
+    let mut foreground = false;
+    for length in &mask.runs {
+        let end = cursor.checked_add(*length as usize)?;
+        if end > pixels {
+            return None;
+        }
+        if foreground {
+            foreground_pixels[cursor..end].fill(true);
+        }
+        cursor = end;
+        foreground = !foreground;
+    }
+    if cursor != pixels {
+        return None;
+    }
+
+    let at = |x: usize, y: usize| foreground_pixels[y * width + x];
+    let mut edges = HashMap::<Point, Vec<Point>>::new();
+    let mut add_edge = |from: Point, to: Point| edges.entry(from).or_default().push(to);
+    for y in 0..height {
+        for x in 0..width {
+            if !at(x, y) {
+                continue;
+            }
+            let x = x as u32;
+            let y = y as u32;
+            if y == 0 || !at(x as usize, y as usize - 1) {
+                add_edge((x, y), (x + 1, y));
+            }
+            if x + 1 == mask.width || !at(x as usize + 1, y as usize) {
+                add_edge((x + 1, y), (x + 1, y + 1));
+            }
+            if y + 1 == mask.height || !at(x as usize, y as usize + 1) {
+                add_edge((x + 1, y + 1), (x, y + 1));
+            }
+            if x == 0 || !at(x as usize - 1, y as usize) {
+                add_edge((x, y + 1), (x, y));
+            }
+        }
+    }
+
+    fn direction(from: Point, to: Point) -> u8 {
+        match (to.0 as i64 - from.0 as i64, to.1 as i64 - from.1 as i64) {
+            (1, 0) => 0,
+            (0, 1) => 1,
+            (-1, 0) => 2,
+            (0, -1) => 3,
+            _ => 4,
+        }
+    }
+    fn turn_rank(incoming: u8, outgoing: u8) -> u8 {
+        match (outgoing + 4 - incoming) % 4 {
+            1 => 0, // keep diagonally touching components separate by turning right first
+            0 => 1,
+            3 => 2,
+            _ => 3,
+        }
+    }
+    fn scaled(mask: &SamRleMask, point: Point) -> [f64; 2] {
+        [
+            mask.origin_xy[0] + point.0 as f64 * mask.extent_xy[0] / mask.width as f64,
+            mask.origin_xy[1] + point.1 as f64 * mask.extent_xy[1] / mask.height as f64,
+        ]
+    }
+
+    let mut path = String::new();
+    while let Some(start) = edges.keys().next().copied() {
+        let mut points = vec![start];
+        let mut previous = start;
+        let mut current = {
+            let next = edges.get_mut(&start)?.pop()?;
+            if edges.get(&start).is_some_and(Vec::is_empty) {
+                edges.remove(&start);
+            }
+            next
+        };
+        let mut guard = 0usize;
+        while current != start {
+            points.push(current);
+            guard += 1;
+            if guard > pixels.saturating_mul(4) {
+                return None;
+            }
+            let incoming = direction(previous, current);
+            let options = edges.get_mut(&current)?;
+            let index = options
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, next)| turn_rank(incoming, direction(current, **next)))?
+                .0;
+            let next = options.swap_remove(index);
+            if options.is_empty() {
+                edges.remove(&current);
+            }
+            previous = current;
+            current = next;
+        }
+
+        // Pixel staircases remain exact while long horizontal and vertical edges become one line.
+        let mut compact = Vec::with_capacity(points.len());
+        for point in points {
+            while compact.len() >= 2 {
+                let a: Point = compact[compact.len() - 2];
+                let b: Point = compact[compact.len() - 1];
+                if direction(a, b) == direction(b, point) {
+                    compact.pop();
+                } else {
+                    break;
+                }
+            }
+            compact.push(point);
+        }
+        let first = scaled(mask, compact[0]);
+        let _ = write!(path, "M{} {}", first[0], first[1]);
+        for point in compact.into_iter().skip(1) {
+            let point = scaled(mask, point);
+            let _ = write!(path, "L{} {}", point[0], point[1]);
+        }
+        path.push('Z');
+    }
+    (!path.is_empty()).then_some(path)
+}
+
+fn rasterize_sam_mask_tiles(
+    strokes: &[SamMaskStroke],
+    image_size: [u32; 2],
+) -> HashMap<(u32, u32), SamMaskTilePlanes> {
+    let mut tiles = HashMap::new();
+    if image_size[0] == 0 || image_size[1] == 0 {
+        return tiles;
+    }
+    for stroke in strokes {
+        if stroke.points.is_empty() {
+            continue;
+        }
+        let radius = if stroke.shape == SamMaskShape::Brush {
+            stroke.radius_level_zero.max(0.5)
+        } else {
+            0.0
+        };
+        let bounds = stroke.points.iter().fold(
+            [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ],
+            |mut bounds, point| {
+                bounds[0] = bounds[0].min(point[0]);
+                bounds[1] = bounds[1].min(point[1]);
+                bounds[2] = bounds[2].max(point[0]);
+                bounds[3] = bounds[3].max(point[1]);
+                bounds
+            },
+        );
+        let min_x = (bounds[0] - radius).floor().max(0.0) as u32;
+        let min_y = (bounds[1] - radius).floor().max(0.0) as u32;
+        let max_x = (bounds[2] + radius)
+            .ceil()
+            .max(0.0)
+            .min(f64::from(image_size[0])) as u32;
+        let max_y = (bounds[3] + radius)
+            .ceil()
+            .max(0.0)
+            .min(f64::from(image_size[1])) as u32;
+        if min_x >= max_x || min_y >= max_y {
+            continue;
+        }
+        let first_tile = [min_x / SAM_MASK_TILE_SIDE, min_y / SAM_MASK_TILE_SIDE];
+        let last_tile = [
+            (max_x - 1) / SAM_MASK_TILE_SIDE,
+            (max_y - 1) / SAM_MASK_TILE_SIDE,
+        ];
+        for tile_y in first_tile[1]..=last_tile[1] {
+            for tile_x in first_tile[0]..=last_tile[0] {
+                let origin_x = tile_x * SAM_MASK_TILE_SIDE;
+                let origin_y = tile_y * SAM_MASK_TILE_SIDE;
+                let width = image_size[0]
+                    .saturating_sub(origin_x)
+                    .min(SAM_MASK_TILE_SIDE);
+                let height = image_size[1]
+                    .saturating_sub(origin_y)
+                    .min(SAM_MASK_TILE_SIDE);
+                let bytes = ((u64::from(width) * u64::from(height) + 7) / 8) as usize;
+                let planes = tiles
+                    .entry((tile_x, tile_y))
+                    .or_insert_with(|| SamMaskTilePlanes {
+                        foreground: vec![0; bytes],
+                        background: vec![0; bytes],
+                    });
+                let local_min_x = min_x.saturating_sub(origin_x).min(width);
+                let local_min_y = min_y.saturating_sub(origin_y).min(height);
+                let local_max_x = max_x.saturating_sub(origin_x).min(width);
+                let local_max_y = max_y.saturating_sub(origin_y).min(height);
+                for local_y in local_min_y..local_max_y {
+                    for local_x in local_min_x..local_max_x {
+                        let point = [
+                            f64::from(origin_x + local_x) + 0.5,
+                            f64::from(origin_y + local_y) + 0.5,
+                        ];
+                        let covered = match stroke.shape {
+                            SamMaskShape::Polygon => ui_point_in_polygon(point, &stroke.points),
+                            SamMaskShape::Brush => {
+                                polyline_distance(point, &stroke.points) <= radius
+                            }
+                        };
+                        if !covered {
+                            continue;
+                        }
+                        let index = u64::from(local_y) * u64::from(width) + u64::from(local_x);
+                        match stroke.mode {
+                            SamMaskMode::Add => {
+                                set_packed_bit(&mut planes.foreground, index, true);
+                                set_packed_bit(&mut planes.background, index, false);
+                            }
+                            SamMaskMode::Subtract => {
+                                set_packed_bit(&mut planes.foreground, index, false);
+                                set_packed_bit(&mut planes.background, index, true);
+                            }
+                            SamMaskMode::Erase => {
+                                set_packed_bit(&mut planes.foreground, index, false);
+                                set_packed_bit(&mut planes.background, index, false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    tiles.retain(|_, planes| {
+        planes.foreground.iter().any(|byte| *byte != 0)
+            || planes.background.iter().any(|byte| *byte != 0)
+    });
+    tiles
+}
+
+fn set_packed_bit(plane: &mut [u8], index: u64, value: bool) {
+    let byte = (index / 8) as usize;
+    let mask = 1_u8 << (index % 8);
+    if value {
+        plane[byte] |= mask;
+    } else {
+        plane[byte] &= !mask;
+    }
+}
+
+fn polyline_distance(point: [f64; 2], vertices: &[[f64; 2]]) -> f64 {
+    if vertices.len() == 1 {
+        return (point[0] - vertices[0][0]).hypot(point[1] - vertices[0][1]);
+    }
+    vertices
+        .windows(2)
+        .map(|segment| {
+            let delta = [segment[1][0] - segment[0][0], segment[1][1] - segment[0][1]];
+            let length_squared = delta[0] * delta[0] + delta[1] * delta[1];
+            if length_squared <= f64::EPSILON {
+                return (point[0] - segment[0][0]).hypot(point[1] - segment[0][1]);
+            }
+            let t = (((point[0] - segment[0][0]) * delta[0]
+                + (point[1] - segment[0][1]) * delta[1])
+                / length_squared)
+                .clamp(0.0, 1.0);
+            let closest = [segment[0][0] + t * delta[0], segment[0][1] + t * delta[1]];
+            (point[0] - closest[0]).hypot(point[1] - closest[1])
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+fn sam_fake_preview(prompts: &SamPromptSet) -> Option<Geometry> {
+    if let Some(prompt) = prompts.boxes.last() {
+        return Some(Geometry::rect(
+            prompt.min_xy[0],
+            prompt.min_xy[1],
+            prompt.max_xy[0],
+            prompt.max_xy[1],
+        ));
+    }
+    let centre = prompts.points.iter().rev().find(|point| point.positive)?.xy;
+    let radius = 36.0;
+    let mut ring = (0..48)
+        .map(|step| {
+            let angle = std::f64::consts::TAU * step as f64 / 48.0;
+            [
+                centre[0] + radius * angle.cos(),
+                centre[1] + radius * angle.sin(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    ring.push(ring[0]);
+    Some(Geometry::Polygon(vec![ring]))
+}
+
+/// Draw one slice pane's objects: XY uses each layer's `points`, XZ and YZ their
+/// `side_points`; objects fade out over the slab along the pane's cut axis.
+#[allow(clippy::too_many_arguments)]
 fn draw_object_overlay(
     canvas: &web_sys::HtmlCanvasElement,
     layers: &[ObjectUiState],
     viewport: [f64; 2],
     focus: [f64; 3],
     pixels_per_voxel: f64,
-    z: f64,
+    plane: Plane,
+    cut: f64,
     gate: Option<&GateEditorState>,
 ) -> HashMap<String, usize> {
+    let (h_axis, v_axis, cut_axis) = plane.axes();
     let mut drawn = HashMap::new();
     let pixel_ratio = window().device_pixel_ratio().max(0.5);
     let width = viewport[0].max(1.0);
@@ -5915,7 +8925,15 @@ fn draw_object_overlay(
             .and_then(|value| value.as_u64())
             .map(|value| value as usize);
         let radius = layer.size * 0.5;
-        for point in &layer.points {
+        let points = match plane {
+            Plane::Xy => &layer.points,
+            Plane::Xz => &layer.side_points[0],
+            Plane::Yz => &layer.side_points[1],
+        };
+        // A table without Z has every object on plane 0: XY shows them all, the side panes
+        // show them along the bottom edge without a fade.
+        let fades = layer.slab > 0.0 && (plane != Plane::Xy || layer.summary.has_z);
+        for point in points {
             let gated = gate.is_some_and(|gate| object_point_matches_gate(layer, point, gate));
             if layer.display_mode == ObjectDisplayMode::Toggled && !point.toggled {
                 continue;
@@ -5935,8 +8953,9 @@ fn draw_object_overlay(
             }) {
                 continue;
             }
-            let fade = if layer.summary.has_z && layer.slab > 0.0 {
-                (1.0 - (point.z - z).abs() / layer.slab).clamp(0.0, 1.0)
+            let coordinates = [point.x, point.y, point.z];
+            let fade = if fades {
+                (1.0 - (coordinates[cut_axis] - cut).abs() / layer.slab).clamp(0.0, 1.0)
             } else {
                 1.0
             };
@@ -5944,8 +8963,8 @@ fn draw_object_overlay(
             if alpha <= 0.0 {
                 continue;
             }
-            let x = width * 0.5 + (point.x - focus[0]) * pixels_per_voxel;
-            let y = height * 0.5 + (point.y - focus[1]) * pixels_per_voxel;
+            let x = width * 0.5 + (coordinates[h_axis] - focus[h_axis]) * pixels_per_voxel;
+            let y = height * 0.5 + (coordinates[v_axis] - focus[v_axis]) * pixels_per_voxel;
             if x + radius < 0.0 || y + radius < 0.0 || x - radius > width || y - radius > height {
                 continue;
             }
@@ -6220,11 +9239,56 @@ fn VolumePane() -> impl IntoView {
             on:pointercancel=on_up
             on:wheel=on_wheel
         >
-            <canvas class="pane-canvas" node_ref=session.volume_canvas hidden=move || session.renderer.get() != Renderer::Browser></canvas>
+            <canvas class="pane-canvas" node_ref=session.volume_canvas hidden=move || session.renderer.get() != Renderer::Browser || session.volume_unrenderable.get().is_some()></canvas>
             {move || match (session.renderer.get(), session.volume_png.get()) {
+                _ if session.volume_unrenderable.get().is_some() => view! {
+                    <div class="pane-empty pane-unrenderable">
+                        <div class="error">{session.volume_unrenderable.get().unwrap_or_default()}</div>
+                        {session.dataset.get().map(|dataset| view! { <BuildPyramidAction dataset=dataset/> })}
+                    </div>
+                }.into_any(),
                 (Renderer::Server, Some(src)) => view! { <img class="pane-image" src=src alt="volume" draggable="false"/> }.into_any(),
                 (Renderer::Server, None) => view! { <div class="pane-empty">"waiting for the volume frame…"</div> }.into_any(),
                 (Renderer::Browser, _) => view! { <span></span> }.into_any(),
+            }}
+            {move || {
+                let masks = session.sam_propagation_masks.get();
+                let status = session.sam_propagation.get();
+                let shape = session.voxel_shape.get().unwrap_or([1; 3]);
+                if masks.is_empty() || status.is_none() {
+                    return view! { <span></span> }.into_any();
+                }
+                let status = status.unwrap();
+                let width = f64::from(shape[0].max(1));
+                let height = f64::from(shape[1].max(1));
+                let shift_x = width * 0.10;
+                let shift_y = height * 0.07;
+                let z_span = status.z_end.saturating_sub(status.z_start).max(1) as f64;
+                let paths = masks
+                    .into_iter()
+                    .filter_map(|(_, z, mask)| {
+                        let d = sam_mask_svg_path(&mask)?;
+                        let depth = f64::from(z.saturating_sub(status.z_start)) / z_span - 0.5;
+                        let transform = format!(
+                            "translate({} {})",
+                            depth * shift_x * 2.0,
+                            -depth * shift_y * 2.0
+                        );
+                        Some(view! {
+                            <path d=d transform=transform fill="#52e38c" fill-opacity="0.16"
+                                stroke="#74ffac" stroke-opacity="0.72" stroke-width=(width.max(height)/700.0).max(0.5)/>
+                        })
+                    })
+                    .collect_view();
+                view! {
+                    <div class="sam-volume-preview" title="Temporary volume-wide SAM propagation preview">
+                        <svg viewBox=format!("{} {} {} {}", -shift_x, -shift_y, width + shift_x * 2.0, height + shift_y * 2.0)
+                            preserveAspectRatio="xMidYMid meet">
+                            {paths}
+                        </svg>
+                        <span>{format!("SAM preview · {}/{} slices", status.available_z.len(), status.total)}</span>
+                    </div>
+                }.into_any()
             }}
             <span class="pane-label">"3D"</span>
             <CubePane/>
@@ -6500,7 +9564,12 @@ fn Sidebar() -> impl IntoView {
         <aside class="control-panel" class:hidden=move || !session.panel_open.get()>
             <div class="layer-block layer-block-first">
                 <h3>"Layers"</h3>
-                {move || session.layers.get().into_iter().map(|layer| view! { <LayerCard layer=layer/> }).collect_view()}
+                {move || session.layers.get().into_iter().enumerate().map(|(index, layer)| {
+                    // The first image layer is the opened dataset; added layers are other
+                    // datasets, built from their own tab.
+                    let dataset = (index == 0).then(|| session.dataset.get()).flatten();
+                    view! { <LayerCard layer=layer dataset=dataset/> }
+                }).collect_view()}
                 <Show when=move || session.layers.get().is_empty()>
                     <div class="hint">"No image layers yet."</div>
                 </Show>
@@ -6609,16 +9678,16 @@ fn FeatureControls() -> impl IntoView {
         </Show>
         <Show when=move||!session.object_layers.get().is_empty()>
             <div class="layer-block"><h3>"Objects & measurements"</h3>
-            {move||session.object_layers.get().into_iter().map(|layer|{let name=layer.summary.name.clone();let drawn=session.object_drawn_counts.get().get(&name).copied().unwrap_or(0);let gated_count=session.gate_editor.get().filter(|editor|editor.object_name==name).and_then(|editor|editor.response.map(|response|response.matching));let visible_name=name.clone();let color_name=name.clone();let size_name=name.clone();let opacity_name=name.clone();let hollow_name=name.clone();let slab_name=name.clone();let color_by_name=name.clone();let mode_name=name.clone();let gate_mode_name=name.clone();let gate_name=name.clone();let delete_name=name.clone();let export_all=name.clone();let export_toggled=name.clone();let export_gated=name.clone();let export_deleted=name.clone();let restore_name=name.clone();let undo_name=name.clone();let expanded=RwSignal::new(false);view!{
+            {move||session.object_layers.get().into_iter().map(|layer|{let name=layer.summary.name.clone();let drawn=session.object_drawn_counts.get().get(&name).copied().unwrap_or(0);let gated_count=session.gate_editor.get().filter(|editor|editor.object_name==name).and_then(|editor|editor.response.map(|response|response.matching));let visible_name=name.clone();let color_name=name.clone();let size_name=name.clone();let opacity_name=name.clone();let hollow_name=name.clone();let slab_name=name.clone();let color_by_name=name.clone();let size_by_name=name.clone();let mode_name=name.clone();let gate_mode_name=name.clone();let gate_name=name.clone();let delete_name=name.clone();let export_all=name.clone();let export_toggled=name.clone();let export_gated=name.clone();let export_deleted=name.clone();let restore_name=name.clone();let undo_name=name.clone();let expanded=RwSignal::new(false);view!{
                 <div class="feature-card">
                     <div class="card-header">
                         <button class="card-disclosure" aria-label="Show or hide object settings" aria-expanded=move||expanded.get().to_string() on:click=move|_|expanded.update(|v|*v=!*v)>{move||if expanded.get(){"▼"}else{"▶"}}</button>
-                        <label class="card-title"><input type="checkbox" prop:checked=layer.visible on:change=move|ev|{let checked=event_target_checked(&ev);session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==visible_name){v.visible=checked;if !checked{v.points.clear();v.total_in_view=0;v.too_dense=false}});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>{name.clone()}</label><span class="layer-meta">{format!("{} rows",layer.summary.count)}</span>
+                        <label class="card-title"><input type="checkbox" prop:checked=layer.visible on:change=move|ev|{let checked=event_target_checked(&ev);session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==visible_name){v.visible=checked;if !checked{v.points.clear();v.total_in_view=0;v.too_dense=false;v.decimated=false;v.side_points=[Vec::new(),Vec::new()];v.side_totals=[0,0];v.side_decimated=[false,false]}});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>{name.clone()}</label><span class="layer-meta">{format!("{} rows",layer.summary.count)}</span>
                         <CardMenu on_delete=Callback::new(move |_|session.trash_segmentation(delete_name.clone()))/>
                     </div>
                     <div class="card-content" class:hidden=move||!expanded.get()>
                     <div class="row"><label>"Color "<input type="color" prop:value=color_hex(layer.color) on:input=move|ev|if let Some(value)=parse_color_hex(&event_target_value(&ev)){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==color_name){v.color=value});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/></label><label><input type="checkbox" prop:checked=layer.hollow on:change=move|ev|{let value=event_target_checked(&ev);session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==hollow_name){v.hollow=value})}/>" Rings"</label></div>
-                    <label class="compact-control">"Size"<input type="range" min="2" max="40" step="1" prop:value=layer.size.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==size_name){v.size=value})}/></label>
+                    <label class="compact-control">"Size"<input type="range" min="2" max="40" step="1" prop:value=layer.size.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==size_name){v.size=value});session.request_volume();}/></label>
                     <label class="compact-control">"Opacity"<input type="range" min="0" max="1" step="0.05" prop:value=layer.opacity.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==opacity_name){v.opacity=value})}/></label>
                     <label class="compact-control">"Show"<select on:change=move|ev|{let mode=match event_target_value(&ev).as_str(){"toggled"=>ObjectDisplayMode::Toggled,"gated"=>ObjectDisplayMode::Gated,_=>ObjectDisplayMode::All};session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==mode_name){v.display_mode=mode});session.feature_generation.update(|v|*v=v.wrapping_add(1));}><option value="all" prop:selected=layer.display_mode==ObjectDisplayMode::All>"all"</option><option value="toggled" prop:selected=layer.display_mode==ObjectDisplayMode::Toggled>"toggled"</option><option value="gated" disabled=move||session.gate_editor.get().as_ref().is_none_or(|editor|editor.object_name!=gate_mode_name||editor.gate.all.is_empty()) prop:selected=layer.display_mode==ObjectDisplayMode::Gated>"gated"</option></select></label>
                     {layer.review.as_ref().map(|review|view!{<div class="feature-inspection">{format!("{} total · {} toggled{} · {} deleted",review.total,review.toggled,gated_count.map(|count|format!(" · {count} gated")).unwrap_or_default(),review.deleted)}</div>})}
@@ -6633,13 +9702,16 @@ fn FeatureControls() -> impl IntoView {
                     {layer.review.as_ref().filter(|review|!review.recently_deleted.is_empty()).map(|review|view!{<details><summary>{format!("Recently deleted ({})",review.recently_deleted.len())}</summary><div class="recently-deleted">{review.recently_deleted.iter().copied().map(|id|{let name=restore_name.clone();view!{<button class="plain-button" on:click=move|_|session.mutate_object_review(name.clone(),vec![id],ReviewOperation::Restore)>{format!("Restore {id}")}</button>}}).collect_view()}</div></details>})}
                     {layer.summary.has_z.then(||view!{<label class="compact-control">"Z slab"<input type="range" min="0" max="64" step="1" prop:value=layer.slab.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==slab_name){v.slab=value});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/></label>})}
                     <label class="compact-control">"Color by"<select on:change=move|ev|{let value=event_target_value(&ev).parse().ok();session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==color_by_name){v.color_by=value});session.feature_generation.update(|v|*v=v.wrapping_add(1));}><option value="">"fixed"</option>{layer.summary.columns.iter().enumerate().filter(|(_,v)|v.numeric).map(|(i,v)|view!{<option value=i.to_string() prop:selected=layer.color_by==Some(i)>{v.name.clone()}</option>}).collect_view()}</select></label>
+                    <label class="compact-control" title="3D marker size: a numeric voxel-count column draws each object as a sphere of that volume">"3D size by"<select on:change=move|ev|{let value=event_target_value(&ev).parse().ok();session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==size_by_name){v.size_by=value});session.feature_generation.update(|v|*v=v.wrapping_add(1));}><option value="">"fixed (Size)"</option>{layer.summary.columns.iter().enumerate().filter(|(_,v)|v.numeric).map(|(i,v)|view!{<option value=i.to_string() prop:selected=layer.size_by==Some(i)>{v.name.clone()}</option>}).collect_view()}</select></label>
                     {layer.summary.columns.iter().enumerate().filter_map(|(column,meta)|meta.range.map(|range|{let filter=layer.filters[column].unwrap_or(range);let low_name=name.clone();let high_name=name.clone();view!{<div class="measurement-filter"><span>{meta.name.clone()}</span><input type="number" step="any" prop:value=filter[0].to_string() on:change=move|ev|{if let Ok(value)=event_target_value(&ev).parse::<f64>(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==low_name){let mut f=v.filters[column].unwrap_or(range);f[0]=value.min(f[1]);v.filters[column]=Some(f)});session.feature_generation.update(|v|*v=v.wrapping_add(1));}}/><span>"–"</span><input type="number" step="any" prop:value=filter[1].to_string() on:change=move|ev|{if let Ok(value)=event_target_value(&ev).parse::<f64>(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==high_name){let mut f=v.filters[column].unwrap_or(range);f[1]=value.max(f[0]);v.filters[column]=Some(f)});session.feature_generation.update(|v|*v=v.wrapping_add(1));}}/></div>}})).collect_view()}
-                    <div class="feature-inspection" class:error=layer.too_dense>{if layer.too_dense{format!("{} detections in view · zoom in to show them (limit 100,000)",layer.total_in_view)}else if layer.visible&&drawn!=layer.points.len(){format!("{drawn} drawn · {} loaded",layer.points.len())}else if layer.visible{format!("{drawn} detections in view")}else{"Hidden · enable when zoomed into the area you want".into()}}</div>
+                    <div class="feature-inspection" class:error=layer.too_dense>{if layer.too_dense{format!("{} detections in view · zoom in to show them (limit 100,000)",layer.total_in_view)}else if layer.visible&&layer.decimated{format!("{drawn} drawn · showing a {} sample of {} in view · zoom in for all",layer.points.len(),layer.total_in_view)}else if layer.visible&&drawn!=layer.points.len(){format!("{drawn} drawn · {} loaded",layer.points.len())}else if layer.visible{format!("{drawn} detections in view")}else{"Hidden".into()}}</div>
+                    {(layer.visible&&layer.side_decimated.iter().any(|v|*v)).then(||view!{<div class="feature-inspection">{format!("XZ/YZ: sampled {} of {} / {} of {} in slab",layer.side_points[0].len(),layer.side_totals[0],layer.side_points[1].len(),layer.side_totals[1])}</div>})}
                     {layer.selected.as_ref().and_then(|selected|selected.get("id").and_then(|id|id.as_u64()).map(|id|(id,selected.get("toggled").and_then(|v|v.as_bool()).unwrap_or(true)))).map(|(id,toggled)|{let toggle_name=name.clone();let delete_object_name=name.clone();view!{<div class="row"><button class="plain-button" on:click=move|_|session.mutate_object_review(toggle_name.clone(),vec![id],if toggled{ReviewOperation::Exclude}else{ReviewOperation::Include})>{if toggled{"Exclude"}else{"Include"}}</button><button class="plain-button" on:click=move|_|session.mutate_object_review(delete_object_name.clone(),vec![id],ReviewOperation::Delete)>"Delete object"</button></div>}})}
                     {layer.selected.as_ref().map(|selected|view!{<pre class="object-inspection">{serde_json::to_string_pretty(selected).unwrap_or_default()}</pre>})}
                     </div>
                 </div>
             }}).collect_view()}
+            {move||session.object_marker_stats.get().filter(|_|session.object_layers.get().iter().any(|v|v.visible)).map(|(shown,total)|view!{<div class="feature-inspection" title="Above the 3D budget a deterministic hash of each object ID selects an unbiased sample">{if shown<total{format!("3D: showing {shown} of {total} detections (sampled)")}else{format!("3D: showing all {total} detections")}}</div>})}
             <Show when=move||!session.label_layers.get().is_empty()><button class="plain-button" on:click=move|_|{let labels=session.label_layers.get_untracked();let objects=session.object_layers.get_untracked();if let(Some(label),Some(object))=(labels.first(),objects.first()){session.count_regions(label.summary.name.clone(),object.summary.name.clone())}}>"Count objects by atlas region"</button></Show>
             <Show when=move||!session.region_counts.get().is_empty()><div class="region-counts">{move||session.region_counts.get().into_iter().take(100).map(|row|view!{<div><span>{row.acronym.or(row.name).unwrap_or_else(||format!("ID {}",row.id))}</span><strong>{row.count}</strong></div>}).collect_view()}</div></Show>
             </div>
@@ -6870,17 +9942,118 @@ fn AnnotationControls() -> impl IntoView {
     }
 }
 
+/// "Build pyramid" for a dataset whose storage the viewer refuses: submits
+/// `dataset.build-pyramid`, shows its progress in place, and the session reopens the dataset
+/// when it succeeds. Offered only when the server lists the job definition (it lists only what
+/// the signed-in user may submit), and the wording follows what the job can and cannot fix.
 #[component]
-fn LayerCard(layer: LayerChannelSummary) -> impl IntoView {
+fn BuildPyramidAction(dataset: String) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let dataset = StoredValue::new(dataset);
+    let available = move || {
+        session
+            .job_definitions
+            .get()
+            .iter()
+            .any(|definition| definition.id == BUILD_PYRAMID_DEFINITION)
+    };
+    view! {
+        <Show when=available>
+            {move || {
+                let target = dataset.get_value();
+                let job = session.pyramid_job.get().filter(|job| job.dataset == target);
+                let has_levels = session
+                    .layers
+                    .get()
+                    .first()
+                    .and_then(|layer| layer.storage.clone())
+                    .is_some_and(|storage| storage.pyramid);
+                match job {
+                    Some(job) if job.id.is_empty() || !job.state.terminal() => {
+                        let id = job.id.clone();
+                        let percent = job
+                            .percent
+                            .map(|value| format!(" {:.0}%", value * 100.0))
+                            .unwrap_or_default();
+                        view! {
+                            <div class="build-pyramid busy-state" on:pointerdown=|ev: web_sys::PointerEvent| ev.stop_propagation()>
+                                <span class="busy">"●"</span>
+                                <span>{format!("Building pyramid ({}){percent} · {}", job_state_name(job.state), job.message)}</span>
+                                <Show when={let id = id.clone(); move || !id.is_empty()}>
+                                    <button class="plain-button" on:click={
+                                        let id = id.clone();
+                                        move |_| {
+                                            session.workspace_page.set(WorkspacePage::Jobs);
+                                            session.select_job(id.clone());
+                                        }
+                                    }>"Show job"</button>
+                                </Show>
+                            </div>
+                        }
+                        .into_any()
+                    }
+                    other => {
+                        let failure = other.map(|job| {
+                            format!("Pyramid build {}: {}", job_state_name(job.state), job.message)
+                        });
+                        let hint = if has_levels {
+                            "Adds coarser levels with page-sized, unsharded chunks after the existing ones, in the background. The existing levels stay as they are, so 3D uses only the new coarser levels; full-resolution 3D still needs the store rechunked."
+                        } else {
+                            "Writes coarser levels with page-sized, unsharded chunks into this dataset, in the background. Existing data is not changed; the view reloads when the job finishes."
+                        };
+                        view! {
+                            <div class="build-pyramid" on:pointerdown=|ev: web_sys::PointerEvent| ev.stop_propagation()>
+                                {failure.map(|failure| view! { <div class="error">{failure}</div> })}
+                                <button class="accent-button" title=hint on:click=move |_| session.build_pyramid_job(dataset.get_value())>
+                                    {if has_levels { "Add pyramid levels" } else { "Build pyramid" }}
+                                </button>
+                                <span class="hint">{hint}</span>
+                            </div>
+                        }
+                        .into_any()
+                    }
+                }
+            }}
+        </Show>
+    }
+}
+
+#[component]
+fn LayerCard(layer: LayerChannelSummary, dataset: Option<String>) -> impl IntoView {
+    let session = expect_context::<Session>();
     let layer_id = layer.layer_id;
     let count = layer.channels.len();
+    let storage = layer.storage.clone();
+    let expanded = RwSignal::new(false);
     view! {
         <div class="feature-card image-layer-card">
-            <div class="channel-header">
-                <span class="layer-name" title=layer.name.clone()>{layer.name.clone()}</span>
-                <span class="layer-meta">{format!("{count} ch")}</span>
+            <div class="card-header">
+                <button class="card-disclosure" aria-label="Show or hide image layer settings"
+                    aria-expanded=move || expanded.get().to_string()
+                    on:click=move |_| expanded.update(|value| *value = !*value)>
+                    {move || if expanded.get() { "▼" } else { "▶" }}
+                </button>
+                <label class="card-title" title=format!("{} — untick to hide the image and show overlays alone", layer.name)>
+                    <input type="checkbox" prop:checked=layer.visible
+                        on:change=move |ev| session.set_layer_visible(layer_id, event_target_checked(&ev))/>
+                    {layer.name.clone()}
+                </label>
+                <span class="layer-meta">{if layer.visible { format!("{count} ch") } else { "hidden".to_owned() }}</span>
             </div>
-            {layer.channels.into_iter().map(|channel| view! { <ChannelRow layer_id=layer_id channel=channel/> }).collect_view()}
+            {storage.as_ref().map(|storage| {
+                let problems = [storage.three_d_error.clone(), storage.two_d_error.clone()];
+                view! {
+                    <div class="hint storage-summary" title=format!("level 0 {}×{}×{}, coarsest {}×{}×{} (z×y×x); 3D from level {}", storage.level0_shape_zyx[0], storage.level0_shape_zyx[1], storage.level0_shape_zyx[2], storage.coarsest_shape_zyx[0], storage.coarsest_shape_zyx[1], storage.coarsest_shape_zyx[2], storage.finest_3d_level.map(|level| level.to_string()).unwrap_or_else(|| "none".into()))>
+                        {storage.summary()}
+                    </div>
+                    {problems.iter().flatten().map(|problem| view! { <div class="error storage-problem">{problem.clone()}</div> }).collect_view()}
+                    {dataset.clone().filter(|_| problems.iter().any(Option::is_some)).map(|dataset| view! { <BuildPyramidAction dataset=dataset/> })}
+                    {storage.three_d_warning.clone().map(|warning| view! { <div class="hint storage-problem">{warning}</div> })}
+                }
+            })}
+            <div class="card-content image-layer-content" class:hidden=move || !expanded.get()>
+                {layer.channels.into_iter().map(|channel| view! { <ChannelRow layer_id=layer_id channel=channel/> }).collect_view()}
+            </div>
         </div>
     }
 }

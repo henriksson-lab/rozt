@@ -13,6 +13,8 @@
 //! level and chunk index, bounded in words, so a camera move at the same level fetches only
 //! what came into view.
 
+pub mod points;
+
 use std::collections::{HashMap, VecDeque};
 
 use palace_core::gpu::{

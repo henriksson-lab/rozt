@@ -10,6 +10,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use blockflow::{
+    budget::MemoryBudget,
+    cache::{ArrayPolicy, ChunkCache, ChunkFetcher},
+    region::Region,
+    Dtype,
+};
+
+use crate::render_budget::{assess_storage, LevelGeometry, StorageBudget};
 use newvolim_io::{
     level_transform, read_array_info, read_array_region, read_dataset_metadata,
     CoordinateTransformation, DatasetMetadata, MetadataError, Multiscale,
@@ -46,9 +54,10 @@ pub struct LocalSession {
     next_annotation_id: u64,
     portable_device: Arc<OnceLock<Option<(wgpu::Device, wgpu::Queue)>>>,
     depth_scale: DepthScale,
-    /// Decoded chunk words, kept across frames and shared by every clone of the session (the
-    /// server hands out clones), so a frame reads from disk only what no frame has read yet.
-    chunk_words: Arc<Mutex<SessionChunkCache>>,
+    /// Native decoded source chunks shared process-wide with Blockflow consumers. Portable words
+    /// are derived only at the renderer boundary; source precision and channel identity remain
+    /// available to model jobs.
+    pixels: DatasetPixels,
     /// Finished page packing for a channel's exact chunk plan. Pages are immutable and their
     /// scalar storage is shared across frames, while each frame keeps its own camera and LUT.
     packed_pages: Arc<Mutex<SessionPageCache>>,
@@ -61,6 +70,7 @@ struct SessionPageCache {
         (
             palace_core::gpu::PortableChunkPlan,
             Vec<palace_core::gpu::PortableTensorPage>,
+            blockflow::budget::Lease,
         ),
     >,
     order: std::collections::VecDeque<(PathBuf, u64, u32, u32, u32)>,
@@ -80,7 +90,7 @@ impl SessionPageCache {
         let pages = self
             .entries
             .get(key)
-            .and_then(|(cached_plan, pages)| (cached_plan == plan).then(|| pages.clone()));
+            .and_then(|(cached_plan, pages, _)| (cached_plan == plan).then(|| pages.clone()));
         if pages.is_some() {
             self.hits += 1;
             self.order.retain(|held| held != key);
@@ -96,20 +106,21 @@ impl SessionPageCache {
         key: (PathBuf, u64, u32, u32, u32),
         plan: &palace_core::gpu::PortableChunkPlan,
         pages: &[palace_core::gpu::PortableTensorPage],
+        lease: blockflow::budget::Lease,
     ) {
-        if let Some((_, old)) = self.entries.remove(&key) {
+        if let Some((_, old, _)) = self.entries.remove(&key) {
             self.total_words -= old.iter().map(|page| page.words().len()).sum::<usize>();
             self.order.retain(|held| *held != key);
         }
         self.total_words += pages.iter().map(|page| page.words().len()).sum::<usize>();
         self.entries
-            .insert(key.clone(), (plan.clone(), pages.to_vec()));
+            .insert(key.clone(), (plan.clone(), pages.to_vec(), lease));
         self.order.push_back(key);
         while self.total_words > Self::BUDGET_WORDS && self.order.len() > 1 {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            if let Some((_, old)) = self.entries.remove(&oldest) {
+            if let Some((_, old, _)) = self.entries.remove(&oldest) {
                 self.total_words -= old.iter().map(|page| page.words().len()).sum::<usize>();
             }
         }
@@ -132,69 +143,82 @@ impl Default for SessionPageCache {
     }
 }
 
-/// Chunk words by (layer, level, timepoint, source channel, chunk index), bounded in words, oldest out
-/// first; the newest chunk always lands so a frame can never starve.
-#[derive(Debug)]
-pub struct SessionChunkCache {
-    words: HashMap<(u64, u32, u32, u32, u32), Arc<Vec<u32>>>,
-    order: std::collections::VecDeque<(u64, u32, u32, u32, u32)>,
-    total_words: usize,
-    budget_words: usize,
-    hits: u64,
-    misses: u64,
+#[derive(Clone)]
+pub struct DatasetPixels {
+    cache: Arc<ChunkCache>,
+    budget: MemoryBudget,
 }
 
-impl SessionChunkCache {
-    /// 128 M words: 512 MiB of decoded chunks per dataset session.
-    pub const DEFAULT_BUDGET_WORDS: usize = 128 * 1024 * 1024;
-
-    pub fn new(budget_words: usize) -> Self {
-        Self {
-            words: HashMap::new(),
-            order: Default::default(),
-            total_words: 0,
-            budget_words,
-            hits: 0,
-            misses: 0,
-        }
-    }
-
-    fn get(&mut self, key: (u64, u32, u32, u32, u32)) -> Option<Arc<Vec<u32>>> {
-        let found = self.words.get(&key).cloned();
-        if found.is_some() {
-            self.hits += 1
-        } else {
-            self.misses += 1
-        }
-        found
-    }
-
-    fn insert(&mut self, key: (u64, u32, u32, u32, u32), words: Arc<Vec<u32>>) {
-        if let Some(previous) = self.words.insert(key, words.clone()) {
-            self.total_words -= previous.len();
-            self.order.retain(|k| *k != key);
-        }
-        self.total_words += words.len();
-        self.order.push_back(key);
-        while self.total_words > self.budget_words && self.order.len() > 1 {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(evicted) = self.words.remove(&oldest) {
-                self.total_words -= evicted.len();
-            }
-        }
-    }
-
-    /// `(hits, misses, chunks held, words held)`.
-    pub fn stats(&self) -> (u64, u64, usize, usize) {
-        (self.hits, self.misses, self.words.len(), self.total_words)
+impl std::fmt::Debug for DatasetPixels {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DatasetPixels")
+            .field("stats", &self.cache.stats())
+            .finish()
     }
 }
 
-impl Default for SessionChunkCache {
+impl Default for DatasetPixels {
     fn default() -> Self {
-        Self::new(Self::DEFAULT_BUDGET_WORDS)
+        static SHARED: OnceLock<(Arc<ChunkCache>, MemoryBudget)> = OnceLock::new();
+        let (cache, budget) = SHARED.get_or_init(|| {
+            let budget = MemoryBudget::new(8 * 1024 * 1024 * 1024);
+            (
+                Arc::new(ChunkCache::new(budget.clone(), 512 * 1024 * 1024)),
+                budget,
+            )
+        });
+        Self {
+            cache: cache.clone(),
+            budget: budget.clone(),
+        }
+    }
+}
+
+impl DatasetPixels {
+    pub fn new(total_memory_bytes: u64, cache_capacity_bytes: u64) -> Self {
+        let budget = MemoryBudget::new(total_memory_bytes);
+        Self {
+            cache: Arc::new(ChunkCache::new(
+                budget.clone(),
+                cache_capacity_bytes.min(total_memory_bytes),
+            )),
+            budget,
+        }
+    }
+
+    pub fn cache(&self) -> Arc<ChunkCache> {
+        self.cache.clone()
+    }
+
+    pub fn memory_budget(&self) -> MemoryBudget {
+        self.budget.clone()
+    }
+
+    fn cache_lease(&self, bytes: u64) -> Option<blockflow::budget::Lease> {
+        self.budget.try_acquire_opportunistic(bytes)
+    }
+}
+
+struct LocalArrayFetcher {
+    root: PathBuf,
+    array_path: String,
+}
+
+impl ChunkFetcher for LocalArrayFetcher {
+    fn fetch(&self, region: &Region) -> blockflow::Result<Vec<u8>> {
+        let start = region
+            .start
+            .iter()
+            .map(|&value| value as u64)
+            .collect::<Vec<_>>();
+        let shape = region
+            .shape
+            .iter()
+            .map(|&value| value as u64)
+            .collect::<Vec<_>>();
+        read_array_region(&self.root, &self.array_path, &start, &shape)
+            .map_err(|error| blockflow::Error::backend(error.to_string()))
     }
 }
 
@@ -236,6 +260,17 @@ struct LayerDataset {
 pub static PORTABLE_DEVICE_ACQUISITIONS: AtomicUsize = AtomicUsize::new(0);
 
 impl LocalSession {
+    pub fn with_dataset_pixels(pixels: DatasetPixels) -> Self {
+        Self {
+            pixels,
+            ..Self::default()
+        }
+    }
+
+    pub fn dataset_pixels(&self) -> DatasetPixels {
+        self.pixels.clone()
+    }
+
     /// One WGPU device shared by every portable route of this session.
     ///
     /// Acquisition is expensive, and the demand loop re-renders until it converges, so acquiring
@@ -302,6 +337,8 @@ pub struct LayerChannelSummary {
     pub name: String,
     pub visible: bool,
     pub channels: Vec<ChannelSummary>,
+    /// Pyramid, chunking and what they permit; `None` when the metadata cannot be assessed.
+    pub storage: Option<StorageBudget>,
 }
 
 /// One channel's transfer state: the source channel index it reads and its display intent.
@@ -714,9 +751,8 @@ impl LocalSession {
                         ])
                     })
             });
-        // A reopened session can reuse layer IDs; its decoded chunks and packed pages belong
-        // to the previous root and must not follow those IDs into the new dataset.
-        self.chunk_words = Arc::new(Mutex::new(SessionChunkCache::default()));
+        // The process cache uses canonical store and array identities, so reopening another
+        // dataset cannot alias old source chunks. Renderer-specific packed pages still reset.
         self.packed_pages = Arc::new(Mutex::new(SessionPageCache::default()));
         self.layer_sources.clear();
         self.layer_datasets.clear();
@@ -755,6 +791,19 @@ impl LocalSession {
 
     pub fn dataset_root(&self) -> Option<PathBuf> {
         self.dataset_root.clone()
+    }
+
+    /// Every store this session reads: the opened dataset and each added layer's own root.
+    pub fn dataset_roots(&self) -> Vec<PathBuf> {
+        self.dataset_root
+            .iter()
+            .cloned()
+            .chain(
+                self.layer_datasets
+                    .values()
+                    .map(|dataset| dataset.root.clone()),
+            )
+            .collect()
     }
 
     /// Every image layer's channels, in scene order, for the transfer-function panel.
@@ -857,6 +906,7 @@ impl LocalSession {
                     layer_id: layer.id.0,
                     name: layer.name.clone(),
                     visible: layer.visible,
+                    storage: self.layer_storage_budget(layer.id).ok(),
                     channels: layer
                         .channels
                         .iter()
@@ -880,6 +930,115 @@ impl LocalSession {
                 }
             })
             .collect()
+    }
+
+    /// What one image layer's storage permits, from array metadata alone (no chunk is read):
+    /// every pyramid level's shape and chunk (a shard counts as the chunk), judged against the
+    /// GPU page and the 2D per-view decode budget. See [`crate::render_budget`].
+    pub fn layer_storage_budget(&self, layer_id: LayerId) -> Result<StorageBudget, SessionError> {
+        self.layer_storage(layer_id).map(|(_, budget)| budget)
+    }
+
+    /// [`Self::layer_storage_budget`] with the per-level geometry it was decided from, finest
+    /// first, for a caller that words its own refusal (the 2D per-view guard).
+    pub fn layer_storage(
+        &self,
+        layer_id: LayerId,
+    ) -> Result<(Vec<LevelGeometry>, StorageBudget), SessionError> {
+        let (root, metadata) = self.layer_dataset(layer_id)?;
+        let level_count = metadata
+            .multiscales
+            .first()
+            .map(|multiscale| multiscale.datasets.len())
+            .unwrap_or(0);
+        let sources = (0..level_count as u32)
+            .map(|level| LocalOmeZarrSource::for_level(root, metadata, level))
+            .collect::<Result<Vec<_>, _>>()?;
+        let levels = sources
+            .iter()
+            .map(|source| LevelGeometry {
+                shape_xyz: std::array::from_fn(|axis| source.spatial_shape(axis)),
+                chunk_xyz: std::array::from_fn(|axis| source.spatial_chunk_shape(axis)),
+            })
+            .collect::<Vec<_>>();
+        let level0 = sources
+            .first()
+            .ok_or_else(|| SessionError::LayerSource("dataset declares no levels".into()))?;
+        let channels = self
+            .scene
+            .layer(layer_id)
+            .map(|layer| {
+                layer
+                    .channels
+                    .iter()
+                    .filter(|channel| channel.enabled)
+                    .count()
+            })
+            .unwrap_or(1);
+        let budget = assess_storage(
+            &levels,
+            &level0.dtype,
+            portable_dtype_width(&level0.dtype)? as u64,
+            channels as u32,
+        )
+        .ok_or_else(|| SessionError::LayerSource("dataset declares no levels".into()))?;
+        Ok((levels, budget))
+    }
+
+    /// The reason no 3D route can draw the visible layers, if there is one: some layer's chunks
+    /// exceed a GPU page at every level. Every route would fail on it, so callers report this
+    /// instead of trying them in turn.
+    pub fn three_d_unrenderable(&self) -> Option<String> {
+        let requests = self
+            .local_layer_render_requests(LayerRenderLimits::new(4, 4))
+            .ok()?;
+        let several = requests.len() > 1;
+        requests.iter().find_map(|request| {
+            let error = self
+                .layer_storage_budget(request.layer.layer_id)
+                .ok()?
+                .three_d_error?;
+            Some(if several {
+                let name = self
+                    .scene
+                    .layer(request.layer.layer_id)
+                    .map(|layer| layer.name.clone())
+                    .unwrap_or_default();
+                format!("{error} (layer {name})")
+            } else {
+                error
+            })
+        })
+    }
+
+    /// Show or hide one image layer. A hidden layer leaves every render plan (and with it the
+    /// 3D storage refusal); with every image layer hidden the 3D routes draw an empty frame of
+    /// the same camera geometry and the 2D routes draw blank slices, so overlays (annotations,
+    /// detections) are shown on their own.
+    pub fn set_layer_visible(
+        &mut self,
+        layer_id: LayerId,
+        visible: bool,
+    ) -> Result<(), SessionError> {
+        let layer = self.scene.layer_mut(layer_id).ok_or_else(|| {
+            SessionError::LayerSource(format!("scene has no layer {}", layer_id.0))
+        })?;
+        if layer.kind != newvolim_scene::LayerKind::Image {
+            return Err(SessionError::LayerSource(format!(
+                "layer {} is not an image layer",
+                layer_id.0
+            )));
+        }
+        layer.visible = visible;
+        Ok(())
+    }
+
+    /// Whether any image layer is visible: when none is, renderers draw overlays alone.
+    pub fn has_visible_image_layer(&self) -> bool {
+        self.scene
+            .layers()
+            .iter()
+            .any(|layer| layer.kind == newvolim_scene::LayerKind::Image && layer.visible)
     }
 
     /// Replace one channel's transfer state. The next render plan reads the scene, so every
@@ -2019,10 +2178,13 @@ impl LocalSession {
     /// would silently read a neighbour's scalars through the residency map.
     /// The chunk cache's `(hits, misses, chunks, words)`.
     pub fn chunk_cache_stats(&self) -> (u64, u64, usize, usize) {
-        self.chunk_words
-            .lock()
-            .map(|cache| cache.stats())
-            .unwrap_or((0, 0, 0, 0))
+        let stats = self.pixels.cache.stats();
+        (
+            stats.hits(),
+            stats.misses,
+            stats.resident_chunks as usize,
+            (stats.resident_bytes / 4) as usize,
+        )
     }
 
     pub fn packed_pages_for_plan(
@@ -2072,7 +2234,10 @@ impl LocalSession {
             .packed_pages
             .lock()
             .map_err(|_| SessionError::LayerSource("page cache lock was poisoned".into()))?;
-        cache.insert(key, plan, pages);
+        let bytes = pages.iter().map(|page| page.words().len() as u64 * 4).sum();
+        if let Some(lease) = self.pixels.cache_lease(bytes) {
+            cache.insert(key, plan, pages, lease);
+        }
         Ok(())
     }
 
@@ -2094,103 +2259,102 @@ impl LocalSession {
         channel: u32,
         chunk_indices: &[u32],
     ) -> Result<Vec<Arc<Vec<u32>>>, SessionError> {
-        let timepoint = self
-            .layer_sources
-            .get(&layer_id)
-            .map_or(0, |source| source.timepoint);
-        let key = |index: u32| (layer_id.0, level, timepoint, channel, index);
-        let mut found: HashMap<u32, Arc<Vec<u32>>> = HashMap::new();
-        let mut missing: Vec<u32> = Vec::new();
-        {
-            let mut cache = self
-                .chunk_words
-                .lock()
-                .map_err(|_| SessionError::LayerSource("chunk cache lock was poisoned".into()))?;
-            for &index in chunk_indices {
-                if found.contains_key(&index) || missing.contains(&index) {
-                    continue;
-                }
-                match cache.get(key(index)) {
-                    Some(words) => {
-                        found.insert(index, words);
-                    }
-                    None => missing.push(index),
-                }
-            }
-        }
-        if !missing.is_empty() {
-            let request = self
-                .local_layer_render_requests_at_level(limits, level)?
-                .into_iter()
-                .find(|request| request.layer.layer_id == layer_id)
-                .ok_or_else(|| {
-                    SessionError::LayerSource(format!(
-                        "layer {} is not in the render plan",
-                        layer_id.0
-                    ))
-                })?;
-            let source = &request.source;
-            let counts: [u64; 3] = std::array::from_fn(|axis| {
-                source
-                    .spatial_shape(axis)
-                    .div_ceil(source.spatial_chunk_shape(axis).max(1))
-            });
-            let coordinates: Vec<[u64; 3]> = missing
-                .iter()
-                .map(|&index| {
-                    let index = u64::from(index);
-                    [
-                        index % counts[0],
-                        (index / counts[0]) % counts[1],
-                        index / (counts[0] * counts[1]),
-                    ]
-                })
-                .collect();
-            let plan = self.layer_chunk_plan_for_chunks_at_level(
-                limits,
-                layer_id,
-                level,
-                &coordinates,
-                4_096,
-            )?;
-            let loaded = self.read_local_layer_chunks(
-                std::slice::from_ref(&plan),
-                16 * 1024 * 1024,
-                256 * 1024 * 1024,
-            )?;
-            let [x_count, y_count, _] = counts.map(|count| count as u32);
-            let mut cache = self
-                .chunk_words
-                .lock()
-                .map_err(|_| SessionError::LayerSource("chunk cache lock was poisoned".into()))?;
-            for entry in &loaded {
-                let Some(index) =
-                    linear_chunk_index(entry.address.spatial_chunk_xyz, x_count, y_count)
-                else {
-                    continue;
-                };
-                let words = Arc::new(portable_words_xyz(&entry.bytes, &entry.address, source)?);
-                let entry_key = (
-                    layer_id.0,
-                    level,
-                    entry.address.timepoint,
-                    entry.address.channel,
-                    index,
-                );
-                cache.insert(entry_key, words.clone());
-                if entry.address.channel == channel {
-                    found.insert(index, words);
-                }
-            }
-        }
-        chunk_indices
+        let request = self
+            .local_layer_render_requests_at_level(limits, level)?
+            .into_iter()
+            .find(|request| request.layer.layer_id == layer_id)
+            .ok_or_else(|| {
+                SessionError::LayerSource(format!("layer {} is not in the render plan", layer_id.0))
+            })?;
+        let source = &request.source;
+        let counts: [u64; 3] = std::array::from_fn(|axis| {
+            source
+                .spatial_shape(axis)
+                .div_ceil(source.spatial_chunk_shape(axis).max(1))
+        });
+        let coordinates = chunk_indices
             .iter()
-            .map(|index| {
-                found.get(index).cloned().ok_or_else(|| {
-                    SessionError::LayerSource(format!(
-                        "chunk {index} of channel {channel} was not read"
-                    ))
-                })
+            .map(|&index| {
+                let index = u64::from(index);
+                [
+                    index % counts[0],
+                    (index / counts[0]) % counts[1],
+                    index / (counts[0] * counts[1]),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let plan = self.layer_chunk_plan_for_chunks_at_level(
+            limits,
+            layer_id,
+            level,
+            &coordinates,
+            4_096,
+        )?;
+        let root = self.layer_dataset(layer_id)?.0.to_path_buf();
+        let dtype = blockflow_dtype(&source.dtype)?;
+        let identity = format!(
+            "{}::{}::{:?}::{:?}::{}",
+            root.display(),
+            source.array_path,
+            source.shape,
+            source.chunk_shape,
+            source.dtype
+        );
+        let array = self
+            .pixels
+            .cache
+            .register_shared(
+                &identity,
+                &source
+                    .shape
+                    .iter()
+                    .map(|&value| value as usize)
+                    .collect::<Vec<_>>(),
+                &source
+                    .chunk_shape
+                    .iter()
+                    .map(|&value| value as usize)
+                    .collect::<Vec<_>>(),
+                dtype,
+                ArrayPolicy::default(),
+                Arc::new(LocalArrayFetcher {
+                    root,
+                    array_path: source.array_path.clone(),
+                }),
+            )
+            .map_err(|error| SessionError::LayerSource(error.to_string()))?;
+        coordinates
+            .iter()
+            .map(|coordinate| {
+                let address = plan
+                    .chunks
+                    .iter()
+                    .find(|address| {
+                        address.channel == channel && address.spatial_chunk_xyz == *coordinate
+                    })
+                    .ok_or_else(|| {
+                        SessionError::LayerSource(format!(
+                            "chunk {coordinate:?} of channel {channel} was not planned"
+                        ))
+                    })?;
+                let start = address
+                    .coordinates
+                    .iter()
+                    .zip(&source.chunk_shape)
+                    .map(|(coordinate, chunk)| (coordinate * chunk) as usize)
+                    .collect::<Vec<_>>();
+                let shape = address
+                    .logical_extent
+                    .iter()
+                    .map(|&value| value as usize)
+                    .collect::<Vec<_>>();
+                let region = Region::new(&start, &shape);
+                let bytes = self
+                    .pixels
+                    .cache
+                    .read_region_bytes(array, &region)
+                    .map_err(|error| SessionError::LayerSource(error.to_string()))?;
+                portable_words_xyz(&bytes, address, source).map(Arc::new)
             })
             .collect()
     }
@@ -3495,7 +3659,7 @@ fn portable_words(bytes: &[u8], dtype: &str) -> Result<Vec<u32>, SessionError> {
     Ok(words)
 }
 
-fn portable_dtype_width(dtype: &str) -> Result<usize, SessionError> {
+pub(crate) fn portable_dtype_width(dtype: &str) -> Result<usize, SessionError> {
     match dtype {
         "uint8" | "|u1" | "int8" | "|i1" | "bool" | "|b1" => Ok(1),
         "uint16" | "<u2" | ">u2" | "int16" | "<i2" | ">i2" => Ok(2),
@@ -3503,6 +3667,25 @@ fn portable_dtype_width(dtype: &str) -> Result<usize, SessionError> {
         "uint64" | "<u8" | ">u8" | "int64" | "<i8" | ">i8" | "float64" | "<f8" | ">f8" => Ok(8),
         dtype => Err(SessionError::LayerSource(format!(
             "portable chunk loader does not support scalar dtype {dtype}"
+        ))),
+    }
+}
+
+fn blockflow_dtype(dtype: &str) -> Result<Dtype, SessionError> {
+    match dtype {
+        "bool" | "|b1" => Ok(Dtype::Bool),
+        "uint8" | "|u1" => Ok(Dtype::U8),
+        "int8" | "|i1" => Ok(Dtype::I8),
+        "uint16" | "<u2" | ">u2" => Ok(Dtype::U16),
+        "int16" | "<i2" | ">i2" => Ok(Dtype::I16),
+        "uint32" | "<u4" | ">u4" => Ok(Dtype::U32),
+        "int32" | "<i4" | ">i4" => Ok(Dtype::I32),
+        "uint64" | "<u8" | ">u8" => Ok(Dtype::U64),
+        "int64" | "<i8" | ">i8" => Ok(Dtype::I64),
+        "float32" | "<f4" | ">f4" => Ok(Dtype::F32),
+        "float64" | "<f8" | ">f8" => Ok(Dtype::F64),
+        dtype => Err(SessionError::LayerSource(format!(
+            "Blockflow source cache does not support scalar dtype {dtype}"
         ))),
     }
 }

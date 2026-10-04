@@ -7,10 +7,150 @@
 //! key spelling is pinned by tests here. This module is plain `serde` and compiles natively so
 //! those tests run with the workspace.
 
-pub use newvolim_protocol::ObjectOverlayRequest;
+pub use newvolim_protocol::{
+    decode_sam_preview_binary, encode_sam_mask_patch, AuthSession, CellposeJobPayload,
+    JobDefinitionSummary, JobDetail, JobEventPage, JobLabelPreviewSummary, JobLifecycleState,
+    JobLogSlice, JobNotification, JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget,
+    JobPhaseProgress, JobRunProgress, JobSubmission, JobSummary, JobTileState, LoginRequest,
+    MeasureLabelsJobPayload, ObjectOverlayRequest, SamAcceptMode, SamAcceptRequest,
+    SamAcceptResponse, SamBoxPrompt, SamMaskCandidate, SamMaskMode, SamMaskPatch,
+    SamMaskPatchHeader, SamMaskSessionCreate, SamMaskSessionRef, SamMaskSessionState, SamMaskShape,
+    SamMaskStroke, SamMaskTileDescriptor, SamMaskTilePlanes, SamPointPrompt, SamPreviewRequest,
+    SamPreviewResponse, SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection,
+    SamPropagationDirection, SamPropagationRequest, SamPropagationState, SamPropagationStatus,
+    SamRleMask, SamWholeImageJobPayload, StardistJobPayload, SAM_MASK_PATCH_CONTENT_TYPE,
+    SAM_MASK_TILE_SIDE,
+};
 use newvolim_protocol::{LabelTileQuery, ObjectsQuery};
 use newvolim_scene::qupath::Annotation;
 use serde::{Deserialize, Serialize};
+
+pub fn jobs_url(origin: &str) -> String {
+    format!("{origin}/v1/jobs")
+}
+
+pub fn job_label_preview_url(origin: &str, id: &str) -> String {
+    format!("{origin}/v1/jobs/{}/preview", encode_path(id))
+}
+
+pub fn job_label_preview_tile_url(
+    origin: &str,
+    id: &str,
+    level: u32,
+    tile_x: u32,
+    tile_y: u32,
+    generation: u64,
+    z: u32,
+) -> String {
+    format!(
+        "{origin}/v1/jobs/{}/preview/tiles/xy/{level}/{tile_x}/{tile_y}?v={generation}&opacity=1&z={z}",
+        encode_path(id)
+    )
+}
+
+pub fn jobs_socket_url(origin: &str) -> String {
+    let host = origin.trim_end_matches('/');
+    match host.strip_prefix("https://") {
+        Some(rest) => format!("wss://{rest}/v1/jobs/notifications"),
+        None => format!(
+            "ws://{}/v1/jobs/notifications",
+            host.trim_start_matches("http://")
+        ),
+    }
+}
+
+pub fn job_url(origin: &str, id: &str) -> String {
+    format!("{}/{}", jobs_url(origin), encode_path(id))
+}
+
+pub fn job_action_url(origin: &str, id: &str, action: &str) -> String {
+    format!("{}/{action}", job_url(origin, id))
+}
+
+pub fn job_progress_url(origin: &str, id: &str) -> String {
+    format!("{}/progress", job_url(origin, id))
+}
+
+pub fn job_events_url(origin: &str, id: &str, since: u64, limit: usize) -> String {
+    format!("{}/events?since={since}&limit={limit}", job_url(origin, id))
+}
+
+pub fn job_log_url(origin: &str, id: &str, stream: &str, offset: u64, limit: usize) -> String {
+    format!(
+        "{}/{stream}?offset={offset}&limit={limit}",
+        job_url(origin, id)
+    )
+}
+
+pub fn job_definitions_url(origin: &str) -> String {
+    format!("{origin}/v1/job-definitions")
+}
+
+pub fn job_output_roots_url(origin: &str) -> String {
+    format!("{origin}/v1/job-output-roots")
+}
+
+pub fn auth_session_url(origin: &str) -> String {
+    format!("{origin}/v1/auth/session")
+}
+
+pub fn auth_login_url(origin: &str) -> String {
+    format!("{origin}/v1/auth/login")
+}
+
+pub fn auth_logout_url(origin: &str) -> String {
+    format!("{origin}/v1/auth/logout")
+}
+
+pub fn sam_preview_url(origin: &str, dataset: &str) -> String {
+    format!("{origin}/v1/datasets/{}/sam/preview", encode_path(dataset))
+}
+
+pub fn sam_accept_url(origin: &str, dataset: &str) -> String {
+    format!("{origin}/v1/datasets/{}/sam/accept", encode_path(dataset))
+}
+
+pub fn sam_mask_sessions_url(origin: &str, dataset: &str) -> String {
+    format!(
+        "{origin}/v1/datasets/{}/sam/mask-sessions",
+        encode_path(dataset)
+    )
+}
+
+pub fn sam_mask_session_url(origin: &str, dataset: &str, id: &str) -> String {
+    format!(
+        "{}/{}",
+        sam_mask_sessions_url(origin, dataset),
+        encode_path(id)
+    )
+}
+
+pub fn sam_propagations_url(origin: &str, dataset: &str) -> String {
+    format!(
+        "{origin}/v1/datasets/{}/sam/propagations",
+        encode_path(dataset)
+    )
+}
+
+pub fn sam_propagation_url(origin: &str, dataset: &str, id: &str) -> String {
+    format!(
+        "{}/{id}",
+        sam_propagations_url(origin, dataset),
+        id = encode_path(id)
+    )
+}
+
+pub fn sam_propagation_slice_url(origin: &str, dataset: &str, id: &str, z: u32) -> String {
+    format!("{}/slices/{z}", sam_propagation_url(origin, dataset, id))
+}
+
+pub fn sam_propagation_correct_url(origin: &str, dataset: &str, id: &str) -> String {
+    format!("{}/correct", sam_propagation_url(origin, dataset, id))
+}
+
+pub fn sam_propagation_commit_url(origin: &str, dataset: &str, id: &str) -> String {
+    format!("{}/commit", sam_propagation_url(origin, dataset, id))
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,7 +203,6 @@ pub fn annotation_projection_url(
     zoom: f32,
     orientation: [f32; 4],
     focus_xyz: Option<[f32; 3]>,
-    object_overlays: &[ObjectOverlayRequest],
 ) -> String {
     let mut url = format!(
         "{}/projection?width={width}&height={height}&zoom={zoom}&orientation={}",
@@ -84,13 +223,38 @@ pub fn annotation_projection_url(
                 .join(","),
         );
     }
-    if !object_overlays.is_empty() {
-        url.push_str("&objectOverlays=");
-        url.push_str(&encode_path(
-            &serde_json::to_string(object_overlays).unwrap_or_default(),
-        ));
-    }
     url
+}
+
+/// `GET /v1/datasets/{d}/objects-3d`: the binary 3D marker set of the given overlays
+/// (`newvolim_residency::points::MarkerSet`), decimated to `budget`. `generation` only busts
+/// the browser cache after review edits.
+pub fn object_markers_url(
+    origin: &str,
+    dataset: &str,
+    overlays: &[ObjectOverlayRequest],
+    budget: usize,
+    generation: u64,
+) -> String {
+    format!(
+        "{origin}/v1/datasets/{}/objects-3d?budget={budget}&v={generation}&overlays={}",
+        encode_path(dataset),
+        encode_path(&serde_json::to_string(overlays).unwrap_or_default())
+    )
+}
+
+/// `PUT /v1/datasets/{d}/layers/{layer}/visibility` with `{"visible": bool}`.
+pub fn layer_visibility_url(origin: &str, dataset: &str, layer_id: u64) -> String {
+    format!(
+        "{origin}/v1/datasets/{}/layers/{layer_id}/visibility",
+        encode_path(dataset)
+    )
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayerVisibility {
+    pub visible: bool,
 }
 
 pub fn annotation_roi_tables_url(origin: &str, dataset: &str) -> String {
@@ -113,6 +277,48 @@ pub struct LayerChannelSummary {
     pub name: String,
     pub visible: bool,
     pub channels: Vec<ChannelSummary>,
+    #[serde(default)]
+    pub storage: Option<StorageBudget>,
+}
+
+/// What a layer's pyramid and chunking permit, decided by the server from metadata alone
+/// (`newvolim_portable::render_budget::StorageBudget`). Shapes are Z, Y, X.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageBudget {
+    pub levels: u32,
+    pub pyramid: bool,
+    pub dtype: String,
+    pub level0_shape_zyx: [u64; 3],
+    pub level0_chunk_zyx: [u64; 3],
+    pub level0_chunk_bytes: u64,
+    pub coarsest_shape_zyx: [u64; 3],
+    pub coarsest_chunk_zyx: [u64; 3],
+    pub finest_3d_level: Option<u32>,
+    pub suggested_chunk_zyx: [u64; 3],
+    #[serde(default)]
+    pub three_d_error: Option<String>,
+    #[serde(default)]
+    pub three_d_warning: Option<String>,
+    #[serde(default)]
+    pub two_d_error: Option<String>,
+}
+
+impl StorageBudget {
+    /// One line for the layer card: "no pyramid (1 level) · chunk 160×640×640 uint16, 131 MB".
+    pub fn summary(&self) -> String {
+        let pyramid = if self.pyramid {
+            format!("pyramid, {} levels", self.levels)
+        } else {
+            "no pyramid (1 level)".to_owned()
+        };
+        let [z, y, x] = self.level0_chunk_zyx;
+        format!(
+            "{pyramid} · chunk {z}×{y}×{x} (z×y×x) {}, {:.1} MB",
+            self.dtype,
+            self.level0_chunk_bytes as f64 / 1e6
+        )
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -229,6 +435,19 @@ pub struct ObjectSummary {
     pub identity_column: Option<String>,
 }
 
+/// The numeric column that holds each object's voxel count, if the table has a conventional one
+/// (`size`, `voxels`, `voxel_count`, `num_voxels`, `pixel_count`): 3D markers are sized by it.
+pub fn default_size_column(summary: &ObjectSummary) -> Option<usize> {
+    ["size", "voxels", "voxel_count", "num_voxels", "pixel_count"]
+        .iter()
+        .find_map(|wanted| {
+            summary
+                .columns
+                .iter()
+                .position(|column| column.numeric && column.name.eq_ignore_ascii_case(wanted))
+        })
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ObjectColumn {
@@ -264,6 +483,9 @@ pub struct ObjectQueryResult {
     pub points: Vec<ObjectPoint>,
     pub total: usize,
     pub too_dense: bool,
+    /// `points` is a deterministic, unbiased subset of the `total` matching objects.
+    #[serde(default)]
+    pub decimated: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -692,6 +914,11 @@ pub enum SocketReply {
         data_base64: String,
         #[serde(default)]
         ray_distance_pfm_base64: Option<String>,
+        /// Detection markers drawn and objects matched (absent without object overlays).
+        #[serde(default)]
+        objects_shown: Option<u64>,
+        #[serde(default)]
+        objects_total: Option<u64>,
     },
     #[serde(rename_all = "camelCase")]
     Orthogonal {
@@ -731,6 +958,9 @@ pub enum SocketReply {
         request_id: Option<u64>,
         status: u16,
         message: String,
+        /// `"unrenderable"` when the dataset's storage rules the view out on every route.
+        #[serde(default)]
+        code: Option<String>,
     },
 }
 
@@ -1278,9 +1508,17 @@ mod tests {
             SocketReply::Error {
                 request_id: Some(1),
                 status: 500,
+                code: None,
                 ..
             }
         ));
+        let reply: SocketReply = serde_json::from_str(
+            r#"{"type":"error","requestId":3,"status":422,"message":"Cannot render 3D: no pyramid","code":"unrenderable"}"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(reply, SocketReply::Error { status: 422, ref code, .. } if code.as_deref() == Some("unrenderable"))
+        );
         let reply: SocketReply = serde_json::from_str(
             r#"{"type":"orthogonal","requestId":4,"width":2,"height":1,"mimeType":"image/png","target":{"extent":{"width":2,"height":1},"colorFormat":"rgba8Unorm","colorEncoding":"srgb","depth":"none"},"progress":"final","renderMs":1.5,"xyBase64":"a","xzBase64":"b","yzBase64":"c","voxelShapeXyz":[128,128,32],"crosshairXyz":[64,64,16]}"#,
         )
@@ -1298,7 +1536,19 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(reply, SocketReply::Channels { ref layers, .. } if layers[0].channels[0].color_srgb == [1, 2, 3])
+            matches!(reply, SocketReply::Channels { ref layers, .. } if layers[0].channels[0].color_srgb == [1, 2, 3] && layers[0].storage.is_none())
+        );
+        // A layer's storage assessment, as the server serializes `StorageBudget`.
+        let layer: LayerChannelSummary = serde_json::from_str(
+            r#"{"layerId":1,"name":"image","visible":true,"channels":[],"storage":{"levels":1,"pyramid":false,"dtype":"uint16","dtypeBytes":2,"channels":1,"level0ShapeZyx":[1030,2387,1422],"level0ChunkZyx":[160,640,640],"level0ChunkBytes":131072000,"coarsestShapeZyx":[1030,2387,1422],"coarsestChunkZyx":[160,640,640],"coarsestChunkBytes":131072000,"coarsestLevelBytes":6992381320,"finest3dLevel":null,"overview3d":false,"fitView2dDecodeBytes":6291456000,"suggestedChunkZyx":[64,128,128],"threeDError":"Cannot render 3D: …","threeDWarning":null,"twoDError":null}}"#,
+        )
+        .unwrap();
+        let storage = layer.storage.unwrap();
+        assert_eq!(storage.finest_3d_level, None);
+        assert!(storage.three_d_error.is_some());
+        assert_eq!(
+            storage.summary(),
+            "no pyramid (1 level) · chunk 160×640×640 (z×y×x) uint16, 131.1 MB"
         );
         // The old guess, `kind`, is rejected rather than silently matched.
         assert!(serde_json::from_str::<SocketReply>(
@@ -1349,11 +1599,20 @@ mod tests {
             1.0,
             [0.0, 0.0, 0.0, 1.0],
             Some([0.25, 0.5, 0.75]),
-            &[],
         )
         .ends_with("focusXyz=0.25,0.5,0.75"));
+        assert_eq!(
+            layer_visibility_url("http://h", "demo", 3),
+            "http://h/v1/datasets/demo/layers/3/visibility"
+        );
+        assert!(object_markers_url("http://h", "demo", &[], 1000, 2)
+            .starts_with("http://h/v1/datasets/demo/objects-3d?budget=1000&v=2&overlays="));
         assert_eq!(frames_socket_url("http://h:1"), "ws://h:1/v1/frames");
         assert_eq!(frames_socket_url("https://h"), "wss://h/v1/frames");
+        assert_eq!(
+            jobs_socket_url("https://h"),
+            "wss://h/v1/jobs/notifications"
+        );
         assert_eq!(datasets_url("http://h"), "http://h/v1/datasets");
         assert_eq!(
             channels_url("http://h", "demo"),

@@ -35,6 +35,10 @@ remain internal implementation identifiers.
 - Atlas region names and per-region object counts
 - Line profiles with distance in pixels and physical units
 - Quaternion-based 3D camera controls linked to the 2D view center
+- Interactive SAM2 prompts with sparse changed-tile mask uploads, binary previews, progressive volume-wide z propagation review, and atomic 2D/3D label plus object-table publication
+- Durable local or SLURM-ready batch jobs with live chunk grids, logs, cancellation cleanup, and retained history
+- Server-controlled separate output datasets with hidden staging, atomic publication, replacement rollback, and automatic discovery
+- Optional fixed Cellpose and StarDist executable jobs with immutable executable/model provenance and measured Blockflow cache/I/O provenance
 
 ## Build
 
@@ -62,4 +66,52 @@ Use `--dataset example=/path/to/data/example.ome.zarr` to add a stable alias or 
 dataset explicitly. Both options may be repeated and combined. Discovery recognizes groups that
 declare NGFF multiscales, including converter stores whose image group is below `example.ome.zarr/0`.
 
+To let output-producing jobs create a separate discoverable dataset, configure one or more
+existing writable directories. Browser requests select the root by ID and can never submit a
+filesystem path:
+
+```bash
+target/release/newvolim-server \
+  ... \
+  --allow-root /path/to/data \
+  --job-output-root derived=/path/to/data/derived
+```
+
+Local resource admission uses `--job-local-concurrency`,
+`--job-local-total-memory`, and `--job-local-gpu-capacity`. Each admitted job acquires the CPU
+slot, memory ceiling, and requested GPUs recorded in its immutable compute profile.
+External jobs can be paused and resumed from the Jobs page. Local jobs suspend their complete
+process group while retaining admitted resources. A SLURM configuration also supplies
+`--slurm-scontrol` so ROZT can invoke scheduler suspend/resume without changing the browser job
+contract.
+
+Whole-image SAM results can be held for review before publication. The Jobs page opens the staged
+label as a tiled overlay in the source viewer; **Publish** installs its label and object table
+together, while **Reject** cancels the result and removes every artifact owned by that attempt.
+
 Open <http://127.0.0.1:9876/> and select the dataset.
+
+Enable configured model jobs by supplying fixed server-side artifacts. ROZT hashes them into every
+manifest and only then exposes their forms in the Jobs page:
+
+```bash
+target/release/newvolim-server \
+  ... \
+  --cellpose-job-executable /path/to/cellpose-ome-zarr \
+  --cellpose-model /path/to/cpsam.safetensors \
+  --stardist-job-executable /path/to/stardist-ome-zarr \
+  --stardist-model /path/to/stardist-model \
+  --stardist-weights /path/to/stardist-model/weights_best.h5
+```
+
+Probe the same ROZT plane composition and Blockflow SAM adapter without starting the server:
+
+```bash
+cargo run --release -p newvolim-server --bin rozt-sam-probe -- \
+  --zarr /path/to/image.ome.zarr \
+  --checkpoint /path/to/sam2.1_hiera_tiny.safetensors \
+  --output /tmp/sam-probe.png
+```
+
+The probe writes a diagnostic mask overlay and reports plane composition, model load, image
+encoding, first prompt decode, repeated cached decode, and resident host memory.

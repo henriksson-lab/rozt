@@ -6,7 +6,9 @@ license = "MPL-2.0"
 description = "Shared typed HTTP contracts for ROZT"
 
 [dependencies]
+schemars = "1"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [dev-dependencies]
 serde_json = "1"

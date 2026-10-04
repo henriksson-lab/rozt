@@ -15,9 +15,7 @@ use std::{
 use fs2::FileExt;
 use newvolim_io::{read_array_info, read_array_region, read_dataset_metadata};
 use newvolim_protocol::ObjectOverlayRequest;
-use newvolim_scene::qupath::{
-    Annotation as QuPathAnnotation, Geometry as QuPathGeometry, ObjectType, Plane,
-};
+use newvolim_residency::points::{MarkerLayerStats, MarkerPoint, MarkerSet};
 use ngff_object_table::{DType as NativeDType, TableReader as NativeTableReader};
 use serde::{Deserialize, Serialize};
 
@@ -108,7 +106,10 @@ pub struct ObjectPoint {
 pub struct ObjectQueryResult {
     pub points: Vec<ObjectPoint>,
     pub total: usize,
+    /// Retained for older pages; the query now always returns a (possibly decimated) subset.
     pub too_dense: bool,
+    /// `points` is a deterministic, unbiased subset of the `total` matching objects.
+    pub decimated: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -260,6 +261,10 @@ struct ObjectTable {
     source_toggled: Vec<bool>,
     source_deleted: Vec<bool>,
     grid: ObjectGrid,
+    /// The length unit of `positions` as read, when the source declared physical coordinates
+    /// (`x_um`-style column names, or a native coordinate column with a length unit). Discovery
+    /// converts such positions to level-zero voxels and clears this.
+    position_unit: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -580,17 +585,20 @@ pub struct FeatureStore {
     reviews: Arc<Mutex<HashMap<(PathBuf, String), ReviewDisk>>>,
     gates: Arc<Mutex<HashMap<String, EvaluatedGate>>>,
     state_root: Option<Arc<PathBuf>>,
+    /// The last 3D marker set per dataset, keyed by everything it was built from: a camera
+    /// move re-renders with the same overlays, so only the first frame pays for the build.
+    markers: Arc<Mutex<HashMap<PathBuf, (String, Arc<MarkerSet>)>>>,
 }
 
 impl FeatureStore {
-    /// Palace accepts 4,096 projected primitives. Object points consume one each; reserve the
-    /// remainder for editable annotations already in the scene.
-    const MAX_3D_OBJECTS: usize = 3_072;
-
     pub fn invalidate_discovery(&self) -> Result<(), String> {
         self.datasets
             .lock()
             .map_err(|_| "feature cache lock was poisoned")?
+            .clear();
+        self.markers
+            .lock()
+            .map_err(|_| "marker cache lock was poisoned")?
             .clear();
         self.gates
             .lock()
@@ -599,45 +607,107 @@ impl FeatureStore {
         Ok(())
     }
 
-    pub fn object_overlay_annotations(
+    /// The 3D markers of every requested object overlay.
+    ///
+    /// Every object matching an overlay's bounds, review mode and gate counts towards its total.
+    /// When the overlays together match more than `budget` objects, one keep fraction shared by
+    /// all overlays selects the objects whose identity hash falls below it (see
+    /// [`decimation_threshold`]): an unbiased, deterministic subset that is stable from frame to
+    /// frame and nested as filters narrow. Positions are full-precision level-zero voxels scaled
+    /// by `spacing_xyz` into the camera's local physical ZYX frame.
+    pub fn object_markers(
         &self,
         root: &Path,
         requests: &[ObjectOverlayRequest],
-    ) -> Result<Vec<QuPathAnnotation>, String> {
-        let mut output = Vec::new();
+        spacing_xyz: [f64; 3],
+        budget: usize,
+    ) -> Result<Arc<MarkerSet>, String> {
+        let data = self.dataset(root)?;
+        // Everything the set depends on: the discovered tables (a rediscovery replaces the
+        // Arc), each table's review revision, the requests, spacing and budget.
+        let mut key = format!(
+            "{:p}|{budget}|{:?}|{}",
+            Arc::as_ptr(&data),
+            spacing_xyz.map(f64::to_bits),
+            serde_json::to_string(requests).map_err(|error| error.to_string())?
+        );
         for request in requests {
-            if output.len() >= Self::MAX_3D_OBJECTS {
-                break;
+            let table = Self::table(&data, &request.name)?;
+            key.push_str(&format!("|{}", self.review(root, table)?.revision));
+        }
+        if let Some((cached_key, set)) = self
+            .markers
+            .lock()
+            .map_err(|_| "marker cache lock was poisoned")?
+            .get(root)
+        {
+            if *cached_key == key {
+                return Ok(set.clone());
             }
+        }
+        let set =
+            Arc::new(self.build_object_markers(root, &data, requests, spacing_xyz, budget)?);
+        self.markers
+            .lock()
+            .map_err(|_| "marker cache lock was poisoned")?
+            .insert(root.to_owned(), (key, set.clone()));
+        Ok(set)
+    }
+
+    fn build_object_markers(
+        &self,
+        root: &Path,
+        data: &DatasetFeatures,
+        requests: &[ObjectOverlayRequest],
+        spacing_xyz: [f64; 3],
+        budget: usize,
+    ) -> Result<MarkerSet, String> {
+        let mut selections = Vec::with_capacity(requests.len());
+        for request in requests {
+            let table = Self::table(data, &request.name)?;
             let gate = request
                 .gate
                 .as_deref()
-                .map(serde_json::from_str)
+                .map(serde_json::from_str::<GateDefinition>)
                 .transpose()
                 .map_err(|error| format!("invalid object overlay gate: {error}"))?;
-            let result = self.query_objects_filtered(
+            let rows = self.matching_rows(
                 root,
-                &request.name,
+                table,
                 request.bounds,
-                100_000,
                 request.toggled_only,
                 gate.as_ref(),
             )?;
-            if result.too_dense {
-                continue;
-            }
-            for point in result
-                .points
-                .into_iter()
-                .take(Self::MAX_3D_OBJECTS - output.len())
-            {
-                let color = request
-                    .color_by
-                    .and_then(|column| {
-                        request
-                            .color_range
-                            .zip(point.values.get(column).copied().flatten())
-                    })
+            selections.push((table, rows));
+        }
+        let total: usize = selections.iter().map(|(_, rows)| rows.len()).sum();
+        let threshold = decimation_threshold(total, budget);
+        let voxel_volume = spacing_xyz[0] * spacing_xyz[1] * spacing_xyz[2];
+        let mut set = MarkerSet::default();
+        for ((table, rows), request) in selections.into_iter().zip(requests) {
+            let color_values = request
+                .color_by
+                .and_then(|column| table.columns.get(column))
+                .and_then(|(_, values)| values.as_numbers());
+            let size_values = request
+                .size_by
+                .and_then(|column| table.columns.get(column))
+                .and_then(|(_, values)| values.as_numbers());
+            let radius_pixels = request
+                .radius_pixels
+                .filter(|radius| radius.is_finite() && *radius >= 0.0)
+                .unwrap_or(3.0);
+            let before = set.points.len();
+            for &row in &rows {
+                if threshold.is_some_and(|threshold| decimation_key(table, row) >= threshold) {
+                    continue;
+                }
+                if set.points.len() >= budget {
+                    break;
+                }
+                let color = color_values
+                    .and_then(|values| request.color_range.zip(Some(values[row])))
+                    .filter(|(_, value)| value.is_finite())
                     .map(|([lo, hi], value)| {
                         object_measurement_color(if hi > lo {
                             (value - lo) / (hi - lo)
@@ -646,22 +716,70 @@ impl FeatureStore {
                         })
                     })
                     .unwrap_or(request.color);
-                output.push(QuPathAnnotation {
-                    id: point.id.unwrap_or(point.row as u64 + 1),
-                    geometry: QuPathGeometry::Point([point.x, point.y]),
-                    plane: Plane::at(point.z.floor().max(0.0) as i32, 0),
-                    // Internal marker consumed by the 3D projector. Detection centroids are
-                    // display overlays and must remain visible over an opaque volume surface.
-                    label: format!("\0rozt-object:{}", request.name),
-                    color: Some(color),
-                    object_type: ObjectType::Detection,
-                    locked: true,
-                    ..QuPathAnnotation::default()
+                let radius_world = size_values
+                    .map(|values| values[row])
+                    .filter(|count| count.is_finite() && *count > 0.0)
+                    .map(|count| (3.0 * count * voxel_volume / (4.0 * std::f64::consts::PI)).cbrt())
+                    .unwrap_or(0.0);
+                let [z, y, x] = table.positions[row];
+                set.points.push(MarkerPoint {
+                    position_zyx: [
+                        (z * spacing_xyz[2]) as f32,
+                        (y * spacing_xyz[1]) as f32,
+                        (x * spacing_xyz[0]) as f32,
+                    ],
+                    radius_world: radius_world as f32,
+                    radius_pixels: if size_values.is_some() {
+                        radius_pixels.min(1.0)
+                    } else {
+                        radius_pixels
+                    },
+                    rgba: [color[0], color[1], color[2], 255],
                 });
             }
+            set.layers.push(MarkerLayerStats {
+                total: rows.len() as u64,
+                shown: (set.points.len() - before) as u64,
+            });
         }
-        Ok(output)
+        Ok(set)
     }
+
+    /// Rows of one table inside `bounds` that pass review mode and gate, in grid order.
+    fn matching_rows(
+        &self,
+        root: &Path,
+        table: &ObjectTable,
+        bounds: [f64; 6],
+        toggled_only: bool,
+        gate: Option<&GateDefinition>,
+    ) -> Result<Vec<usize>, String> {
+        let review = self.review(root, table)?;
+        let gate = gate.map(|gate| Self::gate_mask(table, gate)).transpose()?;
+        let mut rows = Vec::new();
+        for row in table
+            .grid
+            .candidates(bounds[2], bounds[3], bounds[0], bounds[1])
+            .map(|v| v as usize)
+        {
+            let p = &table.positions[row];
+            let (toggled, deleted) = logical_review_flags(table, &review, row);
+            if deleted || (toggled_only && !toggled) || gate.as_ref().is_some_and(|mask| !mask[row])
+            {
+                continue;
+            }
+            if p[2] >= bounds[0]
+                && p[2] <= bounds[1]
+                && p[1] >= bounds[2]
+                && p[1] <= bounds[3]
+                && (!table.has_z || (p[0] >= bounds[4] && p[0] <= bounds[5]))
+            {
+                rows.push(row);
+            }
+        }
+        Ok(rows)
+    }
+
     fn label_review_name(name: &str) -> String {
         format!("label--{name}")
     }
@@ -1075,6 +1193,10 @@ impl FeatureStore {
         self.datasets
             .lock()
             .map_err(|_| "feature cache lock was poisoned")?
+            .remove(root);
+        self.markers
+            .lock()
+            .map_err(|_| "marker cache lock was poisoned")?
             .remove(root);
         self.reviews
             .lock()
@@ -2031,6 +2153,28 @@ impl FeatureStore {
         Ok(palace_png::encode_rgba(&frame))
     }
 
+    /// Render a label group that is still owned by a background job and therefore deliberately
+    /// absent from ordinary feature discovery. The caller must resolve and ownership-check the
+    /// path; accepting a client-supplied filesystem path here would bypass dataset isolation.
+    pub fn staged_label_tile(
+        &self,
+        staging: &Path,
+        level: usize,
+        tile_x: u32,
+        tile_y: u32,
+        edge: u32,
+        outline: bool,
+        opacity: f32,
+        z: u32,
+    ) -> Result<Vec<u8>, String> {
+        let label = open_staged_label(staging)?;
+        render_staged_label_tile(&label, level, tile_x, tile_y, edge, outline, opacity, z)
+    }
+
+    pub fn staged_label_levels(&self, staging: &Path) -> Result<Vec<[u32; 3]>, String> {
+        Ok(open_staged_label(staging)?.levels)
+    }
+
     pub fn inspect_label(
         &self,
         root: &Path,
@@ -2082,38 +2226,14 @@ impl FeatureStore {
             .find(|item| item.name == name)
             .ok_or("unknown object table")?;
         let review = self.review(root, table)?;
-        let gate = gate.map(|gate| Self::gate_mask(table, gate)).transpose()?;
-        let mut matches = Vec::with_capacity(max.min(100_000));
-        let mut total = 0usize;
-        for row in table
-            .grid
-            .candidates(bounds[2], bounds[3], bounds[0], bounds[1])
-            .map(|v| v as usize)
-        {
-            let p = &table.positions[row];
-            let (toggled, deleted) = logical_review_flags(table, &review, row);
-            if deleted || (toggled_only && !toggled) || gate.as_ref().is_some_and(|mask| !mask[row])
-            {
-                continue;
-            }
-            if p[2] >= bounds[0]
-                && p[2] <= bounds[1]
-                && p[1] >= bounds[2]
-                && p[1] <= bounds[3]
-                && (!table.has_z || (p[0] >= bounds[4] && p[0] <= bounds[5]))
-            {
-                total += 1;
-                if matches.len() < max {
-                    matches.push(row);
-                }
-            }
-        }
-        if total > max {
-            return Ok(ObjectQueryResult {
-                points: Vec::new(),
-                total,
-                too_dense: true,
-            });
+        let mut matches = self.matching_rows(root, table, bounds, toggled_only, gate)?;
+        let total = matches.len();
+        // Above `max`, show the same deterministic, unbiased subset the 3D view uses instead of
+        // nothing: an identity hash below a quantized keep fraction (see `decimation_threshold`).
+        let decimated = total > max;
+        if let Some(threshold) = decimation_threshold(total, max) {
+            matches.retain(|&row| decimation_key(table, row) < threshold);
+            matches.truncate(max);
         }
         let points = matches
             .into_iter()
@@ -2138,6 +2258,7 @@ impl FeatureStore {
             points,
             total,
             too_dense: false,
+            decimated,
         })
     }
 
@@ -2258,6 +2379,122 @@ impl FeatureStore {
         result.sort_by(|a, b| b.count.cmp(&a.count).then(a.id.cmp(&b.id)));
         Ok(result)
     }
+}
+
+fn render_staged_label_tile(
+    label: &LabelLayer,
+    level: usize,
+    tile_x: u32,
+    tile_y: u32,
+    edge: u32,
+    outline: bool,
+    opacity: f32,
+    z: u32,
+) -> Result<Vec<u8>, String> {
+    let level = level.min(label.paths.len().saturating_sub(1));
+    let shape = label.levels[level];
+    let x0 = tile_x.saturating_mul(edge);
+    let y0 = tile_y.saturating_mul(edge);
+    if x0 >= shape[0] || y0 >= shape[1] {
+        return Err("label tile lies outside the staged array".into());
+    }
+    let width = edge.min(shape[0] - x0);
+    let height = edge.min(shape[1] - y0);
+    let halo_x0 = x0.saturating_sub(1);
+    let halo_y0 = y0.saturating_sub(1);
+    let halo_x1 = (x0 + width + 1).min(shape[0]);
+    let halo_y1 = (y0 + height + 1).min(shape[1]);
+    let scaled_z = ((z as u64 * shape[2] as u64) / label.levels[0][2].max(1) as u64) as u32;
+    let (ids, halo_width, _) = read_label_region(
+        label,
+        level,
+        halo_x0,
+        halo_y0,
+        halo_x1 - halo_x0,
+        halo_y1 - halo_y0,
+        scaled_z,
+    )?;
+    let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let mut rgba = vec![0_u8; width as usize * height as usize * 4];
+    for y in 0..height {
+        for x in 0..width {
+            let hx = (x0 + x - halo_x0) as usize;
+            let hy = (y0 + y - halo_y0) as usize;
+            let id = ids[hy * halo_width as usize + hx];
+            if id == 0 {
+                continue;
+            }
+            if outline {
+                let at = |xx: isize, yy: isize| -> u64 {
+                    if xx < 0 || yy < 0 || xx >= halo_width as isize {
+                        0
+                    } else {
+                        ids.get(yy as usize * halo_width as usize + xx as usize)
+                            .copied()
+                            .unwrap_or(0)
+                    }
+                };
+                if at(hx as isize - 1, hy as isize) == id
+                    && at(hx as isize + 1, hy as isize) == id
+                    && at(hx as isize, hy as isize - 1) == id
+                    && at(hx as isize, hy as isize + 1) == id
+                {
+                    continue;
+                }
+            }
+            let color = label
+                .colors
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| hashed_color(id));
+            let out = (y as usize * width as usize + x as usize) * 4;
+            rgba[out..out + 3].copy_from_slice(&color[..3]);
+            rgba[out + 3] = ((alpha as u16 * color[3] as u16) / 255) as u8;
+        }
+    }
+    let frame = palace_png::RgbaFrame::new(width, height, rgba).map_err(|e| e.to_string())?;
+    Ok(palace_png::encode_rgba(&frame))
+}
+
+/// SplitMix64 finalizer: a well-mixed 64-bit hash of an object identity.
+fn splitmix64(value: u64) -> u64 {
+    let mut z = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// The decimation key of one row: the hash of its stable object identity (the table's ID
+/// column, or the row number for a table without one). It does not depend on position, so a
+/// threshold on it selects an unbiased sample in space and in every measurement.
+fn decimation_key(table: &ObjectTable, row: usize) -> u64 {
+    splitmix64(
+        table
+            .ids
+            .as_ref()
+            .and_then(|ids| ids.get(row).copied())
+            .unwrap_or(row as u64),
+    )
+}
+
+/// The key threshold that keeps about `budget` of `total` objects, or `None` to keep all.
+///
+/// The keep fraction is quantized to quarter octaves (`2^(-j/4)`, the largest not above
+/// `budget / total`), so small changes in what is in view do not change the threshold and the
+/// displayed subset does not flicker while panning; and because a smaller threshold selects a
+/// subset of a larger one, zooming in only ever adds objects. The expected count lies between
+/// 84% and 100% of the budget; callers still truncate at the budget.
+pub(crate) fn decimation_threshold(total: usize, budget: usize) -> Option<u64> {
+    if total <= budget {
+        return None;
+    }
+    if budget == 0 {
+        return Some(0);
+    }
+    let target = budget as f64 / total as f64;
+    let steps = (-4.0 * target.log2()).ceil().max(1.0);
+    let fraction = (-steps / 4.0).exp2();
+    Some((fraction * u64::MAX as f64) as u64)
 }
 
 fn object_measurement_color(value: f64) -> [u8; 3] {
@@ -2496,13 +2733,15 @@ fn discover(root: &Path) -> Result<DatasetFeatures, String> {
             let identity_hint = table_identity_hint(&path);
             if path.join("zarr.json").is_file() {
                 if let Ok(table) = read_native_object_table(&path, name.clone()) {
-                    out.objects.push(table);
+                    if let Some(table) = positions_to_voxels(root, table) {
+                        out.objects.push(table);
+                    }
                     continue;
                 }
             }
             if csv.extension().and_then(|v| v.to_str()) == Some("csv") && csv.is_file() {
                 match read_csv_table_with_identity(&csv, name.clone(), identity_hint.as_deref()) {
-                    Ok(table) => out.objects.push(table),
+                    Ok(table) => out.objects.extend(positions_to_voxels(root, table)),
                     Err(_) => {
                         if let Ok(table) = read_measurement_csv(&csv, name, &path) {
                             out.tables.push(table)
@@ -2515,7 +2754,7 @@ fn discover(root: &Path) -> Result<DatasetFeatures, String> {
                     name.clone(),
                     identity_hint.as_deref(),
                 ) {
-                    Ok(table) => out.objects.push(table),
+                    Ok(table) => out.objects.extend(positions_to_voxels(root, table)),
                     Err(_) => {
                         if let Ok(table) = read_measurement_parquet(&parquet, name, &path) {
                             out.tables.push(table)
@@ -2540,6 +2779,122 @@ fn discover(root: &Path) -> Result<DatasetFeatures, String> {
     out.labels.sort_by(|a, b| a.name.cmp(&b.name));
     out.objects.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
+}
+
+/// The length unit a coordinate column name declares by its suffix (`x_um`, `centroid_x_µm`,
+/// `x_micrometer`), or `None` for the default of level-zero voxel indices.
+fn physical_column_unit(name: &str) -> Option<&'static str> {
+    let lower = name.to_lowercase();
+    [
+        "_um",
+        "_µm",
+        "_μm",
+        "_micrometer",
+        "_micrometre",
+        "_micron",
+        "_microns",
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix))
+    .then_some("micrometer")
+}
+
+/// Metres per one of a declared length unit; `None` for anything that is not a length.
+fn length_unit_meters(unit: &str) -> Option<f64> {
+    Some(match unit.trim().to_lowercase().as_str() {
+        "m" | "meter" | "metre" => 1.0,
+        "mm" | "millimeter" | "millimetre" => 1e-3,
+        "um" | "µm" | "μm" | "micrometer" | "micrometre" | "micron" | "microns" => 1e-6,
+        "nm" | "nanometer" | "nanometre" => 1e-9,
+        "pm" | "picometer" | "picometre" => 1e-12,
+        _ => return None,
+    })
+}
+
+/// Level-zero voxel = (physical − translation) / scale, per XYZ axis, from the dataset's NGFF
+/// scale/translation transforms (dataset-level, then multiscale-level), with physical values
+/// expressed in each axis's declared unit (micrometres when undeclared).
+fn level0_physical_transform(root: &Path) -> Result<([f64; 3], [f64; 3], [f64; 3]), String> {
+    let metadata = read_dataset_metadata(root).map_err(|e| e.to_string())?;
+    let multiscale = metadata
+        .multiscales
+        .first()
+        .ok_or("dataset has no multiscales")?;
+    let dataset = multiscale.datasets.first().ok_or("dataset has no levels")?;
+    let rank = multiscale.axes.len();
+    let mut scale = vec![1.0; rank];
+    let mut translation = vec![0.0; rank];
+    for transform in dataset
+        .coordinate_transformations
+        .iter()
+        .chain(&multiscale.coordinate_transformations)
+    {
+        match transform {
+            newvolim_io::CoordinateTransformation::Scale { scale: s } if s.len() == rank => {
+                for axis in 0..rank {
+                    scale[axis] *= s[axis];
+                    translation[axis] *= s[axis];
+                }
+            }
+            newvolim_io::CoordinateTransformation::Translation { translation: t }
+                if t.len() == rank =>
+            {
+                for axis in 0..rank {
+                    translation[axis] += t[axis];
+                }
+            }
+            _ => return Err("only scale/translation transforms convert physical tables".into()),
+        }
+    }
+    let mut out_scale = [1.0; 3];
+    let mut out_translation = [0.0; 3];
+    let mut unit_meters = [1e-6; 3];
+    for (axis, name) in ["x", "y", "z"].into_iter().enumerate() {
+        if let Some(index) = multiscale
+            .axes
+            .iter()
+            .position(|item| item.name.eq_ignore_ascii_case(name))
+        {
+            out_scale[axis] = scale[index];
+            out_translation[axis] = translation[index];
+            unit_meters[axis] = multiscale.axes[index]
+                .unit
+                .as_deref()
+                .and_then(length_unit_meters)
+                .unwrap_or(1e-6);
+        }
+    }
+    if out_scale
+        .iter()
+        .any(|value| !value.is_finite() || *value == 0.0)
+    {
+        return Err("dataset level zero has a degenerate scale".into());
+    }
+    Ok((out_scale, out_translation, unit_meters))
+}
+
+/// Convert a table that declared physical positions into level-zero voxels (positions only;
+/// the coordinate columns a native table keeps stay as written). A table that cannot be
+/// converted is dropped from discovery rather than drawn in the wrong place.
+fn positions_to_voxels(root: &Path, mut table: ObjectTable) -> Option<ObjectTable> {
+    let Some(unit) = table.position_unit.take() else {
+        return Some(table);
+    };
+    let (Some(meters), Ok((scale, translation, axis_meters))) =
+        (length_unit_meters(&unit), level0_physical_transform(root))
+    else {
+        return None;
+    };
+    // Column units to each axis's own unit, in which NGFF scale and translation are written.
+    let factor = axis_meters.map(|axis| meters / axis);
+    for position in &mut table.positions {
+        // Positions are ZYX; the transform is XYZ.
+        for (zyx, xyz) in [(0, 2), (1, 1), (2, 0)] {
+            position[zyx] = (position[zyx] * factor[xyz] - translation[xyz]) / scale[xyz];
+        }
+    }
+    table.grid = ObjectGrid::build(&table.positions);
+    Some(table)
 }
 
 fn table_identity_hint(group: &Path) -> Option<String> {
@@ -2589,6 +2944,27 @@ fn open_label(root: &Path, name: String) -> Result<LabelLayer, String> {
         axes,
         colors,
         properties,
+    })
+}
+
+fn open_staged_label(root: &Path) -> Result<LabelLayer, String> {
+    if let Ok(label) = open_label(root, "job preview".into()) {
+        return Ok(label);
+    }
+    // A streaming whole-image writer creates level zero before it writes group multiscale
+    // metadata. Reading that one array is enough for a bounded live preview; the completed review
+    // path above discovers the full pyramid once it exists.
+    let info = read_array_info(root, "0").map_err(|error| error.to_string())?;
+    let axes = vec!["z".into(), "y".into(), "x".into()];
+    let level = shape_xyz(&info.shape, &axes)?;
+    Ok(LabelLayer {
+        name: "job preview".into(),
+        root: root.to_owned(),
+        paths: vec!["0".into()],
+        levels: vec![level],
+        axes,
+        colors: HashMap::new(),
+        properties: HashMap::new(),
     })
 }
 fn shape_xyz(shape: &[u64], axes: &[String]) -> Result<[u32; 3], String> {
@@ -2945,6 +3321,13 @@ fn read_native_object_table(path: &Path, name: String) -> Result<ObjectTable, St
     let source_toggled = source_flag(&columns, "toggled", positions.len(), true);
     let source_deleted = source_flag(&columns, "deleted", positions.len(), false);
     let grid = ObjectGrid::build(&positions);
+    let position_unit = spec
+        .columns
+        .iter()
+        .find(|column| column.name == x_name)
+        .and_then(|column| column.unit.as_deref())
+        .filter(|unit| length_unit_meters(unit).is_some())
+        .map(str::to_owned);
     Ok(ObjectTable {
         name,
         positions,
@@ -2956,6 +3339,7 @@ fn read_native_object_table(path: &Path, name: String) -> Result<ObjectTable, St
         source_toggled,
         source_deleted,
         grid,
+        position_unit,
     })
 }
 
@@ -2982,7 +3366,7 @@ fn read_csv_table_with_identity(
     Ok(table)
 }
 
-const OBJECT_CACHE_MAGIC: &[u8; 8] = b"ROZTOBJ2";
+const OBJECT_CACHE_MAGIC: &[u8; 8] = b"ROZTOBJ3";
 
 fn source_stamp(path: &Path) -> Result<(u64, u64, u32), String> {
     let metadata = fs::metadata(path).map_err(|e| e.to_string())?;
@@ -3021,6 +3405,9 @@ fn write_object_cache(path: &Path, source: &Path, table: &ObjectTable) -> Result
     write_u64(&mut out, table.positions.len() as u64)?;
     out.write_all(&[u8::from(table.has_z)])
         .map_err(|e| e.to_string())?;
+    let unit = table.position_unit.as_deref().unwrap_or("");
+    write_u32(&mut out, unit.len() as u32)?;
+    out.write_all(unit.as_bytes()).map_err(|e| e.to_string())?;
     let identity = table.identity_column.as_deref().unwrap_or("");
     write_u32(&mut out, identity.len() as u32)?;
     out.write_all(identity.as_bytes())
@@ -3089,6 +3476,17 @@ fn read_object_cache(path: &Path, source: &Path, name: String) -> Result<ObjectT
     let mut flag = [0u8; 1];
     input.read_exact(&mut flag).map_err(|e| e.to_string())?;
     let has_z = flag[0] != 0;
+    let unit_len = read_u32(&mut input)? as usize;
+    if unit_len > 256 {
+        return Err("object cache position unit is too long".into());
+    }
+    let mut unit_bytes = vec![0; unit_len];
+    input
+        .read_exact(&mut unit_bytes)
+        .map_err(|e| e.to_string())?;
+    let position_unit = (unit_len > 0)
+        .then(|| String::from_utf8(unit_bytes).map_err(|e| e.to_string()))
+        .transpose()?;
     let identity_len = read_u32(&mut input)? as usize;
     if identity_len > 1_048_576 {
         return Err("object cache identity name is too long".into());
@@ -3197,6 +3595,7 @@ fn read_object_cache(path: &Path, source: &Path, name: String) -> Result<ObjectT
             offsets,
             rows: indexed_rows,
         },
+        position_unit,
     })
 }
 
@@ -3394,6 +3793,9 @@ fn read_csv_bytes_with_identity(
     let xmax = find(&["x_max", "x1"]);
     let ymin = find(&["y_min", "y0"]);
     let ymax = find(&["y_max", "y1"]);
+    let position_unit = xi
+        .and_then(|index| physical_column_unit(&headers[index]))
+        .map(str::to_owned);
     let identity_index = identity
         .and_then(|wanted| headers.iter().position(|header| header == wanted))
         .or_else(|| find(&["label_id", "instance_id", "object_id", "id"]));
@@ -3508,6 +3910,7 @@ fn read_csv_bytes_with_identity(
         source_toggled,
         source_deleted,
         grid,
+        position_unit,
     })
 }
 
@@ -3600,8 +4003,9 @@ mod tests {
         let dense = store
             .query_objects(root.path(), "cells", [0.5, 2.5, -0.5, 1.5, -1.0, 1.0], 1)
             .unwrap();
-        assert!(dense.too_dense);
-        assert!(dense.points.is_empty());
+        assert!(dense.decimated && !dense.too_dense);
+        assert_eq!(dense.total, 2);
+        assert!(dense.points.len() <= 1);
         assert_eq!(queried.points[0].values[1], Some(0.25));
         assert_eq!(queried.points[0].id, Some(7));
         let row = store.inspect_object(root.path(), "cells", 0).unwrap();
@@ -4113,5 +4517,193 @@ mod tests {
             .review_summary(root.path(), "cells")
             .unwrap();
         assert_eq!((reopened.toggled, reopened.deleted), (3, 0));
+    }
+
+    #[test]
+    fn decimation_is_quantized_nested_deterministic_and_unbiased() {
+        assert_eq!(decimation_threshold(10, 10), None);
+        assert_eq!(decimation_threshold(10, 0), Some(0));
+        // Small changes in the total keep the threshold; larger budgets select supersets.
+        assert_eq!(
+            decimation_threshold(700_000, 250_000),
+            decimation_threshold(701_000, 250_000)
+        );
+        let a = decimation_threshold(1_000_000, 100_000).unwrap();
+        let b = decimation_threshold(1_000_000, 250_000).unwrap();
+        assert!(a < b);
+        let n = 500_000_u64;
+        for budget in [1_000_usize, 100_000, 250_000] {
+            let threshold = decimation_threshold(n as usize, budget).unwrap();
+            let kept = (0..n)
+                .filter(|id| splitmix64(*id) < threshold)
+                .collect::<Vec<_>>();
+            assert!(
+                (kept.len() as f64) >= 0.8 * budget as f64
+                    && (kept.len() as f64) <= 1.02 * budget as f64,
+                "budget {budget} kept {}",
+                kept.len()
+            );
+            // Identity order is unrelated to space: a position derived from the ID (a raster
+            // over 1000 columns, rows following) keeps its mean and spread.
+            let mean_x = kept.iter().map(|id| (id % 1000) as f64).sum::<f64>() / kept.len() as f64;
+            let mean_y = kept.iter().map(|id| (id / 1000) as f64).sum::<f64>() / kept.len() as f64;
+            assert!(
+                (mean_x - 499.5).abs() < 20.0,
+                "budget {budget}: mean x {mean_x}"
+            );
+            assert!(
+                (mean_y - 249.5).abs() < 10.0,
+                "budget {budget}: mean y {mean_y}"
+            );
+        }
+    }
+
+    fn marker_fixture(rows: usize) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("tables/cells")).unwrap();
+        let mut csv = String::from("label_id,x,y,z,size,score\n");
+        for row in 0..rows {
+            let id = row as u64 * 3 + 11;
+            csv.push_str(&format!(
+                "{id},{},{},{}.25,{},{}\n",
+                row % 40,
+                (row / 40) % 25,
+                row / 1000,
+                1 + row % 8,
+                row % 2
+            ));
+        }
+        fs::write(root.path().join("tables/cells/table.csv"), csv).unwrap();
+        root
+    }
+
+    fn overlay(name: &str) -> ObjectOverlayRequest {
+        ObjectOverlayRequest {
+            name: name.into(),
+            color: [10, 20, 30],
+            bounds: [-1.0, 1e9, -1.0, 1e9, -1.0, 1e9],
+            toggled_only: false,
+            gate: None,
+            color_by: None,
+            color_range: None,
+            size_by: None,
+            radius_pixels: Some(2.5),
+        }
+    }
+
+    #[test]
+    fn object_markers_cover_the_table_and_decimate_deterministically_to_the_budget() {
+        let root = marker_fixture(3_000);
+        let store = FeatureStore::default();
+        let spacing = [0.5, 0.5, 2.0];
+        let all = store
+            .object_markers(root.path(), &[overlay("cells")], spacing, 10_000)
+            .unwrap();
+        assert_eq!(all.layers[0].total, 3_000);
+        assert_eq!(all.points.len(), 3_000);
+        // Full float Z, scaled by spacing into Palace-local ZYX.
+        let first = all.points[0];
+        assert_eq!(first.position_zyx, [0.25 * 2.0, 0.0, 0.0]);
+        assert_eq!((first.radius_world, first.radius_pixels), (0.0, 2.5));
+        assert_eq!(first.rgba, [10, 20, 30, 255]);
+
+        let sampled = store
+            .object_markers(root.path(), &[overlay("cells")], spacing, 300)
+            .unwrap();
+        assert_eq!(sampled.layers[0].total, 3_000);
+        assert!(
+            (240..=300).contains(&sampled.points.len()),
+            "{}",
+            sampled.points.len()
+        );
+        assert_eq!(sampled.layers[0].shown as usize, sampled.points.len());
+        let again = store
+            .object_markers(root.path(), &[overlay("cells")], spacing, 300)
+            .unwrap();
+        assert_eq!(sampled, again);
+        // Unbiased in Z: the table's planes 0..=2 each hold a third of the rows.
+        let low = sampled
+            .points
+            .iter()
+            .filter(|point| point.position_zyx[0] < 2.0)
+            .count() as f64;
+        assert!((low / sampled.points.len() as f64 - 1.0 / 3.0).abs() < 0.1);
+
+        // A gate narrows the population before decimation; size_by turns voxel counts into
+        // physical sphere radii.
+        let mut gated = overlay("cells");
+        gated.gate = Some(r#"{"all":[{"range":{"column":"score","min":0.5,"max":1.5}}]}"#.into());
+        gated.size_by = Some(1); // columns: label_id, size, score (coordinates excluded)
+        let gated = store
+            .object_markers(root.path(), &[gated], spacing, 10_000)
+            .unwrap();
+        assert_eq!(gated.layers[0].total, 1_500);
+        // Odd rows pass the gate; their sizes are 2, 4, 6 and 8 voxels.
+        let voxel = 0.5 * 0.5 * 2.0;
+        let radius =
+            |count: f64| (3.0 * count * voxel / (4.0 * std::f64::consts::PI)).cbrt() as f32;
+        for point in &gated.points {
+            assert!(
+                [2.0, 4.0, 6.0, 8.0]
+                    .iter()
+                    .any(|count| (point.radius_world - radius(*count)).abs() < 1e-6),
+                "{}",
+                point.radius_world
+            );
+            assert!(point.radius_pixels <= 1.0);
+        }
+    }
+
+    #[test]
+    fn physical_coordinate_tables_are_converted_to_level_zero_voxels() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("zarr.json"),
+            r#"{"zarr_format":3,"node_type":"group","attributes":{"ome":{"version":"0.5","multiscales":[{"axes":[{"name":"z","type":"space","unit":"micrometer"},{"name":"y","type":"space","unit":"micrometer"},{"name":"x","type":"space","unit":"micrometer"}],"datasets":[{"path":"0","coordinateTransformations":[{"type":"scale","scale":[2.0,0.5,0.25]},{"type":"translation","translation":[10.0,0.0,1.0]}]}]}]}}}"#,
+        )
+        .unwrap();
+        for (name, header, row) in [
+            ("vox", "label_id,x,y,z", "1,8,6,3"),
+            ("um", "label_id,x_um,y_um,z_um", "1,3,3,16"),
+            (
+                "unrecognized",
+                "label_id,centroid_x_micrometer,y,z",
+                "1,3,6,3",
+            ),
+        ] {
+            fs::create_dir_all(root.path().join("tables").join(name)).unwrap();
+            fs::write(
+                root.path().join("tables").join(name).join("table.csv"),
+                format!("{header}\n{row}\n"),
+            )
+            .unwrap();
+        }
+        let store = FeatureStore::default();
+        let point = |name: &str| {
+            let result = store
+                .query_objects(root.path(), name, [-1e9, 1e9, -1e9, 1e9, -1e9, 1e9], 10)
+                .unwrap();
+            let p = &result.points[0];
+            [p.x, p.y, p.z]
+        };
+        // Voxel tables are untouched.
+        assert_eq!(point("vox"), [8.0, 6.0, 3.0]);
+        // (3 µm − 1) / 0.25 = 8, (3 − 0) / 0.5 = 6, (16 − 10) / 2 = 3.
+        assert_eq!(point("um"), [8.0, 6.0, 3.0]);
+        assert_eq!(
+            physical_column_unit("centroid_x_micrometer"),
+            Some("micrometer")
+        );
+        assert_eq!(physical_column_unit("x"), None);
+        assert_eq!(length_unit_meters("µm"), Some(1e-6));
+        assert_eq!(length_unit_meters("nanometer"), Some(1e-9));
+        assert_eq!(length_unit_meters("count"), None);
+        // A table whose x column is not a recognized coordinate name is not an object table.
+        assert!(store
+            .manifest(root.path())
+            .unwrap()
+            .objects
+            .iter()
+            .all(|table| table.name != "unrecognized"));
     }
 }

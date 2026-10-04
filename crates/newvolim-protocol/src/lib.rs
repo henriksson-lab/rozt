@@ -4,7 +4,1062 @@
 //! unknown fields: a spelling mismatch must become a visible HTTP 400 rather than silently
 //! disabling a filter.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+/// Stable browser/server contract for durable background work. Job-specific payloads remain JSON,
+/// but every registered definition deserializes that value into its own strict Rust type before a
+/// job is accepted and again before it runs.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobSubmission {
+    pub definition_id: String,
+    pub input_dataset: String,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+    #[serde(default)]
+    pub output: JobOutputTarget,
+}
+
+/// Versioned payload for the built-in dataset inspection job. Both the server validator and the
+/// out-of-process runner deserialize this exact type.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InspectDatasetJobPayload {
+    #[serde(default)]
+    pub include_hidden: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MeasureLabelsJobPayload {
+    pub label_name: String,
+    pub result_name: String,
+    #[serde(default)]
+    pub channel: u32,
+    #[serde(default)]
+    pub timepoint: u32,
+    #[serde(default)]
+    pub replace: bool,
+}
+
+/// Payload of `dataset.build-pyramid`: append coarser intensity levels to the dataset's image
+/// group. The storage layout of the new levels is not a payload choice: the job always writes
+/// levels the viewer can render (unsharded, page-sized chunks; see the server's `pyramid_job`).
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BuildPyramidJobPayload {
+    #[serde(default)]
+    pub method: PyramidDownsampleMethod,
+    /// Stop once the largest spatial extent is at most this. `None` lets the job choose the
+    /// largest value whose coarsest level still fits a whole-volume 3D overview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_size: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PyramidDownsampleMethod {
+    #[default]
+    Mean,
+    Max,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamWholeImageJobPayload {
+    pub result_name: String,
+    #[serde(default)]
+    pub channel: u32,
+    #[serde(default)]
+    pub timepoint: u32,
+    #[serde(default = "default_sam_points_per_side")]
+    pub points_per_side: u32,
+    #[serde(default = "default_sam_points_per_batch")]
+    pub points_per_batch: u32,
+    #[serde(default = "default_sam_window")]
+    pub window_size: u32,
+    #[serde(default = "default_sam_overlap")]
+    pub overlap: u32,
+    #[serde(default)]
+    pub minimum_area: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z_start: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z_end: Option<u32>,
+    #[serde(default = "default_review_before_publish")]
+    pub review_before_publish: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CellposeJobPayload {
+    pub result_name: String,
+    #[serde(default)]
+    pub channel: u32,
+    #[serde(default = "default_model_halo")]
+    pub halo: u32,
+    #[serde(default = "default_model_blocks")]
+    pub blocks: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diameter: Option<f32>,
+    #[serde(default)]
+    pub cellprob_threshold: f32,
+    #[serde(default = "default_cellpose_flow_threshold")]
+    pub flow_threshold: f32,
+    #[serde(default = "default_model_min_size")]
+    pub minimum_size: u32,
+    #[serde(default = "default_cellpose_batch")]
+    pub batch_size: u32,
+    #[serde(default)]
+    pub empty_below: f64,
+    #[serde(default)]
+    pub replace: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StardistJobPayload {
+    pub result_name: String,
+    #[serde(default)]
+    pub channel: u32,
+    #[serde(default = "default_model_halo")]
+    pub halo: u32,
+    #[serde(default = "default_model_blocks")]
+    pub blocks: Vec<u32>,
+    #[serde(default)]
+    pub low: f32,
+    #[serde(default = "default_stardist_high")]
+    pub high: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probability_threshold: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nms_threshold: Option<f32>,
+    #[serde(default)]
+    pub empty_below: f64,
+    #[serde(default)]
+    pub replace: bool,
+}
+
+const fn default_model_halo() -> u32 {
+    64
+}
+fn default_model_blocks() -> Vec<u32> {
+    vec![512, 1024, 2048]
+}
+const fn default_cellpose_flow_threshold() -> f32 {
+    0.4
+}
+const fn default_model_min_size() -> u32 {
+    15
+}
+const fn default_cellpose_batch() -> u32 {
+    8
+}
+const fn default_stardist_high() -> f32 {
+    255.0
+}
+
+const fn default_sam_points_per_side() -> u32 {
+    32
+}
+const fn default_sam_points_per_batch() -> u32 {
+    32
+}
+const fn default_sam_window() -> u32 {
+    1024
+}
+const fn default_sam_overlap() -> u32 {
+    128
+}
+
+const fn default_review_before_publish() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum JobOutputTarget {
+    InInputDataset {
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "group_name")]
+        group_name: Option<String>,
+        #[serde(default, alias = "conflict_policy")]
+        conflict_policy: JobOutputConflictPolicy,
+    },
+    SeparateDataset {
+        #[serde(alias = "configured_root_id")]
+        configured_root_id: String,
+        #[serde(alias = "relative_name")]
+        relative_name: String,
+        #[serde(default, alias = "conflict_policy")]
+        conflict_policy: JobOutputConflictPolicy,
+    },
+}
+
+impl Default for JobOutputTarget {
+    fn default() -> Self {
+        Self::InInputDataset {
+            group_name: None,
+            conflict_policy: JobOutputConflictPolicy::Fail,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JobOutputConflictPolicy {
+    #[default]
+    Fail,
+    Replace,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobOutputRootSummary {
+    pub id: String,
+    pub display_name: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JobLifecycleState {
+    Accepted,
+    Starting,
+    Running,
+    Paused,
+    AwaitingReview,
+    Cancelling,
+    Cleaning,
+    CleanupFailed,
+    Cancelled,
+    Succeeded,
+    Failed,
+    Lost,
+}
+
+impl JobLifecycleState {
+    pub const fn terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Cancelled | Self::Succeeded | Self::Failed | Self::Lost
+        )
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobResources {
+    pub profile_id: String,
+    #[serde(default = "default_local_backend")]
+    pub backend: String,
+    pub cpus_per_node: u32,
+    pub maximum_memory_per_node: u64,
+    pub gpus_per_node: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_kind: Option<String>,
+    #[serde(default)]
+    pub wall_time_seconds: u64,
+    #[serde(default)]
+    pub scratch_bytes: u64,
+    #[serde(default)]
+    pub local_concurrency: u32,
+}
+
+fn default_local_backend() -> String {
+    "localProcess".into()
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobDefinitionSummary {
+    pub id: String,
+    pub version: u32,
+    pub name: String,
+    pub description: String,
+    pub payload_schema: serde_json::Value,
+    pub profile: JobResources,
+    #[serde(default)]
+    pub supports_pause: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<JobArtifact>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JobNotificationReason {
+    Connected,
+    Lifecycle,
+    Progress,
+    Resync,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobNotification {
+    pub revision: u64,
+    pub reason: JobNotificationReason,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobArtifact {
+    pub kind: JobArtifactKind,
+    pub identity: String,
+    pub sha256: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JobArtifactKind {
+    CompiledIn,
+    Executable,
+    Model,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobProgress {
+    pub phase: String,
+    pub completed: u64,
+    pub total: u64,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobSummary {
+    pub id: String,
+    pub display_name: String,
+    pub definition_id: String,
+    pub definition_version: u32,
+    pub input_dataset: String,
+    pub output: JobOutputTarget,
+    pub backend: String,
+    pub state: JobLifecycleState,
+    pub submitted_at_ms: u64,
+    pub started_at_ms: Option<u64>,
+    pub finished_at_ms: Option<u64>,
+    #[serde(default)]
+    pub last_heartbeat_at_ms: Option<u64>,
+    pub submitter: String,
+    pub progress: JobProgress,
+    pub resources: JobResources,
+    pub retry_of: Option<String>,
+    pub error: Option<String>,
+}
+
+/// A job-owned label pyramid that may be viewed before atomic publication. The browser receives
+/// only logical identity and array geometry; the server keeps its staging filesystem path private.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobLabelPreviewSummary {
+    pub job_id: String,
+    pub input_dataset: String,
+    pub shape_xyz: [u32; 3],
+    pub levels: Vec<[u32; 3]>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobManifest {
+    pub schema_version: u32,
+    pub id: String,
+    pub definition_id: String,
+    pub definition_version: u32,
+    pub input_dataset: String,
+    pub submitted_at_ms: u64,
+    pub submitter: String,
+    pub backend: String,
+    pub payload_schema: String,
+    pub payload_version: u32,
+    pub payload: serde_json::Value,
+    pub output: JobOutputTarget,
+    pub resources: JobResources,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<JobArtifact>,
+    /// Optional fixed executable/model implementation invoked by the trusted ROZT launcher.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implementation_artifact: Option<JobArtifact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_artifact: Option<JobArtifact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weights_artifact: Option<JobArtifact>,
+    pub retry_of: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobDetail {
+    pub summary: JobSummary,
+    pub manifest: JobManifest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    #[serde(default)]
+    pub lifecycle: Vec<serde_json::Value>,
+    pub stdout: String,
+    pub stderr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup: Option<JobCleanupStatus>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobCleanupStatus {
+    pub owned_artifacts: Vec<String>,
+    pub removed_artifacts: Vec<String>,
+    pub remaining_artifacts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobTileState {
+    Pending,
+    Running,
+    Computed,
+    ShortCircuited,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobProgressTile {
+    pub index: [usize; 3],
+    pub state: JobTileState,
+    pub operations: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobPhaseProgress {
+    pub phase: usize,
+    pub admitted: u64,
+    pub completed: u64,
+    pub total: u64,
+    pub percent: f64,
+    pub tiles: Vec<JobProgressTile>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobRunProgress {
+    pub stream_offset: u64,
+    pub corrupt_lines: u64,
+    pub percent: f64,
+    pub elapsed_ms: u64,
+    pub eta_ms: Option<u64>,
+    pub outcome: Option<String>,
+    pub events_dropped: u64,
+    pub detail_complete: bool,
+    pub phases: Vec<JobPhaseProgress>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobEventPage {
+    pub events: Vec<serde_json::Value>,
+    pub next_sequence: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobLogSlice {
+    pub offset: u64,
+    pub next_offset: u64,
+    pub end: bool,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AuthSession {
+    pub required: bool,
+    pub authenticated: bool,
+    pub username: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SamMaskMode {
+    Add,
+    Subtract,
+    Erase,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SamMaskShape {
+    #[default]
+    Brush,
+    Polygon,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamPointPrompt {
+    pub xy: [f64; 2],
+    pub positive: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamBoxPrompt {
+    pub min_xy: [f64; 2],
+    pub max_xy: [f64; 2],
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamMaskStroke {
+    pub mode: SamMaskMode,
+    #[serde(default)]
+    pub shape: SamMaskShape,
+    pub radius_level_zero: f64,
+    pub points: Vec<[f64; 2]>,
+}
+
+pub const SAM_MASK_TILE_SIDE: u32 = 256;
+pub const SAM_MASK_PATCH_CONTENT_TYPE: &str = "application/vnd.rozt.sam-mask-patch.v1";
+const SAM_MASK_PATCH_MAGIC: &[u8; 4] = b"RSM1";
+const MAX_SAM_MASK_PATCH_TILES: usize = 256;
+pub const MAX_SAM_MASK_PATCH_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamMaskSessionCreate {
+    pub z: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamMaskSessionState {
+    pub id: String,
+    pub revision: u64,
+    pub z: u32,
+    pub tile_size: u32,
+    pub tile_count: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamMaskSessionRef {
+    pub id: String,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamMaskTileDescriptor {
+    pub tile_x: u32,
+    pub tile_y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamMaskPatchHeader {
+    pub expected_revision: u64,
+    pub z: u32,
+    pub tile_size: u32,
+    pub tiles: Vec<SamMaskTileDescriptor>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SamMaskTilePlanes {
+    pub foreground: Vec<u8>,
+    pub background: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SamMaskPatch {
+    pub header: SamMaskPatchHeader,
+    pub planes: Vec<SamMaskTilePlanes>,
+}
+
+pub fn encode_sam_mask_patch(patch: &SamMaskPatch) -> Result<Vec<u8>, String> {
+    validate_sam_mask_patch(patch)?;
+    let header = serde_json::to_vec(&patch.header).map_err(|error| error.to_string())?;
+    let header_len =
+        u32::try_from(header.len()).map_err(|_| "SAM mask patch header is too large")?;
+    let payload_len = patch
+        .planes
+        .iter()
+        .try_fold(0usize, |total, planes| {
+            total
+                .checked_add(planes.foreground.len())?
+                .checked_add(planes.background.len())
+        })
+        .ok_or("SAM mask patch length overflows")?;
+    let capacity = 8usize
+        .checked_add(header.len())
+        .and_then(|size| size.checked_add(payload_len))
+        .ok_or("SAM mask patch length overflows")?;
+    if capacity > MAX_SAM_MASK_PATCH_BYTES {
+        return Err("SAM mask patch exceeds the service limit".into());
+    }
+    let mut encoded = Vec::with_capacity(capacity);
+    encoded.extend_from_slice(SAM_MASK_PATCH_MAGIC);
+    encoded.extend_from_slice(&header_len.to_le_bytes());
+    encoded.extend_from_slice(&header);
+    for planes in &patch.planes {
+        encoded.extend_from_slice(&planes.foreground);
+        encoded.extend_from_slice(&planes.background);
+    }
+    Ok(encoded)
+}
+
+pub fn decode_sam_mask_patch(encoded: &[u8]) -> Result<SamMaskPatch, String> {
+    if encoded.len() < 8 || &encoded[..4] != SAM_MASK_PATCH_MAGIC {
+        return Err("SAM mask patch has the wrong magic".into());
+    }
+    if encoded.len() > MAX_SAM_MASK_PATCH_BYTES {
+        return Err("SAM mask patch exceeds the service limit".into());
+    }
+    let header_len = u32::from_le_bytes(encoded[4..8].try_into().unwrap()) as usize;
+    let payload_start = 8usize
+        .checked_add(header_len)
+        .filter(|offset| *offset <= encoded.len())
+        .ok_or("SAM mask patch header is truncated")?;
+    let header: SamMaskPatchHeader = serde_json::from_slice(&encoded[8..payload_start])
+        .map_err(|error| format!("invalid SAM mask patch header: {error}"))?;
+    let mut offset = payload_start;
+    let mut planes = Vec::with_capacity(header.tiles.len());
+    for tile in &header.tiles {
+        let bytes = sam_mask_plane_bytes(tile)?;
+        let end = offset
+            .checked_add(bytes.saturating_mul(2))
+            .filter(|end| *end <= encoded.len())
+            .ok_or("SAM mask tile planes are truncated")?;
+        planes.push(SamMaskTilePlanes {
+            foreground: encoded[offset..offset + bytes].to_vec(),
+            background: encoded[offset + bytes..end].to_vec(),
+        });
+        offset = end;
+    }
+    if offset != encoded.len() {
+        return Err("SAM mask patch has trailing bytes".into());
+    }
+    let patch = SamMaskPatch { header, planes };
+    validate_sam_mask_patch(&patch)?;
+    Ok(patch)
+}
+
+fn validate_sam_mask_patch(patch: &SamMaskPatch) -> Result<(), String> {
+    if patch.header.tile_size != SAM_MASK_TILE_SIDE {
+        return Err(format!("SAM mask tile size must be {SAM_MASK_TILE_SIDE}"));
+    }
+    if patch.header.tiles.is_empty()
+        || patch.header.tiles.len() > MAX_SAM_MASK_PATCH_TILES
+        || patch.header.tiles.len() != patch.planes.len()
+    {
+        return Err("SAM mask patch has an invalid tile count".into());
+    }
+    let mut coordinates = std::collections::HashSet::new();
+    for (tile, planes) in patch.header.tiles.iter().zip(&patch.planes) {
+        if tile.width == 0
+            || tile.height == 0
+            || tile.width > SAM_MASK_TILE_SIDE
+            || tile.height > SAM_MASK_TILE_SIDE
+            || !coordinates.insert((tile.tile_x, tile.tile_y))
+        {
+            return Err("SAM mask patch has an invalid or duplicate tile".into());
+        }
+        let bytes = sam_mask_plane_bytes(tile)?;
+        if planes.foreground.len() != bytes || planes.background.len() != bytes {
+            return Err("SAM mask tile plane has the wrong length".into());
+        }
+        if planes
+            .foreground
+            .iter()
+            .zip(&planes.background)
+            .any(|(foreground, background)| foreground & background != 0)
+        {
+            return Err("SAM mask foreground and background overlap".into());
+        }
+        let used = (u64::from(tile.width) * u64::from(tile.height)) as usize;
+        let padding = bytes.saturating_mul(8).saturating_sub(used);
+        if padding > 0 {
+            let valid = 0xff_u8 >> padding;
+            if planes
+                .foreground
+                .last()
+                .is_some_and(|byte| byte & !valid != 0)
+                || planes
+                    .background
+                    .last()
+                    .is_some_and(|byte| byte & !valid != 0)
+            {
+                return Err("SAM mask tile has nonzero padding bits".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sam_mask_plane_bytes(tile: &SamMaskTileDescriptor) -> Result<usize, String> {
+    u64::from(tile.width)
+        .checked_mul(u64::from(tile.height))
+        .and_then(|bits| bits.checked_add(7))
+        .map(|bits| bits / 8)
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .ok_or_else(|| "SAM mask tile dimensions overflow".into())
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamPromptSet {
+    pub revision: u64,
+    pub z: u32,
+    pub points: Vec<SamPointPrompt>,
+    pub boxes: Vec<SamBoxPrompt>,
+    pub mask_strokes: Vec<SamMaskStroke>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_session: Option<SamMaskSessionRef>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamPreviewRequest {
+    pub prompts: SamPromptSet,
+    pub image_recipe_revision: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamMaskCandidate {
+    pub candidate: u32,
+    pub score: f32,
+    /// Row-major binary mask encoded as alternating background/foreground run lengths, starting
+    /// with background. Coordinates are mapped by `origin_xy + pixel * extent_xy / size`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<SamRleMask>,
+    /// Closed level-zero XY boundary. The production predictor may use a compact binary mask
+    /// transport; this boundary keeps the deterministic development predictor inspectable.
+    pub boundary: Vec<[f64; 2]>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamRleMask {
+    pub width: u32,
+    pub height: u32,
+    pub origin_xy: [f64; 2],
+    pub extent_xy: [f64; 2],
+    pub runs: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamPreviewResponse {
+    pub prompt_revision: u64,
+    pub image_recipe_revision: u64,
+    pub candidates: Vec<SamMaskCandidate>,
+    pub selected_candidate: u32,
+    pub predictor: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SamPropagationDirection {
+    Forward,
+    Reverse,
+    #[default]
+    Both,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SamPropagationState {
+    Queued,
+    Encoding,
+    Propagating,
+    Ready,
+    Publishing,
+    Published,
+    Cancelling,
+    Cancelled,
+    Failed,
+}
+
+impl SamPropagationState {
+    pub const fn terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Ready | Self::Published | Self::Cancelled | Self::Failed
+        )
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamPropagationRequest {
+    pub prompts: SamPromptSet,
+    pub image_recipe_revision: u64,
+    pub z_start: u32,
+    pub z_end: u32,
+    #[serde(default)]
+    pub direction: SamPropagationDirection,
+    #[serde(default = "default_sam_object_id")]
+    pub object_id: u32,
+}
+
+const fn default_sam_object_id() -> u32 {
+    1
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamPropagationCorrection {
+    pub expected_revision: u64,
+    pub prompts: SamPromptSet,
+    #[serde(default)]
+    pub direction: SamPropagationDirection,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamPropagationCommitRequest {
+    pub expected_revision: u64,
+    pub result_name: String,
+    #[serde(default = "default_sam_label_id")]
+    pub label_id: u64,
+}
+
+const fn default_sam_label_id() -> u64 {
+    1
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamPropagationStatus {
+    pub id: String,
+    pub dataset: String,
+    pub revision: u64,
+    pub prompt_revision: u64,
+    pub seed_z: u32,
+    pub z_start: u32,
+    pub z_end: u32,
+    pub direction: SamPropagationDirection,
+    pub state: SamPropagationState,
+    pub completed: u32,
+    pub total: u32,
+    pub available_z: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Versioned binary SAM preview envelope: typed JSON metadata followed by bit-packed masks.
+/// Keeping this codec in the shared protocol crate prevents the server and browser from growing
+/// independent byte layouts.
+pub const SAM_PREVIEW_BINARY_CONTENT_TYPE: &str = "application/vnd.rozt.sam-preview.v1";
+const SAM_PREVIEW_BINARY_MAGIC: &[u8; 8] = b"RZTSAM01";
+const MAX_SAM_PREVIEW_CANDIDATES: usize = 16;
+const MAX_SAM_PREVIEW_PIXELS: usize = 4096 * 4096;
+const MAX_SAM_PREVIEW_JSON_BYTES: usize = 1024 * 1024;
+
+pub fn encode_sam_preview_binary(response: &SamPreviewResponse) -> Result<Vec<u8>, String> {
+    if response.candidates.len() > MAX_SAM_PREVIEW_CANDIDATES {
+        return Err("SAM preview has too many candidates".into());
+    }
+    let mut metadata = response.clone();
+    let masks = metadata
+        .candidates
+        .iter_mut()
+        .filter_map(|candidate| {
+            candidate
+                .mask
+                .take()
+                .map(|mask| (candidate.candidate, mask))
+        })
+        .collect::<Vec<_>>();
+    let json = serde_json::to_vec(&metadata).map_err(|error| error.to_string())?;
+    if json.len() > MAX_SAM_PREVIEW_JSON_BYTES {
+        return Err("SAM preview metadata is too large".into());
+    }
+    let mut output = Vec::with_capacity(json.len() + 16);
+    output.extend_from_slice(SAM_PREVIEW_BINARY_MAGIC);
+    output.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    output.extend_from_slice(&(masks.len() as u32).to_le_bytes());
+    output.extend_from_slice(&json);
+    for (candidate, mask) in masks {
+        let pixels = sam_mask_pixels(&mask)?;
+        let packed_len = pixels.div_ceil(8);
+        output.extend_from_slice(&candidate.to_le_bytes());
+        output.extend_from_slice(&mask.width.to_le_bytes());
+        output.extend_from_slice(&mask.height.to_le_bytes());
+        for value in mask.origin_xy.into_iter().chain(mask.extent_xy) {
+            output.extend_from_slice(&value.to_le_bytes());
+        }
+        output.extend_from_slice(&(packed_len as u32).to_le_bytes());
+        let payload_start = output.len();
+        output.resize(payload_start + packed_len, 0);
+        let mut index = 0usize;
+        let mut foreground = false;
+        for length in mask.runs {
+            let end = index + length as usize;
+            if foreground {
+                for pixel in index..end {
+                    output[payload_start + pixel / 8] |= 1 << (pixel % 8);
+                }
+            }
+            foreground = !foreground;
+            index = end;
+        }
+    }
+    Ok(output)
+}
+
+pub fn decode_sam_preview_binary(bytes: &[u8]) -> Result<SamPreviewResponse, String> {
+    let mut cursor = 0usize;
+    let magic = take_bytes(bytes, &mut cursor, SAM_PREVIEW_BINARY_MAGIC.len())?;
+    if magic != SAM_PREVIEW_BINARY_MAGIC {
+        return Err("SAM preview has an unknown binary format".into());
+    }
+    let json_len = take_u32(bytes, &mut cursor)? as usize;
+    let mask_count = take_u32(bytes, &mut cursor)? as usize;
+    if json_len > MAX_SAM_PREVIEW_JSON_BYTES || mask_count > MAX_SAM_PREVIEW_CANDIDATES {
+        return Err("SAM preview exceeds protocol limits".into());
+    }
+    let json = take_bytes(bytes, &mut cursor, json_len)?;
+    let mut response: SamPreviewResponse =
+        serde_json::from_slice(json).map_err(|error| format!("invalid SAM metadata: {error}"))?;
+    if response.candidates.len() > MAX_SAM_PREVIEW_CANDIDATES {
+        return Err("SAM preview has too many candidates".into());
+    }
+    for _ in 0..mask_count {
+        let candidate_id = take_u32(bytes, &mut cursor)?;
+        let width = take_u32(bytes, &mut cursor)?;
+        let height = take_u32(bytes, &mut cursor)?;
+        let origin_xy = [take_f64(bytes, &mut cursor)?, take_f64(bytes, &mut cursor)?];
+        let extent_xy = [take_f64(bytes, &mut cursor)?, take_f64(bytes, &mut cursor)?];
+        let pixels = (width as usize)
+            .checked_mul(height as usize)
+            .filter(|pixels| *pixels <= MAX_SAM_PREVIEW_PIXELS)
+            .ok_or_else(|| "SAM mask dimensions exceed protocol limits".to_owned())?;
+        let packed_len = take_u32(bytes, &mut cursor)? as usize;
+        if packed_len != pixels.div_ceil(8) {
+            return Err("SAM mask payload has the wrong length".into());
+        }
+        let packed = take_bytes(bytes, &mut cursor, packed_len)?;
+        if pixels % 8 != 0 && packed.last().is_some_and(|last| *last >> (pixels % 8) != 0) {
+            return Err("SAM mask has set padding bits".into());
+        }
+        let candidate = response
+            .candidates
+            .iter_mut()
+            .find(|candidate| candidate.candidate == candidate_id)
+            .ok_or_else(|| "SAM mask refers to an unknown candidate".to_owned())?;
+        if candidate.mask.is_some() {
+            return Err("SAM preview repeats a candidate mask".into());
+        }
+        let mut runs = Vec::new();
+        let mut foreground = false;
+        let mut length = 0u32;
+        for pixel in 0..pixels {
+            let next = packed[pixel / 8] & (1 << (pixel % 8)) != 0;
+            if next == foreground {
+                length += 1;
+            } else {
+                runs.push(length);
+                length = 1;
+                foreground = next;
+            }
+        }
+        runs.push(length);
+        candidate.mask = Some(SamRleMask {
+            width,
+            height,
+            origin_xy,
+            extent_xy,
+            runs,
+        });
+    }
+    if cursor != bytes.len() {
+        return Err("SAM preview has trailing binary data".into());
+    }
+    Ok(response)
+}
+
+fn sam_mask_pixels(mask: &SamRleMask) -> Result<usize, String> {
+    let pixels = (mask.width as usize)
+        .checked_mul(mask.height as usize)
+        .filter(|pixels| *pixels <= MAX_SAM_PREVIEW_PIXELS)
+        .ok_or_else(|| "SAM mask dimensions exceed protocol limits".to_owned())?;
+    let encoded = mask
+        .runs
+        .iter()
+        .try_fold(0usize, |total, length| total.checked_add(*length as usize));
+    if encoded != Some(pixels) {
+        return Err("SAM run lengths do not match mask dimensions".into());
+    }
+    Ok(pixels)
+}
+
+fn take_bytes<'a>(bytes: &'a [u8], cursor: &mut usize, length: usize) -> Result<&'a [u8], String> {
+    let end = cursor
+        .checked_add(length)
+        .filter(|end| *end <= bytes.len())
+        .ok_or_else(|| "SAM preview is truncated".to_owned())?;
+    let value = &bytes[*cursor..end];
+    *cursor = end;
+    Ok(value)
+}
+
+fn take_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, String> {
+    Ok(u32::from_le_bytes(
+        take_bytes(bytes, cursor, 4)?.try_into().unwrap(),
+    ))
+}
+
+fn take_f64(bytes: &[u8], cursor: &mut usize) -> Result<f64, String> {
+    Ok(f64::from_le_bytes(
+        take_bytes(bytes, cursor, 8)?.try_into().unwrap(),
+    ))
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SamAcceptMode {
+    #[default]
+    NewResult,
+    Add,
+    Replace,
+    Subtract,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamAcceptRequest {
+    pub preview: SamPreviewRequest,
+    pub candidate: u32,
+    pub result_name: String,
+    #[serde(default)]
+    pub mode: SamAcceptMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_id: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamAcceptResponse {
+    pub result_name: String,
+    pub label_id: u64,
+    pub foreground_voxels: u64,
+}
 
 pub const DEFAULT_OBJECT_LIMIT: usize = 100_000;
 
@@ -84,7 +1139,18 @@ pub struct ObjectOverlayRequest {
     pub color_by: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_range: Option<[f64; 2]>,
+    /// Numeric column holding each object's voxel count: the 3D marker becomes a sphere of
+    /// that physical volume (radius ∝ ∛count) instead of a constant-size disc.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_by: Option<usize>,
+    /// On-screen marker radius in frame pixels (the minimum radius with `size_by`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_pixels: Option<f32>,
 }
+
+/// Default number of 3D object markers drawn per frame across all overlays; above it, a
+/// deterministic hash of each object's identity selects an unbiased subset.
+pub const DEFAULT_3D_OBJECT_BUDGET: usize = 250_000;
 
 #[cfg(test)]
 mod tests {
@@ -126,8 +1192,12 @@ mod tests {
             gate: Some(r#"{"all":[]}"#.into()),
             color_by: Some(4),
             color_range: Some([2.0, 8.0]),
+            size_by: Some(5),
+            radius_pixels: Some(3.5),
         };
         let wire = serde_json::to_value(&overlay).unwrap();
+        assert_eq!(wire["sizeBy"], 5);
+        assert_eq!(wire["radiusPixels"], 3.5);
         assert_eq!(wire["toggledOnly"], true);
         assert_eq!(wire["colorBy"], 4);
         assert_eq!(wire["colorRange"], serde_json::json!([2.0, 8.0]));
@@ -170,5 +1240,170 @@ mod tests {
             serde_urlencoded::from_str::<LabelTileQuery>(&wire).unwrap(),
             query
         );
+    }
+
+    #[test]
+    fn job_output_variant_fields_use_camel_case_and_read_old_manifests() {
+        let output = JobOutputTarget::SeparateDataset {
+            configured_root_id: "results".into(),
+            relative_name: "run-1.ome.zarr".into(),
+            conflict_policy: JobOutputConflictPolicy::Replace,
+        };
+        let wire = serde_json::to_value(&output).unwrap();
+        assert_eq!(wire["configuredRootId"], "results");
+        assert_eq!(wire["relativeName"], "run-1.ome.zarr");
+        assert_eq!(wire["conflictPolicy"], "replace");
+        assert!(wire.get("conflict_policy").is_none());
+        assert_eq!(
+            serde_json::from_value::<JobOutputTarget>(wire).unwrap(),
+            output
+        );
+        assert_eq!(
+            serde_json::from_value::<JobOutputTarget>(serde_json::json!({
+                "kind": "separateDataset",
+                "configured_root_id": "results",
+                "relative_name": "run-1.ome.zarr",
+                "conflict_policy": "replace"
+            }))
+            .unwrap(),
+            output
+        );
+    }
+
+    #[test]
+    fn derived_job_schemas_use_the_same_camel_case_names_as_serde() {
+        let cases = [
+            (
+                serde_json::to_value(schemars::schema_for!(MeasureLabelsJobPayload)).unwrap(),
+                "labelName",
+                "label_name",
+            ),
+            (
+                serde_json::to_value(schemars::schema_for!(SamWholeImageJobPayload)).unwrap(),
+                "pointsPerSide",
+                "points_per_side",
+            ),
+            (
+                serde_json::to_value(schemars::schema_for!(CellposeJobPayload)).unwrap(),
+                "cellprobThreshold",
+                "cellprob_threshold",
+            ),
+            (
+                serde_json::to_value(schemars::schema_for!(StardistJobPayload)).unwrap(),
+                "probabilityThreshold",
+                "probability_threshold",
+            ),
+            (
+                serde_json::to_value(schemars::schema_for!(BuildPyramidJobPayload)).unwrap(),
+                "targetSize",
+                "target_size",
+            ),
+        ];
+        for (schema, camel, snake) in cases {
+            let properties = schema["properties"].as_object().unwrap();
+            assert!(properties.contains_key(camel), "missing {camel}: {schema}");
+            assert!(
+                !properties.contains_key(snake),
+                "unexpected {snake}: {schema}"
+            );
+            assert_eq!(schema["additionalProperties"], false);
+        }
+    }
+
+    #[test]
+    fn sam_mask_patch_round_trips_tri_state_tiles_and_rejects_overlap() {
+        let mut patch = SamMaskPatch {
+            header: SamMaskPatchHeader {
+                expected_revision: 4,
+                z: 7,
+                tile_size: SAM_MASK_TILE_SIDE,
+                tiles: vec![SamMaskTileDescriptor {
+                    tile_x: 2,
+                    tile_y: 3,
+                    width: 3,
+                    height: 2,
+                }],
+            },
+            planes: vec![SamMaskTilePlanes {
+                foreground: vec![0b00_0001],
+                background: vec![0b00_0110],
+            }],
+        };
+        let encoded = encode_sam_mask_patch(&patch).unwrap();
+        assert_eq!(decode_sam_mask_patch(&encoded).unwrap(), patch);
+
+        patch.planes[0].background[0] |= 1;
+        assert!(encode_sam_mask_patch(&patch)
+            .unwrap_err()
+            .contains("overlap"));
+    }
+
+    #[test]
+    fn sam_accept_preserves_label_ids_above_javascript_integer_precision() {
+        let label_id = 9_007_199_254_740_993_u64;
+        let request = SamAcceptRequest {
+            preview: SamPreviewRequest {
+                prompts: SamPromptSet {
+                    revision: 1,
+                    z: 0,
+                    points: Vec::new(),
+                    boxes: Vec::new(),
+                    mask_strokes: Vec::new(),
+                    mask_session: None,
+                },
+                image_recipe_revision: 2,
+            },
+            candidate: 0,
+            result_name: "large-ids".into(),
+            mode: SamAcceptMode::Replace,
+            label_id: Some(label_id),
+        };
+        let request_wire = serde_json::to_string(&request).unwrap();
+        assert!(request_wire.contains("9007199254740993"));
+        assert_eq!(
+            serde_json::from_str::<SamAcceptRequest>(&request_wire).unwrap(),
+            request
+        );
+
+        let response = SamAcceptResponse {
+            result_name: "large-ids".into(),
+            label_id,
+            foreground_voxels: 4,
+        };
+        let response_wire = serde_json::to_string(&response).unwrap();
+        assert!(response_wire.contains("9007199254740993"));
+        assert_eq!(
+            serde_json::from_str::<SamAcceptResponse>(&response_wire).unwrap(),
+            response
+        );
+    }
+
+    #[test]
+    fn sam_preview_binary_round_trips_bit_packed_masks() {
+        let response = SamPreviewResponse {
+            prompt_revision: 8,
+            image_recipe_revision: 13,
+            candidates: vec![SamMaskCandidate {
+                candidate: 2,
+                score: 0.75,
+                mask: Some(SamRleMask {
+                    width: 5,
+                    height: 2,
+                    origin_xy: [10.0, 20.0],
+                    extent_xy: [5.0, 2.0],
+                    runs: vec![1, 3, 2, 2, 2],
+                }),
+                boundary: Vec::new(),
+            }],
+            selected_candidate: 2,
+            predictor: "test".into(),
+        };
+        let encoded = encode_sam_preview_binary(&response).unwrap();
+        assert!(encoded.len() < serde_json::to_vec(&response).unwrap().len());
+        assert_eq!(decode_sam_preview_binary(&encoded).unwrap(), response);
+
+        let mut trailing = encoded;
+        trailing.push(0);
+        assert!(decode_sam_preview_binary(&trailing).is_err());
     }
 }

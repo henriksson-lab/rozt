@@ -16,38 +16,66 @@ use std::{
 };
 
 mod annotation_store;
+mod auth_store;
+mod batch_backend;
 mod feature_store;
+mod inspect_job;
+mod job_review;
+mod job_store;
+mod pyramid_job;
+mod sam_mask_store;
+mod sam_worker;
 use annotation_store::{
     AnnotationLayer, AnnotationSaveReport, AnnotationStore, RoiSaveReport, RoiTableSummary,
 };
+use auth_store::{AuthStore, Identity};
+use batch_backend::SlurmBackendConfig;
 use feature_store::FeatureStore;
+use job_store::{JobOutputRoot, JobStore, ModelJobConfig};
+use sam_mask_store::SamMaskStore;
+use sam_worker::{SamImage, SamWorker};
 
 use axum::{
+    body::Body,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        DefaultBodyLimit, Path as AxumPath, Query, State,
+        DefaultBodyLimit, Extension, Path as AxumPath, Query, State,
     },
-    http::{header, HeaderMap, HeaderValue, StatusCode},
-    response::IntoResponse,
-    routing::{get, post, put},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, patch, post, put},
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use clap::Parser;
+use bytes::Bytes;
+use clap::{Parser, Subcommand, ValueEnum};
 use newvolim_io::{read_array_info, read_dataset_metadata, LocalSourcePolicy};
 #[cfg(test)]
 use newvolim_portable::routes::scene_route_frame;
 use newvolim_portable::{
+    render_budget::is_unrenderable,
     routes::{
-        composite_palace_scene_annotations, demand_scene_plan, demand_scene_plan_only,
+        composite_scene_overlays, demand_scene_plan, demand_scene_plan_only, empty_scene_frame,
         full_level_scene_inputs_fitting, layer_chunk_words,
-        portable_orthogonal_slice_pngs_for_view, portable_xy_line_profile, portable_xy_tile_png,
-        scene_route_frame_for_display, ChannelStateInput, NativePortableDrawRequest, RouteRenderer,
+        portable_orthogonal_slice_pngs_for_view, portable_xy_crop_rgba, portable_xy_line_profile,
+        portable_xy_tile_png, scene_route_frame_for_display, ChannelStateInput,
+        NativePortableDrawRequest, RouteRenderer,
     },
-    session::{LayerChannelSummary, LocalSession},
+    session::{DatasetPixels, LayerChannelSummary, LocalSession},
 };
-use newvolim_protocol::{LabelTileQuery, ObjectOverlayRequest, ObjectsQuery};
+use newvolim_protocol::{
+    decode_sam_mask_patch, encode_sam_preview_binary, AuthSession, JobDetail, JobEventPage,
+    JobLabelPreviewSummary, JobLogSlice, JobNotification, JobNotificationReason,
+    JobOutputRootSummary, JobRunProgress, JobSubmission, JobSummary, LabelTileQuery, LoginRequest,
+    ObjectOverlayRequest, ObjectsQuery, SamAcceptMode, SamAcceptRequest, SamAcceptResponse,
+    SamMaskCandidate, SamMaskSessionCreate, SamMaskSessionState, SamPreviewRequest,
+    SamPreviewResponse, SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection,
+    SamPropagationRequest, SamPropagationStatus, MAX_SAM_MASK_PATCH_BYTES,
+    SAM_MASK_PATCH_CONTENT_TYPE, SAM_PREVIEW_BINARY_CONTENT_TYPE,
+};
 use newvolim_render::{ColorEncoding, ColorFormat, DepthAttachment, PhysicalExtent, RenderTarget};
+use newvolim_residency::points::{MarkerPoint, MarkerSet};
 use newvolim_scene::{qupath::Annotation as QuPathAnnotation, qupath_geojson};
 use palace_frame::{
     render_local_zarr_orthogonal_at_png, render_local_zarr_with_camera_attachments, CameraControls,
@@ -68,13 +96,16 @@ const PENDING_SESSION_LIMIT_MESSAGE: &str = "render session queue is full; retry
 
 #[derive(Parser)]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Loopback-only default. Do not expose this service beyond a trusted boundary without an
     /// authentication, tenancy, audit, and remote-source policy.
     #[arg(long, default_value = "127.0.0.1:9876")]
     bind: SocketAddr,
 
     /// A filesystem root that clients may request datasets below. Repeat for multiple roots.
-    #[arg(long, required = true)]
+    #[arg(long)]
     allow_root: Vec<PathBuf>,
 
     /// Named Zarr dataset made available to frame and browser chunk clients as `name`. The path
@@ -102,6 +133,153 @@ struct Args {
     /// allowing source datasets to remain read-only.
     #[arg(long, value_name = "DIR")]
     state_dir: Option<PathBuf>,
+
+    /// Durable job manifests, logs, and progress. Jobs remain here until explicitly cleared.
+    #[arg(long, value_name = "DIR")]
+    job_dir: Option<PathBuf>,
+
+    /// Named server-controlled root for separate job outputs. Repeat as ID=DIR. The directory
+    /// must be under an --allow-root and is included in dataset discovery.
+    #[arg(long, value_name = "ID=DIR")]
+    job_output_root: Vec<String>,
+
+    /// Fixed local compute-profile memory ceiling passed to jobs and cache planners.
+    #[arg(long, default_value_t = 8 * 1024 * 1024 * 1024_u64)]
+    job_max_memory_per_node: u64,
+
+    /// CPU count recorded in the fixed local compute profile and exposed to job planners.
+    #[arg(long, default_value_t = 1)]
+    job_cpus_per_node: u32,
+
+    /// GPU count reserved by the fixed local compute profile.
+    #[arg(long, default_value_t = 0)]
+    job_gpus_per_node: u32,
+
+    /// Optional GPU kind recorded in job provenance.
+    #[arg(long)]
+    job_gpu_kind: Option<String>,
+
+    /// Fixed wall-time ceiling in seconds recorded in every job manifest.
+    #[arg(long, default_value_t = 86_400)]
+    job_wall_time_seconds: u64,
+
+    /// Fixed scratch-space allowance recorded in every job manifest.
+    #[arg(long, default_value_t = 0)]
+    job_scratch_bytes: u64,
+
+    /// Maximum number of local job processes admitted at once.
+    #[arg(long, default_value_t = 2)]
+    job_local_concurrency: usize,
+
+    /// Total memory available to concurrently running local jobs. Defaults to the per-job ceiling
+    /// multiplied by --job-local-concurrency.
+    #[arg(long)]
+    job_local_total_memory: Option<u64>,
+
+    /// Total GPUs available for ownership admission by local jobs. Defaults to
+    /// --job-gpus-per-node.
+    #[arg(long)]
+    job_local_gpu_capacity: Option<u32>,
+
+    /// Execute non-embedded batch jobs locally or submit them to a configured SLURM cluster.
+    #[arg(long, value_enum, default_value_t = JobBackendChoice::LocalProcess)]
+    job_backend: JobBackendChoice,
+
+    #[arg(long, value_name = "FILE")]
+    slurm_runner: Option<PathBuf>,
+    #[arg(long, value_name = "FILE")]
+    slurm_sbatch: Option<PathBuf>,
+    #[arg(long, value_name = "FILE")]
+    slurm_squeue: Option<PathBuf>,
+    #[arg(long, value_name = "FILE")]
+    slurm_sacct: Option<PathBuf>,
+    #[arg(long, value_name = "FILE")]
+    slurm_scancel: Option<PathBuf>,
+    #[arg(long, value_name = "FILE")]
+    slurm_scontrol: Option<PathBuf>,
+    #[arg(long)]
+    slurm_cluster: Option<String>,
+    #[arg(long)]
+    slurm_partition: Option<String>,
+    #[arg(long)]
+    slurm_account: Option<String>,
+    #[arg(long)]
+    slurm_qos: Option<String>,
+    #[arg(long, value_name = "FILE")]
+    slurm_script_preamble: Option<PathBuf>,
+    #[arg(long, default_value_t = 2_000)]
+    slurm_poll_interval_ms: u64,
+
+    /// Require login for API and WebSocket access. Authentication is disabled by default.
+    #[arg(long, value_enum, default_value_t = AuthMode::Off)]
+    auth: AuthMode,
+
+    /// SQLite user/session database. Also used by the `users` administration commands.
+    #[arg(long, value_name = "FILE")]
+    auth_db: Option<PathBuf>,
+
+    /// Mark the session cookie Secure. Enable when ROZT is served over HTTPS.
+    #[arg(long)]
+    secure_cookie: bool,
+
+    #[arg(long, default_value_t = 24)]
+    session_lifetime_hours: u64,
+
+    /// SAM2.1 Hiera Tiny checkpoint. When omitted, the inspectable development predictor is used.
+    #[arg(long, value_name = "FILE")]
+    sam_checkpoint: Option<PathBuf>,
+
+    /// Configured Cellpose OME-Zarr executable; requires --cellpose-model.
+    #[arg(long, value_name = "FILE", requires = "cellpose_model")]
+    cellpose_job_executable: Option<PathBuf>,
+    #[arg(long, value_name = "FILE", requires = "cellpose_job_executable")]
+    cellpose_model: Option<PathBuf>,
+
+    /// Configured StarDist OME-Zarr executable; requires --stardist-model.
+    #[arg(long, value_name = "FILE", requires = "stardist_model")]
+    stardist_job_executable: Option<PathBuf>,
+    #[arg(long, value_name = "DIR", requires = "stardist_job_executable")]
+    stardist_model: Option<PathBuf>,
+    #[arg(long, value_name = "FILE", requires = "stardist_job_executable")]
+    stardist_weights: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum AuthMode {
+    Off,
+    Required,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum JobBackendChoice {
+    LocalProcess,
+    Slurm,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    Users {
+        #[command(subcommand)]
+        command: UserCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum UserCommand {
+    Add {
+        username: String,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    SetPassword {
+        username: String,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    Disable {
+        username: String,
+    },
+    List,
 }
 
 #[derive(Clone)]
@@ -118,6 +296,10 @@ struct AppState {
     sessions: SessionStore,
     annotations: AnnotationStore,
     features: FeatureStore,
+    jobs: JobStore,
+    auth: AuthStore,
+    sam: Option<SamWorker>,
+    sam_masks: SamMaskStore,
     /// Palace tasks are not yet cancellable. The dispatcher retains one active task and only
     /// the newest waiting request, preventing an unbounded stale-render backlog.
     render_queue: mpsc::Sender<FrameJob>,
@@ -128,6 +310,7 @@ struct AppState {
 struct RegistryConfig {
     explicit: Vec<String>,
     directories: Vec<PathBuf>,
+    output_roots: Vec<JobOutputRoot>,
     listing_roots: Vec<PathBuf>,
     policy: LocalSourcePolicy,
 }
@@ -173,12 +356,29 @@ impl AppState {
 struct SessionId(u64);
 
 /// Portable-renderer sessions keyed by configured dataset name.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct SessionStore {
     sessions: Arc<Mutex<HashMap<String, LocalSession>>>,
+    pixels: DatasetPixels,
+}
+
+impl Default for SessionStore {
+    fn default() -> Self {
+        Self {
+            sessions: Default::default(),
+            pixels: Default::default(),
+        }
+    }
 }
 
 impl SessionStore {
+    fn with_pixels(pixels: DatasetPixels) -> Self {
+        Self {
+            sessions: Default::default(),
+            pixels,
+        }
+    }
+
     /// A snapshot of the dataset's session, opening it on first use: the dataset is opened and
     /// its default image layer prepared exactly as the desktop's open command does. The
     /// snapshot is a clone; it shares the store's WGPU device and carries the channel state as
@@ -191,7 +391,7 @@ impl SessionStore {
         if let Some(session) = sessions.get(dataset) {
             return Ok(session.clone());
         }
-        let mut session = LocalSession::default();
+        let mut session = LocalSession::with_dataset_pixels(self.pixels.clone());
         session
             .open_local_omezarr(root)
             .map_err(|error| error.to_string())?;
@@ -200,6 +400,25 @@ impl SessionStore {
             .map_err(|error| error.to_string())?;
         sessions.insert(dataset.to_owned(), session.clone());
         Ok(session)
+    }
+
+    /// Forget every cached session that reads `root` (as its dataset or as an added layer) or is
+    /// keyed by `dataset`, so the next request reopens the store and sees changed metadata — a
+    /// pyramid level added in place. Channel edits held by those sessions are dropped with them.
+    fn evict_dataset(&self, dataset: &str, root: &Path) -> usize {
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+        let Ok(mut sessions) = self.sessions.lock() else {
+            return 0;
+        };
+        let before = sessions.len();
+        sessions.retain(|name, session| {
+            name != dataset
+                && !session
+                    .dataset_roots()
+                    .iter()
+                    .any(|reads| reads.starts_with(&root) || root.starts_with(reads))
+        });
+        before - sessions.len()
     }
 
     /// Add a configured dataset as a further image layer of another dataset's session. Only
@@ -220,6 +439,28 @@ impl SessionStore {
             .ok_or_else(|| "portable session vanished while adding a layer".to_owned())?;
         session
             .add_portable_image_layer(layer_root)
+            .map_err(|error| error.to_string())?;
+        Ok(session.layer_channels())
+    }
+
+    /// Show or hide one image layer of a dataset's portable session.
+    fn set_layer_visible(
+        &self,
+        dataset: &str,
+        root: &Path,
+        layer_id: u64,
+        visible: bool,
+    ) -> Result<Vec<LayerChannelSummary>, String> {
+        self.session_for(dataset, root)?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| "portable session store lock was poisoned".to_owned())?;
+        let session = sessions
+            .get_mut(dataset)
+            .ok_or_else(|| "portable session vanished while editing".to_owned())?;
+        session
+            .set_layer_visible(newvolim_scene::LayerId(layer_id), visible)
             .map_err(|error| error.to_string())?;
         Ok(session.layer_channels())
     }
@@ -295,6 +536,9 @@ struct RenderedFrame {
     png: Vec<u8>,
     ray_distance_pfm: Option<Vec<u8>>,
     render_ms: f64,
+    /// Detection markers drawn and the objects their overlays matched (before decimation).
+    objects_shown: u64,
+    objects_total: u64,
     /// Which route produced the frame, for the `Server-Timing` header and the socket reply.
     renderer: &'static str,
 }
@@ -310,6 +554,7 @@ fn render_volume_frame(
     root: &Path,
     size: FrameSize,
     controls: CameraControls,
+    markers: &[MarkerPoint],
 ) -> Result<(Vec<u8>, Option<Vec<u8>>, &'static str), String> {
     if let Some(session) = session {
         let request = NativePortableDrawRequest {
@@ -323,6 +568,19 @@ fn render_volume_frame(
             orbit_y: controls.orbit_delta[1],
             zoom: controls.zoom,
         };
+        // Every image layer hidden: overlays over an empty frame of the same camera geometry.
+        if !session.has_visible_image_layer() {
+            let attachments = composite_scene_overlays(
+                session,
+                request,
+                empty_scene_frame(request)?,
+                markers,
+                true,
+            )?;
+            let (png, pfm) =
+                palace_png::encode_portable_frame_attachments(&attachments).into_parts();
+            return Ok((png, pfm, "portable-empty"));
+        }
         match scene_route_frame_for_display(session, request) {
             Ok((attachments, route)) => {
                 let renderer = match route {
@@ -330,16 +588,20 @@ fn render_volume_frame(
                     RouteRenderer::Palace => "portable-palace",
                     RouteRenderer::Native => "portable-native",
                 };
-                let attachments = match route {
-                    RouteRenderer::Demand | RouteRenderer::Palace => {
-                        composite_palace_scene_annotations(session, request, attachments)?
-                    }
-                    RouteRenderer::Native => attachments,
-                };
+                // The native recorder draws annotations itself; markers go on every route.
+                let attachments = composite_scene_overlays(
+                    session,
+                    request,
+                    attachments,
+                    markers,
+                    !matches!(route, RouteRenderer::Native),
+                )?;
                 let (png, pfm) =
                     palace_png::encode_portable_frame_attachments(&attachments).into_parts();
                 return Ok((png, pfm, renderer));
             }
+            // The store's chunks defeat every route, Vulkan included: report it, do not try.
+            Err(portable_error) if is_unrenderable(&portable_error) => return Err(portable_error),
             Err(portable_error) => {
                 // Vulkan is the last resort; when it fails too, the portable route's reason is
                 // the one worth reading.
@@ -494,6 +756,12 @@ struct SocketFrame {
     /// It is omitted only for renderer paths that do not produce a paired attachment.
     #[serde(skip_serializing_if = "Option::is_none")]
     ray_distance_pfm_base64: Option<String>,
+    /// Detection markers drawn, and the objects their overlays matched; omitted without
+    /// object overlays. `objectsShown < objectsTotal` means the markers were decimated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    objects_shown: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    objects_total: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -531,6 +799,10 @@ struct SocketError {
     request_id: Option<u64>,
     status: u16,
     message: String,
+    /// `"unrenderable"`: the dataset's storage (chunk size, missing pyramid) rules this view
+    /// out on every route; the client shows the message and does not retry or fall back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'static str>,
 }
 
 fn png_target(width: u32, height: u32, has_ray_distance: bool) -> RenderTarget {
@@ -550,32 +822,166 @@ fn png_target(width: u32, height: u32, has_ray_distance: bool) -> RenderTarget {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    let auth_db = args
+        .auth_db
+        .clone()
+        .or_else(default_auth_db)
+        .ok_or("no writable authentication database path")?;
+    if let Some(command) = args.command {
+        let auth = AuthStore::open(
+            &auth_db,
+            false,
+            args.secure_cookie,
+            args.session_lifetime_hours,
+        )?;
+        run_admin_command(&auth, command)?;
+        return Ok(());
+    }
+    if args.allow_root.is_empty() {
+        return Err("at least one --allow-root is required when serving ROZT".into());
+    }
+    let auth = AuthStore::open(
+        &auth_db,
+        args.auth == AuthMode::Required,
+        args.secure_cookie,
+        args.session_lifetime_hours,
+    )?;
     let (render_queue, queue_receiver) = mpsc::channel(8);
     tokio::spawn(render_dispatcher(queue_receiver));
     let policy = LocalSourcePolicy::new(args.allow_root)?;
-    let listing_roots = args
-        .dataset_dir
+    let output_roots = parse_job_output_roots(&args.job_output_root, &policy)?;
+    let dataset_directories = args.dataset_dir.clone();
+    let mut listing_roots = dataset_directories
         .iter()
         .map(|directory| policy.authorize(directory))
         .collect::<Result<Vec<_>, _>>()?;
+    for output in &output_roots {
+        if !listing_roots.contains(&output.path) {
+            listing_roots.push(output.path.clone());
+        }
+    }
     let registry_config = RegistryConfig {
         explicit: args.dataset.clone(),
-        directories: args.dataset_dir.clone(),
+        directories: dataset_directories.clone(),
+        output_roots: output_roots.clone(),
         listing_roots: listing_roots.clone(),
         policy: policy.clone(),
     };
-    let datasets = parse_dataset_registry(args.dataset, args.dataset_dir, &policy)?;
+    let datasets =
+        parse_dataset_registry(args.dataset, dataset_directories, &output_roots, &policy)?;
     let dataset_entries = dataset_list_entries(&datasets, &listing_roots);
+    let maximum_memory = args.job_max_memory_per_node;
+    let sam_checkpoint = args.sam_checkpoint.clone();
+    let cellpose = args
+        .cellpose_job_executable
+        .clone()
+        .zip(args.cellpose_model.clone())
+        .map(|(executable, model)| ModelJobConfig {
+            executable,
+            model,
+            weights: None,
+        });
+    let stardist = args
+        .stardist_job_executable
+        .clone()
+        .zip(args.stardist_model.clone())
+        .map(|(executable, model)| ModelJobConfig {
+            executable,
+            model,
+            weights: args.stardist_weights.clone(),
+        });
+    let slurm = match args.job_backend {
+        JobBackendChoice::LocalProcess => None,
+        JobBackendChoice::Slurm => Some(SlurmBackendConfig {
+            runner: args
+                .slurm_runner
+                .clone()
+                .ok_or("--slurm-runner is required with --job-backend slurm")?,
+            sbatch: args
+                .slurm_sbatch
+                .clone()
+                .ok_or("--slurm-sbatch is required with --job-backend slurm")?,
+            squeue: args
+                .slurm_squeue
+                .clone()
+                .ok_or("--slurm-squeue is required with --job-backend slurm")?,
+            sacct: args
+                .slurm_sacct
+                .clone()
+                .ok_or("--slurm-sacct is required with --job-backend slurm")?,
+            scancel: args
+                .slurm_scancel
+                .clone()
+                .ok_or("--slurm-scancel is required with --job-backend slurm")?,
+            scontrol: args
+                .slurm_scontrol
+                .clone()
+                .ok_or("--slurm-scontrol is required with --job-backend slurm")?,
+            cluster: args.slurm_cluster.clone(),
+            partition: args.slurm_partition.clone(),
+            account: args.slurm_account.clone(),
+            qos: args.slurm_qos.clone(),
+            script_preamble: args.slurm_script_preamble.clone(),
+            poll_interval_ms: args.slurm_poll_interval_ms,
+        }),
+    };
+    let jobs = JobStore::open(
+        args.job_dir
+            .or_else(default_job_dir)
+            .ok_or("no writable job directory")?,
+        maximum_memory,
+        args.job_cpus_per_node,
+        args.job_gpus_per_node,
+        args.job_gpu_kind,
+        args.job_wall_time_seconds,
+        args.job_scratch_bytes,
+        args.job_local_concurrency,
+        args.job_local_total_memory.unwrap_or_else(|| {
+            maximum_memory.saturating_mul(args.job_local_concurrency.max(1) as u64)
+        }),
+        args.job_local_gpu_capacity
+            .unwrap_or(args.job_gpus_per_node),
+        sam_checkpoint,
+        cellpose,
+        stardist,
+        slurm,
+        output_roots,
+    )?;
+    let mut output_publications = jobs.subscribe_publications();
+    let pixel_cache_capacity = (maximum_memory / 4).min(512 * 1024 * 1024);
+    let pixels = DatasetPixels::new(maximum_memory, pixel_cache_capacity);
     let state = AppState {
         datasets: Arc::new(RwLock::new(datasets)),
         dataset_entries: Arc::new(RwLock::new(dataset_entries)),
         registry_config,
         render_queue,
         next_session_id: Arc::new(AtomicU64::new(1)),
-        sessions: SessionStore::default(),
+        sessions: SessionStore::with_pixels(pixels),
         annotations: AnnotationStore::default(),
         features: FeatureStore::with_state_root(args.state_dir.or_else(default_state_dir)),
+        jobs,
+        auth,
+        sam: args.sam_checkpoint.map(SamWorker::start),
+        sam_masks: SamMaskStore::default(),
     };
+    let evicting_sessions = state.sessions.clone();
+    state
+        .jobs
+        .on_dataset_changed(Arc::new(move |dataset: &str, root: &Path| {
+            evicting_sessions.evict_dataset(dataset, root);
+        }));
+    let registry_state = state.clone();
+    tokio::spawn(async move {
+        let _ = rescan_datasets(State(registry_state.clone())).await;
+        loop {
+            match output_publications.recv().await {
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let _ = rescan_datasets(State(registry_state.clone())).await;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
     let app = app_router(state, args.cors_origin, args.page_dir);
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     axum::serve(listener, app).await?;
@@ -589,23 +995,138 @@ fn default_state_dir() -> Option<PathBuf> {
         .map(|root| root.join("rozt/reviews"))
 }
 
+fn default_job_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+        .map(|root| root.join("rozt/jobs"))
+}
+
+fn default_auth_db() -> Option<PathBuf> {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+        .map(|root| root.join("rozt/auth.sqlite3"))
+}
+
+fn run_admin_command(auth: &AuthStore, command: Command) -> Result<(), String> {
+    match command {
+        Command::Users { command } => match command {
+            UserCommand::Add {
+                username,
+                password_stdin,
+            } => auth.add_user(&username, &read_password(password_stdin, true)?)?,
+            UserCommand::SetPassword {
+                username,
+                password_stdin,
+            } => auth.set_password(&username, &read_password(password_stdin, true)?)?,
+            UserCommand::Disable { username } => auth.disable_user(&username)?,
+            UserCommand::List => {
+                for (username, enabled) in auth.users()? {
+                    println!(
+                        "{username}\t{}",
+                        if enabled { "enabled" } else { "disabled" }
+                    );
+                }
+            }
+        },
+    }
+    Ok(())
+}
+
+fn read_password(from_stdin: bool, confirm: bool) -> Result<String, String> {
+    if from_stdin {
+        let mut password = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut password)
+            .map_err(|error| format!("read password: {error}"))?;
+        return Ok(password.trim_end_matches(['\r', '\n']).to_owned());
+    }
+    let password = rpassword::prompt_password("Password: ")
+        .map_err(|error| format!("read password: {error}"))?;
+    if confirm {
+        let second = rpassword::prompt_password("Password again: ")
+            .map_err(|error| format!("read password confirmation: {error}"))?;
+        if password != second {
+            return Err("passwords do not match".into());
+        }
+    }
+    Ok(password)
+}
+
 fn app_router(
     state: AppState,
     cors_origins: Vec<HeaderValue>,
     page_dir: Option<PathBuf>,
 ) -> Router {
+    let auth = state.auth.clone();
     let router = Router::new()
         .route("/health", get(health))
+        .route("/v1/auth/session", get(auth_session))
+        .route("/v1/auth/login", post(auth_login))
+        .route("/v1/auth/logout", post(auth_logout))
         .route("/v1/frame", post(render_frame))
         .route("/v1/frames", get(frame_socket))
         .route("/v1/datasets", get(list_datasets))
         .route("/v1/datasets/rescan", post(rescan_datasets))
+        .route("/v1/job-definitions", get(job_definitions))
+        .route("/v1/job-output-roots", get(job_output_roots))
+        .route("/v1/jobs", get(list_jobs).post(submit_job))
+        .route("/v1/jobs/notifications", get(job_notifications))
+        .route("/v1/jobs/{id}", get(job_detail).delete(clear_job))
+        .route("/v1/jobs/{id}/progress", get(job_progress))
+        .route("/v1/jobs/{id}/events", get(job_events))
+        .route("/v1/jobs/{id}/stdout", get(job_stdout))
+        .route("/v1/jobs/{id}/stderr", get(job_stderr))
+        .route("/v1/jobs/{id}/cancel", post(cancel_job))
+        .route("/v1/jobs/{id}/pause", post(pause_job))
+        .route("/v1/jobs/{id}/resume", post(resume_job))
+        .route("/v1/jobs/{id}/approve", post(approve_job_review))
+        .route("/v1/jobs/{id}/reject", post(reject_job_review))
+        .route("/v1/jobs/{id}/preview", get(job_label_preview))
+        .route(
+            "/v1/jobs/{id}/preview/tiles/xy/{level}/{tile_x}/{tile_y}",
+            get(job_label_preview_tile),
+        )
+        .route("/v1/jobs/{id}/retry-cleanup", post(retry_job_cleanup))
+        .route("/v1/jobs/{id}/retry", post(retry_job))
         .route("/v1/datasets/{dataset}/zarr/{*asset}", get(read_zarr_asset))
         .route(
             "/v1/datasets/{dataset}/tiles/xy/{level}/{tile_x}/{tile_y}",
             get(dataset_xy_tile),
         )
         .route("/v1/datasets/{dataset}/features", get(dataset_features))
+        .route("/v1/datasets/{dataset}/sam/preview", post(sam_preview))
+        .route(
+            "/v1/datasets/{dataset}/sam/mask-sessions",
+            post(create_sam_mask_session),
+        )
+        .route(
+            "/v1/datasets/{dataset}/sam/mask-sessions/{id}",
+            patch(patch_sam_mask_session)
+                .delete(delete_sam_mask_session)
+                .layer(DefaultBodyLimit::max(MAX_SAM_MASK_PATCH_BYTES)),
+        )
+        .route("/v1/datasets/{dataset}/sam/accept", post(sam_accept))
+        .route(
+            "/v1/datasets/{dataset}/sam/propagations",
+            post(sam_start_propagation),
+        )
+        .route(
+            "/v1/datasets/{dataset}/sam/propagations/{id}",
+            get(sam_propagation_status).delete(sam_cancel_propagation),
+        )
+        .route(
+            "/v1/datasets/{dataset}/sam/propagations/{id}/slices/{z}",
+            get(sam_propagation_slice),
+        )
+        .route(
+            "/v1/datasets/{dataset}/sam/propagations/{id}/correct",
+            post(sam_correct_propagation),
+        )
+        .route(
+            "/v1/datasets/{dataset}/sam/propagations/{id}/commit",
+            post(sam_commit_propagation),
+        )
         .route(
             "/v1/datasets/{dataset}/labels/{label}/tiles/xy/{level}/{tile_x}/{tile_y}",
             get(dataset_label_tile),
@@ -673,6 +1194,14 @@ fn app_router(
             get(dataset_channels).post(set_dataset_channel),
         )
         .route("/v1/datasets/{dataset}/layers", post(add_dataset_layer))
+        .route(
+            "/v1/datasets/{dataset}/layers/{layer}/visibility",
+            put(set_dataset_layer_visibility),
+        )
+        .route(
+            "/v1/datasets/{dataset}/objects-3d",
+            get(dataset_object_markers),
+        )
         .route(
             "/v1/datasets/{dataset}/annotations",
             get(annotation_layers).post(create_annotation_layer),
@@ -761,8 +1290,24 @@ fn app_router(
             "/v1/datasets/{dataset}/portable/chunks",
             post(browser_scene_chunks),
         )
+        .layer(middleware::from_fn_with_state(auth, auth_gate))
         .with_state(state)
-        .layer(CorsLayer::new().allow_origin(cors_origins));
+        .layer(
+            CorsLayer::new()
+                .allow_origin(cors_origins)
+                .allow_methods([
+                    Method::GET,
+                    Method::POST,
+                    Method::PUT,
+                    Method::PATCH,
+                    Method::DELETE,
+                ])
+                .allow_headers([
+                    header::CONTENT_TYPE,
+                    HeaderName::from_static(auth_store::CSRF_HEADER_NAME),
+                ])
+                .allow_credentials(true),
+        );
     match page_dir {
         // Static files only where no API route matched; `index.html` for directory requests.
         Some(dir) => router.fallback_service(ServeDir::new(dir)),
@@ -1061,26 +1606,13 @@ async fn annotation_projection(
         .annotations
         .layers(&dataset, &root)
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
-    let mut visible = layers
+    // Detection markers are not annotations: a client fetches them from `objects-3d` and
+    // splats them itself (`newvolim_residency::points`).
+    let visible = layers
         .iter()
         .filter(|layer| layer.visible)
         .flat_map(|layer| layer.annotations.iter().cloned())
         .collect::<Vec<_>>();
-    if let Some(encoded) = query.object_overlays.as_deref() {
-        let requests: Vec<ObjectOverlayRequest> =
-            serde_json::from_str(encoded).map_err(|error| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid object overlays: {error}"),
-                )
-            })?;
-        visible.extend(
-            state
-                .features
-                .object_overlay_annotations(&root, &requests)
-                .map_err(|message| (StatusCode::BAD_REQUEST, message))?,
-        );
-    }
     session
         .set_qupath_annotations(&visible)
         .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
@@ -1104,7 +1636,19 @@ struct ChannelEdit {
 #[serde(untagged)]
 enum SocketRequest {
     Channel(ChannelRequest),
+    Visibility(VisibilityRequest),
     Frame(FrameRequest),
+}
+
+/// Show or hide one image layer over the socket; answered like a channel edit.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VisibilityRequest {
+    dataset: String,
+    #[serde(default)]
+    request_id: u64,
+    layer_id: u64,
+    visible: bool,
 }
 
 #[derive(Deserialize)]
@@ -1218,8 +1762,6 @@ struct SceneQuery {
     orientation: Option<String>,
     #[serde(default)]
     focus_xyz: Option<String>,
-    #[serde(default)]
-    object_overlays: Option<String>,
 }
 
 /// Everything a browser uploads to run the desktop's scene shader itself, byte for byte what
@@ -1311,7 +1853,7 @@ async fn browser_scene_plan(
             "plan task failed".to_owned(),
         )
     })?
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))
+    .map_err(|message| (scene_error_status(&message), message))
     .map(Json)
 }
 
@@ -1337,7 +1879,7 @@ async fn browser_scene_rays(
             "rays task failed".to_owned(),
         )
     })?
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    .map_err(|message| (scene_error_status(&message), message))?;
     Ok((
         [(
             header::CONTENT_TYPE,
@@ -1425,6 +1967,15 @@ struct SceneChunksRequest {
     level: u32,
     source_index: u32,
     chunks: Vec<[u32; 3]>,
+}
+
+/// A store that no route can draw is a property of the data, not of the request.
+fn scene_error_status(message: &str) -> StatusCode {
+    if is_unrenderable(message) {
+        StatusCode::UNPROCESSABLE_ENTITY
+    } else {
+        StatusCode::BAD_REQUEST
+    }
 }
 
 fn scene_plan_request(
@@ -1614,12 +2165,1353 @@ async fn apply_channel_edit(
     .map_err(|message| (StatusCode::BAD_REQUEST, message))
 }
 
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LayerVisibility {
+    visible: bool,
+}
+
+/// Show or hide one image layer; every later frame of the dataset follows. With every image
+/// layer hidden, 3D frames are empty frames with the overlays and 2D slices are blank.
+async fn set_dataset_layer_visibility(
+    State(state): State<AppState>,
+    AxumPath((dataset, layer)): AxumPath<(String, u64)>,
+    Json(body): Json<LayerVisibility>,
+) -> Result<Json<Vec<LayerChannelSummary>>, (StatusCode, String)> {
+    apply_layer_visibility(&state, dataset, layer, body.visible)
+        .await
+        .map(Json)
+}
+
+async fn apply_layer_visibility(
+    state: &AppState,
+    dataset: String,
+    layer_id: u64,
+    visible: bool,
+) -> Result<Vec<LayerChannelSummary>, (StatusCode, String)> {
+    let root = state.resolve_dataset(&dataset)?;
+    let sessions = state.sessions.clone();
+    tokio::task::spawn_blocking(move || {
+        sessions.set_layer_visible(&dataset, &root, layer_id, visible)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "session task failed".to_owned(),
+        )
+    })?
+    .map_err(|message| (StatusCode::BAD_REQUEST, message))
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ObjectMarkersQuery {
+    /// JSON array of `ObjectOverlayRequest`.
+    overlays: String,
+    #[serde(default)]
+    budget: Option<usize>,
+    /// Client cache generation; not interpreted.
+    #[serde(default)]
+    v: Option<u64>,
+}
+
+/// Upper bound on markers one request may ask for.
+const MAX_3D_OBJECT_BUDGET: usize = 2_000_000;
+
+/// The 3D detection markers of the requested overlays as a binary `MarkerSet`
+/// (`newvolim_residency::points`): Palace-local physical positions, radii and colours,
+/// deterministically decimated to `budget`. The browser splats them itself after its volume
+/// pass; server frames do the same internally.
+async fn dataset_object_markers(
+    State(state): State<AppState>,
+    AxumPath(dataset): AxumPath<String>,
+    Query(query): Query<ObjectMarkersQuery>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let requests: Vec<ObjectOverlayRequest> =
+        serde_json::from_str(&query.overlays).map_err(|error| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("invalid object overlays: {error}"),
+            )
+        })?;
+    let budget = query
+        .budget
+        .unwrap_or(newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET)
+        .min(MAX_3D_OBJECT_BUDGET);
+    let _ = query.v;
+    let root = state.resolve_dataset(&dataset)?;
+    let sessions = state.sessions.clone();
+    let features = state.features.clone();
+    let started = Instant::now();
+    let bytes = tokio::task::spawn_blocking(move || {
+        let session = sessions.session_for(&dataset, &root)?;
+        let spacing = session
+            .portable_level_spacings()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .next()
+            .ok_or("object markers need level-zero spacing")?;
+        features
+            .object_markers(&root, &requests, spacing.map(f64::from), budget)
+            .map(|set| set.encode())
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "object marker task failed".to_owned(),
+        )
+    })?
+    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    let timing = HeaderValue::try_from(format!(
+        "markers;dur={:.3}",
+        started.elapsed().as_secs_f64() * 1_000.0
+    ))
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not encode marker timing header".to_owned(),
+        )
+    })?;
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            ),
+            (header::HeaderName::from_static("server-timing"), timing),
+        ],
+        bytes,
+    ))
+}
+
 async fn health() -> Json<Health> {
     Json(Health { status: "ok" })
 }
 
+async fn auth_gate(
+    State(auth): State<AuthStore>,
+    mut request: Request<Body>,
+    next: Next,
+) -> Response {
+    let path = request.uri().path();
+    if !path.starts_with("/v1/") || path == "/v1/auth/session" || path == "/v1/auth/login" {
+        return next.run(request).await;
+    }
+    match auth.session(request.headers()) {
+        Ok(session) if session.authenticated => {
+            if matches!(
+                *request.method(),
+                axum::http::Method::POST
+                    | axum::http::Method::PUT
+                    | axum::http::Method::PATCH
+                    | axum::http::Method::DELETE
+            ) {
+                match auth.verify_csrf(request.headers()) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return (StatusCode::FORBIDDEN, "missing or invalid CSRF token")
+                            .into_response();
+                    }
+                    Err(message) => {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
+                    }
+                }
+            }
+            request.extensions_mut().insert(Identity(
+                session.username.unwrap_or_else(|| "anonymous".into()),
+            ));
+            next.run(request).await
+        }
+        Ok(_) => (StatusCode::UNAUTHORIZED, "login required").into_response(),
+        Err(message) => (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
+    }
+}
+
+async fn auth_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<AuthSession>, ApiError> {
+    state
+        .auth
+        .session(&headers)
+        .map(Json)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
+}
+
+async fn auth_login(
+    State(state): State<AppState>,
+    Json(request): Json<LoginRequest>,
+) -> Result<(HeaderMap, Json<AuthSession>), ApiError> {
+    let (session, cookies) = state
+        .auth
+        .login(&request.username, &request.password)
+        .map_err(|message| (StatusCode::UNAUTHORIZED, message))?;
+    let mut headers = HeaderMap::new();
+    for cookie in cookies {
+        headers.append(
+            header::SET_COOKIE,
+            HeaderValue::from_str(&cookie).map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("invalid session cookie: {error}"),
+                )
+            })?,
+        );
+    }
+    Ok((headers, Json(session)))
+}
+
+async fn auth_logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<(HeaderMap, Json<AuthSession>), ApiError> {
+    let cookies = state
+        .auth
+        .logout(&headers)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let mut response_headers = HeaderMap::new();
+    for cookie in cookies {
+        response_headers.append(
+            header::SET_COOKIE,
+            HeaderValue::from_str(&cookie).map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("invalid session cookie: {error}"),
+                )
+            })?,
+        );
+    }
+    Ok((
+        response_headers,
+        Json(AuthSession {
+            required: state.auth.required(),
+            authenticated: !state.auth.required(),
+            username: (!state.auth.required()).then(|| "anonymous".into()),
+        }),
+    ))
+}
+
+async fn job_definitions(
+    State(state): State<AppState>,
+) -> Json<Vec<newvolim_protocol::JobDefinitionSummary>> {
+    Json(state.jobs.definitions())
+}
+
+async fn job_output_roots(State(state): State<AppState>) -> Json<Vec<JobOutputRootSummary>> {
+    Json(state.jobs.output_roots())
+}
+
+async fn list_jobs(State(state): State<AppState>) -> Result<Json<Vec<JobSummary>>, ApiError> {
+    state
+        .jobs
+        .list()
+        .map(Json)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
+}
+
+async fn job_notifications(
+    upgrade: WebSocketUpgrade,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    upgrade.on_upgrade(move |socket| serve_job_notifications(socket, state.jobs))
+}
+
+async fn serve_job_notifications(mut socket: WebSocket, jobs: JobStore) {
+    let mut changes = jobs.subscribe();
+    let mut progress_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    let initial = serde_json::to_string(&JobNotification {
+        revision: jobs.notification_revision(),
+        reason: JobNotificationReason::Connected,
+    })
+    .unwrap();
+    if socket.send(Message::Text(initial.into())).await.is_err() {
+        return;
+    }
+    loop {
+        let notification = tokio::select! {
+            message = socket.recv() => match message {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                _ => None,
+            },
+            revision = changes.recv() => match revision {
+                Ok(revision) => Some((revision, JobNotificationReason::Lifecycle)),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    Some((jobs.notification_revision(), JobNotificationReason::Resync))
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            },
+            _ = progress_tick.tick() => jobs.has_active_jobs().then(|| {
+                (jobs.notification_revision(), JobNotificationReason::Progress)
+            }),
+        };
+        let Some((revision, reason)) = notification else {
+            continue;
+        };
+        let event = serde_json::to_string(&JobNotification { revision, reason }).unwrap();
+        if socket.send(Message::Text(event.into())).await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn submit_job(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    Json(request): Json<JobSubmission>,
+) -> Result<(StatusCode, Json<JobSummary>), ApiError> {
+    let root = state.resolve_dataset(&request.input_dataset)?;
+    let actor = identity.0;
+    let job = state
+        .jobs
+        .submit(request, root, actor.clone(), None)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    state
+        .auth
+        .audit(&actor, "job.submit", &job.id)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+async fn job_detail(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<JobDetail>, ApiError> {
+    state
+        .jobs
+        .detail(&id)
+        .map(Json)
+        .map_err(|message| (StatusCode::NOT_FOUND, message))
+}
+
+async fn job_progress(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Option<JobRunProgress>>, ApiError> {
+    state
+        .jobs
+        .progress(&id)
+        .map(Json)
+        .map_err(|message| (StatusCode::NOT_FOUND, message))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct JobEventsQuery {
+    #[serde(default)]
+    since: u64,
+    #[serde(default = "default_job_event_limit")]
+    limit: usize,
+}
+
+const fn default_job_event_limit() -> usize {
+    200
+}
+
+async fn job_events(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<JobEventsQuery>,
+) -> Result<Json<JobEventPage>, ApiError> {
+    state
+        .jobs
+        .events(&id, query.since, query.limit)
+        .map(Json)
+        .map_err(|message| (StatusCode::NOT_FOUND, message))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct JobLogQuery {
+    #[serde(default)]
+    offset: u64,
+    #[serde(default = "default_job_log_limit")]
+    limit: usize,
+}
+
+const fn default_job_log_limit() -> usize {
+    64 * 1024
+}
+
+async fn job_stdout(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<JobLogQuery>,
+) -> Result<Json<JobLogSlice>, ApiError> {
+    job_log(&state, &id, "stdout", query).map(Json)
+}
+
+async fn job_stderr(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<JobLogQuery>,
+) -> Result<Json<JobLogSlice>, ApiError> {
+    job_log(&state, &id, "stderr", query).map(Json)
+}
+
+fn job_log(
+    state: &AppState,
+    id: &str,
+    stream: &str,
+    query: JobLogQuery,
+) -> Result<JobLogSlice, ApiError> {
+    state
+        .jobs
+        .log(id, stream, query.offset, query.limit)
+        .map_err(|message| (StatusCode::NOT_FOUND, message))
+}
+
+async fn cancel_job(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<JobSummary>, ApiError> {
+    let summary = state
+        .jobs
+        .cancel(&id)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    state
+        .auth
+        .audit(&identity.0, "job.cancel", &id)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    Ok(Json(summary))
+}
+
+async fn pause_job(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<JobSummary>, ApiError> {
+    let summary = state
+        .jobs
+        .pause(&id)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    state
+        .auth
+        .audit(&identity.0, "job.pause", &id)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    Ok(Json(summary))
+}
+
+async fn resume_job(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<JobSummary>, ApiError> {
+    let summary = state
+        .jobs
+        .resume(&id)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    state
+        .auth
+        .audit(&identity.0, "job.resume", &id)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    Ok(Json(summary))
+}
+
+async fn approve_job_review(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<JobSummary>, ApiError> {
+    let summary = state
+        .jobs
+        .approve_review(&id)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    state
+        .auth
+        .audit(&identity.0, "job.review_approve", &id)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    Ok(Json(summary))
+}
+
+async fn reject_job_review(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<JobSummary>, ApiError> {
+    let summary = state
+        .jobs
+        .reject_review(&id)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    state
+        .auth
+        .audit(&identity.0, "job.review_reject", &id)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    Ok(Json(summary))
+}
+
+async fn job_label_preview(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<JobLabelPreviewSummary>, ApiError> {
+    let (staging, input_dataset) = state
+        .jobs
+        .review_label_staging(&id)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    let features = state.features.clone();
+    let levels = tokio::task::spawn_blocking(move || features.staged_label_levels(&staging))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "job label preview discovery task failed".into(),
+            )
+        })?
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    let shape_xyz = levels.first().copied().ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "job label preview has no arrays".into(),
+        )
+    })?;
+    Ok(Json(JobLabelPreviewSummary {
+        job_id: id,
+        input_dataset,
+        shape_xyz,
+        levels,
+    }))
+}
+
+async fn job_label_preview_tile(
+    State(state): State<AppState>,
+    AxumPath((id, level, tile_x, tile_y)): AxumPath<(String, usize, u32, u32)>,
+    Query(query): Query<LabelTileQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let (staging, _) = state
+        .jobs
+        .review_label_staging(&id)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    let features = state.features.clone();
+    let png = tokio::task::spawn_blocking(move || {
+        features.staged_label_tile(
+            &staging,
+            level,
+            tile_x,
+            tile_y,
+            XY_TILE_EDGE,
+            query.outline,
+            query.opacity,
+            query.z,
+        )
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "job label preview tile task failed".into(),
+        )
+    })?
+    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        png,
+    ))
+}
+
+async fn retry_job_cleanup(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<JobSummary>, ApiError> {
+    let summary = state
+        .jobs
+        .retry_cleanup(&id)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    state
+        .auth
+        .audit(&identity.0, "job.retry_cleanup", &id)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    Ok(Json(summary))
+}
+
+async fn retry_job(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<(StatusCode, Json<JobSummary>), ApiError> {
+    let (request, _) = state
+        .jobs
+        .retry_request(&id)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    let root = state.resolve_dataset(&request.input_dataset)?;
+    let job = state
+        .jobs
+        .submit(request, root, identity.0, Some(id))
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    state
+        .auth
+        .audit(&job.submitter, "job.retry", &job.id)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+async fn clear_job(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<StatusCode, ApiError> {
+    let detail = state
+        .jobs
+        .detail(&id)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    state
+        .jobs
+        .clear(&id)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    state
+        .auth
+        .record_job_tombstone(&detail, &identity.0)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    state
+        .auth
+        .audit(&identity.0, "job.clear", &id)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn list_datasets(State(state): State<AppState>) -> Result<Json<DatasetList>, ApiError> {
     state.dataset_list().map(Json)
+}
+
+/// Deterministic phase-1 predictor. It exercises the complete prompt transport and stale-revision
+/// handling without coupling the editor to a model runtime. The real SAM worker implements this
+/// same contract and replaces this predictor when a checkpoint is configured.
+async fn create_sam_mask_session(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(dataset): AxumPath<String>,
+    Json(request): Json<SamMaskSessionCreate>,
+) -> Result<(StatusCode, Json<SamMaskSessionState>), ApiError> {
+    state.resolve_dataset(&dataset)?;
+    state
+        .sam_masks
+        .create(identity.0, dataset, request.z)
+        .map(|session| (StatusCode::CREATED, Json(session)))
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+}
+
+async fn patch_sam_mask_session(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath((dataset, id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<SamMaskSessionState>, ApiError> {
+    state.resolve_dataset(&dataset)?;
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if content_type != SAM_MASK_PATCH_CONTENT_TYPE {
+        return Err((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            format!("SAM mask patches require {SAM_MASK_PATCH_CONTENT_TYPE}"),
+        ));
+    }
+    let patch =
+        decode_sam_mask_patch(&body).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    state
+        .sam_masks
+        .patch(&identity.0, &dataset, &id, patch)
+        .map(Json)
+        .map_err(|message| {
+            let status = if message.contains("revision changed") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, message)
+        })
+}
+
+async fn delete_sam_mask_session(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath((dataset, id)): AxumPath<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    state.resolve_dataset(&dataset)?;
+    state
+        .sam_masks
+        .delete(&identity.0, &dataset, &id)
+        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn sam_preview(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(dataset): AxumPath<String>,
+    Json(request): Json<SamPreviewRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let response = compute_sam_preview(&state, &identity.0, &dataset, request).await?;
+    let bytes = encode_sam_preview_binary(&response).map_err(|message| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not encode SAM preview: {message}"),
+        )
+    })?;
+    Ok((
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(SAM_PREVIEW_BINARY_CONTENT_TYPE),
+        )],
+        bytes,
+    ))
+}
+
+async fn compute_sam_preview(
+    state: &AppState,
+    owner: &str,
+    dataset: &str,
+    request: SamPreviewRequest,
+) -> Result<SamPreviewResponse, ApiError> {
+    let root = state.resolve_dataset(&dataset)?;
+    let mask_bounds = request
+        .prompts
+        .mask_session
+        .as_ref()
+        .map(|reference| {
+            state
+                .sam_masks
+                .bounds(owner, dataset, reference, request.prompts.z)
+        })
+        .transpose()
+        .map_err(|message| (StatusCode::CONFLICT, message))?
+        .flatten();
+    let prompt_bounds =
+        merge_bounds(sam_prompt_bounds(&request), mask_bounds).ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "add a positive point, box, or mask stroke before preview".into(),
+            )
+        })?;
+    if let Some(worker) = state.sam.clone() {
+        let session = state
+            .sessions
+            .session_for(&dataset, &root)
+            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        let z = request.prompts.z;
+        let recipe_revision = request.image_recipe_revision;
+        let image_dataset = dataset.to_owned();
+        let image = tokio::task::spawn_blocking(move || {
+            const CONTEXT: f64 = 128.0;
+            let bounds = [
+                prompt_bounds[0] - CONTEXT,
+                prompt_bounds[1] - CONTEXT,
+                prompt_bounds[2] + CONTEXT,
+                prompt_bounds[3] + CONTEXT,
+            ];
+            let crop = portable_xy_crop_rgba(&session, z, bounds, 1024)?;
+            let rgb = crop
+                .rgba
+                .chunks_exact(4)
+                .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+                .collect();
+            Ok::<_, String>(SamImage {
+                key: format!(
+                    "{image_dataset}:z={}:level={}:crop={:?}:{:?}:recipe={recipe_revision}",
+                    crop.z, crop.level, crop.origin_xy, crop.extent_xy
+                ),
+                rgb,
+                width: crop.width as usize,
+                height: crop.height as usize,
+                crop_origin: crop.origin_xy,
+                crop_extent: crop.extent_xy,
+            })
+        })
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("SAM image preparation stopped: {error}"),
+            )
+        })?
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        let mask_input = request
+            .prompts
+            .mask_session
+            .as_ref()
+            .map(|reference| {
+                state.sam_masks.logits(
+                    owner,
+                    dataset,
+                    reference,
+                    request.prompts.z,
+                    image.crop_origin,
+                    image.crop_extent,
+                )
+            })
+            .transpose()
+            .map_err(|message| (StatusCode::CONFLICT, message))?;
+        return worker
+            .preview(image, request.prompts, mask_input, recipe_revision)
+            .await
+            .map_err(|message| (StatusCode::SERVICE_UNAVAILABLE, message));
+    }
+    let bounds = Some(prompt_bounds);
+    let candidates = bounds
+        .map(|bounds| {
+            [0.84_f32, 0.91, 0.87]
+                .into_iter()
+                .enumerate()
+                .map(|(candidate, score)| SamMaskCandidate {
+                    candidate: candidate as u32,
+                    score,
+                    mask: None,
+                    boundary: ellipse_boundary(bounds, [0.86, 1.0, 1.14][candidate]),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(SamPreviewResponse {
+        prompt_revision: request.prompts.revision,
+        image_recipe_revision: request.image_recipe_revision,
+        candidates,
+        selected_candidate: 1,
+        predictor: "deterministic-development".into(),
+    })
+}
+
+async fn sam_start_propagation(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(dataset): AxumPath<String>,
+    Json(request): Json<SamPropagationRequest>,
+) -> Result<(StatusCode, Json<SamPropagationStatus>), ApiError> {
+    let worker = state.sam.clone().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SAM propagation requires a configured checkpoint".into(),
+        )
+    })?;
+    let root = state.resolve_dataset(&dataset)?;
+    let bounds = sam_prompt_bounds_for(&request.prompts).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "add a positive point, box, or mask stroke before propagation".into(),
+        )
+    })?;
+    if request.z_start > request.z_end
+        || request.prompts.z < request.z_start
+        || request.prompts.z > request.z_end
+    {
+        return Err((StatusCode::BAD_REQUEST, "invalid SAM z range".into()));
+    }
+    let session = state
+        .sessions
+        .session_for(&dataset, &root)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let shape_z = session
+        .summary()
+        .voxel_shape_xyz
+        .map(|shape| shape[2])
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "dataset does not expose a z extent".into(),
+            )
+        })?;
+    if u64::from(request.z_end) >= shape_z {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("SAM z range exceeds dataset depth {shape_z}"),
+        ));
+    }
+    let image_dataset = dataset.clone();
+    let image_revision = request.image_recipe_revision;
+    let z_start = request.z_start;
+    let z_end = request.z_end;
+    let images = tokio::task::spawn_blocking(move || {
+        const CONTEXT: f64 = 128.0;
+        let crop_bounds = [
+            bounds[0] - CONTEXT,
+            bounds[1] - CONTEXT,
+            bounds[2] + CONTEXT,
+            bounds[3] + CONTEXT,
+        ];
+        let mut images = Vec::with_capacity((z_end - z_start + 1) as usize);
+        for z in z_start..=z_end {
+            let crop = portable_xy_crop_rgba(&session, z, crop_bounds, 1024)?;
+            let rgb = crop
+                .rgba
+                .chunks_exact(4)
+                .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+                .collect();
+            images.push(SamImage {
+                key: format!(
+                    "{image_dataset}:z={}:level={}:crop={:?}:{:?}:recipe={image_revision}",
+                    crop.z, crop.level, crop.origin_xy, crop.extent_xy
+                ),
+                rgb,
+                width: crop.width as usize,
+                height: crop.height as usize,
+                crop_origin: crop.origin_xy,
+                crop_extent: crop.extent_xy,
+            });
+        }
+        Ok::<_, String>(images)
+    })
+    .await
+    .map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("SAM z-stack preparation stopped: {error}"),
+        )
+    })?
+    .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let status = worker
+        .start_propagation(dataset, identity.0, images, request)
+        .map_err(sam_propagation_error)?;
+    Ok((StatusCode::ACCEPTED, Json(status)))
+}
+
+async fn sam_propagation_status(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath((dataset, id)): AxumPath<(String, String)>,
+) -> Result<Json<SamPropagationStatus>, ApiError> {
+    let worker = state.sam.as_ref().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SAM propagation requires a configured checkpoint".into(),
+        )
+    })?;
+    let status = worker
+        .propagation_status(&id, &identity.0)
+        .map_err(sam_propagation_error)?;
+    require_propagation_dataset(&status, &dataset)?;
+    Ok(Json(status))
+}
+
+async fn sam_propagation_slice(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath((dataset, id, z)): AxumPath<(String, String, u32)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let worker = state.sam.as_ref().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SAM propagation requires a configured checkpoint".into(),
+        )
+    })?;
+    let status = worker
+        .propagation_status(&id, &identity.0)
+        .map_err(sam_propagation_error)?;
+    require_propagation_dataset(&status, &dataset)?;
+    let preview = worker
+        .propagation_preview(&id, &identity.0, z)
+        .map_err(sam_propagation_error)?;
+    let bytes = encode_sam_preview_binary(&preview).map_err(|message| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not encode SAM propagation slice: {message}"),
+        )
+    })?;
+    Ok((
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(SAM_PREVIEW_BINARY_CONTENT_TYPE),
+        )],
+        bytes,
+    ))
+}
+
+async fn sam_correct_propagation(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath((dataset, id)): AxumPath<(String, String)>,
+    Json(correction): Json<SamPropagationCorrection>,
+) -> Result<Json<SamPropagationStatus>, ApiError> {
+    let worker = state.sam.clone().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SAM propagation requires a configured checkpoint".into(),
+        )
+    })?;
+    let current = worker
+        .propagation_status(&id, &identity.0)
+        .map_err(sam_propagation_error)?;
+    require_propagation_dataset(&current, &dataset)?;
+    let status = worker
+        .correct_propagation(id, identity.0, correction)
+        .await
+        .map_err(sam_propagation_error)?;
+    Ok(Json(status))
+}
+
+async fn sam_commit_propagation(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath((dataset, id)): AxumPath<(String, String)>,
+    Json(request): Json<SamPropagationCommitRequest>,
+) -> Result<Json<SamAcceptResponse>, ApiError> {
+    if request.result_name.trim().is_empty() || request.label_id == 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "propagated SAM result requires a name and nonzero label ID".into(),
+        ));
+    }
+    let worker = state.sam.clone().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SAM propagation requires a configured checkpoint".into(),
+        )
+    })?;
+    let current = worker
+        .propagation_status(&id, &identity.0)
+        .map_err(sam_propagation_error)?;
+    require_propagation_dataset(&current, &dataset)?;
+    let (status, masks) = worker
+        .begin_propagation_commit(&id, &identity.0, request.expected_revision)
+        .map_err(sam_propagation_error)?;
+    let root = state.resolve_dataset(&dataset)?;
+    let result_name = request.result_name.trim().to_owned();
+    let label_id = request.label_id;
+    let provenance = serde_json::json!({
+        "schema": "rozt.sam.propagation-commit/v1",
+        "actor": identity.0.clone(),
+        "dataset": dataset.clone(),
+        "propagationId": id.clone(),
+        "revision": status.revision,
+        "promptRevision": status.prompt_revision,
+        "seedZ": status.seed_z,
+        "zStart": status.z_start,
+        "zEnd": status.z_end,
+        "direction": status.direction,
+        "predictor": "blockflow-sam2.1-video",
+    });
+    let publication = tokio::task::spawn_blocking(move || {
+        let pyramid = blockflow::ome_zarr::OmeVolumePyramid::open(&root, 0, 0)
+            .map_err(|error| error.to_string())?;
+        let sparse = masks
+            .iter()
+            .map(|(z, mask)| {
+                (
+                    *z as usize,
+                    blockflow::label_publish::SparseBinaryMask {
+                        width: mask.width as usize,
+                        height: mask.height as usize,
+                        origin_xy: mask.origin_xy,
+                        extent_xy: mask.extent_xy,
+                        runs: &mask.runs,
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let spacing_zyx = pyramid.voxel_size();
+        blockflow::label_publish::publish_sparse_volume_segmentation(
+            &pyramid,
+            &result_name,
+            &sparse,
+            label_id,
+            blockflow::label_publish::ObjectTableMeasurement {
+                spacing_xyz: [spacing_zyx[2], spacing_zyx[1], spacing_zyx[0]],
+                selected_score: 1.0,
+            },
+            Some(&provenance),
+        )
+        .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| format!("SAM volume publication stopped: {error}"))
+    .and_then(|result| result);
+    match publication {
+        Ok(published) => {
+            worker
+                .finish_propagation_commit(&id, &identity.0, Ok(()))
+                .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+            state
+                .features
+                .invalidate_discovery()
+                .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+            state
+                .auth
+                .audit(
+                    &identity.0,
+                    "sam.propagation.commit",
+                    &format!("{dataset}/{}", published.name),
+                )
+                .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+            Ok(Json(SamAcceptResponse {
+                result_name: published.name,
+                label_id: published.label_id,
+                foreground_voxels: published.foreground_voxels,
+            }))
+        }
+        Err(message) => {
+            let _ = worker.finish_propagation_commit(&id, &identity.0, Err(message.clone()));
+            Err((StatusCode::BAD_REQUEST, message))
+        }
+    }
+}
+
+async fn sam_cancel_propagation(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath((dataset, id)): AxumPath<(String, String)>,
+) -> Result<Json<SamPropagationStatus>, ApiError> {
+    let worker = state.sam.as_ref().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SAM propagation requires a configured checkpoint".into(),
+        )
+    })?;
+    let current = worker
+        .propagation_status(&id, &identity.0)
+        .map_err(sam_propagation_error)?;
+    require_propagation_dataset(&current, &dataset)?;
+    worker
+        .cancel_propagation(&id, &identity.0)
+        .map(Json)
+        .map_err(sam_propagation_error)
+}
+
+fn require_propagation_dataset(
+    status: &SamPropagationStatus,
+    dataset: &str,
+) -> Result<(), ApiError> {
+    if status.dataset == dataset {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::NOT_FOUND,
+            "SAM propagation session does not exist for this dataset".into(),
+        ))
+    }
+}
+
+fn sam_propagation_error(message: String) -> ApiError {
+    let status = if message.contains("does not exist") {
+        StatusCode::NOT_FOUND
+    } else if message.contains("stale") || message.contains("not ready") {
+        StatusCode::CONFLICT
+    } else if message.contains("busy") || message.contains("active SAM") {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (status, message)
+}
+
+async fn sam_accept(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(dataset): AxumPath<String>,
+    Json(request): Json<SamAcceptRequest>,
+) -> Result<Json<SamAcceptResponse>, ApiError> {
+    let label_id = match request.mode {
+        SamAcceptMode::NewResult => 1,
+        SamAcceptMode::Add | SamAcceptMode::Replace | SamAcceptMode::Subtract => {
+            request.label_id.filter(|id| *id != 0).ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "editing an existing result requires a nonzero labelId".into(),
+                )
+            })?
+        }
+    };
+    let root = state.resolve_dataset(&dataset)?;
+    let preview =
+        compute_sam_preview(&state, &identity.0, &dataset, request.preview.clone()).await?;
+    if preview.prompt_revision != request.preview.prompts.revision
+        || preview.image_recipe_revision != request.preview.image_recipe_revision
+    {
+        return Err((StatusCode::CONFLICT, "SAM preview inputs changed".into()));
+    }
+    let candidate = preview
+        .candidates
+        .into_iter()
+        .find(|candidate| candidate.candidate == request.candidate)
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "SAM candidate does not exist".into(),
+            )
+        })?;
+    let candidate_score = candidate.score;
+    let mask = candidate.mask.ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the configured SAM predictor did not return a publishable mask".into(),
+        )
+    })?;
+    let result_name = request.result_name.trim().to_owned();
+    let mode = request.mode;
+    let z = request.preview.prompts.z as usize;
+    let operation = match mode {
+        SamAcceptMode::NewResult => "newResult",
+        SamAcceptMode::Add => "add",
+        SamAcceptMode::Replace => "replace",
+        SamAcceptMode::Subtract => "subtract",
+    };
+    let provenance = serde_json::json!({
+        "schema": "rozt.sam.commit/v1",
+        "actor": identity.0.clone(),
+        "dataset": dataset.clone(),
+        "operation": operation,
+        "labelId": label_id,
+        "z": z,
+        "candidate": request.candidate,
+        "promptRevision": request.preview.prompts.revision,
+        "imageRecipeRevision": request.preview.image_recipe_revision,
+        "predictor": preview.predictor,
+    });
+    let published = tokio::task::spawn_blocking(move || {
+        let pyramid = blockflow::ome_zarr::OmeVolumePyramid::open(&root, 0, 0)
+            .map_err(|error| error.to_string())?;
+        let sparse_mask = blockflow::label_publish::SparseBinaryMask {
+            width: mask.width as usize,
+            height: mask.height as usize,
+            origin_xy: mask.origin_xy,
+            extent_xy: mask.extent_xy,
+            runs: &mask.runs,
+        };
+        let spacing_zyx = pyramid.voxel_size();
+        let measurement = blockflow::label_publish::ObjectTableMeasurement {
+            spacing_xyz: [spacing_zyx[2], spacing_zyx[1], spacing_zyx[0]],
+            selected_score: candidate_score,
+        };
+        match mode {
+            SamAcceptMode::NewResult => {
+                blockflow::label_publish::publish_sparse_plane_segmentation(
+                    &pyramid,
+                    &result_name,
+                    z,
+                    sparse_mask,
+                    label_id,
+                    measurement,
+                    Some(&provenance),
+                )
+            }
+            SamAcceptMode::Add | SamAcceptMode::Replace | SamAcceptMode::Subtract => {
+                let edit_mode = match mode {
+                    SamAcceptMode::Add => blockflow::label_publish::LabelEditMode::Add,
+                    SamAcceptMode::Replace => blockflow::label_publish::LabelEditMode::Replace,
+                    SamAcceptMode::Subtract => blockflow::label_publish::LabelEditMode::Subtract,
+                    SamAcceptMode::NewResult => unreachable!(),
+                };
+                blockflow::label_publish::edit_sparse_plane_segmentation(
+                    &pyramid,
+                    &result_name,
+                    z,
+                    sparse_mask,
+                    label_id,
+                    edit_mode,
+                    measurement,
+                    Some(&provenance),
+                )
+            }
+        }
+        .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("SAM publication stopped: {error}"),
+        )
+    })?
+    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    state
+        .features
+        .invalidate_discovery()
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    state
+        .auth
+        .audit(
+            &identity.0,
+            "sam.accept",
+            &format!("{dataset}/{}", published.name),
+        )
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    Ok(Json(SamAcceptResponse {
+        result_name: published.name,
+        label_id: published.label_id,
+        foreground_voxels: published.foreground_voxels,
+    }))
+}
+
+fn sam_prompt_bounds(request: &SamPreviewRequest) -> Option<[f64; 4]> {
+    sam_prompt_bounds_for(&request.prompts)
+}
+
+fn merge_bounds(left: Option<[f64; 4]>, right: Option<[f64; 4]>) -> Option<[f64; 4]> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some([
+            left[0].min(right[0]),
+            left[1].min(right[1]),
+            left[2].max(right[2]),
+            left[3].max(right[3]),
+        ]),
+        (Some(bounds), None) | (None, Some(bounds)) => Some(bounds),
+        (None, None) => None,
+    }
+}
+
+fn sam_prompt_bounds_for(prompts: &SamPromptSet) -> Option<[f64; 4]> {
+    let mut bounds = None::<[f64; 4]>;
+    let mut include = |candidate: [f64; 4]| {
+        bounds = Some(match bounds {
+            Some(current) => [
+                current[0].min(candidate[0]),
+                current[1].min(candidate[1]),
+                current[2].max(candidate[2]),
+                current[3].max(candidate[3]),
+            ],
+            None => candidate,
+        });
+    };
+    for item in &prompts.boxes {
+        include([
+            item.min_xy[0],
+            item.min_xy[1],
+            item.max_xy[0],
+            item.max_xy[1],
+        ]);
+    }
+    for point in &prompts.points {
+        include([
+            point.xy[0] - 36.0,
+            point.xy[1] - 36.0,
+            point.xy[0] + 36.0,
+            point.xy[1] + 36.0,
+        ]);
+    }
+    for stroke in &prompts.mask_strokes {
+        for point in &stroke.points {
+            include([
+                point[0] - stroke.radius_level_zero,
+                point[1] - stroke.radius_level_zero,
+                point[0] + stroke.radius_level_zero,
+                point[1] + stroke.radius_level_zero,
+            ]);
+        }
+    }
+    bounds
+}
+
+fn ellipse_boundary(bounds: [f64; 4], scale: f64) -> Vec<[f64; 2]> {
+    let centre = [(bounds[0] + bounds[2]) * 0.5, (bounds[1] + bounds[3]) * 0.5];
+    let radius = [
+        ((bounds[2] - bounds[0]).abs() * 0.5).max(1.0) * scale,
+        ((bounds[3] - bounds[1]).abs() * 0.5).max(1.0) * scale,
+    ];
+    let mut boundary = (0..64)
+        .map(|step| {
+            let angle = std::f64::consts::TAU * step as f64 / 64.0;
+            [
+                centre[0] + radius[0] * angle.cos(),
+                centre[1] + radius[1] * angle.sin(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    boundary.push(boundary[0]);
+    boundary
 }
 
 async fn rescan_datasets(State(state): State<AppState>) -> Result<Json<DatasetList>, ApiError> {
@@ -1629,6 +3521,7 @@ async fn rescan_datasets(State(state): State<AppState>) -> Result<Json<DatasetLi
         let datasets = parse_dataset_registry(
             config.explicit.clone(),
             config.directories.clone(),
+            &config.output_roots,
             &config.policy,
         )
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
@@ -2330,6 +4223,7 @@ async fn read_zarr_asset(
 fn parse_dataset_registry(
     entries: Vec<String>,
     directories: Vec<PathBuf>,
+    output_roots: &[JobOutputRoot],
     policy: &LocalSourcePolicy,
 ) -> Result<HashMap<String, PathBuf>, Box<dyn std::error::Error>> {
     let mut datasets = HashMap::new();
@@ -2364,10 +4258,57 @@ fn parse_dataset_registry(
             }
         }
     }
+    for output_root in output_roots {
+        for path in discover_datasets(&output_root.path)? {
+            let relative = path.strip_prefix(&output_root.path).unwrap_or(&path);
+            let relative_name = relative.to_string_lossy();
+            let source = relative_name
+                .strip_suffix(".ome.zarr")
+                .or_else(|| relative_name.strip_suffix(".zarr"))
+                .unwrap_or(&relative_name);
+            let name = stable_dataset_name(&format!("{}/{source}", output_root.id));
+            if let Some(previous) = datasets.insert(name.clone(), path.clone()) {
+                return Err(format!(
+                    "configured output dataset name `{name}` is ambiguous between {} and {}",
+                    previous.display(),
+                    path.display()
+                )
+                .into());
+            }
+        }
+    }
     if datasets.is_empty() {
         return Err("configure at least one --dataset or --dataset-dir".into());
     }
     Ok(datasets)
+}
+
+fn parse_job_output_roots(
+    entries: &[String],
+    policy: &LocalSourcePolicy,
+) -> Result<Vec<JobOutputRoot>, Box<dyn std::error::Error>> {
+    let mut roots = Vec::with_capacity(entries.len());
+    let mut ids = std::collections::HashSet::new();
+    for entry in entries {
+        let (id, raw_path) = entry
+            .split_once('=')
+            .ok_or("--job-output-root must use ID=DIR")?;
+        if !is_dataset_name(id) {
+            return Err(format!("invalid job output root ID: {id}").into());
+        }
+        if !ids.insert(id.to_owned()) {
+            return Err(format!("duplicate job output root ID: {id}").into());
+        }
+        let path = policy.authorize(raw_path)?;
+        if !path.is_dir() {
+            return Err(format!("job output root is not a directory: {}", path.display()).into());
+        }
+        roots.push(JobOutputRoot {
+            id: id.to_owned(),
+            path,
+        });
+    }
+    Ok(roots)
 }
 
 /// Find NGFF image groups rather than directories that merely happen to end in `.zarr`.
@@ -2393,11 +4334,15 @@ fn discover_datasets(root: &Path) -> Result<Vec<PathBuf>, Box<dyn std::error::Er
                     .ok()
                     .filter(|kind| kind.is_dir() && !kind.is_symlink())
                     .and_then(|_| {
+                        let hidden = entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|name| name.starts_with('.'));
                         let reserved = matches!(
                             entry.file_name().to_str(),
                             Some("labels" | "tables" | "annotations")
                         );
-                        (!ome_container || !reserved).then(|| entry.path())
+                        (!hidden && (!ome_container || !reserved)).then(|| entry.path())
                     })
             })
             .collect::<Vec<_>>();
@@ -2613,8 +4558,8 @@ async fn render_frame(
     };
     // Two Server-Timing metrics: the renderer's wall time, and which route produced the frame.
     let server_timing = HeaderValue::try_from(format!(
-        "render;dur={:.3}, route;desc=\"{}\"",
-        rendered.render_ms, rendered.renderer
+        "render;dur={:.3}, route;desc=\"{}\", objects;desc=\"{}/{}\"",
+        rendered.render_ms, rendered.renderer, rendered.objects_shown, rendered.objects_total
     ))
     .map_err(|_| {
         (
@@ -2730,6 +4675,8 @@ async fn enqueue_render(
                 StatusCode::CONFLICT
             } else if error == PENDING_SESSION_LIMIT_MESSAGE {
                 StatusCode::TOO_MANY_REQUESTS
+            } else if is_unrenderable(&error) {
+                StatusCode::UNPROCESSABLE_ENTITY
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR
             };
@@ -2850,6 +4797,35 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                 }
                 continue;
             }
+            Ok(SocketRequest::Visibility(edit)) => {
+                let request_id = edit.request_id;
+                let dataset = edit.dataset.clone();
+                let reply =
+                    match apply_layer_visibility(&state, edit.dataset, edit.layer_id, edit.visible)
+                        .await
+                    {
+                        Ok(layers) => serde_json::to_string(&SocketChannels {
+                            kind: "channels",
+                            request_id,
+                            dataset,
+                            layers,
+                        })
+                        .expect("SocketChannels is serializable"),
+                        Err((status, message)) => {
+                            if send_socket_error(&mut socket, Some(request_id), status, &message)
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                if socket.send(Message::Text(reply.into())).await.is_err() {
+                    break;
+                }
+                continue;
+            }
             Ok(SocketRequest::Frame(request)) => request,
             Err(error) => {
                 if send_socket_error(
@@ -2887,6 +4863,8 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                     ray_distance_pfm_base64: rendered
                         .ray_distance_pfm
                         .map(|pfm| STANDARD.encode(pfm)),
+                    objects_shown: (rendered.objects_total > 0).then_some(rendered.objects_shown),
+                    objects_total: (rendered.objects_total > 0).then_some(rendered.objects_total),
                 };
                 let encoded = serde_json::to_string(&frame).expect("SocketFrame is serializable");
                 if socket.send(Message::Text(encoded.into())).await.is_err() {
@@ -2951,6 +4929,7 @@ async fn send_socket_error(
         request_id,
         status: status.as_u16(),
         message: message.to_owned(),
+        code: is_unrenderable(message).then_some("unrenderable"),
     };
     socket
         .send(Message::Text(
@@ -2996,6 +4975,31 @@ async fn render_dispatcher(mut jobs: mpsc::Receiver<FrameJob>) {
     }
 }
 
+/// The 3D detection markers for a frame: every requested overlay over the session's level-zero
+/// spacing, decimated to the default budget.
+fn session_object_markers(
+    session: &LocalSession,
+    features: &FeatureStore,
+    root: &Path,
+    overlays: &[ObjectOverlayRequest],
+) -> Result<Arc<MarkerSet>, String> {
+    if overlays.is_empty() {
+        return Ok(Arc::new(MarkerSet::default()));
+    }
+    let spacing = session
+        .portable_level_spacings()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .next()
+        .ok_or("object markers need level-zero spacing")?;
+    features.object_markers(
+        root,
+        overlays,
+        spacing.map(f64::from),
+        newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET,
+    )
+}
+
 fn start_render(job: FrameJob, completed_tx: &mpsc::UnboundedSender<RenderCompletion>) {
     let completed_tx = completed_tx.clone();
     tokio::task::spawn_blocking(move || {
@@ -3007,34 +5011,49 @@ fn start_render(job: FrameJob, completed_tx: &mpsc::UnboundedSender<RenderComple
                     job.annotations
                         .layers(&job.dataset, &job.root)
                         .and_then(|layers| {
-                            let mut visible = layers
+                            let visible = layers
                                 .iter()
                                 .filter(|layer| layer.visible)
                                 .flat_map(|layer| layer.annotations.iter().cloned())
                                 .collect::<Vec<_>>();
-                            visible.extend(
-                                job.features
-                                    .object_overlay_annotations(&job.root, &job.object_overlays)?,
-                            );
                             session
                                 .set_qupath_annotations(&visible)
                                 .map_err(|error| error.to_string())
                         })
+                        .and_then(|()| {
+                            session_object_markers(
+                                session,
+                                &job.features,
+                                &job.root,
+                                &job.object_overlays,
+                            )
+                        })
                 } else {
-                    Ok(())
+                    Ok(Arc::new(MarkerSet::default()))
                 };
                 prepared
-                    .and_then(|()| {
-                        render_volume_frame(session.as_ref(), &job.root, job.size, job.controls)
+                    .and_then(|markers| {
+                        render_volume_frame(
+                            session.as_ref(),
+                            &job.root,
+                            job.size,
+                            job.controls,
+                            &markers.points,
+                        )
+                        .map(|frame| (frame, markers.shown(), markers.total()))
                     })
-                    .map(|(png, ray_distance_pfm, renderer)| {
-                        RenderOutput::Volume(RenderedFrame {
-                            png,
-                            ray_distance_pfm,
-                            render_ms: started.elapsed().as_secs_f64() * 1_000.0,
-                            renderer,
-                        })
-                    })
+                    .map(
+                        |((png, ray_distance_pfm, renderer), objects_shown, objects_total)| {
+                            RenderOutput::Volume(RenderedFrame {
+                                png,
+                                ray_distance_pfm,
+                                render_ms: started.elapsed().as_secs_f64() * 1_000.0,
+                                objects_shown,
+                                objects_total,
+                                renderer,
+                            })
+                        },
+                    )
             }
             RenderView::Orthogonal => {
                 // Select a level from pane size and 2D zoom, then slice the whole base layer on
@@ -3073,6 +5092,8 @@ fn start_render(job: FrameJob, completed_tx: &mpsc::UnboundedSender<RenderComple
                         timepoint_count: time.1,
                         render_ms: started.elapsed().as_secs_f64() * 1_000.0,
                     })),
+                    // Over the per-view decode budget: the Vulkan slicer would read even more.
+                    Err(portable_error) if is_unrenderable(&portable_error) => Err(portable_error),
                     Err(portable_error) => dataset_xyz_extent(&job.root).and_then(|shape| {
                         let requested = job
                             .crosshair
@@ -3218,6 +5239,35 @@ mod tests {
     };
     use tower::ServiceExt;
 
+    fn test_services() -> (JobStore, AuthStore) {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "rozt-server-test-services-{}-{serial}",
+            std::process::id()
+        ));
+        let jobs = JobStore::open(
+            root.join("jobs"),
+            128 * 1024 * 1024,
+            1,
+            0,
+            None,
+            3_600,
+            0,
+            1,
+            128 * 1024 * 1024,
+            0,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        let auth = AuthStore::open(&root.join("auth.sqlite3"), false, false, 1).unwrap();
+        (jobs, auth)
+    }
+
     fn test_job(session_id: u64, response: oneshot::Sender<RenderResult>) -> FrameJob {
         FrameJob {
             session_id: SessionId(session_id),
@@ -3271,7 +5321,7 @@ mod tests {
         .unwrap();
         let policy = LocalSourcePolicy::new([root.path().to_owned()]).unwrap();
         let registry =
-            parse_dataset_registry(Vec::new(), vec![root.path().to_owned()], &policy).unwrap();
+            parse_dataset_registry(Vec::new(), vec![root.path().to_owned()], &[], &policy).unwrap();
 
         assert_eq!(registry.len(), 2);
         assert_eq!(registry["direct"], direct.canonicalize().unwrap());
@@ -3301,7 +5351,7 @@ mod tests {
         }
         let policy = LocalSourcePolicy::new([root.path().to_owned()]).unwrap();
         let registry =
-            parse_dataset_registry(Vec::new(), vec![root.path().to_owned()], &policy).unwrap();
+            parse_dataset_registry(Vec::new(), vec![root.path().to_owned()], &[], &policy).unwrap();
         assert_eq!(registry.len(), 1);
         assert_eq!(registry["sample"], image.canonicalize().unwrap());
         assert!(!registry.values().any(|path| path == &label));
@@ -3321,6 +5371,7 @@ mod tests {
         let registry = parse_dataset_registry(
             vec![format!("preferred={}", image.display())],
             vec![root.path().to_owned()],
+            &[],
             &policy,
         )
         .unwrap();
@@ -3369,8 +5420,18 @@ mod tests {
                 );
                 assert_eq!(request.edit.state.into_state().unwrap().opacity, 0.5);
             }
-            SocketRequest::Frame(_) => panic!("a message carrying `state` is a channel edit"),
+            SocketRequest::Frame(_) | SocketRequest::Visibility(_) => {
+                panic!("a message carrying `state` is a channel edit")
+            }
         }
+        let hide = serde_json::from_str::<SocketRequest>(
+            r#"{"dataset":"demo","requestId":4,"layerId":1,"visible":false}"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(hide, SocketRequest::Visibility(ref request) if request.layer_id == 1 && !request.visible && request.request_id == 4),
+            "a message carrying `visible` and `layerId` is a visibility edit"
+        );
     }
 
     /// The store opens a dataset once, and a channel edit reaches the session every later frame
@@ -3734,7 +5795,7 @@ mod tests {
         .validate()
         .unwrap();
         let (png, pfm, renderer) =
-            render_volume_frame(Some(&session), &root, size, controls).unwrap();
+            render_volume_frame(Some(&session), &root, size, controls, &[]).unwrap();
         assert_eq!(renderer, "portable-demand");
         assert_eq!(png_dimensions(&png), [48, 32]);
         let pfm = pfm.expect("portable frames carry the paired depth");
@@ -3766,7 +5827,7 @@ mod tests {
         assert_eq!(distances, frame.attachments.first_opacity_distance);
         assert!(distances.iter().any(|distance| distance.is_finite()));
         // Without a session the same request is Palace's Vulkan frame, as before.
-        let (_, pfm, renderer) = render_volume_frame(None, &root, size, controls).unwrap();
+        let (_, pfm, renderer) = render_volume_frame(None, &root, size, controls, &[]).unwrap();
         assert_eq!(renderer, "vulkan");
         assert!(pfm.is_some());
     }
@@ -3814,6 +5875,8 @@ mod tests {
             render_ms: 0.0,
             data_base64: STANDARD.encode(png),
             ray_distance_pfm_base64: Some(STANDARD.encode(ray_distance_pfm)),
+            objects_shown: None,
+            objects_total: None,
         })
         .unwrap();
         assert_eq!(envelope["target"]["depth"], "rayDistanceF32");
@@ -4035,6 +6098,8 @@ mod tests {
             render_ms: 12.5,
             data_base64: STANDARD.encode([137, 80, 78, 71]),
             ray_distance_pfm_base64: None,
+            objects_shown: None,
+            objects_total: None,
         })
         .unwrap();
         assert_eq!(json["type"], "frame");
@@ -4065,9 +6130,16 @@ mod tests {
             render_ms: 1.0,
             data_base64: "colour".into(),
             ray_distance_pfm_base64: Some(STANDARD.encode(b"Pf\n2 1\n-1.0\n")),
+            objects_shown: Some(3),
+            objects_total: Some(10),
         })
         .unwrap();
         assert_eq!(with_depth["target"]["depth"], "rayDistanceF32");
+        assert_eq!(
+            (&with_depth["objectsShown"], &with_depth["objectsTotal"]),
+            (&serde_json::json!(3), &serde_json::json!(10))
+        );
+        assert!(json.get("objectsShown").is_none());
         assert_eq!(with_depth["rayDistancePfmBase64"], "UGYKMiAxCi0xLjAK");
     }
 
@@ -4188,6 +6260,7 @@ mod tests {
     #[tokio::test]
     async fn cors_allows_only_configured_origins_on_discovery_and_chunk_routes() {
         let (render_queue, _receiver) = mpsc::channel(1);
+        let (jobs, auth) = test_services();
         let state = AppState {
             datasets: Arc::new(RwLock::new(HashMap::from([(
                 "cells3d".to_owned(),
@@ -4203,6 +6276,10 @@ mod tests {
             sessions: SessionStore::default(),
             annotations: AnnotationStore::default(),
             features: FeatureStore::default(),
+            jobs,
+            auth,
+            sam: None,
+            sam_masks: SamMaskStore::default(),
         };
         let app = app_router(
             state,
@@ -4271,6 +6348,7 @@ mod tests {
             .canonicalize()
             .unwrap();
         let (render_queue, _receiver) = mpsc::channel(1);
+        let (jobs, auth) = test_services();
         let app = app_router(
             AppState {
                 datasets: Arc::new(RwLock::new(HashMap::from([("cells3d".to_owned(), root)]))),
@@ -4281,6 +6359,10 @@ mod tests {
                 sessions: SessionStore::default(),
                 annotations: AnnotationStore::default(),
                 features: FeatureStore::default(),
+                jobs,
+                auth,
+                sam: None,
+                sam_masks: SamMaskStore::default(),
             },
             vec![],
             None,
@@ -4357,6 +6439,7 @@ mod tests {
         std::fs::write(page.path().join("app.js"), "window.newvolim = 1;").unwrap();
         let state = || {
             let (render_queue, _receiver) = mpsc::channel(1);
+            let (jobs, auth) = test_services();
             AppState {
                 datasets: Arc::new(RwLock::new(HashMap::from([(
                     "cells3d".to_owned(),
@@ -4369,6 +6452,10 @@ mod tests {
                 sessions: SessionStore::default(),
                 annotations: AnnotationStore::default(),
                 features: FeatureStore::default(),
+                jobs,
+                auth,
+                sam: None,
+                sam_masks: SamMaskStore::default(),
             }
         };
         let get = |app: Router, uri: &str| {
@@ -4432,6 +6519,7 @@ mod tests {
             .canonicalize()
             .unwrap();
         let (render_queue, _receiver) = mpsc::channel(1);
+        let (jobs, auth) = test_services();
         let state = AppState {
             datasets: Arc::new(RwLock::new(HashMap::from([("cells3d".to_owned(), root)]))),
             dataset_entries: Arc::new(Vec::new().into()),
@@ -4441,6 +6529,10 @@ mod tests {
             sessions: SessionStore::default(),
             annotations: AnnotationStore::default(),
             features: FeatureStore::default(),
+            jobs,
+            auth,
+            sam: None,
+            sam_masks: SamMaskStore::default(),
         };
         let app = app_router(state, vec![], None);
         let call = |app: Router, method: &str, uri: &str, body: Option<String>| {
@@ -4595,6 +6687,7 @@ mod tests {
             .canonicalize()
             .unwrap();
         let (render_queue, _receiver) = mpsc::channel(1);
+        let (jobs, auth) = test_services();
         let state = AppState {
             datasets: Arc::new(RwLock::new(HashMap::from([("cells3d".into(), root)]))),
             dataset_entries: Arc::new(Vec::new().into()),
@@ -4604,6 +6697,10 @@ mod tests {
             sessions: SessionStore::default(),
             annotations: AnnotationStore::default(),
             features: FeatureStore::default(),
+            jobs,
+            auth,
+            sam: None,
+            sam_masks: SamMaskStore::default(),
         };
         let app = app_router(state, vec![], None);
         let call = |app: Router, method: &str, uri: String, body: Option<String>| {
@@ -4759,6 +6856,7 @@ mod tests {
             .unwrap();
         let (render_queue, queue_receiver) = mpsc::channel(1);
         tokio::spawn(render_dispatcher(queue_receiver));
+        let (jobs, auth) = test_services();
         let state = AppState {
             datasets: Arc::new(RwLock::new(HashMap::from([("cells3d".to_owned(), root)]))),
             dataset_entries: Arc::new(Vec::new().into()),
@@ -4768,6 +6866,10 @@ mod tests {
             sessions: SessionStore::default(),
             annotations: AnnotationStore::default(),
             features: FeatureStore::default(),
+            jobs,
+            auth,
+            sam: None,
+            sam_masks: SamMaskStore::default(),
         };
         let app = app_router(state.clone(), vec![], None);
 

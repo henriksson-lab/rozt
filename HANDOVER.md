@@ -4,6 +4,223 @@ The viewer's public name is **ROZT — Rusty OmeZarr Tiles**. The GUI, browser
 title and root README use this name; `newvolim-*` crate and protocol identifiers
 remain internal names and have deliberately not been renamed.
 
+## 2026-10-02 — cell detections at cFos scale, hidden image layers
+
+**3D markers.** Object tables are no longer turned into locked QuPath point annotations (that
+path was capped at 3,072 objects by Palace's 4,096-primitive compositor, truncated in grid order,
+drew everything at depth 0 and floored Z). `newvolim_residency::points` now owns 3D markers for
+both frame paths: `FeatureStore::object_markers` builds a `MarkerSet` (Palace-local physical ZYX =
+level-0 voxel × level-0 spacing, full float Z, colour, radius) over the whole dataset extent, and
+`splat_markers` projects it with the fitted camera basis (the same formula as
+`palace_frame::project_point_with_basis`) and splats sphere-shaded discs into the finished frame
+with a z-buffer tested against the frame's first-opacity attachment. Annotations are composited
+after the markers against the marker-lowered depth; the frame's returned depth is the volume's,
+so picking is unchanged. Server frames do this in `routes::composite_scene_overlays` on every
+route (the native recorder still draws annotations itself; the Vulkan last resort has no
+markers). The browser fetches the binary set once from `GET /v1/datasets/{d}/objects-3d`
+(cached by URL) and splats it after its WebGPU residency pass with the plan's `RayCamera`.
+A CPU splat was chosen over a GPU point pass because both frame paths already end with CPU
+attachments and the CPU annotation compositor; it measured fast enough (below). Marker sets are
+cached per dataset in the feature store, keyed by requests, spacing, budget, the discovered
+tables and each table's review revision, so a camera move only pays for the splat.
+
+**Budget and decimation.** Default 250,000 markers (`DEFAULT_3D_OBJECT_BUDGET`, server cap 2 M per
+request). Above it, one keep fraction shared by all overlays keeps the objects whose SplitMix64
+hash of the object ID (row number without IDs) lies below a threshold. The fraction is quantized
+to quarter octaves, so the sample is deterministic, unbiased in space and measurements, stable
+while panning, and nested (zooming in only adds objects). The 2D object query uses the same
+decimation instead of returning nothing above 100,000 (`ObjectQueryResult.decimated`); the
+cards say "showing a N sample of M" and the 3D note says "3D: showing N of M (sampled)". Socket
+frames carry `objectsShown`/`objectsTotal`; HTTP frames add an `objects` Server-Timing entry.
+Marker size: the layer's Size (pixels), or "3D size by" a voxel-count column (defaulted to a
+numeric `size`/`voxels`/`voxel_count`/… column): radius = ∛(3·count·voxel volume / 4π).
+
+**Hide the image.** Image layer cards have a visibility checkbox (`PUT
+/v1/datasets/{d}/layers/{layer}/visibility` `{"visible":bool}`, or the socket message
+`{"dataset","requestId","layerId","visible"}`, answered like a channel edit). With no visible
+image layer, server 3D frames are `portable-empty` (transparent background, overlays on top),
+the browser plan has no layers and only the camera, and orthogonal replies keep the geometry
+with transparent slices. The 3D storage refusal already considered only visible layers; the UI
+now clears it when a layer is hidden, so unrenderable images can be hidden to see the cells.
+
+**2D panes.** XZ and YZ panes query and draw objects within the slab around the crosshair's Y
+or X with the same fade as XY (`side_points`).
+
+**Physical coordinates.** CSV/Parquet coordinate columns ending in `_um`/`_µm`/`_micrometer`/
+`_micron`, or a native table whose X coordinate column has a length unit, are converted at
+discovery to level-0 voxels with the dataset's level-0 scale/translation and axis units. Voxel
+tables are unchanged. The CSV binary cache is now `ROZTOBJ3` (stores the unit; old caches are
+rebuilt once). ClearMap cell lists use x = column (fastest array axis), y = row, z = plane —
+newvolim's x, y, z.
+
+**Test data and measurements** (release, 800×600, this host). Test dataset
+`/big/henriksson/temp/claude-tmp/cells-test/tile_05x06.zarr` (metadata copy + symlinked levels
+of `osf-sa3x8/tiles/tile_05x06.zarr`) with `tables/clearmap-crop` (34,442 ClearMap cells),
+`tables/clearmap-crop-um` (same in µm; converts back within 2e-13 voxels) and
+`tables/synthetic-500k`. The cell crop `real_crop_cellmap_stitched.npy` is float64 indexed
+[x, y, z] and equals zarr level 0 channel 0 at x+16, y+640, z+1792 exactly (channel 1 does not).
+3D server frames: volume alone 50–90 ms; +3 ms with 34 k markers and +30 ms with 250 k markers
+(cached set); the first frame after an overlay change adds the build (≈80 ms for the 500 k
+table, 3 ms for 34 k). Hidden image: 2 ms empty frame, 7–9 ms with 34 k, 32–40 ms with 250 k.
+2D whole-tile query: 55 ms for 34 k points, 150 ms for 500 k (88 k decimated sample, 9.5 MB
+JSON); a slab query over the 500 k table 15–40 ms. Headless Chrome 104 (no WebGPU) showed the
+cells in XZ/YZ at the crop's position, the hidden-image 2D/3D views, and the sampled-count notes;
+the browser WebGPU marker path is compiled and unit-tested but has not been seen in a browser.
+
+## 2026-10-01 — cancellation cleanup and SAM object tables
+
+Separate job outputs are now implemented end to end. `--job-output-root ID=DIR` registers an
+administrator-controlled writable root and the Jobs page offers those IDs with a relative Zarr
+name and fail/replace policy. ROZT clones source metadata plus immutable chunks into a hidden
+job-owned sibling, runs the existing definition there, atomically renames it into place, refreshes
+the dataset registry, and records `outputDataset` in the result. Cancellation removes staging or
+published output owned by that attempt and restores a replaced dataset. Older cleanup inventories
+are upgraded with known job scratch paths. The focused replacement/cancellation test passes.
+
+The embedded inspection implementation and companion runner now construct the same typed
+`JobContext`; it carries the immutable manifest, resolved paths, cancellation callback, progress
+path, and memory ceiling and rejects a ceiling that differs from the manifest.
+
+Job payload JSON Schema is generated from the same Schemars/Serde Rust structs used by browser,
+server, manifest, and runner. A focused protocol test verifies camel-case names and closed object
+schemas. Local admission now holds weighted memory and GPU permits in addition to its concurrency
+slot; SLURM jobs do not consume those local permits while running remotely.
+
+`rozt-sam-probe` is the standalone integration probe requested by phase 0. It opens an OME-Zarr
+through `LocalSession`, composes a pyramid-aware XY plane, selects one channel, invokes
+Blockflow's cached SAM predictor with point/box/optional mask prompts twice, verifies embedding and
+mask reuse, writes a PNG overlay, and prints load/compose/encode/decode/RSS metrics.
+The release probe was run on `single/clustered-pbmcs.ome.zarr/0`, z=30: it produced an aligned
+512×245 diagnostic mask, reused embedding generation 1 with identical repeated output, and measured
+654 ms compose, 130 ms load, 1770 ms encode, 141/140 ms decode, and 692 MB RSS on CPU. This run
+also exposed and fixed missing default-layer preparation in both the probe and whole-image runner.
+
+Batch cancellation is now a two-phase durable lifecycle. A job reaches `cancelled` only after its
+backend has stopped and its definition-owned artifact inventory is empty. `cleaning` and
+`cleanupFailed` are protocol states; cleanup status lists owned, removed, and remaining artifacts,
+the Jobs pane offers **Retry cleanup**, and restart recovery resumes the cleanup. Completion and
+cancellation have one lock-ordered winner, and the spawn/handle race is closed: cancellation can no
+longer be overwritten by a late `running` or `succeeded` update. A focused live local-process run
+went `accepted -> starting -> cancelling -> cleaning -> cancelled`, with no late running event and
+no remaining artifacts.
+
+Whole-image SAM defaults to a review boundary. Its completed label pyramid and object table remain
+hidden under job-owned staging names while the job is `awaitingReview`. The Jobs pane can open the
+staged label as a normal tiled XY overlay without registering it as a dataset feature, then publish
+the label/table pair or reject it. Preview routes derive the staging path from durable server state,
+verify the job ownership marker, and use `no-store`; no client filesystem path is accepted. A live
+bounded job served its 16×16×8 preview and Reject removed all eleven declared artifacts before the
+state became `cancelled`.
+
+The preview source is also available while a whole-image job is running or paused. Before final
+metadata exists it exposes only level zero, refreshes visible tiles on job notifications, and caps
+each browser refresh at 64 tiles; users zoom into a large result to watch completed spatial regions
+without competing with ordinary navigation. A live running job served a valid tile and subsequent
+cancellation removed all owned output.
+
+The SLURM backend now has one focused fake-scheduler integration test covering resource arguments,
+durable scheduler/cluster identity, running reconciliation, suspend, resume, cancel, and terminal
+receipt reconciliation. It passes in release mode. No real SLURM installation is configured on
+this host, so shared-filesystem and accounting-delay behavior still needs deployment validation.
+
+The shared Blockflow cache has direct viewer-to-SAM integration evidence: a focused release test
+warms four level-zero chunks through `portable_xy_tile_png`, composes the same area through
+`portable_xy_crop_rgba`, observes decoded-cache hits, and keeps source reads fixed at four.
+
+External jobs now advertise pause support in the typed definition catalog. The Jobs pane exposes
+**Pause** and **Resume** for those definitions; local process groups use identity-checked
+`SIGSTOP`/`SIGCONT`, while SLURM uses the configured `scontrol suspend`/`resume`. Paused jobs retain
+their admitted memory and devices, survive server reconciliation, and can still be cancelled; the
+local cancel path resumes a stopped group before sending `SIGTERM` so cleanup cannot hang.
+The focused Linux process-group test exercised stop, continue, and cancellation after stop. A live
+one-plane whole-image SAM job also completed through the rebuilt runner on
+`newvol-test-two-channel-gradient`, published one object with label/table and cache provenance, and
+confirmed the missing-layer runner fix; its probe output and registry entry were removed afterward.
+
+Whole-image SAM now stages and publishes a native spatial NGFF object table beside its label result.
+Rows are measured from final core pixels after overlap resolution and include stable ID, XYZ
+centroid and bounding box, pixel/voxel count, physical area/volume, and SAM score. Labels and tables
+carry the immutable job owner marker and both are removed when cancellation wins publication. The
+native table writer test passes in release mode.
+
+Interactive SAM commits now use Blockflow's paired label/table transaction as well. New, add,
+replace, and subtract operations stage unchanged label chunks with copy-on-write links, privatize
+only chunks touched by the old object extent or new mask, and rescan only object IDs intersecting
+that edit. Unaffected table centroids and scores are preserved exactly. The transaction applies the
+dataset's NGFF voxel scale and installs or rolls back the label and table together. A focused release test publishes a four-pixel
+object, verifies its ID/area/score row, subtracts it, and verifies the table has zero rows.
+
+New SAM label arrays and IDs are `uint64` throughout Blockflow, ROZT's server contract, and the UI.
+Existing `uint32` results remain editable for IDs that fit. The focused Blockflow transaction test
+uses an ID above `u32::MAX`; the protocol test also pins exact JSON round trips above JavaScript's
+safe integer range.
+
+SAM previews now use a versioned binary response with typed JSON metadata followed by bit-packed
+candidate masks. The decoder strictly bounds dimensions and candidates and rejects truncation,
+padding, duplicates, and trailing bytes. The XY pane traces exposed raster edges locally, so holes,
+separate components, and concavities match the mask that Accept will publish. The old model-side
+row hull is gone; deterministic no-checkpoint previews retain their analytic fallback boundary.
+Drawn foreground/background/erase prompts are rasterized in level-zero coordinates into sparse
+256×256 tri-state bitplanes. The browser keeps immediate stroke rendering, uploads only changed
+tiles through revision-checked binary mask sessions, and sends the small session reference with
+Preview or Accept. Sessions are scoped to the authenticated user and dataset and are deleted when
+the prompts or dataset close.
+
+The Jobs page no longer polls its job APIs every three seconds. An authenticated job WebSocket
+uses the shared `JobNotification` contract, pushes lifecycle changes immediately, emits one-second
+ticks while jobs are active, reports subscriber lag as a resync, and reconnects automatically. Each
+notification triggers the existing bounded authoritative HTTP reads for lists, detail, and progress.
+The same detail pane now reads the bounded Blockflow event and independent stdout/stderr endpoints,
+offers log downloads and phase selection, and displays queue/run/elapsed/ETA plus heartbeat times.
+The list includes input-to-output identity and the tab reports both active and failed counts.
+Dataset, Jobs, and selected-job navigation writes stable query URLs that survive reload and can be
+copied without forcing a page load while navigating.
+
+Whole-image SAM retains the `DatasetPixels` cache handle used by its `LocalSession`, checks final
+resident bytes against the cache allocation derived from the fixed compute profile, and writes
+actual hit/miss, source I/O, residency, eviction, refusal, prefetch, hit-rate, and compression-ratio
+counters to the Blockflow terminal progress record and result provenance.
+
+Blockflow's SAM adapter now exposes `VideoPredictor`/`VideoSession` using RGB8 z slices, plain
+point/box corrections, object-keyed binary masks, and one requested propagation frame per call.
+That last boundary lets ROZT retain SAM2 temporal memory while checking cancellation and publishing
+progress between slices. ROZT now has bounded temporary-volume sessions and typed endpoints to
+start a range/direction propagation, inspect progress and available slices, fetch each slice through
+the binary SAM preview codec, apply revision-checked point/box corrections, and cancel between
+slices. The SAM toolbar now provides the range, direction, progress, current-z preview, correction,
+and cancel controls; it keeps the previous preview visible while a correction runs. Drawn masks
+are applied over the current prediction in Blockflow, including add/subtract/erase, then fed to
+SAM2 without exposing Candle types. **Accept 3D** atomically publishes the propagated uint64 volume
+and calibrated native object table. The browser now keeps every available propagation mask and
+draws a depth-stacked volume preview over the 3D pane; a correction progressively replaces the
+prior revision's slices, so the old preview does not disappear while replacements load.
+Propagation sessions are identity-bound across every endpoint; a UUID from another login is
+reported as missing rather than exposing temporary prompts or masks.
+
+Cellpose and StarDist can now be registered with fixed executable and model paths. Their typed
+payloads are shared by browser, server, and runner; manifests hash executable, model directory/file,
+and optional weights; the runner revalidates all identities and constructs argv directly. Both
+Blockflow executables emit their real block grids to the durable progress stream. Local jobs run in
+their own process group so cancellation also terminates the model child, and attempt-owned locks
+and markers drive restart-safe cleanup. The Jobs page shows their forms only when configured. Their
+Blockflow environments now derive the actual cache and planner budget from the immutable job memory
+profile and return observed execution and cache/source-I/O counters in validated result provenance.
+Real model execution and an actual SLURM deployment remain to validate.
+
+The job catalog now includes `labels.measure`. Its strict shared payload names an existing label
+and output table plus channel/timepoint and replacement policy. The process runner scans uint32 or
+uint64 labels through Blockflow, publishes a calibrated native spatial table atomically, streams a
+one-task Blockflow progress record, and marks staging/published output with the immutable job ID so
+cancellation cleanup is safe. The Jobs page exposes the form. A focused release test verifies the
+row, physical area, and owner marker; the live catalog exposes the new definition and runner digest.
+Replacement uses a job-ID-scoped backup: cancellation removes an owned new table and restores the
+pre-existing table if interruption lands between the two atomic renames. A focused server test for
+that edge passes. Six older route fixtures were updated with isolated temporary auth/job services so
+the server test target once again compiles with the current `AppState` shape.
+
+The release server and page are running on `0.0.0.0:9876` with the Teresa recursive dataset root,
+persisted state under `/tmp/rozt-state`, and the SAM2.1 Hiera Tiny checkpoint.
+
 ## 2026-09-30 — toggle review, exact gating, and pane layouts
 
 `GATING_TOGGLE_DESIGN.md` is implemented. Segmentations are first-class label/table pairings;
