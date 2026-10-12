@@ -17,7 +17,7 @@ use newvolim_protocol::{
     JobLifecycleState, JobLogSlice, JobManifest, JobOutputConflictPolicy, JobOutputRootSummary,
     JobOutputTarget, JobPhaseProgress, JobProgress, JobProgressTile, JobResources, JobRunProgress,
     JobSubmission, JobSummary, JobTileState, MeasureLabelsJobPayload, SamWholeImageJobPayload,
-    StardistJobPayload,
+    RegisterMergeJobPayload, StardistJobPayload, TrainSamDecoderJobPayload,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -35,11 +35,21 @@ const MANIFEST_SCHEMA_VERSION: u32 = 1;
 const INSPECT_DEFINITION: &str = "dataset.inspect";
 const INSPECT_PROCESS_DEFINITION: &str = "dataset.inspect-process";
 const SAM_WHOLE_IMAGE_DEFINITION: &str = "sam.whole-image";
+const TRAIN_SAM_DECODER_DEFINITION: &str = "model.train-sam-decoder";
+const LEGACY_TRAIN_SAM2_DECODER_DEFINITION: &str = "model.train-sam2-decoder";
 const MEASURE_LABELS_DEFINITION: &str = "labels.measure";
 const CELLPOSE_DEFINITION: &str = "cellpose.segment";
 const STARDIST_DEFINITION: &str = "stardist.segment";
 const BUILD_PYRAMID_DEFINITION: &str = "dataset.build-pyramid";
+const REGISTER_MERGE_DEFINITION: &str = "dataset.register-merge";
 const MEMORY_ADMISSION_UNIT: u64 = 1024 * 1024;
+
+fn is_sam_training_definition(definition: &str) -> bool {
+    matches!(
+        definition,
+        TRAIN_SAM_DECODER_DEFINITION | LEGACY_TRAIN_SAM2_DECODER_DEFINITION
+    )
+}
 
 #[derive(Clone)]
 pub struct ModelJobConfig {
@@ -69,8 +79,14 @@ pub struct JobStore {
     local_memory: Arc<Semaphore>,
     local_gpus: Arc<Semaphore>,
     sam_checkpoint: Option<Arc<PathBuf>>,
+    sam2_small_checkpoint: Option<Arc<PathBuf>>,
+    sam2_base_plus_checkpoint: Option<Arc<PathBuf>>,
+    sam2_large_checkpoint: Option<Arc<PathBuf>>,
+    sam1_checkpoint: Option<Arc<PathBuf>>,
+    model_registry_root: Arc<PathBuf>,
     cellpose: Option<Arc<ModelJobConfig>>,
     stardist: Option<Arc<ModelJobConfig>>,
+    registration_executable: Option<Arc<PathBuf>>,
     output_roots: Arc<HashMap<String, PathBuf>>,
     server_artifact: JobArtifact,
     notifications: broadcast::Sender<u64>,
@@ -130,6 +146,8 @@ impl JobMonitor {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ResolvedJobInput {
     input_root: PathBuf,
+    #[serde(default)]
+    additional_input_roots: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     separate_output: Option<ResolvedSeparateOutput>,
 }
@@ -157,11 +175,13 @@ struct OwnedArtifactInventory {
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 enum OwnedArtifact {
     JobFile { relative_path: String },
+    JobDirectory { relative_path: String },
     SeparateDatasetAttempt { configured_root_id: String },
     SamLabelAttempt { result_name: String },
     SamObjectTableAttempt { result_name: String },
     ObjectTableAttempt { result_name: String },
     ModelSegmentationAttempt { result_name: String },
+    ModelTrainingAttempt { model_id: String },
     PyramidLevelsAttempt,
 }
 
@@ -169,6 +189,7 @@ impl OwnedArtifact {
     fn display_name(&self) -> String {
         match self {
             Self::JobFile { relative_path } => format!("job:{relative_path}"),
+            Self::JobDirectory { relative_path } => format!("job-directory:{relative_path}"),
             Self::SeparateDatasetAttempt { configured_root_id } => {
                 format!("separate-dataset:{configured_root_id}")
             }
@@ -178,6 +199,7 @@ impl OwnedArtifact {
             Self::ModelSegmentationAttempt { result_name } => {
                 format!("model-segmentation:{result_name}")
             }
+            Self::ModelTrainingAttempt { model_id } => format!("trained-model:{model_id}"),
             Self::PyramidLevelsAttempt => "pyramid-levels".into(),
         }
     }
@@ -196,13 +218,21 @@ impl JobStore {
         local_total_memory: u64,
         local_gpu_capacity: u32,
         sam_checkpoint: Option<PathBuf>,
+        sam2_small_checkpoint: Option<PathBuf>,
+        sam2_base_plus_checkpoint: Option<PathBuf>,
+        sam2_large_checkpoint: Option<PathBuf>,
+        sam1_checkpoint: Option<PathBuf>,
         cellpose: Option<ModelJobConfig>,
         stardist: Option<ModelJobConfig>,
+        registration_executable: Option<PathBuf>,
         slurm: Option<SlurmBackendConfig>,
         output_roots: Vec<JobOutputRoot>,
     ) -> Result<Self, String> {
         fs::create_dir_all(&root)
             .map_err(|error| format!("create job directory {}: {error}", root.display()))?;
+        let model_registry_root = root.join("model-registry");
+        blockflow::model_registry::ModelRegistry::open(&model_registry_root)
+            .map_err(|error| error.to_string())?;
         for (name, config) in [
             ("Cellpose", cellpose.as_ref()),
             ("StarDist", stardist.as_ref()),
@@ -224,6 +254,9 @@ impl JobStore {
                     return Err(format!("configured {name} weights are missing"));
                 }
             }
+        }
+        if registration_executable.as_ref().is_some_and(|path| !path.is_file()) {
+            return Err("configured registration executable is missing".into());
         }
         let server_executable =
             std::env::current_exe().map_err(|error| format!("locate ROZT executable: {error}"))?;
@@ -287,8 +320,14 @@ impl JobStore {
             local_memory: Arc::new(Semaphore::new(memory_permits as usize)),
             local_gpus: Arc::new(Semaphore::new(local_gpu_capacity as usize)),
             sam_checkpoint: sam_checkpoint.map(Arc::new),
+            sam2_small_checkpoint: sam2_small_checkpoint.map(Arc::new),
+            sam2_base_plus_checkpoint: sam2_base_plus_checkpoint.map(Arc::new),
+            sam2_large_checkpoint: sam2_large_checkpoint.map(Arc::new),
+            sam1_checkpoint: sam1_checkpoint.map(Arc::new),
+            model_registry_root: Arc::new(model_registry_root),
             cellpose: cellpose.map(Arc::new),
             stardist: stardist.map(Arc::new),
+            registration_executable: registration_executable.map(Arc::new),
             output_roots: Arc::new(configured_output_roots),
             server_artifact,
             notifications,
@@ -311,6 +350,10 @@ impl JobStore {
             .collect::<Vec<_>>();
         roots.sort_by(|left, right| left.id.cmp(&right.id));
         roots
+    }
+
+    pub fn model_registry_root(&self) -> PathBuf {
+        self.model_registry_root.as_ref().clone()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<u64> {
@@ -386,6 +429,18 @@ impl JobStore {
             supports_pause: true,
             artifact: self.backend.artifact().ok(),
         });
+        if self.registration_executable.is_some() {
+            definitions.push(JobDefinitionSummary {
+                id: REGISTER_MERGE_DEFINITION.into(),
+                version: 1,
+                name: "Register and merge rounds".into(),
+                description: "Align consecutive datasets on a shared channel, then write their channels into one merged OME-Zarr.".into(),
+                payload_schema: payload_schema::<RegisterMergeJobPayload>(),
+                profile: self.resources_for_definition(REGISTER_MERGE_DEFINITION),
+                supports_pause: true,
+                artifact: self.backend.artifact().ok(),
+            });
+        }
         definitions.push(JobDefinitionSummary {
             id: BUILD_PYRAMID_DEFINITION.into(),
             version: 1,
@@ -406,6 +461,23 @@ impl JobStore {
                     .into(),
                 payload_schema: payload_schema::<SamWholeImageJobPayload>(),
                 profile: self.resources_for_definition(SAM_WHOLE_IMAGE_DEFINITION),
+                supports_pause: true,
+                artifact: self.backend.artifact().ok(),
+            });
+        }
+        if self.sam_checkpoint.is_some()
+            || self.sam2_small_checkpoint.is_some()
+            || self.sam2_base_plus_checkpoint.is_some()
+            || self.sam2_large_checkpoint.is_some()
+            || self.sam1_checkpoint.is_some()
+        {
+            definitions.push(JobDefinitionSummary {
+                id: TRAIN_SAM_DECODER_DEFINITION.into(),
+                version: 1,
+                name: "Train SAM mask decoder".into(),
+                description: "Fine-tune the selected native SAM1 or SAM2 mask decoder from an immutable corrected-annotation snapshot and publish an immutable child model revision.".into(),
+                payload_schema: payload_schema::<TrainSamDecoderJobPayload>(),
+                profile: self.resources_for_definition(TRAIN_SAM_DECODER_DEFINITION),
                 supports_pause: true,
                 artifact: self.backend.artifact().ok(),
             });
@@ -487,6 +559,11 @@ impl JobStore {
                 .as_ref()
                 .map(|config| executable_artifact(&config.executable))
                 .transpose(),
+            REGISTER_MERGE_DEFINITION => self
+                .registration_executable
+                .as_ref()
+                .map(|path| executable_artifact(path))
+                .transpose(),
             _ => Ok(None),
         }
     }
@@ -494,7 +571,36 @@ impl JobStore {
     fn model_artifacts_for_definition(
         &self,
         definition: &str,
+        payload: &serde_json::Value,
     ) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String> {
+        if definition == SAM_WHOLE_IMAGE_DEFINITION {
+            return self
+                .sam_checkpoint
+                .as_deref()
+                .map(|checkpoint| model_artifact(checkpoint).map(|artifact| (Some(artifact), None)))
+                .unwrap_or(Ok((None, None)));
+        }
+        if is_sam_training_definition(definition) {
+            let family = payload
+                .get("baseModelFamily")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("training payload has no trusted base model family")?;
+            let checkpoint = match family {
+                "sam1-vit" => self.sam1_checkpoint.as_deref(),
+                "sam2.1-hiera" => self.sam_checkpoint.as_deref(),
+                "sam2.1-hiera-small" => self.sam2_small_checkpoint.as_deref(),
+                "sam2.1-hiera-base-plus" => self.sam2_base_plus_checkpoint.as_deref(),
+                "sam2.1-hiera-large" => self.sam2_large_checkpoint.as_deref(),
+                _ => None,
+            };
+            return checkpoint
+                .map(|path| model_artifact(path).map(|artifact| (Some(artifact), None)))
+                .unwrap_or_else(|| {
+                    Err(format!(
+                        "no checkpoint configured for model family {family}"
+                    ))
+                });
+        }
         let config = match definition {
             CELLPOSE_DEFINITION => self.cellpose.as_deref(),
             STARDIST_DEFINITION => self.stardist.as_deref(),
@@ -662,6 +768,7 @@ impl JobStore {
         &self,
         request: JobSubmission,
         input_root: PathBuf,
+        additional_input_roots: Vec<PathBuf>,
         submitter: String,
         retry_of: Option<String>,
     ) -> Result<JobSummary, String> {
@@ -674,6 +781,7 @@ impl JobStore {
         let id = Uuid::new_v4().to_string();
         let resolved_input = ResolvedJobInput {
             input_root: input_root.clone(),
+            additional_input_roots,
             separate_output: self.resolve_separate_output(
                 &request.definition_id,
                 &request.output,
@@ -688,7 +796,7 @@ impl JobStore {
         let implementation_artifact =
             self.implementation_artifact_for_definition(&definition.id)?;
         let (model_artifact, weights_artifact) =
-            self.model_artifacts_for_definition(&definition.id)?;
+            self.model_artifacts_for_definition(&definition.id, &payload)?;
         let manifest = JobManifest {
             schema_version: MANIFEST_SCHEMA_VERSION,
             id: id.clone(),
@@ -1181,7 +1289,12 @@ impl JobStore {
         }
         Ok((
             JobSubmission {
-                definition_id: job.manifest.definition_id.clone(),
+                definition_id: if job.manifest.definition_id == LEGACY_TRAIN_SAM2_DECODER_DEFINITION
+                {
+                    TRAIN_SAM_DECODER_DEFINITION.into()
+                } else {
+                    job.manifest.definition_id.clone()
+                },
                 input_dataset: job.manifest.input_dataset.clone(),
                 payload: job.manifest.payload.clone(),
                 output: job.manifest.output.clone(),
@@ -1388,6 +1501,49 @@ impl JobStore {
                 checkpoint.as_ref().as_os_str().to_owned(),
             ));
         }
+        for (name, checkpoint) in [
+            ("ROZT_SAM2_SMALL_CHECKPOINT", &self.sam2_small_checkpoint),
+            (
+                "ROZT_SAM2_BASE_PLUS_CHECKPOINT",
+                &self.sam2_base_plus_checkpoint,
+            ),
+            ("ROZT_SAM2_LARGE_CHECKPOINT", &self.sam2_large_checkpoint),
+        ] {
+            if let Some(checkpoint) = checkpoint {
+                environment.push((name.into(), checkpoint.as_ref().as_os_str().to_owned()));
+            }
+        }
+        if let Some(checkpoint) = &self.sam1_checkpoint {
+            environment.push((
+                "ROZT_SAM1_CHECKPOINT".into(),
+                checkpoint.as_ref().as_os_str().to_owned(),
+            ));
+        }
+        environment.push((
+            "ROZT_MODEL_REGISTRY".into(),
+            self.model_registry_root.as_os_str().to_owned(),
+        ));
+        if is_sam_training_definition(&manifest.definition_id) {
+            if let Some(source_id) = manifest.retry_of.as_deref() {
+                Uuid::parse_str(source_id)
+                    .map_err(|_| "training retry source is not a valid job ID".to_owned())?;
+                let source_directory = self.root.join(source_id);
+                let source_manifest: JobManifest =
+                    read_json(&source_directory.join("manifest.json"))?;
+                if source_manifest.definition_id != manifest.definition_id
+                    || source_manifest.payload != manifest.payload
+                {
+                    return Err("training retry source contract differs from this job".into());
+                }
+                let source_training = source_directory.join("training");
+                if source_training.join("checkpoint.json").is_file() {
+                    environment.push((
+                        "ROZT_TRAINING_RESUME_FROM".into(),
+                        source_training.as_os_str().to_owned(),
+                    ));
+                }
+            }
+        }
         let model_config = match manifest.definition_id.as_str() {
             CELLPOSE_DEFINITION => self.cellpose.as_deref(),
             STARDIST_DEFINITION => self.stardist.as_deref(),
@@ -1405,6 +1561,20 @@ impl JobStore {
             if let Some(weights) = &config.weights {
                 environment.push(("ROZT_MODEL_WEIGHTS".into(), weights.as_os_str().to_owned()));
             }
+        }
+        if manifest.definition_id == REGISTER_MERGE_DEFINITION {
+            let executable = self.registration_executable.as_deref()
+                .ok_or("registration executable is not configured")?;
+            environment.push(("ROZT_REGISTRATION_EXECUTABLE".into(), executable.as_os_str().to_owned()));
+            environment.push((
+                "ROZT_ADDITIONAL_INPUT_ROOTS".into(),
+                serde_json::to_string(&input.additional_input_roots)
+                    .map_err(|error| format!("serialize registration inputs: {error}"))?.into(),
+            ));
+            environment.push((
+                "ROZT_PRIMARY_INPUT_ROOT".into(),
+                input.input_root.as_os_str().to_owned(),
+            ));
         }
         if let Some(gpu_kind) = &resources.gpu_kind {
             environment.push(("ROZT_GPU_KIND".into(), gpu_kind.clone().into()));
@@ -1487,6 +1657,18 @@ impl JobStore {
             .ok_or("separate output staging has no parent")?;
         fs::create_dir_all(parent)
             .map_err(|error| format!("create separate output parent: {error}"))?;
+        let definition = self.lock()?.get(id)
+            .map(|job| job.manifest.definition_id.clone())
+            .ok_or("job disappeared while preparing output")?;
+        if definition == REGISTER_MERGE_DEFINITION {
+            fs::create_dir(&output.staging_root)
+                .map_err(|error| format!("create {}: {error}", output.staging_root.display()))?;
+            write_json_atomic(
+                &output.staging_root.join(OUTPUT_OWNER_FILE),
+                &json!({"schema":"rozt.job-output-owner/v1","jobId":id}),
+            )?;
+            return Ok(output.staging_root.clone());
+        }
         if let Err(error) =
             clone_dataset_for_output(&input.input_root, &output.staging_root, id, || {
                 self.cancel_requested(id).unwrap_or(true)
@@ -1798,6 +1980,17 @@ impl JobStore {
                 OwnedArtifact::JobFile { relative_path } => Err(format!(
                     "cleanup ownership record contains unsupported job path {relative_path}"
                 )),
+                OwnedArtifact::JobDirectory { relative_path } if relative_path == "training" => {
+                    let path = directory.join(relative_path);
+                    match fs::remove_dir_all(&path) {
+                        Ok(()) => Ok(()),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(error) => Err(format!("remove {}: {error}", path.display())),
+                    }
+                }
+                OwnedArtifact::JobDirectory { relative_path } => Err(format!(
+                    "cleanup ownership record contains unsupported job directory {relative_path}"
+                )),
                 OwnedArtifact::SeparateDatasetAttempt { configured_root_id } => resolved
                     .separate_output
                     .as_ref()
@@ -1817,6 +2010,9 @@ impl JobStore {
                 }
                 OwnedArtifact::ModelSegmentationAttempt { result_name } => {
                     cleanup_model_segmentation_attempt(cleanup_root, result_name, id)
+                }
+                OwnedArtifact::ModelTrainingAttempt { model_id } => {
+                    cleanup_model_training_attempt(&self.model_registry_root, model_id, id)
                 }
                 // Unlisted level directories and the lock of an in-place pyramid build, as
                 // recorded in the job's own `launch/pyramid-attempt.json`.
@@ -2225,6 +2421,17 @@ fn owned_artifact_inventory(manifest: &JobManifest) -> Result<OwnedArtifactInven
         artifacts.push(OwnedArtifact::SamObjectTableAttempt {
             result_name: payload.result_name.trim().into(),
         });
+    } else if is_sam_training_definition(&manifest.definition_id) {
+        let payload: TrainSamDecoderJobPayload = serde_json::from_value(manifest.payload.clone())
+            .map_err(|error| {
+            format!("stored training payload is invalid for ownership: {error}")
+        })?;
+        artifacts.push(OwnedArtifact::ModelTrainingAttempt {
+            model_id: payload.output_model_id,
+        });
+        artifacts.push(OwnedArtifact::JobDirectory {
+            relative_path: "training".into(),
+        });
     } else if manifest.definition_id == BUILD_PYRAMID_DEFINITION {
         artifacts.push(OwnedArtifact::PyramidLevelsAttempt);
     } else if manifest.definition_id == MEASURE_LABELS_DEFINITION {
@@ -2419,6 +2626,64 @@ fn stable_output_dataset_name(relative_name: &str) -> String {
         (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
     });
     format!("{}-{hash:08x}", &name[..47], hash = hash as u32)
+}
+
+fn cleanup_model_training_attempt(
+    registry_root: &Path,
+    model_id: &str,
+    job_id: &str,
+) -> Result<(), String> {
+    let component = Path::new(model_id);
+    if component.components().count() != 1
+        || !matches!(component.components().next(), Some(Component::Normal(_)))
+    {
+        return Err("trained-model cleanup has an unsafe model ID".into());
+    }
+    let staging = registry_root.join(".staging").join(job_id);
+    if staging.exists() {
+        fs::remove_dir_all(&staging)
+            .map_err(|error| format!("remove model staging {}: {error}", staging.display()))?;
+    }
+    let model_root = registry_root.join("models").join(model_id);
+    if model_root.is_dir() {
+        for entry in fs::read_dir(&model_root).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            if !entry
+                .file_type()
+                .map_err(|error| error.to_string())?
+                .is_dir()
+            {
+                continue;
+            }
+            let marker = entry.path().join(".rozt-job-owner.json");
+            let owned = fs::read(&marker)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .and_then(|value| {
+                    value
+                        .get("jobId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .is_some_and(|owner| owner == job_id);
+            if owned {
+                fs::remove_dir_all(entry.path()).map_err(|error| {
+                    format!(
+                        "remove trained model revision {}: {error}",
+                        entry.path().display()
+                    )
+                })?;
+            }
+        }
+        if fs::read_dir(&model_root)
+            .map_err(|error| error.to_string())?
+            .next()
+            .is_none()
+        {
+            fs::remove_dir(&model_root).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 fn clone_dataset_for_output(
@@ -2765,6 +3030,56 @@ fn validate_payload(definition: &str, value: Value) -> Result<Value, String> {
             }
             serde_json::to_value(payload).map_err(|error| error.to_string())
         }
+        TRAIN_SAM_DECODER_DEFINITION | LEGACY_TRAIN_SAM2_DECODER_DEFINITION => {
+            let payload: TrainSamDecoderJobPayload = serde_json::from_value(value)
+                .map_err(|error| format!("invalid {definition} payload: {error}"))?;
+            let snapshot = payload
+                .snapshot
+                .as_ref()
+                .ok_or("training payload was not hydrated from the server snapshot store")?;
+            let safe_component = |value: &str| {
+                !value.trim().is_empty()
+                    && !value.starts_with('.')
+                    && !value.contains('/')
+                    && !value.contains('\\')
+            };
+            if payload.snapshot_id != snapshot.snapshot_id
+                || snapshot.schema_version < 3
+                || !safe_component(&payload.output_model_id)
+                || payload.output_display_name.trim().is_empty()
+                || payload.base_model_revision_id.trim().is_empty()
+                || !matches!(
+                    (
+                        payload.base_model_family.as_deref(),
+                        payload.base_runtime_id.as_deref()
+                    ),
+                    (Some("sam2.1-hiera"), Some("blockflow-sam2-rs-v1"))
+                        | (Some("sam2.1-hiera-small"), Some("blockflow-sam2-rs-v1"))
+                        | (Some("sam2.1-hiera-base-plus"), Some("blockflow-sam2-rs-v1"))
+                        | (Some("sam2.1-hiera-large"), Some("blockflow-sam2-rs-v1"))
+                        | (Some("sam1-vit"), Some("blockflow-sam1-candle-v1"))
+                )
+                || payload.epochs == 0
+                || payload.epochs > 10_000
+                || !payload.learning_rate.is_finite()
+                || payload.learning_rate <= 0.0
+                || !payload.weight_decay.is_finite()
+                || payload.weight_decay < 0.0
+                || snapshot.samples.is_empty()
+                || snapshot.samples.iter().any(|sample| {
+                    sample.final_mask.is_none()
+                        || sample.prompts.is_none()
+                        || sample.image_rgb_sha256.is_none()
+                        || sample.class_name.trim().is_empty()
+                })
+            {
+                return Err(format!(
+                    "invalid {definition} snapshot, model identity, or hyperparameters"
+                ));
+            }
+            snapshot.label_schema.validate()?;
+            serde_json::to_value(payload).map_err(|error| error.to_string())
+        }
         MEASURE_LABELS_DEFINITION => {
             let payload: MeasureLabelsJobPayload = serde_json::from_value(value)
                 .map_err(|error| format!("invalid {definition} payload: {error}"))?;
@@ -2830,6 +3145,22 @@ fn validate_payload(definition: &str, value: Value) -> Result<Value, String> {
                 || !payload.empty_below.is_finite()
             {
                 return Err(format!("invalid {definition} model parameters"));
+            }
+            serde_json::to_value(payload).map_err(|error| error.to_string())
+        }
+        REGISTER_MERGE_DEFINITION => {
+            let payload: RegisterMergeJobPayload = serde_json::from_value(value)
+                .map_err(|error| format!("invalid {definition} payload: {error}"))?;
+            if payload.moving_datasets.is_empty()
+                || payload.moving_datasets.iter().any(|name| name.trim().is_empty())
+                || payload.registration_channel.trim().is_empty()
+                || payload.resolved_channel_indices.as_ref()
+                    .is_none_or(|indices| indices.len() != payload.moving_datasets.len() + 1)
+                || payload.window == 0 || payload.step == 0 || payload.maximum_shift == 0
+                || payload.bspline_grid < 2 || !payload.bspline_lambda.is_finite()
+                || payload.bspline_lambda < 0.0 || payload.chunk_size == 0
+            {
+                return Err(format!("invalid {definition} registration parameters"));
             }
             serde_json::to_value(payload).map_err(|error| error.to_string())
         }

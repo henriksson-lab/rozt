@@ -5,6 +5,10 @@ edition = "2021"
 license = "MPL-2.0"
 description = "Local allow-listed Palace frame service for newvolim"
 
+[features]
+default = []
+sam-cuda = ["blockflow/sam-cuda"]
+
 [dependencies]
 axum = { version = "0.8", features = ["json", "ws"] }
 argon2 = "0.5"

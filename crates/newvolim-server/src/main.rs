@@ -6,6 +6,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    io::Read,
     net::SocketAddr,
     path::{Component, Path, PathBuf},
     sync::{
@@ -15,18 +16,21 @@ use std::{
     time::Instant,
 };
 
-mod annotation_store;
 mod access_policy;
+mod annotation_snapshot_store;
+mod annotation_store;
 mod auth_store;
 mod batch_backend;
 mod feature_store;
 mod inspect_job;
 mod job_review;
 mod job_store;
+mod model_catalog;
 mod pyramid_job;
 mod sam_mask_store;
 mod sam_worker;
 mod tracking;
+use annotation_snapshot_store::AnnotationSnapshotStore;
 use annotation_store::{
     AnnotationLayer, AnnotationSaveReport, AnnotationStore, RoiSaveReport, RoiTableSummary,
 };
@@ -34,6 +38,7 @@ use auth_store::{AuthStore, Identity};
 use batch_backend::SlurmBackendConfig;
 use feature_store::FeatureStore;
 use job_store::{JobOutputRoot, JobStore, ModelJobConfig};
+use model_catalog::{BaseModelRuntime, ModelCatalog};
 use sam_mask_store::SamMaskStore;
 use sam_worker::{SamImage, SamWorker};
 
@@ -46,10 +51,11 @@ use axum::{
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, patch, post, put},
+    routing::{delete, get, patch, post, put},
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
+use blockflow::sam::{apply_binary_mask_strokes, MaskRasterShape, Sam2Variant};
 use bytes::Bytes;
 use clap::{Parser, Subcommand, ValueEnum};
 use newvolim_io::{read_array_info, read_dataset_metadata, LocalSourcePolicy};
@@ -60,21 +66,25 @@ use newvolim_portable::{
     routes::{
         composite_scene_overlays, demand_scene_plan, demand_scene_plan_only, empty_scene_frame,
         full_level_scene_inputs_fitting, layer_chunk_words,
-        portable_orthogonal_slice_pngs_for_view, portable_xy_crop_rgba, portable_xy_line_profile,
-        portable_xy_tile_png, scene_route_frame_for_display, ChannelStateInput,
-        NativePortableDrawRequest, RouteRenderer,
+        portable_orthogonal_slice_pngs_for_view, portable_plane_crop_rgba, portable_xy_crop_rgba,
+        portable_xy_line_profile, portable_xy_tile_png, rgba_over_black_rgb,
+        scene_route_frame_for_display, ChannelStateInput, NativePortableDrawRequest, RouteRenderer,
     },
     session::{DatasetPixels, LayerChannelSummary, LocalSession},
 };
 use newvolim_protocol::{
-    AccessClass, OperationPolicy,
-    decode_sam_mask_patch, encode_sam_preview_binary, AuthSession, JobDetail, JobEventPage,
+    decode_sam_mask_patch, encode_sam_preview_binary, AccessClass, AnnotationSnapshot,
+    AnnotationSnapshotCreate, AnnotationSnapshotSummary, AuthSession, JobDetail, JobEventPage,
     JobLabelPreviewSummary, JobLogSlice, JobNotification, JobNotificationReason,
-    JobOutputRootSummary, JobRunProgress, JobSubmission, JobSummary, LabelTileQuery, LoginRequest,
-    ObjectOverlayRequest, ObjectsQuery, SamAcceptMode, SamAcceptRequest, SamAcceptResponse,
-    SamMaskCandidate, SamMaskSessionCreate, SamMaskSessionState, SamPreviewRequest,
-    SamPreviewResponse, SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection,
-    SamPropagationRequest, SamPropagationStatus, MAX_SAM_MASK_PATCH_BYTES,
+    JobOutputRootSummary, JobOutputTarget, JobRunProgress, JobSubmission, JobSummary, LabelTileQuery, LoginRequest,
+    ModelAliasRequest, ModelArchiveRequest, ModelTrainingScope, ObjectOverlayRequest, ObjectsQuery,
+    OperationPolicy, SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamMaskCandidate,
+    SamMaskMode, SamMaskSessionCreate, SamMaskSessionState, SamMaskShape, SamMaskStroke, SamPlane,
+    SamPreviewRequest, SamPreviewResponse, SamPromptSet, SamPropagationCommitRequest,
+    SamPropagationCorrection, SamPropagationRequest, SamPropagationStatus, SamRleMask, SamWorkArea,
+    SamWorkAreaCreate, SamWorkAreaImageRecipe, SamWorkAreaPublishedResult, SamWorkAreaUpdate,
+    SegmentationDimensionality, SegmentationModelRevision, SegmentationPromptCapability,
+    SegmentationTaskKind, TrainSamDecoderJobPayload, MAX_SAM_MASK_PATCH_BYTES,
     SAM_MASK_PATCH_CONTENT_TYPE, SAM_PREVIEW_BINARY_CONTENT_TYPE,
 };
 use newvolim_render::{ColorEncoding, ColorFormat, DepthAttachment, PhysicalExtent, RenderTarget};
@@ -85,6 +95,7 @@ use palace_frame::{
     FrameSize,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use tower_http::{cors::CorsLayer, services::ServeDir};
 
@@ -232,6 +243,22 @@ struct Args {
     #[arg(long, value_name = "FILE")]
     sam_checkpoint: Option<PathBuf>,
 
+    /// Additional native SAM2.1 Hiera Small checkpoint.
+    #[arg(long, value_name = "FILE")]
+    sam2_small_checkpoint: Option<PathBuf>,
+
+    /// Additional native SAM2.1 Hiera Base+ checkpoint.
+    #[arg(long, value_name = "FILE")]
+    sam2_base_plus_checkpoint: Option<PathBuf>,
+
+    /// Additional native SAM2.1 Hiera Large checkpoint.
+    #[arg(long, value_name = "FILE")]
+    sam2_large_checkpoint: Option<PathBuf>,
+
+    /// Native SAM1 ViT-B or micro-sam ViT-B checkpoint (`.safetensors` or PyTorch `.pt`).
+    #[arg(long, value_name = "FILE")]
+    sam1_checkpoint: Option<PathBuf>,
+
     /// Configured Cellpose OME-Zarr executable; requires --cellpose-model.
     #[arg(long, value_name = "FILE", requires = "cellpose_model")]
     cellpose_job_executable: Option<PathBuf>,
@@ -245,6 +272,10 @@ struct Args {
     stardist_model: Option<PathBuf>,
     #[arg(long, value_name = "FILE", requires = "stardist_job_executable")]
     stardist_weights: Option<PathBuf>,
+
+    /// Teresa registration executable used by the register-and-merge batch job.
+    #[arg(long, value_name = "FILE")]
+    registration_job_executable: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -310,6 +341,89 @@ enum GuestCommand {
     Disable,
 }
 
+fn sam2_revision(path: &Path, variant: Sam2Variant) -> Result<SegmentationModelRevision, String> {
+    let revision_id = checkpoint_revision_id(path, "SAM2")?;
+    let (suffix, display_name, family) = match variant {
+        Sam2Variant::HieraTiny => ("tiny", "SAM 2.1 Hiera Tiny", "sam2.1-hiera"),
+        Sam2Variant::HieraSmall => ("small", "SAM 2.1 Hiera Small", "sam2.1-hiera-small"),
+        Sam2Variant::HieraBasePlus => {
+            ("base-plus", "SAM 2.1 Hiera Base+", "sam2.1-hiera-base-plus")
+        }
+        Sam2Variant::HieraLarge => ("large", "SAM 2.1 Hiera Large", "sam2.1-hiera-large"),
+    };
+    Ok(SegmentationModelRevision {
+        model_id: format!("sam2.1-hiera-{suffix}"),
+        revision_id,
+        display_name: display_name.into(),
+        family: family.into(),
+        runtime_id: "blockflow-sam2-rs-v1".into(),
+        tasks: vec![
+            SegmentationTaskKind::InteractiveBinaryInstance,
+            SegmentationTaskKind::AutomaticInstance,
+        ],
+        prompts: vec![
+            SegmentationPromptCapability::PositivePoints,
+            SegmentationPromptCapability::NegativePoints,
+            SegmentationPromptCapability::Boxes,
+            SegmentationPromptCapability::DenseMask,
+            SegmentationPromptCapability::PriorLogits,
+        ],
+        dimensionality: vec![
+            SegmentationDimensionality::TwoD,
+            SegmentationDimensionality::OrderedSequence,
+        ],
+        training_scopes: vec![ModelTrainingScope::MaskDecoder],
+        label_schema: None,
+        pretrained: true,
+        archived: false,
+        deployment_aliases: Vec::new(),
+        evaluation: None,
+    })
+}
+
+fn sam1_vit_b_revision(path: &Path) -> Result<SegmentationModelRevision, String> {
+    let revision_id = checkpoint_revision_id(path, "SAM1")?;
+    Ok(SegmentationModelRevision {
+        model_id: "sam1-vit-b".into(),
+        revision_id,
+        display_name: "SAM1 ViT-B / micro-sam".into(),
+        family: "sam1-vit".into(),
+        runtime_id: "blockflow-sam1-candle-v1".into(),
+        tasks: vec![SegmentationTaskKind::InteractiveBinaryInstance],
+        prompts: vec![
+            SegmentationPromptCapability::PositivePoints,
+            SegmentationPromptCapability::NegativePoints,
+            SegmentationPromptCapability::Boxes,
+            SegmentationPromptCapability::DenseMask,
+            SegmentationPromptCapability::PriorLogits,
+        ],
+        dimensionality: vec![SegmentationDimensionality::TwoD],
+        training_scopes: vec![ModelTrainingScope::MaskDecoder],
+        label_schema: None,
+        pretrained: true,
+        archived: false,
+        deployment_aliases: Vec::new(),
+        evaluation: None,
+    })
+}
+
+fn checkpoint_revision_id(path: &Path, kind: &str) -> Result<String, String> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| format!("open {kind} checkpoint {}: {error}", path.display()))?;
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| format!("hash {kind} checkpoint {}: {error}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+    }
+    Ok(format!("sha256:{:x}", digest.finalize()))
+}
+
 #[derive(Clone)]
 struct AppState {
     /// Browser clients receive only these stable names, never an arbitrary filesystem path.
@@ -330,8 +444,11 @@ struct AppState {
     features: FeatureStore,
     jobs: JobStore,
     auth: AuthStore,
+    /// Browser-safe immutable model revisions. Checkpoint paths remain private to the server.
+    model_catalog: ModelCatalog,
     sam: Option<SamWorker>,
     sam_masks: SamMaskStore,
+    annotation_snapshots: AnnotationSnapshotStore,
     /// Palace tasks are not yet cancellable. The dispatcher retains one active task and only
     /// the newest waiting request, preventing an unbounded stale-render backlog.
     render_queue: mpsc::Sender<FrameJob>,
@@ -930,13 +1047,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         listing_roots: listing_roots.clone(),
         policy: policy.clone(),
     };
-    let mut datasets =
-        parse_dataset_registry(args.dataset, dataset_directories, &output_roots, &policy)?;
-    let overlays = register_overlays(&mut datasets, &listing_roots, &policy);
-    let dataset_entries =
-        with_overlay_entries(dataset_list_entries(&datasets, &listing_roots), &datasets, &overlays, &listing_roots);
+    // Bind the service without waiting for a recursive walk of every configured data root.
+    // The rescan task below performs full dataset and overlay discovery off the async runtime
+    // and atomically replaces these initial registries when it finishes.
+    let datasets = if args.dataset.is_empty() {
+        HashMap::new()
+    } else {
+        parse_dataset_registry(args.dataset, Vec::new(), &[], &policy)?
+    };
+    let overlays = HashMap::new();
+    let dataset_entries = with_overlay_entries(
+        dataset_list_entries(&datasets, &listing_roots),
+        &datasets,
+        &overlays,
+        &listing_roots,
+    );
     let maximum_memory = args.job_max_memory_per_node;
     let sam_checkpoint = args.sam_checkpoint.clone();
+    let mut models = Vec::new();
+    if let Some(checkpoint) = sam_checkpoint.as_ref() {
+        models.push((
+            sam2_revision(checkpoint, Sam2Variant::HieraTiny)?,
+            checkpoint.clone(),
+            BaseModelRuntime::Sam2(Sam2Variant::HieraTiny),
+        ));
+    }
+    for (checkpoint, variant) in [
+        (&args.sam2_small_checkpoint, Sam2Variant::HieraSmall),
+        (&args.sam2_base_plus_checkpoint, Sam2Variant::HieraBasePlus),
+        (&args.sam2_large_checkpoint, Sam2Variant::HieraLarge),
+    ] {
+        if let Some(checkpoint) = checkpoint {
+            models.push((
+                sam2_revision(checkpoint, variant)?,
+                checkpoint.clone(),
+                BaseModelRuntime::Sam2(variant),
+            ));
+        }
+    }
+    if let Some(checkpoint) = args.sam1_checkpoint.as_ref() {
+        models.push((
+            sam1_vit_b_revision(checkpoint)?,
+            checkpoint.clone(),
+            BaseModelRuntime::Sam1VitB,
+        ));
+    }
     let cellpose = args
         .cellpose_job_executable
         .clone()
@@ -1007,14 +1162,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.job_local_gpu_capacity
             .unwrap_or(args.job_gpus_per_node),
         sam_checkpoint,
+        args.sam2_small_checkpoint.clone(),
+        args.sam2_base_plus_checkpoint.clone(),
+        args.sam2_large_checkpoint.clone(),
+        args.sam1_checkpoint.clone(),
         cellpose,
         stardist,
+        args.registration_job_executable.clone(),
         slurm,
         output_roots,
     )?;
+    let model_catalog = ModelCatalog::new(models, jobs.model_registry_root());
     let mut output_publications = jobs.subscribe_publications();
     let pixel_cache_capacity = (maximum_memory / 4).min(512 * 1024 * 1024);
     let pixels = DatasetPixels::new(maximum_memory, pixel_cache_capacity);
+    let state_root = args.state_dir.or_else(default_state_dir);
+    let sam_masks = match &state_root {
+        Some(root) => SamMaskStore::open(root.join("sam-work-areas"))?,
+        None => SamMaskStore::default(),
+    };
+    let annotation_snapshots = match &state_root {
+        Some(root) => AnnotationSnapshotStore::open(root.join("annotation-snapshots"))?,
+        None => AnnotationSnapshotStore::default(),
+    };
     let state = AppState {
         datasets: Arc::new(RwLock::new(datasets)),
         overlays: Arc::new(RwLock::new(overlays)),
@@ -1024,11 +1194,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         next_session_id: Arc::new(AtomicU64::new(1)),
         sessions: SessionStore::with_pixels(pixels),
         annotations: AnnotationStore::default(),
-        features: FeatureStore::with_state_root(args.state_dir.or_else(default_state_dir)),
+        features: FeatureStore::with_state_root(state_root),
         jobs,
         auth,
+        model_catalog,
         sam: args.sam_checkpoint.map(SamWorker::start),
-        sam_masks: SamMaskStore::default(),
+        sam_masks,
+        annotation_snapshots,
     };
     let evicting_sessions = state.sessions.clone();
     state
@@ -1142,6 +1314,20 @@ fn app_router(
         .route("/v1/auth/guest", post(auth_guest_login))
         .route("/v1/auth/logout", post(auth_logout))
         .route("/v1/auth/policy", get(auth_policy))
+        .route("/v1/models", get(list_models))
+        .route("/v1/model-aliases", post(set_model_alias))
+        .route(
+            "/v1/models/{model_id}/revisions/{revision_id}/archive",
+            post(set_model_archived),
+        )
+        .route(
+            "/v1/models/{model_id}/revisions/{revision_id}/artifacts/{role}",
+            get(get_model_preview_artifact),
+        )
+        .route(
+            "/v1/annotation-snapshots/{id}",
+            get(get_annotation_snapshot),
+        )
         .route("/v1/frame", post(render_frame))
         .route("/v1/frames", get(frame_socket))
         .route("/v1/datasets", get(list_datasets))
@@ -1174,6 +1360,28 @@ fn app_router(
             get(dataset_xy_tile),
         )
         .route("/v1/datasets/{dataset}/features", get(dataset_features))
+        .route(
+            "/v1/datasets/{dataset}/annotation-snapshots",
+            get(list_annotation_snapshots).post(create_annotation_snapshot),
+        )
+        .route(
+            "/v1/datasets/{dataset}/sam/work-areas",
+            get(list_sam_work_areas).post(create_sam_work_area),
+        )
+        .route(
+            "/v1/datasets/{dataset}/sam/work-areas/{id}",
+            get(get_sam_work_area)
+                .patch(update_sam_work_area)
+                .delete(delete_sam_work_area),
+        )
+        .route(
+            "/v1/datasets/{dataset}/sam/work-areas/{id}/preview",
+            get(get_sam_work_area_preview),
+        )
+        .route(
+            "/v1/datasets/{dataset}/sam/work-areas/{id}/prompts",
+            delete(clear_sam_work_area),
+        )
         .route("/v1/datasets/{dataset}/sam/preview", post(sam_preview))
         .route(
             "/v1/datasets/{dataset}/sam/mask-sessions",
@@ -2445,10 +2653,7 @@ async fn auth_gate(
     if !operation.access.permits(principal.readonly) {
         return (
             StatusCode::FORBIDDEN,
-            format!(
-                "read-only account: {} is not permitted",
-                operation.name
-            ),
+            format!("read-only account: {} is not permitted", operation.name),
         )
             .into_response();
     }
@@ -2461,7 +2666,9 @@ async fn auth_gate(
             return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
         }
     }
-    request.extensions_mut().insert(Identity(principal.username));
+    request
+        .extensions_mut()
+        .insert(Identity(principal.username));
     next.run(request).await
 }
 
@@ -2488,6 +2695,232 @@ async fn auth_policy(
             })
             .collect(),
     ))
+}
+
+/// `GET /v1/models`: immutable model revisions available to this server.
+async fn list_models(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<SegmentationModelRevision>>, ApiError> {
+    state
+        .model_catalog
+        .list()
+        .map(Json)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
+}
+
+async fn set_model_alias(
+    State(state): State<AppState>,
+    Json(request): Json<ModelAliasRequest>,
+) -> Result<Json<Vec<SegmentationModelRevision>>, ApiError> {
+    state
+        .model_catalog
+        .set_alias(&request.alias, &request.revision_id)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    state
+        .model_catalog
+        .list()
+        .map(Json)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
+}
+
+async fn set_model_archived(
+    State(state): State<AppState>,
+    AxumPath((model_id, revision_id)): AxumPath<(String, String)>,
+    Json(request): Json<ModelArchiveRequest>,
+) -> Result<Json<Vec<SegmentationModelRevision>>, ApiError> {
+    state
+        .model_catalog
+        .set_archived(&model_id, &revision_id, request.archived)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    state
+        .model_catalog
+        .list()
+        .map(Json)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
+}
+
+async fn get_model_preview_artifact(
+    State(state): State<AppState>,
+    AxumPath((model_id, revision_id, role)): AxumPath<(String, String, String)>,
+) -> Result<Response, ApiError> {
+    if !matches!(
+        role.as_str(),
+        "evaluationTargetPreview" | "evaluationParentPreview" | "evaluationCandidatePreview"
+    ) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "model preview artifact not found".into(),
+        ));
+    }
+    let (media_type, bytes) = state
+        .model_catalog
+        .artifact(&model_id, &revision_id, &role)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                "model preview artifact not found".into(),
+            )
+        })?;
+    let content_type = HeaderValue::from_str(&media_type).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "invalid artifact media type".into(),
+        )
+    })?;
+    Ok(([(header::CONTENT_TYPE, content_type)], bytes).into_response())
+}
+
+async fn get_annotation_snapshot(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<AnnotationSnapshot>, ApiError> {
+    state
+        .annotation_snapshots
+        .get(&id)
+        .map(Json)
+        .map_err(|message| (StatusCode::NOT_FOUND, message))
+}
+
+async fn list_annotation_snapshots(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(dataset): AxumPath<String>,
+) -> Result<Json<Vec<AnnotationSnapshotSummary>>, ApiError> {
+    state.resolve_dataset(&dataset)?;
+    state
+        .annotation_snapshots
+        .list(&identity.0, &dataset)
+        .map(Json)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
+}
+
+async fn create_annotation_snapshot(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(dataset): AxumPath<String>,
+    Json(request): Json<AnnotationSnapshotCreate>,
+) -> Result<(StatusCode, Json<AnnotationSnapshot>), ApiError> {
+    let root = state.resolve_dataset(&dataset)?;
+    let dataset_revision_id = zarr_metadata_revision(&root)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let areas = state
+        .sam_masks
+        .list_work_areas(&identity.0, &dataset)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let session = state
+        .sessions
+        .session_for(&dataset, &root)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let snapshots = state.annotation_snapshots.clone();
+    let masks = state.sam_masks.clone();
+    let actor = identity.0.clone();
+    let snapshot_dataset = dataset.clone();
+    let snapshot = tokio::task::spawn_blocking(move || {
+        let mut session = session;
+        snapshots.create(
+            &actor,
+            &snapshot_dataset,
+            dataset_revision_id,
+            request,
+            &areas,
+            &masks,
+            |area, mask| snapshot_image_digest(&mut session, area, mask),
+        )
+    })
+    .await
+    .map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("annotation snapshot creation stopped: {error}"),
+        )
+    })?
+    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    state
+        .auth
+        .audit(
+            &identity.0,
+            "annotation_snapshot.create",
+            &format!("{dataset}/{}", snapshot.snapshot_id),
+        )
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    Ok((StatusCode::CREATED, Json(snapshot)))
+}
+
+fn snapshot_image_digest(
+    session: &mut LocalSession,
+    area: &SamWorkArea,
+    mask: &SamRleMask,
+) -> Result<String, String> {
+    apply_sam_image_recipe(session, &area.image_recipe)?;
+    let crop = portable_plane_crop_rgba(
+        session,
+        area.plane.axes().2,
+        area.z,
+        [
+            mask.origin_xy[0],
+            mask.origin_xy[1],
+            mask.origin_xy[0] + mask.extent_xy[0],
+            mask.origin_xy[1] + mask.extent_xy[1],
+        ],
+        1024,
+    )?;
+    let rgb = rgba_over_black_rgb(&crop.rgba);
+    let mut digest = Sha256::new();
+    digest.update(b"rozt.training-rgb-crop/v1\0");
+    digest.update(crop.width.to_le_bytes());
+    digest.update(crop.height.to_le_bytes());
+    digest.update(crop.z.to_le_bytes());
+    for value in crop.origin_xy.into_iter().chain(crop.extent_xy) {
+        digest.update(value.to_bits().to_le_bytes());
+    }
+    digest.update(rgb);
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn zarr_metadata_revision(root: &Path) -> Result<String, String> {
+    fn collect(root: &Path, directory: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
+        for entry in std::fs::read_dir(directory).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let path = entry.path();
+            let relative = path.strip_prefix(root).map_err(|error| error.to_string())?;
+            if entry
+                .file_type()
+                .map_err(|error| error.to_string())?
+                .is_dir()
+            {
+                if relative.components().next().is_some_and(|part| {
+                    matches!(part.as_os_str().to_str(), Some("labels" | "tables"))
+                }) {
+                    continue;
+                }
+                collect(root, &path, files)?;
+            } else if matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("zarr.json" | ".zarray" | ".zattrs" | ".zgroup")
+            ) {
+                files.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    collect(root, root, &mut files)?;
+    files.sort();
+    if files.is_empty() {
+        return Err("dataset contains no Zarr metadata to identify".into());
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"rozt.zarr-metadata-revision/v1\0");
+    for path in files {
+        let relative = path.strip_prefix(root).map_err(|error| error.to_string())?;
+        let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+        digest.update((relative.as_os_str().len() as u64).to_le_bytes());
+        digest.update(relative.as_os_str().as_encoded_bytes());
+        digest.update((bytes.len() as u64).to_le_bytes());
+        digest.update(bytes);
+    }
+    Ok(format!("zarr-metadata-sha256:{:x}", digest.finalize()))
 }
 
 /// `POST /v1/auth/guest`: sign in as the passwordless guest, when the server enables it.
@@ -2647,13 +3080,101 @@ async fn serve_job_notifications(mut socket: WebSocket, jobs: JobStore) {
 async fn submit_job(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
-    Json(request): Json<JobSubmission>,
+    Json(mut request): Json<JobSubmission>,
 ) -> Result<(StatusCode, Json<JobSummary>), ApiError> {
+    if matches!(
+        request.definition_id.as_str(),
+        "model.train-sam-decoder" | "model.train-sam2-decoder"
+    ) {
+        let mut payload: TrainSamDecoderJobPayload = serde_json::from_value(request.payload)
+            .map_err(|error| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid training payload: {error}"),
+                )
+            })?;
+        let snapshot = state
+            .annotation_snapshots
+            .get(&payload.snapshot_id)
+            .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        if snapshot.dataset != request.input_dataset {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "training snapshot belongs to another input dataset".into(),
+            ));
+        }
+        let parent = state
+            .model_catalog
+            .get(&payload.base_model_revision_id)
+            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "training parent model revision is not installed".into(),
+                )
+            })?;
+        if !parent
+            .training_scopes
+            .contains(&ModelTrainingScope::MaskDecoder)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "selected parent model cannot train its mask decoder".into(),
+            ));
+        }
+        payload.base_model_family = Some(parent.family.clone());
+        payload.base_runtime_id = Some(parent.runtime_id.clone());
+        payload.snapshot = Some(snapshot);
+        request.payload = serde_json::to_value(payload).map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("serialize training payload: {error}"),
+            )
+        })?;
+    }
     let root = state.resolve_dataset(&request.input_dataset)?;
+    let additional_roots = if request.definition_id == "dataset.register-merge" {
+        if !matches!(request.output, JobOutputTarget::SeparateDataset { .. }) {
+            return Err((StatusCode::BAD_REQUEST, "register-and-merge requires a separate output dataset".into()));
+        }
+        let mut payload: newvolim_protocol::RegisterMergeJobPayload =
+            serde_json::from_value(request.payload.clone()).map_err(|error| {
+                (StatusCode::BAD_REQUEST, format!("invalid registration payload: {error}"))
+            })?;
+        let roots = payload.moving_datasets.iter()
+            .map(|dataset| state.resolve_dataset(dataset))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut datasets = vec![(request.input_dataset.clone(), root.clone())];
+        datasets.extend(payload.moving_datasets.iter().cloned().zip(roots.iter().cloned()));
+        let mut indices = Vec::with_capacity(datasets.len());
+        for (name, dataset_root) in datasets {
+            let layers = state.sessions.session_for(&name, &dataset_root)
+                .map_err(|message| (StatusCode::BAD_REQUEST, message))?.layer_channels();
+            let matches = layers.first().into_iter().flat_map(|layer| &layer.channels)
+                .filter(|channel| channel.label.as_deref() == Some(payload.registration_channel.as_str()))
+                .map(|channel| channel.source_index).collect::<Vec<_>>();
+            match matches.as_slice() {
+                [index] => indices.push(*index),
+                [] => return Err((StatusCode::BAD_REQUEST, format!(
+                    "dataset {name:?} has no channel named {:?}", payload.registration_channel))),
+                _ => return Err((StatusCode::BAD_REQUEST, format!(
+                    "dataset {name:?} has more than one channel named {:?}", payload.registration_channel))),
+            }
+        }
+        if indices.windows(2).any(|pair| pair[0] != pair[1]) {
+            return Err((StatusCode::BAD_REQUEST, format!(
+                "channel {:?} exists in every dataset but has different source positions; this registration engine currently requires a consistent channel order",
+                payload.registration_channel)));
+        }
+        payload.resolved_channel_indices = Some(indices);
+        request.payload = serde_json::to_value(payload).map_err(|error| (
+            StatusCode::INTERNAL_SERVER_ERROR, format!("serialize registration payload: {error}")))?;
+        roots
+    } else { Vec::new() };
     let actor = identity.0;
     let job = state
         .jobs
-        .submit(request, root, actor.clone(), None)
+        .submit(request, root, additional_roots, actor.clone(), None)
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     state
         .auth
@@ -2927,9 +3448,14 @@ async fn retry_job(
         .retry_request(&id)
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     let root = state.resolve_dataset(&request.input_dataset)?;
+    let additional_roots = if request.definition_id == "dataset.register-merge" {
+        let payload: newvolim_protocol::RegisterMergeJobPayload = serde_json::from_value(request.payload.clone())
+            .map_err(|error| (StatusCode::BAD_REQUEST, format!("invalid registration payload: {error}")))?;
+        payload.moving_datasets.iter().map(|dataset| state.resolve_dataset(dataset)).collect::<Result<Vec<_>, _>>()?
+    } else { Vec::new() };
     let job = state
         .jobs
-        .submit(request, root, identity.0, Some(id))
+        .submit(request, root, additional_roots, identity.0, Some(id))
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     state
         .auth
@@ -2969,6 +3495,140 @@ async fn list_datasets(State(state): State<AppState>) -> Result<Json<DatasetList
 /// Deterministic phase-1 predictor. It exercises the complete prompt transport and stale-revision
 /// handling without coupling the editor to a model runtime. The real SAM worker implements this
 /// same contract and replaces this predictor when a checkpoint is configured.
+async fn list_sam_work_areas(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(dataset): AxumPath<String>,
+) -> Result<Json<Vec<SamWorkArea>>, ApiError> {
+    state.resolve_dataset(&dataset)?;
+    state
+        .sam_masks
+        .list_work_areas(&identity.0, &dataset)
+        .map(Json)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
+}
+
+async fn create_sam_work_area(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(dataset): AxumPath<String>,
+    Json(request): Json<SamWorkAreaCreate>,
+) -> Result<(StatusCode, Json<SamWorkArea>), ApiError> {
+    let root = state.resolve_dataset(&dataset)?;
+    let session = state
+        .sessions
+        .session_for(&dataset, &root)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let shape = session.summary().voxel_shape_xyz.ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "dataset has no spatial shape".into(),
+        )
+    })?;
+    let (h_axis, v_axis, cut_axis) = request.plane.axes();
+    if u64::from(request.bounds[2]) > shape[h_axis]
+        || u64::from(request.bounds[3]) > shape[v_axis]
+        || u64::from(request.z) >= shape[cut_axis]
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "SAM work area lies outside the dataset".into(),
+        ));
+    }
+    state
+        .sam_masks
+        .create_work_area(identity.0, dataset, request)
+        .map(|area| (StatusCode::CREATED, Json(area)))
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+}
+
+async fn get_sam_work_area(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath((dataset, id)): AxumPath<(String, String)>,
+) -> Result<Json<SamWorkArea>, ApiError> {
+    state.resolve_dataset(&dataset)?;
+    state
+        .sam_masks
+        .work_area(&identity.0, &dataset, &id)
+        .map(Json)
+        .map_err(|message| (StatusCode::NOT_FOUND, message))
+}
+
+async fn update_sam_work_area(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath((dataset, id)): AxumPath<(String, String)>,
+    Json(request): Json<SamWorkAreaUpdate>,
+) -> Result<Json<SamWorkArea>, ApiError> {
+    state.resolve_dataset(&dataset)?;
+    state
+        .sam_masks
+        .update_work_area(&identity.0, &dataset, &id, request)
+        .map(Json)
+        .map_err(|message| {
+            let status = if message.contains("revision changed") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, message)
+        })
+}
+
+async fn delete_sam_work_area(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath((dataset, id)): AxumPath<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    state.resolve_dataset(&dataset)?;
+    state
+        .sam_masks
+        .delete_work_area(&identity.0, &dataset, &id)
+        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+    state
+        .auth
+        .audit(
+            &identity.0,
+            "sam.work_area_delete",
+            &format!("{dataset}/{id}"),
+        )
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_sam_work_area_preview(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath((dataset, id)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    state.resolve_dataset(&dataset)?;
+    let bytes = state
+        .sam_masks
+        .preview(&identity.0, &dataset, &id)
+        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+    Ok((
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(SAM_PREVIEW_BINARY_CONTENT_TYPE),
+        )],
+        bytes,
+    ))
+}
+
+async fn clear_sam_work_area(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath((dataset, id)): AxumPath<(String, String)>,
+) -> Result<Json<SamWorkArea>, ApiError> {
+    state.resolve_dataset(&dataset)?;
+    state
+        .sam_masks
+        .clear_work_area(&identity.0, &dataset, &id)
+        .map(Json)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+}
+
 async fn create_sam_mask_session(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
@@ -3058,7 +3718,99 @@ async fn compute_sam_preview(
     dataset: &str,
     request: SamPreviewRequest,
 ) -> Result<SamPreviewResponse, ApiError> {
+    let selected_model = match request.model_revision_id.as_deref() {
+        Some(revision) => match state
+            .model_catalog
+            .get(revision)
+            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?
+        {
+            Some(model) => Some(model),
+            None => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "selected segmentation model revision is not installed".into(),
+                ));
+            }
+        },
+        None if !state
+            .model_catalog
+            .list()
+            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?
+            .is_empty() =>
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "a segmentation model revision must be selected".into(),
+            ));
+        }
+        None => None,
+    };
+    if let Some(model) = &selected_model {
+        let supports = |capability| model.prompts.contains(&capability);
+        if request.prompts.points.iter().any(|point| point.positive)
+            && !supports(SegmentationPromptCapability::PositivePoints)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "selected model does not accept positive points".into(),
+            ));
+        }
+        if request.prompts.points.iter().any(|point| !point.positive)
+            && !supports(SegmentationPromptCapability::NegativePoints)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "selected model does not accept negative points".into(),
+            ));
+        }
+        if !request.prompts.boxes.is_empty() && !supports(SegmentationPromptCapability::Boxes) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "selected model does not accept box prompts".into(),
+            ));
+        }
+        if request.prompts.mask_session.is_some()
+            && !supports(SegmentationPromptCapability::DenseMask)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "selected model does not accept drawn mask prompts".into(),
+            ));
+        }
+    }
     let root = state.resolve_dataset(&dataset)?;
+    let work_area = request
+        .work_area_id
+        .as_deref()
+        .map(|id| state.sam_masks.work_area(owner, dataset, id))
+        .transpose()
+        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+    if let Some(area) = &work_area {
+        if area.plane != request.plane {
+            return Err((
+                StatusCode::CONFLICT,
+                "SAM work-area plane changed before preview".into(),
+            ));
+        }
+        if area.model_revision_id != request.model_revision_id {
+            return Err((
+                StatusCode::CONFLICT,
+                "selected model revision differs from the SAM work area".into(),
+            ));
+        }
+        if area.prompts.revision != request.prompts.revision
+            || area.prompts.z != request.prompts.z
+            || area.prompts.points != request.prompts.points
+            || area.prompts.boxes != request.prompts.boxes
+            || area.prompts.mask_session != request.prompts.mask_session
+            || area.image_recipe.revision != request.image_recipe_revision
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "SAM work area changed before preview".into(),
+            ));
+        }
+    }
     let mask_bounds = request
         .prompts
         .mask_session
@@ -3071,35 +3823,58 @@ async fn compute_sam_preview(
         .transpose()
         .map_err(|message| (StatusCode::CONFLICT, message))?
         .flatten();
-    let prompt_bounds =
-        merge_bounds(sam_prompt_bounds(&request), mask_bounds).ok_or_else(|| {
+    if !sam_prompts_have_seed(&request.prompts) && mask_bounds.is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "add a positive point, box, or mask stroke before preview".into(),
+        ));
+    }
+    let prompt_bounds = work_area
+        .as_ref()
+        .map(|area| area.bounds.map(f64::from))
+        .or_else(|| merge_bounds(sam_prompt_bounds(&request), mask_bounds))
+        .ok_or_else(|| {
             (
                 StatusCode::BAD_REQUEST,
                 "add a positive point, box, or mask stroke before preview".into(),
             )
         })?;
-    if let Some(worker) = state.sam.clone() {
+    let selected_worker = request
+        .model_revision_id
+        .as_deref()
+        .map(|revision| state.model_catalog.worker(revision))
+        .transpose()
+        .map_err(|message| (StatusCode::SERVICE_UNAVAILABLE, message))?
+        .flatten();
+    let response = if let Some(worker) = selected_worker {
         let session = state
             .sessions
             .session_for(&dataset, &root)
             .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
         let z = request.prompts.z;
+        let cut_axis = request.plane.axes().2;
         let recipe_revision = request.image_recipe_revision;
         let image_dataset = dataset.to_owned();
+        let explicit_area = work_area.is_some();
+        let image_recipe = work_area.as_ref().map(|area| area.image_recipe.clone());
         let image = tokio::task::spawn_blocking(move || {
             const CONTEXT: f64 = 128.0;
-            let bounds = [
-                prompt_bounds[0] - CONTEXT,
-                prompt_bounds[1] - CONTEXT,
-                prompt_bounds[2] + CONTEXT,
-                prompt_bounds[3] + CONTEXT,
-            ];
-            let crop = portable_xy_crop_rgba(&session, z, bounds, 1024)?;
-            let rgb = crop
-                .rgba
-                .chunks_exact(4)
-                .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
-                .collect();
+            let bounds = if explicit_area {
+                prompt_bounds
+            } else {
+                [
+                    prompt_bounds[0] - CONTEXT,
+                    prompt_bounds[1] - CONTEXT,
+                    prompt_bounds[2] + CONTEXT,
+                    prompt_bounds[3] + CONTEXT,
+                ]
+            };
+            let mut session = session;
+            if let Some(recipe) = &image_recipe {
+                apply_sam_image_recipe(&mut session, recipe)?;
+            }
+            let crop = portable_plane_crop_rgba(&session, cut_axis, z, bounds, 1024)?;
+            let rgb = rgba_over_black_rgb(&crop.rgba);
             Ok::<_, String>(SamImage {
                 key: format!(
                     "{image_dataset}:z={}:level={}:crop={:?}:{:?}:recipe={recipe_revision}",
@@ -3120,49 +3895,139 @@ async fn compute_sam_preview(
             )
         })?
         .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
-        let mask_input = request
-            .prompts
-            .mask_session
-            .as_ref()
-            .map(|reference| {
-                state.sam_masks.logits(
-                    owner,
-                    dataset,
-                    reference,
-                    request.prompts.z,
-                    image.crop_origin,
-                    image.crop_extent,
-                )
-            })
-            .transpose()
-            .map_err(|message| (StatusCode::CONFLICT, message))?;
-        return worker
+        // Every durable work area owns a mask session, including a newly created area with no
+        // painted tiles. SAM's "no mask prompt" embedding is not equivalent to supplying a
+        // 256x256 plane of zero logits, so only materialize mask input when the sparse mask has
+        // actual foreground or background pixels.
+        let mask_input = if mask_bounds.is_some() {
+            request
+                .prompts
+                .mask_session
+                .as_ref()
+                .map(|reference| {
+                    state.sam_masks.logits(
+                        owner,
+                        dataset,
+                        reference,
+                        request.prompts.z,
+                        image.crop_origin,
+                        image.crop_extent,
+                    )
+                })
+                .transpose()
+                .map_err(|message| (StatusCode::CONFLICT, message))?
+        } else {
+            None
+        };
+        worker
             .preview(image, request.prompts, mask_input, recipe_revision)
             .await
-            .map_err(|message| (StatusCode::SERVICE_UNAVAILABLE, message));
+            .map_err(|message| (StatusCode::SERVICE_UNAVAILABLE, message))?
+    } else {
+        let candidates = [0.84_f32, 0.91, 0.87]
+            .into_iter()
+            .enumerate()
+            .map(|(candidate, score)| SamMaskCandidate {
+                candidate: candidate as u32,
+                score,
+                mask: None,
+                boundary: ellipse_boundary(prompt_bounds, [0.86, 1.0, 1.14][candidate]),
+            })
+            .collect();
+        SamPreviewResponse {
+            prompt_revision: request.prompts.revision,
+            image_recipe_revision: request.image_recipe_revision,
+            candidates,
+            selected_candidate: 1,
+            predictor: "deterministic-development".into(),
+        }
+    };
+    if let Some(id) = request.work_area_id.as_deref() {
+        state
+            .sam_masks
+            .record_preview(
+                owner,
+                dataset,
+                id,
+                request.model_revision_id.clone(),
+                &response,
+            )
+            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
     }
-    let bounds = Some(prompt_bounds);
-    let candidates = bounds
-        .map(|bounds| {
-            [0.84_f32, 0.91, 0.87]
-                .into_iter()
-                .enumerate()
-                .map(|(candidate, score)| SamMaskCandidate {
-                    candidate: candidate as u32,
-                    score,
-                    mask: None,
-                    boundary: ellipse_boundary(bounds, [0.86, 1.0, 1.14][candidate]),
-                })
-                .collect()
+    Ok(response)
+}
+
+fn apply_sam_image_recipe(
+    session: &mut LocalSession,
+    recipe: &SamWorkAreaImageRecipe,
+) -> Result<(), String> {
+    // Empty recipes predate durable work areas and retain the session snapshot for compatibility.
+    if recipe.channels.is_empty() {
+        return Ok(());
+    }
+    let layers = session.layer_channels();
+    let visible_layers = layers
+        .iter()
+        .filter(|layer| {
+            recipe
+                .channels
+                .iter()
+                .any(|channel| channel.layer_id == layer.layer_id && channel.enabled)
         })
-        .unwrap_or_default();
-    Ok(SamPreviewResponse {
-        prompt_revision: request.prompts.revision,
-        image_recipe_revision: request.image_recipe_revision,
-        candidates,
-        selected_candidate: 1,
-        predictor: "deterministic-development".into(),
-    })
+        .count();
+    if visible_layers != 1 {
+        return Err(format!(
+            "SAM image recipes require exactly one visible image layer; found {visible_layers}"
+        ));
+    }
+    for layer in layers {
+        let configured = recipe
+            .channels
+            .iter()
+            .filter(|channel| channel.layer_id == layer.layer_id)
+            .collect::<Vec<_>>();
+        let visible = configured.iter().any(|channel| channel.enabled);
+        session
+            .set_layer_visible(newvolim_scene::LayerId(layer.layer_id), visible)
+            .map_err(|error| error.to_string())?;
+        if !visible {
+            continue;
+        }
+        // Enable desired channels before disabling others so changing the sole enabled channel
+        // never transiently violates LocalSession's nonempty-channel invariant.
+        for enabled in [true, false] {
+            for channel in configured
+                .iter()
+                .filter(|channel| channel.enabled == enabled)
+            {
+                let index = layer
+                    .channels
+                    .iter()
+                    .position(|candidate| candidate.source_index == channel.source_index)
+                    .ok_or_else(|| {
+                        format!(
+                            "SAM image recipe channel {} is absent from layer {}",
+                            channel.source_index, layer.layer_id
+                        )
+                    })?;
+                session
+                    .set_channel_state(
+                        newvolim_scene::LayerId(layer.layer_id),
+                        index,
+                        ChannelStateInput {
+                            enabled: channel.enabled,
+                            color_srgb: channel.color_srgb,
+                            window_start: channel.window[0],
+                            window_end: channel.window[1],
+                            opacity: channel.opacity,
+                        }
+                        .into_state()?,
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn sam_start_propagation(
@@ -3178,6 +4043,12 @@ async fn sam_start_propagation(
         )
     })?;
     let root = state.resolve_dataset(&dataset)?;
+    if !sam_prompts_have_seed(&request.prompts) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "add a positive point, box, or mask stroke before propagation".into(),
+        ));
+    }
     let bounds = sam_prompt_bounds_for(&request.prompts).ok_or_else(|| {
         (
             StatusCode::BAD_REQUEST,
@@ -3225,11 +4096,7 @@ async fn sam_start_propagation(
         let mut images = Vec::with_capacity((z_end - z_start + 1) as usize);
         for z in z_start..=z_end {
             let crop = portable_xy_crop_rgba(&session, z, crop_bounds, 1024)?;
-            let rgb = crop
-                .rgba
-                .chunks_exact(4)
-                .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
-                .collect();
+            let rgb = rgba_over_black_rgb(&crop.rgba);
             images.push(SamImage {
                 key: format!(
                     "{image_dataset}:z={}:level={}:crop={:?}:{:?}:recipe={image_revision}",
@@ -3400,6 +4267,7 @@ async fn sam_commit_propagation(
             blockflow::label_publish::ObjectTableMeasurement {
                 spacing_xyz: [spacing_zyx[2], spacing_zyx[1], spacing_zyx[0]],
                 selected_score: 1.0,
+                class_id: 0,
             },
             Some(&provenance),
         )
@@ -3486,12 +4354,274 @@ fn sam_propagation_error(message: String) -> ApiError {
     (status, message)
 }
 
+fn apply_sam_corrections(
+    mask: &SamRleMask,
+    corrections: &[SamMaskStroke],
+) -> Result<SamRleMask, String> {
+    if corrections.is_empty() {
+        return Ok(mask.clone());
+    }
+    let pixels = (mask.width as usize)
+        .checked_mul(mask.height as usize)
+        .ok_or_else(|| "SAM mask dimensions overflow".to_owned())?;
+    let mut base = Vec::with_capacity(pixels);
+    let mut foreground = false;
+    for run in &mask.runs {
+        let end = base
+            .len()
+            .checked_add(*run as usize)
+            .filter(|end| *end <= pixels)
+            .ok_or_else(|| "SAM mask RLE exceeds its dimensions".to_owned())?;
+        base.resize(end, foreground);
+        foreground = !foreground;
+    }
+    if base.len() != pixels {
+        return Err("SAM mask RLE is shorter than its dimensions".into());
+    }
+    let strokes = corrections
+        .iter()
+        .map(|stroke| {
+            let shape = match stroke.shape {
+                SamMaskShape::Brush => MaskRasterShape::Brush(stroke.radius_level_zero as f32),
+                SamMaskShape::Polygon => MaskRasterShape::Polygon,
+            };
+            let value = match stroke.mode {
+                SamMaskMode::Add => Some(true),
+                SamMaskMode::Subtract => Some(false),
+                SamMaskMode::Erase => None,
+            };
+            let points = stroke
+                .points
+                .iter()
+                .map(|point| {
+                    [
+                        (point[0] - mask.origin_xy[0]) as f32,
+                        (point[1] - mask.origin_xy[1]) as f32,
+                    ]
+                })
+                .collect::<Vec<_>>();
+            (shape, value, points)
+        })
+        .collect::<Vec<_>>();
+    let corrected = apply_binary_mask_strokes(
+        &base,
+        [mask.width as usize, mask.height as usize],
+        [
+            mask.extent_xy[0].ceil().max(1.0) as usize,
+            mask.extent_xy[1].ceil().max(1.0) as usize,
+        ],
+        &strokes,
+    )?;
+    let mut runs = Vec::new();
+    let mut current = false;
+    let mut length = 0_u32;
+    for value in corrected {
+        if value == current {
+            length = length
+                .checked_add(1)
+                .ok_or_else(|| "corrected SAM mask is too large".to_owned())?;
+        } else {
+            runs.push(length);
+            current = value;
+            length = 1;
+        }
+    }
+    runs.push(length);
+    Ok(SamRleMask {
+        runs,
+        ..mask.clone()
+    })
+}
+
+fn decode_sam_rle(mask: &SamRleMask) -> Result<Vec<bool>, String> {
+    let pixels = (mask.width as usize)
+        .checked_mul(mask.height as usize)
+        .ok_or_else(|| "SAM mask dimensions overflow".to_owned())?;
+    let mut decoded = Vec::with_capacity(pixels);
+    let mut foreground = false;
+    for run in &mask.runs {
+        let end = decoded
+            .len()
+            .checked_add(*run as usize)
+            .filter(|end| *end <= pixels)
+            .ok_or_else(|| "SAM mask RLE exceeds its dimensions".to_owned())?;
+        decoded.resize(end, foreground);
+        foreground = !foreground;
+    }
+    if decoded.len() != pixels {
+        return Err("SAM mask RLE is shorter than its dimensions".into());
+    }
+    Ok(decoded)
+}
+
+struct OwnedSamXySlice {
+    z: usize,
+    width: usize,
+    height: usize,
+    origin_xy: [f64; 2],
+    extent_xy: [f64; 2],
+    runs: Vec<u32>,
+}
+
+fn encode_binary_runs(values: impl IntoIterator<Item = bool>) -> Result<Vec<u32>, String> {
+    let mut runs = Vec::new();
+    let mut current = false;
+    let mut length = 0_u32;
+    for value in values {
+        if value == current {
+            length = length.checked_add(1).ok_or("SAM mask run is too large")?;
+        } else {
+            runs.push(length);
+            current = value;
+            length = 1;
+        }
+    }
+    runs.push(length);
+    Ok(runs)
+}
+
+/// Convert a mask drawn on XZ or YZ into ordinary one-voxel-thick XY masks, one per Z plane.
+/// This lets the existing atomic sparse-volume publisher retain the exact side-plane geometry.
+fn sam_side_mask_as_xy_slices(
+    mask: &SamRleMask,
+    plane: SamPlane,
+    cut_index: usize,
+) -> Result<Vec<OwnedSamXySlice>, String> {
+    if !matches!(plane, SamPlane::Xz | SamPlane::Yz) {
+        return Err("side-mask conversion requires XZ or YZ".into());
+    }
+    let decoded = decode_sam_rle(mask)?;
+    let width = mask.width as usize;
+    let z0 = mask.origin_xy[1].floor().max(0.0) as usize;
+    let z1 = (mask.origin_xy[1] + mask.extent_xy[1]).ceil().max(0.0) as usize;
+    let mut slices = Vec::new();
+    for z in z0..z1 {
+        let row = (((z as f64 + 0.5 - mask.origin_xy[1]) / mask.extent_xy[1])
+            * f64::from(mask.height))
+        .floor()
+        .clamp(0.0, f64::from(mask.height.saturating_sub(1))) as usize;
+        let values = decoded[row * width..(row + 1) * width].iter().copied();
+        let values = values.collect::<Vec<_>>();
+        if !values.iter().any(|value| *value) {
+            continue;
+        }
+        let (slice_width, slice_height, origin_xy, extent_xy) = match plane {
+            SamPlane::Xz => (
+                width,
+                1,
+                [mask.origin_xy[0], cut_index as f64],
+                [mask.extent_xy[0], 1.0],
+            ),
+            SamPlane::Yz => (
+                1,
+                width,
+                [cut_index as f64, mask.origin_xy[0]],
+                [1.0, mask.extent_xy[0]],
+            ),
+            SamPlane::Xy => unreachable!(),
+        };
+        slices.push(OwnedSamXySlice {
+            z,
+            width: slice_width,
+            height: slice_height,
+            origin_xy,
+            extent_xy,
+            runs: encode_binary_runs(values)?,
+        });
+    }
+    if slices.is_empty() {
+        return Err("side-plane SAM mask has no foreground voxels".into());
+    }
+    Ok(slices)
+}
+
+fn sam_mask_digest(mask: &SamRleMask) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"rozt.final-binary-mask/v1\0");
+    digest.update(mask.width.to_le_bytes());
+    digest.update(mask.height.to_le_bytes());
+    for value in mask.origin_xy.into_iter().chain(mask.extent_xy) {
+        digest.update(value.to_bits().to_le_bytes());
+    }
+    for run in &mask.runs {
+        digest.update(run.to_le_bytes());
+    }
+    format!("{:x}", digest.finalize())
+}
+
+fn sam_correction_counts(
+    proposal: &SamRleMask,
+    corrected: &SamRleMask,
+) -> Result<(u64, u64), String> {
+    if proposal.width != corrected.width
+        || proposal.height != corrected.height
+        || proposal.origin_xy != corrected.origin_xy
+        || proposal.extent_xy != corrected.extent_xy
+    {
+        return Err("corrected SAM mask changed its coordinate transform".into());
+    }
+    let proposal = decode_sam_rle(proposal)?;
+    let corrected = decode_sam_rle(corrected)?;
+    Ok(proposal.into_iter().zip(corrected).fold(
+        (0, 0),
+        |(added, removed), (before, after)| match (before, after) {
+            (false, true) => (added + 1, removed),
+            (true, false) => (added, removed + 1),
+            _ => (added, removed),
+        },
+    ))
+}
+
 async fn sam_accept(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
     Json(request): Json<SamAcceptRequest>,
 ) -> Result<Json<SamAcceptResponse>, ApiError> {
+    if let Some(class) = &request.annotation_class {
+        if class.class_id == 0 || class.name.trim().is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "an annotation type needs a nonzero ID and a name".into(),
+            ));
+        }
+        if request
+            .label_schema_revision_id
+            .as_deref()
+            .is_none_or(str::is_empty)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "a named annotation type requires a schema revision".into(),
+            ));
+        }
+    }
+    if let Some(work_area_id) = request.preview.work_area_id.as_deref() {
+        let area = state
+            .sam_masks
+            .work_area(&identity.0, &dataset, work_area_id)
+            .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+        let expected_class = area.active_class_id.and_then(|class_id| {
+            area.label_schema
+                .as_ref()?
+                .classes
+                .iter()
+                .find(|class| class.class_id == class_id)
+                .cloned()
+        });
+        let expected_schema = area
+            .label_schema
+            .as_ref()
+            .map(|schema| schema.revision_id.as_str());
+        if expected_class != request.annotation_class
+            || expected_schema != request.label_schema_revision_id.as_deref()
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "annotation type differs from the SAM work area".into(),
+            ));
+        }
+    }
     let label_id = match request.mode {
         SamAcceptMode::NewResult => 1,
         SamAcceptMode::Add | SamAcceptMode::Replace | SamAcceptMode::Subtract => {
@@ -3522,15 +4652,36 @@ async fn sam_accept(
             )
         })?;
     let candidate_score = candidate.score;
-    let mask = candidate.mask.ok_or_else(|| {
+    let proposal_mask = candidate.mask.ok_or_else(|| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
             "the configured SAM predictor did not return a publishable mask".into(),
         )
     })?;
+    let mask = apply_sam_corrections(&proposal_mask, &request.corrections)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    let (added_pixels, removed_pixels) = sam_correction_counts(&proposal_mask, &mask)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    let final_mask_sha256 = sam_mask_digest(&mask);
+    let accepted_mask = mask.clone();
+    let correction_revision = request.corrections.len() as u64;
+    let annotation_class_id = request
+        .annotation_class
+        .as_ref()
+        .map(|class| class.class_id)
+        .unwrap_or(0);
     let result_name = request.result_name.trim().to_owned();
+    let work_area_id = request.preview.work_area_id.clone();
     let mode = request.mode;
+    let plane = request.preview.plane;
     let z = request.preview.prompts.z as usize;
+    if plane != SamPlane::Xy && mode != SamAcceptMode::NewResult {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "editing an existing label from XZ or YZ is not available yet; save it as a new label layer"
+                .into(),
+        ));
+    }
     let operation = match mode {
         SamAcceptMode::NewResult => "newResult",
         SamAcceptMode::Add => "add",
@@ -3541,6 +4692,7 @@ async fn sam_accept(
         "schema": "rozt.sam.commit/v1",
         "actor": identity.0.clone(),
         "dataset": dataset.clone(),
+        "workAreaId": work_area_id,
         "operation": operation,
         "labelId": label_id,
         "z": z,
@@ -3548,6 +4700,13 @@ async fn sam_accept(
         "promptRevision": request.preview.prompts.revision,
         "imageRecipeRevision": request.preview.image_recipe_revision,
         "predictor": preview.predictor,
+        "modelRevisionId": request.preview.model_revision_id,
+        "annotationClass": request.annotation_class,
+        "labelSchemaRevisionId": request.label_schema_revision_id,
+        "correctionRevision": correction_revision,
+        "addedPixels": added_pixels,
+        "removedPixels": removed_pixels,
+        "finalMaskSha256": final_mask_sha256,
     });
     let published = tokio::task::spawn_blocking(move || {
         let pyramid = blockflow::ome_zarr::OmeVolumePyramid::open(&root, 0, 0)
@@ -3563,9 +4722,10 @@ async fn sam_accept(
         let measurement = blockflow::label_publish::ObjectTableMeasurement {
             spacing_xyz: [spacing_zyx[2], spacing_zyx[1], spacing_zyx[0]],
             selected_score: candidate_score,
+            class_id: annotation_class_id,
         };
-        match mode {
-            SamAcceptMode::NewResult => {
+        match (plane, mode) {
+            (SamPlane::Xy, SamAcceptMode::NewResult) => {
                 blockflow::label_publish::publish_sparse_plane_segmentation(
                     &pyramid,
                     &result_name,
@@ -3576,7 +4736,10 @@ async fn sam_accept(
                     Some(&provenance),
                 )
             }
-            SamAcceptMode::Add | SamAcceptMode::Replace | SamAcceptMode::Subtract => {
+            (
+                SamPlane::Xy,
+                SamAcceptMode::Add | SamAcceptMode::Replace | SamAcceptMode::Subtract,
+            ) => {
                 let edit_mode = match mode {
                     SamAcceptMode::Add => blockflow::label_publish::LabelEditMode::Add,
                     SamAcceptMode::Replace => blockflow::label_publish::LabelEditMode::Replace,
@@ -3594,6 +4757,36 @@ async fn sam_accept(
                     Some(&provenance),
                 )
             }
+            (SamPlane::Xz | SamPlane::Yz, SamAcceptMode::NewResult) => {
+                let owned = match sam_side_mask_as_xy_slices(&mask, plane, z) {
+                    Ok(owned) => owned,
+                    Err(message) => return Err(message),
+                };
+                let masks = owned
+                    .iter()
+                    .map(|slice| {
+                        (
+                            slice.z,
+                            blockflow::label_publish::SparseBinaryMask {
+                                width: slice.width,
+                                height: slice.height,
+                                origin_xy: slice.origin_xy,
+                                extent_xy: slice.extent_xy,
+                                runs: &slice.runs,
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                blockflow::label_publish::publish_sparse_volume_segmentation(
+                    &pyramid,
+                    &result_name,
+                    &masks,
+                    label_id,
+                    measurement,
+                    Some(&provenance),
+                )
+            }
+            _ => unreachable!("side-plane edits were rejected above"),
         }
         .map_err(|error| error.to_string())
     })
@@ -3609,6 +4802,31 @@ async fn sam_accept(
         .features
         .invalidate_discovery()
         .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    if let Some(work_area_id) = request.preview.work_area_id.as_deref() {
+        state
+            .sam_masks
+            .record_publication(
+                &identity.0,
+                &dataset,
+                work_area_id,
+                SamWorkAreaPublishedResult {
+                    result_name: published.name.clone(),
+                    label_id: published.label_id,
+                    foreground_voxels: published.foreground_voxels,
+                    model_revision_id: request.preview.model_revision_id.clone(),
+                    annotation_class: request.annotation_class.clone(),
+                    label_schema_revision_id: request.label_schema_revision_id.clone(),
+                    prompt_revision: request.preview.prompts.revision,
+                    correction_revision,
+                    added_pixels,
+                    removed_pixels,
+                    selected_score: Some(candidate_score),
+                    final_mask_sha256: final_mask_sha256.clone(),
+                },
+                &accepted_mask,
+            )
+            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    }
     state
         .auth
         .audit(
@@ -3626,6 +4844,12 @@ async fn sam_accept(
 
 fn sam_prompt_bounds(request: &SamPreviewRequest) -> Option<[f64; 4]> {
     sam_prompt_bounds_for(&request.prompts)
+}
+
+fn sam_prompts_have_seed(prompts: &SamPromptSet) -> bool {
+    prompts.points.iter().any(|point| point.positive)
+        || !prompts.boxes.is_empty()
+        || !prompts.mask_strokes.is_empty()
 }
 
 fn merge_bounds(left: Option<[f64; 4]>, right: Option<[f64; 4]>) -> Option<[f64; 4]> {
@@ -3743,17 +4967,32 @@ async fn list_plates(State(state): State<AppState>) -> Result<Json<Vec<PlateSumm
     let datasets = state
         .datasets
         .read()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "dataset registry lock failed".to_owned()))?
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "dataset registry lock failed".to_owned(),
+            )
+        })?
         .clone();
     let overlays = state
         .overlays
         .read()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "overlay registry lock failed".to_owned()))?
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "overlay registry lock failed".to_owned(),
+            )
+        })?
         .clone();
     let roots = state.registry_config.listing_roots.clone();
     tokio::task::spawn_blocking(move || Ok(Json(discover_plates(&roots, &datasets, &overlays))))
         .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "plate listing task failed".to_owned()))?
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "plate listing task failed".to_owned(),
+            )
+        })?
 }
 
 fn group_attributes(directory: &Path) -> Option<serde_json::Value> {
@@ -3765,7 +5004,10 @@ fn group_attributes(directory: &Path) -> Option<serde_json::Value> {
             continue;
         };
         return Some(if nested {
-            metadata.get("attributes").cloned().unwrap_or(serde_json::Value::Null)
+            metadata
+                .get("attributes")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null)
         } else {
             metadata
         });
@@ -3792,7 +5034,14 @@ fn discover_plates(
                 .as_ref()
                 .and_then(|a| a.pointer("/ome/plate").or_else(|| a.get("plate")).cloned());
             if let Some(plate) = plate {
-                plates.push(plate_summary(root, &directory, &plate, &dataset_of, datasets, overlays));
+                plates.push(plate_summary(
+                    root,
+                    &directory,
+                    &plate,
+                    &dataset_of,
+                    datasets,
+                    overlays,
+                ));
                 continue;
             }
             if declares_multiscales(&directory).unwrap_or(false)
@@ -3807,8 +5056,13 @@ fn discover_plates(
             let mut children: Vec<PathBuf> = entries
                 .filter_map(Result::ok)
                 .filter(|entry| {
-                    entry.file_type().is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
-                        && !entry.file_name().to_str().is_some_and(|n| n.starts_with('.'))
+                    entry
+                        .file_type()
+                        .is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
+                        && !entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|n| n.starts_with('.'))
                 })
                 .map(|entry| entry.path())
                 .collect();
@@ -3835,7 +5089,12 @@ fn plate_summary(
             .map(|items| {
                 items
                     .iter()
-                    .map(|item| item.get("name").and_then(serde_json::Value::as_str).unwrap_or("").to_owned())
+                    .map(|item| {
+                        item.get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_owned()
+                    })
                     .collect()
             })
             .unwrap_or_default()
@@ -3843,11 +5102,19 @@ fn plate_summary(
     let rows = names("rows");
     let columns = names("columns");
     let mut wells = Vec::new();
-    for well in plate.get("wells").and_then(serde_json::Value::as_array).into_iter().flatten() {
+    for well in plate
+        .get("wells")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
         let Some(path) = well.get("path").and_then(serde_json::Value::as_str) else {
             continue;
         };
-        if Path::new(path).components().any(|c| !matches!(c, Component::Normal(_))) {
+        if Path::new(path)
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+        {
             continue;
         }
         let index = |key: &str, names: &[String]| {
@@ -3857,11 +5124,15 @@ fn plate_summary(
         };
         let mut parts = path.split('/');
         let row = index("rowIndex", &rows).unwrap_or_else(|| parts.next().unwrap_or("").to_owned());
-        let column =
-            index("columnIndex", &columns).unwrap_or_else(|| path.split('/').nth(1).unwrap_or("").to_owned());
+        let column = index("columnIndex", &columns)
+            .unwrap_or_else(|| path.split('/').nth(1).unwrap_or("").to_owned());
         let well_root = directory.join(path);
         let images = group_attributes(&well_root)
-            .and_then(|a| a.pointer("/ome/well/images").or_else(|| a.pointer("/well/images")).cloned())
+            .and_then(|a| {
+                a.pointer("/ome/well/images")
+                    .or_else(|| a.pointer("/well/images"))
+                    .cloned()
+            })
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default();
         let mut fields = Vec::new();
@@ -3870,10 +5141,15 @@ fn plate_summary(
                 continue;
             };
             let image_root = well_root.join(field).canonicalize().ok();
-            let dataset = image_root.as_ref().and_then(|p| dataset_of.get(p)).map(|n| (*n).clone());
+            let dataset = image_root
+                .as_ref()
+                .and_then(|p| dataset_of.get(p))
+                .map(|n| (*n).clone());
             let mut field_overlays: Vec<PlateOverlay> = overlays
                 .iter()
-                .filter(|(name, _)| image_root.is_some() && datasets.get(*name) == image_root.as_ref())
+                .filter(|(name, _)| {
+                    image_root.is_some() && datasets.get(*name) == image_root.as_ref()
+                })
                 .map(|(name, overlay_root)| {
                     let summary = std::fs::read_dir(overlay_root.join("tracking"))
                         .ok()
@@ -3891,13 +5167,25 @@ fn plate_summary(
                             .and_then(|s| s.pointer(&format!("/counts/{key}")))
                             .and_then(serde_json::Value::as_u64)
                     };
-                    PlateOverlay { dataset: name.clone(), tracks: count("tracks"), detections: count("detections") }
+                    PlateOverlay {
+                        dataset: name.clone(),
+                        tracks: count("tracks"),
+                        detections: count("detections"),
+                    }
                 })
                 .collect();
             field_overlays.sort_by(|a, b| a.dataset.cmp(&b.dataset));
-            fields.push(PlateField { path: field.to_owned(), dataset, overlays: field_overlays });
+            fields.push(PlateField {
+                path: field.to_owned(),
+                dataset,
+                overlays: field_overlays,
+            });
         }
-        wells.push(PlateWell { row, column, fields });
+        wells.push(PlateWell {
+            row,
+            column,
+            fields,
+        });
     }
     let path = directory
         .strip_prefix(root)
@@ -4147,7 +5435,12 @@ async fn dataset_objects(
 
 /// Run a feature-store call for a dataset's feature root on the blocking pool, answering its
 /// error as `400 Bad Request` (or `404` when `not_found`).
-async fn tracking_call<T, F>(state: AppState, dataset: String, not_found: bool, call: F) -> Result<Json<T>, ApiError>
+async fn tracking_call<T, F>(
+    state: AppState,
+    dataset: String,
+    not_found: bool,
+    call: F,
+) -> Result<Json<T>, ApiError>
 where
     T: Send + 'static,
     F: FnOnce(&FeatureStore, &Path) -> Result<T, String> + Send + 'static,
@@ -4165,7 +5458,11 @@ where
         .map(Json)
         .map_err(|message| {
             (
-                if not_found { StatusCode::NOT_FOUND } else { StatusCode::BAD_REQUEST },
+                if not_found {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::BAD_REQUEST
+                },
                 message,
             )
         })
@@ -4281,7 +5578,11 @@ fn default_trail_tracks() -> usize {
 fn parse_ids(list: &str) -> Result<Vec<u64>, String> {
     list.split(',')
         .filter(|part| !part.is_empty())
-        .map(|part| part.trim().parse::<u64>().map_err(|_| format!("bad track id {part}")))
+        .map(|part| {
+            part.trim()
+                .parse::<u64>()
+                .map_err(|_| format!("bad track id {part}"))
+        })
         .collect()
 }
 
@@ -4333,7 +5634,10 @@ async fn dataset_tracking_series(
 ) -> Result<Json<Vec<tracking::TrackSeries>>, ApiError> {
     let tracks = parse_ids(&query.tracks).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     if tracks.len() > 2_000 {
-        return Err((StatusCode::BAD_REQUEST, "at most 2000 tracks per series request".into()));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "at most 2000 tracks per series request".into(),
+        ));
     }
     tracking_call(state, dataset, false, move |features, root| {
         features.tracking_series(root, &objects, &tracks, &query.column)
@@ -4912,8 +6216,10 @@ fn parse_dataset_registry(
         }
     }
     let explicitly_registered = datasets.values().cloned().collect::<Vec<_>>();
+    let mut scanned_directories = Vec::with_capacity(directories.len());
     for directory in directories {
         let directory = policy.authorize(directory)?;
+        scanned_directories.push(directory.clone());
         let discovered = discover_datasets(&directory)?;
         for path in discovered {
             if explicitly_registered.contains(&path) {
@@ -4931,7 +6237,22 @@ fn parse_dataset_registry(
         }
     }
     for output_root in output_roots {
+        // A normal dataset root already discovers every output below it. Avoid a second recursive
+        // walk when an output root is the same directory or one of its descendants.
+        if scanned_directories
+            .iter()
+            .any(|directory| output_root.path.starts_with(directory))
+        {
+            continue;
+        }
         for path in discover_datasets(&output_root.path)? {
+            // Output roots are also scan roots so newly published datasets appear without a
+            // server restart. They may overlap a normal --dataset-dir (including being the exact
+            // same directory); retain the existing registry identity in that case instead of
+            // exposing a second, output-root-prefixed alias for the same image.
+            if datasets.values().any(|registered| registered == &path) {
+                continue;
+            }
             let relative = path.strip_prefix(&output_root.path).unwrap_or(&path);
             let relative_name = relative.to_string_lossy();
             let source = relative_name
@@ -5185,7 +6506,10 @@ fn register_overlays(
             };
             let name = discovered_dataset_name(root, &overlay);
             if datasets.contains_key(&name) || overlays.contains_key(&name) {
-                eprintln!("overlay {} refused: dataset name `{name}` is taken", overlay.display());
+                eprintln!(
+                    "overlay {} refused: dataset name `{name}` is taken",
+                    overlay.display()
+                );
                 continue;
             }
             datasets.insert(name.clone(), source);
@@ -5211,8 +6535,13 @@ fn discover_overlays(root: &Path) -> Result<Vec<PathBuf>, Box<dyn std::error::Er
         let mut children = std::fs::read_dir(&directory)?
             .filter_map(Result::ok)
             .filter(|entry| {
-                entry.file_type().is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
-                    && !entry.file_name().to_str().is_some_and(|name| name.starts_with('.'))
+                entry
+                    .file_type()
+                    .is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
+                    && !entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with('.'))
             })
             .map(|entry| entry.path())
             .collect::<Vec<_>>();
@@ -5249,7 +6578,10 @@ fn with_overlay_entries(
     let mut by_image: HashMap<String, Vec<String>> = HashMap::new();
     for entry in &entries {
         if let Some(image) = &entry.overlay_of {
-            by_image.entry(image.clone()).or_default().push(entry.name.clone());
+            by_image
+                .entry(image.clone())
+                .or_default()
+                .push(entry.name.clone());
         }
     }
     for entry in &mut entries {
@@ -6055,6 +7387,11 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
+            None,
+            None,
+            None,
             Vec::new(),
         )
         .unwrap();
@@ -6131,10 +7468,22 @@ mod tests {
         assert_eq!(plates.len(), 1);
         assert_eq!((plates[0].name.as_str(), plates[0].columns.len()), ("P", 2));
         let field = &plates[0].wells[0].fields[0];
-        assert_eq!((plates[0].wells[0].row.as_str(), plates[0].wells[0].column.as_str()), ("A", "1"));
-        assert_eq!(datasets[field.dataset.as_ref().unwrap()], image.canonicalize().unwrap());
+        assert_eq!(
+            (
+                plates[0].wells[0].row.as_str(),
+                plates[0].wells[0].column.as_str()
+            ),
+            ("A", "1")
+        );
+        assert_eq!(
+            datasets[field.dataset.as_ref().unwrap()],
+            image.canonicalize().unwrap()
+        );
         assert_eq!(field.overlays.len(), 1);
-        assert_eq!((field.overlays[0].tracks, field.overlays[0].detections), (Some(7), Some(40)));
+        assert_eq!(
+            (field.overlays[0].tracks, field.overlays[0].detections),
+            (Some(7), Some(40))
+        );
     }
 
     #[test]
@@ -6150,7 +7499,11 @@ mod tests {
         .unwrap();
         let foreign = outside.path().join("other.zarr");
         std::fs::create_dir_all(&foreign).unwrap();
-        std::fs::write(foreign.join(".zattrs"), r#"{"multiscales":[{"datasets":[{"path":"0"}]}]}"#).unwrap();
+        std::fs::write(
+            foreign.join(".zattrs"),
+            r#"{"multiscales":[{"datasets":[{"path":"0"}]}]}"#,
+        )
+        .unwrap();
         let write_overlay = |path: &Path, source: &str| {
             std::fs::create_dir_all(path).unwrap();
             std::fs::write(
@@ -6162,14 +7515,24 @@ mod tests {
         let good = allowed.path().join("results/A-1");
         write_overlay(&good, "../../plate.ome.zarr/A/1/0");
         // An overlay pointing outside the allowed roots is refused, not followed.
-        write_overlay(&allowed.path().join("results/escape"), foreign.to_str().unwrap());
+        write_overlay(
+            &allowed.path().join("results/escape"),
+            foreign.to_str().unwrap(),
+        );
         let policy = LocalSourcePolicy::new([allowed.path().to_owned()]).unwrap();
         let roots = vec![allowed.path().canonicalize().unwrap()];
         std::fs::create_dir_all(good.join("labels/cells")).unwrap();
-        std::fs::write(good.join("labels/cells/.zattrs"), r#"{"multiscales":[{"datasets":[{"path":"0"}]}]}"#).unwrap();
-        let mut datasets =
-            parse_dataset_registry(Vec::new(), roots.clone(), &[], &policy).unwrap();
-        assert_eq!(datasets.len(), 1, "an overlay and its labels are not images");
+        std::fs::write(
+            good.join("labels/cells/.zattrs"),
+            r#"{"multiscales":[{"datasets":[{"path":"0"}]}]}"#,
+        )
+        .unwrap();
+        let mut datasets = parse_dataset_registry(Vec::new(), roots.clone(), &[], &policy).unwrap();
+        assert_eq!(
+            datasets.len(),
+            1,
+            "an overlay and its labels are not images"
+        );
         let overlays = register_overlays(&mut datasets, &roots, &policy);
         assert_eq!(overlays.len(), 1);
         let (name, overlay_root) = overlays.iter().next().unwrap();
@@ -6271,6 +7634,33 @@ mod tests {
 
         assert_eq!(registry.len(), 1);
         assert_eq!(registry["preferred"], image.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn overlapping_job_output_root_does_not_duplicate_discovered_datasets() {
+        let root = tempfile::tempdir().unwrap();
+        let image = root.path().join("sample.ome.zarr");
+        std::fs::create_dir_all(&image).unwrap();
+        std::fs::write(
+            image.join(".zattrs"),
+            r#"{"multiscales":[{"datasets":[{"path":"0"}]}]}"#,
+        )
+        .unwrap();
+        let policy = LocalSourcePolicy::new([root.path().to_owned()]).unwrap();
+        let output_root = JobOutputRoot {
+            id: "results".into(),
+            path: root.path().canonicalize().unwrap(),
+        };
+        let registry = parse_dataset_registry(
+            Vec::new(),
+            vec![root.path().to_owned()],
+            &[output_root],
+            &policy,
+        )
+        .unwrap();
+
+        assert_eq!(registry.len(), 1);
+        assert_eq!(registry["sample"], image.canonicalize().unwrap());
     }
 
     #[test]
@@ -6688,7 +8078,8 @@ mod tests {
         .validate()
         .unwrap();
         let (png, pfm, renderer) =
-            render_volume_frame(Some(&session), &root, size, controls, &MarkerSet::default()).unwrap();
+            render_volume_frame(Some(&session), &root, size, controls, &MarkerSet::default())
+                .unwrap();
         assert_eq!(renderer, "portable-demand");
         assert_eq!(png_dimensions(&png), [48, 32]);
         let pfm = pfm.expect("portable frames carry the paired depth");
@@ -6720,7 +8111,8 @@ mod tests {
         assert_eq!(distances, frame.attachments.first_opacity_distance);
         assert!(distances.iter().any(|distance| distance.is_finite()));
         // Without a session the same request is Palace's Vulkan frame, as before.
-        let (_, pfm, renderer) = render_volume_frame(None, &root, size, controls, &MarkerSet::default()).unwrap();
+        let (_, pfm, renderer) =
+            render_volume_frame(None, &root, size, controls, &MarkerSet::default()).unwrap();
         assert_eq!(renderer, "vulkan");
         assert!(pfm.is_some());
     }
@@ -7170,8 +8562,10 @@ mod tests {
             features: FeatureStore::default(),
             jobs,
             auth: auth.clone(),
+            model_catalog: ModelCatalog::default(),
             sam: None,
             sam_masks: SamMaskStore::default(),
+            annotation_snapshots: AnnotationSnapshotStore::default(),
         };
         let app = app_router(state, Vec::new(), None);
         let call = |method: &str, uri: &str, headers: Option<&HeaderMap>| {
@@ -7195,7 +8589,10 @@ mod tests {
         };
         // Public operations need no session; others do.
         assert_eq!(
-            call("GET", "/v1/auth/session", None).await.unwrap().status(),
+            call("GET", "/v1/auth/session", None)
+                .await
+                .unwrap()
+                .status(),
             StatusCode::OK
         );
         assert_eq!(
@@ -7205,13 +8602,18 @@ mod tests {
 
         let viewer = auth_store_test_headers(&auth.login("viewer", "password1").unwrap().1);
         assert_eq!(
-            call("GET", "/v1/datasets", Some(&viewer)).await.unwrap().status(),
+            call("GET", "/v1/datasets", Some(&viewer))
+                .await
+                .unwrap()
+                .status(),
             StatusCode::OK
         );
         // Read-only: no jobs, no data changes; display state is fine to reach its handler.
         let refused = call("POST", "/v1/jobs", Some(&viewer)).await.unwrap();
         assert_eq!(refused.status(), StatusCode::FORBIDDEN);
-        let body = axum::body::to_bytes(refused.into_body(), 4096).await.unwrap();
+        let body = axum::body::to_bytes(refused.into_body(), 4096)
+            .await
+            .unwrap();
         assert!(String::from_utf8_lossy(&body).contains("jobs.submit"));
         for (method, uri) in [
             ("POST", "/v1/jobs/x/retry"),
@@ -7254,7 +8656,9 @@ mod tests {
 
         // The policy endpoint tells each account what it may do.
         let policy = call("GET", "/v1/auth/policy", Some(&viewer)).await.unwrap();
-        let body = axum::body::to_bytes(policy.into_body(), 1 << 20).await.unwrap();
+        let body = axum::body::to_bytes(policy.into_body(), 1 << 20)
+            .await
+            .unwrap();
         let policy: Vec<OperationPolicy> = serde_json::from_slice(&body).unwrap();
         let submit = policy.iter().find(|op| op.name == "jobs.submit").unwrap();
         assert!(!submit.allowed && submit.audited);
@@ -7303,8 +8707,10 @@ mod tests {
             features: FeatureStore::default(),
             jobs,
             auth,
+            model_catalog: ModelCatalog::default(),
             sam: None,
             sam_masks: SamMaskStore::default(),
+            annotation_snapshots: AnnotationSnapshotStore::default(),
         };
         let app = app_router(
             state,
@@ -7387,8 +8793,10 @@ mod tests {
                 features: FeatureStore::default(),
                 jobs,
                 auth,
+                model_catalog: ModelCatalog::default(),
                 sam: None,
                 sam_masks: SamMaskStore::default(),
+                annotation_snapshots: AnnotationSnapshotStore::default(),
             },
             vec![],
             None,
@@ -7481,8 +8889,10 @@ mod tests {
                 features: FeatureStore::default(),
                 jobs,
                 auth,
+                model_catalog: ModelCatalog::default(),
                 sam: None,
                 sam_masks: SamMaskStore::default(),
+                annotation_snapshots: AnnotationSnapshotStore::default(),
             }
         };
         let get = |app: Router, uri: &str| {
@@ -7559,8 +8969,10 @@ mod tests {
             features: FeatureStore::default(),
             jobs,
             auth,
+            model_catalog: ModelCatalog::default(),
             sam: None,
             sam_masks: SamMaskStore::default(),
+            annotation_snapshots: AnnotationSnapshotStore::default(),
         };
         let app = app_router(state, vec![], None);
         let call = |app: Router, method: &str, uri: &str, body: Option<String>| {
@@ -7728,8 +9140,10 @@ mod tests {
             features: FeatureStore::default(),
             jobs,
             auth,
+            model_catalog: ModelCatalog::default(),
             sam: None,
             sam_masks: SamMaskStore::default(),
+            annotation_snapshots: AnnotationSnapshotStore::default(),
         };
         let app = app_router(state, vec![], None);
         let call = |app: Router, method: &str, uri: String, body: Option<String>| {
@@ -7898,8 +9312,10 @@ mod tests {
             features: FeatureStore::default(),
             jobs,
             auth,
+            model_catalog: ModelCatalog::default(),
             sam: None,
             sam_masks: SamMaskStore::default(),
+            annotation_snapshots: AnnotationSnapshotStore::default(),
         };
         let app = app_router(state.clone(), vec![], None);
 

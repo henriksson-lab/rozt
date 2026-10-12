@@ -515,7 +515,8 @@ pub struct Resolved {
 #[serde(rename_all = "camelCase")]
 pub struct TrailSegment {
     pub track: u64,
-    /// `None` for the track's own path; a link kind for a connector into it from a parent.
+    /// `None` for the track's own path; a link kind for a connector into it from a parent, or
+    /// `3` (gap) across missed frames inside the track.
     pub kind: Option<u8>,
     /// `[t, z, y, x]`, level-0 voxels.
     pub points: Vec<[f64; 4]>,
@@ -529,6 +530,20 @@ pub struct TrailsResponse {
     pub total_tracks: usize,
     pub drift_applied: bool,
     pub segments: Vec<TrailSegment>,
+    /// Divisions and merges inside the window.
+    pub events: Vec<TrailEvent>,
+}
+
+/// A lineage event a trail passes through: a division (`kind` 1) at the dividing track's last
+/// detection, or a merge (`kind` 2) at the merged track's first detection.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrailEvent {
+    /// The dividing track, or the track a merge produced.
+    pub track: u64,
+    pub kind: u8,
+    /// `[t, z, y, x]`, level-0 voxels.
+    pub at: [f64; 4],
 }
 
 #[derive(Clone, Debug, Serialize)]

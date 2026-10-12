@@ -8,18 +8,23 @@
 //! those tests run with the workspace.
 
 pub use newvolim_protocol::{
-    decode_sam_preview_binary, encode_sam_mask_patch, AuthSession, CellposeJobPayload,
+    decode_sam_preview_binary, encode_sam_mask_patch, AnnotationClassDefinition,
+    AnnotationClassSchema, AnnotationDataSplit, AnnotationSnapshotCreate,
+    AnnotationSnapshotSelection, AnnotationSnapshotSummary, AuthSession, CellposeJobPayload,
     JobDefinitionSummary, JobDetail, JobEventPage, JobLabelPreviewSummary, JobLifecycleState,
     JobLogSlice, JobNotification, JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget,
     JobPhaseProgress, JobRunProgress, JobSubmission, JobSummary, JobTileState, LoginRequest,
-    MeasureLabelsJobPayload, ObjectOverlayRequest, SamAcceptMode, SamAcceptRequest,
-    SamAcceptResponse, SamBoxPrompt, SamMaskCandidate, SamMaskMode, SamMaskPatch,
-    SamMaskPatchHeader, SamMaskSessionCreate, SamMaskSessionRef, SamMaskSessionState, SamMaskShape,
-    SamMaskStroke, SamMaskTileDescriptor, SamMaskTilePlanes, SamPointPrompt, SamPreviewRequest,
-    SamPreviewResponse, SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection,
-    SamPropagationDirection, SamPropagationRequest, SamPropagationState, SamPropagationStatus,
-    SamRleMask, SamWholeImageJobPayload, StardistJobPayload, SAM_MASK_PATCH_CONTENT_TYPE,
-    SAM_MASK_TILE_SIDE,
+    MeasureLabelsJobPayload, ModelAliasRequest, ModelArchiveRequest, ModelTrainingScope,
+    ObjectOverlayRequest, SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamBoxPrompt,
+    SamMaskCandidate, SamMaskMode, SamMaskPatch, SamMaskPatchHeader, SamMaskSessionCreate,
+    SamMaskSessionRef, SamMaskSessionState, SamMaskShape, SamMaskStroke, SamMaskTileDescriptor,
+    SamMaskTilePlanes, SamPlane, SamPointPrompt, SamPreviewRequest, SamPreviewResponse,
+    SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationDirection,
+    SamPropagationRequest, SamPropagationState, SamPropagationStatus, SamRleMask,
+    RegisterMergeJobPayload, SamWholeImageJobPayload, SamWorkArea, SamWorkAreaChannel, SamWorkAreaCreate,
+    SamWorkAreaImageRecipe, SamWorkAreaUpdate, SegmentationModelRevision,
+    SegmentationPromptCapability, StardistJobPayload, TrainSamDecoderJobPayload,
+    SAM_MASK_PATCH_CONTENT_TYPE, SAM_MASK_TILE_SIDE,
 };
 use newvolim_protocol::{LabelTileQuery, ObjectsQuery};
 use newvolim_scene::qupath::Annotation;
@@ -106,8 +111,54 @@ pub fn auth_logout_url(origin: &str) -> String {
     format!("{origin}/v1/auth/logout")
 }
 
+pub fn models_url(origin: &str) -> String {
+    format!("{origin}/v1/models")
+}
+
+pub fn model_aliases_url(origin: &str) -> String {
+    format!("{origin}/v1/model-aliases")
+}
+
+pub fn model_archive_url(origin: &str, model_id: &str, revision_id: &str) -> String {
+    format!(
+        "{origin}/v1/models/{}/revisions/{}/archive",
+        encode_path(model_id),
+        encode_path(revision_id)
+    )
+}
+
+pub fn annotation_snapshots_url(origin: &str, dataset: &str) -> String {
+    format!(
+        "{origin}/v1/datasets/{}/annotation-snapshots",
+        encode_path(dataset)
+    )
+}
+
 pub fn sam_preview_url(origin: &str, dataset: &str) -> String {
     format!("{origin}/v1/datasets/{}/sam/preview", encode_path(dataset))
+}
+
+pub fn sam_work_areas_url(origin: &str, dataset: &str) -> String {
+    format!(
+        "{origin}/v1/datasets/{}/sam/work-areas",
+        encode_path(dataset)
+    )
+}
+
+pub fn sam_work_area_url(origin: &str, dataset: &str, id: &str) -> String {
+    format!(
+        "{}/{id}",
+        sam_work_areas_url(origin, dataset),
+        id = encode_path(id)
+    )
+}
+
+pub fn sam_work_area_preview_url(origin: &str, dataset: &str, id: &str) -> String {
+    format!("{}/preview", sam_work_area_url(origin, dataset, id))
+}
+
+pub fn sam_work_area_prompts_url(origin: &str, dataset: &str, id: &str) -> String {
+    format!("{}/prompts", sam_work_area_url(origin, dataset, id))
 }
 
 pub fn sam_accept_url(origin: &str, dataset: &str) -> String {
@@ -539,6 +590,25 @@ pub struct TrailsResponse {
     pub total_tracks: usize,
     pub drift_applied: bool,
     pub segments: Vec<TrailSegment>,
+    #[serde(default)]
+    pub events: Vec<TrailEvent>,
+}
+
+/// A division (`kind` 1) or merge (`kind` 2) a trail passes through.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrailEvent {
+    pub track: u64,
+    pub kind: u8,
+    /// `[t, z, y, x]` in level-0 voxels.
+    pub at: [f64; 4],
+}
+
+/// The trails one slice pane draws.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PaneTrails {
+    pub segments: Vec<TrailSegment>,
+    pub events: Vec<TrailEvent>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

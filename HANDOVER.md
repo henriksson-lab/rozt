@@ -4,6 +4,44 @@ The viewer's public name is **ROZT — Rusty OmeZarr Tiles**. The GUI, browser
 title and root README use this name; `newvolim-*` crate and protocol identifiers
 remain internal names and have deliberately not been renamed.
 
+## 2026-10-12 — trails in every slice pane, gaps and lineage events
+
+**Side panes.** Trails are drawn in the XZ and YZ panes as well as XY. Each pane
+loads its own trails with its own viewport bounds (the cut axis is the same slab
+as its objects), so a pane shows the tracks crossing its slice. `Session.trails`
+is now `[PaneTrails; 3]`, indexed by pane, with a generation counter per pane.
+`load_trails(pane, bounds)` is called from `load_objects` and
+`load_side_objects`.
+
+**Gaps inside a track.** `FeatureStore::tracking_trails` breaks a track's own
+path where frames are missing. The missing stretch becomes a separate connector
+of kind 3 (gap), so it is dashed like gap links between tracks.
+
+**Divisions and merges.** `TrailsResponse.events` lists each division (kind 1)
+at the dividing track's last detection and each merge (kind 2) at the merged
+track's first detection. An event is reported once, whichever side of it is
+drawn, and only inside the time window.
+
+- **2D:** amber diamonds and magenta squares with a white outline, fading in
+  time like the trails.
+- **3D:** dots of the same colours (`trail_event_color`), appended to the
+  marker set after the overlay markers, so they are not counted in its stats.
+- **3D gaps:** dashed by splitting the segment into an odd number of pieces,
+  about two voxels each, and drawing every other one. The wire format is
+  unchanged.
+
+**Evidence:**
+- New test `trails_dash_gaps_inside_a_track_and_mark_merges`. Division
+  assertions were added to the lineage and 3D trail tests.
+- Feature-store tests: 21/21. Server bin: 69 pass; the same 11 fixture tests
+  fail as before. UI tests: 18/18. wasm32 check is clean.
+- Checked by querying the trails API:
+  - the lineage run `cp-A1-lineage` has gaps, divisions and merges at every
+    frame;
+  - ROW1 was tracked frame to frame, so it has none.
+- Checked in a Playwright screenshot on `synth3d`. Its `make.py` now adds a
+  gap in track 4 and a merge of tracks 5 and 6 into 7 at t 8.
+
 ## 2026-10-04 (evening) — read-only accounts, operation whitelist, passwordless guest
 
 **Access policy (whitelist).** `crates/newvolim-server/src/access_policy.rs` lists every API

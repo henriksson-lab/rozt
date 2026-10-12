@@ -43,6 +43,40 @@ pub struct MeasureLabelsJobPayload {
     pub replace: bool,
 }
 
+/// Register consecutive image rounds on a shared channel and merge their channels into one
+/// OME-Zarr. `moving_datasets` contains registry names; the server resolves them to allowed paths.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RegisterMergeJobPayload {
+    pub moving_datasets: Vec<String>,
+    pub registration_channel: String,
+    /// Server-resolved source channel indices in reference + moving-dataset order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_channel_indices: Option<Vec<usize>>,
+    #[serde(default = "default_registration_level")]
+    pub level: usize,
+    #[serde(default = "default_registration_window")]
+    pub window: u32,
+    #[serde(default = "default_registration_step")]
+    pub step: u32,
+    #[serde(default = "default_registration_search")]
+    pub maximum_shift: u32,
+    #[serde(default = "default_registration_grid")]
+    pub bspline_grid: u32,
+    #[serde(default = "default_registration_lambda")]
+    pub bspline_lambda: f64,
+    #[serde(default = "default_registration_chunk")]
+    pub chunk_size: usize,
+}
+
+fn default_registration_level() -> usize { 6 }
+fn default_registration_window() -> u32 { 512 }
+fn default_registration_step() -> u32 { 512 }
+fn default_registration_search() -> u32 { 64 }
+fn default_registration_grid() -> u32 { 6 }
+fn default_registration_lambda() -> f64 { 0.001 }
+fn default_registration_chunk() -> usize { 512 }
+
 /// Payload of `dataset.build-pyramid`: append coarser intensity levels to the dataset's image
 /// group. The storage layout of the new levels is not a payload choice: the job always writes
 /// levels the viewer can render (unsharded, page-sized chunks; see the server's `pyramid_job`).
@@ -89,6 +123,53 @@ pub struct SamWholeImageJobPayload {
     pub z_end: Option<u32>,
     #[serde(default = "default_review_before_publish")]
     pub review_before_publish: bool,
+}
+
+/// Typed request and durable manifest payload for native SAM decoder fine-tuning. The browser
+/// sends only stable IDs and hyperparameters. Before submission the server replaces `snapshot`
+/// with trusted snapshot and parent-runtime metadata; JSON schema deliberately hides those
+/// internal fields.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TrainSamDecoderJobPayload {
+    pub snapshot_id: String,
+    pub base_model_revision_id: String,
+    pub output_model_id: String,
+    pub output_display_name: String,
+    #[serde(default = "default_training_epochs")]
+    pub epochs: u32,
+    #[serde(default = "default_training_learning_rate")]
+    pub learning_rate: f64,
+    #[serde(default = "default_training_weight_decay")]
+    pub weight_decay: f64,
+    #[serde(default)]
+    pub random_seed: u64,
+    /// Server-hydrated immutable input. Clients cannot select paths or replace snapshot contents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub snapshot: Option<AnnotationSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub base_model_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub base_runtime_id: Option<String>,
+}
+
+/// Preferred model-neutral name. The original type name remains a source-compatible alias for
+/// stored manifests and older clients; serde field names are unchanged.
+pub type TrainSam2DecoderJobPayload = TrainSamDecoderJobPayload;
+
+const fn default_training_epochs() -> u32 {
+    5
+}
+
+const fn default_training_learning_rate() -> f64 {
+    1e-5
+}
+
+const fn default_training_weight_decay() -> f64 {
+    1e-4
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -542,6 +623,279 @@ pub struct OperationPolicy {
     pub allowed: bool,
 }
 
+/// What a segmentation model revision can produce. A revision may expose more than one task.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SegmentationTaskKind {
+    InteractiveBinaryInstance,
+    AutomaticInstance,
+    SemanticSegmentation,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SegmentationPromptCapability {
+    PositivePoints,
+    NegativePoints,
+    Boxes,
+    DenseMask,
+    PriorLogits,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SegmentationDimensionality {
+    TwoD,
+    NativeThreeD,
+    OrderedSequence,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ModelTrainingScope {
+    MaskDecoder,
+    SemanticHead,
+    InstanceDecoder,
+    Adapter,
+    FullModel,
+}
+
+/// Meaning of annotation classes embedded in a trained model bundle.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ModelClassRole {
+    /// The model emits one output class per schema entry.
+    ModelOutput,
+    /// A class-agnostic model used the class only for sampling and reported metrics.
+    SamplingMetadata,
+    /// A separate classification head predicts the class after instance segmentation.
+    ClassifierTarget,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AnnotationClassDefinition {
+    /// Stable within a schema lineage. Zero is reserved for background.
+    pub class_id: u32,
+    /// User supplied display name. This is stored with annotation and model revisions.
+    pub name: String,
+    pub color_rgba: [u8; 4],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_class_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ontology_term: Option<String>,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AnnotationClassSchema {
+    pub schema_id: String,
+    pub revision_id: String,
+    pub name: String,
+    pub classes: Vec<AnnotationClassDefinition>,
+}
+
+impl AnnotationClassSchema {
+    /// Validate identities and user-facing names before a schema reaches storage or a model job.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_id.trim().is_empty()
+            || self.revision_id.trim().is_empty()
+            || self.name.trim().is_empty()
+        {
+            return Err("annotation class schema identity and name are required".into());
+        }
+        let mut ids = std::collections::HashSet::new();
+        let mut names = std::collections::HashSet::new();
+        for class in &self.classes {
+            let name = class.name.trim();
+            if class.class_id == 0 || name.is_empty() {
+                return Err("annotation classes need a nonzero ID and user-supplied name".into());
+            }
+            if !ids.insert(class.class_id) || !names.insert(name.to_lowercase()) {
+                return Err("annotation class IDs and names must be unique".into());
+            }
+        }
+        if self.classes.iter().any(|class| {
+            class
+                .parent_class_id
+                .is_some_and(|parent| parent == class.class_id || !ids.contains(&parent))
+        }) {
+            return Err("annotation class parent refers to an unknown or identical class".into());
+        }
+        Ok(())
+    }
+}
+
+/// Browser-safe catalog entry. Paths and executable arguments remain server-side.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SegmentationModelRevision {
+    pub model_id: String,
+    pub revision_id: String,
+    pub display_name: String,
+    pub family: String,
+    pub runtime_id: String,
+    pub tasks: Vec<SegmentationTaskKind>,
+    pub prompts: Vec<SegmentationPromptCapability>,
+    pub dimensionality: Vec<SegmentationDimensionality>,
+    pub training_scopes: Vec<ModelTrainingScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_schema: Option<AnnotationClassSchema>,
+    #[serde(default)]
+    pub pretrained: bool,
+    #[serde(default)]
+    pub archived: bool,
+    /// Mutable deployment names currently resolving to this immutable revision.
+    #[serde(default)]
+    pub deployment_aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluation: Option<ModelEvaluationSummary>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelEvaluationClass {
+    pub class_id: u32,
+    pub object_count: u64,
+    pub mean_dice: f64,
+    pub mean_iou: f64,
+    pub boundary_f_score: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelEvaluationSummary {
+    pub snapshot_id: String,
+    pub split: String,
+    pub candidate: Vec<ModelEvaluationClass>,
+    pub parent: Vec<ModelEvaluationClass>,
+    pub median_latency_micros: u64,
+    pub parent_median_latency_micros: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qualitative_preview: Option<ModelQualitativePreview>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelQualitativePreview {
+    pub sample_id: String,
+    pub target_url: String,
+    pub parent_url: String,
+    pub candidate_url: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelArchiveRequest {
+    pub archived: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelAliasRequest {
+    pub alias: String,
+    pub revision_id: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AnnotationDataSplit {
+    Train,
+    Validation,
+    Test,
+}
+
+/// Select one already accepted, corrected object for an immutable training snapshot.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AnnotationSnapshotSelection {
+    pub work_area_id: String,
+    pub result_name: String,
+    pub label_id: u64,
+    pub split: AnnotationDataSplit,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AnnotationSnapshotCreate {
+    pub name: String,
+    pub label_schema: AnnotationClassSchema,
+    pub selections: Vec<AnnotationSnapshotSelection>,
+    pub split_seed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_query: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AnnotationSnapshotSample {
+    pub sample_id: String,
+    pub work_area_id: String,
+    pub result_name: String,
+    pub result_revision_id: String,
+    pub object_id: u64,
+    pub class_id: u32,
+    /// Exact user-facing type name from `AnnotationSnapshot::label_schema` at snapshot creation.
+    /// Consumers must reject a mismatch instead of treating the numeric ID as sufficient.
+    pub class_name: String,
+    pub final_mask_sha256: String,
+    /// Digest of the exact RGB crop produced by the frozen image recipe. Absent only in legacy
+    /// snapshots; native training recomputes and verifies it before using the sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_rgb_sha256: Option<String>,
+    /// Exact accepted mask used as the native training target. Its canonical digest must equal
+    /// `final_mask_sha256`; this is the corrected mask, not the original model proposal. Absent
+    /// only in legacy schema-v1 snapshots, which native training rejects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_mask: Option<SamRleMask>,
+    /// Prompts that produced the proposal before the saved user corrections were applied. Absent
+    /// only in legacy schema-v1 snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompts: Option<SamPromptSet>,
+    pub split: AnnotationDataSplit,
+    pub bounds_xyz: [u64; 6],
+    pub timepoint: u32,
+    pub image_recipe: SamWorkAreaImageRecipe,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_revision_id: Option<String>,
+    pub prompt_revision: u64,
+    pub correction_revision: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AnnotationSnapshot {
+    pub schema_version: u32,
+    pub snapshot_id: String,
+    pub name: String,
+    pub dataset: String,
+    pub dataset_revision_id: String,
+    /// Complete user-named annotation type schema frozen for training and copied to child models.
+    pub label_schema: AnnotationClassSchema,
+    pub samples: Vec<AnnotationSnapshotSample>,
+    pub split_seed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_query: Option<String>,
+    pub created_by: String,
+    pub created_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AnnotationSnapshotSummary {
+    pub snapshot_id: String,
+    pub name: String,
+    pub dataset: String,
+    pub schema_revision_id: String,
+    pub sample_count: u64,
+    pub annotation_type_names: Vec<String>,
+    pub created_at_ms: u64,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SamMaskMode {
@@ -784,9 +1138,161 @@ pub struct SamPromptSet {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamWorkAreaChannel {
+    pub layer_id: u64,
+    pub source_index: usize,
+    pub enabled: bool,
+    pub color_srgb: [u8; 3],
+    pub window: [f64; 2],
+    pub opacity: f32,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamWorkAreaImageRecipe {
+    pub revision: u64,
+    pub channels: Vec<SamWorkAreaChannel>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SamPlane {
+    #[default]
+    Xy,
+    Xz,
+    Yz,
+}
+
+impl SamPlane {
+    /// Horizontal, vertical, and cut axes in XYZ order.
+    pub const fn axes(self) -> (usize, usize, usize) {
+        match self {
+            Self::Xy => (0, 1, 2),
+            Self::Xz => (0, 2, 1),
+            Self::Yz => (1, 2, 0),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamWorkAreaCreate {
+    pub name: String,
+    pub timepoint: u32,
+    #[serde(default)]
+    pub plane: SamPlane,
+    /// Index on the plane's cut axis. Named `z` for backward compatibility with stored XY areas.
+    pub z: u32,
+    /// Half-open level-zero pixel bounds `[x0, y0, x1, y1]`.
+    pub bounds: [u32; 4],
+    pub image_recipe: SamWorkAreaImageRecipe,
+    /// Immutable inference revision pinned when this area is created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_revision_id: Option<String>,
+    /// Snapshot of the user-named annotation types available in this area.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_schema: Option<AnnotationClassSchema>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_class_id: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamWorkAreaUpdate {
+    pub expected_revision: u64,
+    pub name: String,
+    pub image_recipe: SamWorkAreaImageRecipe,
+    pub prompts: SamPromptSet,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_revision_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_schema: Option<AnnotationClassSchema>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_class_id: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamWorkAreaPreviewState {
+    pub prompt_revision: u64,
+    pub image_recipe_revision: u64,
+    pub predictor: String,
+    pub selected_candidate: u32,
+    /// Model quality estimate for the selected proposal. Older work areas omit this value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_revision_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamWorkAreaPublishedResult {
+    pub result_name: String,
+    pub label_id: u64,
+    pub foreground_voxels: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_revision_id: Option<String>,
+    /// The complete class definition is retained even if a later schema revision renames it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotation_class: Option<AnnotationClassDefinition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_schema_revision_id: Option<String>,
+    #[serde(default)]
+    pub prompt_revision: u64,
+    #[serde(default)]
+    pub correction_revision: u64,
+    #[serde(default)]
+    pub added_pixels: u64,
+    #[serde(default)]
+    pub removed_pixels: u64,
+    /// Model quality estimate before manual correction, used for deterministic review queues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_score: Option<f32>,
+    /// Digest of the canonical final binary mask, including its coordinate transform.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub final_mask_sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamWorkArea {
+    pub id: String,
+    pub revision: u64,
+    pub name: String,
+    pub timepoint: u32,
+    #[serde(default)]
+    pub plane: SamPlane,
+    pub z: u32,
+    /// Half-open level-zero pixel bounds `[x0, y0, x1, y1]`.
+    pub bounds: [u32; 4],
+    pub image_recipe: SamWorkAreaImageRecipe,
+    pub prompts: SamPromptSet,
+    pub mask: SamMaskSessionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_revision_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_schema: Option<AnnotationClassSchema>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_class_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<SamWorkAreaPreviewState>,
+    #[serde(default)]
+    pub published_results: Vec<SamWorkAreaPublishedResult>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SamPreviewRequest {
     pub prompts: SamPromptSet,
+    #[serde(default)]
+    pub plane: SamPlane,
     pub image_recipe_revision: u64,
+    /// Immutable catalog revision. Omitted only for the deterministic development predictor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_revision_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_area_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -1098,6 +1604,15 @@ pub struct SamAcceptRequest {
     pub preview: SamPreviewRequest,
     pub candidate: u32,
     pub result_name: String,
+    /// Ordered direct edits composed over the selected model proposal. These do not change the
+    /// model prompt and are applied authoritatively before publication.
+    #[serde(default)]
+    pub corrections: Vec<SamMaskStroke>,
+    /// User-named semantic type assigned to the accepted instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotation_class: Option<AnnotationClassDefinition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_schema_revision_id: Option<String>,
     #[serde(default)]
     pub mode: SamAcceptMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1447,6 +1962,7 @@ mod tests {
         let label_id = 9_007_199_254_740_993_u64;
         let request = SamAcceptRequest {
             preview: SamPreviewRequest {
+                plane: SamPlane::Xy,
                 prompts: SamPromptSet {
                     revision: 1,
                     z: 0,
@@ -1456,9 +1972,14 @@ mod tests {
                     mask_session: None,
                 },
                 image_recipe_revision: 2,
+                model_revision_id: None,
+                work_area_id: None,
             },
             candidate: 0,
             result_name: "large-ids".into(),
+            corrections: Vec::new(),
+            annotation_class: None,
+            label_schema_revision_id: None,
             mode: SamAcceptMode::Replace,
             label_id: Some(label_id),
         };
@@ -1509,5 +2030,29 @@ mod tests {
         let mut trailing = encoded;
         trailing.push(0);
         assert!(decode_sam_preview_binary(&trailing).is_err());
+    }
+
+    #[test]
+    fn annotation_types_require_user_names_and_stable_unique_ids() {
+        let mut schema = AnnotationClassSchema {
+            schema_id: "cell-types".into(),
+            revision_id: "r1".into(),
+            name: "Cell types".into(),
+            classes: vec![AnnotationClassDefinition {
+                class_id: 1,
+                name: "T cell".into(),
+                color_rgba: [0, 255, 0, 255],
+                parent_class_id: None,
+                description: None,
+                ontology_term: None,
+                disabled: false,
+            }],
+        };
+        assert!(schema.validate().is_ok());
+        schema.classes[0].name = "  ".into();
+        assert!(schema
+            .validate()
+            .unwrap_err()
+            .contains("user-supplied name"));
     }
 }

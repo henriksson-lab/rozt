@@ -12,7 +12,8 @@ use std::{
 
 use blockflow::sam::{
     apply_binary_mask_strokes, rasterize_mask_strokes, BoxPrompt, CachedPredictor, MaskRasterShape,
-    PointPrompt, PromptSet, Sam2Variant, VideoPredictor, VideoRgbFrame, VideoSession,
+    PointPrompt, PromptSet, Sam1CachedPredictor, Sam2Variant, VideoPredictor, VideoRgbFrame,
+    VideoSession,
 };
 use newvolim_protocol::{
     SamMaskCandidate, SamMaskMode, SamMaskShape, SamPreviewResponse, SamPromptSet,
@@ -83,14 +84,67 @@ pub struct SamWorker {
     propagations: Arc<Mutex<HashMap<String, Arc<PropagationRecord>>>>,
 }
 
+enum SamModelFiles {
+    Full {
+        variant: Sam2Variant,
+        checkpoint: PathBuf,
+    },
+    MaskDecoderOverlay {
+        variant: Sam2Variant,
+        parent: PathBuf,
+        decoder: PathBuf,
+    },
+    Sam1VitB(PathBuf),
+    Sam1MaskDecoderOverlay {
+        parent: PathBuf,
+        decoder: PathBuf,
+    },
+}
+
+enum StillPredictor {
+    Sam2(Result<CachedPredictor, String>),
+    Sam1(Result<Sam1CachedPredictor, String>),
+}
+
 impl SamWorker {
     pub fn start(checkpoint: PathBuf) -> Self {
+        Self::start_variant(Sam2Variant::HieraTiny, checkpoint)
+    }
+
+    pub fn start_variant(variant: Sam2Variant, checkpoint: PathBuf) -> Self {
+        Self::start_files(SamModelFiles::Full {
+            variant,
+            checkpoint,
+        })
+    }
+
+    pub fn start_variant_with_mask_decoder(
+        variant: Sam2Variant,
+        parent: PathBuf,
+        decoder: PathBuf,
+    ) -> Self {
+        Self::start_files(SamModelFiles::MaskDecoderOverlay {
+            variant,
+            parent,
+            decoder,
+        })
+    }
+
+    pub fn start_sam1_vit_b(checkpoint: PathBuf) -> Self {
+        Self::start_files(SamModelFiles::Sam1VitB(checkpoint))
+    }
+
+    pub fn start_sam1_vit_b_with_mask_decoder(parent: PathBuf, decoder: PathBuf) -> Self {
+        Self::start_files(SamModelFiles::Sam1MaskDecoderOverlay { parent, decoder })
+    }
+
+    fn start_files(files: SamModelFiles) -> Self {
         let (sender, receiver) = mpsc::sync_channel::<Work>(2);
         let propagations = Arc::new(Mutex::new(HashMap::new()));
         let worker_propagations = Arc::clone(&propagations);
         thread::Builder::new()
             .name("rozt-sam2".into())
-            .spawn(move || run(receiver, checkpoint, worker_propagations))
+            .spawn(move || run(receiver, files, worker_propagations))
             .expect("spawn SAM worker");
         Self {
             sender,
@@ -379,10 +433,38 @@ impl SamWorker {
 
 fn run(
     receiver: mpsc::Receiver<Work>,
-    checkpoint: PathBuf,
+    files: SamModelFiles,
     propagations: Arc<Mutex<HashMap<String, Arc<PropagationRecord>>>>,
 ) {
-    let mut predictor = CachedPredictor::load(Sam2Variant::HieraTiny, &checkpoint);
+    let (mut predictor, video_checkpoint) = match files {
+        SamModelFiles::Full {
+            variant,
+            checkpoint,
+        } => (
+            StillPredictor::Sam2(CachedPredictor::load(variant, &checkpoint)),
+            Some((variant, checkpoint)),
+        ),
+        SamModelFiles::MaskDecoderOverlay {
+            variant,
+            parent,
+            decoder,
+        } => (
+            StillPredictor::Sam2(CachedPredictor::load_with_mask_decoder(
+                variant, parent, decoder,
+            )),
+            None,
+        ),
+        SamModelFiles::Sam1VitB(checkpoint) => (
+            StillPredictor::Sam1(Sam1CachedPredictor::load_vit_b(checkpoint)),
+            None,
+        ),
+        SamModelFiles::Sam1MaskDecoderOverlay { parent, decoder } => (
+            StillPredictor::Sam1(Sam1CachedPredictor::load_vit_b_with_mask_decoder(
+                parent, decoder,
+            )),
+            None,
+        ),
+    };
     let mut video_predictor = None::<Result<VideoPredictor, String>>;
     let mut videos = HashMap::<String, VideoEntry>::new();
     let mut image_key = None::<String>;
@@ -395,19 +477,14 @@ fn run(
                 recipe_revision,
                 reply,
             } => {
-                let result = predictor
-                    .as_mut()
-                    .map_err(|message| message.clone())
-                    .and_then(|predictor| {
-                        predict(
-                            predictor,
-                            &mut image_key,
-                            image,
-                            prompts,
-                            mask_input,
-                            recipe_revision,
-                        )
-                    });
+                let result = predict(
+                    &mut predictor,
+                    &mut image_key,
+                    image,
+                    prompts,
+                    mask_input,
+                    recipe_revision,
+                );
                 let _ = reply.send(result);
             }
             Work::Propagate {
@@ -415,15 +492,23 @@ fn run(
                 images,
                 request,
             } => {
-                let result = start_video(
-                    &id,
-                    images,
-                    request,
-                    &checkpoint,
-                    &mut video_predictor,
-                    &mut videos,
-                    &propagations,
-                );
+                let result = video_checkpoint
+                    .as_ref()
+                    .ok_or_else(|| {
+                        "this fine-tuned model revision supports 2D prompts, not z propagation"
+                            .to_owned()
+                    })
+                    .and_then(|checkpoint| {
+                        start_video(
+                            &id,
+                            images,
+                            request,
+                            checkpoint,
+                            &mut video_predictor,
+                            &mut videos,
+                            &propagations,
+                        )
+                    });
                 if let Err(message) = result {
                     fail_propagation(&propagations, &id, message);
                     videos.remove(&id);
@@ -451,15 +536,25 @@ fn run(
 }
 
 fn predict(
-    predictor: &mut CachedPredictor,
+    predictor: &mut StillPredictor,
     image_key: &mut Option<String>,
     image: SamImage,
     prompts: SamPromptSet,
     mask_input: Option<Vec<f32>>,
     recipe_revision: u64,
 ) -> Result<SamPreviewResponse, String> {
+    let prompt_revision = prompts.revision;
     if image_key.as_ref() != Some(&image.key) {
-        predictor.set_image(&image.rgb, image.width, image.height)?;
+        match predictor {
+            StillPredictor::Sam2(predictor) => predictor
+                .as_mut()
+                .map_err(|message| message.clone())?
+                .set_image(&image.rgb, image.width, image.height)?,
+            StillPredictor::Sam1(predictor) => predictor
+                .as_mut()
+                .map_err(|message| message.clone())?
+                .set_image(&image.rgb, image.width, image.height)?,
+        };
         *image_key = Some(image.key.clone());
     }
     let scale = [
@@ -523,14 +618,27 @@ fn predict(
             )
         })
     });
-    let prediction = predictor.predict(
-        &PromptSet {
-            points,
-            bounding_box,
-            mask_input,
-        },
-        true,
-    )?;
+    let prompts = PromptSet {
+        points,
+        bounding_box,
+        mask_input,
+    };
+    let (prediction, predictor_name) = match predictor {
+        StillPredictor::Sam2(predictor) => (
+            predictor
+                .as_ref()
+                .map_err(Clone::clone)?
+                .predict(&prompts, true)?,
+            "blockflow-sam2.1-hiera-tiny",
+        ),
+        StillPredictor::Sam1(predictor) => (
+            predictor
+                .as_ref()
+                .map_err(Clone::clone)?
+                .predict(&prompts, true)?,
+            "blockflow-sam1-vit-b",
+        ),
+    };
     let candidates = prediction
         .masks
         .iter()
@@ -560,11 +668,11 @@ fn predict(
         .map(|candidate| candidate.candidate)
         .unwrap_or(0);
     Ok(SamPreviewResponse {
-        prompt_revision: prompts.revision,
+        prompt_revision,
         image_recipe_revision: recipe_revision,
         candidates,
         selected_candidate,
-        predictor: "blockflow-sam2.1-hiera-tiny".into(),
+        predictor: predictor_name.into(),
     })
 }
 
@@ -572,7 +680,7 @@ fn start_video(
     id: &str,
     images: Vec<SamImage>,
     request: SamPropagationRequest,
-    checkpoint: &PathBuf,
+    model: &(Sam2Variant, PathBuf),
     video_predictor: &mut Option<Result<VideoPredictor, String>>,
     videos: &mut HashMap<String, VideoEntry>,
     propagations: &Arc<Mutex<HashMap<String, Arc<PropagationRecord>>>>,
@@ -594,7 +702,7 @@ fn start_video(
         return Err("SAM propagation crops are not spatially aligned".into());
     }
     let predictor = video_predictor
-        .get_or_insert_with(|| VideoPredictor::load(Sam2Variant::HieraTiny, checkpoint))
+        .get_or_insert_with(|| VideoPredictor::load(model.0, &model.1))
         .as_ref()
         .map_err(Clone::clone)?;
     let frames = images

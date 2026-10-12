@@ -7,11 +7,14 @@ use std::{fs, path::PathBuf, time::Instant};
 
 use blockflow::sam::{
     rasterize_mask_strokes, BoxPrompt, CachedPredictor, MaskRasterShape, PointPrompt, PromptSet,
-    Sam2Variant,
+    Sam1CachedPredictor, Sam2Variant,
+};
+use blockflow::sam_training::{
+    Sam1DecoderTrainingSession, Sam2DecoderLossConfig, Sam2TrainingDevice,
 };
 use clap::Parser;
 use newvolim_portable::{
-    routes::portable_xy_crop_rgba,
+    routes::{portable_xy_crop_rgba, rgba_over_black_rgb},
     session::{DatasetPixels, LocalSession},
 };
 use newvolim_scene::{ChannelState, ChannelWindow, LayerId};
@@ -23,8 +26,14 @@ struct Args {
     zarr: PathBuf,
     #[arg(long)]
     checkpoint: PathBuf,
+    /// Load the checkpoint as a native SAM1 ViT-B / micro-sam model.
+    #[arg(long)]
+    sam1: bool,
     #[arg(long)]
     output: PathBuf,
+    /// Optional path for the unmodified image passed to SAM.
+    #[arg(long)]
+    input_output: Option<PathBuf>,
     #[arg(long, default_value_t = 0)]
     channel: usize,
     #[arg(long, default_value_t = 0)]
@@ -32,12 +41,18 @@ struct Args {
     /// Maximum composed image side. Larger planes are sampled by ROZT's pyramid-aware composer.
     #[arg(long, default_value_t = 1024)]
     maximum_side: u32,
+    /// Optional crop in source-image coordinates: x0 y0 x1 y1.
+    #[arg(long, num_args = 4)]
+    crop_bounds: Option<Vec<f64>>,
     /// Positive prompt X in composed-image pixels. Defaults to the image centre.
     #[arg(long)]
     point_x: Option<f32>,
     /// Positive prompt Y in composed-image pixels. Defaults to the image centre.
     #[arg(long)]
     point_y: Option<f32>,
+    /// Additional negative point in composed-image pixels, as x y. Repeatable.
+    #[arg(long, num_args = 2)]
+    negative_point: Vec<f32>,
     /// Optional box in composed-image pixels: x0 y0 x1 y1.
     #[arg(long, num_args = 4)]
     bounding_box: Option<Vec<f32>>,
@@ -46,6 +61,9 @@ struct Args {
     mask_radius: Option<f32>,
     #[arg(long, default_value_t = 512 * 1024 * 1024_u64)]
     memory_bytes: u64,
+    /// SAM1 only: perform one native decoder update, save the overlay, and reload it for inference.
+    #[arg(long)]
+    train_smoke_decoder: Option<PathBuf>,
 }
 
 fn main() {
@@ -73,24 +91,44 @@ fn run(args: Args) -> Result<(), String> {
         return Err(format!("z={} is outside depth {depth}", args.z));
     }
     let compose_started = Instant::now();
-    let crop = portable_xy_crop_rgba(
-        &session,
-        args.z,
-        [0.0, 0.0, width as f64, height as f64],
-        args.maximum_side,
-    )?;
+    let source_bounds = args
+        .crop_bounds
+        .as_deref()
+        .map(|bounds| [bounds[0], bounds[1], bounds[2], bounds[3]])
+        .unwrap_or([0.0, 0.0, width as f64, height as f64]);
+    let crop = portable_xy_crop_rgba(&session, args.z, source_bounds, args.maximum_side)?;
     let compose_ms = compose_started.elapsed().as_secs_f64() * 1_000.0;
-    let rgb = crop
-        .rgba
-        .chunks_exact(4)
-        .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
-        .collect::<Vec<_>>();
+    let rgb = rgba_over_black_rgb(&crop.rgba);
+    if let Some(path) = &args.input_output {
+        let frame = palace_png::RgbaFrame::new(crop.width, crop.height, crop.rgba.clone())
+            .map_err(|error| error.to_string())?;
+        fs::write(path, palace_png::encode_rgba(&frame))
+            .map_err(|error| format!("write {}: {error}", path.display()))?;
+    }
 
     let load_started = Instant::now();
-    let mut predictor = CachedPredictor::load(Sam2Variant::HieraTiny, &args.checkpoint)?;
+    enum Predictor {
+        Sam2(CachedPredictor),
+        Sam1(Sam1CachedPredictor),
+    }
+    let mut predictor = if args.sam1 {
+        Predictor::Sam1(Sam1CachedPredictor::load_vit_b(&args.checkpoint)?)
+    } else {
+        Predictor::Sam2(CachedPredictor::load(
+            Sam2Variant::HieraTiny,
+            &args.checkpoint,
+        )?)
+    };
     let load_ms = load_started.elapsed().as_secs_f64() * 1_000.0;
     let encode_started = Instant::now();
-    let generation = predictor.set_image(&rgb, crop.width as usize, crop.height as usize)?;
+    let generation = match &mut predictor {
+        Predictor::Sam2(predictor) => {
+            predictor.set_image(&rgb, crop.width as usize, crop.height as usize)?
+        }
+        Predictor::Sam1(predictor) => {
+            predictor.set_image(&rgb, crop.width as usize, crop.height as usize)?
+        }
+    };
     let encode_ms = encode_started.elapsed().as_secs_f64() * 1_000.0;
     let point = [
         args.point_x.unwrap_or(crop.width as f32 * 0.5),
@@ -112,22 +150,42 @@ fn run(args: Args) -> Result<(), String> {
         x1: bounds[2],
         y1: bounds[3],
     });
+    let mut points = vec![PointPrompt {
+        x: point[0],
+        y: point[1],
+        positive: true,
+    }];
+    points.extend(
+        args.negative_point
+            .chunks_exact(2)
+            .map(|point| PointPrompt {
+                x: point[0],
+                y: point[1],
+                positive: false,
+            }),
+    );
     let prompts = PromptSet {
-        points: vec![PointPrompt {
-            x: point[0],
-            y: point[1],
-            positive: true,
-        }],
+        points,
         bounding_box,
         mask_input,
     };
     let first_started = Instant::now();
-    let first = predictor.predict(&prompts, true)?;
+    let first = match &predictor {
+        Predictor::Sam2(predictor) => predictor.predict(&prompts, true)?,
+        Predictor::Sam1(predictor) => predictor.predict(&prompts, true)?,
+    };
     let first_ms = first_started.elapsed().as_secs_f64() * 1_000.0;
     let second_started = Instant::now();
-    let second = predictor.predict(&prompts, true)?;
+    let second = match &predictor {
+        Predictor::Sam2(predictor) => predictor.predict(&prompts, true)?,
+        Predictor::Sam1(predictor) => predictor.predict(&prompts, true)?,
+    };
     let second_ms = second_started.elapsed().as_secs_f64() * 1_000.0;
-    if predictor.embedding_generation() != Some(generation)
+    let current_generation = match &predictor {
+        Predictor::Sam2(predictor) => predictor.embedding_generation(),
+        Predictor::Sam1(predictor) => predictor.embedding_generation(),
+    };
+    if current_generation != Some(generation)
         || first.width != second.width
         || first.height != second.height
         || first.masks != second.masks
@@ -145,6 +203,13 @@ fn run(args: Args) -> Result<(), String> {
         .masks
         .get(selected)
         .ok_or("SAM candidate mask is missing")?;
+    for (index, (score, candidate)) in first.scores.iter().zip(&first.masks).enumerate() {
+        println!(
+            "candidate={index} score={score:.6} positive_pixels={}",
+            candidate.iter().filter(|value| **value > 0.0).count()
+        );
+    }
+    let training_target = mask.iter().map(|value| *value > 0.0).collect::<Vec<_>>();
     let mut rgba = crop.rgba;
     for (pixel, value) in rgba.chunks_exact_mut(4).zip(mask) {
         if *value > 0.0 {
@@ -157,6 +222,52 @@ fn run(args: Args) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     fs::write(&args.output, palace_png::encode_rgba(&frame))
         .map_err(|error| format!("write {}: {error}", args.output.display()))?;
+    if let Some(decoder_path) = &args.train_smoke_decoder {
+        if !args.sam1 {
+            return Err("--train-smoke-decoder currently requires --sam1".into());
+        }
+        drop(predictor);
+        let mut trainer = Sam1DecoderTrainingSession::load_on_device(
+            &args.checkpoint,
+            None,
+            Sam2TrainingDevice::Cpu,
+            1e-6,
+            1e-4,
+            Sam2DecoderLossConfig::default(),
+        )
+        .map_err(|error| error.to_string())?;
+        let encoded = trainer
+            .encode_image(&rgb, first.width, first.height)
+            .map_err(|error| error.to_string())?;
+        let example = trainer
+            .prepare_example_from_encoded(
+                &encoded,
+                &prompts,
+                &training_target,
+                first.width,
+                first.height,
+            )
+            .map_err(|error| error.to_string())?;
+        let metrics = trainer.step(&example).map_err(|error| error.to_string())?;
+        trainer
+            .save_decoder(decoder_path)
+            .map_err(|error| error.to_string())?;
+        drop(trainer);
+        let mut reloaded =
+            Sam1CachedPredictor::load_vit_b_with_mask_decoder(&args.checkpoint, decoder_path)?;
+        reloaded.set_image(&rgb, first.width, first.height)?;
+        let reloaded_prediction = reloaded.predict(&prompts, false)?;
+        if reloaded_prediction.masks.is_empty() {
+            return Err("reloaded SAM1 decoder overlay returned no mask".into());
+        }
+        println!(
+            "train_smoke_decoder={} loss={:.6} dice={:.6} reloaded_masks={}",
+            decoder_path.display(),
+            metrics.total_loss,
+            metrics.soft_dice,
+            reloaded_prediction.masks.len()
+        );
+    }
     println!(
         "output={} plane={}x{} level={} generation={} candidate={} score={:.4} compose_ms={compose_ms:.1} load_ms={load_ms:.1} encode_ms={encode_ms:.1} first_decode_ms={first_ms:.1} repeat_decode_ms={second_ms:.1} host_rss_bytes={} total_ms={:.1}",
         args.output.display(),

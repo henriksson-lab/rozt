@@ -60,6 +60,27 @@ pub const OPERATIONS: &[Operation] = &[
     op("POST", "/v1/auth/guest", "auth.guest", Public),
     op("POST", "/v1/auth/logout", "auth.logout", Read),
     op("GET", "/v1/auth/policy", "auth.policy", Read),
+    // Installed model metadata contains no server paths or executable arguments.
+    op("GET", "/v1/models", "models.list", Read),
+    op("POST", "/v1/model-aliases", "models.alias.set", Write),
+    op(
+        "POST",
+        "/v1/models/{model_id}/revisions/{revision_id}/archive",
+        "models.archive.set",
+        Write,
+    ),
+    op(
+        "GET",
+        "/v1/models/{model_id}/revisions/{revision_id}/artifacts/{role}",
+        "models.preview_artifact",
+        Read,
+    ),
+    op(
+        "GET",
+        "/v1/annotation-snapshots/{id}",
+        "annotation_snapshots.get",
+        Read,
+    ),
     // Rendering.
     op("POST", "/v1/frame", "frame.render", Read),
     op("GET", "/v1/frames", "frame.socket", Read),
@@ -92,6 +113,12 @@ pub const OPERATIONS: &[Operation] = &[
         Read,
     ),
     op(
+        "GET",
+        "/v1/datasets/{dataset}/annotation-snapshots",
+        "annotation_snapshots.list",
+        Read,
+    ),
+    op(
         "POST",
         "/v1/jobs/{id}/retry-cleanup",
         "jobs.retry_cleanup",
@@ -118,6 +145,12 @@ pub const OPERATIONS: &[Operation] = &[
         Read,
     ),
     op(
+        "POST",
+        "/v1/datasets/{dataset}/annotation-snapshots",
+        "annotation_snapshots.create",
+        Write,
+    ),
+    op(
         "GET",
         "/v1/datasets/{dataset}/regions",
         "dataset.regions",
@@ -134,6 +167,48 @@ pub const OPERATIONS: &[Operation] = &[
         "POST",
         "/v1/datasets/{dataset}/sam/preview",
         "sam.preview",
+        Write,
+    )),
+    unaudited(op(
+        "GET",
+        "/v1/datasets/{dataset}/sam/work-areas",
+        "sam.work_area_list",
+        Read,
+    )),
+    unaudited(op(
+        "POST",
+        "/v1/datasets/{dataset}/sam/work-areas",
+        "sam.work_area_create",
+        Write,
+    )),
+    unaudited(op(
+        "GET",
+        "/v1/datasets/{dataset}/sam/work-areas/{id}",
+        "sam.work_area_read",
+        Read,
+    )),
+    unaudited(op(
+        "PATCH",
+        "/v1/datasets/{dataset}/sam/work-areas/{id}",
+        "sam.work_area_edit",
+        Write,
+    )),
+    op(
+        "DELETE",
+        "/v1/datasets/{dataset}/sam/work-areas/{id}",
+        "sam.work_area_delete",
+        Write,
+    ),
+    unaudited(op(
+        "GET",
+        "/v1/datasets/{dataset}/sam/work-areas/{id}/preview",
+        "sam.work_area_preview",
+        Read,
+    )),
+    unaudited(op(
+        "DELETE",
+        "/v1/datasets/{dataset}/sam/work-areas/{id}/prompts",
+        "sam.work_area_clear",
         Write,
     )),
     unaudited(op(

@@ -844,20 +844,56 @@ impl FeatureStore {
                 (p[3] * spacing_xyz[0]) as f32,
             ]
         };
+        let fade = |times: &[f64]| {
+            let distance = times
+                .iter()
+                .map(|time| (time - f64::from(t)).abs())
+                .fold(0.0, f64::max);
+            (1.0 - distance / window).clamp(0.15, 1.0)
+        };
+        let width_pixels = trails.width_pixels.clamp(0.5, 16.0);
         for segment in &response.segments {
             let [r, g, b, _] = hashed_color(segment.track);
             for pair in segment.points.windows(2) {
-                let distance = (pair[0][0] - f64::from(t))
-                    .abs()
-                    .max((pair[1][0] - f64::from(t)).abs());
-                let alpha = (1.0 - distance / window).clamp(0.15, 1.0);
-                set.segments.push(MarkerSegment {
-                    from_zyx: place(&pair[0]),
-                    to_zyx: place(&pair[1]),
-                    width_pixels: trails.width_pixels.clamp(0.5, 16.0),
-                    rgba: [r, g, b, (alpha * 255.0).round() as u8],
-                });
+                let rgba = [
+                    r,
+                    g,
+                    b,
+                    (fade(&[pair[0][0], pair[1][0]]) * 255.0).round() as u8,
+                ];
+                // Gaps are dashed, as in 2D: an odd number of pieces, every other one drawn,
+                // about two voxels each.
+                let pieces = if segment.kind == Some(3) {
+                    let length = ((pair[1][1] - pair[0][1]).powi(2)
+                        + (pair[1][2] - pair[0][2]).powi(2)
+                        + (pair[1][3] - pair[0][3]).powi(2))
+                    .sqrt();
+                    ((length / 2.0).round() as usize).clamp(3, 21) | 1
+                } else {
+                    1
+                };
+                let (from, to) = (place(&pair[0]), place(&pair[1]));
+                let lerp = |f: f32| std::array::from_fn(|i| from[i] + (to[i] - from[i]) * f);
+                for piece in (0..pieces).step_by(2) {
+                    set.segments.push(MarkerSegment {
+                        from_zyx: lerp(piece as f32 / pieces as f32),
+                        to_zyx: lerp((piece + 1) as f32 / pieces as f32),
+                        width_pixels,
+                        rgba,
+                    });
+                }
             }
+        }
+        // Divisions and merges as fixed-size dots after the overlay's markers (they are not
+        // counted in its marker stats).
+        for event in &response.events {
+            let [r, g, b] = trail_event_color(event.kind);
+            set.points.push(MarkerPoint {
+                position_zyx: place(&event.at),
+                radius_world: 0.0,
+                radius_pixels: (width_pixels * 2.5).max(4.0),
+                rgba: [r, g, b, (fade(&[event.at[0]]) * 255.0).round() as u8],
+            });
         }
         Ok(())
     }
@@ -2642,23 +2678,47 @@ impl FeatureStore {
         };
         let in_window = |row: usize| (lo..=hi).contains(&set.time_of_row[row]);
         let mut segments = Vec::new();
+        // (kind, row): a division at the dividing track's last row, a merge at the merged
+        // track's first row. Either side of the event being drawn is enough to show it.
+        let mut events = BTreeSet::new();
         for track in &tracks {
             let node = &set.tracks[track];
-            let points: Vec<[f64; 4]> = node
+            let rows: Vec<usize> = node
                 .rows
                 .iter()
                 .copied()
                 .filter(|&r| in_window(r))
-                .map(place)
                 .collect();
-            if !points.is_empty() {
+            // The track's own path, broken where frames are missing: gap closures are drawn as
+            // separate connectors, like gap links between tracks.
+            let mut piece: Vec<[f64; 4]> = Vec::new();
+            for (index, &row) in rows.iter().enumerate() {
+                if index > 0 {
+                    let previous = rows[index - 1];
+                    if set.time_of_row[row] > set.time_of_row[previous] + 1 {
+                        segments.push(crate::tracking::TrailSegment {
+                            track: *track,
+                            kind: None,
+                            points: std::mem::take(&mut piece),
+                        });
+                        segments.push(crate::tracking::TrailSegment {
+                            track: *track,
+                            kind: Some(3),
+                            points: vec![place(previous), place(row)],
+                        });
+                    }
+                }
+                piece.push(place(row));
+            }
+            if !piece.is_empty() {
                 segments.push(crate::tracking::TrailSegment {
                     track: *track,
                     kind: None,
-                    points,
+                    points: piece,
                 });
             }
             let first = node.rows[0];
+            let last = *node.rows.last().expect("non-empty");
             for edge in &node.parents {
                 let parent_last = *set.tracks[&edge.track].rows.last().expect("non-empty");
                 if in_window(first) && in_window(parent_last) {
@@ -2668,13 +2728,35 @@ impl FeatureStore {
                         points: vec![place(parent_last), place(first)],
                     });
                 }
+                if edge.kind == 1 {
+                    events.insert((1u8, parent_last, edge.track));
+                }
+            }
+            if node.parents.iter().any(|edge| edge.kind == 2) {
+                events.insert((2, first, *track));
+            }
+            if node.children.iter().any(|edge| edge.kind == 1) {
+                events.insert((1, last, *track));
+            }
+            for edge in node.children.iter().filter(|edge| edge.kind == 2) {
+                events.insert((2, set.tracks[&edge.track].rows[0], edge.track));
             }
         }
+        let events = events
+            .into_iter()
+            .filter(|&(_, row, _)| in_window(row))
+            .map(|(kind, row, track)| crate::tracking::TrailEvent {
+                track,
+                kind,
+                at: place(row),
+            })
+            .collect();
         Ok(crate::tracking::TrailsResponse {
             t,
             total_tracks: total,
             drift_applied: drift.is_some(),
             segments,
+            events,
         })
     }
 
@@ -4201,6 +4283,16 @@ fn read_native_object_table(path: &Path, name: String) -> Result<ObjectTable, St
     })
 }
 
+/// Division (kind 1) and merge (kind 2) markers, the same in the 2D and 3D views: amber and
+/// magenta, apart from any track colour's typical saturation.
+pub fn trail_event_color(kind: u8) -> [u8; 3] {
+    if kind == 2 {
+        [255, 80, 220]
+    } else {
+        [255, 200, 40]
+    }
+}
+
 #[cfg(test)]
 fn read_csv_table(path: &Path, name: String) -> Result<ObjectTable, String> {
     read_csv_table_with_identity(path, name, None)
@@ -5114,6 +5206,117 @@ mod tests {
     }
 
     #[test]
+    fn trails_dash_gaps_inside_a_track_and_mark_merges() {
+        let root = tracking_fixture();
+        // Track 9 misses t 1; tracks 3 and 4 merge into 20 at t 3.
+        fs::write(
+            root.path().join("tables/cells/table.csv"),
+            "detection_id,t_index,x,y,track_id\n1,0,10,10,1\n2,1,12,10,1\n3,2,10,10,3\n4,2,18,10,4\n20,3,14,10,20\n9,0,50,50,9\n11,2,54,50,9\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("tables/cells-tracks/table.csv"),
+            "track_id,t,x,y\n1,0,10,10\n3,2,10,10\n4,2,18,10\n20,3,14,10\n9,0,50,50\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("tables/cells-links/table.csv"),
+            "link_id,t,x,y,from_id,to_id,kind\n1,0,10,10,1,2,0\n2,1,12,10,2,3,1\n3,1,12,10,2,4,1\n4,2,10,10,3,20,2\n5,2,18,10,4,20,2\n6,0,50,50,9,11,3\n",
+        )
+        .unwrap();
+        let store = FeatureStore::default();
+        let everywhere = [0.0, 100.0, 0.0, 100.0, -1.0, 1.0];
+        let gap = store
+            .tracking_trails(
+                root.path(),
+                "cells",
+                2,
+                5,
+                5,
+                everywhere,
+                false,
+                100,
+                Some(&[9]),
+            )
+            .unwrap();
+        let pieces: Vec<(Option<u8>, Vec<f64>)> = gap
+            .segments
+            .iter()
+            .map(|s| (s.kind, s.points.iter().map(|p| p[0]).collect()))
+            .collect();
+        assert_eq!(
+            pieces,
+            [
+                (None, vec![0.0]),
+                (Some(3), vec![0.0, 2.0]),
+                (None, vec![2.0])
+            ]
+        );
+        assert!(gap.events.is_empty());
+        // In 3D the 4-voxel gap is dashed: three pieces, the outer two drawn.
+        let request = ObjectOverlayRequest {
+            t: Some(2),
+            trails: Some(newvolim_protocol::TrailOverlay {
+                back: 5,
+                forward: 0,
+                drift: false,
+                width_pixels: 2.0,
+                max_tracks: 100,
+                only: Some(vec![9]),
+            }),
+            ..overlay("cells")
+        };
+        let set = store
+            .object_markers(root.path(), &[request], [1.0, 1.0, 1.0], 100)
+            .unwrap();
+        let xs: Vec<[f32; 2]> = set
+            .segments
+            .iter()
+            .map(|s| [s.from_zyx[2], s.to_zyx[2]])
+            .collect();
+        assert_eq!(xs.len(), 2);
+        assert!((xs[0][0] - 50.0).abs() < 1e-4 && (xs[0][1] - 50.0 - 4.0 / 3.0).abs() < 1e-4);
+        assert!((xs[1][0] - 50.0 - 8.0 / 3.0).abs() < 1e-4 && (xs[1][1] - 54.0).abs() < 1e-4);
+
+        // From either side of the merge, it is marked once at track 20's first detection.
+        for only in [[3u64], [20]] {
+            let merge = store
+                .tracking_trails(
+                    root.path(),
+                    "cells",
+                    3,
+                    1,
+                    0,
+                    everywhere,
+                    false,
+                    100,
+                    Some(&only),
+                )
+                .unwrap();
+            assert!(merge.events.contains(&crate::tracking::TrailEvent {
+                track: 20,
+                kind: 2,
+                at: [3.0, 0.0, 10.0, 14.0]
+            }));
+        }
+        // A division outside the time window is not marked.
+        let late = store
+            .tracking_trails(
+                root.path(),
+                "cells",
+                3,
+                0,
+                0,
+                everywhere,
+                false,
+                100,
+                Some(&[3]),
+            )
+            .unwrap();
+        assert!(late.events.iter().all(|event| event.kind != 1));
+    }
+
+    #[test]
     fn a_tracking_result_is_recognised_and_its_lineage_answered() {
         let root = tracking_fixture();
         let store = FeatureStore::default();
@@ -5170,6 +5373,15 @@ mod tests {
         assert_eq!(
             trails.segments.iter().filter(|s| s.kind == Some(1)).count(),
             2
+        );
+        // The division shows once, at track 1's last detection (t 1, x 12), in amber.
+        assert_eq!(
+            trails.events,
+            [crate::tracking::TrailEvent {
+                track: 1,
+                kind: 1,
+                at: [1.0, 0.0, 10.0, 12.0]
+            }]
         );
         // With drift removal, frame 1's point (x=12, drift 2) moves into frame 2's position
         // (drift 4): x = 12 - 2 + 4 = 14.
@@ -5284,6 +5496,15 @@ mod tests {
         // The older step fades more than the one reaching the shown frame.
         let alpha = |to_x: f32| nine.iter().find(|s| s.to_zyx[2] == to_x).unwrap().rgba[3];
         assert!(alpha(26.0) < alpha(27.0));
+        // The division is a dot at track 1's last detection (x 12, y 10), after the markers.
+        let [r, g, b] = trail_event_color(1);
+        let dots: Vec<_> = set
+            .points
+            .iter()
+            .filter(|p| p.rgba[..3] == [r, g, b])
+            .collect();
+        assert_eq!(dots.len(), 1);
+        assert_eq!(dots[0].position_zyx, [0.0, 5.0, 6.0]);
         // No timepoint, no trails.
         let timeless = ObjectOverlayRequest { t: None, ..request };
         let set = store

@@ -1,5 +1,6 @@
 /target/
 /.tools/
 /crates/newvolim-ui/dist/
+/test-data/
 # Nested repository (henriksson-lab/palace-dev); referenced by path, versioned separately.
 /palace-dev/

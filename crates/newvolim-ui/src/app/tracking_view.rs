@@ -369,9 +369,19 @@ impl Session {
             self.request_volume();
         }
         if let Some(bounds) = self.last_object_bounds.get_value() {
-            self.load_trails(bounds);
+            self.load_trails(0, bounds);
         } else if !self.trail_settings.get_untracked().enabled {
-            self.trails.set(Vec::new());
+            self.trails.set(Default::default());
+        }
+        for (index, bounds) in self
+            .last_side_object_bounds
+            .get_value()
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(bounds) = bounds {
+                self.load_trails(index + 1, bounds);
+            }
         }
     }
 
@@ -412,17 +422,20 @@ impl Session {
         })
     }
 
-    /// Trails of every tracking result for the XY viewport `bounds` at the current timepoint.
-    pub(super) fn load_trails(self, bounds: [f64; 6]) {
+    /// Trails of every tracking result for slice pane `pane`'s viewport `bounds` (XYZ voxel
+    /// ranges, the cut axis a slab around the slice) at the current timepoint.
+    pub(super) fn load_trails(self, pane: usize, bounds: [f64; 6]) {
         let settings = self.trail_settings.get_untracked();
-        let generation = self.trail_generation.get_value().wrapping_add(1);
-        self.trail_generation.set_value(generation);
+        let generation = self.trail_generation.get_value()[pane].wrapping_add(1);
+        self.trail_generation
+            .update_value(|stored| stored[pane] = generation);
         let sets = self.tracking.get_untracked();
         let Some(dataset) = self.dataset.get_untracked() else {
             return;
         };
         if !settings.enabled || sets.is_empty() {
-            self.trails.set(Vec::new());
+            self.trails
+                .update(|trails| trails[pane] = PaneTrails::default());
             return;
         }
         let origin = self.origin.get_untracked();
@@ -457,18 +470,21 @@ impl Session {
             })
             .collect();
         spawn_local(async move {
-            let mut segments = Vec::new();
+            let mut trails = PaneTrails::default();
             for url in urls {
                 match get_json::<TrailsResponse>(&url).await {
-                    Ok(response) => segments.extend(response.segments),
+                    Ok(response) => {
+                        trails.segments.extend(response.segments);
+                        trails.events.extend(response.events);
+                    }
                     Err(message) => {
                         self.fail(format!("trails: {message}"));
                         return;
                     }
                 }
             }
-            if self.trail_generation.get_value() == generation {
-                self.trails.set(segments);
+            if self.trail_generation.get_value()[pane] == generation {
+                self.trails.update(|stored| stored[pane] = trails);
             }
         });
     }

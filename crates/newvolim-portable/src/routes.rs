@@ -3093,12 +3093,46 @@ pub struct PortableXyCrop {
     pub z: u32,
 }
 
+/// Composite straight-alpha sRGB pixels over black for models that accept opaque RGB input.
+/// Slice rendering stores channel intensity partly in alpha (for example, a white grayscale
+/// channel is `[255, 255, 255, intensity]`), so simply dropping alpha destroys the image.
+pub fn rgba_over_black_rgb(rgba: &[u8]) -> Vec<u8> {
+    rgba.chunks_exact(4)
+        .flat_map(|pixel| {
+            let alpha = u16::from(pixel[3]);
+            [
+                ((u16::from(pixel[0]) * alpha + 127) / 255) as u8,
+                ((u16::from(pixel[1]) * alpha + 127) / 255) as u8,
+                ((u16::from(pixel[2]) * alpha + 127) / 255) as u8,
+            ]
+        })
+        .collect()
+}
+
 pub fn portable_xy_crop_rgba(
     session: &LocalSession,
     z: u32,
     bounds: [f64; 4],
     maximum_side: u32,
 ) -> Result<PortableXyCrop, String> {
+    portable_plane_crop_rgba(session, 2, z, bounds, maximum_side)
+}
+
+/// A bounded crop of any orthogonal plane. `cut_axis` is an XYZ axis; bounds use the plane's
+/// horizontal and vertical level-zero axes (XY, XZ, or YZ respectively).
+pub fn portable_plane_crop_rgba(
+    session: &LocalSession,
+    cut_axis: usize,
+    cut_index: u32,
+    bounds: [f64; 4],
+    maximum_side: u32,
+) -> Result<PortableXyCrop, String> {
+    let (h_axis, v_axis, plane_index) = match cut_axis {
+        2 => (0, 1, 0),
+        1 => (0, 2, 1),
+        0 => (1, 2, 2),
+        _ => return Err("orthogonal crop cut axis is outside XYZ".into()),
+    };
     let limits = LayerRenderLimits::new(4, 4);
     let base = session
         .local_layer_render_requests(limits)
@@ -3108,27 +3142,34 @@ pub fn portable_xy_crop_rgba(
         .ok_or_else(|| "no image layer to crop".to_owned())?;
     let shape0: [u64; 3] = std::array::from_fn(|axis| base.source.spatial_shape(axis));
     let voxel_shape_xyz = shape0.map(|extent| u32::try_from(extent).unwrap_or(u32::MAX));
-    let x0 = bounds[0].min(bounds[2]).clamp(0.0, shape0[0] as f64);
-    let y0 = bounds[1].min(bounds[3]).clamp(0.0, shape0[1] as f64);
-    let x1 = bounds[0].max(bounds[2]).clamp(0.0, shape0[0] as f64);
-    let y1 = bounds[1].max(bounds[3]).clamp(0.0, shape0[1] as f64);
+    let x0 = bounds[0].min(bounds[2]).clamp(0.0, shape0[h_axis] as f64);
+    let y0 = bounds[1].min(bounds[3]).clamp(0.0, shape0[v_axis] as f64);
+    let x1 = bounds[0].max(bounds[2]).clamp(0.0, shape0[h_axis] as f64);
+    let y1 = bounds[1].max(bounds[3]).clamp(0.0, shape0[v_axis] as f64);
     let extent_xy = [(x1 - x0).max(1.0), (y1 - y0).max(1.0)];
     let output_scale = (maximum_side.max(1) as f64 / extent_xy[0].max(extent_xy[1])).min(1.0);
     let pane_size = [
         (extent_xy[0] * output_scale).round().max(1.0) as u32,
         (extent_xy[1] * output_scale).round().max(1.0) as u32,
     ];
-    let fit = (pane_size[0] as f64 / shape0[0].max(1) as f64)
-        .min(pane_size[1] as f64 / shape0[1].max(1) as f64);
+    let fit = (pane_size[0] as f64 / shape0[h_axis].max(1) as f64)
+        .min(pane_size[1] as f64 / shape0[v_axis].max(1) as f64);
     let zoom = (pane_size[0] as f64 / extent_xy[0] / fit).max(0.01);
-    let focus = [(x0 + x1) * 0.5, (y0 + y1) * 0.5, z as f64];
-    let crosshair = [
-        focus[0].round() as u32,
-        focus[1].round() as u32,
-        z.min(voxel_shape_xyz[2].saturating_sub(1)),
-    ];
+    let mut focus = [0.0; 3];
+    focus[h_axis] = (x0 + x1) * 0.5;
+    focus[v_axis] = (y0 + y1) * 0.5;
+    focus[cut_axis] = cut_index as f64;
+    let mut crosshair = std::array::from_fn(|axis| focus[axis].round() as u32);
+    crosshair[cut_axis] = cut_index.min(voxel_shape_xyz[cut_axis].saturating_sub(1));
     let ((width, height, rgba), level) = portable_orthogonal_view_plane(
-        session, &base, shape0, crosshair, focus, pane_size, zoom, 0,
+        session,
+        &base,
+        shape0,
+        crosshair,
+        focus,
+        pane_size,
+        zoom,
+        plane_index,
     )?;
     Ok(PortableXyCrop {
         width,
@@ -3138,7 +3179,7 @@ pub fn portable_xy_crop_rgba(
         origin_xy: [x0, y0],
         extent_xy,
         voxel_shape_xyz,
-        z: crosshair[2],
+        z: crosshair[cut_axis],
     })
 }
 
@@ -4534,6 +4575,14 @@ pub fn portable_scene_world_rays(
 mod tests {
     use super::*;
     use palace_frame::render_local_zarr_with_camera_attachments;
+
+    #[test]
+    fn rgba_model_input_composites_straight_alpha_over_black() {
+        assert_eq!(
+            rgba_over_black_rgb(&[255, 255, 255, 144, 200, 100, 50, 128, 7, 8, 9, 0]),
+            vec![144, 144, 144, 100, 50, 25, 0, 0, 0]
+        );
+    }
 
     /// The session's chunk cache: the second frame's pages are the first's, word for word, and
     /// read nothing from disk; a zoomed-out camera picks the level that fits without trying the
