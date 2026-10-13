@@ -4758,6 +4758,7 @@ dependencies = [
  "base64 0.22.1",
  "blockflow",
  "newvolim-io",
+ "newvolim-protocol",
  "newvolim-render",
  "newvolim-residency",
  "newvolim-scene",
@@ -4806,6 +4807,7 @@ name = "newvolim-scene"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "newvolim-protocol",
  "serde",
  "serde_json",
 ]

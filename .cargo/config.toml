@@ -5,4 +5,7 @@
 CMAKE_POLICY_VERSION_MINIMUM = "3.5"
 
 [target.wasm32-unknown-unknown]
-rustflags = ['--cfg', 'getrandom_backend="wasm_js"']
+# The UI builds several rich, generic Leptos pane trees. wasm's default 1 MiB stack can be
+# exhausted while one of those trees is mounted, which traps the whole app and leaves the old
+# page visible but inert. Keep enough stack for route transitions as the pane components grow.
+rustflags = ['--cfg', 'getrandom_backend="wasm_js"', '-C', 'link-arg=-zstack-size=4194304']

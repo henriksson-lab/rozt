@@ -11,6 +11,7 @@ use crate::session::{
     portable_scalar_type, LocalLayerRenderRequest, LocalSession, SpatialChunkRegion,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
+use newvolim_protocol::OrthogonalPlane;
 use newvolim_render::{
     annotation_overlay, pick_annotation_overlays, project_annotation_overlays, AnnotationProjector,
     ColorEncoding, ColorFormat, DepthAttachment, FrameProgress, LayerRenderLimits, OverlayStyle,
@@ -2747,8 +2748,10 @@ pub struct PortableOrthogonalViewSlices {
 #[serde(rename_all = "camelCase")]
 pub struct ProfileSample {
     pub distance: f32,
+    /// Plane-local coordinates. The field names are retained for old clients.
     pub x: f32,
     pub y: f32,
+    pub xyz: [f32; 3],
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -2762,6 +2765,9 @@ pub struct ProfileChannel {
 #[serde(rename_all = "camelCase")]
 pub struct LineProfile {
     pub level: u32,
+    pub plane: OrthogonalPlane,
+    pub cut: u32,
+    /// Compatibility field for the former XY-only response.
     pub z: u32,
     pub pixel_length: f64,
     pub physical_length: Option<f64>,
@@ -2773,19 +2779,20 @@ pub struct LineProfile {
 /// Sample raw channel values along an XY line while reading only the chunks crossed by it.
 /// The endpoints and Z coordinate use level-zero voxel coordinates; `level` selects the pyramid
 /// that supplies the samples, normally the level currently displayed by the browser.
-pub fn portable_xy_line_profile(
+pub fn portable_plane_line_profile(
     session: &LocalSession,
+    plane: OrthogonalPlane,
     level: u32,
     from: [f64; 2],
     to: [f64; 2],
-    z: f64,
+    cut: f64,
     channels: &[usize],
     maximum_samples: usize,
 ) -> Result<LineProfile, String> {
     if from
         .iter()
         .chain(&to)
-        .chain(std::iter::once(&z))
+        .chain(std::iter::once(&cut))
         .any(|value| !value.is_finite())
     {
         return Err("profile coordinates must be finite".into());
@@ -2811,29 +2818,33 @@ pub fn portable_xy_line_profile(
         .next()
         .map(|request| std::array::from_fn(|axis| request.source.spatial_shape(axis).max(1)))
         .ok_or_else(|| "no level-zero image layer to sample".to_owned())?;
+    let frame = plane.frame();
+    let (h_axis, v_axis, cut_axis) = frame.axis_indices();
     let source_point = |point: [f64; 2]| {
         [
-            (point[0] * shape[0] as f64 / shape0[0] as f64)
-                .clamp(0.0, shape[0].saturating_sub(1) as f64),
-            (point[1] * shape[1] as f64 / shape0[1] as f64)
-                .clamp(0.0, shape[1].saturating_sub(1) as f64),
+            (point[0] * shape[h_axis] as f64 / shape0[h_axis] as f64)
+                .clamp(0.0, shape[h_axis].saturating_sub(1) as f64),
+            (point[1] * shape[v_axis] as f64 / shape0[v_axis] as f64)
+                .clamp(0.0, shape[v_axis].saturating_sub(1) as f64),
         ]
     };
     let source_from = source_point(from);
     let source_to = source_point(to);
     let source_length = (source_to[0] - source_from[0]).hypot(source_to[1] - source_from[1]);
     let count = ((source_length.ceil() as usize).saturating_add(1)).clamp(2, maximum_samples);
-    let source_z = (z * shape[2] as f64 / shape0[2] as f64)
+    let source_cut = (cut * shape[cut_axis] as f64 / shape0[cut_axis] as f64)
         .floor()
-        .clamp(0.0, shape[2].saturating_sub(1) as f64) as u64;
+        .clamp(0.0, shape[cut_axis].saturating_sub(1) as f64) as u64;
     let coordinates = (0..count)
         .map(|sample| {
             let t = sample as f64 / (count - 1) as f64;
-            [
-                (source_from[0] + (source_to[0] - source_from[0]) * t).round() as u64,
-                (source_from[1] + (source_to[1] - source_from[1]) * t).round() as u64,
-                source_z,
-            ]
+            frame.plane_to_xyz(
+                [
+                    (source_from[0] + (source_to[0] - source_from[0]) * t).round() as u64,
+                    (source_from[1] + (source_to[1] - source_from[1]) * t).round() as u64,
+                ],
+                source_cut,
+            )
         })
         .collect::<Vec<_>>();
     let chunk_shape: [u64; 3] =
@@ -2853,26 +2864,37 @@ pub fn portable_xy_line_profile(
     indices.sort_unstable();
     indices.dedup();
     let line_length = (to[0] - from[0]).hypot(to[1] - from[1]);
+    let from_xyz = frame.plane_to_xyz(from, cut);
+    let to_xyz = frame.plane_to_xyz(to, cut);
     let physical_length = session
-        .voxel_point_physical_f64([from[0], from[1], z])
+        .voxel_point_physical_f64(from_xyz)
         .and_then(|start| {
-            session
-                .voxel_point_physical_f64([to[0], to[1], z])
-                .map(|end| (end[0] - start[0]).hypot(end[1] - start[1]))
+            session.voxel_point_physical_f64(to_xyz).map(|end| {
+                end.iter()
+                    .zip(start)
+                    .map(|(end, start)| (end - start).powi(2))
+                    .sum::<f64>()
+                    .sqrt()
+            })
         })
         .ok()
         .filter(|length| length.is_finite());
     let physical_unit = session
-        .portable_layer_xy_unit(request.layer.layer_id)
+        .portable_layer_plane_unit(request.layer.layer_id, h_axis, v_axis)
         .ok()
         .flatten();
     let samples = (0..count)
         .map(|sample| {
             let t = sample as f64 / (count - 1) as f64;
+            let uv = [
+                (from[0] + (to[0] - from[0]) * t) as f32,
+                (from[1] + (to[1] - from[1]) * t) as f32,
+            ];
             ProfileSample {
                 distance: (line_length * t) as f32,
-                x: (from[0] + (to[0] - from[0]) * t) as f32,
-                y: (from[1] + (to[1] - from[1]) * t) as f32,
+                x: uv[0],
+                y: uv[1],
+                xyz: frame.plane_to_xyz(uv, cut as f32),
             }
         })
         .collect::<Vec<_>>();
@@ -2927,13 +2949,37 @@ pub fn portable_xy_line_profile(
         .collect::<Result<Vec<_>, String>>()?;
     Ok(LineProfile {
         level,
-        z: z.clamp(0.0, shape0[2].saturating_sub(1) as f64) as u32,
+        plane,
+        cut: cut.clamp(0.0, shape0[cut_axis].saturating_sub(1) as f64) as u32,
+        z: from_xyz[2].clamp(0.0, shape0[2].saturating_sub(1) as f64) as u32,
         pixel_length: line_length,
         physical_length,
         physical_unit,
         samples,
         channels,
     })
+}
+
+/// Compatibility wrapper for callers that have not migrated from the XY-only API.
+pub fn portable_xy_line_profile(
+    session: &LocalSession,
+    level: u32,
+    from: [f64; 2],
+    to: [f64; 2],
+    z: f64,
+    channels: &[usize],
+    maximum_samples: usize,
+) -> Result<LineProfile, String> {
+    portable_plane_line_profile(
+        session,
+        OrthogonalPlane::Xy,
+        level,
+        from,
+        to,
+        z,
+        channels,
+        maximum_samples,
+    )
 }
 
 pub fn portable_pyramid_shapes_xyz(session: &LocalSession) -> Result<Vec<[u32; 3]>, String> {
@@ -2962,12 +3008,15 @@ pub fn portable_pyramid_shapes_xyz(session: &LocalSession) -> Result<Vec<[u32; 3
     Ok(shapes)
 }
 
-/// One native-resolution, source-aligned XY tile for the browser's progressive 2D cache.
-pub fn portable_xy_tile_png(
+/// One native-resolution, source-aligned tile for an orthogonal browser cache. `cut` is expressed
+/// in level-zero voxels so a pyramid change does not move the selected slice.
+pub fn portable_plane_tile_png(
     session: &LocalSession,
+    plane: OrthogonalPlane,
     level: u32,
-    tile_x: u32,
-    tile_y: u32,
+    cut: u32,
+    tile_u: u32,
+    tile_v: u32,
     tile_edge: u32,
     window_overrides: &[(usize, [f64; 2])],
 ) -> Result<(Vec<u8>, [u32; 2]), String> {
@@ -2979,35 +3028,55 @@ pub fn portable_xy_tile_png(
         .next()
         .ok_or_else(|| "no image layer to tile".to_owned())?;
     let shape: [u64; 3] = std::array::from_fn(|axis| request.source.spatial_shape(axis));
+    let shape0: [u64; 3] = session
+        .local_layer_render_requests_at_level(limits, 0)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|base| base.layer.layer_id == request.layer.layer_id)
+        .map(|base| std::array::from_fn(|axis| base.source.spatial_shape(axis)))
+        .ok_or_else(|| "image layer has no level-zero source".to_owned())?;
+    let frame = plane.frame();
+    let (h_axis, v_axis, cut_axis) = frame.axis_indices();
     let origin = [
-        u64::from(tile_x) * u64::from(tile_edge),
-        u64::from(tile_y) * u64::from(tile_edge),
+        u64::from(tile_u) * u64::from(tile_edge),
+        u64::from(tile_v) * u64::from(tile_edge),
     ];
-    if origin[0] >= shape[0] || origin[1] >= shape[1] {
-        return Err("XY tile is outside the pyramid level".into());
+    if origin[0] >= shape[h_axis] || origin[1] >= shape[v_axis] {
+        return Err(format!(
+            "{} tile is outside the pyramid level",
+            plane.label()
+        ));
     }
     let extent = [
-        u32::try_from((shape[0] - origin[0]).min(u64::from(tile_edge))).unwrap(),
-        u32::try_from((shape[1] - origin[1]).min(u64::from(tile_edge))).unwrap(),
+        u32::try_from((shape[h_axis] - origin[0]).min(u64::from(tile_edge))).unwrap(),
+        u32::try_from((shape[v_axis] - origin[1]).min(u64::from(tile_edge))).unwrap(),
     ];
     let chunk_shape: [u64; 3] =
         std::array::from_fn(|axis| request.source.spatial_chunk_shape(axis).max(1));
     let counts: [u64; 3] = std::array::from_fn(|axis| shape[axis].div_ceil(chunk_shape[axis]));
-    let chunk_min = [origin[0] / chunk_shape[0], origin[1] / chunk_shape[1]];
-    let chunk_max = [
-        (origin[0] + u64::from(extent[0]) - 1) / chunk_shape[0],
-        (origin[1] + u64::from(extent[1]) - 1) / chunk_shape[1],
+    let chunk_min = [
+        origin[0] / chunk_shape[h_axis],
+        origin[1] / chunk_shape[v_axis],
     ];
-    let z = 0_u64;
+    let chunk_max = [
+        (origin[0] + u64::from(extent[0]) - 1) / chunk_shape[h_axis],
+        (origin[1] + u64::from(extent[1]) - 1) / chunk_shape[v_axis],
+    ];
+    let source_cut = (u64::from(cut) * shape[cut_axis] / shape0[cut_axis].max(1))
+        .min(shape[cut_axis].saturating_sub(1));
+    let cut_chunk = source_cut / chunk_shape[cut_axis];
     let mut indices = Vec::new();
-    for y in chunk_min[1]..=chunk_max[1] {
-        for x in chunk_min[0]..=chunk_max[0] {
+    for v in chunk_min[1]..=chunk_max[1] {
+        for u in chunk_min[0]..=chunk_max[0] {
+            let chunk = frame.plane_to_xyz([u, v], cut_chunk);
             indices.push(
-                u32::try_from(x + counts[0] * (y + counts[1] * z))
-                    .map_err(|_| "XY tile chunk index exceeds u32")?,
+                u32::try_from(chunk[0] + counts[0] * (chunk[1] + counts[1] * chunk[2]))
+                    .map_err(|_| "orthogonal tile chunk index exceeds u32")?,
             );
         }
     }
+    indices.sort_unstable();
+    indices.dedup();
     let words = request
         .layer
         .channels
@@ -3048,11 +3117,13 @@ pub fn portable_xy_tile_png(
         .collect::<Result<Vec<_>, String>>()?;
     let rgba = (0..usize::try_from(u64::from(extent[0]) * u64::from(extent[1])).unwrap())
         .flat_map(|pixel| {
-            let coordinate = [
-                origin[0] + pixel as u64 % u64::from(extent[0]),
-                origin[1] + pixel as u64 / u64::from(extent[0]),
-                0,
-            ];
+            let coordinate = frame.plane_to_xyz(
+                [
+                    origin[0] + pixel as u64 % u64::from(extent[0]),
+                    origin[1] + pixel as u64 / u64::from(extent[0]),
+                ],
+                source_cut,
+            );
             let chunk: [u64; 3] = std::array::from_fn(|axis| coordinate[axis] / chunk_shape[axis]);
             let index = (chunk[0] + counts[0] * (chunk[1] + counts[1] * chunk[2])) as u32;
             let position = indices
@@ -3070,13 +3141,34 @@ pub fn portable_xy_tile_png(
                 .collect::<Vec<_>>();
             let linear =
                 newvolim_render::composite_portable_scene_samples(&[(&transfers, &samples)])
-                    .expect("XY tile channel samples match transfers");
+                    .expect("orthogonal tile channel samples match transfers");
             portable_linear_premultiplied_to_srgb8(linear)
         })
         .collect::<Vec<_>>();
     let frame = palace_png::RgbaFrame::new(extent[0], extent[1], rgba)
         .map_err(|error| error.to_string())?;
     Ok((palace_png::encode_rgba(&frame), extent))
+}
+
+/// Compatibility wrapper for the former two-dimensional XY tile route.
+pub fn portable_xy_tile_png(
+    session: &LocalSession,
+    level: u32,
+    tile_x: u32,
+    tile_y: u32,
+    tile_edge: u32,
+    window_overrides: &[(usize, [f64; 2])],
+) -> Result<(Vec<u8>, [u32; 2]), String> {
+    portable_plane_tile_png(
+        session,
+        OrthogonalPlane::Xy,
+        level,
+        0,
+        tile_x,
+        tile_y,
+        tile_edge,
+        window_overrides,
+    )
 }
 
 /// A bounded XY crop composed directly from source chunks for model inference. Bounds use
@@ -3286,6 +3378,8 @@ impl OrthogonalPlanePlan {
     }
 }
 
+/// Exact screen-selected plan retained for coordinate and budget regression tests.
+#[cfg(test)]
 fn plan_orthogonal_view_plane(
     session: &LocalSession,
     base: &LocalLayerRenderRequest,
@@ -3309,8 +3403,8 @@ fn plan_orthogonal_view_plane(
     )
 }
 
-/// [`plan_orthogonal_view_plane`] at `coarsen` levels coarser than the screen asks for
-/// (clamped to the coarsest level).
+/// Plans one orthogonal plane at `coarsen` levels coarser than the screen asks for (clamped to
+/// the coarsest level).
 #[allow(clippy::too_many_arguments)]
 fn plan_orthogonal_view_plane_coarsened(
     session: &LocalSession,
@@ -6100,6 +6194,54 @@ mod tests {
             )
             .unwrap();
         root
+    }
+
+    #[test]
+    fn line_profiles_permute_plane_coordinates_without_changing_voxel_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = unique_voxel_store(dir.path());
+        let mut session = LocalSession::default();
+        session.open_local_omezarr(&root).unwrap();
+        session.prepare_default_portable_image_layer().unwrap();
+        let cases = [
+            (
+                OrthogonalPlane::Xy,
+                [0.0, 0.0],
+                [7.0, 7.0],
+                2.0,
+                [0.0, 0.0, 2.0],
+                [7.0, 7.0, 2.0],
+            ),
+            (
+                OrthogonalPlane::Xz,
+                [0.0, 0.0],
+                [7.0, 3.0],
+                5.0,
+                [0.0, 5.0, 0.0],
+                [7.0, 5.0, 3.0],
+            ),
+            (
+                OrthogonalPlane::Yz,
+                [0.0, 0.0],
+                [7.0, 3.0],
+                3.0,
+                [3.0, 0.0, 0.0],
+                [3.0, 7.0, 3.0],
+            ),
+        ];
+        for (plane, from, to, cut, first, last) in cases {
+            let profile =
+                portable_plane_line_profile(&session, plane, 0, from, to, cut, &[0], 64).unwrap();
+            assert_eq!(profile.plane, plane);
+            assert_eq!(profile.samples.first().unwrap().xyz.map(f64::from), first);
+            assert_eq!(profile.samples.last().unwrap().xyz.map(f64::from), last);
+            let voxel_value = |xyz: [f64; 3]| 256.0 * (xyz[0] + 8.0 * xyz[1] + 64.0 * xyz[2]);
+            assert_eq!(profile.channels[0].values[0] as f64, voxel_value(first));
+            assert_eq!(
+                *profile.channels[0].values.last().unwrap() as f64,
+                voxel_value(last)
+            );
+        }
     }
 
     /// Pixel → voxel of the portable orthogonal slices, measured, not assumed.

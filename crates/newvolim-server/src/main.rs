@@ -66,9 +66,10 @@ use newvolim_portable::{
     routes::{
         composite_scene_overlays, demand_scene_plan, demand_scene_plan_only, empty_scene_frame,
         full_level_scene_inputs_fitting, layer_chunk_words,
-        portable_orthogonal_slice_pngs_for_view, portable_plane_crop_rgba, portable_xy_crop_rgba,
-        portable_xy_line_profile, portable_xy_tile_png, rgba_over_black_rgb,
-        scene_route_frame_for_display, ChannelStateInput, NativePortableDrawRequest, RouteRenderer,
+        portable_orthogonal_slice_pngs_for_view, portable_plane_crop_rgba,
+        portable_plane_line_profile, portable_plane_tile_png, portable_xy_crop_rgba,
+        portable_xy_tile_png, rgba_over_black_rgb, scene_route_frame_for_display,
+        ChannelStateInput, NativePortableDrawRequest, RouteRenderer,
     },
     session::{DatasetPixels, LayerChannelSummary, LocalSession},
 };
@@ -76,16 +77,17 @@ use newvolim_protocol::{
     decode_sam_mask_patch, encode_sam_preview_binary, AccessClass, AnnotationSnapshot,
     AnnotationSnapshotCreate, AnnotationSnapshotSummary, AuthSession, JobDetail, JobEventPage,
     JobLabelPreviewSummary, JobLogSlice, JobNotification, JobNotificationReason,
-    JobOutputRootSummary, JobOutputTarget, JobRunProgress, JobSubmission, JobSummary, LabelTileQuery, LoginRequest,
-    ModelAliasRequest, ModelArchiveRequest, ModelTrainingScope, ObjectOverlayRequest, ObjectsQuery,
-    OperationPolicy, SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamMaskCandidate,
-    SamMaskMode, SamMaskSessionCreate, SamMaskSessionState, SamMaskShape, SamMaskStroke, SamPlane,
-    SamPreviewRequest, SamPreviewResponse, SamPromptSet, SamPropagationCommitRequest,
-    SamPropagationCorrection, SamPropagationRequest, SamPropagationStatus, SamRleMask, SamWorkArea,
-    SamWorkAreaCreate, SamWorkAreaImageRecipe, SamWorkAreaPublishedResult, SamWorkAreaUpdate,
-    SegmentationDimensionality, SegmentationModelRevision, SegmentationPromptCapability,
-    SegmentationTaskKind, TrainSamDecoderJobPayload, MAX_SAM_MASK_PATCH_BYTES,
-    SAM_MASK_PATCH_CONTENT_TYPE, SAM_PREVIEW_BINARY_CONTENT_TYPE,
+    JobOutputRootSummary, JobOutputTarget, JobRunProgress, JobSubmission, JobSummary,
+    LabelTileQuery, LoginRequest, ModelAliasRequest, ModelArchiveRequest, ModelTrainingScope,
+    ObjectOverlayRequest, ObjectsQuery, OperationPolicy, OrthogonalPlane, SamAcceptMode,
+    SamAcceptRequest, SamAcceptResponse, SamMaskCandidate, SamMaskMode, SamMaskSessionCreate,
+    SamMaskSessionState, SamMaskShape, SamMaskStroke, SamPreviewRequest, SamPreviewResponse,
+    SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationRequest,
+    SamPropagationStatus, SamRleMask, SamWorkArea, SamWorkAreaCreate, SamWorkAreaImageRecipe,
+    SamWorkAreaPublishedResult, SamWorkAreaUpdate, SegmentationDimensionality,
+    SegmentationModelRevision, SegmentationPromptCapability, SegmentationTaskKind,
+    TrainSamDecoderJobPayload, MAX_SAM_MASK_PATCH_BYTES, SAM_MASK_PATCH_CONTENT_TYPE,
+    SAM_PREVIEW_BINARY_CONTENT_TYPE,
 };
 use newvolim_render::{ColorEncoding, ColorFormat, DepthAttachment, PhysicalExtent, RenderTarget};
 use newvolim_residency::points::MarkerSet;
@@ -372,6 +374,11 @@ fn sam2_revision(path: &Path, variant: Sam2Variant) -> Result<SegmentationModelR
             SegmentationDimensionality::TwoD,
             SegmentationDimensionality::OrderedSequence,
         ],
+        interactive_planes: vec![
+            OrthogonalPlane::Xy,
+            OrthogonalPlane::Xz,
+            OrthogonalPlane::Yz,
+        ],
         training_scopes: vec![ModelTrainingScope::MaskDecoder],
         label_schema: None,
         pretrained: true,
@@ -398,6 +405,11 @@ fn sam1_vit_b_revision(path: &Path) -> Result<SegmentationModelRevision, String>
             SegmentationPromptCapability::PriorLogits,
         ],
         dimensionality: vec![SegmentationDimensionality::TwoD],
+        interactive_planes: vec![
+            OrthogonalPlane::Xy,
+            OrthogonalPlane::Xz,
+            OrthogonalPlane::Yz,
+        ],
         training_scopes: vec![ModelTrainingScope::MaskDecoder],
         label_schema: None,
         pretrained: true,
@@ -462,6 +474,9 @@ struct RegistryConfig {
     output_roots: Vec<JobOutputRoot>,
     listing_roots: Vec<PathBuf>,
     policy: LocalSourcePolicy,
+    /// Plate roots are indexed by the explicit dataset rescan. Listing plates is then a
+    /// metadata-only operation; individual wells are expanded only when a plate is opened.
+    plates: Arc<RwLock<PlateCatalog>>,
 }
 
 impl AppState {
@@ -507,9 +522,24 @@ impl AppState {
                 )
             })?
             .clone();
+        let plates = self
+            .registry_config
+            .plates
+            .read()
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "plate catalog lock failed".into(),
+                )
+            })?
+            .records
+            .iter()
+            .map(|record| record.summary.clone())
+            .collect();
         Ok(DatasetList {
             datasets: names,
             entries,
+            plates,
         })
     }
 }
@@ -892,6 +922,8 @@ struct Health {
 struct DatasetList {
     datasets: Vec<String>,
     entries: Vec<DatasetListEntry>,
+    /// Small plate records used to decorate the file tree without loading any wells or pixels.
+    plates: Vec<PlateListEntry>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1046,6 +1078,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         output_roots: output_roots.clone(),
         listing_roots: listing_roots.clone(),
         policy: policy.clone(),
+        plates: Arc::new(RwLock::new(PlateCatalog::default())),
     };
     // Bind the service without waiting for a recursive walk of every configured data root.
     // The rescan task below performs full dataset and overlay discovery off the async runtime
@@ -1333,6 +1366,7 @@ fn app_router(
         .route("/v1/datasets", get(list_datasets))
         .route("/v1/datasets/rescan", post(rescan_datasets))
         .route("/v1/plates", get(list_plates))
+        .route("/v1/plates/{id}", get(get_plate))
         .route("/v1/job-definitions", get(job_definitions))
         .route("/v1/job-output-roots", get(job_output_roots))
         .route("/v1/jobs", get(list_jobs).post(submit_job))
@@ -1352,12 +1386,21 @@ fn app_router(
             "/v1/jobs/{id}/preview/tiles/xy/{level}/{tile_x}/{tile_y}",
             get(job_label_preview_tile),
         )
+        .route(
+            "/v1/jobs/{id}/preview/tiles/{plane}/{level}/{cut}/{tile_u}/{tile_v}",
+            get(job_label_preview_plane_tile),
+        )
         .route("/v1/jobs/{id}/retry-cleanup", post(retry_job_cleanup))
         .route("/v1/jobs/{id}/retry", post(retry_job))
         .route("/v1/datasets/{dataset}/zarr/{*asset}", get(read_zarr_asset))
         .route(
             "/v1/datasets/{dataset}/tiles/xy/{level}/{tile_x}/{tile_y}",
             get(dataset_xy_tile),
+        )
+        .route("/v1/datasets/{dataset}/thumbnail", get(dataset_thumbnail))
+        .route(
+            "/v1/datasets/{dataset}/tiles/{plane}/{level}/{cut}/{tile_u}/{tile_v}",
+            get(dataset_plane_tile),
         )
         .route("/v1/datasets/{dataset}/features", get(dataset_features))
         .route(
@@ -1417,6 +1460,10 @@ fn app_router(
         .route(
             "/v1/datasets/{dataset}/labels/{label}/tiles/xy/{level}/{tile_x}/{tile_y}",
             get(dataset_label_tile),
+        )
+        .route(
+            "/v1/datasets/{dataset}/labels/{label}/tiles/{plane}/{level}/{cut}/{tile_u}/{tile_v}",
+            get(dataset_label_plane_tile),
         )
         .route(
             "/v1/datasets/{dataset}/labels/{label}/value",
@@ -1503,7 +1550,10 @@ fn app_router(
             post(restore_dataset_segmentation),
         )
         .route("/v1/datasets/{dataset}/regions", get(dataset_region_counts))
-        .route("/v1/datasets/{dataset}/profile/xy", get(dataset_xy_profile))
+        .route(
+            "/v1/datasets/{dataset}/profile/{plane}",
+            get(dataset_plane_profile),
+        )
         .route(
             "/v1/datasets/{dataset}/channels",
             get(dataset_channels).post(set_dataset_channel),
@@ -3135,30 +3185,67 @@ async fn submit_job(
     let root = state.resolve_dataset(&request.input_dataset)?;
     let additional_roots = if request.definition_id == "dataset.register-merge" {
         if !matches!(request.output, JobOutputTarget::SeparateDataset { .. }) {
-            return Err((StatusCode::BAD_REQUEST, "register-and-merge requires a separate output dataset".into()));
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "register-and-merge requires a separate output dataset".into(),
+            ));
         }
         let mut payload: newvolim_protocol::RegisterMergeJobPayload =
             serde_json::from_value(request.payload.clone()).map_err(|error| {
-                (StatusCode::BAD_REQUEST, format!("invalid registration payload: {error}"))
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid registration payload: {error}"),
+                )
             })?;
-        let roots = payload.moving_datasets.iter()
+        let roots = payload
+            .moving_datasets
+            .iter()
             .map(|dataset| state.resolve_dataset(dataset))
             .collect::<Result<Vec<_>, _>>()?;
         let mut datasets = vec![(request.input_dataset.clone(), root.clone())];
-        datasets.extend(payload.moving_datasets.iter().cloned().zip(roots.iter().cloned()));
+        datasets.extend(
+            payload
+                .moving_datasets
+                .iter()
+                .cloned()
+                .zip(roots.iter().cloned()),
+        );
         let mut indices = Vec::with_capacity(datasets.len());
         for (name, dataset_root) in datasets {
-            let layers = state.sessions.session_for(&name, &dataset_root)
-                .map_err(|message| (StatusCode::BAD_REQUEST, message))?.layer_channels();
-            let matches = layers.first().into_iter().flat_map(|layer| &layer.channels)
-                .filter(|channel| channel.label.as_deref() == Some(payload.registration_channel.as_str()))
-                .map(|channel| channel.source_index).collect::<Vec<_>>();
+            let layers = state
+                .sessions
+                .session_for(&name, &dataset_root)
+                .map_err(|message| (StatusCode::BAD_REQUEST, message))?
+                .layer_channels();
+            let matches = layers
+                .first()
+                .into_iter()
+                .flat_map(|layer| &layer.channels)
+                .filter(|channel| {
+                    channel.label.as_deref() == Some(payload.registration_channel.as_str())
+                })
+                .map(|channel| channel.source_index)
+                .collect::<Vec<_>>();
             match matches.as_slice() {
                 [index] => indices.push(*index),
-                [] => return Err((StatusCode::BAD_REQUEST, format!(
-                    "dataset {name:?} has no channel named {:?}", payload.registration_channel))),
-                _ => return Err((StatusCode::BAD_REQUEST, format!(
-                    "dataset {name:?} has more than one channel named {:?}", payload.registration_channel))),
+                [] => {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "dataset {name:?} has no channel named {:?}",
+                            payload.registration_channel
+                        ),
+                    ))
+                }
+                _ => {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "dataset {name:?} has more than one channel named {:?}",
+                            payload.registration_channel
+                        ),
+                    ))
+                }
             }
         }
         if indices.windows(2).any(|pair| pair[0] != pair[1]) {
@@ -3167,10 +3254,16 @@ async fn submit_job(
                 payload.registration_channel)));
         }
         payload.resolved_channel_indices = Some(indices);
-        request.payload = serde_json::to_value(payload).map_err(|error| (
-            StatusCode::INTERNAL_SERVER_ERROR, format!("serialize registration payload: {error}")))?;
+        request.payload = serde_json::to_value(payload).map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("serialize registration payload: {error}"),
+            )
+        })?;
         roots
-    } else { Vec::new() };
+    } else {
+        Vec::new()
+    };
     let actor = identity.0;
     let job = state
         .jobs
@@ -3422,6 +3515,59 @@ async fn job_label_preview_tile(
     ))
 }
 
+async fn job_label_preview_plane_tile(
+    State(state): State<AppState>,
+    AxumPath((id, plane, level, cut, tile_u, tile_v)): AxumPath<(
+        String,
+        String,
+        usize,
+        u32,
+        u32,
+        u32,
+    )>,
+    Query(query): Query<LabelTileQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let plane = OrthogonalPlane::from_route_token(&plane).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "plane must be xy, xz, or yz".to_owned(),
+        )
+    })?;
+    let (staging, _) = state
+        .jobs
+        .review_label_staging(&id)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    let features = state.features.clone();
+    let png = tokio::task::spawn_blocking(move || {
+        features.staged_label_plane_tile(
+            &staging,
+            plane,
+            level,
+            cut,
+            tile_u,
+            tile_v,
+            XY_TILE_EDGE,
+            query.outline,
+            query.opacity,
+        )
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "job label preview plane tile task failed".into(),
+        )
+    })?
+    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        png,
+    ))
+}
+
 async fn retry_job_cleanup(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
@@ -3449,10 +3595,21 @@ async fn retry_job(
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     let root = state.resolve_dataset(&request.input_dataset)?;
     let additional_roots = if request.definition_id == "dataset.register-merge" {
-        let payload: newvolim_protocol::RegisterMergeJobPayload = serde_json::from_value(request.payload.clone())
-            .map_err(|error| (StatusCode::BAD_REQUEST, format!("invalid registration payload: {error}")))?;
-        payload.moving_datasets.iter().map(|dataset| state.resolve_dataset(dataset)).collect::<Result<Vec<_>, _>>()?
-    } else { Vec::new() };
+        let payload: newvolim_protocol::RegisterMergeJobPayload =
+            serde_json::from_value(request.payload.clone()).map_err(|error| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid registration payload: {error}"),
+                )
+            })?;
+        payload
+            .moving_datasets
+            .iter()
+            .map(|dataset| state.resolve_dataset(dataset))
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
     let job = state
         .jobs
         .submit(request, root, additional_roots, identity.0, Some(id))
@@ -3746,6 +3903,15 @@ async fn compute_sam_preview(
         None => None,
     };
     if let Some(model) = &selected_model {
+        if !model.interactive_planes.contains(&request.plane) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "selected model does not accept {} interactive crops",
+                    request.plane.label()
+                ),
+            ));
+        }
         let supports = |capability| model.prompts.contains(&capability);
         if request.prompts.points.iter().any(|point| point.positive)
             && !supports(SegmentationPromptCapability::PositivePoints)
@@ -4484,10 +4650,10 @@ fn encode_binary_runs(values: impl IntoIterator<Item = bool>) -> Result<Vec<u32>
 /// This lets the existing atomic sparse-volume publisher retain the exact side-plane geometry.
 fn sam_side_mask_as_xy_slices(
     mask: &SamRleMask,
-    plane: SamPlane,
+    plane: OrthogonalPlane,
     cut_index: usize,
 ) -> Result<Vec<OwnedSamXySlice>, String> {
-    if !matches!(plane, SamPlane::Xz | SamPlane::Yz) {
+    if !matches!(plane, OrthogonalPlane::Xz | OrthogonalPlane::Yz) {
         return Err("side-mask conversion requires XZ or YZ".into());
     }
     let decoded = decode_sam_rle(mask)?;
@@ -4506,19 +4672,19 @@ fn sam_side_mask_as_xy_slices(
             continue;
         }
         let (slice_width, slice_height, origin_xy, extent_xy) = match plane {
-            SamPlane::Xz => (
+            OrthogonalPlane::Xz => (
                 width,
                 1,
                 [mask.origin_xy[0], cut_index as f64],
                 [mask.extent_xy[0], 1.0],
             ),
-            SamPlane::Yz => (
+            OrthogonalPlane::Yz => (
                 1,
                 width,
                 [cut_index as f64, mask.origin_xy[0]],
                 [1.0, mask.extent_xy[0]],
             ),
-            SamPlane::Xy => unreachable!(),
+            OrthogonalPlane::Xy => unreachable!(),
         };
         slices.push(OwnedSamXySlice {
             z,
@@ -4675,13 +4841,6 @@ async fn sam_accept(
     let mode = request.mode;
     let plane = request.preview.plane;
     let z = request.preview.prompts.z as usize;
-    if plane != SamPlane::Xy && mode != SamAcceptMode::NewResult {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "editing an existing label from XZ or YZ is not available yet; save it as a new label layer"
-                .into(),
-        ));
-    }
     let operation = match mode {
         SamAcceptMode::NewResult => "newResult",
         SamAcceptMode::Add => "add",
@@ -4725,7 +4884,7 @@ async fn sam_accept(
             class_id: annotation_class_id,
         };
         match (plane, mode) {
-            (SamPlane::Xy, SamAcceptMode::NewResult) => {
+            (OrthogonalPlane::Xy, SamAcceptMode::NewResult) => {
                 blockflow::label_publish::publish_sparse_plane_segmentation(
                     &pyramid,
                     &result_name,
@@ -4737,7 +4896,7 @@ async fn sam_accept(
                 )
             }
             (
-                SamPlane::Xy,
+                OrthogonalPlane::Xy,
                 SamAcceptMode::Add | SamAcceptMode::Replace | SamAcceptMode::Subtract,
             ) => {
                 let edit_mode = match mode {
@@ -4757,7 +4916,7 @@ async fn sam_accept(
                     Some(&provenance),
                 )
             }
-            (SamPlane::Xz | SamPlane::Yz, SamAcceptMode::NewResult) => {
+            (OrthogonalPlane::Xz | OrthogonalPlane::Yz, SamAcceptMode::NewResult) => {
                 let owned = match sam_side_mask_as_xy_slices(&mask, plane, z) {
                     Ok(owned) => owned,
                     Err(message) => return Err(message),
@@ -4786,7 +4945,56 @@ async fn sam_accept(
                     Some(&provenance),
                 )
             }
-            _ => unreachable!("side-plane edits were rejected above"),
+            (
+                OrthogonalPlane::Xz | OrthogonalPlane::Yz,
+                SamAcceptMode::Add | SamAcceptMode::Replace | SamAcceptMode::Subtract,
+            ) => {
+                let owned = match sam_side_mask_as_xy_slices(&mask, plane, z) {
+                    Ok(owned) => owned,
+                    Err(message) => return Err(message),
+                };
+                let requested_mode = match mode {
+                    SamAcceptMode::Add => blockflow::label_publish::LabelEditMode::Add,
+                    SamAcceptMode::Replace => blockflow::label_publish::LabelEditMode::Replace,
+                    SamAcceptMode::Subtract => blockflow::label_publish::LabelEditMode::Subtract,
+                    SamAcceptMode::NewResult => unreachable!(),
+                };
+                let mut published = None;
+                for (index, slice) in owned.iter().enumerate() {
+                    // Replace clears the old ID once. Further planes add the remainder of the
+                    // new side-plane mask instead of clearing what the preceding plane wrote.
+                    let edit_mode = if requested_mode
+                        == blockflow::label_publish::LabelEditMode::Replace
+                        && index > 0
+                    {
+                        blockflow::label_publish::LabelEditMode::Add
+                    } else {
+                        requested_mode
+                    };
+                    published = Some(
+                        match blockflow::label_publish::edit_sparse_plane_segmentation(
+                            &pyramid,
+                            &result_name,
+                            slice.z,
+                            blockflow::label_publish::SparseBinaryMask {
+                                width: slice.width,
+                                height: slice.height,
+                                origin_xy: slice.origin_xy,
+                                extent_xy: slice.extent_xy,
+                                runs: &slice.runs,
+                            },
+                            label_id,
+                            edit_mode,
+                            measurement,
+                            Some(&provenance),
+                        ) {
+                            Ok(published) => published,
+                            Err(error) => return Err(error.to_string()),
+                        },
+                    );
+                }
+                Ok(published.expect("side-mask conversion rejects an empty mask"))
+            }
         }
         .map_err(|error| error.to_string())
     })
@@ -4926,13 +5134,40 @@ fn ellipse_boundary(bounds: [f64; 4], scale: f64) -> Vec<[f64; 2]> {
     boundary
 }
 
-/// An OME-NGFF HCS plate below a browsable root, with each field mapped to its registered
-/// image dataset and the overlay datasets over it.
+/// A cheap catalog row. It is safe to return with the dataset list because it contains no
+/// per-well metadata and never opens image arrays.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PlateSummary {
+struct PlateListEntry {
+    id: String,
     name: String,
-    /// Safe path components relative to a browsable root.
+    path: Vec<String>,
+    row_count: usize,
+    column_count: usize,
+    well_count: usize,
+    maximum_field_count: Option<u64>,
+    acquisition_count: usize,
+}
+
+#[derive(Clone, Debug)]
+struct PlateRecord {
+    summary: PlateListEntry,
+    directory: PathBuf,
+    metadata: serde_json::Value,
+    detail: Option<PlateDetail>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct PlateCatalog {
+    records: Vec<PlateRecord>,
+}
+
+/// The expanded plate returned only after a user opens it.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlateDetail {
+    id: String,
+    name: String,
     path: Vec<String>,
     rows: Vec<String>,
     columns: Vec<String>,
@@ -4952,18 +5187,56 @@ struct PlateWell {
 struct PlateField {
     path: String,
     dataset: Option<String>,
-    overlays: Vec<PlateOverlay>,
+    tracking: Vec<PlateTrackingResult>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PlateOverlay {
+struct PlateTrackingResult {
     dataset: String,
+    objects: String,
     tracks: Option<u64>,
     detections: Option<u64>,
 }
 
-async fn list_plates(State(state): State<AppState>) -> Result<Json<Vec<PlateSummary>>, ApiError> {
+async fn list_plates(State(state): State<AppState>) -> Result<Json<Vec<PlateListEntry>>, ApiError> {
+    let plates = state.registry_config.plates.read().map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "plate catalog lock failed".to_owned(),
+        )
+    })?;
+    Ok(Json(
+        plates
+            .records
+            .iter()
+            .map(|record| record.summary.clone())
+            .collect(),
+    ))
+}
+
+async fn get_plate(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<PlateDetail>, ApiError> {
+    let record = state
+        .registry_config
+        .plates
+        .read()
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "plate catalog lock failed".to_owned(),
+            )
+        })?
+        .records
+        .iter()
+        .find(|record| record.summary.id == id)
+        .cloned()
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown plate".to_owned()))?;
+    if let Some(detail) = record.detail {
+        return Ok(Json(detail));
+    }
     let datasets = state
         .datasets
         .read()
@@ -4984,15 +5257,25 @@ async fn list_plates(State(state): State<AppState>) -> Result<Json<Vec<PlateSumm
             )
         })?
         .clone();
-    let roots = state.registry_config.listing_roots.clone();
-    tokio::task::spawn_blocking(move || Ok(Json(discover_plates(&roots, &datasets, &overlays))))
+    let computed = record.clone();
+    let detail = tokio::task::spawn_blocking(move || plate_detail(&computed, &datasets, &overlays))
         .await
         .map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "plate listing task failed".to_owned(),
+                "plate detail task failed".to_owned(),
             )
-        })?
+        })?;
+    if let Ok(mut catalog) = state.registry_config.plates.write() {
+        if let Some(record) = catalog
+            .records
+            .iter_mut()
+            .find(|record| record.summary.id == id)
+        {
+            record.detail = Some(detail.clone());
+        }
+    }
+    Ok(Json(detail))
 }
 
 fn group_attributes(directory: &Path) -> Option<serde_json::Value> {
@@ -5015,17 +5298,8 @@ fn group_attributes(directory: &Path) -> Option<serde_json::Value> {
     None
 }
 
-fn discover_plates(
-    roots: &[PathBuf],
-    datasets: &HashMap<String, PathBuf>,
-    overlays: &HashMap<String, PathBuf>,
-) -> Vec<PlateSummary> {
-    let dataset_of: HashMap<&PathBuf, &String> = datasets
-        .iter()
-        .filter(|(name, _)| !overlays.contains_key(*name))
-        .map(|(name, path)| (path, name))
-        .collect();
-    let mut plates = Vec::new();
+fn discover_plate_catalog(roots: &[PathBuf]) -> PlateCatalog {
+    let mut records = Vec::new();
     for root in roots {
         let mut pending = vec![root.clone()];
         while let Some(directory) = pending.pop() {
@@ -5034,14 +5308,54 @@ fn discover_plates(
                 .as_ref()
                 .and_then(|a| a.pointer("/ome/plate").or_else(|| a.get("plate")).cloned());
             if let Some(plate) = plate {
-                plates.push(plate_summary(
-                    root,
-                    &directory,
-                    &plate,
-                    &dataset_of,
-                    datasets,
-                    overlays,
-                ));
+                let mut path = directory
+                    .strip_prefix(root)
+                    .unwrap_or(&directory)
+                    .components()
+                    .filter_map(|component| match component {
+                        Component::Normal(value) => value.to_str().map(str::to_owned),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                if let Some(leaf) = path.last_mut() {
+                    *leaf = leaf
+                        .strip_suffix(".ome.zarr")
+                        .or_else(|| leaf.strip_suffix(".zarr"))
+                        .unwrap_or(leaf)
+                        .to_owned();
+                }
+                let names = |key: &str| {
+                    plate
+                        .get(key)
+                        .and_then(serde_json::Value::as_array)
+                        .map_or(0, Vec::len)
+                };
+                let mut digest = Sha256::new();
+                digest.update(directory.to_string_lossy().as_bytes());
+                let digest = format!("{:x}", digest.finalize());
+                let summary = PlateListEntry {
+                    id: digest[..16].to_owned(),
+                    name: plate
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| path.last().cloned().unwrap_or_else(|| "plate".into())),
+                    path,
+                    row_count: names("rows"),
+                    column_count: names("columns"),
+                    well_count: names("wells"),
+                    maximum_field_count: plate
+                        .get("field_count")
+                        .or_else(|| plate.get("fieldCount"))
+                        .and_then(serde_json::Value::as_u64),
+                    acquisition_count: names("acquisitions"),
+                };
+                records.push(PlateRecord {
+                    summary,
+                    directory,
+                    metadata: plate,
+                    detail: None,
+                });
                 continue;
             }
             if declares_multiscales(&directory).unwrap_or(false)
@@ -5070,18 +5384,22 @@ fn discover_plates(
             pending.extend(children.into_iter().rev());
         }
     }
-    plates.sort_by(|a, b| a.path.cmp(&b.path));
-    plates
+    records.sort_by(|left, right| left.summary.path.cmp(&right.summary.path));
+    PlateCatalog { records }
 }
 
-fn plate_summary(
-    root: &Path,
-    directory: &Path,
-    plate: &serde_json::Value,
-    dataset_of: &HashMap<&PathBuf, &String>,
+fn plate_detail(
+    record: &PlateRecord,
     datasets: &HashMap<String, PathBuf>,
     overlays: &HashMap<String, PathBuf>,
-) -> PlateSummary {
+) -> PlateDetail {
+    let plate = &record.metadata;
+    let directory = &record.directory;
+    let dataset_of: HashMap<&PathBuf, &String> = datasets
+        .iter()
+        .filter(|(name, _)| !overlays.contains_key(*name))
+        .map(|(name, path)| (path, name))
+        .collect();
     let names = |key: &str| -> Vec<String> {
         plate
             .get(key)
@@ -5145,40 +5463,56 @@ fn plate_summary(
                 .as_ref()
                 .and_then(|p| dataset_of.get(p))
                 .map(|n| (*n).clone());
-            let mut field_overlays: Vec<PlateOverlay> = overlays
-                .iter()
-                .filter(|(name, _)| {
-                    image_root.is_some() && datasets.get(*name) == image_root.as_ref()
+            let read_tracking = |name: String, root: &Path| {
+                let summary = std::fs::read_dir(root.join("tracking"))
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Result::ok)
+                    .find_map(|entry| {
+                        std::fs::read(entry.path().join("tracking-summary.json"))
+                            .ok()
+                            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                    })?;
+                let count = |key: &str| {
+                    summary
+                        .pointer(&format!("/counts/{key}"))
+                        .and_then(serde_json::Value::as_u64)
+                };
+                let objects = summary
+                    .pointer("/outputs/detections")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|path| Path::new(path).file_name())
+                    .and_then(|name| name.to_str())?
+                    .to_owned();
+                Some(PlateTrackingResult {
+                    dataset: name,
+                    objects,
+                    tracks: count("tracks"),
+                    detections: count("detections"),
                 })
-                .map(|(name, overlay_root)| {
-                    let summary = std::fs::read_dir(overlay_root.join("tracking"))
-                        .ok()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Result::ok)
-                        .find_map(|entry| {
-                            std::fs::read(entry.path().join("tracking-summary.json"))
-                                .ok()
-                                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-                        });
-                    let count = |key: &str| {
-                        summary
-                            .as_ref()
-                            .and_then(|s| s.pointer(&format!("/counts/{key}")))
-                            .and_then(serde_json::Value::as_u64)
-                    };
-                    PlateOverlay {
-                        dataset: name.clone(),
-                        tracks: count("tracks"),
-                        detections: count("detections"),
-                    }
-                })
+            };
+            // Tracking normally lives in the field image itself. Separate overlay datasets are
+            // still recognized for old data and isolated regression fixtures.
+            let mut field_tracking: Vec<PlateTrackingResult> = image_root
+                .as_deref()
+                .zip(dataset.clone())
+                .and_then(|(root, name)| read_tracking(name, root))
+                .into_iter()
                 .collect();
-            field_overlays.sort_by(|a, b| a.dataset.cmp(&b.dataset));
+            field_tracking.extend(
+                overlays
+                    .iter()
+                    .filter(|(name, _)| {
+                        image_root.is_some() && datasets.get(*name) == image_root.as_ref()
+                    })
+                    .filter_map(|(name, root)| read_tracking(name.clone(), root)),
+            );
+            field_tracking.sort_by(|a, b| a.dataset.cmp(&b.dataset));
             fields.push(PlateField {
                 path: field.to_owned(),
                 dataset,
-                overlays: field_overlays,
+                tracking: field_tracking,
             });
         }
         wells.push(PlateWell {
@@ -5187,22 +5521,10 @@ fn plate_summary(
             fields,
         });
     }
-    let path = directory
-        .strip_prefix(root)
-        .unwrap_or(directory)
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(v) => v.to_str().map(str::to_owned),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    PlateSummary {
-        name: plate
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| path.last().cloned().unwrap_or_else(|| "plate".into())),
-        path,
+    PlateDetail {
+        id: record.summary.id.clone(),
+        name: record.summary.name.clone(),
+        path: record.summary.path.clone(),
         rows,
         columns,
         wells,
@@ -5221,6 +5543,7 @@ async fn rescan_datasets(State(state): State<AppState>) -> Result<Json<DatasetLi
         )
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
         let overlays = register_overlays(&mut datasets, &config.listing_roots, &config.policy);
+        let plate_catalog = discover_plate_catalog(&config.listing_roots);
         let entries = with_overlay_entries(
             dataset_list_entries(&datasets, &config.listing_roots),
             &datasets,
@@ -5245,6 +5568,12 @@ async fn rescan_datasets(State(state): State<AppState>) -> Result<Json<DatasetLi
                 "dataset listing lock failed".into(),
             )
         })? = entries;
+        *scan_state.registry_config.plates.write().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "plate catalog lock failed".into(),
+            )
+        })? = plate_catalog;
         scan_state
             .features
             .invalidate_discovery()
@@ -5322,6 +5651,94 @@ async fn dataset_label_tile(
             query.selected,
             query.opacity,
             query.z,
+            query.t,
+            query
+                .table
+                .as_deref()
+                .zip(query.column)
+                .zip(query.min.zip(query.max))
+                .map(|((table, column), range)| (table, column, [range.0, range.1])),
+            query.objects.as_deref().map(|objects| {
+                (
+                    objects,
+                    query.toggled_only,
+                    gate.as_ref(),
+                    highlight_gate.as_ref(),
+                )
+            }),
+        )
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "label tile task failed".into(),
+        )
+    })?
+    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=31536000, immutable"),
+            ),
+        ],
+        png,
+    ))
+}
+
+async fn dataset_label_plane_tile(
+    State(state): State<AppState>,
+    AxumPath((dataset, label, plane, level, cut, tile_u, tile_v)): AxumPath<(
+        String,
+        String,
+        String,
+        usize,
+        u32,
+        u32,
+        u32,
+    )>,
+    Query(query): Query<LabelTileQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let plane = OrthogonalPlane::from_route_token(&plane).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "plane must be xy, xz, or yz".to_owned(),
+        )
+    })?;
+    let root = state.resolve_features(&dataset)?;
+    let features = state.features.clone();
+    let gate = query
+        .gate
+        .as_deref()
+        .map(serde_json::from_str::<feature_store::GateDefinition>)
+        .transpose()
+        .map_err(|error| (StatusCode::BAD_REQUEST, format!("invalid gate: {error}")))?;
+    let highlight_gate = query
+        .highlight_gate
+        .as_deref()
+        .map(serde_json::from_str::<feature_store::GateDefinition>)
+        .transpose()
+        .map_err(|error| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("invalid highlight gate: {error}"),
+            )
+        })?;
+    let png = tokio::task::spawn_blocking(move || {
+        features.label_plane_tile_at(
+            &root,
+            &label,
+            plane,
+            level,
+            cut,
+            tile_u,
+            tile_v,
+            XY_TILE_EDGE,
+            query.outline,
+            query.selected,
+            query.opacity,
             query.t,
             query
                 .table
@@ -5566,6 +5983,9 @@ struct TrailsQuery {
     max: usize,
     /// Comma-separated track ids: draw only these, wherever they are.
     tracks: Option<String>,
+    /// Every track in view at any time in the window, not only those present at `t`.
+    #[serde(default)]
+    any_time: bool,
 }
 
 fn five_u32() -> u32 {
@@ -5616,6 +6036,7 @@ async fn dataset_tracking_trails(
             query.drift,
             query.max.clamp(1, 20_000),
             only.as_deref(),
+            query.any_time,
         )
     })
     .await
@@ -6024,6 +6445,59 @@ struct XyTileQuery {
     windows: Option<String>,
 }
 
+#[derive(Default, Deserialize)]
+struct ThumbnailQuery {
+    side: Option<u32>,
+}
+
+/// A whole-field miniature. Rendering is deliberately separate from plate metadata so opening
+/// the file browser or plate layout never reads image chunks. The browser requests these images
+/// lazily for visible wells and its HTTP cache reuses them across plate visits.
+async fn dataset_thumbnail(
+    State(state): State<AppState>,
+    AxumPath(dataset): AxumPath<String>,
+    Query(query): Query<ThumbnailQuery>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let root = state.resolve_dataset(&dataset)?;
+    let sessions = state.sessions.clone();
+    let side = query.side.unwrap_or(144).clamp(48, 512);
+    let png = tokio::task::spawn_blocking(move || {
+        let session = sessions.session_for(&dataset, &root)?;
+        let shape = session
+            .summary()
+            .voxel_shape_xyz
+            .ok_or_else(|| "dataset has no spatial shape".to_owned())?;
+        let z = u32::try_from(shape[2] / 2).unwrap_or(u32::MAX);
+        let crop = portable_xy_crop_rgba(
+            &session,
+            z,
+            [0.0, 0.0, shape[0] as f64, shape[1] as f64],
+            side,
+        )?;
+        let frame = palace_png::RgbaFrame::new(crop.width, crop.height, crop.rgba)
+            .map_err(|error| error.to_string())?;
+        Ok::<_, String>(palace_png::encode_rgba(&frame))
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "thumbnail task failed".to_owned(),
+        )
+    })?
+    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=86400"),
+            ),
+        ],
+        png,
+    ))
+}
+
 fn parse_xy_tile_windows(encoded: Option<&str>) -> Result<Vec<(usize, [f64; 2])>, String> {
     let Some(encoded) = encoded.filter(|value| !value.is_empty()) else {
         return Ok(Vec::new());
@@ -6086,16 +6560,71 @@ async fn dataset_xy_tile(
     ))
 }
 
+async fn dataset_plane_tile(
+    State(state): State<AppState>,
+    AxumPath((dataset, plane, level, cut, tile_u, tile_v)): AxumPath<(
+        String,
+        String,
+        u32,
+        u32,
+        u32,
+        u32,
+    )>,
+    Query(query): Query<XyTileQuery>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let plane = OrthogonalPlane::from_route_token(&plane).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "plane must be xy, xz, or yz".to_owned(),
+        )
+    })?;
+    let root = state.resolve_dataset(&dataset)?;
+    let windows = parse_xy_tile_windows(query.windows.as_deref())
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    let sessions = state.sessions.clone();
+    let png = tokio::task::spawn_blocking(move || {
+        let session = sessions.session_for(&dataset, &root)?;
+        portable_plane_tile_png(
+            &session,
+            plane,
+            level,
+            cut,
+            tile_u,
+            tile_v,
+            XY_TILE_EDGE,
+            &windows,
+        )
+        .map(|(png, _)| png)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "tile task failed".to_owned(),
+        )
+    })?
+    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=31536000, immutable"),
+            ),
+        ],
+        png,
+    ))
+}
+
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct XyProfileQuery {
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PlaneProfileQuery {
     level: u32,
-    x0: f64,
-    y0: f64,
-    x1: f64,
-    y1: f64,
-    #[serde(default)]
-    z: f64,
+    u0: f64,
+    v0: f64,
+    u1: f64,
+    v1: f64,
+    cut: f64,
     channels: String,
 }
 
@@ -6117,23 +6646,30 @@ fn parse_profile_channels(encoded: &str) -> Result<Vec<usize>, String> {
     Ok(channels)
 }
 
-async fn dataset_xy_profile(
+async fn dataset_plane_profile(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
-    Query(query): Query<XyProfileQuery>,
+    AxumPath((dataset, plane)): AxumPath<(String, String)>,
+    Query(query): Query<PlaneProfileQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let plane = OrthogonalPlane::from_route_token(&plane).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "plane must be xy, xz, or yz".to_owned(),
+        )
+    })?;
     let root = state.resolve_dataset(&dataset)?;
     let channels = parse_profile_channels(&query.channels)
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     let sessions = state.sessions.clone();
     let profile = tokio::task::spawn_blocking(move || {
         let session = sessions.session_for(&dataset, &root)?;
-        portable_xy_line_profile(
+        portable_plane_line_profile(
             &session,
+            plane,
             query.level,
-            [query.x0, query.y0],
-            [query.x1, query.y1],
-            query.z,
+            [query.u0, query.v0],
+            [query.u1, query.v1],
+            query.cut,
             &channels,
             MAX_PROFILE_SAMPLES,
         )
@@ -7464,24 +8000,28 @@ mod tests {
         let roots = vec![allowed.path().canonicalize().unwrap()];
         let mut datasets = parse_dataset_registry(Vec::new(), roots.clone(), &[], &policy).unwrap();
         let overlays = register_overlays(&mut datasets, &roots, &policy);
-        let plates = discover_plates(&roots, &datasets, &overlays);
-        assert_eq!(plates.len(), 1);
-        assert_eq!((plates[0].name.as_str(), plates[0].columns.len()), ("P", 2));
-        let field = &plates[0].wells[0].fields[0];
+        let catalog = discover_plate_catalog(&roots);
+        assert_eq!(catalog.records.len(), 1);
         assert_eq!(
             (
-                plates[0].wells[0].row.as_str(),
-                plates[0].wells[0].column.as_str()
+                catalog.records[0].summary.name.as_str(),
+                catalog.records[0].summary.column_count
             ),
+            ("P", 2)
+        );
+        let plate = plate_detail(&catalog.records[0], &datasets, &overlays);
+        let field = &plate.wells[0].fields[0];
+        assert_eq!(
+            (plate.wells[0].row.as_str(), plate.wells[0].column.as_str()),
             ("A", "1")
         );
         assert_eq!(
             datasets[field.dataset.as_ref().unwrap()],
             image.canonicalize().unwrap()
         );
-        assert_eq!(field.overlays.len(), 1);
+        assert_eq!(field.tracking.len(), 1);
         assert_eq!(
-            (field.overlays[0].tracks, field.overlays[0].detections),
+            (field.tracking[0].tracks, field.tracking[0].detections),
             (Some(7), Some(40))
         );
     }
@@ -8519,11 +9059,12 @@ mod tests {
         let json = serde_json::to_value(DatasetList {
             datasets: names,
             entries: Vec::new(),
+            plates: Vec::new(),
         })
         .unwrap();
         assert_eq!(
             json,
-            serde_json::json!({"datasets": ["alpha", "zeta"], "entries": []})
+            serde_json::json!({"datasets": ["alpha", "zeta"], "entries": [], "plates": []})
         );
         assert!(!json.to_string().contains("private"));
     }

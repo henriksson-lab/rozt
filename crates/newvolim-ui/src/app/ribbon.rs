@@ -116,14 +116,14 @@ fn ViewTab(is_2d: Signal<bool>) -> impl IntoView {
                 _=>session.set_pane_preset(PanePreset::TwoDReview),
             }>
                 <Show when=move||!is_2d.get()><option value="grid" prop:selected=move||session.pane_preset.get()==PanePreset::VolumeReview&&session.view_mode.get()==ViewMode::Grid>"2×2 review"</option></Show>
-                <Show when=move||!is_2d.get()&&session.gate_editor.get().is_some()><option value="volume-gate" prop:selected=move||session.pane_preset.get()==PanePreset::VolumeGate>"Volume + gate"</option></Show>
+                <Show when=move||!is_2d.get()><option value="volume-gate" prop:selected=move||session.pane_preset.get()==PanePreset::VolumeGate>"Volume + gate"</option></Show>
                 <option value="xy" prop:selected=move||session.pane_preset.get()==PanePreset::TwoDReview&&session.view_mode.get()==ViewMode::Xy>"XY"</option>
                 <Show when=move||!is_2d.get()>
                     <option value="xz" prop:selected=move||session.view_mode.get()==ViewMode::Xz>"XZ"</option>
                     <option value="yz" prop:selected=move||session.view_mode.get()==ViewMode::Yz>"YZ"</option>
                     <option value="3d" prop:selected=move||session.view_mode.get()==ViewMode::Volume>"3D"</option>
                 </Show>
-                <Show when=move||session.gate_editor.get().is_some()><option value="2d-gate" prop:selected=move||session.pane_preset.get()==PanePreset::TwoDGate>"XY + gate"</option></Show>
+                <option value="2d-gate" prop:selected=move||session.pane_preset.get()==PanePreset::TwoDGate>"XY + gate"</option>
                 <Show when=move||session.line_profile.get().is_some()><option value="2d-profile" prop:selected=move||session.pane_preset.get()==PanePreset::TwoDProfile>"XY + profile"</option></Show>
                 <Show when=move||!session.tracking.get().is_empty()><option value="2d-lineage" prop:selected=move||session.pane_preset.get()==PanePreset::TwoDLineage>"XY + lineage"</option><option value="2d-series" prop:selected=move||session.pane_preset.get()==PanePreset::TwoDSeries>"XY + time series"</option></Show>
             </select>
@@ -294,9 +294,9 @@ fn SamTab() -> impl IntoView {
                             }
                         }>
                         <option value="new" prop:selected=move || session.sam_accept_mode.get() == SamAcceptMode::NewResult>"New label layer"</option>
-                        <option value="replace" disabled=move || session.sam_work_area.get().is_some_and(|area| area.plane != SamPlane::Xy) prop:selected=move || session.sam_accept_mode.get() == SamAcceptMode::Replace>"Replace label ID"</option>
-                        <option value="add" disabled=move || session.sam_work_area.get().is_some_and(|area| area.plane != SamPlane::Xy) prop:selected=move || session.sam_accept_mode.get() == SamAcceptMode::Add>"Add to label ID"</option>
-                        <option value="subtract" disabled=move || session.sam_work_area.get().is_some_and(|area| area.plane != SamPlane::Xy) prop:selected=move || session.sam_accept_mode.get() == SamAcceptMode::Subtract>"Erase from label ID"</option>
+                        <option value="replace" prop:selected=move || session.sam_accept_mode.get() == SamAcceptMode::Replace>"Replace label ID"</option>
+                        <option value="add" prop:selected=move || session.sam_accept_mode.get() == SamAcceptMode::Add>"Add to label ID"</option>
+                        <option value="subtract" prop:selected=move || session.sam_accept_mode.get() == SamAcceptMode::Subtract>"Erase from label ID"</option>
                     </select>
                     <Show when=move || session.sam_accept_mode.get() == SamAcceptMode::NewResult
                         fallback=move || view! {
@@ -347,7 +347,7 @@ fn SamTab() -> impl IntoView {
                     <option value="reverse" prop:selected=move || session.sam_direction.get() == SamPropagationDirection::Reverse>"Reverse"</option>
                 </select>
                 <button class="tool-button primary" disabled=move || { session.sam_inference.get() || session.sam_z_start.get() > session.sam_z_end.get()
-                        || session.sam_work_area.get().is_some_and(|area| area.plane != SamPlane::Xy) }
+                        || session.sam_work_area.get().is_some_and(|area| area.plane != OrthogonalPlane::Xy) }
                     title="Propagate an XY mask through the z stack" on:click=move |_| session.start_sam_propagation()>"Propagate z"</button>
                 <Show when=move || session.sam_propagation.get().is_some_and(|status| status.state == SamPropagationState::Ready)>
                     <input class="sam-result-name" aria-label="Propagated SAM result name"
@@ -384,6 +384,13 @@ fn TrackingTab() -> impl IntoView {
     let is_2d = move || session.voxel_shape.get().is_some_and(|shape| shape[2] == 1);
     let has_drift = move || session.tracking.get().iter().any(|s| s.has_drift);
     let has_track = move || session.selected_track.get().is_some();
+    // The span only applies when trails are not limited to the selected track, and back/ahead
+    // only to recent trails.
+    let shows_span = move || !session.trail_settings.get().selected_only;
+    let shows_window = move || {
+        let settings = session.trail_settings.get();
+        !settings.selected_only && settings.span == TrailSpan::Recent
+    };
     view! {
         <RibbonGroup label="Trails">
             <label class="ribbon-check" title="Trails over the XY slice">
@@ -394,12 +401,28 @@ fn TrackingTab() -> impl IntoView {
                     <input type="checkbox" prop:checked=move || session.trail_settings.get().in_3d
                         on:change=move |ev| { let v = event_target_checked(&ev); session.trail_settings.update(|s| s.in_3d = v); session.reload_trails(); session.request_volume(); }/>"3D"</label>
             </Show>
-            <label class="ribbon-number" title="Timepoints of trail behind the current one">"back"
-                <input type="number" min="0" max="500" prop:value=move || session.trail_settings.get().back.to_string()
-                    on:change=move |ev| if let Ok(v) = event_target_value(&ev).parse() { session.trail_settings.update(|s| s.back = v); session.reload_trails(); }/></label>
-            <label class="ribbon-number" title="Timepoints of trail ahead of the current one">"ahead"
-                <input type="number" min="0" max="500" prop:value=move || session.trail_settings.get().forward.to_string()
-                    on:change=move |ev| if let Ok(v) = event_target_value(&ev).parse() { session.trail_settings.update(|s| s.forward = v); session.reload_trails(); }/></label>
+            <Show when=shows_span>
+                <label class="ribbon-number" title="How much of each track to draw: a window around the current timepoint (back/ahead), the whole track of every cell in view now, or every track that passes through the view at any time, in full">"span"
+                    <select on:change=move |ev| {
+                        let key = event_target_value(&ev);
+                        if let Some(span) = TrailSpan::ALL.into_iter().find(|span| span.key() == key) {
+                            session.trail_settings.update(|s| s.span = span);
+                            session.reload_trails();
+                        }
+                    }>
+                        {TrailSpan::ALL.into_iter().map(|span| view! {
+                            <option value=span.key() prop:selected=move || session.trail_settings.get().span == span>{span.label()}</option>
+                        }).collect_view()}
+                    </select></label>
+            </Show>
+            <Show when=shows_window>
+                <label class="ribbon-number" title="Timepoints of trail behind the current one">"back"
+                    <input type="number" min="0" max="500" prop:value=move || session.trail_settings.get().back.to_string()
+                        on:change=move |ev| if let Ok(v) = event_target_value(&ev).parse() { session.trail_settings.update(|s| s.back = v); session.reload_trails(); }/></label>
+                <label class="ribbon-number" title="Timepoints of trail ahead of the current one">"ahead"
+                    <input type="number" min="0" max="500" prop:value=move || session.trail_settings.get().forward.to_string()
+                        on:change=move |ev| if let Ok(v) = event_target_value(&ev).parse() { session.trail_settings.update(|s| s.forward = v); session.reload_trails(); }/></label>
+            </Show>
             <label class="ribbon-check" title=move || if has_drift() { "Move every trail point into the current frame's stage position using the tracker's drift estimate" } else { "No drift estimate in this result" }>
                 <input type="checkbox" disabled=move || !has_drift() prop:checked=move || session.trail_settings.get().drift
                     on:change=move |ev| { let v = event_target_checked(&ev); session.trail_settings.update(|s| s.drift = v); session.reload_trails(); }/>"no drift"</label>
@@ -407,7 +430,7 @@ fn TrackingTab() -> impl IntoView {
                 <input type="checkbox" prop:checked=move || session.trail_settings.get().selected_only
                     on:change=move |ev| { let v = event_target_checked(&ev); session.trail_settings.update(|s| s.selected_only = v); session.reload_trails(); }/>"selected only"</label>
             <span class="ribbon-note">{move || {
-                let n = session.trails.with(|trails| trails[0].segments.iter().map(|s| s.track).collect::<HashSet<_>>().len());
+                let n = session.trails.with(|trails| trails.get(OrthogonalPlane::Xy).segments.iter().map(|s| s.track).collect::<HashSet<_>>().len());
                 if session.trail_settings.get().enabled { format!("{n} tracks") } else { String::new() }
             }}</span>
         </RibbonGroup>

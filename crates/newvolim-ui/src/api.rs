@@ -10,18 +10,19 @@
 pub use newvolim_protocol::{
     decode_sam_preview_binary, encode_sam_mask_patch, AnnotationClassDefinition,
     AnnotationClassSchema, AnnotationDataSplit, AnnotationSnapshotCreate,
-    AnnotationSnapshotSelection, AnnotationSnapshotSummary, AuthSession, CellposeJobPayload,
+    AnnotationSnapshotSelection, AnnotationSnapshotSummary, AuthSession, Axis3, CellposeJobPayload,
     JobDefinitionSummary, JobDetail, JobEventPage, JobLabelPreviewSummary, JobLifecycleState,
     JobLogSlice, JobNotification, JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget,
     JobPhaseProgress, JobRunProgress, JobSubmission, JobSummary, JobTileState, LoginRequest,
     MeasureLabelsJobPayload, ModelAliasRequest, ModelArchiveRequest, ModelTrainingScope,
-    ObjectOverlayRequest, SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamBoxPrompt,
-    SamMaskCandidate, SamMaskMode, SamMaskPatch, SamMaskPatchHeader, SamMaskSessionCreate,
-    SamMaskSessionRef, SamMaskSessionState, SamMaskShape, SamMaskStroke, SamMaskTileDescriptor,
-    SamMaskTilePlanes, SamPlane, SamPointPrompt, SamPreviewRequest, SamPreviewResponse,
-    SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationDirection,
+    ObjectOverlayRequest, OrthogonalPlane, PerPlane, PlaneFrame, RegisterMergeJobPayload,
+    SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamBoxPrompt, SamMaskCandidate,
+    SamMaskMode, SamMaskPatch, SamMaskPatchHeader, SamMaskSessionCreate, SamMaskSessionRef,
+    SamMaskSessionState, SamMaskShape, SamMaskStroke, SamMaskTileDescriptor, SamMaskTilePlanes,
+    SamPointPrompt, SamPreviewRequest, SamPreviewResponse, SamPromptSet,
+    SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationDirection,
     SamPropagationRequest, SamPropagationState, SamPropagationStatus, SamRleMask,
-    RegisterMergeJobPayload, SamWholeImageJobPayload, SamWorkArea, SamWorkAreaChannel, SamWorkAreaCreate,
+    SamWholeImageJobPayload, SamWorkArea, SamWorkAreaChannel, SamWorkAreaCreate,
     SamWorkAreaImageRecipe, SamWorkAreaUpdate, SegmentationModelRevision,
     SegmentationPromptCapability, StardistJobPayload, TrainSamDecoderJobPayload,
     SAM_MASK_PATCH_CONTENT_TYPE, SAM_MASK_TILE_SIDE,
@@ -50,6 +51,23 @@ pub fn job_label_preview_tile_url(
     format!(
         "{origin}/v1/jobs/{}/preview/tiles/xy/{level}/{tile_x}/{tile_y}?v={generation}&opacity=1&z={z}",
         encode_path(id)
+    )
+}
+
+pub fn job_label_preview_plane_tile_url(
+    origin: &str,
+    id: &str,
+    plane: OrthogonalPlane,
+    level: u32,
+    cut: u32,
+    tile_u: u32,
+    tile_v: u32,
+    generation: u64,
+) -> String {
+    format!(
+        "{origin}/v1/jobs/{}/preview/tiles/{}/{level}/{cut}/{tile_u}/{tile_v}?v={generation}&opacity=1",
+        encode_path(id),
+        plane.route_token()
     )
 }
 
@@ -432,6 +450,8 @@ pub struct DatasetList {
     pub datasets: Vec<String>,
     #[serde(default)]
     pub entries: Vec<DatasetListEntry>,
+    #[serde(default)]
+    pub plates: Vec<PlateListEntry>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -645,9 +665,23 @@ pub struct BandResponse {
     pub lines: Vec<TrackSeries>,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlateListEntry {
+    pub id: String,
+    pub name: String,
+    pub path: Vec<String>,
+    pub row_count: usize,
+    pub column_count: usize,
+    pub well_count: usize,
+    pub maximum_field_count: Option<u64>,
+    pub acquisition_count: usize,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct PlateSummary {
+pub struct PlateDetail {
+    pub id: String,
     pub name: String,
     pub path: Vec<String>,
     pub rows: Vec<String>,
@@ -668,13 +702,14 @@ pub struct PlateWell {
 pub struct PlateField {
     pub path: String,
     pub dataset: Option<String>,
-    pub overlays: Vec<PlateOverlay>,
+    pub tracking: Vec<PlateTrackingResult>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct PlateOverlay {
+pub struct PlateTrackingResult {
     pub dataset: String,
+    pub objects: String,
     pub tracks: Option<u64>,
     pub detections: Option<u64>,
 }
@@ -900,6 +935,8 @@ pub struct GatePlotRequest {
     pub kind: GatePlotKind,
     pub x: String,
     pub y: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x_range: Option<[f64; 2]>,
     pub bins: usize,
     pub gate: GateDefinition,
 }
@@ -981,6 +1018,8 @@ pub struct GatePlotResponse {
     pub total: usize,
     pub matching: usize,
     pub missing: usize,
+    #[serde(default)]
+    pub mean: Option<f64>,
     pub x_range: [f64; 2],
     pub y_range: Option<[f64; 2]>,
     pub histogram: Vec<HistogramBin>,
@@ -1009,10 +1048,11 @@ pub struct RegionCount {
 pub fn features_url(origin: &str, dataset: &str) -> String {
     format!("{origin}/v1/datasets/{}/features", encode_path(dataset))
 }
-pub fn label_tile_url(
+pub fn label_plane_tile_url(
     origin: &str,
     dataset: &str,
     label: &str,
+    plane: OrthogonalPlane,
     level: u32,
     tile_x: u32,
     tile_y: u32,
@@ -1066,9 +1106,10 @@ pub fn label_tile_url(
     })
     .expect("label tile query contains only serializable scalar values");
     format!(
-        "{origin}/v1/datasets/{}/labels/{}/tiles/xy/{level}/{tile_x}/{tile_y}?{query}",
+        "{origin}/v1/datasets/{}/labels/{}/tiles/{}/{level}/{z}/{tile_x}/{tile_y}?{query}",
         encode_path(dataset),
-        encode_path(label)
+        encode_path(label),
+        plane.route_token()
     )
 }
 pub fn label_value_url(
@@ -1391,12 +1432,35 @@ pub fn xy_tile_url(
     )
 }
 
+pub fn plane_tile_url(
+    origin: &str,
+    dataset: &str,
+    plane: OrthogonalPlane,
+    level: u32,
+    cut: u32,
+    tile_u: u32,
+    tile_v: u32,
+    generation: u64,
+    windows: &[(usize, [f64; 2])],
+) -> String {
+    let windows = windows
+        .iter()
+        .map(|(channel, [start, end])| format!("{channel}:{start}:{end}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{origin}/v1/datasets/{}/tiles/{}/{level}/{cut}/{tile_u}/{tile_v}?v={generation}&windows={windows}",
+        encode_path(dataset), plane.route_token()
+    )
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileSample {
     pub distance: f32,
     pub x: f32,
     pub y: f32,
+    pub xyz: [f32; 3],
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -1410,6 +1474,8 @@ pub struct ProfileChannel {
 #[serde(rename_all = "camelCase")]
 pub struct LineProfileResponse {
     pub level: u32,
+    pub plane: OrthogonalPlane,
+    pub cut: u32,
     pub z: u32,
     pub pixel_length: f64,
     pub physical_length: Option<f64>,
@@ -1435,13 +1501,14 @@ pub fn normalize_profile_channels(channels: &mut [ProfileChannel]) {
     }
 }
 
-pub fn xy_profile_url(
+pub fn plane_profile_url(
     origin: &str,
     dataset: &str,
+    plane: OrthogonalPlane,
     level: u32,
     from: [f64; 2],
     to: [f64; 2],
-    z: f64,
+    cut: f64,
     channels: &[usize],
 ) -> String {
     let channels = channels
@@ -1450,8 +1517,8 @@ pub fn xy_profile_url(
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{origin}/v1/datasets/{}/profile/xy?level={level}&x0={}&y0={}&x1={}&y1={}&z={z}&channels={channels}",
-        encode_path(dataset), from[0], from[1], to[0], to[1]
+        "{origin}/v1/datasets/{}/profile/{}?level={level}&u0={}&v0={}&u1={}&v1={}&cut={cut}&channels={channels}",
+        encode_path(dataset), plane.route_token(), from[0], from[1], to[0], to[1]
     )
 }
 
@@ -1463,16 +1530,41 @@ pub fn xy_tile_level(
     physical_size: [u32; 2],
     zoom: f64,
 ) -> usize {
-    let physical_fit = (physical_size[0] as f64 / shape0[0].max(1) as f64)
-        .min(physical_size[1] as f64 / shape0[1].max(1) as f64);
+    plane_tile_level(
+        OrthogonalPlane::Xy,
+        shape0,
+        levels,
+        physical_size,
+        zoom,
+        [1.0; 3],
+    )
+}
+
+pub fn plane_tile_level(
+    plane: OrthogonalPlane,
+    shape0: [u32; 3],
+    levels: &[[u32; 3]],
+    physical_size: [u32; 2],
+    zoom: f64,
+    spacing_xyz: [f64; 3],
+) -> usize {
+    let (h_axis, v_axis, _) = plane.axes();
+    let projected_extent = [
+        shape0[h_axis].max(1) as f64 * spacing_xyz[h_axis].max(f64::EPSILON),
+        shape0[v_axis].max(1) as f64 * spacing_xyz[v_axis].max(f64::EPSILON),
+    ];
+    let physical_fit = (physical_size[0] as f64 / projected_extent[0])
+        .min(physical_size[1] as f64 / projected_extent[1]);
     let required = [
-        shape0[0] as f64 * physical_fit * zoom,
-        shape0[1] as f64 * physical_fit * zoom,
+        projected_extent[0] * physical_fit * zoom,
+        projected_extent[1] * physical_fit * zoom,
     ];
     levels
         .iter()
         .enumerate()
-        .filter(|(_, shape)| shape[0] as f64 >= required[0] && shape[1] as f64 >= required[1])
+        .filter(|(_, shape)| {
+            shape[h_axis] as f64 >= required[0] && shape[v_axis] as f64 >= required[1]
+        })
         .map(|(index, _)| index)
         .last()
         .unwrap_or(0)
@@ -1721,6 +1813,20 @@ mod tests {
         assert_eq!(xy_tile_level(shape, &levels, [300, 200], 64.0), 3);
         assert_eq!(xy_tile_level(shape, &levels, [600, 400], 64.0), 2);
         assert_eq!(xy_tile_level(shape, &levels, [300, 200], 1_000.0), 0);
+
+        let side_shape = [1_000, 1_000, 100];
+        let side_levels = vec![[1_000, 1_000, 100], [500, 500, 100], [250, 250, 50]];
+        assert_eq!(
+            plane_tile_level(
+                OrthogonalPlane::Xz,
+                side_shape,
+                &side_levels,
+                [100, 100],
+                1.0,
+                [1.0, 1.0, 10.0],
+            ),
+            1
+        );
     }
 
     #[test]
@@ -2018,8 +2124,31 @@ mod tests {
             "http://h/v1/datasets/d/portable/chunks"
         );
         assert_eq!(
-            xy_profile_url("http://h", "a b", 3, [1.5, 2.0], [8.0, 9.5], 4.0, &[0, 2]),
-            "http://h/v1/datasets/a%20b/profile/xy?level=3&x0=1.5&y0=2&x1=8&y1=9.5&z=4&channels=0,2"
+            plane_profile_url(
+                "http://h",
+                "a b",
+                OrthogonalPlane::Yz,
+                3,
+                [1.5, 2.0],
+                [8.0, 9.5],
+                4.0,
+                &[0, 2],
+            ),
+            "http://h/v1/datasets/a%20b/profile/yz?level=3&u0=1.5&v0=2&u1=8&v1=9.5&cut=4&channels=0,2"
+        );
+        assert_eq!(
+            plane_tile_url(
+                "http://h",
+                "a b",
+                OrthogonalPlane::Xz,
+                2,
+                7,
+                3,
+                4,
+                9,
+                &[(0, [1.0, 8.0])],
+            ),
+            "http://h/v1/datasets/a%20b/tiles/xz/2/7/3/4?v=9&windows=0:1:8"
         );
         let body = serde_json::to_value(SceneChunksRequest {
             layer_id: 1,
@@ -2200,9 +2329,11 @@ pub fn tracking_trails_url(
     bounds: [f64; 6],
     drift: bool,
     tracks: Option<&[u64]>,
+    any_time: bool,
+    max: u32,
 ) -> String {
     let mut url = format!(
-        "{}/trails?t={t}&back={back}&forward={forward}&x0={}&x1={}&y0={}&y1={}&z0={}&z1={}&drift={drift}&max=2000",
+        "{}/trails?t={t}&back={back}&forward={forward}&x0={}&x1={}&y0={}&y1={}&z0={}&z1={}&drift={drift}&max={max}",
         tracking_base(origin, dataset, objects),
         bounds[0],
         bounds[1],
@@ -2211,6 +2342,9 @@ pub fn tracking_trails_url(
         bounds[4],
         bounds[5]
     );
+    if any_time {
+        url.push_str("&anyTime=true");
+    }
     if let Some(tracks) = tracks {
         url.push_str("&tracks=");
         url.push_str(
@@ -2277,6 +2411,17 @@ pub fn plates_url(origin: &str) -> String {
     format!("{origin}/v1/plates")
 }
 
+pub fn plate_url(origin: &str, id: &str) -> String {
+    format!("{origin}/v1/plates/{}", encode_path(id))
+}
+
+pub fn dataset_thumbnail_url(origin: &str, dataset: &str, side: u32) -> String {
+    format!(
+        "{origin}/v1/datasets/{}/thumbnail?side={side}",
+        encode_path(dataset)
+    )
+}
+
 #[cfg(test)]
 mod tracking_tests {
     use super::*;
@@ -2300,9 +2445,11 @@ mod tracking_tests {
             [0.0, 1.0, 2.0, 3.0, -1.0, 1.0],
             true,
             Some(&[7, 9]),
+            true,
+            10_000,
         );
         assert!(url.starts_with("o/v1/datasets/d%20s/tracking/cells/trails?t=3&back=5"));
-        assert!(url.ends_with("&tracks=7,9"));
+        assert!(url.ends_with("&max=10000&anyTime=true&tracks=7,9"));
         let band = tracking_band_url("o", "d", "cells", "mean x", 2, [0.0; 6], None);
         assert!(band.contains("column=mean+x"));
         let gate: GateClause =

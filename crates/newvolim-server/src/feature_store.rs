@@ -14,7 +14,7 @@ use std::{
 
 use fs2::FileExt;
 use newvolim_io::{read_array_info, read_array_region, read_dataset_metadata};
-use newvolim_protocol::ObjectOverlayRequest;
+use newvolim_protocol::{ObjectOverlayRequest, OrthogonalPlane};
 use newvolim_residency::points::{MarkerLayerStats, MarkerPoint, MarkerSegment, MarkerSet};
 use ngff_object_table::{DType as NativeDType, TableReader as NativeTableReader};
 use serde::{Deserialize, Serialize};
@@ -569,6 +569,8 @@ pub struct GatePlotRequest {
     pub kind: GatePlotKind,
     pub x: String,
     pub y: Option<String>,
+    #[serde(default)]
+    pub x_range: Option<[f64; 2]>,
     #[serde(default = "default_gate_bins")]
     pub bins: usize,
     #[serde(default)]
@@ -612,6 +614,7 @@ pub struct GatePlotResponse {
     pub total: usize,
     pub matching: usize,
     pub missing: usize,
+    pub mean: Option<f64>,
     pub x_range: [f64; 2],
     pub y_range: Option<[f64; 2]>,
     pub histogram: Vec<HistogramBin>,
@@ -835,6 +838,7 @@ impl FeatureStore {
             trails.drift,
             trails.max_tracks as usize,
             trails.only.as_deref(),
+            trails.any_time,
         )?;
         let window = f64::from(trails.back.max(trails.forward) + 1);
         let place = |p: &[f64; 4]| {
@@ -1847,7 +1851,10 @@ impl FeatureStore {
                     [lo.min(v), hi.max(v)]
                 })
         };
-        let mut x_range = finite_range(xs);
+        let mut x_range = request
+            .x_range
+            .filter(|[lo, hi]| lo.is_finite() && hi.is_finite() && lo < hi)
+            .unwrap_or_else(|| finite_range(xs));
         if !x_range[0].is_finite() {
             x_range = [0.0, 1.0];
         }
@@ -1875,6 +1882,8 @@ impl FeatureStore {
         let mut total = 0;
         let mut matching = 0;
         let mut missing = 0;
+        let mut finite_count = 0usize;
+        let mut sum = 0.0;
         let eligible = (0..table.positions.len())
             .filter(|row| !logical_review_flags(table, &review, *row).1)
             .collect::<Vec<_>>();
@@ -1895,6 +1904,8 @@ impl FeatureStore {
                 missing += 1;
                 continue;
             }
+            finite_count += 1;
+            sum += x;
             let bin = (((x - x_range[0]) / (x_range[1] - x_range[0]) * bins as f64).floor()
                 as isize)
                 .clamp(0, bins as isize - 1) as usize;
@@ -1932,6 +1943,7 @@ impl FeatureStore {
             total,
             matching,
             missing,
+            mean: (finite_count > 0).then(|| sum / finite_count as f64),
             x_range,
             y_range,
             histogram,
@@ -2228,6 +2240,44 @@ impl FeatureStore {
         measurement: Option<(&str, usize, [f64; 2])>,
         review_filter: Option<(&str, bool, Option<&GateDefinition>, Option<&GateDefinition>)>,
     ) -> Result<Vec<u8>, String> {
+        self.label_plane_tile_at(
+            root,
+            name,
+            OrthogonalPlane::Xy,
+            level,
+            z,
+            tile_x,
+            tile_y,
+            edge,
+            outline,
+            selected,
+            opacity,
+            t,
+            measurement,
+            review_filter,
+        )
+    }
+
+    /// Render one source-aligned tile in any orthogonal label plane. `cut` is a level-zero
+    /// coordinate and is scaled to the requested pyramid level here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn label_plane_tile_at(
+        &self,
+        root: &Path,
+        name: &str,
+        plane: OrthogonalPlane,
+        level: usize,
+        cut: u32,
+        tile_u: u32,
+        tile_v: u32,
+        edge: u32,
+        outline: bool,
+        selected: Option<u64>,
+        opacity: f32,
+        t: u32,
+        measurement: Option<(&str, usize, [f64; 2])>,
+        review_filter: Option<(&str, bool, Option<&GateDefinition>, Option<&GateDefinition>)>,
+    ) -> Result<Vec<u8>, String> {
         let data = self.dataset(root)?;
         let label = data
             .labels
@@ -2236,27 +2286,29 @@ impl FeatureStore {
             .ok_or("unknown label layer")?;
         let level = level.min(label.paths.len().saturating_sub(1));
         let shape = label.levels[level];
-        let x0 = tile_x.saturating_mul(edge);
-        let y0 = tile_y.saturating_mul(edge);
-        if x0 >= shape[0] || y0 >= shape[1] {
+        let (h_axis, v_axis, cut_axis) = plane.axes();
+        let x0 = tile_u.saturating_mul(edge);
+        let y0 = tile_v.saturating_mul(edge);
+        if x0 >= shape[h_axis] || y0 >= shape[v_axis] {
             return Err("label tile lies outside the array".into());
         }
-        let width = edge.min(shape[0] - x0);
-        let height = edge.min(shape[1] - y0);
+        let width = edge.min(shape[h_axis] - x0);
+        let height = edge.min(shape[v_axis] - y0);
         let halo_x0 = x0.saturating_sub(1);
         let halo_y0 = y0.saturating_sub(1);
-        let halo_x1 = (x0 + width + 1).min(shape[0]);
-        let halo_y1 = (y0 + height + 1).min(shape[1]);
-        let scaled_z =
-            ((z as u64 * label.levels[level][2] as u64) / label.levels[0][2].max(1) as u64) as u32;
-        let (ids, halo_w, _halo_h) = read_label_region(
+        let halo_x1 = (x0 + width + 1).min(shape[h_axis]);
+        let halo_y1 = (y0 + height + 1).min(shape[v_axis]);
+        let scaled_cut = ((cut as u64 * label.levels[level][cut_axis] as u64)
+            / label.levels[0][cut_axis].max(1) as u64) as u32;
+        let (ids, halo_w, _halo_h) = read_label_plane_region(
             label,
             level,
+            plane,
             halo_x0,
             halo_y0,
             halo_x1 - halo_x0,
             halo_y1 - halo_y0,
-            scaled_z,
+            scaled_cut,
             t,
         )?;
         let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -2393,8 +2445,37 @@ impl FeatureStore {
         opacity: f32,
         z: u32,
     ) -> Result<Vec<u8>, String> {
+        self.staged_label_plane_tile(
+            staging,
+            OrthogonalPlane::Xy,
+            level,
+            z,
+            tile_x,
+            tile_y,
+            edge,
+            outline,
+            opacity,
+        )
+    }
+
+    /// Render one source-aligned tile from a staged job result in any orthogonal plane.
+    #[allow(clippy::too_many_arguments)]
+    pub fn staged_label_plane_tile(
+        &self,
+        staging: &Path,
+        plane: OrthogonalPlane,
+        level: usize,
+        cut: u32,
+        tile_u: u32,
+        tile_v: u32,
+        edge: u32,
+        outline: bool,
+        opacity: f32,
+    ) -> Result<Vec<u8>, String> {
         let label = open_staged_label(staging)?;
-        render_staged_label_tile(&label, level, tile_x, tile_y, edge, outline, opacity, z)
+        render_staged_label_plane_tile(
+            &label, plane, level, cut, tile_u, tile_v, edge, outline, opacity,
+        )
     }
 
     pub fn staged_label_levels(&self, staging: &Path) -> Result<Vec<[u32; 3]>, String> {
@@ -2638,6 +2719,7 @@ impl FeatureStore {
         drift: bool,
         max_tracks: usize,
         only: Option<&[u64]>,
+        any_time: bool,
     ) -> Result<crate::tracking::TrailsResponse, String> {
         let (data, index, set) = self.tracked(root, name)?;
         let table = &data.objects[index];
@@ -2648,6 +2730,13 @@ impl FeatureStore {
                 .iter()
                 .copied()
                 .filter(|id| set.tracks.contains_key(id))
+                .collect(),
+            // Every track with a detection in view anywhere in the window.
+            None if any_time => self
+                .matching_rows(root, table, bounds, false, None, None)?
+                .into_iter()
+                .filter(|&row| (lo..=hi).contains(&set.time_of_row[row]))
+                .filter_map(|row| set.track_of(row))
                 .collect(),
             None => self
                 .matching_rows(root, table, bounds, false, None, Some(t))?
@@ -2976,38 +3065,43 @@ impl FeatureStore {
     }
 }
 
-fn render_staged_label_tile(
+#[allow(clippy::too_many_arguments)]
+fn render_staged_label_plane_tile(
     label: &LabelLayer,
+    plane: OrthogonalPlane,
     level: usize,
-    tile_x: u32,
-    tile_y: u32,
+    cut: u32,
+    tile_u: u32,
+    tile_v: u32,
     edge: u32,
     outline: bool,
     opacity: f32,
-    z: u32,
 ) -> Result<Vec<u8>, String> {
     let level = level.min(label.paths.len().saturating_sub(1));
     let shape = label.levels[level];
-    let x0 = tile_x.saturating_mul(edge);
-    let y0 = tile_y.saturating_mul(edge);
-    if x0 >= shape[0] || y0 >= shape[1] {
+    let (h_axis, v_axis, cut_axis) = plane.axes();
+    let x0 = tile_u.saturating_mul(edge);
+    let y0 = tile_v.saturating_mul(edge);
+    if x0 >= shape[h_axis] || y0 >= shape[v_axis] {
         return Err("label tile lies outside the staged array".into());
     }
-    let width = edge.min(shape[0] - x0);
-    let height = edge.min(shape[1] - y0);
+    let width = edge.min(shape[h_axis] - x0);
+    let height = edge.min(shape[v_axis] - y0);
     let halo_x0 = x0.saturating_sub(1);
     let halo_y0 = y0.saturating_sub(1);
-    let halo_x1 = (x0 + width + 1).min(shape[0]);
-    let halo_y1 = (y0 + height + 1).min(shape[1]);
-    let scaled_z = ((z as u64 * shape[2] as u64) / label.levels[0][2].max(1) as u64) as u32;
-    let (ids, halo_width, _) = read_label_region(
+    let halo_x1 = (x0 + width + 1).min(shape[h_axis]);
+    let halo_y1 = (y0 + height + 1).min(shape[v_axis]);
+    let scaled_cut =
+        ((cut as u64 * shape[cut_axis] as u64) / label.levels[0][cut_axis].max(1) as u64) as u32;
+    let (ids, halo_width, _) = read_label_plane_region(
         label,
         level,
+        plane,
         halo_x0,
         halo_y0,
         halo_x1 - halo_x0,
         halo_y1 - halo_y0,
-        scaled_z,
+        scaled_cut,
         0,
     )?;
     let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -3917,22 +4011,44 @@ fn read_label_region(
     z: u32,
     t: u32,
 ) -> Result<(Vec<u64>, u32, u32), String> {
+    read_label_plane_region(label, level, OrthogonalPlane::Xy, x, y, width, height, z, t)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_label_plane_region(
+    label: &LabelLayer,
+    level: usize,
+    plane: OrthogonalPlane,
+    u: u32,
+    v: u32,
+    width: u32,
+    height: u32,
+    cut: u32,
+    t: u32,
+) -> Result<(Vec<u64>, u32, u32), String> {
     let info = read_array_info(&label.root, &label.paths[level]).map_err(|e| e.to_string())?;
     let mut start = vec![0; info.shape.len()];
     let mut shape = vec![1; info.shape.len()];
+    let (h_axis, v_axis, cut_axis) = plane.axes();
     for (i, axis) in label.axes.iter().enumerate() {
-        match axis.as_str() {
-            "x" => {
-                start[i] = x as u64;
-                shape[i] = width as u64
+        let spatial_axis = match axis.as_str() {
+            "x" => Some(0),
+            "y" => Some(1),
+            "z" => Some(2),
+            "t" => {
+                start[i] = t.min(label.timepoints.saturating_sub(1)) as u64;
+                None
             }
-            "y" => {
-                start[i] = y as u64;
-                shape[i] = height as u64
-            }
-            "z" => start[i] = z.min(label.levels[level][2].saturating_sub(1)) as u64,
-            "t" => start[i] = t.min(label.timepoints.saturating_sub(1)) as u64,
-            _ => {}
+            _ => None,
+        };
+        if spatial_axis == Some(h_axis) {
+            start[i] = u as u64;
+            shape[i] = width as u64;
+        } else if spatial_axis == Some(v_axis) {
+            start[i] = v as u64;
+            shape[i] = height as u64;
+        } else if spatial_axis == Some(cut_axis) {
+            start[i] = cut.min(label.levels[level][cut_axis].saturating_sub(1)) as u64;
         }
     }
     let bytes = read_array_region(&label.root, &label.paths[level], &start, &shape)?;
@@ -5237,6 +5353,7 @@ mod tests {
                 false,
                 100,
                 Some(&[9]),
+                false,
             )
             .unwrap();
         let pieces: Vec<(Option<u8>, Vec<f64>)> = gap
@@ -5263,6 +5380,7 @@ mod tests {
                 width_pixels: 2.0,
                 max_tracks: 100,
                 only: Some(vec![9]),
+                any_time: false,
             }),
             ..overlay("cells")
         };
@@ -5291,6 +5409,7 @@ mod tests {
                     false,
                     100,
                     Some(&only),
+                    false,
                 )
                 .unwrap();
             assert!(merge.events.contains(&crate::tracking::TrailEvent {
@@ -5311,6 +5430,7 @@ mod tests {
                 false,
                 100,
                 Some(&[3]),
+                false,
             )
             .unwrap();
         assert!(late.events.iter().all(|event| event.kind != 1));
@@ -5366,7 +5486,7 @@ mod tests {
         // Trails at t=2 over the left half: tracks 3 and 4, each with a connector from 1.
         let left = [0.0, 30.0, 0.0, 30.0, -1.0, 1.0];
         let trails = store
-            .tracking_trails(root.path(), "cells", 2, 5, 0, left, false, 100, None)
+            .tracking_trails(root.path(), "cells", 2, 5, 0, left, false, 100, None, false)
             .unwrap();
         let tracks: BTreeSet<u64> = trails.segments.iter().map(|s| s.track).collect();
         assert_eq!(tracks, [3, 4].into());
@@ -5383,17 +5503,34 @@ mod tests {
                 at: [1.0, 0.0, 10.0, 12.0]
             }]
         );
+        // Over the whole window, track 1 (in view only at t 0-1) is drawn too.
+        let any_time = store
+            .tracking_trails(root.path(), "cells", 2, 5, 0, left, false, 100, None, true)
+            .unwrap();
+        let tracks: BTreeSet<u64> = any_time.segments.iter().map(|s| s.track).collect();
+        assert_eq!(tracks, [1, 3, 4].into());
         // With drift removal, frame 1's point (x=12, drift 2) moves into frame 2's position
         // (drift 4): x = 12 - 2 + 4 = 14.
         let drifted = store
-            .tracking_trails(root.path(), "cells", 2, 5, 0, left, true, 100, None)
+            .tracking_trails(root.path(), "cells", 2, 5, 0, left, true, 100, None, false)
             .unwrap();
         assert!(drifted.drift_applied);
         let connector = drifted.segments.iter().find(|s| s.kind.is_some()).unwrap();
         assert_eq!(connector.points[0], [1.0, 0.0, 10.0, 14.0]);
         // Selected tracks only, wherever they are.
         let only = store
-            .tracking_trails(root.path(), "cells", 2, 5, 0, left, false, 100, Some(&[9]))
+            .tracking_trails(
+                root.path(),
+                "cells",
+                2,
+                5,
+                0,
+                left,
+                false,
+                100,
+                Some(&[9]),
+                false,
+            )
             .unwrap();
         assert_eq!(only.segments.len(), 1);
         assert_eq!(only.segments[0].points.len(), 3);
@@ -5476,6 +5613,7 @@ mod tests {
                 width_pixels: 2.0,
                 max_tracks: 100,
                 only: None,
+                any_time: false,
             }),
             ..overlay("cells")
         };
@@ -5743,6 +5881,7 @@ mod tests {
                     kind: GatePlotKind::Histogram,
                     x: "score".into(),
                     y: None,
+                    x_range: None,
                     bins: 8,
                     gate: gate.clone(),
                 },
@@ -5780,6 +5919,7 @@ mod tests {
                     kind: GatePlotKind::Scatter,
                     x: "id".into(),
                     y: Some("score".into()),
+                    x_range: None,
                     bins: 8,
                     gate: polygon,
                 },

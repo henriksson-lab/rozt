@@ -27,8 +27,8 @@ mod ribbon;
 mod tracking_view;
 use ribbon::Ribbon;
 use tracking_view::{
-    is_identity_column, GateScopeControls, LineagePanel, PlateGrid, SeriesState, TimeSeriesPanel,
-    TrackSelection, TrackingControls, TrailSettings,
+    is_identity_column, GateScopeControls, LineagePanel, SeriesState, TimeSeriesPanel,
+    TrackSelection, TrackingControls, TrailSettings, TrailSpan,
 };
 
 const MAX_FRAME_SIDE: u32 = 4096;
@@ -76,8 +76,20 @@ pub enum ViewMode {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WorkspacePage {
     Datasets,
+    Plates,
     Jobs,
     Dataset,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlateDisplayMode {
+    None,
+    Layout,
+    Miniatures,
+    Detections,
+    Tracks,
+    Statistics,
+    Qc,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -415,15 +427,14 @@ impl Default for Camera {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Slices {
-    pub xy: String,
-    pub xz: String,
-    pub yz: String,
+    pub images: PerPlane<String>,
     pub viewport: bool,
     pub capture: OrthogonalCapture,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LineProfileView {
+    pub plane: Plane,
     pub line: [[f64; 2]; 2],
     pub level: u32,
     pub response: Option<LineProfileResponse>,
@@ -482,7 +493,6 @@ pub struct ObjectUiState {
     pub color: [u8; 3],
     pub opacity: f64,
     pub size: f64,
-    pub hollow: bool,
     pub slab: f64,
     pub color_by: Option<usize>,
     /// Numeric column of voxel counts that sizes 3D markers as spheres (radius ∝ ∛count).
@@ -490,16 +500,12 @@ pub struct ObjectUiState {
     pub filters: Vec<Option<[f64; 2]>>,
     /// Colour `color_by` as categories (hashed like label ids) instead of on a ramp.
     pub categorical: bool,
-    /// XY pane objects (the ones picking and context menus use).
-    pub points: Vec<ObjectPoint>,
-    pub total_in_view: usize,
-    pub too_dense: bool,
-    /// `points` is a deterministic sample of `total_in_view`.
-    pub decimated: bool,
-    /// XZ and YZ pane objects, each within the slab around the crosshair's Y and X.
-    pub side_points: [Vec<ObjectPoint>; 2],
-    pub side_totals: [usize; 2],
-    pub side_decimated: [bool; 2],
+    /// Independently queried points and density state for each orthogonal pane.
+    pub plane_points: PerPlane<Vec<ObjectPoint>>,
+    pub plane_totals: PerPlane<usize>,
+    pub plane_too_dense: PerPlane<bool>,
+    /// Each point set is a deterministic sample of its plane's total when true.
+    pub plane_decimated: PerPlane<bool>,
     pub selected: Option<serde_json::Value>,
     pub review: Option<ReviewSummary>,
     pub display_mode: ObjectDisplayMode,
@@ -551,45 +557,17 @@ struct LabelTileSet {
     tiles: Vec<SliceTilePlacement>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Plane {
-    Xy,
-    Xz,
-    Yz,
+/// UI name retained while the implementation migrates to the shared protocol vocabulary.
+pub type Plane = OrthogonalPlane;
+
+/// Two-dimensional label sources have no Z samples and therefore expose only their XY plane.
+fn label_supports_plane(shape_xyz: [u32; 3], plane: Plane) -> bool {
+    shape_xyz[2] > 1 || plane == Plane::Xy
 }
 
-impl Plane {
-    /// The voxel axes drawn horizontally and vertically, and the one the plane cuts.
-    pub fn axes(self) -> (usize, usize, usize) {
-        match self {
-            Plane::Xy => (0, 1, 2),
-            Plane::Xz => (0, 2, 1),
-            Plane::Yz => (1, 2, 0),
-        }
-    }
-    pub fn label(self) -> &'static str {
-        match self {
-            Plane::Xy => "XY",
-            Plane::Xz => "XZ",
-            Plane::Yz => "YZ",
-        }
-    }
-}
-
-fn sam_plane(plane: Plane) -> SamPlane {
-    match plane {
-        Plane::Xy => SamPlane::Xy,
-        Plane::Xz => SamPlane::Xz,
-        Plane::Yz => SamPlane::Yz,
-    }
-}
-
-fn plane_for_sam(plane: SamPlane) -> Plane {
-    match plane {
-        SamPlane::Xy => Plane::Xy,
-        SamPlane::Xz => Plane::Xz,
-        SamPlane::Yz => Plane::Yz,
-    }
+/// Tables without measured Z positions can be cut along X or Y, but an XY slab would invent Z.
+fn object_supports_cut(has_z: bool, plane: Plane) -> bool {
+    has_z || plane.axes().2 != Axis3::Z.index()
 }
 
 struct Socket {
@@ -686,17 +664,17 @@ pub struct Session {
     pub feature_loading: RwSignal<bool>,
     pub label_layers: RwSignal<Vec<LabelUiState>>,
     pub hovered_labels: RwSignal<Vec<(String, LabelInspection)>>,
+    pub hovered_label_position: RwSignal<Option<(Plane, [u32; 3])>>,
     pub object_layers: RwSignal<Vec<ObjectUiState>>,
-    pub object_drawn_counts: RwSignal<HashMap<String, usize>>,
+    pub object_drawn_counts: RwSignal<[HashMap<String, usize>; 3]>,
     pub measurement_tables: RwSignal<Vec<MeasurementUiState>>,
     pub segmentations: RwSignal<Vec<SegmentationSummary>>,
     pub segmentation_trash: RwSignal<Vec<TrashEntry>>,
     pub region_counts: RwSignal<Vec<RegionCount>>,
     pub feature_generation: RwSignal<u64>,
     object_query_generations: StoredValue<HashMap<String, u64>>,
-    last_object_bounds: StoredValue<Option<[f64; 6]>>,
-    /// Last query bounds of the XZ and YZ panes, for reloading after a review edit.
-    last_side_object_bounds: StoredValue<[Option<[f64; 6]>; 2]>,
+    /// Last query bounds of the XY, XZ, and YZ panes, for reloading after a review edit.
+    last_plane_object_bounds: StoredValue<PerPlane<Option<[f64; 6]>>>,
     /// The 3D overlay request last sent with a volume frame, so a 2D pan does not re-render 3D.
     last_overlay_key: StoredValue<String>,
     /// The browser path's 3D marker set, by the URL it was fetched from.
@@ -731,6 +709,7 @@ pub struct Session {
     pub annotation_point_size: RwSignal<f64>,
     pub annotation_slab: RwSignal<f64>,
     pub annotation_draft: RwSignal<Vec<[f64; 2]>>,
+    pub annotation_draft_plane: RwSignal<Plane>,
     pub segmentation_models: RwSignal<Vec<SegmentationModelRevision>>,
     pub annotation_snapshots: RwSignal<Vec<AnnotationSnapshotSummary>>,
     pub sam_model_revision_id: RwSignal<Option<String>>,
@@ -792,11 +771,16 @@ pub struct Session {
     pub lineage_overview: RwSignal<Vec<LineageComponent>>,
     pub trail_settings: RwSignal<TrailSettings>,
     /// Trails of each slice pane (XY, XZ, YZ), for the current timepoint and viewport.
-    pub trails: RwSignal<[PaneTrails; 3]>,
+    pub trails: RwSignal<PerPlane<PaneTrails>>,
     pub series: RwSignal<SeriesState>,
-    /// HCS plates below the server's browsable roots.
-    pub plates: RwSignal<Vec<PlateSummary>>,
-    trail_generation: StoredValue<[u64; 3]>,
+    /// Cheap HCS plate catalog rows. Per-well metadata is loaded only for `selected_plate`.
+    pub plates: RwSignal<Vec<PlateListEntry>>,
+    pub selected_plate: RwSignal<Option<PlateDetail>>,
+    pub selected_plate_well: RwSignal<Option<(String, String)>>,
+    pub plate_loading: RwSignal<bool>,
+    pub plate_error: RwSignal<Option<String>>,
+    pub plate_display: RwSignal<PlateDisplayMode>,
+    trail_generation: StoredValue<PerPlane<u64>>,
     /// The voxel at the centre of every slice pane: the integer crosshair the slices are cut
     /// at, derived from `focus`.
     pub crosshair: RwSignal<[u32; 3]>,
@@ -804,7 +788,7 @@ pub struct Session {
     /// `crosshair` is its floor.
     pub focus: RwSignal<[f64; 3]>,
     /// Zoom of the XY, XZ and YZ panes over their slice: 1 fits the whole slice.
-    pub zoom_2d: RwSignal<[f64; 3]>,
+    pub zoom_2d: RwSignal<PerPlane<f64>>,
     pub pyramid_shapes_xyz: RwSignal<Vec<[u32; 3]>>,
     /// 2D-only black/white windows, separate from the scene transfer state used by 3D.
     pub slice_windows: RwSignal<HashMap<(u64, usize), [f64; 2]>>,
@@ -857,7 +841,7 @@ pub struct Session {
     volume_canvas: NodeRef<leptos::html::Canvas>,
     volume_pane: NodeRef<leptos::html::Div>,
     /// The XY, XZ and YZ panes; the first visible one sizes the orthogonal request.
-    ortho_panes: [NodeRef<leptos::html::Div>; 3],
+    ortho_panes: PerPlane<NodeRef<leptos::html::Div>>,
 }
 
 impl Session {
@@ -878,11 +862,18 @@ impl Session {
         })
     }
 
-    fn uses_xy_tile_cache(self) -> bool {
-        self.voxel_shape
-            .get_untracked()
-            .is_some_and(|shape| shape[2] == 1)
+    fn uses_plane_tile_cache(self) -> bool {
+        self.voxel_shape.get_untracked().is_some()
             && !self.pyramid_shapes_xyz.get_untracked().is_empty()
+    }
+
+    fn selected_sam_model_supports(self, plane: Plane) -> bool {
+        let selected = self.sam_model_revision_id.get_untracked();
+        self.segmentation_models
+            .get_untracked()
+            .into_iter()
+            .find(|model| Some(model.revision_id.as_str()) == selected.as_deref())
+            .is_none_or(|model| model.interactive_planes.contains(&plane))
     }
 
     fn new() -> Self {
@@ -917,16 +908,16 @@ impl Session {
             feature_loading: RwSignal::new(false),
             label_layers: RwSignal::new(Vec::new()),
             hovered_labels: RwSignal::new(Vec::new()),
+            hovered_label_position: RwSignal::new(None),
             object_layers: RwSignal::new(Vec::new()),
-            object_drawn_counts: RwSignal::new(HashMap::new()),
+            object_drawn_counts: RwSignal::new(std::array::from_fn(|_| HashMap::new())),
             measurement_tables: RwSignal::new(Vec::new()),
             segmentations: RwSignal::new(Vec::new()),
             segmentation_trash: RwSignal::new(Vec::new()),
             region_counts: RwSignal::new(Vec::new()),
             feature_generation: RwSignal::new(0),
             object_query_generations: StoredValue::new(HashMap::new()),
-            last_object_bounds: StoredValue::new(None),
-            last_side_object_bounds: StoredValue::new([None, None]),
+            last_plane_object_bounds: StoredValue::new(PerPlane::from_fn(|_| None)),
             last_overlay_key: StoredValue::new(String::new()),
             object_marker_cache: StoredValue::new(None),
             object_marker_stats: RwSignal::new(None),
@@ -951,6 +942,7 @@ impl Session {
             annotation_point_size: RwSignal::new(11.0),
             annotation_slab: RwSignal::new(8.0),
             annotation_draft: RwSignal::new(Vec::new()),
+            annotation_draft_plane: RwSignal::new(Plane::Xy),
             segmentation_models: RwSignal::new(Vec::new()),
             annotation_snapshots: RwSignal::new(Vec::new()),
             sam_model_revision_id: RwSignal::new(None),
@@ -1011,13 +1003,18 @@ impl Session {
             track_lineage: RwSignal::new(None),
             lineage_overview: RwSignal::new(Vec::new()),
             trail_settings: RwSignal::new(TrailSettings::default()),
-            trails: RwSignal::new(Default::default()),
+            trails: RwSignal::new(PerPlane::from_fn(|_| PaneTrails::default())),
             series: RwSignal::new(SeriesState::default()),
             plates: RwSignal::new(Vec::new()),
-            trail_generation: StoredValue::new([0; 3]),
+            selected_plate: RwSignal::new(None),
+            selected_plate_well: RwSignal::new(None),
+            plate_loading: RwSignal::new(false),
+            plate_error: RwSignal::new(None),
+            plate_display: RwSignal::new(PlateDisplayMode::None),
+            trail_generation: StoredValue::new(PerPlane::from_fn(|_| 0)),
             crosshair: RwSignal::new([0; 3]),
             focus: RwSignal::new([0.0; 3]),
-            zoom_2d: RwSignal::new([1.0; 3]),
+            zoom_2d: RwSignal::new(PerPlane::from_fn(|_| 1.0)),
             pyramid_shapes_xyz: RwSignal::new(Vec::new()),
             slice_windows: RwSignal::new(HashMap::new()),
             tile_generation: RwSignal::new(js_sys::Date::now() as u64),
@@ -1058,7 +1055,7 @@ impl Session {
             chunk_cache: StoredValue::new(None),
             volume_canvas: NodeRef::new(),
             volume_pane: NodeRef::new(),
-            ortho_panes: [NodeRef::new(), NodeRef::new(), NodeRef::new()],
+            ortho_panes: PerPlane::from_fn(|_| NodeRef::new()),
         }
     }
 
@@ -1084,7 +1081,7 @@ impl Session {
         let location = window().location();
         let protocol = location.protocol().unwrap_or_default();
         let page_origin = location.origin().unwrap_or_default();
-        let origin = match api_origin(&protocol, &page_origin, &self.origin_entry.get()) {
+        let origin = match api_origin(&protocol, &page_origin, &self.origin_entry.get_untracked()) {
             Ok(origin) => origin,
             Err(message) => return self.fail(message),
         };
@@ -1136,11 +1133,17 @@ impl Session {
                         query_parameter("dataset").filter(|name| list.datasets.contains(name));
                     let wanted_page = query_parameter("page");
                     let wanted_job = query_parameter("job");
+                    let wanted_plate = query_parameter("plate");
                     self.apply_dataset_list(list);
                     if wanted_page.as_deref() == Some("jobs") {
                         self.show_jobs();
                         if let Some(id) = wanted_job {
                             self.select_job(id);
+                        }
+                    } else if wanted_page.as_deref() == Some("plates") {
+                        self.show_plates();
+                        if let Some(id) = wanted_plate {
+                            self.open_plate(id);
                         }
                     } else if let Some(name) = wanted {
                         if self.dataset.get_untracked().is_none() {
@@ -1213,6 +1216,7 @@ impl Session {
     }
 
     fn apply_dataset_list(self, list: DatasetList) {
+        let plates = list.plates.clone();
         let entries = if list.entries.is_empty() {
             list.datasets
                 .iter()
@@ -1227,7 +1231,7 @@ impl Session {
             list.entries
         };
         self.datasets.set(list.datasets);
-        self.load_plates();
+        self.plates.set(plates);
         self.dataset_entries.set(entries);
     }
 
@@ -1330,10 +1334,11 @@ impl Session {
         self.label_layers.set(Vec::new());
         self.clear_hovered_labels();
         self.object_layers.set(Vec::new());
-        self.object_drawn_counts.set(HashMap::new());
+        self.object_drawn_counts
+            .set(std::array::from_fn(|_| HashMap::new()));
         self.object_query_generations.set_value(HashMap::new());
-        self.last_object_bounds.set_value(None);
-        self.last_side_object_bounds.set_value([None, None]);
+        self.last_plane_object_bounds
+            .set_value(PerPlane::from_fn(|_| None));
         self.last_overlay_key.set_value(String::new());
         self.object_marker_cache.set_value(None);
         self.object_marker_stats.set(None);
@@ -1424,6 +1429,105 @@ impl Session {
         self.workspace_page.set(WorkspacePage::Jobs);
         update_workspace_url(WorkspacePage::Jobs, None, None);
         self.refresh_jobs();
+    }
+
+    fn show_plates(self) {
+        self.workspace_page.set(WorkspacePage::Plates);
+        self.plate_error.set(None);
+        update_workspace_url(WorkspacePage::Plates, None, None);
+        let origin = self.origin.get_untracked();
+        spawn_local(async move {
+            match get_json::<Vec<PlateListEntry>>(&plates_url(&origin)).await {
+                Ok(plates) => self.plates.set(plates),
+                Err(message) => self.plate_error.set(Some(message)),
+            }
+        });
+    }
+
+    fn open_plate(self, id: String) {
+        self.workspace_page.set(WorkspacePage::Plates);
+        self.plate_loading.set(true);
+        self.plate_error.set(None);
+        self.selected_plate_well.set(None);
+        update_workspace_url(WorkspacePage::Plates, Some(&id), None);
+        let origin = self.origin.get_untracked();
+        spawn_local(async move {
+            match get_json::<PlateDetail>(&plate_url(&origin, &id)).await {
+                Ok(plate) => {
+                    self.selected_plate_well.set(
+                        plate
+                            .wells
+                            .first()
+                            .map(|well| (well.row.clone(), well.column.clone())),
+                    );
+                    self.selected_plate.set(Some(plate));
+                }
+                Err(message) => self.plate_error.set(Some(message)),
+            }
+            self.plate_loading.set(false);
+        });
+    }
+
+    /// Move between populated wells along the plate grid. Empty coordinates are skipped so the
+    /// inspector always continues to describe a real well.
+    fn move_plate_well(self, row_delta: i32, column_delta: i32) {
+        let Some(plate) = self.selected_plate.get_untracked() else {
+            return;
+        };
+        let current = self.selected_plate_well.get_untracked().or_else(|| {
+            plate
+                .wells
+                .first()
+                .map(|well| (well.row.clone(), well.column.clone()))
+        });
+        let Some((current_row, current_column)) = current else {
+            return;
+        };
+        let Some(row_index) = plate.rows.iter().position(|row| row == &current_row) else {
+            return;
+        };
+        let Some(column_index) = plate
+            .columns
+            .iter()
+            .position(|column| column == &current_column)
+        else {
+            return;
+        };
+        let next = plate
+            .wells
+            .iter()
+            .filter_map(|well| {
+                let row = plate.rows.iter().position(|value| value == &well.row)?;
+                let column = plate
+                    .columns
+                    .iter()
+                    .position(|value| value == &well.column)?;
+                let distance = if row_delta != 0
+                    && column == column_index
+                    && row != row_index
+                    && (row_delta > 0) == (row > row_index)
+                {
+                    row.abs_diff(row_index)
+                } else if column_delta != 0
+                    && row == row_index
+                    && column != column_index
+                    && (column_delta > 0) == (column > column_index)
+                {
+                    column.abs_diff(column_index)
+                } else {
+                    return None;
+                };
+                Some((distance, well.row.clone(), well.column.clone()))
+            })
+            .min_by_key(|(distance, _, _)| *distance);
+        if let Some((_, row, column)) = next {
+            self.selected_plate_well.set(Some((row, column)));
+            request_animation_frame(|| {
+                if let Ok(Some(cell)) = document().query_selector(".plate-well.selected") {
+                    cell.scroll_into_view();
+                }
+            });
+        }
     }
 
     fn refresh_jobs(self) {
@@ -1761,7 +1865,12 @@ impl Session {
         self.submit_model_job("stardist.segment", dataset, payload, output);
     }
 
-    fn register_merge_job(self, dataset: String, payload: RegisterMergeJobPayload, output: JobOutputTarget) {
+    fn register_merge_job(
+        self,
+        dataset: String,
+        payload: RegisterMergeJobPayload,
+        output: JobOutputTarget,
+    ) {
         self.submit_model_job("dataset.register-merge", dataset, payload, output);
     }
 
@@ -2074,7 +2183,7 @@ impl Session {
         let plane = self
             .sam_work_area
             .get_untracked()
-            .map(|area| plane_for_sam(area.plane))
+            .map(|area| area.plane)
             .unwrap_or(Plane::Xy);
         let (h_axis, v_axis, _) = plane.axes();
         let plane_shape = [shape[h_axis], shape[v_axis]];
@@ -2814,9 +2923,6 @@ impl Session {
         self.sam_prompt_redo.set(Vec::new());
         self.sam_mask_tiles.set_value(HashMap::new());
         if let Some(area) = selected {
-            if area.plane != SamPlane::Xy {
-                self.sam_accept_mode.set(SamAcceptMode::NewResult);
-            }
             self.sam_model_revision_id
                 .set(area.model_revision_id.clone());
             if let (Some(schema), Some(class_id)) =
@@ -2829,7 +2935,7 @@ impl Session {
             self.sam_mask_session.set(Some(area.mask.clone()));
             self.timepoint.set(area.timepoint);
             let mut focus = self.focus.get_untracked();
-            focus[plane_for_sam(area.plane).axes().2] = f64::from(area.z);
+            focus[area.plane.axes().2] = f64::from(area.z);
             self.set_focus(focus);
             self.annotation_tool.set(AnnotationTool::SamPositive);
             self.status.set(format!("SAM work area: {}", area.name));
@@ -2902,7 +3008,7 @@ impl Session {
         let request = SamWorkAreaCreate {
             name,
             timepoint: self.timepoint.get_untracked(),
-            plane: sam_plane(plane),
+            plane,
             z: self.crosshair.get_untracked()[cut_axis],
             bounds,
             image_recipe: self.sam_image_recipe(),
@@ -3168,7 +3274,8 @@ impl Session {
                     self.selected_track.set(None);
                     self.track_lineage.set(None);
                     self.lineage_overview.set(Vec::new());
-                    self.trails.set(Default::default());
+                    self.trails
+                        .set(PerPlane::from_fn(|_| PaneTrails::default()));
                     self.label_layers.set(
                         manifest
                             .labels
@@ -3176,7 +3283,9 @@ impl Session {
                             .map(|summary| LabelUiState {
                                 summary,
                                 expanded: false,
-                                visible: true,
+                                // Labels can be much larger than the image tiles. List them at
+                                // open time, but load their pixels only after the user enables one.
+                                visible: false,
                                 opacity: 0.65,
                                 outline: false,
                                 isolate: false,
@@ -3211,19 +3320,15 @@ impl Session {
                                     color: [255, 190, 45],
                                     opacity: 0.9,
                                     size: 7.0,
-                                    hollow: track_column.is_some(),
                                     slab: 8.0,
                                     color_by: track_column,
                                     categorical: track_column.is_some(),
                                     size_by,
                                     filters,
-                                    points: Vec::new(),
-                                    total_in_view: 0,
-                                    too_dense: false,
-                                    decimated: false,
-                                    side_points: [Vec::new(), Vec::new()],
-                                    side_totals: [0, 0],
-                                    side_decimated: [false, false],
+                                    plane_points: PerPlane::from_fn(|_| Vec::new()),
+                                    plane_totals: PerPlane::from_fn(|_| 0),
+                                    plane_too_dense: PerPlane::from_fn(|_| false),
+                                    plane_decimated: PerPlane::from_fn(|_| false),
                                     selected: None,
                                     review: None,
                                     display_mode: ObjectDisplayMode::All,
@@ -3526,13 +3631,7 @@ impl Session {
         else {
             return;
         };
-        let numeric = layer
-            .summary
-            .columns
-            .iter()
-            .filter(|column| column.numeric)
-            .map(|column| column.name.clone())
-            .collect::<Vec<_>>();
+        let numeric = gateable_columns(&layer, &self.tracking.get_untracked());
         let Some(x) = numeric.first().cloned() else {
             self.fail("gating requires a numeric column");
             return;
@@ -3549,18 +3648,23 @@ impl Session {
             loading: true,
             error: None,
         }));
-        self.previous_preset
-            .set_value(Some(self.pane_preset.get_untracked()));
-        if self
-            .voxel_shape
-            .get_untracked()
-            .is_some_and(|shape| shape[2] > 1)
-        {
-            self.view_mode.set(ViewMode::Grid);
-            self.pane_preset.set(PanePreset::VolumeGate);
-        } else {
-            self.view_mode.set(ViewMode::Xy);
-            self.pane_preset.set(PanePreset::TwoDGate);
+        let current_preset = self.pane_preset.get_untracked();
+        if !matches!(
+            current_preset,
+            PanePreset::VolumeGate | PanePreset::TwoDGate
+        ) {
+            self.previous_preset.set_value(Some(current_preset));
+            if self
+                .voxel_shape
+                .get_untracked()
+                .is_some_and(|shape| shape[2] > 1)
+            {
+                self.view_mode.set(ViewMode::Grid);
+                self.pane_preset.set(PanePreset::VolumeGate);
+            } else {
+                self.view_mode.set(ViewMode::Xy);
+                self.pane_preset.set(PanePreset::TwoDGate);
+            }
         }
         self.relayout();
         self.request_gate_plot();
@@ -3617,6 +3721,7 @@ impl Session {
             kind: editor.kind,
             x: editor.x,
             y: (editor.kind == GatePlotKind::Scatter).then_some(editor.y.unwrap_or_default()),
+            x_range: None,
             bins: 64,
             gate: editor.gate,
         };
@@ -3789,7 +3894,7 @@ impl Session {
         self.request_gate_plot();
     }
 
-    fn set_range_gate(self, endpoint: usize, value: f64) {
+    fn set_range_gate(self, endpoint: usize, value: f64, additive: bool) {
         self.gate_editor.update(|editor| {
             if let Some(editor) = editor {
                 let fallback = editor
@@ -3810,9 +3915,13 @@ impl Session {
                     .unwrap_or(fallback);
                 range[endpoint] = value;
                 let column = editor.x.clone();
-                editor.gate.all.retain(|clause| {
-                    !matches!(clause, GateClause::Range { range } if range.column == column)
-                });
+                if additive {
+                    editor.gate.all.retain(|clause| {
+                        !matches!(clause, GateClause::Range { range } if range.column == column)
+                    });
+                } else {
+                    editor.gate.all.clear();
+                }
                 editor.gate.all.push(GateClause::Range {
                     range: RangeGate {
                         column,
@@ -3825,14 +3934,18 @@ impl Session {
         self.schedule_gate_plot();
     }
 
-    fn set_polygon_gate(self, vertices: Vec<[f64; 2]>) {
+    fn set_polygon_gate(self, vertices: Vec<[f64; 2]>, additive: bool) {
         self.gate_editor.update(|editor| {
             if let Some(editor) = editor {
                 if let Some(y) = editor.y.clone() {
                     let x = editor.x.clone();
-                    editor.gate.all.retain(|clause| {
-                        !matches!(clause, GateClause::Polygon { polygon } if polygon.x == x && polygon.y == y)
-                    });
+                    if additive {
+                        editor.gate.all.retain(|clause| {
+                            !matches!(clause, GateClause::Polygon { polygon } if polygon.x == x && polygon.y == y)
+                        });
+                    } else {
+                        editor.gate.all.clear();
+                    }
                     editor.gate.all.push(GateClause::Polygon {
                         polygon: PolygonGate { x, y, vertices },
                     });
@@ -3855,7 +3968,7 @@ impl Session {
 
     fn centre_object(self, centroid: [f64; 3]) {
         self.set_focus(centroid);
-        if self.uses_xy_tile_cache() {
+        if self.uses_plane_tile_cache() {
             self.tile_generation
                 .update(|value| *value = value.wrapping_add(1));
         }
@@ -3884,9 +3997,10 @@ impl Session {
         });
     }
 
-    fn load_objects(self, bounds: [f64; 6]) {
-        self.last_object_bounds.set_value(Some(bounds));
-        self.load_trails(0, bounds);
+    fn load_plane_objects(self, plane: Plane, bounds: [f64; 6]) {
+        self.last_plane_object_bounds
+            .update_value(|stored| *stored.get_mut(plane) = Some(bounds));
+        self.load_trails(plane, bounds);
         for name in self
             .object_layers
             .get_untracked()
@@ -3894,10 +4008,9 @@ impl Session {
             .filter(|layer| layer.visible)
             .map(|layer| layer.summary.name)
         {
-            self.load_object_layer(name, bounds, 140, 0);
+            self.load_object_layer(name, bounds, 140, plane);
         }
-        // 3D markers cover the whole dataset, independent of the 2D viewport: re-render the
-        // volume only when what the overlays ask for changed.
+        // 3D markers cover the whole dataset, independent of the triggering 2D viewport.
         let key = format!(
             "{}#{}",
             serde_json::to_string(&self.object_overlay_requests()).unwrap_or_default(),
@@ -3909,42 +4022,18 @@ impl Session {
         }
     }
 
-    /// Objects of the XZ (`pane` 1) or YZ (`pane` 2) slice.
-    fn load_side_objects(self, pane: usize, bounds: [f64; 6]) {
-        self.last_side_object_bounds
-            .update_value(|stored| stored[pane - 1] = Some(bounds));
-        self.load_trails(pane, bounds);
-        for name in self
-            .object_layers
-            .get_untracked()
-            .into_iter()
-            .filter(|layer| layer.visible)
-            .map(|layer| layer.summary.name)
-        {
-            self.load_object_layer(name, bounds, 140, pane);
-        }
-    }
-
     fn reload_object_layer(self, name: String) {
         // A review edit changes which objects the 3D markers show as well.
         self.object_marker_cache.set_value(None);
         self.request_volume();
-        if let Some(bounds) = self.last_object_bounds.get_value() {
-            self.load_object_layer(name.clone(), bounds, 0, 0);
-        }
-        for (index, bounds) in self
-            .last_side_object_bounds
-            .get_value()
-            .into_iter()
-            .enumerate()
-        {
-            if let Some(bounds) = bounds {
-                self.load_object_layer(name.clone(), bounds, 0, index + 1);
+        for (plane, bounds) in self.last_plane_object_bounds.get_value().iter() {
+            if let Some(bounds) = *bounds {
+                self.load_object_layer(name.clone(), bounds, 0, plane);
             }
         }
     }
 
-    fn load_object_layer(self, name: String, bounds: [f64; 6], delay_ms: u32, pane: usize) {
+    fn load_object_layer(self, name: String, bounds: [f64; 6], delay_ms: u32, plane: Plane) {
         let (Some(dataset), origin, Some(layer)) = (
             self.dataset.get_untracked(),
             self.origin.get_untracked(),
@@ -3955,7 +4044,7 @@ impl Session {
         ) else {
             return;
         };
-        let generation_key = format!("{name}#{pane}");
+        let generation_key = format!("{name}#{}", plane.route_token());
         let generation = self
             .object_query_generations
             .try_update_value(|generations| {
@@ -3997,16 +4086,10 @@ impl Session {
             match get_json::<ObjectQueryResult>(&url).await {
                 Ok(result) if current() => self.object_layers.update(|layers| {
                     if let Some(layer) = layers.iter_mut().find(|v| v.summary.name == name) {
-                        if pane == 0 {
-                            layer.points = result.points;
-                            layer.total_in_view = result.total;
-                            layer.too_dense = result.too_dense;
-                            layer.decimated = result.decimated;
-                        } else {
-                            layer.side_points[pane - 1] = result.points;
-                            layer.side_totals[pane - 1] = result.total;
-                            layer.side_decimated[pane - 1] = result.decimated;
-                        }
+                        *layer.plane_points.get_mut(plane) = result.points;
+                        *layer.plane_totals.get_mut(plane) = result.total;
+                        *layer.plane_too_dense.get_mut(plane) = result.too_dense;
+                        *layer.plane_decimated.get_mut(plane) = result.decimated;
                     }
                 }),
                 Ok(_) => {}
@@ -4016,7 +4099,8 @@ impl Session {
         });
     }
 
-    fn inspect_features(self, x: u32, y: u32, z: u32, world_per_screen: f64) {
+    fn inspect_features(self, xyz: [u32; 3], plane: Plane, at: [f64; 2], world_per_screen: f64) {
+        let [x, y, z] = xyz;
         let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
         else {
             return;
@@ -4025,7 +4109,7 @@ impl Session {
             .label_layers
             .get_untracked()
             .into_iter()
-            .filter(|v| v.visible)
+            .filter(|v| v.visible && label_supports_plane(v.summary.shape_xyz, plane))
         {
             let name = layer.summary.name.clone();
             let url = label_value_url(
@@ -4060,8 +4144,11 @@ impl Session {
             .into_iter()
             .filter(|v| v.visible)
         {
-            for point in &layer.points {
-                let distance = (point.x - x as f64).hypot(point.y - y as f64);
+            let points = layer.plane_points.get(plane);
+            let (h_axis, v_axis, _) = plane.axes();
+            for point in points {
+                let coordinates = [point.x, point.y, point.z];
+                let distance = (coordinates[h_axis] - at[0]).hypot(coordinates[v_axis] - at[1]);
                 if distance <= layer.size * world_per_screen
                     && nearest.as_ref().is_none_or(|v| distance < v.0)
                 {
@@ -4088,7 +4175,8 @@ impl Session {
         }
     }
 
-    fn inspect_hovered_labels(self, x: u32, y: u32, z: u32) {
+    fn inspect_hovered_labels(self, plane: Plane, xyz: [u32; 3]) {
+        let [x, y, z] = xyz;
         let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
         else {
             return;
@@ -4097,7 +4185,7 @@ impl Session {
             .label_layers
             .get_untracked()
             .into_iter()
-            .filter(|layer| layer.visible)
+            .filter(|layer| layer.visible && label_supports_plane(layer.summary.shape_xyz, plane))
             .map(|layer| layer.summary.name)
             .collect::<Vec<_>>();
         let generation = self.label_hover_generation.get_value().wrapping_add(1);
@@ -4108,6 +4196,7 @@ impl Session {
                 return;
             }
             self.hovered_labels.set(Vec::new());
+            self.hovered_label_position.set(Some((plane, xyz)));
             for name in names {
                 let url = label_value_url(
                     &origin,
@@ -4238,6 +4327,7 @@ impl Session {
         self.label_hover_generation
             .update_value(|generation| *generation = generation.wrapping_add(1));
         self.hovered_labels.set(Vec::new());
+        self.hovered_label_position.set(None);
     }
 
     fn count_regions(self, label: String, objects: String) {
@@ -4452,16 +4542,18 @@ impl Session {
         let Some((geometry, is_ellipse)) = annotation_geometry(tool, &points) else {
             return;
         };
-        let z = self.crosshair.get_untracked()[2] as i32;
+        let plane = self.annotation_draft_plane.get_untracked();
+        let cut = self.crosshair.get_untracked()[plane.axes().2] as i32;
         self.add_annotation(Annotation {
             geometry,
             is_ellipse,
-            plane: AnnotationPlane::at(z, 0),
+            plane: AnnotationPlane::at(cut, self.timepoint.get_untracked() as i32),
+            orthogonal_plane: plane,
             ..Annotation::default()
         });
     }
 
-    fn request_line_profile(self, line: [[f64; 2]; 2], level: u32) {
+    fn request_line_profile(self, plane: Plane, line: [[f64; 2]; 2], level: u32) {
         let (Some(dataset), Some(layer)) = (
             self.dataset.get_untracked(),
             self.layers.get_untracked().into_iter().next(),
@@ -4486,6 +4578,7 @@ impl Session {
             .collect::<Vec<_>>();
         if channels.is_empty() {
             self.line_profile.set(Some(LineProfileView {
+                plane,
                 line,
                 level,
                 response: None,
@@ -4497,19 +4590,21 @@ impl Session {
         let generation = self.profile_generation.get_value().wrapping_add(1);
         self.profile_generation.set_value(generation);
         self.line_profile.set(Some(LineProfileView {
+            plane,
             line,
             level,
             response: None,
             loading: true,
             error: None,
         }));
-        let url = xy_profile_url(
+        let url = plane_profile_url(
             &self.origin.get_untracked(),
             &dataset,
+            plane,
             level,
             line[0],
             line[1],
-            self.focus.get_untracked()[2],
+            self.focus.get_untracked()[plane.axes().2],
             &channels,
         );
         spawn_local(async move {
@@ -4543,7 +4638,7 @@ impl Session {
 
     fn refresh_line_profile(self) {
         if let Some(profile) = self.line_profile.get_untracked() {
-            self.request_line_profile(profile.line, profile.level);
+            self.request_line_profile(profile.plane, profile.line, profile.level);
         }
     }
 
@@ -4961,18 +5056,10 @@ impl Session {
         if timed.is_empty() {
             return;
         }
-        if let Some(bounds) = self.last_object_bounds.get_value() {
-            self.load_objects(bounds);
-        }
-        for (index, bounds) in self
-            .last_side_object_bounds
-            .get_value()
-            .into_iter()
-            .enumerate()
-        {
-            if let Some(bounds) = bounds {
+        for (plane, bounds) in self.last_plane_object_bounds.get_value().iter() {
+            if let Some(bounds) = *bounds {
                 for name in &timed {
-                    self.load_object_layer(name.clone(), bounds, 0, index + 1);
+                    self.load_object_layer(name.clone(), bounds, 0, plane);
                 }
             }
         }
@@ -5122,28 +5209,26 @@ impl Session {
             return;
         };
         let mode = self.view_mode.get_untracked();
-        if self.uses_xy_tile_cache()
-            && mode == ViewMode::Xy
-            && self.slices.get_untracked().is_some()
-        {
+        if self.uses_plane_tile_cache() && self.slices.get_untracked().is_some() {
             self.ortho_dirty.set_value(false);
             return;
         }
         let zooms = self.zoom_2d.get_untracked();
-        let Some(pane_index) = [Plane::Xy, Plane::Xz, Plane::Yz]
+        let Some((plane, _)) = zooms
             .iter()
-            .enumerate()
-            .filter(|(_, &plane)| mode.shows_plane(plane))
-            .max_by(|(left, _), (right, _)| zooms[*left].total_cmp(&zooms[*right]))
-            .map(|(index, _)| index)
+            .filter(|(plane, _)| mode.shows_plane(*plane))
+            .max_by(|(_, left), (_, right)| left.total_cmp(right))
         else {
             return;
         };
+        let zoom_values = [zooms.xy, zooms.xz, zooms.yz];
         if self.ortho_inflight.get_value().is_some() {
             self.ortho_dirty.set_value(true);
             return;
         }
-        let (width, height) = self.ortho_panes[pane_index]
+        let (width, height) = self
+            .ortho_panes
+            .get(plane)
             .get_untracked()
             .map(|pane| physical_size(&pane))
             .unwrap_or((256, 256));
@@ -5160,7 +5245,7 @@ impl Session {
         self.ortho_request_capture
             .set_value(Some(OrthogonalCapture {
                 focus_xyz: self.focus.get_untracked(),
-                zooms,
+                zooms: zoom_values,
                 pane_size: [width, height],
             }));
         self.ortho_dirty.set_value(false);
@@ -5171,7 +5256,7 @@ impl Session {
             height,
             orbit_x: 0,
             orbit_y: 0,
-            zoom: zooms[pane_index] as f32,
+            zoom: *zooms.get(plane) as f32,
             focus_xyz,
             orientation: None,
             request_id,
@@ -5179,8 +5264,8 @@ impl Session {
             x: crosshair.map(|c| c[0]),
             y: crosshair.map(|c| c[1]),
             z: crosshair.map(|c| c[2]),
-            slice_axis: [2, 1, 0][pane_index],
-            slice_zooms: Some(zooms),
+            slice_axis: plane.axes().2 as u32,
+            slice_zooms: Some(zoom_values),
             object_overlays: Vec::new(),
         };
         self.socket_send(serde_json::to_string(&request).expect("FrameRequest serializes"));
@@ -5696,7 +5781,7 @@ impl Session {
                                 .saturating_add(z_radius)
                                 .min(voxel_shape_xyz[2].saturating_sub(1)),
                         );
-                        self.zoom_2d.set([1.0; 3]);
+                        self.zoom_2d.set(PerPlane::from_fn(|_| 1.0));
                         capture.focus_xyz = crosshair_xyz.map(|value| value as f64 + 0.5);
                         capture.zooms = [1.0; 3];
                         if voxel_shape_xyz[2] == 1 {
@@ -5714,9 +5799,11 @@ impl Session {
                         });
                     }
                     self.slices.set(Some(Slices {
-                        xy: format!("data:image/png;base64,{xy_base64}"),
-                        xz: format!("data:image/png;base64,{xz_base64}"),
-                        yz: format!("data:image/png;base64,{yz_base64}"),
+                        images: PerPlane {
+                            xy: format!("data:image/png;base64,{xy_base64}"),
+                            xz: format!("data:image/png;base64,{xz_base64}"),
+                            yz: format!("data:image/png;base64,{yz_base64}"),
+                        },
                         viewport,
                         capture,
                     }));
@@ -5781,11 +5868,11 @@ impl Session {
         if clamped != self.crosshair.get_untracked() {
             self.crosshair.set(clamped);
             self.show_cached_sam_propagation_slice(clamped[2]);
-            if !self.uses_xy_tile_cache() {
+            if !self.uses_plane_tile_cache() {
                 self.request_orthogonal();
             }
         }
-        if moved && !self.uses_xy_tile_cache() {
+        if moved && self.view_mode.get_untracked().shows_volume() {
             self.request_interactive_volume();
         }
     }
@@ -5834,11 +5921,11 @@ impl Session {
         if crosshair != self.crosshair.get_untracked() {
             self.crosshair.set(crosshair);
             self.show_cached_sam_propagation_slice(crosshair[2]);
-            if !self.uses_xy_tile_cache() {
+            if !self.uses_plane_tile_cache() {
                 self.request_orthogonal();
             }
         }
-        if moved && !self.uses_xy_tile_cache() {
+        if moved && self.view_mode.get_untracked().shows_volume() {
             self.request_interactive_volume();
         }
     }
@@ -6555,6 +6642,15 @@ fn update_workspace_url(page: WorkspacePage, dataset: Option<&str>, job: Option<
     let mut query = Vec::new();
     match page {
         WorkspacePage::Datasets => {}
+        WorkspacePage::Plates => {
+            query.push("page=plates".to_owned());
+            if let Some(plate) = dataset {
+                let encoded = js_sys::encode_uri_component(plate)
+                    .as_string()
+                    .unwrap_or_default();
+                query.push(format!("plate={encoded}"));
+            }
+        }
         WorkspacePage::Jobs => query.push("page=jobs".to_owned()),
         WorkspacePage::Dataset => {
             if let Some(dataset) = dataset {
@@ -6640,7 +6736,22 @@ pub fn App() -> impl IntoView {
         if matches!(tag.as_str(), "INPUT" | "TEXTAREA" | "SELECT") {
             return;
         }
-        if ev.key() == " " {
+        if session.workspace_page.get_untracked() == WorkspacePage::Plates
+            && session.selected_plate.get_untracked().is_some()
+            && matches!(
+                ev.key().as_str(),
+                "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown"
+            )
+        {
+            ev.prevent_default();
+            match ev.key().as_str() {
+                "ArrowLeft" => session.move_plate_well(0, -1),
+                "ArrowRight" => session.move_plate_well(0, 1),
+                "ArrowUp" => session.move_plate_well(-1, 0),
+                "ArrowDown" => session.move_plate_well(1, 0),
+                _ => unreachable!(),
+            }
+        } else if ev.key() == " " {
             ev.prevent_default();
             session.temporary_pan.set(true);
         } else if (ev.ctrl_key() || ev.meta_key()) && ev.key().eq_ignore_ascii_case("z") {
@@ -6686,7 +6797,7 @@ pub fn App() -> impl IntoView {
             session.gate_polygon_draft.set(Vec::new());
             session.annotation_tool.set(AnnotationTool::Pan);
         } else if ev.key() == "Enter" && session.gate_polygon_draft.get_untracked().len() >= 3 {
-            session.set_polygon_gate(session.gate_polygon_draft.get_untracked());
+            session.set_polygon_gate(session.gate_polygon_draft.get_untracked(), ev.shift_key());
             session.gate_polygon_draft.set(Vec::new());
         } else if ev.key() == "Enter"
             && session.annotation_tool.get_untracked() == AnnotationTool::SamPolygon
@@ -6736,6 +6847,9 @@ pub fn App() -> impl IntoView {
                     session.workspace_page.set(WorkspacePage::Datasets);
                     update_workspace_url(WorkspacePage::Datasets, None, None);
                 }>"ROZT"</button>
+                <button class="tab" class:active=move || session.workspace_page.get() == WorkspacePage::Plates on:click=move |_| session.show_plates()>
+                    {move || format!("Plates ({})", session.plates.get().len())}
+                </button>
                 <button class="tab" class:active=move || session.workspace_page.get() == WorkspacePage::Jobs on:click=move |_| session.show_jobs()>
                     {move || {
                         let jobs = session.jobs.get();
@@ -6772,8 +6886,9 @@ pub fn App() -> impl IntoView {
                 <span class="origin">{move || session.origin.get()}</span>
             </nav>
             <Show when=move || session.workspace_page.get() == WorkspacePage::Jobs fallback=move || view! {
-                <Show when=move || session.dataset.get().is_some() && session.workspace_page.get() == WorkspacePage::Dataset fallback=move || view! { <FrontPage/> }>
-                    <div class="app-container" class:probing=move || !session.dataset_layout_ready.get()>
+                <Show when=move || session.workspace_page.get() == WorkspacePage::Plates fallback=move || view! {
+                    <Show when=move || session.dataset.get().is_some() && session.workspace_page.get() == WorkspacePage::Dataset fallback=move || view! { <FrontPage/> }>
+                        <div class="app-container" class:probing=move || !session.dataset_layout_ready.get()>
                         <ViewerShell/>
                         <button
                             class="panel-toggle"
@@ -6815,8 +6930,9 @@ pub fn App() -> impl IntoView {
                                 </Show>
                             </div>
                         </Show>
-                    </div>
-                </Show>
+                        </div>
+                    </Show>
+                }><PlatesPage/></Show>
             }>
                 <JobsPage/>
             </Show>
@@ -6895,13 +7011,28 @@ fn FrontPage() -> impl IntoView {
                         if entries.is_empty() {
                             view! { <div class="hint">"No datasets listed. Configure the server with --dataset name=path, or point this page at another server below."</div> }.into_any()
                         } else {
-                            dataset_browser_rows(entries, &expanded.get()).into_iter().map(|row| match row {
-                                DatasetBrowserRow::Folder { name, key, depth, open } => view! {
-                                    <button class="browser-folder" style=format!("--tree-indent:{}px", depth * 14) on:click=move |_| expanded.update(|folders| { if !folders.remove(&key) { folders.insert(key.clone()); } })>
-                                        <span class="icon">{if open { "▾" } else { "▸" }}</span>
-                                        <span class="name">{name}</span>
-                                    </button>
-                                }.into_any(),
+                            let plates = session.plates.get();
+                            dataset_browser_rows(entries, &expanded.get(), &plates).into_iter().map(|row| match row {
+                                DatasetBrowserRow::Folder { name, key, depth, open, plate, descendant_plate_count } => {
+                                    let plate_id = StoredValue::new(plate.as_ref().map(|plate| plate.id.clone()));
+                                    let action = plate.as_ref().map(|_| "Open plate".to_owned()).or_else(||
+                                        (descendant_plate_count > 0).then(|| format!("{descendant_plate_count} plate{}", if descendant_plate_count == 1 { "" } else { "s" })));
+                                    let has_action = action.is_some();
+                                    let action_label = StoredValue::new(action.unwrap_or_default());
+                                    view! {
+                                    <div class="browser-folder" style=format!("--tree-indent:{}px", depth * 14)>
+                                        <button class="browser-folder-main" on:click=move |_| expanded.update(|folders| { if !folders.remove(&key) { folders.insert(key.clone()); } })>
+                                            <span class="icon">{if open { "▾" } else { "▸" }}</span>
+                                            <span class="name">{name}</span>
+                                        </button>
+                                        <Show when=move || has_action>
+                                            <button class="plate-folder-action" on:click=move |_| {
+                                                if let Some(id) = plate_id.get_value() { session.open_plate(id); } else { session.show_plates(); }
+                                            }>{move || action_label.get_value()}</button>
+                                        </Show>
+                                    </div>
+                                    }.into_any()
+                                },
                                 DatasetBrowserRow::Dataset { entry, depth } => {
                                     let open_name = entry.name.clone();
                                     let label = entry.path.last().cloned().unwrap_or_else(|| entry.name.clone());
@@ -6928,7 +7059,6 @@ fn FrontPage() -> impl IntoView {
                         }
                     }}
                 </div>
-                <PlateGrid/>
                 <div class="connect">
                     <button class="accent-button" on:click=move |_| session.connect()>"Connect"</button>
                     <input
@@ -6946,6 +7076,529 @@ fn FrontPage() -> impl IntoView {
                 </Show>
             </div>
         </div>
+    }
+}
+
+fn plate_well_metric(well: &PlateWell, mode: PlateDisplayMode) -> Option<u64> {
+    let values = well
+        .fields
+        .iter()
+        .flat_map(|field| &field.tracking)
+        .filter_map(|result| match mode {
+            PlateDisplayMode::Detections => result.detections,
+            PlateDisplayMode::Tracks => result.tracks,
+            _ => None,
+        });
+    let mut seen = false;
+    let total = values.fold(0_u64, |total, value| {
+        seen = true;
+        total.saturating_add(value)
+    });
+    seen.then_some(total)
+}
+
+fn plate_well_key(row: &str, column: &str) -> String {
+    format!("{row}\u{1f}{column}")
+}
+
+fn format_plate_statistic(value: f64) -> String {
+    if value.abs() >= 10_000.0 || (value != 0.0 && value.abs() < 0.01) {
+        format!("{value:.2e}")
+    } else {
+        format!("{value:.2}")
+    }
+}
+
+#[component]
+fn PlateThumbnail(dataset: String, size: u32) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let loaded = RwSignal::new(false);
+    let failed = RwSignal::new(false);
+    let source = dataset_thumbnail_url(&session.origin.get_untracked(), &dataset, size);
+    view! {
+        <span class="plate-thumbnail">
+            <Show when=move || !loaded.get() && !failed.get()>
+                <span class="plate-thumbnail-status"><span class="busy">"●"</span>" Loading…"</span>
+            </Show>
+            <Show when=move || failed.get()>
+                <span class="plate-missing">"No preview"</span>
+            </Show>
+            <img
+                loading="lazy"
+                alt=""
+                src=source
+                class:pending=move || !loaded.get()
+                on:load=move |_| loaded.set(true)
+                on:error=move |_| failed.set(true)
+            />
+        </span>
+    }
+}
+
+#[component]
+fn PlatesPage() -> impl IntoView {
+    let session = expect_context::<Session>();
+    view! {
+        <div class="plates-page">
+            <Show when=move || session.selected_plate.get().is_some() fallback=move || view! {
+                <div class="plate-catalog-header">
+                    <div><h1>"Plates"</h1><p>"Open a plate to inspect its layout. Image data is loaded only when miniature view is selected."</p></div>
+                    <button class="plain-button" on:click=move |_| session.show_plates()>"Refresh list"</button>
+                </div>
+                <Show when=move || session.plates.get().is_empty()>
+                    <div class="plates-empty">"No OME-Zarr plates were found under the configured roots."</div>
+                </Show>
+                <div class="plate-catalog">
+                    <For each=move || session.plates.get() key=|plate| plate.id.clone() children=move |plate| {
+                        let id = plate.id.clone();
+                        let fields = plate.maximum_field_count.map(|count| format!(" · up to {count} fields/well")).unwrap_or_default();
+                        view! {
+                            <button class="plate-card" on:click=move |_| session.open_plate(id.clone())>
+                                <strong>{plate.name}</strong>
+                                <span>{plate.path.join("/")}</span>
+                                <span>{format!("{} × {} · {} populated wells{} · {} acquisition{}",
+                                    plate.row_count, plate.column_count, plate.well_count, fields,
+                                    plate.acquisition_count, if plate.acquisition_count == 1 { "" } else { "s" })}</span>
+                            </button>
+                        }
+                    }/>
+                </div>
+            }>
+                {move || session.selected_plate.get().map(|plate| view! { <PlateWorkspace plate=plate/> })}
+            </Show>
+            <Show when=move || session.plate_loading.get()><div class="plate-loading"><span class="busy">"●"</span>" Loading plate metadata…"</div></Show>
+            <Show when=move || session.plate_error.get().is_some()><div class="error">{move || session.plate_error.get().unwrap_or_default()}</div></Show>
+        </div>
+    }
+}
+
+#[component]
+fn PlateWorkspace(plate: PlateDetail) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let plate_for_grid = plate.clone();
+    let plate_for_inspector = plate.clone();
+    let statistic_columns = RwSignal::new(Vec::<String>::new());
+    let statistic_column = RwSignal::new(String::new());
+    let statistic_ranges = RwSignal::new(HashMap::<String, [f64; 2]>::new());
+    let statistic_plots = RwSignal::new(HashMap::<String, GatePlotResponse>::new());
+    let statistic_selected_wells = RwSignal::new(Vec::<String>::new());
+    let statistic_loading = RwSignal::new(false);
+    let statistic_catalog_loading = RwSignal::new(false);
+    let statistic_error = RwSignal::new(None::<String>);
+    let statistic_generation = StoredValue::new(0_u64);
+    let statistic_sources = Rc::new(
+        plate
+            .wells
+            .iter()
+            .flat_map(|well| {
+                well.fields.iter().flat_map(|field| {
+                    field.tracking.iter().map(|tracking| {
+                        (
+                            plate_well_key(&well.row, &well.column),
+                            tracking.dataset.clone(),
+                            tracking.objects.clone(),
+                        )
+                    })
+                })
+            })
+            .collect::<Vec<_>>(),
+    );
+    let statistic_well_count = statistic_sources
+        .iter()
+        .map(|(well, _, _)| well)
+        .collect::<HashSet<_>>()
+        .len();
+    let catalog_sources = Rc::clone(&statistic_sources);
+    Effect::new(move |_| {
+        if session.plate_display.get() != PlateDisplayMode::Statistics
+            || !statistic_columns.get().is_empty()
+            || statistic_catalog_loading.get()
+        {
+            return;
+        }
+        if catalog_sources.is_empty() {
+            statistic_error.set(Some("This plate has no object measurements.".into()));
+            return;
+        }
+        statistic_catalog_loading.set(true);
+        statistic_error.set(None);
+        let origin = session.origin.get_untracked();
+        let sources = Rc::clone(&catalog_sources);
+        spawn_local(async move {
+            let mut common: Option<HashMap<String, [f64; 2]>> = None;
+            let mut failures = 0usize;
+            for (_, dataset, objects) in sources.iter() {
+                let url = features_url(&origin, dataset);
+                let Ok(manifest) = get_json::<FeatureManifest>(&url).await else {
+                    failures += 1;
+                    continue;
+                };
+                let current = manifest
+                    .objects
+                    .into_iter()
+                    .find(|summary| summary.name == *objects)
+                    .map(|summary| {
+                        summary
+                            .columns
+                            .into_iter()
+                            .filter_map(|column| {
+                                column.numeric.then_some((column.name, column.range?))
+                            })
+                            .collect::<HashMap<_, _>>()
+                    })
+                    .unwrap_or_default();
+                if let Some(common) = &mut common {
+                    common.retain(|name, range| {
+                        let Some(next) = current.get(name) else {
+                            return false;
+                        };
+                        range[0] = range[0].min(next[0]);
+                        range[1] = range[1].max(next[1]);
+                        true
+                    });
+                } else {
+                    common = Some(current);
+                }
+            }
+            let ranges = common.unwrap_or_default();
+            let mut columns = ranges.keys().cloned().collect::<Vec<_>>();
+            columns.sort();
+            let preferred = columns
+                .iter()
+                .find(|name| {
+                    let name = name.to_ascii_lowercase();
+                    (name.contains("fluor") || name.contains("intensity") || name.contains("mean"))
+                        && !matches!(name.as_str(), "x" | "y" | "z")
+                })
+                .cloned()
+                .or_else(|| columns.first().cloned());
+            statistic_ranges.set(ranges);
+            statistic_columns.set(columns);
+            if let Some(column) = preferred {
+                statistic_column.set(column);
+            } else {
+                statistic_error.set(Some("The wells have no numeric property in common.".into()));
+            }
+            if failures > 0 {
+                statistic_error.set(Some(format!(
+                    "Could not read measurements from {failures} wells."
+                )));
+            }
+            statistic_catalog_loading.set(false);
+        });
+    });
+    let plot_sources = Rc::clone(&statistic_sources);
+    Effect::new(move |_| {
+        if session.plate_display.get() != PlateDisplayMode::Statistics {
+            return;
+        }
+        let column = statistic_column.get();
+        if column.is_empty() {
+            return;
+        }
+        let x_range = statistic_ranges.get().get(&column).copied();
+        let generation = statistic_generation.get_value().wrapping_add(1);
+        statistic_generation.set_value(generation);
+        statistic_plots.set(HashMap::new());
+        statistic_loading.set(true);
+        statistic_error.set(None);
+        let origin = session.origin.get_untracked();
+        let sources = Rc::clone(&plot_sources);
+        spawn_local(async move {
+            let mut failures = 0usize;
+            for (well, dataset, objects) in sources.iter() {
+                let request = GatePlotRequest {
+                    kind: GatePlotKind::Histogram,
+                    x: column.clone(),
+                    y: None,
+                    x_range,
+                    bins: 48,
+                    gate: GateDefinition::default(),
+                };
+                let url = object_gate_plot_url(&origin, dataset, objects);
+                match post_json::<GatePlotResponse, _>(&url, &request).await {
+                    Ok(plot) if statistic_generation.get_value() == generation => {
+                        statistic_plots.update(|plots| {
+                            plots.insert(well.clone(), plot);
+                        });
+                    }
+                    Ok(_) => return,
+                    Err(_) => failures += 1,
+                }
+            }
+            if statistic_generation.get_value() == generation {
+                statistic_loading.set(false);
+                if failures > 0 {
+                    statistic_error.set(Some(format!(
+                        "{failures} well{} did not contain this property.",
+                        if failures == 1 { "" } else { "s" }
+                    )));
+                }
+            }
+        });
+    });
+    view! {
+        <div class="plate-workspace">
+            <header class="plate-workspace-header">
+                <button class="plain-button" on:click=move |_| {
+                    session.selected_plate.set(None);
+                    session.selected_plate_well.set(None);
+                    update_workspace_url(WorkspacePage::Plates, None, None);
+                }>"← All plates"</button>
+                <div class="plate-heading"><h1>{plate.name.clone()}</h1><span>{plate.path.join("/")}</span></div>
+                <label>"Display"
+                    <select on:change=move |ev| session.plate_display.set(match event_target_value(&ev).as_str() {
+                        "none" => PlateDisplayMode::None,
+                        "layout" => PlateDisplayMode::Layout,
+                        "miniatures" => PlateDisplayMode::Miniatures,
+                        "detections" => PlateDisplayMode::Detections,
+                        "tracks" => PlateDisplayMode::Tracks,
+                        "statistics" => PlateDisplayMode::Statistics,
+                        "qc" => PlateDisplayMode::Qc,
+                        _ => PlateDisplayMode::None,
+                    })>
+                        <option value="none" selected=move || session.plate_display.get() == PlateDisplayMode::None>"None"</option>
+                        <option value="layout" selected=move || session.plate_display.get() == PlateDisplayMode::Layout>"Field count"</option>
+                        <option value="miniatures" selected=move || session.plate_display.get() == PlateDisplayMode::Miniatures>"Miniature images"</option>
+                        <option value="detections" selected=move || session.plate_display.get() == PlateDisplayMode::Detections>"Detections"</option>
+                        <option value="tracks" selected=move || session.plate_display.get() == PlateDisplayMode::Tracks>"Tracks"</option>
+                        <option value="statistics" selected=move || session.plate_display.get() == PlateDisplayMode::Statistics>"Measured property"</option>
+                        <option value="qc" selected=move || session.plate_display.get() == PlateDisplayMode::Qc>"QC"</option>
+                    </select>
+                </label>
+                <Show when=move || session.plate_display.get() == PlateDisplayMode::Statistics>
+                    <label>"Property"
+                        <select disabled=move || statistic_columns.get().is_empty() on:change=move |ev| statistic_column.set(event_target_value(&ev))>
+                            {move || statistic_columns.get().into_iter().map(|column| {
+                                let selected_column = column.clone();
+                                let label = column.clone();
+                                view! { <option value=column prop:selected=move || statistic_column.get() == selected_column>{label}</option> }
+                            }).collect_view()}
+                        </select>
+                    </label>
+                    <span class="plate-statistic-average">{move || {
+                        let means = statistic_plots.get().into_values().filter_map(|plot| plot.mean).collect::<Vec<_>>();
+                        if means.is_empty() {
+                            if statistic_loading.get() || statistic_catalog_loading.get() { "Plate average: loading…".into() } else { "Plate average: —".into() }
+                        } else {
+                            let average = means.iter().sum::<f64>() / means.len() as f64;
+                            format!("Plate average {} · {}/{} wells", format_plate_statistic(average), means.len(), statistic_well_count)
+                        }
+                    }}</span>
+                </Show>
+            </header>
+            <div class="plate-display-hint">{move || format!("{} Arrow keys move between populated wells.", match session.plate_display.get() {
+                PlateDisplayMode::None => "Select a display when you want images or values inside the wells.",
+                PlateDisplayMode::Layout => "Each populated well shows its number of image fields (sites).",
+                PlateDisplayMode::Miniatures => "Each populated well shows a miniature of its representative field.",
+                PlateDisplayMode::Detections => "Colour and number show the total detections across the well's tracking results.",
+                PlateDisplayMode::Tracks => "Colour and number show the total tracks across the well's tracking results.",
+                PlateDisplayMode::Statistics => "Colour and number show the mean property value; Shift-click wells to compare histograms.",
+                PlateDisplayMode::Qc => "A check means every declared field maps to a dataset; warnings show mapped/declared fields.",
+            })}</div>
+            <div class="plate-workspace-body">
+                <div class="plate-grid-scroll">
+                    {move || {
+                        let plate = plate_for_grid.clone();
+                        let mode = session.plate_display.get();
+                        let statistics = statistic_plots.get();
+                        let statistic_range = statistics.values().filter_map(|plot| plot.mean).fold(None::<[f64; 2]>, |range, value| Some(match range { Some([lo, hi]) => [lo.min(value), hi.max(value)], None => [value, value] }));
+                        let maximum = plate.wells.iter().filter_map(|well| plate_well_metric(well, mode)).max().unwrap_or(1).max(1);
+                        let header = view! { <tr><th class="plate-corner"></th>{plate.columns.iter().map(|column| view! { <th>{column.clone()}</th> }).collect_view()}</tr> };
+                        let rows = plate.rows.iter().map(|row| {
+                            let cells = plate.columns.iter().map(|column| {
+                                let well = plate.wells.iter().find(|well| &well.row == row && &well.column == column).cloned();
+                                let Some(well) = well else { return view! { <td class="plate-empty"></td> }.into_any(); };
+                                let select_row = well.row.clone();
+                                let select_column = well.column.clone();
+                                let selected_row = well.row.clone();
+                                let selected_column = well.column.clone();
+                                let selection_key = plate_well_key(&well.row, &well.column);
+                                let selected_key = selection_key.clone();
+                                let click_key = selection_key.clone();
+                                let metric = plate_well_metric(&well, mode);
+                                let statistic = statistics.get(&plate_well_key(&well.row, &well.column)).and_then(|plot| plot.mean);
+                                let metric_style = if mode == PlateDisplayMode::Statistics {
+                                    statistic.zip(statistic_range).map(|(value, [lo, hi])| {
+                                        let fraction = if hi > lo { (value - lo) / (hi - lo) } else { 1.0 };
+                                        format!("background:rgba(233,69,96,{:.3})", 0.12 + 0.76 * fraction)
+                                    }).unwrap_or_default()
+                                } else {
+                                    metric.map(|value| format!("background:rgba(233,69,96,{:.3})", 0.12 + 0.76 * value as f64 / maximum as f64)).unwrap_or_default()
+                                };
+                                let representative = well.fields.iter().find_map(|field| field.dataset.clone());
+                                let title = format!("{}{} · {} field{}", well.row, well.column, well.fields.len(), if well.fields.len() == 1 { "" } else { "s" });
+                                view! {
+                                    <td class="plate-well" class:selected=move || {
+                                        if session.plate_display.get() == PlateDisplayMode::Statistics && !statistic_selected_wells.get().is_empty() {
+                                            statistic_selected_wells.get().contains(&selected_key)
+                                        } else {
+                                            session.selected_plate_well.get().as_ref() == Some(&(selected_row.clone(), selected_column.clone()))
+                                        }
+                                    } style=metric_style>
+                                        <button title=title on:click=move |event: web_sys::MouseEvent| {
+                                            session.selected_plate_well.set(Some((select_row.clone(), select_column.clone())));
+                                            if session.plate_display.get_untracked() == PlateDisplayMode::Statistics {
+                                                statistic_selected_wells.update(|selected| {
+                                                    if event.shift_key() {
+                                                        if let Some(index) = selected.iter().position(|well| well == &click_key) { selected.remove(index); }
+                                                        else { selected.push(click_key.clone()); }
+                                                    } else {
+                                                        selected.clear();
+                                                        selected.push(click_key.clone());
+                                                    }
+                                                });
+                                            } else {
+                                                statistic_selected_wells.set(Vec::new());
+                                            }
+                                        }>
+                                            {match mode {
+                                                PlateDisplayMode::None => view! { <span></span> }.into_any(),
+                                                PlateDisplayMode::Miniatures => representative.map(|dataset| view! {
+                                                    <PlateThumbnail dataset=dataset size=144/>
+                                                }.into_any()).unwrap_or_else(|| view! { <span class="plate-missing">"No image"</span> }.into_any()),
+                                                PlateDisplayMode::Detections | PlateDisplayMode::Tracks => view! { <span class="plate-metric">{metric.map(|value| value.to_string()).unwrap_or_else(|| "—".into())}</span> }.into_any(),
+                                                PlateDisplayMode::Statistics => view! { <span class="plate-metric">{statistic.map(format_plate_statistic).unwrap_or_else(|| if statistic_loading.get() { "Loading…".into() } else { "—".into() })}</span> }.into_any(),
+                                                PlateDisplayMode::Qc => {
+                                                    let mapped = well.fields.iter().filter(|field| field.dataset.is_some()).count();
+                                                    if mapped == well.fields.len() && mapped > 0 { view! { <span class="plate-ok">"✓"</span> }.into_any() }
+                                                    else { view! { <span class="plate-warning">{format!("! {mapped}/{}", well.fields.len())}</span> }.into_any() }
+                                                },
+                                                PlateDisplayMode::Layout => view! { <span class="plate-field-count">{format!("{} field{}", well.fields.len(), if well.fields.len() == 1 { "" } else { "s" })}</span> }.into_any(),
+                                            }}
+                                        </button>
+                                    </td>
+                                }.into_any()
+                            }).collect_view();
+                            view! { <tr><th>{row.clone()}</th>{cells}</tr> }
+                        }).collect_view();
+                        view! { <table class:miniatures=mode == PlateDisplayMode::Miniatures class:metric=matches!(mode, PlateDisplayMode::Detections | PlateDisplayMode::Tracks) class="plate-grid">{header}{rows}</table> }
+                    }}
+                </div>
+                <PlateWellInspector plate=plate_for_inspector statistics=statistic_plots statistic_column=statistic_column statistic_loading=statistic_loading statistic_catalog_loading=statistic_catalog_loading statistic_error=statistic_error statistic_selected_wells=statistic_selected_wells/>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn PlateStatisticHistogram(
+    column: String,
+    series: Vec<(String, GatePlotResponse)>,
+    loading: bool,
+    error: Option<String>,
+) -> impl IntoView {
+    let missing = series.is_empty();
+    let chart = (!series.is_empty()).then(|| {
+        let maximum = series
+            .iter()
+            .flat_map(|(_, response)| response.histogram.iter().map(|bin| bin.count))
+            .max()
+            .unwrap_or(1)
+            .max(1) as f64;
+        let range = series[0].1.x_range;
+        let colors = ["#e94560", "#38bdf8", "#f6c85f", "#65d58a", "#c084fc", "#fb923c"];
+        let lines = series
+            .iter()
+            .enumerate()
+            .map(|(series_index, (_, response))| {
+                let count = response.histogram.len().max(1) as f64;
+                let points = response.histogram.iter().enumerate().map(|(index, bin)| {
+                    let x = (index as f64 + 0.5) * 300.0 / count;
+                    let y = 96.0 - 92.0 * bin.count as f64 / maximum;
+                    format!("{x:.2},{y:.2}")
+                }).collect::<Vec<_>>().join(" ");
+                let style = format!("stroke:{}", colors[series_index % colors.len()]);
+                view! { <polyline points=points style=style/> }
+            })
+            .collect_view();
+        let legend = series.iter().enumerate().map(|(index, (well, response))| {
+            let color = colors[index % colors.len()];
+            let mean = response.mean.map(format_plate_statistic).unwrap_or_else(|| "—".into());
+            view! { <span><i style=format!("background:{color}")></i>{format!("{well}: mean {mean}")}</span> }
+        }).collect_view();
+        view! {
+            <div class="plate-statistic-chart">
+                <div><strong>{column}</strong><span>{format!("{} well{} · shared range", series.len(), if series.len() == 1 { "" } else { "s" })}</span></div>
+                <svg viewBox="0 0 300 100" preserveAspectRatio="none">{lines}</svg>
+                <div class="plate-statistic-range"><span>{format_plate_statistic(range[0])}</span><span>{format_plate_statistic(range[1])}</span></div>
+                <div class="plate-statistic-legend">{legend}</div>
+            </div>
+        }
+    });
+    view! {
+        <div class="plate-statistic">
+            {chart}
+            <Show when=move || loading && missing><div class="plate-statistic-loading"><span class="busy">"●"</span>" Loading measurements…"</div></Show>
+            {error.map(|message| view! { <div class="hint">{message}</div> })}
+        </div>
+    }
+}
+
+#[component]
+fn PlateWellInspector(
+    plate: PlateDetail,
+    statistics: RwSignal<HashMap<String, GatePlotResponse>>,
+    statistic_column: RwSignal<String>,
+    statistic_loading: RwSignal<bool>,
+    statistic_catalog_loading: RwSignal<bool>,
+    statistic_error: RwSignal<Option<String>>,
+    statistic_selected_wells: RwSignal<Vec<String>>,
+) -> impl IntoView {
+    let session = expect_context::<Session>();
+    view! {
+        <aside class="plate-inspector">
+            {move || {
+                let selected = session.selected_plate_well.get();
+                let well = selected.and_then(|(row, column)| plate.wells.iter().find(|well| well.row == row && well.column == column).cloned());
+                match well {
+                    None => view! { <div class="hint">"Select a populated well."</div> }.into_any(),
+                    Some(well) => {
+                        let heading = format!("Well {}{}", well.row, well.column);
+                        let plots = statistics.get();
+                        let primary_key = plate_well_key(&well.row, &well.column);
+                        let mut selected_keys = statistic_selected_wells.get();
+                        if selected_keys.is_empty() { selected_keys.push(primary_key); }
+                        let statistic_series = selected_keys.into_iter().filter_map(|key| {
+                            let label = key.split('\u{1f}').collect::<String>();
+                            plots.get(&key).cloned().map(|plot| (label, plot))
+                        }).collect::<Vec<_>>();
+                        let statistic_pending = statistic_loading.get() || statistic_catalog_loading.get();
+                        let statistic_message = statistic_error.get();
+                        let statistic_view = (session.plate_display.get() == PlateDisplayMode::Statistics).then(|| view! {
+                            <PlateStatisticHistogram column=statistic_column.get() series=statistic_series loading=statistic_pending error=statistic_message/>
+                        });
+                        view! {
+                            <div><h2>{heading}</h2><div class="hint">{format!("{} field{}", well.fields.len(), if well.fields.len() == 1 { "" } else { "s" })}</div></div>
+                            {statistic_view}
+                            <div class="plate-field-list">
+                                {well.fields.into_iter().map(|field| {
+                                    let image = field.dataset.clone();
+                                    let open_image = image.clone();
+                                    let tracking = field.tracking.clone();
+                                    let has_tracking = !tracking.is_empty();
+                                    view! {
+                                        <section class="plate-field-card">
+                                            <div class="plate-field-preview">{image.clone().map(|dataset| view! { <PlateThumbnail dataset=dataset size=192/> })}</div>
+                                            <button class="accent-button" disabled=open_image.is_none() on:click=move |_| if let Some(dataset) = open_image.clone() { session.open(dataset) }>"Open image"</button>
+                                            <Show when=move || has_tracking>
+                                                <div class="plate-overlay-list">
+                                                    {tracking.clone().into_iter().map(|result| {
+                                                        let detections = result.detections.map(|v| v.to_string()).unwrap_or_else(|| "?".into());
+                                                        let tracks = result.tracks.map(|v| v.to_string()).unwrap_or_else(|| "?".into());
+                                                        view! { <div class="plate-tracking-summary"><span>"Tracking"</span><span>{format!("{detections} detections")}</span><span>{format!("{tracks} tracks")}</span></div> }
+                                                    }).collect_view()}
+                                                </div>
+                                            </Show>
+                                        </section>
+                                    }
+                                }).collect_view()}
+                            </div>
+                        }.into_any()
+                    }
+                }
+            }}
+        </aside>
     }
 }
 
@@ -7097,18 +7750,32 @@ fn refresh_registration_channels(
     spawn_local(async move {
         let mut common: Option<Vec<String>> = None;
         for dataset in datasets {
-            let Ok(layers) = get_json::<Vec<LayerChannelSummary>>(&channels_url(&origin, &dataset)).await else {
+            let Ok(layers) =
+                get_json::<Vec<LayerChannelSummary>>(&channels_url(&origin, &dataset)).await
+            else {
                 return;
             };
-            let names = layers.first().map(|layer| layer.channels.iter()
-                .filter_map(|channel| channel.label.clone())
-                .collect::<Vec<_>>()).unwrap_or_default();
+            let names = layers
+                .first()
+                .map(|layer| {
+                    layer
+                        .channels
+                        .iter()
+                        .filter_map(|channel| channel.label.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             common = Some(match common {
                 None => names,
-                Some(old) => old.into_iter().filter(|name| names.contains(name)).collect(),
+                Some(old) => old
+                    .into_iter()
+                    .filter(|name| names.contains(name))
+                    .collect(),
             });
         }
-        if revision.get_untracked() != request_revision { return; }
+        if revision.get_untracked() != request_revision {
+            return;
+        }
         let common = common.unwrap_or_default();
         selected.set(common.first().cloned().unwrap_or_default());
         choices.set(common);
@@ -7453,7 +8120,7 @@ fn JobsPage() -> impl IntoView {
                                                 <button class="plain-button" on:click=move |_| {
                                                     let view = session.sam_work_areas.get_untracked().iter()
                                                         .find(|area| area.id == area_id)
-                                                        .map(|area| match area.plane { SamPlane::Xy => ViewMode::Xy, SamPlane::Xz => ViewMode::Xz, SamPlane::Yz => ViewMode::Yz })
+                                                        .map(|area| match area.plane { OrthogonalPlane::Xy => ViewMode::Xy, OrthogonalPlane::Xz => ViewMode::Xz, OrthogonalPlane::Yz => ViewMode::Yz })
                                                         .unwrap_or(ViewMode::Xy);
                                                     session.select_sam_work_area(Some(area_id.clone()));
                                                     session.set_view_mode(view);
@@ -7995,6 +8662,8 @@ enum DatasetBrowserRow {
         key: String,
         depth: usize,
         open: bool,
+        plate: Option<PlateListEntry>,
+        descendant_plate_count: usize,
     },
     Dataset {
         entry: DatasetListEntry,
@@ -8005,6 +8674,7 @@ enum DatasetBrowserRow {
 fn dataset_browser_rows(
     mut entries: Vec<DatasetListEntry>,
     expanded: &HashSet<String>,
+    plates: &[PlateListEntry],
 ) -> Vec<DatasetBrowserRow> {
     entries.sort_by(|left, right| left.path.cmp(&right.path).then(left.name.cmp(&right.name)));
     let mut rows = Vec::new();
@@ -8016,11 +8686,22 @@ fn dataset_browser_rows(
             let key = folders[..=depth].join("/");
             let open = expanded.contains(&key);
             if visible && emitted.insert(key.clone()) {
+                let folder_path = &folders[..=depth];
+                let plate = plates
+                    .iter()
+                    .find(|plate| plate.path.as_slice() == folder_path)
+                    .cloned();
+                let descendant_plate_count = plates
+                    .iter()
+                    .filter(|plate| plate.path.starts_with(folder_path))
+                    .count();
                 rows.push(DatasetBrowserRow::Folder {
                     name: name.clone(),
                     key,
                     depth,
                     open,
+                    plate,
+                    descendant_plate_count,
                 });
             }
             visible &= open;
@@ -8164,10 +8845,14 @@ fn ViewerShell() -> impl IntoView {
                     }
                 }}</span>
                 <Show when=move || !session.hovered_labels.get().is_empty()>
-                    <span class="readout">{move || session.hovered_labels.get().into_iter().map(|(layer, value)| {
+                    <span class="readout">{move || {
+                        let position = session.hovered_label_position.get().map(|(plane, xyz)| {
+                            format!("{} ({}, {}, {}) · ", plane.label(), xyz[0], xyz[1], xyz[2])
+                        }).unwrap_or_default();
+                        format!("{position}{}", session.hovered_labels.get().into_iter().map(|(layer, value)| {
                         let region = value.acronym.or(value.name).map(|name| format!(" {name}")).unwrap_or_default();
                         format!("{layer}{region} · ID {}", value.id)
-                    }).collect::<Vec<_>>().join(" | ")}</span>
+                    }).collect::<Vec<_>>().join(" | "))}}</span>
                 </Show>
                 <Show when=move || !is_2d()>
                     <span class="readout">{move || format!("3D zoom {:.2}", session.camera.get().zoom)}</span>
@@ -8691,49 +9376,53 @@ fn move_annotation_drag(drag: &AnnotationDrag, at: [f64; 2]) -> Annotation {
 fn OrthoPane(plane: Plane) -> impl IntoView {
     let session = expect_context::<Session>();
     let (h_axis, v_axis, _) = plane.axes();
-    let pane_index = match plane {
-        Plane::Xy => 0,
-        Plane::Xz => 1,
-        Plane::Yz => 2,
-    };
-    let node_ref = session.ortho_panes[pane_index];
+    let pane_index = plane.index();
+    let node_ref = *session.ortho_panes.get(plane);
     let object_canvas = NodeRef::<leptos::html::Canvas>::new();
     let sam_preview_canvas = NodeRef::<leptos::html::Canvas>::new();
     let hidden = move || !session.view_mode.get().shows_plane(plane);
     let image = move || {
-        session.slices.get().map(|slices| match plane {
-            Plane::Xy => slices.xy,
-            Plane::Xz => slices.xz,
-            Plane::Yz => slices.yz,
-        })
+        session
+            .slices
+            .get()
+            .map(|slices| slices.images.get(plane).clone())
     };
     let is_viewport = move || session.slices.get().is_some_and(|slices| slices.viewport);
-    // The pane's size in CSS pixels and the scale from voxels to pixels at zoom 1 (the whole
-    // slice fits, square voxels).
-    let geometry = move || -> Option<(f64, f64, f64)> {
+    // The pane size and independent pixels-per-voxel scales at zoom 1. Using the NGFF spacing
+    // here keeps anisotropic side views physically registered instead of treating Z as square.
+    let geometry = move || -> Option<(f64, f64, [f64; 2])> {
         let _ = session.layout_tick.get();
         let pane = node_ref.get()?;
         let rect = pane.get_bounding_client_rect();
         let shape = session.voxel_shape.get()?;
-        let dims = (shape[h_axis].max(1) as f64, shape[v_axis].max(1) as f64);
+        let spacing = session.voxel_spacing.get();
+        let dims = (
+            shape[h_axis].max(1) as f64 * spacing[h_axis].max(f64::EPSILON),
+            shape[v_axis].max(1) as f64 * spacing[v_axis].max(f64::EPSILON),
+        );
         let fit = (rect.width() / dims.0).min(rect.height() / dims.1);
-        (fit.is_finite() && fit > 0.0).then_some((rect.width(), rect.height(), fit))
+        (fit.is_finite() && fit > 0.0).then_some((
+            rect.width(),
+            rect.height(),
+            [fit * spacing[h_axis], fit * spacing[v_axis]],
+        ))
     };
     let placement = move || -> Option<(f64, f64, f64, f64)> {
-        let (width, height, fit) = geometry()?;
+        let (width, height, base_scale) = geometry()?;
         let shape = session.voxel_shape.get()?;
-        let scale = fit * session.zoom_2d.get()[pane_index];
+        let zoom = *session.zoom_2d.get().get(plane);
+        let scale = base_scale.map(|value| value * zoom);
         let focus = session.focus.get();
         Some((
-            width * 0.5 - focus[h_axis] * scale,
-            height * 0.5 - focus[v_axis] * scale,
-            shape[h_axis] as f64 * scale,
-            shape[v_axis] as f64 * scale,
+            width * 0.5 - focus[h_axis] * scale[0],
+            height * 0.5 - focus[v_axis] * scale[1],
+            shape[h_axis] as f64 * scale[0],
+            shape[v_axis] as f64 * scale[1],
         ))
     };
     let scale_bar = move || {
-        let (_, _, fit) = geometry()?;
-        let pixels_per_voxel = fit * session.zoom_2d.get()[pane_index];
+        let (_, _, base_scale) = geometry()?;
+        let pixels_per_voxel = base_scale[0] * *session.zoom_2d.get().get(plane);
         let spacing = session.voxel_spacing.get()[h_axis];
         let units = session.spatial_units.get();
         scale_bar_spec(pixels_per_voxel, spacing, units[h_axis].as_deref())
@@ -8743,37 +9432,46 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
     let cached_view_placement = move || -> Option<(f64, f64, f64, f64)> {
         let slices = session.slices.get()?;
         let capture = slices.capture;
-        let (width, height, fit) = geometry()?;
+        let (width, height, base_scale) = geometry()?;
         let shape = session.voxel_shape.get()?;
-        let old_fit = (capture.pane_size[0] as f64 / shape[h_axis].max(1) as f64)
-            .min(capture.pane_size[1] as f64 / shape[v_axis].max(1) as f64);
-        let old_scale = old_fit * capture.zooms[pane_index];
-        if !old_scale.is_finite() || old_scale <= 0.0 {
+        let spacing = session.voxel_spacing.get();
+        let old_fit = (capture.pane_size[0] as f64
+            / (shape[h_axis].max(1) as f64 * spacing[h_axis].max(f64::EPSILON)))
+        .min(
+            capture.pane_size[1] as f64
+                / (shape[v_axis].max(1) as f64 * spacing[v_axis].max(f64::EPSILON)),
+        );
+        let old_scale = [
+            old_fit * spacing[h_axis] * capture.zooms[pane_index],
+            old_fit * spacing[v_axis] * capture.zooms[pane_index],
+        ];
+        if old_scale
+            .iter()
+            .any(|scale| !scale.is_finite() || *scale <= 0.0)
+        {
             return None;
         }
-        let current_scale = fit * session.zoom_2d.get()[pane_index];
+        let zoom = *session.zoom_2d.get().get(plane);
+        let current_scale = base_scale.map(|value| value * zoom);
         let current_focus = session.focus.get();
-        let world_width = capture.pane_size[0] as f64 / old_scale;
-        let world_height = capture.pane_size[1] as f64 / old_scale;
-        let drawn_width = world_width * current_scale;
-        let drawn_height = world_height * current_scale;
+        let world_width = capture.pane_size[0] as f64 / old_scale[0];
+        let world_height = capture.pane_size[1] as f64 / old_scale[1];
+        let drawn_width = world_width * current_scale[0];
+        let drawn_height = world_height * current_scale[1];
         Some((
-            width * 0.5 + (capture.focus_xyz[h_axis] - current_focus[h_axis]) * current_scale
+            width * 0.5 + (capture.focus_xyz[h_axis] - current_focus[h_axis]) * current_scale[0]
                 - drawn_width * 0.5,
-            height * 0.5 + (capture.focus_xyz[v_axis] - current_focus[v_axis]) * current_scale
+            height * 0.5 + (capture.focus_xyz[v_axis] - current_focus[v_axis]) * current_scale[1]
                 - drawn_height * 0.5,
             drawn_width,
             drawn_height,
         ))
     };
     let visible_tiles = move || -> Option<SliceTileSet> {
-        if plane != Plane::Xy || !session.any_image_visible() {
+        if !session.any_image_visible() {
             return None;
         }
         let shape0 = session.voxel_shape.get()?;
-        if shape0[2] != 1 {
-            return None;
-        }
         let levels = session.pyramid_shapes_xyz.get();
         if levels.is_empty() {
             return None;
@@ -8784,27 +9482,34 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             let (width, height) = physical_size(&pane);
             [width, height]
         };
-        let (width, height, fit) = geometry()?;
-        let zoom = session.zoom_2d.get()[pane_index];
-        let level = xy_tile_level(shape0, &levels, [physical_width, physical_height], zoom);
+        let (width, height, base_scale) = geometry()?;
+        let zoom = *session.zoom_2d.get().get(plane);
+        let level = plane_tile_level(
+            plane,
+            shape0,
+            &levels,
+            [physical_width, physical_height],
+            zoom,
+            session.voxel_spacing.get(),
+        );
         let level_shape = levels[level];
-        let scale = fit * zoom;
+        let scale = base_scale.map(|value| value * zoom);
         let focus = session.focus.get();
         let world_bounds = [
-            (focus[0] - width * 0.5 / scale).max(0.0),
-            (focus[1] - height * 0.5 / scale).max(0.0),
-            (focus[0] + width * 0.5 / scale).min(shape0[0] as f64),
-            (focus[1] + height * 0.5 / scale).min(shape0[1] as f64),
+            (focus[h_axis] - width * 0.5 / scale[0]).max(0.0),
+            (focus[v_axis] - height * 0.5 / scale[1]).max(0.0),
+            (focus[h_axis] + width * 0.5 / scale[0]).min(shape0[h_axis] as f64),
+            (focus[v_axis] + height * 0.5 / scale[1]).min(shape0[v_axis] as f64),
         ];
         if world_bounds[2] <= world_bounds[0] || world_bounds[3] <= world_bounds[1] {
             return None;
         }
         const TILE: u32 = 512;
         let source_bounds = [
-            (world_bounds[0] * level_shape[0] as f64 / shape0[0] as f64).floor() as u32,
-            (world_bounds[1] * level_shape[1] as f64 / shape0[1] as f64).floor() as u32,
-            (world_bounds[2] * level_shape[0] as f64 / shape0[0] as f64).ceil() as u32,
-            (world_bounds[3] * level_shape[1] as f64 / shape0[1] as f64).ceil() as u32,
+            (world_bounds[0] * level_shape[h_axis] as f64 / shape0[h_axis] as f64).floor() as u32,
+            (world_bounds[1] * level_shape[v_axis] as f64 / shape0[v_axis] as f64).floor() as u32,
+            (world_bounds[2] * level_shape[h_axis] as f64 / shape0[h_axis] as f64).ceil() as u32,
+            (world_bounds[3] * level_shape[v_axis] as f64 / shape0[v_axis] as f64).ceil() as u32,
         ];
         let tile_min = [source_bounds[0] / TILE, source_bounds[1] / TILE];
         let tile_max = [
@@ -8834,13 +9539,15 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             for tile_x in tile_min[0]..=tile_max[0] {
                 let source_x = tile_x * TILE;
                 let source_y = tile_y * TILE;
-                let source_width = TILE.min(level_shape[0].saturating_sub(source_x));
-                let source_height = TILE.min(level_shape[1].saturating_sub(source_y));
+                let source_width = TILE.min(level_shape[h_axis].saturating_sub(source_x));
+                let source_height = TILE.min(level_shape[v_axis].saturating_sub(source_y));
                 tiles.push(SliceTilePlacement {
-                    src: xy_tile_url(
+                    src: plane_tile_url(
                         &origin,
                         &dataset,
+                        plane,
                         level as u32,
+                        session.crosshair.get()[plane.axes().2],
                         tile_x,
                         tile_y,
                         generation,
@@ -8864,46 +9571,43 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             return String::new();
         };
         let levels = session.pyramid_shapes_xyz.get();
-        let Some((width, height, fit)) = geometry() else {
+        let Some((width, height, base_scale)) = geometry() else {
             return String::new();
         };
-        let zoom = session.zoom_2d.get()[pane_index];
+        let zoom = *session.zoom_2d.get().get(plane);
         let Some(level_shape) = levels.get(level).copied() else {
             return String::new();
         };
         let focus = session.focus.get();
-        let scale = fit * zoom;
-        let scale_x = scale * shape0[0] as f64 / level_shape[0].max(1) as f64;
-        let scale_y = scale * shape0[1] as f64 / level_shape[1].max(1) as f64;
-        let translate_x = width * 0.5 - focus[0] * scale;
-        let translate_y = height * 0.5 - focus[1] * scale;
+        let scale = base_scale.map(|value| value * zoom);
+        let scale_x = scale[0] * shape0[h_axis] as f64 / level_shape[h_axis].max(1) as f64;
+        let scale_y = scale[1] * shape0[v_axis] as f64 / level_shape[v_axis].max(1) as f64;
+        let translate_x = width * 0.5 - focus[h_axis] * scale[0];
+        let translate_y = height * 0.5 - focus[v_axis] * scale[1];
         format!("matrix({scale_x},0,0,{scale_y},{translate_x},{translate_y})")
     };
     let label_tile_sets = move || -> Vec<LabelTileSet> {
-        if plane != Plane::Xy {
-            return Vec::new();
-        }
         let Some(base_shape) = session.voxel_shape.get() else {
             return Vec::new();
         };
-        let Some((width, height, fit)) = geometry() else {
+        let Some((width, height, base_scale)) = geometry() else {
             return Vec::new();
         };
         let Some(dataset) = session.dataset.get() else {
             return Vec::new();
         };
-        let zoom = session.zoom_2d.get()[pane_index];
-        let scale = fit * zoom;
+        let zoom = *session.zoom_2d.get().get(plane);
+        let scale = base_scale.map(|value| value * zoom);
         let focus = session.focus.get();
         let bounds = [
-            (focus[0] - width * 0.5 / scale).max(0.0),
-            (focus[1] - height * 0.5 / scale).max(0.0),
-            (focus[0] + width * 0.5 / scale).min(base_shape[0] as f64),
-            (focus[1] + height * 0.5 / scale).min(base_shape[1] as f64),
+            (focus[h_axis] - width * 0.5 / scale[0]).max(0.0),
+            (focus[v_axis] - height * 0.5 / scale[1]).max(0.0),
+            (focus[h_axis] + width * 0.5 / scale[0]).min(base_shape[h_axis] as f64),
+            (focus[v_axis] + height * 0.5 / scale[1]).min(base_shape[v_axis] as f64),
         ];
         let origin = session.origin.get();
         let generation = session.feature_generation.get();
-        let z = session.crosshair.get()[2];
+        let cut = session.crosshair.get()[plane.axes().2];
         let mut sets = session
             .label_layers
             .get()
@@ -8912,24 +9616,29 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             .filter_map(|layer| {
                 let pane: web_sys::Element = node_ref.get()?.into();
                 let physical = physical_size(&pane);
-                let level = xy_tile_level(
+                if !label_supports_plane(layer.summary.shape_xyz, plane) {
+                    return None;
+                }
+                let level = plane_tile_level(
+                    plane,
                     layer.summary.shape_xyz,
                     &layer.summary.levels,
                     [physical.0, physical.1],
                     zoom,
+                    session.voxel_spacing.get(),
                 );
                 let level_shape = *layer.summary.levels.get(level)?;
                 let source = [
-                    (bounds[0] * level_shape[0] as f64 / base_shape[0].max(1) as f64).floor()
-                        as u32,
-                    (bounds[1] * level_shape[1] as f64 / base_shape[1].max(1) as f64).floor()
-                        as u32,
-                    (bounds[2] * level_shape[0] as f64 / base_shape[0].max(1) as f64)
+                    (bounds[0] * level_shape[h_axis] as f64 / base_shape[h_axis].max(1) as f64)
+                        .floor() as u32,
+                    (bounds[1] * level_shape[v_axis] as f64 / base_shape[v_axis].max(1) as f64)
+                        .floor() as u32,
+                    (bounds[2] * level_shape[h_axis] as f64 / base_shape[h_axis].max(1) as f64)
                         .ceil()
-                        .min(level_shape[0] as f64) as u32,
-                    (bounds[3] * level_shape[1] as f64 / base_shape[1].max(1) as f64)
+                        .min(level_shape[h_axis] as f64) as u32,
+                    (bounds[3] * level_shape[v_axis] as f64 / base_shape[v_axis].max(1) as f64)
                         .ceil()
-                        .min(level_shape[1] as f64) as u32,
+                        .min(level_shape[v_axis] as f64) as u32,
                 ];
                 if source[2] <= source[0] || source[3] <= source[1] {
                     return None;
@@ -9012,10 +9721,11 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                         let sx = tx * TILE;
                         let sy = ty * TILE;
                         tiles.push(SliceTilePlacement {
-                            src: label_tile_url(
+                            src: label_plane_tile_url(
                                 &origin,
                                 &dataset,
                                 &layer.summary.name,
+                                plane,
                                 level as u32,
                                 tx,
                                 ty,
@@ -9023,7 +9733,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                                 layer.outline,
                                 selected,
                                 1.0,
-                                z,
+                                cut,
                                 session.timepoint.get(),
                                 measurement
                                     .as_ref()
@@ -9042,48 +9752,52 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                             ),
                             source_x: sx,
                             source_y: sy,
-                            source_width: TILE.min(level_shape[0] - sx),
-                            source_height: TILE.min(level_shape[1] - sy),
+                            source_width: TILE.min(level_shape[h_axis] - sx),
+                            source_height: TILE.min(level_shape[v_axis] - sy),
                         })
                     }
                 }
                 Some(LabelTileSet {
                     name: layer.summary.name.clone(),
-                    key: format!("{}:{level}:{generation}", layer.summary.name),
+                    key: format!(
+                        "{}:{}:{cut}:{level}:{generation}",
+                        layer.summary.name,
+                        plane.route_token()
+                    ),
                     level,
                     level_shape,
                     tiles,
                 })
             })
             .collect::<Vec<_>>();
-        if let Some(preview) = session
-            .job_label_preview
-            .get()
-            .filter(|preview| preview.input_dataset == dataset)
-        {
+        if let Some(preview) = session.job_label_preview.get().filter(|preview| {
+            preview.input_dataset == dataset && label_supports_plane(preview.shape_xyz, plane)
+        }) {
             if let Some(pane) = node_ref
                 .get()
                 .map(|element| Into::<web_sys::Element>::into(element))
             {
                 let physical = physical_size(&pane);
-                let level = xy_tile_level(
+                let level = plane_tile_level(
+                    plane,
                     preview.shape_xyz,
                     &preview.levels,
                     [physical.0, physical.1],
                     zoom,
+                    session.voxel_spacing.get(),
                 );
                 if let Some(level_shape) = preview.levels.get(level).copied() {
                     let source = [
-                        (bounds[0] * level_shape[0] as f64 / base_shape[0].max(1) as f64).floor()
-                            as u32,
-                        (bounds[1] * level_shape[1] as f64 / base_shape[1].max(1) as f64).floor()
-                            as u32,
-                        (bounds[2] * level_shape[0] as f64 / base_shape[0].max(1) as f64)
+                        (bounds[0] * level_shape[h_axis] as f64 / base_shape[h_axis].max(1) as f64)
+                            .floor() as u32,
+                        (bounds[1] * level_shape[v_axis] as f64 / base_shape[v_axis].max(1) as f64)
+                            .floor() as u32,
+                        (bounds[2] * level_shape[h_axis] as f64 / base_shape[h_axis].max(1) as f64)
                             .ceil()
-                            .min(level_shape[0] as f64) as u32,
-                        (bounds[3] * level_shape[1] as f64 / base_shape[1].max(1) as f64)
+                            .min(level_shape[h_axis] as f64) as u32,
+                        (bounds[3] * level_shape[v_axis] as f64 / base_shape[v_axis].max(1) as f64)
                             .ceil()
-                            .min(level_shape[1] as f64) as u32,
+                            .min(level_shape[v_axis] as f64) as u32,
                     ];
                     if source[2] > source[0] && source[3] > source[1] {
                         const TILE: u32 = 512;
@@ -9103,25 +9817,30 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                                 let sx = tx * TILE;
                                 let sy = ty * TILE;
                                 tiles.push(SliceTilePlacement {
-                                    src: job_label_preview_tile_url(
+                                    src: job_label_preview_plane_tile_url(
                                         &origin,
                                         &preview.job_id,
+                                        plane,
                                         level as u32,
+                                        cut,
                                         tx,
                                         ty,
                                         session.tile_generation.get(),
-                                        z,
                                     ),
                                     source_x: sx,
                                     source_y: sy,
-                                    source_width: TILE.min(level_shape[0] - sx),
-                                    source_height: TILE.min(level_shape[1] - sy),
+                                    source_width: TILE.min(level_shape[h_axis] - sx),
+                                    source_height: TILE.min(level_shape[v_axis] - sy),
                                 });
                             }
                         }
                         sets.push(LabelTileSet {
                             name: format!("@job-preview:{}", preview.job_id),
-                            key: format!("@job-preview:{}:{level}:{generation}", preview.job_id),
+                            key: format!(
+                                "@job-preview:{}:{}:{cut}:{level}:{generation}",
+                                preview.job_id,
+                                plane.route_token()
+                            ),
                             level,
                             level_shape,
                             tiles,
@@ -9136,17 +9855,18 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
         let Some(shape0) = session.voxel_shape.get() else {
             return String::new();
         };
-        let Some((width, height, fit)) = geometry() else {
+        let Some((width, height, base_scale)) = geometry() else {
             return String::new();
         };
-        let scale = fit * session.zoom_2d.get()[pane_index];
+        let zoom = *session.zoom_2d.get().get(plane);
+        let scale = base_scale.map(|value| value * zoom);
         let focus = session.focus.get();
         format!(
             "matrix({},0,0,{},{},{})",
-            scale * shape0[0] as f64 / level_shape[0].max(1) as f64,
-            scale * shape0[1] as f64 / level_shape[1].max(1) as f64,
-            width * 0.5 - focus[0] * scale,
-            height * 0.5 - focus[1] * scale
+            scale[0] * shape0[h_axis] as f64 / level_shape[h_axis].max(1) as f64,
+            scale[1] * shape0[v_axis] as f64 / level_shape[v_axis].max(1) as f64,
+            width * 0.5 - focus[h_axis] * scale[0],
+            height * 0.5 - focus[v_axis] * scale[1]
         )
     };
     let active_label_tiles = RwSignal::new(Vec::<LabelTileSet>::new());
@@ -9213,11 +9933,11 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
         let Some(shape) = session.voxel_shape.get() else {
             return;
         };
-        let Some((width, height, fit)) = geometry() else {
+        let Some((width, height, base_scale)) = geometry() else {
             return;
         };
-        let zoom = session.zoom_2d.get()[pane_index];
-        let scale = fit * zoom;
+        let zoom = *session.zoom_2d.get().get(plane);
+        let scale = base_scale.map(|value| value * zoom);
         let focus = session.focus.get();
         let (h_axis, v_axis, cut_axis) = plane.axes();
         let cut = session.crosshair.get()[cut_axis] as f64;
@@ -9226,49 +9946,41 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
         // panes cut X or Y, which every table has.
         let slab = layers
             .iter()
-            .filter(|v| v.visible && (plane != Plane::Xy || v.summary.has_z))
+            .filter(|v| v.visible && object_supports_cut(v.summary.has_z, plane))
             .map(|v| v.slab)
             .fold(0.0, f64::max);
         let mut bounds = [0.0; 6];
-        bounds[2 * h_axis] = (focus[h_axis] - width * 0.5 / scale).max(0.0);
-        bounds[2 * h_axis + 1] = (focus[h_axis] + width * 0.5 / scale).min(shape[h_axis] as f64);
-        bounds[2 * v_axis] = (focus[v_axis] - height * 0.5 / scale).max(0.0);
-        bounds[2 * v_axis + 1] = (focus[v_axis] + height * 0.5 / scale).min(shape[v_axis] as f64);
+        bounds[2 * h_axis] = (focus[h_axis] - width * 0.5 / scale[0]).max(0.0);
+        bounds[2 * h_axis + 1] = (focus[h_axis] + width * 0.5 / scale[0]).min(shape[h_axis] as f64);
+        bounds[2 * v_axis] = (focus[v_axis] - height * 0.5 / scale[1]).max(0.0);
+        bounds[2 * v_axis + 1] =
+            (focus[v_axis] + height * 0.5 / scale[1]).min(shape[v_axis] as f64);
         // Positions are voxel indices, as in the XY pane: a zero slab still keeps the slice.
         bounds[2 * cut_axis] = cut - slab.max(0.5);
         bounds[2 * cut_axis + 1] = cut + slab.max(0.5);
-        if plane == Plane::Xy {
-            bounds[4] = cut - slab;
-            bounds[5] = cut + slab;
-            session.load_objects(bounds);
-        } else {
-            session.load_side_objects(pane_index, bounds);
-        }
+        session.load_plane_objects(plane, bounds);
     });
     Effect::new(move |_| {
         let _ = session.layout_tick.get();
         let focus = session.focus.get();
-        let zoom = session.zoom_2d.get()[pane_index];
+        let zoom = *session.zoom_2d.get().get(plane);
         let cut = session.crosshair.get()[plane.axes().2] as f64;
         let Some(canvas) = object_canvas.get() else {
             return;
         };
-        let Some((width, height, fit)) = geometry() else {
+        let Some((width, height, base_scale)) = geometry() else {
             return;
         };
         let gate = session.gate_editor.get();
-        let trails = session.trails.with(|trails| trails[pane_index].clone());
+        let trails = session.trails.with(|trails| trails.get(plane).clone());
         let selection = session.selected_track.get();
         let highlight_ids: HashSet<u64> = selection
             .as_ref()
             .and_then(|selection| selection.detail.as_ref())
             .map(|detail| detail.detections.iter().filter_map(|d| d.id).collect())
             .unwrap_or_default();
-        let window = session
-            .trail_settings
-            .get()
-            .back
-            .max(session.trail_settings.get().forward);
+        let (back, forward) = session.trail_settings.get().window();
+        let window = back.max(forward);
         let overlay = TrackOverlay {
             trails: &trails,
             now: session.timepoint.get(),
@@ -9283,16 +9995,18 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 layers,
                 [width, height],
                 focus,
-                fit * zoom,
+                base_scale.map(|value| value * zoom),
                 plane,
                 cut,
                 gate.as_ref(),
                 &overlay,
             )
         });
-        if plane == Plane::Xy && session.object_drawn_counts.get_untracked() != counts {
-            session.object_drawn_counts.set(counts);
-        }
+        session.object_drawn_counts.update(|by_plane| {
+            if by_plane[pane_index] != counts {
+                by_plane[pane_index] = counts;
+            }
+        });
     });
     Effect::new(move |_| {
         let Some(canvas) = sam_preview_canvas.get() else {
@@ -9301,7 +10015,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
         let mask = session
             .sam_work_area
             .get()
-            .is_some_and(|area| area.plane == sam_plane(plane))
+            .is_some_and(|area| area.plane == plane)
             .then(|| {
                 let selected = session.sam_candidate.get();
                 session.sam_preview.get().and_then(|preview| {
@@ -9323,7 +10037,10 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             ) && !draft.is_empty()
             {
                 let scale = geometry()
-                    .map(|(_, _, fit)| fit * session.zoom_2d.get()[pane_index])
+                    .map(|(_, _, base)| {
+                        base.into_iter().fold(f64::INFINITY, f64::min)
+                            * *session.zoom_2d.get().get(plane)
+                    })
                     .unwrap_or(1.0)
                     .max(f64::EPSILON);
                 corrections.push(SamMaskStroke {
@@ -9350,18 +10067,20 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
     let annotation_drag = StoredValue::new(None::<AnnotationDrag>);
     let sam_brush_cursor = RwSignal::new(None::<[f64; 2]>);
     let world_at = move |ev: &web_sys::PointerEvent| -> Option<([f64; 2], f64)> {
-        let (width, height, fit) = geometry()?;
+        let (width, height, base_scale) = geometry()?;
         let pane = node_ref.get_untracked()?;
         let rect = pane.get_bounding_client_rect();
-        let scale = fit * session.zoom_2d.get_untracked()[pane_index];
+        let zoom = *session.zoom_2d.get_untracked().get(plane);
+        let scale = base_scale.map(|value| value * zoom);
+        let hit_scale = scale.into_iter().fold(f64::INFINITY, f64::min);
         let focus = session.focus.get_untracked();
         let (h_axis, v_axis, _) = plane.axes();
         Some((
             [
-                focus[h_axis] + (ev.client_x() as f64 - rect.left() - width * 0.5) / scale,
-                focus[v_axis] + (ev.client_y() as f64 - rect.top() - height * 0.5) / scale,
+                focus[h_axis] + (ev.client_x() as f64 - rect.left() - width * 0.5) / scale[0],
+                focus[v_axis] + (ev.client_y() as f64 - rect.top() - height * 0.5) / scale[1],
             ],
-            scale,
+            hit_scale,
         ))
     };
     let on_down = move |ev: web_sys::PointerEvent| {
@@ -9369,11 +10088,17 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             return;
         }
         let tool = session.annotation_tool.get_untracked();
-        let panning = (plane != Plane::Xy && !is_sam_tool(tool))
-            || tool == AnnotationTool::Pan
-            || session.temporary_pan.get_untracked();
+        if is_sam_tool(tool) && !session.selected_sam_model_supports(plane) {
+            session.status.set(format!(
+                "The selected segmentation model does not support {} prompts",
+                plane.label()
+            ));
+            return;
+        }
+        let panning = tool == AnnotationTool::Pan || session.temporary_pan.get_untracked();
         pan_drag.set_value(panning);
         if !panning {
+            session.annotation_draft_plane.set(plane);
             let Some((at, scale)) = world_at(&ev) else {
                 return;
             };
@@ -9391,10 +10116,10 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                         .set("Draw or select a SAM work area first".into());
                     return;
                 };
-                if area.plane != sam_plane(plane) {
+                if area.plane != plane {
                     session.status.set(format!(
                         "The active work area is on {}; select or draw one on {}",
-                        plane_for_sam(area.plane).label(),
+                        area.plane.label(),
                         plane.label()
                     ));
                     return;
@@ -9427,11 +10152,13 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             }
             match tool {
                 AnnotationTool::Select => {
-                    let z = session.crosshair.get_untracked()[2] as i32;
+                    let cut_axis = plane.axes().2;
+                    let cut = session.crosshair.get_untracked()[cut_axis] as i32;
+                    let timepoint = session.timepoint.get_untracked() as i32;
                     let visible = session
                         .active_annotations()
                         .into_iter()
-                        .filter(|item| item.at_plane(z, 0))
+                        .filter(|item| item.at_orthogonal_plane(plane, cut, timepoint))
                         .collect::<Vec<_>>();
                     let selected = session
                         .selected_annotation
@@ -9446,13 +10173,11 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     session
                         .selected_annotation
                         .set(chosen.as_ref().map(|item| item.id));
-                    let z = session.crosshair.get_untracked()[2];
-                    session.inspect_features(
-                        at[0].max(0.0).floor() as u32,
-                        at[1].max(0.0).floor() as u32,
-                        z,
-                        1.0 / scale,
+                    let xyz = plane.frame().plane_to_xyz(
+                        [at[0].max(0.0).floor() as u32, at[1].max(0.0).floor() as u32],
+                        session.crosshair.get_untracked()[cut_axis],
                     );
+                    session.inspect_features(xyz, plane, at, 1.0 / scale);
                     if chosen.is_none() {
                         click_pan.set_value(Some(ClickPanGesture {
                             tool,
@@ -9543,26 +10268,27 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             && session
                 .sam_work_area
                 .get_untracked()
-                .is_some_and(|area| area.plane == sam_plane(plane))
+                .is_some_and(|area| area.plane == plane)
         {
             sam_brush_cursor.set(world_at(&ev).map(|(at, _)| at));
         } else {
             sam_brush_cursor.set(None);
         }
-        if plane == Plane::Xy && ev.buttons() == 0 {
+        if ev.buttons() == 0 {
             if let (Some((at, _)), Some(shape)) =
                 (world_at(&ev), session.voxel_shape.get_untracked())
             {
+                let (h_axis, v_axis, cut_axis) = plane.axes();
                 if at[0] >= 0.0
                     && at[1] >= 0.0
-                    && at[0] < shape[0] as f64
-                    && at[1] < shape[1] as f64
+                    && at[0] < shape[h_axis] as f64
+                    && at[1] < shape[v_axis] as f64
                 {
-                    session.inspect_hovered_labels(
-                        at[0].floor() as u32,
-                        at[1].floor() as u32,
-                        session.crosshair.get_untracked()[2],
+                    let xyz = plane.frame().plane_to_xyz(
+                        [at[0].floor() as u32, at[1].floor() as u32],
+                        session.crosshair.get_untracked()[cut_axis],
                     );
+                    session.inspect_hovered_labels(plane, xyz);
                 } else {
                     session.clear_hovered_labels();
                 }
@@ -9666,13 +10392,14 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
         }
         let (x, y) = (ev.client_x(), ev.client_y());
         last.set_value(Some((x, y)));
-        let Some((_, _, fit)) = geometry() else {
+        let Some((_, _, base_scale)) = geometry() else {
             return;
         };
-        let scale = fit * session.zoom_2d.get_untracked()[pane_index];
+        let zoom = *session.zoom_2d.get_untracked().get(plane);
+        let scale = base_scale.map(|value| value * zoom);
         let mut focus = session.focus.get_untracked();
-        focus[h_axis] -= (x - lx) as f64 / scale;
-        focus[v_axis] -= (y - ly) as f64 / scale;
+        focus[h_axis] -= (x - lx) as f64 / scale[0];
+        focus[v_axis] -= (y - ly) as f64 / scale[1];
         session.set_focus(focus);
     };
     let on_up = move |ev: web_sys::PointerEvent| {
@@ -9685,7 +10412,11 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 match pending.tool {
                     AnnotationTool::Point => session.add_annotation(Annotation {
                         geometry: Geometry::Point(pending.at),
-                        plane: AnnotationPlane::at(session.crosshair.get_untracked()[2] as i32, 0),
+                        plane: AnnotationPlane::at(
+                            session.crosshair.get_untracked()[plane.axes().2] as i32,
+                            session.timepoint.get_untracked() as i32,
+                        ),
+                        orthogonal_plane: plane,
                         ..Annotation::default()
                     }),
                     AnnotationTool::SamPositive | AnnotationTool::SamNegative => {
@@ -9708,9 +10439,6 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             return;
         }
         let tool = session.annotation_tool.get_untracked();
-        if plane != Plane::Xy && !is_sam_tool(tool) {
-            return;
-        }
         if tool == AnnotationTool::Select {
             if let Some(drag) = annotation_drag.get_value() {
                 annotation_drag.set_value(None);
@@ -9731,17 +10459,21 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     .zip(Some(session.pyramid_shapes_xyz.get_untracked()))
                     .filter(|(_, levels)| !levels.is_empty())
                     .map(|(shape, levels)| {
-                        let pane = node_ref.get_untracked().expect("XY pane is mounted");
+                        let pane = node_ref
+                            .get_untracked()
+                            .expect("orthogonal pane is mounted");
                         let (width, height) = physical_size(&pane);
-                        xy_tile_level(
+                        plane_tile_level(
+                            plane,
                             shape,
                             &levels,
                             [width, height],
-                            session.zoom_2d.get_untracked()[pane_index],
+                            *session.zoom_2d.get_untracked().get(plane),
+                            session.voxel_spacing.get_untracked(),
                         ) as u32
                     })
                     .unwrap_or(0);
-                session.request_line_profile([points[0], points[1]], level);
+                session.request_line_profile(plane, [points[0], points[1]], level);
                 session.annotation_draft.set(Vec::new());
             }
         } else if matches!(
@@ -9836,7 +10568,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 .update(|diameter| *diameter = (*diameter * factor).clamp(2.0, 512.0));
             return;
         }
-        let Some((width, height, fit)) = geometry() else {
+        let Some((width, height, base_scale)) = geometry() else {
             return;
         };
         let Some(pane) = node_ref.get_untracked() else {
@@ -9847,7 +10579,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             ev.client_x() as f64 - rect.left() - width * 0.5,
             ev.client_y() as f64 - rect.top() - height * 0.5,
         );
-        let old_zoom = session.zoom_2d.get_untracked()[pane_index];
+        let old_zoom = *session.zoom_2d.get_untracked().get(plane);
         let candidate = old_zoom * (1.0 - ev.delta_y() * 0.001);
         let new_zoom = if candidate.is_finite() {
             candidate.max(0.25)
@@ -9855,33 +10587,38 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             old_zoom
         };
         // The voxel under the cursor stays under the cursor.
-        let (old_scale, new_scale) = (fit * old_zoom, fit * new_zoom);
+        let old_scale = base_scale.map(|value| value * old_zoom);
+        let new_scale = base_scale.map(|value| value * new_zoom);
         let mut focus = session.focus.get_untracked();
-        focus[h_axis] += cursor.0 / old_scale - cursor.0 / new_scale;
-        focus[v_axis] += cursor.1 / old_scale - cursor.1 / new_scale;
-        session.zoom_2d.update(|zoom| zoom[pane_index] = new_zoom);
+        focus[h_axis] += cursor.0 / old_scale[0] - cursor.0 / new_scale[0];
+        focus[v_axis] += cursor.1 / old_scale[1] - cursor.1 / new_scale[1];
+        session
+            .zoom_2d
+            .update(|zoom| *zoom.get_mut(plane) = new_zoom);
         let old_crosshair = session.crosshair.get_untracked();
         session.set_focus(focus);
         // A wheel step at the pane centre does not move the crosshair, but it can still cross a
         // pyramid threshold and must ask the server for the newly appropriate source level.
-        if !session.uses_xy_tile_cache() && session.crosshair.get_untracked() == old_crosshair {
+        if !session.uses_plane_tile_cache() && session.crosshair.get_untracked() == old_crosshair {
             session.request_orthogonal();
         }
     };
     let on_context = move |ev: web_sys::MouseEvent| {
-        let Some((width, height, fit)) = geometry() else {
+        let Some((width, height, base_scale)) = geometry() else {
             return;
         };
         let Some(pane) = node_ref.get_untracked() else {
             return;
         };
         let rect = pane.get_bounding_client_rect();
-        let scale = fit * session.zoom_2d.get_untracked()[pane_index];
+        let zoom = *session.zoom_2d.get_untracked().get(plane);
+        let scale = base_scale.map(|value| value * zoom);
+        let hit_scale = scale.into_iter().fold(f64::INFINITY, f64::min);
         let focus = session.focus.get_untracked();
         let (h_axis, v_axis, _) = plane.axes();
         let at = [
-            focus[h_axis] + (ev.client_x() as f64 - rect.left() - width * 0.5) / scale,
-            focus[v_axis] + (ev.client_y() as f64 - rect.top() - height * 0.5) / scale,
+            focus[h_axis] + (ev.client_x() as f64 - rect.left() - width * 0.5) / scale[0],
+            focus[v_axis] + (ev.client_y() as f64 - rect.top() - height * 0.5) / scale[1],
         ];
         {
             let active = session.sam_work_area.get_untracked().map(|area| area.id);
@@ -9890,7 +10627,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 .get_untracked()
                 .into_iter()
                 .filter(|area| {
-                    if area.plane != sam_plane(plane) {
+                    if area.plane != plane {
                         return false;
                     }
                     let [x0, y0, x1, y1] = area.bounds.map(f64::from);
@@ -9914,9 +10651,6 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 return;
             }
         }
-        if plane != Plane::Xy {
-            return;
-        }
         session.sam_area_context_menu.set(None);
         let mut nearest = None::<(f64, ObjectContextMenu)>;
         for layer in session
@@ -9925,10 +10659,13 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             .into_iter()
             .filter(|layer| layer.visible)
         {
-            for point in layer.points {
+            let points = layer.plane_points.get(plane);
+            let (h_axis, v_axis, _) = plane.axes();
+            for point in points {
                 let Some(id) = point.id else { continue };
-                let distance = (point.x - at[0]).hypot(point.y - at[1]);
-                if distance <= layer.size / scale * 1.5
+                let coordinates = [point.x, point.y, point.z];
+                let distance = (coordinates[h_axis] - at[0]).hypot(coordinates[v_axis] - at[1]);
+                if distance <= layer.size / hit_scale * 1.5
                     && nearest.as_ref().is_none_or(|nearest| distance < nearest.0)
                 {
                     nearest = Some((
@@ -9951,19 +10688,18 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             session.object_context_menu.set(Some(menu));
         } else if at[0] >= 0.0 && at[1] >= 0.0 {
             ev.prevent_default();
-            session.open_label_context(
-                at[0].floor() as u32,
-                at[1].floor() as u32,
-                session.crosshair.get_untracked()[2],
-                [ev.client_x(), ev.client_y()],
+            let cut_axis = plane.axes().2;
+            let xyz = plane.frame().plane_to_xyz(
+                [at[0].floor() as u32, at[1].floor() as u32],
+                session.crosshair.get_untracked()[cut_axis],
             );
+            session.open_label_context(xyz[0], xyz[1], xyz[2], [ev.client_x(), ev.client_y()]);
         }
     };
     view! {
         <div
             class="pane ortho"
-            class:panning=move || (plane != Plane::Xy && !is_sam_tool(session.annotation_tool.get()))
-                || session.annotation_tool.get() == AnnotationTool::Pan
+            class:panning=move || session.annotation_tool.get() == AnnotationTool::Pan
                 || session.temporary_pan.get()
             class:hidden-pane=hidden
             node_ref=node_ref
@@ -9973,7 +10709,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             on:pointercancel=on_up
             on:pointerleave=move |_| {
                 sam_brush_cursor.set(None);
-                if plane == Plane::Xy { session.clear_hovered_labels(); }
+                session.clear_hovered_labels();
             }
             on:dblclick=on_double
             on:wheel=on_wheel
@@ -10071,7 +10807,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             <canvas class="sam-preview-raster" node_ref=sam_preview_canvas style=move || {
                 let selected = session.sam_candidate.get();
                 let mask_geometry = session.sam_work_area.get()
-                    .is_some_and(|area| area.plane == sam_plane(plane)).then(|| {
+                    .is_some_and(|area| area.plane == plane).then(|| {
                     session.sam_preview.with(|preview| preview.as_ref().and_then(|preview| {
                         preview.candidates.iter()
                             .find(|candidate| candidate.candidate == selected)
@@ -10094,19 +10830,36 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 let (Some(shape), Some((left, top, width, height))) = (session.voxel_shape.get(), placement()) else { return view! { <span></span> }.into_any() };
                 let (h_axis, _, _) = plane.axes();
                 let scale = width / shape[h_axis].max(1) as f64;
-                let z = session.crosshair.get()[2] as i32;
+                let cut = session.crosshair.get()[plane.axes().2] as i32;
+                let timepoint = session.timepoint.get() as i32;
                 let selected = session.selected_annotation.get();
                 let layers = session.annotation_layers.get();
                 let active_id = session.annotation_layer.get();
                 let current_style = session.current_annotation_style();
                 let saved_styles = session.annotation_styles.get_value();
-                let visible = layers.into_iter().filter(|layer| plane == Plane::Xy && layer.visible).flat_map(|layer| {
+                let visible = layers.into_iter().filter(|layer| layer.visible).flat_map(|layer| {
                     let active = Some(layer.id) == active_id;
                     let style = if active { current_style.clone() } else { saved_styles.get(&layer.id).cloned().unwrap_or_default() };
                     layer.annotations.into_iter().filter_map(move |item| {
-                        (item.at_plane(item.plane.z, 0) && annotation_z_fade(&item, z, style.slab) > 0.0
-                            && style.filter.as_ref().is_none_or(|name| &item.label == name))
-                            .then(|| (active, item, style.clone()))
+                        if !style.filter.as_ref().is_none_or(|name| &item.label == name) {
+                            return None;
+                        }
+                        let owning_plane = item.orthogonal_plane == plane;
+                        let geometry = item.geometry_in_orthogonal_plane(
+                            plane,
+                            cut as f64,
+                            timepoint,
+                            style.slab.max(0.5),
+                        )?;
+                        if owning_plane && annotation_z_fade(&item, cut, style.slab) <= 0.0 {
+                            return None;
+                        }
+                        let mut display = item;
+                        display.geometry = geometry;
+                        if !owning_plane {
+                            display.nucleus = None;
+                        }
+                        Some((active, display, style.clone(), owning_plane))
                     })
                 }).collect::<Vec<_>>();
                 let draft = session.annotation_draft.get();
@@ -10130,7 +10883,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 };
                 let sam = session.sam_prompts.get();
                 let active_sam_area = session.sam_work_area.get().map(|area| area.id);
-                let sam_visible = session.sam_work_area.get().is_some_and(|area| area.plane == sam_plane(plane));
+                let sam_visible = session.sam_work_area.get().is_some_and(|area| area.plane == plane);
                 let sam_areas = session.sam_work_areas.get();
                 let selected_candidate = session.sam_candidate.get();
                 // Production masks are painted by the raster canvas. This path remains only for
@@ -10158,7 +10911,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     let fill = if stroke.shape == SamMaskShape::Polygon { color } else { "none" };
                     (path, width, class, color, fill)
                 }).collect::<Vec<_>>();
-                let profile_display = (plane == Plane::Xy).then(|| session.line_profile.get()).flatten().map(|profile| {
+                let profile_display = session.line_profile.get().filter(|profile| profile.plane == plane).map(|profile| {
                     let midpoint = [
                         (profile.line[0][0] + profile.line[1][0]) * 0.5,
                         (profile.line[0][1] + profile.line[1][1]) * 0.5 - 8.0 / scale,
@@ -10183,8 +10936,8 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     <svg class="annotation-overlay" style:left=format!("{left}px") style:top=format!("{top}px")
                         style:width=format!("{width}px") style:height=format!("{height}px")
                         viewBox=format!("0 0 {} {}", shape[h_axis], shape[plane.axes().1]) preserveAspectRatio="none">
-                        {visible.into_iter().map(|(active, item, style)| {
-                            let is_selected = active && selected == Some(item.id) && item.at_plane(z, 0);
+                        {visible.into_iter().map(|(active, item, style, owning_plane)| {
+                            let is_selected = active && owning_plane && selected == Some(item.id) && item.at_orthogonal_plane(plane, cut, timepoint);
                             let color = item.effective_color().unwrap_or_else(|| if style.color_by_class && !item.label.is_empty() { qupath::class_color(&item.label) } else { style.class_color });
                             let stroke = format!("rgb({},{},{})", color[0], color[1], color[2]);
                             let stroke_width = item.stroke_width.map(|world| (world * scale).max(0.5)).unwrap_or(2.0);
@@ -10193,7 +10946,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                                 else { style.point_size * 0.5/scale };
                             let d = annotation_svg_path(&item.geometry, radius);
                             let nucleus_path = item.nucleus.as_ref().map(|nucleus| annotation_svg_path(nucleus, radius)).unwrap_or_default();
-                            let alpha = style.opacity * annotation_z_fade(&item, z, style.slab);
+                            let alpha = style.opacity * if owning_plane { annotation_z_fade(&item, cut, style.slab) } else { 1.0 };
                             let handles = if is_selected && session.annotation_tool.get_untracked() == AnnotationTool::Select {
                                 if item.is_ellipse || is_rectangle_annotation(&item) {
                                     item.bounds().map(|[x0,y0,x1,y1]| vec![[x0,y0],[x1,y0],[x1,y1],[x0,y1]]).unwrap_or_default()
@@ -10212,7 +10965,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                                 </g>
                             }
                         }).collect_view()}
-                        {sam_areas.into_iter().filter(|area| area.plane == sam_plane(plane)).map(|area| {
+                        {sam_areas.into_iter().filter(|area| area.plane == plane).map(|area| {
                             let [x0,y0,x1,y1] = area.bounds;
                             let active = active_sam_area.as_ref() == Some(&area.id);
                             view! { <rect class="sam-work-area" class:active=active x=x0 y=y0
@@ -10264,7 +11017,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 </div>
             })}
             <span class="pane-label">{plane.label()}</span>
-            <span class="pane-zoom">{move || format!("{:.2}×", session.zoom_2d.get()[pane_index])}</span>
+            <span class="pane-zoom">{move || format!("{:.2}×", session.zoom_2d.get().get(plane))}</span>
         </div>
     }
 }
@@ -10740,10 +11493,9 @@ fn sam_prompts_can_preview(prompts: &SamPromptSet) -> bool {
         || !prompts.mask_strokes.is_empty()
 }
 
-/// Draw one slice pane's objects: XY uses each layer's `points`, XZ and YZ their
-/// `side_points`; objects fade out over the slab along the pane's cut axis.
+/// Draw one slice pane's plane-specific point set; objects fade over the cut-axis slab.
 #[allow(clippy::too_many_arguments)]
-/// What the XY pane draws for tracking: trails, and the selected track's detections.
+/// What one orthogonal pane draws for tracking: trails and selected-track detections.
 pub(crate) struct TrackOverlay<'a> {
     pub trails: &'a PaneTrails,
     /// The timepoint shown, and the trail window behind and ahead of it.
@@ -10759,7 +11511,7 @@ fn draw_object_overlay(
     layers: &[ObjectUiState],
     viewport: [f64; 2],
     focus: [f64; 3],
-    pixels_per_voxel: f64,
+    pixels_per_voxel: [f64; 2],
     plane: Plane,
     cut: f64,
     gate: Option<&GateEditorState>,
@@ -10794,8 +11546,8 @@ fn draw_object_overlay(
         let screen = |p: &[f64; 4]| {
             let coordinates = [p[3], p[2], p[1]];
             (
-                width * 0.5 + (coordinates[h_axis] - focus[h_axis]) * pixels_per_voxel,
-                height * 0.5 + (coordinates[v_axis] - focus[v_axis]) * pixels_per_voxel,
+                width * 0.5 + (coordinates[h_axis] - focus[h_axis]) * pixels_per_voxel[0],
+                height * 0.5 + (coordinates[v_axis] - focus[v_axis]) * pixels_per_voxel[1],
             )
         };
         let fade = |times: &[f64]| {
@@ -10862,14 +11614,10 @@ fn draw_object_overlay(
             .and_then(|value| value.as_u64())
             .map(|value| value as usize);
         let radius = layer.size * 0.5;
-        let points = match plane {
-            Plane::Xy => &layer.points,
-            Plane::Xz => &layer.side_points[0],
-            Plane::Yz => &layer.side_points[1],
-        };
+        let points = layer.plane_points.get(plane);
         // A table without Z has every object on plane 0: XY shows them all, the side panes
         // show them along the bottom edge without a fade.
-        let fades = layer.slab > 0.0 && (plane != Plane::Xy || layer.summary.has_z);
+        let fades = layer.slab > 0.0 && object_supports_cut(layer.summary.has_z, plane);
         for point in points {
             let gated = gate.is_some_and(|gate| object_point_matches_gate(layer, point, gate));
             if layer.display_mode == ObjectDisplayMode::Toggled && !point.toggled {
@@ -10900,8 +11648,8 @@ fn draw_object_overlay(
             if alpha <= 0.0 {
                 continue;
             }
-            let x = width * 0.5 + (coordinates[h_axis] - focus[h_axis]) * pixels_per_voxel;
-            let y = height * 0.5 + (coordinates[v_axis] - focus[v_axis]) * pixels_per_voxel;
+            let x = width * 0.5 + (coordinates[h_axis] - focus[h_axis]) * pixels_per_voxel[0];
+            let y = height * 0.5 + (coordinates[v_axis] - focus[v_axis]) * pixels_per_voxel[1];
             if x + radius < 0.0 || y + radius < 0.0 || x - radius > width || y - radius > height {
                 continue;
             }
@@ -10956,13 +11704,8 @@ fn draw_object_overlay(
             }
             context.begin_path();
             let _ = context.arc(x, y, radius, 0.0, std::f64::consts::TAU);
-            context.set_stroke_style_str(&paint);
-            context.set_line_width(if selected { 3.0 } else { 1.5 });
-            if !layer.hollow {
-                context.set_fill_style_str(&paint);
-                context.fill();
-            }
-            context.stroke();
+            context.set_fill_style_str(&paint);
+            context.fill();
             if gated {
                 context.begin_path();
                 let _ = context.arc(x, y, radius + 2.5, 0.0, std::f64::consts::TAU);
@@ -11055,12 +11798,149 @@ fn gate_pointer_value(
 ) -> Option<[f64; 2]> {
     let element = ev.current_target()?.dyn_into::<web_sys::Element>().ok()?;
     let rect = element.get_bounding_client_rect();
-    let x = ((ev.client_x() as f64 - rect.left()) / rect.width()).clamp(0.0, 1.0);
-    let y = (1.0 - (ev.client_y() as f64 - rect.top()) / rect.height()).clamp(0.0, 1.0);
+    let screen_x = (ev.client_x() as f64 - rect.left()) / rect.width();
+    let screen_y = (ev.client_y() as f64 - rect.top()) / rect.height();
+    // Data occupies x=10..590 and y=10..290 in the 600 × 300 overlay. Applying the
+    // same inset here keeps new vertices directly beneath the pointer at every pane size.
+    let x = ((screen_x - 1.0 / 60.0) / (58.0 / 60.0)).clamp(0.0, 1.0);
+    let y = (1.0 - (screen_y - 1.0 / 30.0) / (28.0 / 30.0)).clamp(0.0, 1.0);
     Some([
         x_range[0] + x * (x_range[1] - x_range[0]),
         y_range[0] + y * (y_range[1] - y_range[0]),
     ])
+}
+
+fn gateable_columns(layer: &ObjectUiState, tracking: &[TrackingSummary]) -> Vec<String> {
+    layer
+        .summary
+        .columns
+        .iter()
+        .filter(|column| {
+            column.numeric && !is_identity_column(&column.name, &layer.summary, tracking)
+        })
+        .map(|column| column.name.clone())
+        .collect()
+}
+
+#[component]
+fn GateScatterCanvas(
+    response: Option<GatePlotResponse>,
+    x_range: [f64; 2],
+    y_range: [f64; 2],
+) -> impl IntoView {
+    let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
+    Effect::new(move |_| {
+        let Some(canvas) = canvas_ref.get() else {
+            return;
+        };
+        let canvas: web_sys::HtmlCanvasElement = canvas.clone();
+        let rect = canvas.get_bounding_client_rect();
+        let scale = window().device_pixel_ratio().max(0.5);
+        let width = rect.width().max(1.0);
+        let height = rect.height().max(1.0);
+        canvas.set_width((width * scale) as u32);
+        canvas.set_height((height * scale) as u32);
+        let Some(context) = canvas
+            .get_context("2d")
+            .ok()
+            .flatten()
+            .and_then(|value| value.dyn_into::<web_sys::CanvasRenderingContext2d>().ok())
+        else {
+            return;
+        };
+        let _ = context.scale(scale, scale);
+        context.set_fill_style_str("#090b12");
+        context.fill_rect(0.0, 0.0, width, height);
+        let Some(response) = response.as_ref() else {
+            return;
+        };
+        // Match the ten-unit inset in the 600 × 300 SVG overlay at every pane size.
+        let pad_x = width / 60.0;
+        let pad_y = height / 30.0;
+        let draw_width = (width - pad_x * 2.0).max(1.0);
+        let draw_height = (height - pad_y * 2.0).max(1.0);
+        if let Some([columns, rows]) = response.density_size {
+            let maximum = response.density.iter().copied().max().unwrap_or(1).max(1) as f64;
+            for (index, count) in response
+                .density
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, count)| *count > 0)
+            {
+                let x = index % columns;
+                let y = index / columns;
+                let opacity = (1.0 + count as f64).ln() / (1.0 + maximum).ln();
+                context.set_fill_style_str(&format!("rgba(54,156,255,{})", opacity * 0.72));
+                context.fill_rect(
+                    pad_x + x as f64 * draw_width / columns as f64,
+                    pad_y + (rows - 1 - y) as f64 * draw_height / rows as f64,
+                    draw_width / columns as f64 + 0.5,
+                    draw_height / rows as f64 + 0.5,
+                );
+            }
+        }
+        for point in &response.points {
+            let x = pad_x + (point.x - x_range[0]) / (x_range[1] - x_range[0]) * draw_width;
+            let y =
+                height - pad_y - (point.y - y_range[0]) / (y_range[1] - y_range[0]) * draw_height;
+            context.begin_path();
+            let _ = context.arc(x, y, 2.0, 0.0, std::f64::consts::TAU);
+            context.set_fill_style_str(if point.gated {
+                "#ffcf4a"
+            } else {
+                "rgba(154,164,185,.48)"
+            });
+            context.fill();
+            if !point.toggled {
+                context.set_stroke_style_str("#ef6a6a");
+                context.set_line_width(1.0);
+                context.stroke();
+            }
+        }
+    });
+    view! { <canvas class="gate-scatter-canvas" node_ref=canvas_ref></canvas> }
+}
+
+fn select_nearest_gate_point(
+    session: Session,
+    event: &web_sys::MouseEvent,
+    response: &GatePlotResponse,
+    object_name: &str,
+    x_range: [f64; 2],
+    y_range: [f64; 2],
+) {
+    let Some(target) = event
+        .current_target()
+        .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+    else {
+        return;
+    };
+    let rect = target.get_bounding_client_rect();
+    let width = rect.width().max(1.0);
+    let height = rect.height().max(1.0);
+    let pad_x = width / 60.0;
+    let pad_y = height / 30.0;
+    let at = [
+        event.client_x() as f64 - rect.left(),
+        event.client_y() as f64 - rect.top(),
+    ];
+    let mut closest = None;
+    let mut distance = 49.0;
+    for point in &response.points {
+        let x = pad_x + (point.x - x_range[0]) / (x_range[1] - x_range[0]) * (width - pad_x * 2.0);
+        let y = height
+            - pad_y
+            - (point.y - y_range[0]) / (y_range[1] - y_range[0]) * (height - pad_y * 2.0);
+        let candidate = (x - at[0]).powi(2) + (y - at[1]).powi(2);
+        if candidate < distance {
+            distance = candidate;
+            closest = Some(point);
+        }
+    }
+    if let Some(point) = closest {
+        session.select_and_centre_object(object_name.to_owned(), point.id, point.centroid);
+    }
 }
 
 #[component]
@@ -11069,13 +11949,21 @@ fn GatePanel() -> impl IntoView {
     let tool = RwSignal::new("rectangle".to_string());
     let polygon_draft = session.gate_polygon_draft;
     let drag_start = StoredValue::new(None::<[f64; 2]>);
+    let drag_moved = StoredValue::new(false);
+    let gate_additive = StoredValue::new(false);
     let vertex_drag = StoredValue::new(None::<usize>);
     let range_drag = StoredValue::new(None::<usize>);
     view! {
         <section class="pane gate-pane">
-            {move || session.gate_editor.get().map(|editor| {
+            {move || {
+                let tracking = session.tracking.get();
+                let gateable = session.object_layers.get().into_iter()
+                    .filter(|layer| !gateable_columns(layer, &tracking).is_empty())
+                    .map(|layer| layer.summary.name)
+                    .collect::<Vec<_>>();
+                session.gate_editor.get().map(|editor| {
                 let columns = session.object_layers.get().into_iter().find(|layer| layer.summary.name == editor.object_name)
-                    .map(|layer| layer.summary.columns.into_iter().filter(|column| column.numeric).map(|column| column.name).collect::<Vec<_>>()).unwrap_or_default();
+                    .map(|layer| gateable_columns(&layer, &tracking)).unwrap_or_default();
                 let display_mode = session.object_layers.get().into_iter().find(|layer| layer.summary.name == editor.object_name)
                     .map(|layer|match layer.display_mode { ObjectDisplayMode::All=>"All", ObjectDisplayMode::Toggled=>"Toggled", ObjectDisplayMode::Gated=>"Gated" }).unwrap_or("All");
                 let response = editor.response.clone();
@@ -11086,7 +11974,7 @@ fn GatePanel() -> impl IntoView {
                 }).collect_view();
                 let x_range = response.as_ref().map(|response| response.x_range).unwrap_or([0.0, 1.0]);
                 let y_range = response.as_ref().and_then(|response| response.y_range).unwrap_or([0.0, 1.0]);
-                let current_range = editor.gate.all.iter().find_map(|clause| match clause { GateClause::Range { range } => Some([range.min, range.max]), _ => None }).unwrap_or(x_range);
+                let current_range = editor.gate.all.iter().find_map(|clause| match clause { GateClause::Range { range } if range.column == editor.x => Some([range.min, range.max]), _ => None }).unwrap_or(x_range);
                 let plot = if editor.kind == GatePlotKind::Histogram {
                     let max_count = response.as_ref().and_then(|response| response.histogram.iter().map(|bin| bin.count).max()).unwrap_or(1).max(1) as f64;
                     let bars = response.as_ref().map(|response| response.histogram.iter().enumerate().map(|(index, bin)| {
@@ -11098,8 +11986,8 @@ fn GatePanel() -> impl IntoView {
                     }).collect_view()).unwrap_or_default();
                     let range_x = |value: f64| 10.0 + (value - x_range[0]) / (x_range[1] - x_range[0]) * 580.0;
                     view! { <div class="gate-plot"><svg class="gate-histogram" viewBox="0 0 600 300" preserveAspectRatio="none"
-                        on:pointerdown=move|ev|{if let Some([value,_])=gate_pointer_value(&ev,x_range,[0.0,1.0]){let end=if(value-current_range[0]).abs()<=(value-current_range[1]).abs(){0}else{1};range_drag.set_value(Some(end));session.set_range_gate(end,value);if let Some(target)=ev.current_target().and_then(|value|value.dyn_into::<web_sys::Element>().ok()){let _=target.set_pointer_capture(ev.pointer_id());}}}
-                        on:pointermove=move|ev|{if let(Some(end),Some([value,_]))=(range_drag.get_value(),gate_pointer_value(&ev,x_range,[0.0,1.0])){session.set_range_gate(end,value)}}
+                        on:pointerdown=move|ev|{if let Some([value,_])=gate_pointer_value(&ev,x_range,[0.0,1.0]){gate_additive.set_value(ev.shift_key());let end=if(value-current_range[0]).abs()<=(value-current_range[1]).abs(){0}else{1};range_drag.set_value(Some(end));session.set_range_gate(end,value,gate_additive.get_value());if let Some(target)=ev.current_target().and_then(|value|value.dyn_into::<web_sys::Element>().ok()){let _=target.set_pointer_capture(ev.pointer_id());}}}
+                        on:pointermove=move|ev|{if let(Some(end),Some([value,_]))=(range_drag.get_value(),gate_pointer_value(&ev,x_range,[0.0,1.0])){session.set_range_gate(end,value,gate_additive.get_value())}}
                         on:pointerup=move|_|range_drag.set_value(None)
                         on:pointercancel=move|_|range_drag.set_value(None)>
                         {bars}
@@ -11107,49 +11995,47 @@ fn GatePanel() -> impl IntoView {
                         <line x1=range_x(current_range[0]) x2=range_x(current_range[0]) y1="0" y2="300" class="gate-range-handle"/>
                         <line x1=range_x(current_range[1]) x2=range_x(current_range[1]) y1="0" y2="300" class="gate-range-handle"/>
                         </svg>
-                        <div class="gate-range-inputs"><input type="number" step="any" prop:value=current_range[0].to_string() on:change=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.set_range_gate(0,value)}/><span>"to"</span><input type="number" step="any" prop:value=current_range[1].to_string() on:change=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.set_range_gate(1,value)}/></div>
+                        <div class="gate-range-inputs"><input type="number" step="any" prop:value=current_range[0].to_string() on:change=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.set_range_gate(0,value,true)}/><span>"to"</span><input type="number" step="any" prop:value=current_range[1].to_string() on:change=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.set_range_gate(1,value,true)}/></div>
                     </div> }.into_any()
                 } else {
                     let object_name = editor.object_name.clone();
-                    let density = response.as_ref().and_then(|response| response.density_size.map(|[width,height]| {
-                        let max = response.density.iter().copied().max().unwrap_or(1).max(1) as f64;
-                        response.density.iter().enumerate().filter(|(_,count)|**count>0).map(|(index,count)| {
-                            let x = index % width;
-                            let y = index / width;
-                            let opacity = (1.0 + *count as f64).ln() / (1.0 + max).ln();
-                            view! { <rect x=10.0+x as f64*580.0/width as f64 y=10.0+(height-1-y) as f64*280.0/height as f64 width=580.0/width as f64+0.4 height=280.0/height as f64+0.4 style=format!("fill:rgba(54,156,255,{})",opacity*0.72)/> }
-                        }).collect_view()
-                    })).unwrap_or_default();
-                    let points = response.as_ref().map(|response| response.points.iter().map(|point| {
-                        let cx = 10.0 + (point.x - x_range[0]) / (x_range[1] - x_range[0]) * 580.0;
-                        let cy = 290.0 - (point.y - y_range[0]) / (y_range[1] - y_range[0]) * 280.0;
-                        let centroid = point.centroid;
-                        let name = object_name.clone();
-                        let id = point.id;
-                        view! { <circle cx=cx cy=cy r="2" class:gate-point=point.gated class:excluded=!point.toggled on:pointerdown=move|ev|ev.stop_propagation() on:click=move|ev|{ev.stop_propagation();session.select_and_centre_object(name.clone(),id,centroid)}/> }
-                    }).collect_view()).unwrap_or_default();
+                    let click_object_name = object_name.clone();
+                    let canvas_response = response.clone();
+                    let click_response = response.clone();
                     let gate_vertices = current_polygon_vertices(&editor);
                     let gate_path = (!gate_vertices.is_empty()).then(|| gate_vertices.iter().map(|point| format!("{},{}",10.0+(point[0]-x_range[0])/(x_range[1]-x_range[0])*580.0,290.0-(point[1]-y_range[0])/(y_range[1]-y_range[0])*280.0)).collect::<Vec<_>>().join(" "));
-                    let gate_handles = gate_vertices.iter().enumerate().map(|(index,point)|{let cx=10.0+(point[0]-x_range[0])/(x_range[1]-x_range[0])*580.0;let cy=290.0-(point[1]-y_range[0])/(y_range[1]-y_range[0])*280.0;view!{<circle class="gate-vertex" cx=cx cy=cy r="5" on:pointerdown=move|ev|{ev.stop_propagation();vertex_drag.set_value(Some(index));if let Some(target)=ev.current_target().and_then(|target|target.dyn_into::<web_sys::Element>().ok()){let _=target.set_pointer_capture(ev.pointer_id());}}/>} }).collect_view();
+                    let gate_handles = gate_vertices.iter().enumerate().map(|(index,point)|{
+                        let x=10.0+(point[0]-x_range[0])/(x_range[1]-x_range[0])*580.0;
+                        let y=290.0-(point[1]-y_range[0])/(y_range[1]-y_range[0])*280.0;
+                        view!{<button class="gate-vertex-handle" style=format!("left:{}%;top:{}%",x/6.0,y/3.0) aria-label="Move gate corner"
+                            on:click=move|ev|ev.stop_propagation()
+                            on:pointerdown=move|ev|{ev.stop_propagation();vertex_drag.set_value(Some(index));if let Some(target)=ev.current_target().and_then(|target|target.dyn_into::<web_sys::Element>().ok()){let _=target.set_pointer_capture(ev.pointer_id());}}/>}
+                    }).collect_view();
                     view! { <div class="gate-plot">
-                        <div class="gate-tools"><button class:active=move||tool.get()=="rectangle" on:click=move|_|{tool.set("rectangle".into());polygon_draft.set(Vec::new())}>"Rectangle"</button><button class:active=move||tool.get()=="polygon" on:click=move|_|{tool.set("polygon".into());polygon_draft.set(Vec::new())}>"Polygon"</button><button disabled=move||polygon_draft.get().len()<3 on:click=move|_|{session.set_polygon_gate(polygon_draft.get_untracked());polygon_draft.set(Vec::new())}>"Finish polygon"</button></div>
-                        <svg viewBox="0 0 600 300" preserveAspectRatio="none"
-                            on:pointerdown=move|ev|if tool.get_untracked()=="rectangle"{drag_start.set_value(gate_pointer_value(&ev,x_range,y_range))}else if let Some(point)=gate_pointer_value(&ev,x_range,y_range){polygon_draft.update(|vertices|vertices.push(point))}
-                            on:pointermove=move|ev|if let(Some(index),Some(point))=(vertex_drag.get_value(),gate_pointer_value(&ev,x_range,y_range)){let mut vertices=session.gate_editor.get_untracked().map(|editor|current_polygon_vertices(&editor)).unwrap_or_default();if let Some(vertex)=vertices.get_mut(index){*vertex=point;session.set_polygon_gate(vertices)}}
-                            on:pointerup=move|ev|if vertex_drag.get_value().is_some(){vertex_drag.set_value(None)}else if tool.get_untracked()=="rectangle"{if let(Some(start),Some(end))=(drag_start.get_value(),gate_pointer_value(&ev,x_range,y_range)){session.set_polygon_gate(vec![[start[0],start[1]],[end[0],start[1]],[end[0],end[1]],[start[0],end[1]]])}drag_start.set_value(None)}
-                            on:pointercancel=move|_|{vertex_drag.set_value(None);drag_start.set_value(None)}
-                            >
-                            {density}
-                            {points}
+                        <div class="gate-tools"><button class:active=move||tool.get()=="rectangle" on:click=move|_|{tool.set("rectangle".into());polygon_draft.set(Vec::new())}>"Rectangle"</button><button class:active=move||tool.get()=="polygon" on:click=move|_|{tool.set("polygon".into());polygon_draft.set(Vec::new())}>"Polygon"</button><button disabled=move||polygon_draft.get().len()<3 on:click=move|_|{session.set_polygon_gate(polygon_draft.get_untracked(),gate_additive.get_value());polygon_draft.set(Vec::new())}>"Finish polygon"</button></div>
+                        <div class="gate-scatter-stack"
+                            on:click=move |ev| if tool.get_untracked() == "rectangle" && !drag_moved.get_value() {
+                                if let Some(response) = click_response.as_ref() {
+                                    select_nearest_gate_point(session, &ev, response, &click_object_name, x_range, y_range);
+                                }
+                            }
+                            on:pointerdown=move|ev|if tool.get_untracked()=="rectangle"{gate_additive.set_value(ev.shift_key());drag_moved.set_value(false);drag_start.set_value(gate_pointer_value(&ev,x_range,y_range))}else if let Some(point)=gate_pointer_value(&ev,x_range,y_range){if polygon_draft.get_untracked().is_empty(){gate_additive.set_value(ev.shift_key())}polygon_draft.update(|vertices|vertices.push(point))}
+                            on:pointermove=move|ev|if let(Some(index),Some(point))=(vertex_drag.get_value(),gate_pointer_value(&ev,x_range,y_range)){let mut vertices=session.gate_editor.get_untracked().map(|editor|current_polygon_vertices(&editor)).unwrap_or_default();if let Some(vertex)=vertices.get_mut(index){*vertex=point;session.set_polygon_gate(vertices,true)}}else if let(Some(start),Some(point))=(drag_start.get_value(),gate_pointer_value(&ev,x_range,y_range)){if start!=point{drag_moved.set_value(true)}}
+                            on:pointerup=move|ev|if vertex_drag.get_value().is_some(){vertex_drag.set_value(None)}else if tool.get_untracked()=="rectangle"{if let(Some(start),Some(end))=(drag_start.get_value(),gate_pointer_value(&ev,x_range,y_range)){if drag_moved.get_value(){session.set_polygon_gate(vec![[start[0],start[1]],[end[0],start[1]],[end[0],end[1]],[start[0],end[1]]],gate_additive.get_value())}}drag_start.set_value(None)}
+                            on:pointercancel=move|_|{vertex_drag.set_value(None);drag_start.set_value(None)}>
+                        <GateScatterCanvas response=canvas_response x_range=x_range y_range=y_range/>
+                        <svg class="gate-scatter-overlay" viewBox="0 0 600 300" preserveAspectRatio="none">
                             {gate_path.map(|points|view!{<polygon points=points class="gate-boundary"/>})}
-                            {gate_handles}
                             {move||{let points=polygon_draft.get().iter().map(|point|format!("{},{}",10.0+(point[0]-x_range[0])/(x_range[1]-x_range[0])*580.0,290.0-(point[1]-y_range[0])/(y_range[1]-y_range[0])*280.0)).collect::<Vec<_>>().join(" ");view!{<polyline points=points class="gate-boundary draft"/>}}}
                         </svg>
+                        {gate_handles}
+                        </div>
                     </div> }.into_any()
                 };
                 view! { <div class="gate-editor">
                     <header><div><h3>{format!("Gate · {}",editor.object_name)}</h3>{response.as_ref().map(|response|view!{<span>{format!("{} of {} gated · {} missing · Show {display_mode}",response.matching,response.total,response.missing)}</span>})}</div><button title="Close gate editor" on:click=move|_|session.close_gate_editor()>"×"</button></header>
-                    <div class="gate-controls"><label>"Plot"<select on:change=move|ev|session.set_gate_kind(if event_target_value(&ev)=="scatter"{GatePlotKind::Scatter}else{GatePlotKind::Histogram})><option value="histogram" prop:selected=editor.kind==GatePlotKind::Histogram>"1D histogram"</option><option value="scatter" prop:selected=editor.kind==GatePlotKind::Scatter>"2D scatter"</option></select></label><label>"X"<select on:change=move|ev|session.set_gate_axis(0,event_target_value(&ev))>{columns.iter().map(|column|view!{<option value=column.clone() prop:selected=*column==editor.x>{column.clone()}</option>}).collect_view()}</select></label><Show when=move||editor.kind==GatePlotKind::Scatter><label>"Y"<select on:change=move|ev|session.set_gate_axis(1,event_target_value(&ev))>{columns.iter().map(|column|view!{<option value=column.clone() prop:selected=editor.y.as_ref()==Some(column)>{column.clone()}</option>}).collect_view()}</select></label></Show></div>
+                    <div class="gate-controls"><label>"Objects"<select on:change=move|ev|session.open_gate_editor(event_target_value(&ev))>{gateable.iter().map(|name|view!{<option value=name.clone() prop:selected=*name==editor.object_name>{name.clone()}</option>}).collect_view()}</select></label><label>"Plot"<select on:change=move|ev|session.set_gate_kind(if event_target_value(&ev)=="scatter"{GatePlotKind::Scatter}else{GatePlotKind::Histogram})><option value="histogram" prop:selected=editor.kind==GatePlotKind::Histogram>"1D histogram"</option><option value="scatter" prop:selected=editor.kind==GatePlotKind::Scatter>"2D scatter"</option></select></label><label>"X"<select on:change=move|ev|session.set_gate_axis(0,event_target_value(&ev))>{columns.iter().map(|column|view!{<option value=column.clone() prop:selected=*column==editor.x>{column.clone()}</option>}).collect_view()}</select></label><Show when=move||editor.kind==GatePlotKind::Scatter><label>"Y"<select on:change=move|ev|session.set_gate_axis(1,event_target_value(&ev))>{columns.iter().map(|column|view!{<option value=column.clone() prop:selected=editor.y.as_ref()==Some(column)>{column.clone()}</option>}).collect_view()}</select></label></Show></div>
+                    <div class="gate-mode-hint">"Drawing replaces the current gate. Hold Shift while starting to add a clause; all clauses must match."</div>
                     <div class="gate-clauses">{clauses}</div>
                     <GateScopeControls object_name=editor.object_name.clone()/>
                     {plot}
@@ -11157,7 +12043,16 @@ fn GatePanel() -> impl IntoView {
                     {editor.error.map(|error|view!{<div class="error">{error}</div>})}
                     <div class="gate-actions"><button class="accent-button" disabled=editor.gate.all.is_empty() on:click=move|_|session.apply_gate_to_review(GateReviewOperation::Replace)>{replace_label}</button><button class="plain-button" disabled=editor.gate.all.is_empty() on:click=move|_|session.apply_gate_to_review(GateReviewOperation::Include)>"Include gated"</button><button class="plain-button" disabled=editor.gate.all.is_empty() on:click=move|_|session.apply_gate_to_review(GateReviewOperation::Exclude)>"Exclude gated"</button></div>
                 </div> }.into_any()
-            })}
+            }).unwrap_or_else(|| view! {
+                <div class="gate-editor gate-empty">
+                    <header><div><h3>"Gate measurements"</h3><span>"Choose an object table to begin."</span></div></header>
+                    <label>"Objects" <select on:change=move |event| {
+                        let name = event_target_value(&event);
+                        if !name.is_empty() { session.open_gate_editor(name); }
+                    }><option value="">"Select objects…"</option>{gateable.into_iter().map(|name| view! { <option value=name.clone()>{name.clone()}</option> }).collect_view()}</select></label>
+                    <Show when=move || session.object_layers.get().is_empty()><div class="hint">"This dataset has no object measurements."</div></Show>
+                </div>
+            }.into_any())}}
         </section>
     }
 }
@@ -11623,6 +12518,63 @@ fn CardMenu(on_delete: Callback<()>) -> impl IntoView {
     }
 }
 
+#[component]
+fn ObjectCardMenu(name: String, table_status: String, view_status: String) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let export_all = name.clone();
+    let export_toggled = name.clone();
+    let export_gated = name.clone();
+    let export_deleted = name.clone();
+    let delete_name = name;
+    view! {
+        <details class="card-menu">
+            <summary aria-label="Object actions" title="Object actions">"…"</summary>
+            <div class="card-menu-popover object-card-menu">
+                <span>"Status"</span>
+                <div class="object-menu-status">{table_status}</div>
+                <div class="object-menu-status">{view_status}</div>
+                <hr/>
+                <span>"Export"</span>
+                <button on:click=move |_| session.export_objects(export_all.clone(), ExportPopulation::All)>"All objects"</button>
+                <button on:click=move |_| session.export_objects(export_toggled.clone(), ExportPopulation::Toggled)>"Included objects"</button>
+                <button on:click=move |_| session.export_objects(export_gated.clone(), ExportPopulation::Gated)>"Current gate"</button>
+                <button on:click=move |_| session.export_objects(export_deleted.clone(), ExportPopulation::Deleted)>"Deleted objects"</button>
+                <hr/>
+                <button on:click=move |_| session.trash_segmentation(delete_name.clone())>"Delete result"</button>
+            </div>
+        </details>
+    }
+}
+
+fn flatten_object_value(prefix: &str, value: &serde_json::Value, rows: &mut Vec<(String, String)>) {
+    match value {
+        serde_json::Value::Object(values) => {
+            for (name, value) in values {
+                let name = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}.{name}")
+                };
+                flatten_object_value(&name, value, rows);
+            }
+        }
+        serde_json::Value::Null => rows.push((prefix.to_owned(), "—".into())),
+        serde_json::Value::String(value) => rows.push((prefix.to_owned(), value.clone())),
+        other => rows.push((prefix.to_owned(), other.to_string())),
+    }
+}
+
+#[component]
+fn ObjectInspectionTable(value: serde_json::Value) -> impl IntoView {
+    let mut rows = Vec::new();
+    flatten_object_value("", &value, &mut rows);
+    view! {
+        <table class="object-inspection">
+            <tbody>{rows.into_iter().map(|(name, value)| view! { <tr><th>{name}</th><td>{value}</td></tr> }).collect_view()}</tbody>
+        </table>
+    }
+}
+
 /// Persistent SAM data belongs with the other annotation data in the sidebar. The ribbon only
 /// contains actions that operate on the image.
 #[component]
@@ -11707,7 +12659,7 @@ fn SamObjectControls() -> impl IntoView {
                                 <CardMenu on_delete=Callback::new(move |_| session.delete_sam_work_area_by_id(delete_id.clone()))/>
                             </div>
                             <div class="card-content" class:hidden=!open>
-                                <div class="feature-inspection">{format!("{} · slice {} · {}×{} px", plane_for_sam(area.plane).label(), area.z, area.bounds[2]-area.bounds[0], area.bounds[3]-area.bounds[1])}</div>
+                                <div class="feature-inspection">{format!("{} · slice {} · {}×{} px", area.plane.label(), area.z, area.bounds[2]-area.bounds[0], area.bounds[3]-area.bounds[1])}</div>
                                 <Show when=move || result_count == 0>
                                     <div class="hint">"No saved masks."</div>
                                 </Show>
@@ -11769,37 +12721,31 @@ fn FeatureControls() -> impl IntoView {
         </Show>
         <Show when=move||!session.object_layers.get().is_empty()>
             <div class="layer-block"><h3>"Objects & measurements"</h3>
-            {move||session.object_layers.get().into_iter().map(|layer|{let name=layer.summary.name.clone();let drawn=session.object_drawn_counts.get().get(&name).copied().unwrap_or(0);let gated_count=session.gate_editor.get().filter(|editor|editor.object_name==name).and_then(|editor|editor.response.map(|response|response.matching));let expand_name=name.clone();let visible_name=name.clone();let color_name=name.clone();let size_name=name.clone();let opacity_name=name.clone();let hollow_name=name.clone();let slab_name=name.clone();let color_by_name=name.clone();let size_by_name=name.clone();let mode_name=name.clone();let gate_mode_name=name.clone();let gate_name=name.clone();let delete_name=name.clone();let export_all=name.clone();let export_toggled=name.clone();let export_gated=name.clone();let export_deleted=name.clone();let restore_name=name.clone();let undo_name=name.clone();view!{
+            {move||session.object_layers.get().into_iter().map(|layer|{let name=layer.summary.name.clone();let count_plane=session.view_mode.get().single_plane().unwrap_or(Plane::Xy);let drawn=session.object_drawn_counts.get()[count_plane.index()].get(&name).copied().unwrap_or(0);let table_status=match layer.summary.timepoints{Some(count)=>format!("{} rows · t {}/{}",layer.summary.count,session.timepoint.get()+1,count),None=>format!("{} rows",layer.summary.count)};let view_status=if *layer.plane_too_dense.get(count_plane){format!("{} detections in view · zoom in to show them (limit 100,000)",layer.plane_totals.get(count_plane))}else if layer.visible&&*layer.plane_decimated.get(count_plane){format!("{drawn} drawn · showing a {} sample of {} in view · zoom in for all",layer.plane_points.get(count_plane).len(),layer.plane_totals.get(count_plane))}else if layer.visible&&drawn!=layer.plane_points.get(count_plane).len(){format!("{drawn} drawn · {} loaded",layer.plane_points.get(count_plane).len())}else if layer.visible{format!("{drawn} detections in view")}else{"Hidden".into()};let gated_count=session.gate_editor.get().filter(|editor|editor.object_name==name).and_then(|editor|editor.response.map(|response|response.matching));let expand_name=name.clone();let visible_name=name.clone();let color_name=name.clone();let size_name=name.clone();let opacity_name=name.clone();let slab_name=name.clone();let color_by_name=name.clone();let size_by_name=name.clone();let mode_name=name.clone();let gate_mode_name=name.clone();let restore_name=name.clone();let undo_name=name.clone();let tracking=session.tracking.get();view!{
                 <div class="feature-card">
                     <div class="card-header">
                         <button class="card-disclosure" aria-label="Show or hide object settings" aria-expanded=layer.expanded.to_string() on:click=move|_|session.object_layers.update(|layers|if let Some(layer)=layers.iter_mut().find(|layer|layer.summary.name==expand_name){layer.expanded=!layer.expanded})>{if layer.expanded{"▼"}else{"▶"}}</button>
-                        <label class="card-title"><input type="checkbox" prop:checked=layer.visible on:change=move|ev|{let checked=event_target_checked(&ev);session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==visible_name){v.visible=checked;if !checked{v.points.clear();v.total_in_view=0;v.too_dense=false;v.decimated=false;v.side_points=[Vec::new(),Vec::new()];v.side_totals=[0,0];v.side_decimated=[false,false]}});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>{name.clone()}</label><span class="layer-meta">{let timepoints=layer.summary.timepoints;move||match timepoints{Some(count)=>format!("{} · t {}/{}",layer.summary.count,session.timepoint.get()+1,count),None=>format!("{} rows",layer.summary.count)}}</span>
-                        <CardMenu on_delete=Callback::new(move |_|session.trash_segmentation(delete_name.clone()))/>
+                        <label class="card-title"><input type="checkbox" prop:checked=layer.visible on:change=move|ev|{let checked=event_target_checked(&ev);session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==visible_name){v.visible=checked;if !checked{v.plane_points=PerPlane::from_fn(|_|Vec::new());v.plane_totals=PerPlane::from_fn(|_|0);v.plane_too_dense=PerPlane::from_fn(|_|false);v.plane_decimated=PerPlane::from_fn(|_|false)}});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>{name.clone()}</label>
+                        <ObjectCardMenu name=name.clone() table_status=table_status view_status=view_status/>
                     </div>
                     <div class="card-content" class:hidden=!layer.expanded>
-                    <div class="row"><label>"Color "<input type="color" prop:value=color_hex(layer.color) on:input=move|ev|if let Some(value)=parse_color_hex(&event_target_value(&ev)){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==color_name){v.color=value});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/></label><label><input type="checkbox" prop:checked=layer.hollow on:change=move|ev|{let value=event_target_checked(&ev);session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==hollow_name){v.hollow=value})}/>" Rings"</label></div>
+                    <div class="row"><label>"Color "<input type="color" prop:value=color_hex(layer.color) on:input=move|ev|if let Some(value)=parse_color_hex(&event_target_value(&ev)){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==color_name){v.color=value});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/></label></div>
                     <label class="compact-control">"Size"<input type="range" min="2" max="40" step="1" prop:value=layer.size.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==size_name){v.size=value});session.request_volume();}/></label>
                     <label class="compact-control">"Opacity"<input type="range" min="0" max="1" step="0.05" prop:value=layer.opacity.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==opacity_name){v.opacity=value})}/></label>
                     <label class="compact-control">"Show"<select on:change=move|ev|{let mode=match event_target_value(&ev).as_str(){"toggled"=>ObjectDisplayMode::Toggled,"gated"=>ObjectDisplayMode::Gated,_=>ObjectDisplayMode::All};session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==mode_name){v.display_mode=mode});session.feature_generation.update(|v|*v=v.wrapping_add(1));}><option value="all" prop:selected=layer.display_mode==ObjectDisplayMode::All>"all"</option><option value="toggled" prop:selected=layer.display_mode==ObjectDisplayMode::Toggled>"toggled"</option><option value="gated" disabled=move||session.gate_editor.get().as_ref().is_none_or(|editor|editor.object_name!=gate_mode_name||editor.gate.all.is_empty()) prop:selected=layer.display_mode==ObjectDisplayMode::Gated>"gated"</option></select></label>
                     {layer.review.as_ref().map(|review|view!{<div class="feature-inspection">{format!("{} total · {} toggled{} · {} deleted",review.total,review.toggled,gated_count.map(|count|format!(" · {count} gated")).unwrap_or_default(),review.deleted)}</div>})}
                     {layer.review.as_ref().filter(|review|review.can_undo).map(|_|view!{<button class="plain-button" on:click=move|_|session.mutate_object_review(undo_name.clone(),Vec::new(),ReviewOperation::Undo)>"Undo gate application"</button>})}
-                    <button class="plain-button" disabled=layer.summary.identity_column.is_none()||!layer.summary.columns.iter().any(|column|column.numeric) on:click=move|_|session.open_gate_editor(gate_name.clone())>"Open gate editor"</button>
-                    <details><summary>"Export population"</summary><div class="row wrap">
-                        <button class="plain-button" on:click=move|_|session.export_objects(export_all.clone(),ExportPopulation::All)>"All"</button>
-                        <button class="plain-button" on:click=move|_|session.export_objects(export_toggled.clone(),ExportPopulation::Toggled)>"Toggled"</button>
-                        <button class="plain-button" on:click=move|_|session.export_objects(export_gated.clone(),ExportPopulation::Gated)>"Gated"</button>
-                        <button class="plain-button" on:click=move|_|session.export_objects(export_deleted.clone(),ExportPopulation::Deleted)>"Deleted"</button>
-                    </div></details>
                     {layer.review.as_ref().filter(|review|!review.recently_deleted.is_empty()).map(|review|view!{<details><summary>{format!("Recently deleted ({})",review.recently_deleted.len())}</summary><div class="recently-deleted">{review.recently_deleted.iter().copied().map(|id|{let name=restore_name.clone();view!{<button class="plain-button" on:click=move|_|session.mutate_object_review(name.clone(),vec![id],ReviewOperation::Restore)>{format!("Restore {id}")}</button>}}).collect_view()}</div></details>})}
                     {layer.summary.has_z.then(||view!{<label class="compact-control">"Z slab"<input type="range" min="0" max="64" step="1" prop:value=layer.slab.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==slab_name){v.slab=value});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/></label>})}
                     {let categorical_name=name.clone();view!{<label title="Colour each value of the column by its own hashed colour (as label ids are) instead of on a ramp"><input type="checkbox" prop:checked=layer.categorical on:change=move|ev|{let value=event_target_checked(&ev);session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==categorical_name){v.categorical=value});session.feature_generation.update(|v|*v=v.wrapping_add(1));session.request_volume();}/>" Categorical colours"</label>}}
                     <label class="compact-control">"Color by"<select on:change=move|ev|{let value:Option<usize>=event_target_value(&ev).parse().ok();session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==color_by_name){v.color_by=value;let tracked=session.tracking.get_untracked();v.categorical=value.and_then(|i|v.summary.columns.get(i)).is_some_and(|column|is_identity_column(&column.name,&v.summary,&tracked))});session.feature_generation.update(|v|*v=v.wrapping_add(1));}><option value="">"fixed"</option>{layer.summary.columns.iter().enumerate().filter(|(_,v)|v.numeric).map(|(i,v)|view!{<option value=i.to_string() prop:selected=layer.color_by==Some(i)>{v.name.clone()}</option>}).collect_view()}</select></label>
                     <label class="compact-control" title="3D marker size: a numeric voxel-count column draws each object as a sphere of that volume">"3D size by"<select on:change=move|ev|{let value=event_target_value(&ev).parse().ok();session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==size_by_name){v.size_by=value});session.feature_generation.update(|v|*v=v.wrapping_add(1));}><option value="">"fixed (Size)"</option>{layer.summary.columns.iter().enumerate().filter(|(_,v)|v.numeric).map(|(i,v)|view!{<option value=i.to_string() prop:selected=layer.size_by==Some(i)>{v.name.clone()}</option>}).collect_view()}</select></label>
-                    {layer.summary.columns.iter().enumerate().filter_map(|(column,meta)|meta.range.map(|range|{let filter=layer.filters[column].unwrap_or(range);let low_name=name.clone();let high_name=name.clone();view!{<div class="measurement-filter"><span>{meta.name.clone()}</span><input type="number" step="any" prop:value=filter[0].to_string() on:change=move|ev|{if let Ok(value)=event_target_value(&ev).parse::<f64>(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==low_name){let mut f=v.filters[column].unwrap_or(range);f[0]=value.min(f[1]);v.filters[column]=Some(f)});session.feature_generation.update(|v|*v=v.wrapping_add(1));}}/><span>"–"</span><input type="number" step="any" prop:value=filter[1].to_string() on:change=move|ev|{if let Ok(value)=event_target_value(&ev).parse::<f64>(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==high_name){let mut f=v.filters[column].unwrap_or(range);f[1]=value.max(f[0]);v.filters[column]=Some(f)});session.feature_generation.update(|v|*v=v.wrapping_add(1));}}/></div>}})).collect_view()}
-                    <div class="feature-inspection" class:error=layer.too_dense>{if layer.too_dense{format!("{} detections in view · zoom in to show them (limit 100,000)",layer.total_in_view)}else if layer.visible&&layer.decimated{format!("{drawn} drawn · showing a {} sample of {} in view · zoom in for all",layer.points.len(),layer.total_in_view)}else if layer.visible&&drawn!=layer.points.len(){format!("{drawn} drawn · {} loaded",layer.points.len())}else if layer.visible{format!("{drawn} detections in view")}else{"Hidden".into()}}</div>
-                    {(layer.visible&&layer.side_decimated.iter().any(|v|*v)).then(||view!{<div class="feature-inspection">{format!("XZ/YZ: sampled {} of {} / {} of {} in slab",layer.side_points[0].len(),layer.side_totals[0],layer.side_points[1].len(),layer.side_totals[1])}</div>})}
+                    <details class="object-filter-menu"><summary>"Measurement filters"</summary><div>
+                    {layer.summary.columns.iter().enumerate().filter(|(_,meta)|!is_identity_column(&meta.name,&layer.summary,&tracking)).filter_map(|(column,meta)|meta.range.map(|range|{let filter=layer.filters[column].unwrap_or(range);let low_name=name.clone();let high_name=name.clone();view!{<div class="measurement-filter"><span>{meta.name.clone()}</span><input type="number" step="any" prop:value=filter[0].to_string() on:change=move|ev|{if let Ok(value)=event_target_value(&ev).parse::<f64>(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==low_name){let mut f=v.filters[column].unwrap_or(range);f[0]=value.min(f[1]);v.filters[column]=Some(f)});session.feature_generation.update(|v|*v=v.wrapping_add(1));}}/><span>"–"</span><input type="number" step="any" prop:value=filter[1].to_string() on:change=move|ev|{if let Ok(value)=event_target_value(&ev).parse::<f64>(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==high_name){let mut f=v.filters[column].unwrap_or(range);f[1]=value.max(f[0]);v.filters[column]=Some(f)});session.feature_generation.update(|v|*v=v.wrapping_add(1));}}/></div>}})).collect_view()}
+                    </div></details>
+                    {(layer.visible&&layer.plane_decimated.iter().any(|(_,value)|*value)).then(||view!{<div class="feature-inspection">{format!("XZ/YZ: sampled {} of {} / {} of {} in slab",layer.plane_points.xz.len(),layer.plane_totals.xz,layer.plane_points.yz.len(),layer.plane_totals.yz)}</div>})}
                     {layer.selected.as_ref().and_then(|selected|selected.get("id").and_then(|id|id.as_u64()).map(|id|(id,selected.get("toggled").and_then(|v|v.as_bool()).unwrap_or(true)))).map(|(id,toggled)|{let toggle_name=name.clone();let delete_object_name=name.clone();view!{<div class="row"><button class="plain-button" on:click=move|_|session.mutate_object_review(toggle_name.clone(),vec![id],if toggled{ReviewOperation::Exclude}else{ReviewOperation::Include})>{if toggled{"Exclude"}else{"Include"}}</button><button class="plain-button" on:click=move|_|session.mutate_object_review(delete_object_name.clone(),vec![id],ReviewOperation::Delete)>"Delete object"</button></div>}})}
-                    {layer.selected.as_ref().map(|selected|view!{<pre class="object-inspection">{serde_json::to_string_pretty(selected).unwrap_or_default()}</pre>})}
+                    {layer.selected.clone().map(|selected|view!{<ObjectInspectionTable value=selected/>})}
                     </div>
                 </div>
             }}).collect_view()}
@@ -12114,10 +13060,15 @@ fn BuildPyramidAction(dataset: String) -> impl IntoView {
 fn LayerCard(layer: LayerChannelSummary, dataset: Option<String>) -> impl IntoView {
     let session = expect_context::<Session>();
     let layer_id = layer.layer_id;
+    let display_name = if layer.name == "OME-Zarr level 0" {
+        "OME-Zarr image".to_owned()
+    } else {
+        layer.name.clone()
+    };
     let count = layer.channels.len();
     let storage = layer.storage.clone();
     let storage_info = storage.clone();
-    let expanded = RwSignal::new(false);
+    let expanded = RwSignal::new(true);
     view! {
         <div class="feature-card image-layer-card">
             <div class="card-header">
@@ -12126,10 +13077,10 @@ fn LayerCard(layer: LayerChannelSummary, dataset: Option<String>) -> impl IntoVi
                     on:click=move |_| expanded.update(|value| *value = !*value)>
                     {move || if expanded.get() { "▼" } else { "▶" }}
                 </button>
-                <label class="card-title" title=format!("{} — untick to hide the image and show overlays alone", layer.name)>
+                <label class="card-title" title=format!("{} — untick to hide the image and show overlays alone", display_name)>
                     <input type="checkbox" prop:checked=layer.visible
                         on:change=move |ev| session.set_layer_visible(layer_id, event_target_checked(&ev))/>
-                    {layer.name.clone()}
+                    {display_name.clone()}
                 </label>
                 {(!layer.visible).then(|| view! { <span class="layer-meta">"hidden"</span> })}
                 <details class="card-menu layer-info-menu">

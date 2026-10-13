@@ -10,7 +10,7 @@ use crate::qupath::{Annotation, Geometry, ObjectType, Plane};
 use anyhow::{bail, Context, Result};
 use serde_json::{Map, Value};
 
-use super::{DENSE_REGION, STROKE_WIDTH, T_EXTENT, Z_EXTENT};
+use super::{DENSE_REGION, ORTHOGONAL_PLANE, STROKE_WIDTH, T_EXTENT, Z_EXTENT};
 
 /// Parse a `FeatureCollection` — or a bare feature, or an array of them.
 ///
@@ -126,6 +126,11 @@ fn read_geometry(value: &Value) -> Result<Annotation> {
 }
 
 fn read_properties(properties: &Map<String, Value>, into: &mut Annotation) {
+    into.orthogonal_plane = properties
+        .get(ORTHOGONAL_PLANE)
+        .and_then(Value::as_str)
+        .and_then(newvolim_protocol::OrthogonalPlane::from_route_token)
+        .unwrap_or_default();
     if let Some(kind) = properties.get("objectType").and_then(Value::as_str) {
         into.object_type = ObjectType::parse(kind);
     }

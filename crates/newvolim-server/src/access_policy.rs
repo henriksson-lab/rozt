@@ -88,6 +88,13 @@ pub const OPERATIONS: &[Operation] = &[
     op("GET", "/v1/datasets", "datasets.list", Read),
     op("POST", "/v1/datasets/rescan", "datasets.rescan", Write),
     op("GET", "/v1/plates", "plates.list", Read),
+    op("GET", "/v1/plates/{id}", "plates.detail", Read),
+    op(
+        "GET",
+        "/v1/datasets/{dataset}/thumbnail",
+        "datasets.thumbnail",
+        Read,
+    ),
     // Jobs.
     op("GET", "/v1/job-definitions", "jobs.definitions", Read),
     op("GET", "/v1/job-output-roots", "jobs.output_roots", Read),
@@ -110,6 +117,12 @@ pub const OPERATIONS: &[Operation] = &[
         "GET",
         "/v1/jobs/{id}/preview/tiles/xy/{level}/{tile_x}/{tile_y}",
         "jobs.preview_tile",
+        Read,
+    ),
+    op(
+        "GET",
+        "/v1/jobs/{id}/preview/tiles/{plane}/{level}/{cut}/{tile_u}/{tile_v}",
+        "jobs.preview_plane_tile",
         Read,
     ),
     op(
@@ -140,6 +153,12 @@ pub const OPERATIONS: &[Operation] = &[
     ),
     op(
         "GET",
+        "/v1/datasets/{dataset}/tiles/{plane}/{level}/{cut}/{tile_u}/{tile_v}",
+        "dataset.plane_tile",
+        Read,
+    ),
+    op(
+        "GET",
         "/v1/datasets/{dataset}/features",
         "dataset.features",
         Read,
@@ -158,8 +177,8 @@ pub const OPERATIONS: &[Operation] = &[
     ),
     op(
         "GET",
-        "/v1/datasets/{dataset}/profile/xy",
-        "dataset.profile",
+        "/v1/datasets/{dataset}/profile/{plane}",
+        "dataset.plane_profile",
         Read,
     ),
     // Interactive SAM segmentation: changes label data, so never read-only.
@@ -276,6 +295,12 @@ pub const OPERATIONS: &[Operation] = &[
         "GET",
         "/v1/datasets/{dataset}/labels/{label}/tiles/xy/{level}/{tile_x}/{tile_y}",
         "labels.tile",
+        Read,
+    ),
+    op(
+        "GET",
+        "/v1/datasets/{dataset}/labels/{label}/tiles/{plane}/{level}/{cut}/{tile_u}/{tile_v}",
+        "labels.plane_tile",
         Read,
     ),
     op(

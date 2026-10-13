@@ -329,6 +329,11 @@ fn protocol_descriptor(model: &ModelBundleManifest) -> Result<SegmentationModelR
         tasks,
         prompts,
         dimensionality,
+        interactive_planes: vec![
+            newvolim_protocol::OrthogonalPlane::Xy,
+            newvolim_protocol::OrthogonalPlane::Xz,
+            newvolim_protocol::OrthogonalPlane::Yz,
+        ],
         training_scopes,
         label_schema,
         pretrained: model.pretrained,

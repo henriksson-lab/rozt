@@ -10,8 +10,8 @@ remain internal implementation identifiers.
 
 ## Features
 
-- Progressive tiled 2D navigation with multiscale pyramid selection and caching
-- Linked XY, XZ, and YZ slices plus interactive 3D volume rendering
+- Progressive tiled XY, XZ, and YZ navigation with per-plane multiscale selection and caching
+- Linked, equally editable orthogonal slices plus interactive 3D volume rendering
 - Server rendering and client-side WebGPU rendering
 - Named channels with OME colors, contrast ranges, and opacity controls
 - Automatic coarsest-pyramid contrast estimation when display windows are absent
@@ -21,7 +21,8 @@ remain internal implementation identifiers.
 - UInt8/16/32, Float32/64, signed integer, UInt64, and boolean scalar images
 - Timepoint navigation for OME-Zarr time series
 - Calibrated scale bars from NGFF voxel spacing and spatial units
-- Editable point, rectangle, ellipse, polygon, freehand, and line annotations
+- Editable point, rectangle, ellipse, polygon, freehand, and line annotations in every orthogonal
+  plane, with read-only cross-sections in the other planes
 - Exact integer label overlays with hashed or NGFF colors, outlines, isolation, and ID inspection
 - Spatially indexed object and measurement overlays with dense-view protection, column coloring,
   numeric filters, and row inspection

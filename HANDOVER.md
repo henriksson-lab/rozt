@@ -4,6 +4,54 @@ The viewer's public name is **ROZT — Rusty OmeZarr Tiles**. The GUI, browser
 title and root README use this name; `newvolim-*` crate and protocol identifiers
 remain internal names and have deliberately not been renamed.
 
+## 2026-10-13 — plate tracking is stored in-place
+
+The Aftab plate's 12 tracking results now live below their field image groups as
+`labels/`, `tables/`, and `tracking/`; the old `.tracking` sidecar and the duplicate
+A1-only `.lineage-A1` run were removed after validating every result. The Blockflow
+plate tracking command no longer exposes a separate output directory and writes into
+the input plate by default. Its separate-output path remains internal to regression tests.
+
+Plate details expose a field's `tracking` results whether they are embedded or from a
+legacy test overlay. The plate grid's Detections and Tracks displays and the well
+inspector use these results. A live A9 check reported 20,108 detections and 3,867
+tracks; the live plate response reported embedded tracking for all 12 populated wells.
+The release UI and server build successfully. ROZT is running on `0.0.0.0:9876` with
+the Teresa root and the native SAM2.1 Hiera Tiny checkpoint.
+
+## 2026-10-12 (later) — trail span: whole tracks and whole movie
+
+The ribbon's Trails group has a **span** selector, so a full track no longer
+needs typed back/ahead numbers:
+
+- **recent**: back/ahead around the current timepoint, as before;
+- **whole tracks**: the full path of every cell in view now;
+- **all tracks, whole movie**: every track with a detection in view at any
+  timepoint, drawn in full.
+
+Back and ahead are shown only when the span is recent, and the span only when
+"selected only" is off; otherwise they would have no effect. `TrailSettings::window()`
+is now the single source of the window for 2D requests, 3D requests and the 2D
+fade. Previously selected-only trails were requested over the whole series but
+faded as if the window were back/ahead.
+
+Whole-movie mode sends `anyTime=true` on the trails route (and `anyTime` in
+`TrailOverlay` for 3D). The server then picks tracks from rows in view at any
+time in the window, not only at `t`, with a cap of 10 000 tracks instead of
+2 000.
+
+On the A1 lineage run, the counts are:
+
+- whole movie: 2299 tracks, every track in the result, at any timepoint;
+- recent and whole tracks: 1600 at t 0 and 1701 at t 9.
+
+**Evidence:**
+- The lineage test asserts that the any-time window includes track 1.
+- Server bin: 69 pass, the same 11 fixture failures. UI: 18/18. Protocol: 10/10.
+  wasm32 check is clean.
+- Checked in Playwright: the selector works, and back/ahead and the span
+  appear only when they have an effect.
+
 ## 2026-10-12 — trails in every slice pane, gaps and lineage events
 
 **Side panes.** Trails are drawn in the XZ and YZ panes as well as XY. Each pane
@@ -1317,3 +1365,17 @@ evidence.
 - `crates/newvolim-desktop/src/main.rs`
 - `crates/newvolim-wgpu-frame/src/main.rs` (`SCENE_SHADER`) as a behavioral reference only; do
   not copy its older ad-hoc blend semantics over the Palace CPU oracle.
+## 2026-10-12 — orthogonal view parity
+
+`ORTHOGONAL_VIEW_PARITY_PLAN.md` is implemented. `OrthogonalPlane`, `PlaneFrame`, and
+`PerPlane<T>` are the shared coordinate/state contract. Progressive intensity and label tiles,
+staged job previews, object queries, profiles, annotation tools, and supported SAM prompts now use
+the same XY/XZ/YZ path. Side panes preserve anisotropic NGFF spacing. ROZT annotation schema 2
+records the owning plane; other panes show read-only geometric cross-sections, while legacy and
+QuPath files default to XY. Model revisions advertise their interactive planes and the server
+validates them.
+
+The release browser and server build successfully. The server is running on `0.0.0.0:9876` with
+`--allow-root /husky/otherdataset/teresa --dataset-dir /husky/otherdataset/teresa`, state in
+`/tmp/rozt-state`, and jobs in `/tmp/rozt-jobs`. Live XZ tile and profile requests against
+`newvol-test-cells3d-anisotropic` returned HTTP 200.

@@ -1169,19 +1169,24 @@ impl LocalSession {
             self.scene.remove_annotation(id);
         }
         let mut next_id = 0_u64;
-        let shape_z = self.voxel_shape_xyz.map(|shape| shape[2]).unwrap_or(0);
         for item in items {
-            if item.plane.z < 0 || item.plane.z as u64 >= shape_z {
+            let frame = item.orthogonal_plane.frame();
+            let cut_axis = frame.cut.index();
+            let shape_cut = self
+                .voxel_shape_xyz
+                .map(|shape| shape[cut_axis])
+                .unwrap_or(0);
+            if item.plane.z < 0 || item.plane.z as u64 >= shape_cut {
                 continue;
             }
-            let z = item.plane.z as f64 + 0.5;
-            let end_plane = (item.plane.z as u64 + item.z_extent as u64).min(shape_z - 1);
-            let end_z = end_plane as f64 + 0.5;
+            let cut = item.plane.z as f64 + 0.5;
+            let end_plane = (item.plane.z as u64 + item.z_extent as u64).min(shape_cut - 1);
+            let end_cut = end_plane as f64 + 0.5;
             for geometry in std::iter::once(&item.geometry).chain(item.nucleus.iter()) {
-                let mut display = self.qupath_scene_geometry(geometry, z)?;
-                if end_z > z {
-                    display.extend(self.qupath_scene_geometry(geometry, end_z)?);
-                    display.extend(self.qupath_span_connectors(geometry, z, end_z)?);
+                let mut display = self.qupath_scene_geometry(geometry, frame, cut)?;
+                if end_cut > cut {
+                    display.extend(self.qupath_scene_geometry(geometry, frame, end_cut)?);
+                    display.extend(self.qupath_span_connectors(geometry, frame, cut, end_cut)?);
                 }
                 for geometry in display {
                     let converted = Annotation::new(
@@ -1210,8 +1215,9 @@ impl LocalSession {
     fn qupath_span_connectors(
         &self,
         geometry: &QuPathGeometry,
-        z0: f64,
-        z1: f64,
+        frame: newvolim_protocol::PlaneFrame,
+        cut0: f64,
+        cut1: f64,
     ) -> Result<Vec<AnnotationGeometry>, SessionError> {
         let mut points = geometry.markers();
         for path in geometry.outlines() {
@@ -1230,8 +1236,8 @@ impl LocalSession {
             .into_iter()
             .map(|point| {
                 Ok(AnnotationGeometry::Polyline(vec![
-                    self.voxel_point_physical_f64([point[0], point[1], z0])?,
-                    self.voxel_point_physical_f64([point[0], point[1], z1])?,
+                    self.voxel_point_physical_f64(frame.plane_to_xyz(point, cut0))?,
+                    self.voxel_point_physical_f64(frame.plane_to_xyz(point, cut1))?,
                 ]))
             })
             .collect()
@@ -1240,9 +1246,11 @@ impl LocalSession {
     fn qupath_scene_geometry(
         &self,
         geometry: &QuPathGeometry,
-        z: f64,
+        frame: newvolim_protocol::PlaneFrame,
+        cut: f64,
     ) -> Result<Vec<AnnotationGeometry>, SessionError> {
-        let physical = |point: [f64; 2]| self.voxel_point_physical_f64([point[0], point[1], z]);
+        let physical =
+            |point: [f64; 2]| self.voxel_point_physical_f64(frame.plane_to_xyz(point, cut));
         let line = |points: &[[f64; 2]]| {
             points
                 .iter()
@@ -1284,9 +1292,11 @@ impl LocalSession {
             }
             QuPathGeometry::MultiPolygon(polygons) => {
                 for rings in polygons {
-                    out.extend(
-                        self.qupath_scene_geometry(&QuPathGeometry::Polygon(rings.clone()), z)?,
-                    );
+                    out.extend(self.qupath_scene_geometry(
+                        &QuPathGeometry::Polygon(rings.clone()),
+                        frame,
+                        cut,
+                    )?);
                 }
             }
         }
@@ -1584,6 +1594,16 @@ impl LocalSession {
         &self,
         layer_id: LayerId,
     ) -> Result<Option<String>, SessionError> {
+        self.portable_layer_plane_unit(layer_id, 0, 1)
+    }
+
+    /// Shared physical unit of two spatial axes, when both declare the same unit.
+    pub fn portable_layer_plane_unit(
+        &self,
+        layer_id: LayerId,
+        horizontal_axis: usize,
+        vertical_axis: usize,
+    ) -> Result<Option<String>, SessionError> {
         let (_, metadata) = self.layer_dataset(layer_id)?;
         let multiscale = metadata.multiscales.first().ok_or_else(|| {
             SessionError::LayerSource("dataset has no multiscale metadata".into())
@@ -1595,7 +1615,14 @@ impl LocalSession {
                 .find(|axis| axis.name.eq_ignore_ascii_case(name))
                 .and_then(|axis| axis.unit.as_deref())
         };
-        Ok(match (unit("x"), unit("y")) {
+        let names = ["x", "y", "z"];
+        let Some(horizontal) = names.get(horizontal_axis) else {
+            return Ok(None);
+        };
+        let Some(vertical) = names.get(vertical_axis) else {
+            return Ok(None);
+        };
+        Ok(match (unit(horizontal), unit(vertical)) {
             (Some(x), Some(y)) if x.eq_ignore_ascii_case(y) => Some(x.to_owned()),
             _ => None,
         })

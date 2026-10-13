@@ -22,6 +22,7 @@
 //! poor way to say it. That is a deviation, and the group attributes record it
 //! so a reader is told rather than left to infer.
 
+use newvolim_protocol::OrthogonalPlane;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -34,6 +35,10 @@ pub type Point = [f64; 2];
 
 /// One closed ring of a polygon.
 pub type Ring = Vec<Point>;
+
+fn is_xy_plane(plane: &OrthogonalPlane) -> bool {
+    *plane == OrthogonalPlane::Xy
+}
 
 /// Stable class colour from the source viewer. Class order never changes its colour.
 pub fn class_color(class: &str) -> [u8; 3] {
@@ -462,6 +467,9 @@ pub struct Annotation {
     #[serde(default)]
     pub id: u64,
     pub geometry: Geometry,
+    /// ROZT's owning orthogonal plane. QuPath omits this extension and therefore decodes as XY.
+    #[serde(default, skip_serializing_if = "is_xy_plane")]
+    pub orthogonal_plane: OrthogonalPlane,
     #[serde(default)]
     pub plane: Plane,
     /// How many *further* z planes this covers beyond `plane.z`. Zero is one
@@ -549,6 +557,7 @@ impl Default for Annotation {
         Annotation {
             id: 0,
             geometry: Geometry::Point([0.0, 0.0]),
+            orthogonal_plane: OrthogonalPlane::Xy,
             plane: Plane::default(),
             z_extent: 0,
             t_extent: 0,
@@ -615,6 +624,149 @@ impl Annotation {
         z >= z0 && z <= z1 && t >= self.plane.t && t <= self.plane.t + self.t_extent as i32
     }
 
+    /// Whether this annotation belongs to the requested orthogonal slice. The stored `plane.z`
+    /// is the owning plane's cut coordinate; its historical name is retained for QuPath files.
+    pub fn at_orthogonal_plane(&self, plane: OrthogonalPlane, cut: i32, t: i32) -> bool {
+        self.orthogonal_plane == plane && self.at_plane(cut, t)
+    }
+
+    /// Geometry to display in an orthogonal slice. The owning plane receives the original shape;
+    /// another plane receives its geometric cross-section. Cross-sections are read-only because
+    /// dragging their projected vertices would be ambiguous.
+    pub fn geometry_in_orthogonal_plane(
+        &self,
+        target: OrthogonalPlane,
+        cut: f64,
+        t: i32,
+        slab: f64,
+    ) -> Option<Geometry> {
+        if t < self.plane.t || t > self.plane.t + self.t_extent as i32 {
+            return None;
+        }
+        if target == self.orthogonal_plane {
+            return self
+                .at_plane(cut.round() as i32, t)
+                .then(|| self.geometry.clone());
+        }
+
+        let source = self.orthogonal_plane.frame();
+        let target_frame = target.frame();
+        let (source_h, source_v, _source_cut) = source.axis_indices();
+        let target_cut_axis = target_frame.axis_indices().2;
+        let sliced_axis = if target_cut_axis == source_h {
+            0
+        } else if target_cut_axis == source_v {
+            1
+        } else {
+            return None;
+        };
+        let common_axis = 1 - sliced_axis;
+        let depth = [
+            self.plane.z as f64,
+            self.plane.z as f64 + self.z_extent as f64,
+        ];
+        let project = |common: f64, source_depth: f64| {
+            let mut uv = [0.0; 2];
+            uv[sliced_axis] = cut;
+            uv[common_axis] = common;
+            target_frame
+                .xyz_to_plane(source.plane_to_xyz(uv, source_depth))
+                .0
+        };
+        let intervals_to_geometry = |intervals: Vec<[f64; 2]>| {
+            let mut polygons = Vec::new();
+            let mut lines = Vec::new();
+            for [a, b] in intervals {
+                let corners = [
+                    project(a, depth[0]),
+                    project(b, depth[0]),
+                    project(b, depth[1]),
+                    project(a, depth[1]),
+                    project(a, depth[0]),
+                ];
+                if (depth[1] - depth[0]).abs() <= f64::EPSILON {
+                    lines.push(vec![corners[0], corners[1]]);
+                } else {
+                    polygons.push(vec![corners.to_vec()]);
+                }
+            }
+            if !polygons.is_empty() {
+                Some(if polygons.len() == 1 {
+                    Geometry::Polygon(polygons.remove(0))
+                } else {
+                    Geometry::MultiPolygon(polygons)
+                })
+            } else if !lines.is_empty() {
+                Some(if lines.len() == 1 {
+                    Geometry::LineString(lines.remove(0))
+                } else {
+                    Geometry::MultiLineString(lines)
+                })
+            } else {
+                None
+            }
+        };
+
+        if self.is_ellipse {
+            let [lo_u, lo_v, hi_u, hi_v] = self.geometry.bounds()?;
+            let center = [(lo_u + hi_u) * 0.5, (lo_v + hi_v) * 0.5];
+            let radius = [(hi_u - lo_u) * 0.5, (hi_v - lo_v) * 0.5];
+            let sliced_radius = radius[sliced_axis];
+            if sliced_radius <= 0.0 {
+                return None;
+            }
+            let normalized = (cut - center[sliced_axis]) / sliced_radius;
+            if normalized.abs() > 1.0 {
+                return None;
+            }
+            let half = radius[common_axis] * (1.0 - normalized * normalized).sqrt();
+            return intervals_to_geometry(vec![[
+                center[common_axis] - half,
+                center[common_axis] + half,
+            ]]);
+        }
+
+        match &self.geometry {
+            Geometry::Point(point) => ((point[sliced_axis] - cut).abs() <= slab)
+                .then(|| Geometry::Point(project(point[common_axis], depth[0]))),
+            Geometry::MultiPoint(points) => {
+                let points = points
+                    .iter()
+                    .filter(|point| (point[sliced_axis] - cut).abs() <= slab)
+                    .map(|point| project(point[common_axis], depth[0]))
+                    .collect::<Vec<_>>();
+                (!points.is_empty()).then_some(Geometry::MultiPoint(points))
+            }
+            Geometry::LineString(points) => {
+                projected_line_cross_section(points, sliced_axis, cut, depth, &project)
+            }
+            Geometry::MultiLineString(lines) => {
+                let lines = lines
+                    .iter()
+                    .filter_map(|line| {
+                        projected_line_cross_section(line, sliced_axis, cut, depth, &project)
+                    })
+                    .flat_map(|geometry| match geometry {
+                        Geometry::Point(point) => vec![vec![point]],
+                        Geometry::LineString(line) => vec![line],
+                        Geometry::MultiLineString(lines) => lines,
+                        _ => Vec::new(),
+                    })
+                    .collect::<Vec<_>>();
+                (!lines.is_empty()).then_some(Geometry::MultiLineString(lines))
+            }
+            Geometry::Polygon(rings) => {
+                intervals_to_geometry(polygon_cross_sections(rings, sliced_axis, cut))
+            }
+            Geometry::MultiPolygon(polygons) => intervals_to_geometry(
+                polygons
+                    .iter()
+                    .flat_map(|rings| polygon_cross_sections(rings, sliced_axis, cut))
+                    .collect(),
+            ),
+        }
+    }
+
     /// Is `(x, y)` inside, allowing `pad` world pixels of slack?
     pub fn contains(&self, x: f64, y: f64, pad: f64) -> bool {
         self.geometry.contains(x, y, pad)
@@ -636,6 +788,66 @@ impl Annotation {
             _ => &self.label,
         }
     }
+}
+
+fn segment_crossing(a: Point, b: Point, axis: usize, cut: f64) -> Option<f64> {
+    let da = a[axis] - cut;
+    let db = b[axis] - cut;
+    if (da <= 0.0 && db > 0.0) || (db <= 0.0 && da > 0.0) {
+        let ratio = (cut - a[axis]) / (b[axis] - a[axis]);
+        Some(a[1 - axis] + ratio * (b[1 - axis] - a[1 - axis]))
+    } else {
+        None
+    }
+}
+
+fn cross_section_points(points: &[Point], axis: usize, cut: f64) -> Vec<f64> {
+    points
+        .windows(2)
+        .filter_map(|segment| segment_crossing(segment[0], segment[1], axis, cut))
+        .collect()
+}
+
+fn projected_line_cross_section(
+    points: &[Point],
+    axis: usize,
+    cut: f64,
+    depth: [f64; 2],
+    project: &impl Fn(f64, f64) -> Point,
+) -> Option<Geometry> {
+    let mut lines = cross_section_points(points, axis, cut)
+        .into_iter()
+        .map(|common| vec![project(common, depth[0]), project(common, depth[1])])
+        .collect::<Vec<_>>();
+    if lines.is_empty() {
+        None
+    } else if lines.len() == 1 && depth[0] == depth[1] {
+        Some(Geometry::Point(lines[0][0]))
+    } else if lines.len() == 1 {
+        Some(Geometry::LineString(lines.remove(0)))
+    } else {
+        Some(Geometry::MultiLineString(lines))
+    }
+}
+
+fn polygon_cross_sections(rings: &[Ring], axis: usize, cut: f64) -> Vec<[f64; 2]> {
+    let mut crossings = rings
+        .iter()
+        .flat_map(|ring| {
+            let mut closed = ring.clone();
+            if closed.first() != closed.last() {
+                if let Some(first) = closed.first().copied() {
+                    closed.push(first);
+                }
+            }
+            cross_section_points(&closed, axis, cut)
+        })
+        .collect::<Vec<_>>();
+    crossings.sort_by(f64::total_cmp);
+    crossings
+        .chunks_exact(2)
+        .map(|pair| [pair[0], pair[1]])
+        .collect()
 }
 
 /// The annotation under a click: the smallest one that contains the point.
@@ -756,6 +968,37 @@ pub fn in_tree_order(annotations: &[Annotation]) -> Vec<(&Annotation, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn planar_annotations_have_axis_correct_cross_sections() {
+        let annotation = Annotation {
+            geometry: Geometry::rect(2.0, 3.0, 8.0, 11.0),
+            orthogonal_plane: OrthogonalPlane::Xy,
+            plane: Plane::at(2, 0),
+            z_extent: 3,
+            ..Annotation::default()
+        };
+        assert_eq!(
+            annotation.geometry_in_orthogonal_plane(OrthogonalPlane::Xz, 5.0, 0, 0.5),
+            Some(Geometry::Polygon(vec![vec![
+                [2.0, 2.0],
+                [8.0, 2.0],
+                [8.0, 5.0],
+                [2.0, 5.0],
+                [2.0, 2.0],
+            ]]))
+        );
+        assert_eq!(
+            annotation.geometry_in_orthogonal_plane(OrthogonalPlane::Yz, 4.0, 0, 0.5),
+            Some(Geometry::Polygon(vec![vec![
+                [3.0, 2.0],
+                [11.0, 2.0],
+                [11.0, 5.0],
+                [3.0, 5.0],
+                [3.0, 2.0],
+            ]]))
+        );
+    }
 
     #[test]
     fn class_colours_are_stable_by_name() {

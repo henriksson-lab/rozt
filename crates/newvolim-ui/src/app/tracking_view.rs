@@ -11,7 +11,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use wasm_bindgen::JsCast;
 
-use super::{download_bytes, get_json, ObjectDisplayMode, PanePreset, Session};
+use super::{download_bytes, get_json, ObjectDisplayMode, PanePreset, Plane, Session};
 use crate::api::*;
 use newvolim_protocol::TrailOverlay;
 
@@ -34,6 +34,41 @@ pub struct TrackSelection {
     pub scope: TrackScope,
 }
 
+/// How much of each track a trail covers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TrailSpan {
+    /// `back` and `ahead` timepoints around the current one, for the tracks present now.
+    #[default]
+    Recent,
+    /// The whole of every track present now.
+    WholeTracks,
+    /// The whole of every track that is in view at any time.
+    WholeMovie,
+}
+
+impl TrailSpan {
+    pub const ALL: [TrailSpan; 3] = [Self::Recent, Self::WholeTracks, Self::WholeMovie];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Recent => "recent",
+            Self::WholeTracks => "tracks",
+            Self::WholeMovie => "movie",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Recent => "recent",
+            Self::WholeTracks => "whole tracks",
+            Self::WholeMovie => "all tracks, whole movie",
+        }
+    }
+}
+
+/// Larger than any series: the server clamps it to what exists.
+const WHOLE_SERIES: u32 = 100_000;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TrailSettings {
     /// Trails in the XY slice.
@@ -47,6 +82,32 @@ pub struct TrailSettings {
     pub drift: bool,
     /// Draw only the selected track (and its scope), over the whole movie.
     pub selected_only: bool,
+    pub span: TrailSpan,
+}
+
+impl TrailSettings {
+    /// Timepoints behind and ahead of the current one that trails cover.
+    pub fn window(&self) -> (u32, u32) {
+        if self.selected_only || self.span != TrailSpan::Recent {
+            (WHOLE_SERIES, WHOLE_SERIES)
+        } else {
+            (self.back, self.forward)
+        }
+    }
+
+    /// Tracks in view at any time, not only those present at the current timepoint.
+    pub fn any_time(&self) -> bool {
+        !self.selected_only && self.span == TrailSpan::WholeMovie
+    }
+
+    /// Most tracks one request draws.
+    pub fn max_tracks(&self) -> u32 {
+        if self.any_time() {
+            10_000
+        } else {
+            2_000
+        }
+    }
 }
 
 impl Default for TrailSettings {
@@ -58,6 +119,7 @@ impl Default for TrailSettings {
             forward: 0,
             drift: true,
             selected_only: false,
+            span: TrailSpan::Recent,
         }
     }
 }
@@ -103,15 +165,6 @@ impl Session {
             .get_untracked()
             .into_iter()
             .find(|set| set.detections == objects)
-    }
-
-    pub(super) fn load_plates(self) {
-        let url = plates_url(&self.origin.get_untracked());
-        spawn_local(async move {
-            if let Ok(plates) = get_json::<Vec<PlateSummary>>(&url).await {
-                self.plates.set(plates);
-            }
-        });
     }
 
     /// A clicked label pixel: a detections label resolves to its track, a track label is one.
@@ -368,19 +421,19 @@ impl Session {
         if self.trail_settings.get_untracked().in_3d {
             self.request_volume();
         }
-        if let Some(bounds) = self.last_object_bounds.get_value() {
-            self.load_trails(0, bounds);
-        } else if !self.trail_settings.get_untracked().enabled {
-            self.trails.set(Default::default());
-        }
-        for (index, bounds) in self
-            .last_side_object_bounds
+        if self
+            .last_plane_object_bounds
             .get_value()
-            .into_iter()
-            .enumerate()
+            .iter()
+            .all(|(_, bounds)| bounds.is_none())
+            && !self.trail_settings.get_untracked().enabled
         {
-            if let Some(bounds) = bounds {
-                self.load_trails(index + 1, bounds);
+            self.trails
+                .set(PerPlane::from_fn(|_| PaneTrails::default()));
+        }
+        for (plane, bounds) in self.last_plane_object_bounds.get_value().iter() {
+            if let Some(bounds) = *bounds {
+                self.load_trails(plane, bounds);
             }
         }
     }
@@ -407,35 +460,32 @@ impl Session {
         } else {
             None
         };
-        let (back, forward) = if settings.selected_only {
-            (100_000, 100_000)
-        } else {
-            (settings.back, settings.forward)
-        };
+        let (back, forward) = settings.window();
         Some(TrailOverlay {
             back,
             forward,
             drift: settings.drift && set.has_drift,
             width_pixels: 2.0 * pixel_ratio,
-            max_tracks: 2_000,
+            max_tracks: settings.max_tracks(),
             only,
+            any_time: settings.any_time(),
         })
     }
 
-    /// Trails of every tracking result for slice pane `pane`'s viewport `bounds` (XYZ voxel
+    /// Trails of every tracking result for `plane`'s viewport `bounds` (XYZ voxel
     /// ranges, the cut axis a slab around the slice) at the current timepoint.
-    pub(super) fn load_trails(self, pane: usize, bounds: [f64; 6]) {
+    pub(super) fn load_trails(self, plane: Plane, bounds: [f64; 6]) {
         let settings = self.trail_settings.get_untracked();
-        let generation = self.trail_generation.get_value()[pane].wrapping_add(1);
+        let generation = self.trail_generation.get_value().get(plane).wrapping_add(1);
         self.trail_generation
-            .update_value(|stored| stored[pane] = generation);
+            .update_value(|stored| *stored.get_mut(plane) = generation);
         let sets = self.tracking.get_untracked();
         let Some(dataset) = self.dataset.get_untracked() else {
             return;
         };
         if !settings.enabled || sets.is_empty() {
             self.trails
-                .update(|trails| trails[pane] = PaneTrails::default());
+                .update(|trails| *trails.get_mut(plane) = PaneTrails::default());
             return;
         }
         let origin = self.origin.get_untracked();
@@ -451,11 +501,7 @@ impl Session {
                         .is_some_and(|s| s.objects == set.detections)
             })
             .map(|set| {
-                let (back, forward) = if settings.selected_only {
-                    (100_000, 100_000)
-                } else {
-                    (settings.back, settings.forward)
-                };
+                let (back, forward) = settings.window();
                 tracking_trails_url(
                     &origin,
                     &dataset,
@@ -466,6 +512,8 @@ impl Session {
                     bounds,
                     settings.drift && set.has_drift,
                     only.as_deref(),
+                    settings.any_time(),
+                    settings.max_tracks(),
                 )
             })
             .collect();
@@ -483,8 +531,8 @@ impl Session {
                     }
                 }
             }
-            if self.trail_generation.get_value()[pane] == generation {
-                self.trails.update(|stored| stored[pane] = trails);
+            if *self.trail_generation.get_value().get(plane) == generation {
+                self.trails.update(|stored| *stored.get_mut(plane) = trails);
             }
         });
     }
@@ -543,7 +591,11 @@ impl Session {
                 tracking_series_url(&origin, &dataset, &objects, &tracks, &column)
             }
             SeriesMode::Population => {
-                let Some(bounds) = self.last_object_bounds.get_value() else {
+                let Some(bounds) = *self
+                    .last_plane_object_bounds
+                    .get_value()
+                    .get(OrthogonalPlane::Xy)
+                else {
                     return;
                 };
                 let gate = self
@@ -1179,43 +1231,6 @@ pub fn GateScopeControls(object_name: String) -> impl IntoView {
                 </div>
                 <div class="hint">"Keeps every detection of the tracks whose statistic falls in the range — e.g. delta = response over the track's lifetime."</div>
             </details>
-        </Show>
-    }
-}
-
-/// HCS plates below the server's roots, as well grids: a field opens its tracking overlay if it
-/// has one, else its image.
-#[component]
-pub fn PlateGrid() -> impl IntoView {
-    let session = expect_context::<Session>();
-    view! {
-        <Show when=move || !session.plates.get().is_empty()>
-            <div class="plate-list">
-                {move || session.plates.get().into_iter().map(|plate| {
-                    let header = view! { <tr><th></th>{plate.columns.iter().map(|c| view! { <th>{c.clone()}</th> }).collect_view()}</tr> };
-                    let rows = plate.rows.iter().map(|row| {
-                        let cells = plate.columns.iter().map(|column| {
-                            let well = plate.wells.iter().find(|w| &w.row == row && &w.column == column).cloned();
-                            match well {
-                                None => view! { <td class="plate-empty"></td> }.into_any(),
-                                Some(well) => view! { <td class="plate-well">{well.fields.into_iter().map(|field| {
-                                    let overlay = field.overlays.first().cloned();
-                                    let open = overlay.as_ref().map(|o| o.dataset.clone()).or(field.dataset.clone());
-                                    let title = format!("{}{} field {}{}", well.row, well.column, field.path, overlay.as_ref().map(|o| format!(" · {} tracks · {} detections", o.tracks.map(|v| v.to_string()).unwrap_or("?".into()), o.detections.map(|v| v.to_string()).unwrap_or("?".into()))).unwrap_or_default());
-                                    view! { <button class="plate-field" class:tracked=overlay.is_some() disabled=open.is_none() title=title on:click=move |_| if let Some(name) = open.clone() { session.open(name) }>{if overlay.is_some() { "◫" } else { "▣" }}</button> }
-                                }).collect_view()}</td> }.into_any(),
-                            }
-                        }).collect_view();
-                        view! { <tr><th>{row.clone()}</th>{cells}</tr> }
-                    }).collect_view();
-                    view! {
-                        <div class="plate">
-                            <h3>{format!("Plate {}", plate.name)}<span class="layer-meta">{plate.path.join("/")}</span></h3>
-                            <table class="plate-grid">{header}{rows}</table>
-                        </div>
-                    }
-                }).collect_view()}
-            </div>
         </Show>
     }
 }

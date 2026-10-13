@@ -8,10 +8,11 @@ use std::{
 };
 
 use newvolim_protocol::{
-    encode_sam_preview_binary, AnnotationClassSchema, SamMaskPatch, SamMaskSessionRef,
-    SamMaskSessionState, SamMaskTileDescriptor, SamMaskTilePlanes, SamPlane, SamPreviewResponse,
-    SamPromptSet, SamRleMask, SamWorkArea, SamWorkAreaCreate, SamWorkAreaImageRecipe,
-    SamWorkAreaPreviewState, SamWorkAreaPublishedResult, SamWorkAreaUpdate, SAM_MASK_TILE_SIDE,
+    encode_sam_preview_binary, AnnotationClassSchema, OrthogonalPlane, SamMaskPatch,
+    SamMaskSessionRef, SamMaskSessionState, SamMaskTileDescriptor, SamMaskTilePlanes,
+    SamPreviewResponse, SamPromptSet, SamRleMask, SamWorkArea, SamWorkAreaCreate,
+    SamWorkAreaImageRecipe, SamWorkAreaPreviewState, SamWorkAreaPublishedResult, SamWorkAreaUpdate,
+    SAM_MASK_TILE_SIDE,
 };
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -60,7 +61,7 @@ struct Area {
     revision: u64,
     name: String,
     timepoint: u32,
-    plane: SamPlane,
+    plane: OrthogonalPlane,
     bounds: [u32; 4],
     image_recipe: SamWorkAreaImageRecipe,
     prompts: SamPromptSet,
@@ -92,7 +93,7 @@ struct Manifest {
     name: String,
     timepoint: u32,
     #[serde(default)]
-    plane: SamPlane,
+    plane: OrthogonalPlane,
     bounds: [u32; 4],
     image_recipe: SamWorkAreaImageRecipe,
     prompts: SamPromptSet,
@@ -1052,7 +1053,7 @@ mod tests {
                 "alice".into(),
                 "cells".into(),
                 SamWorkAreaCreate {
-                    plane: SamPlane::Xy,
+                    plane: OrthogonalPlane::Xy,
                     name: "Area 1".into(),
                     timepoint: 0,
                     z: 3,

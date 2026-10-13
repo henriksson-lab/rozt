@@ -16,8 +16,8 @@ use newvolim_protocol::{
     JobArtifactKind, JobCleanupStatus, JobDefinitionSummary, JobDetail, JobEventPage,
     JobLifecycleState, JobLogSlice, JobManifest, JobOutputConflictPolicy, JobOutputRootSummary,
     JobOutputTarget, JobPhaseProgress, JobProgress, JobProgressTile, JobResources, JobRunProgress,
-    JobSubmission, JobSummary, JobTileState, MeasureLabelsJobPayload, SamWholeImageJobPayload,
-    RegisterMergeJobPayload, StardistJobPayload, TrainSamDecoderJobPayload,
+    JobSubmission, JobSummary, JobTileState, MeasureLabelsJobPayload, RegisterMergeJobPayload,
+    SamWholeImageJobPayload, StardistJobPayload, TrainSamDecoderJobPayload,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -255,7 +255,10 @@ impl JobStore {
                 }
             }
         }
-        if registration_executable.as_ref().is_some_and(|path| !path.is_file()) {
+        if registration_executable
+            .as_ref()
+            .is_some_and(|path| !path.is_file())
+        {
             return Err("configured registration executable is missing".into());
         }
         let server_executable =
@@ -1563,13 +1566,19 @@ impl JobStore {
             }
         }
         if manifest.definition_id == REGISTER_MERGE_DEFINITION {
-            let executable = self.registration_executable.as_deref()
+            let executable = self
+                .registration_executable
+                .as_deref()
                 .ok_or("registration executable is not configured")?;
-            environment.push(("ROZT_REGISTRATION_EXECUTABLE".into(), executable.as_os_str().to_owned()));
+            environment.push((
+                "ROZT_REGISTRATION_EXECUTABLE".into(),
+                executable.as_os_str().to_owned(),
+            ));
             environment.push((
                 "ROZT_ADDITIONAL_INPUT_ROOTS".into(),
                 serde_json::to_string(&input.additional_input_roots)
-                    .map_err(|error| format!("serialize registration inputs: {error}"))?.into(),
+                    .map_err(|error| format!("serialize registration inputs: {error}"))?
+                    .into(),
             ));
             environment.push((
                 "ROZT_PRIMARY_INPUT_ROOT".into(),
@@ -1657,7 +1666,9 @@ impl JobStore {
             .ok_or("separate output staging has no parent")?;
         fs::create_dir_all(parent)
             .map_err(|error| format!("create separate output parent: {error}"))?;
-        let definition = self.lock()?.get(id)
+        let definition = self
+            .lock()?
+            .get(id)
             .map(|job| job.manifest.definition_id.clone())
             .ok_or("job disappeared while preparing output")?;
         if definition == REGISTER_MERGE_DEFINITION {
@@ -3152,13 +3163,22 @@ fn validate_payload(definition: &str, value: Value) -> Result<Value, String> {
             let payload: RegisterMergeJobPayload = serde_json::from_value(value)
                 .map_err(|error| format!("invalid {definition} payload: {error}"))?;
             if payload.moving_datasets.is_empty()
-                || payload.moving_datasets.iter().any(|name| name.trim().is_empty())
+                || payload
+                    .moving_datasets
+                    .iter()
+                    .any(|name| name.trim().is_empty())
                 || payload.registration_channel.trim().is_empty()
-                || payload.resolved_channel_indices.as_ref()
+                || payload
+                    .resolved_channel_indices
+                    .as_ref()
                     .is_none_or(|indices| indices.len() != payload.moving_datasets.len() + 1)
-                || payload.window == 0 || payload.step == 0 || payload.maximum_shift == 0
-                || payload.bspline_grid < 2 || !payload.bspline_lambda.is_finite()
-                || payload.bspline_lambda < 0.0 || payload.chunk_size == 0
+                || payload.window == 0
+                || payload.step == 0
+                || payload.maximum_shift == 0
+                || payload.bspline_grid < 2
+                || !payload.bspline_lambda.is_finite()
+                || payload.bspline_lambda < 0.0
+                || payload.chunk_size == 0
             {
                 return Err(format!("invalid {definition} registration parameters"));
             }

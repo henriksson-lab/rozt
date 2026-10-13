@@ -208,16 +208,20 @@ fn run_register_merge(
     payload: RegisterMergeJobPayload,
 ) -> Result<(), String> {
     let executable = env::var_os("ROZT_REGISTRATION_EXECUTABLE")
-        .map(PathBuf::from).ok_or("ROZT_REGISTRATION_EXECUTABLE is not set")?;
+        .map(PathBuf::from)
+        .ok_or("ROZT_REGISTRATION_EXECUTABLE is not set")?;
     validate_executable_implementation(manifest, &executable)?;
     let additional: Vec<PathBuf> = serde_json::from_str(
         &env::var("ROZT_ADDITIONAL_INPUT_ROOTS")
-            .map_err(|_| "ROZT_ADDITIONAL_INPUT_ROOTS is not set")?
-    ).map_err(|error| format!("parse resolved registration inputs: {error}"))?;
+            .map_err(|_| "ROZT_ADDITIONAL_INPUT_ROOTS is not set")?,
+    )
+    .map_err(|error| format!("parse resolved registration inputs: {error}"))?;
     if additional.len() != payload.moving_datasets.len() || additional.is_empty() {
         return Err("resolved registration inputs do not match the submitted dataset list".into());
     }
-    let channel_indices = payload.resolved_channel_indices.as_ref()
+    let channel_indices = payload
+        .resolved_channel_indices
+        .as_ref()
         .filter(|indices| indices.len() == additional.len() + 1)
         .ok_or("registration payload has no validated per-dataset channel indices")?;
     let reference = env::var_os("ROZT_PRIMARY_INPUT_ROOT")
@@ -234,44 +238,78 @@ fn run_register_merge(
         let square = |value: u32| format!("{value},{value}");
         let status = Command::new(&executable)
             .arg("register-grid")
-            .arg("--fixed").arg(&datasets[index])
-            .arg("--moving").arg(&datasets[index + 1])
-            .arg("--level").arg(payload.level.to_string())
-            .arg("--channel").arg(channel_indices[index].to_string())
-            .arg("--window").arg(square(payload.window))
-            .arg("--step").arg(square(payload.step))
-            .arg("--max-shift").arg(square(payload.maximum_shift))
-            .arg("--bspline-grid").arg(square(payload.bspline_grid))
-            .arg("--bspline-lambda").arg(payload.bspline_lambda.to_string())
-            .arg("--work").arg(registration_dir.join(format!("work-{index}")))
-            .arg("--out").arg(pair)
-            .status().map_err(|error| format!("launch registration: {error}"))?;
-        if !status.success() { return Err(format!("registration pair {} exited with {status}", index + 1)); }
+            .arg("--fixed")
+            .arg(&datasets[index])
+            .arg("--moving")
+            .arg(&datasets[index + 1])
+            .arg("--level")
+            .arg(payload.level.to_string())
+            .arg("--channel")
+            .arg(channel_indices[index].to_string())
+            .arg("--window")
+            .arg(square(payload.window))
+            .arg("--step")
+            .arg(square(payload.step))
+            .arg("--max-shift")
+            .arg(square(payload.maximum_shift))
+            .arg("--bspline-grid")
+            .arg(square(payload.bspline_grid))
+            .arg("--bspline-lambda")
+            .arg(payload.bspline_lambda.to_string())
+            .arg("--work")
+            .arg(registration_dir.join(format!("work-{index}")))
+            .arg("--out")
+            .arg(pair)
+            .status()
+            .map_err(|error| format!("launch registration: {error}"))?;
+        if !status.success() {
+            return Err(format!(
+                "registration pair {} exited with {status}",
+                index + 1
+            ));
+        }
     }
     let merged = job_dir.join("merged-output.ome.zarr");
     let mut command = Command::new(&executable);
     command.arg("merge-registered-zarrs").arg("--zarr");
-    for dataset in &datasets { command.arg(dataset); }
+    for dataset in &datasets {
+        command.arg(dataset);
+    }
     command.arg("--registration");
-    for pair in &pair_files { command.arg(pair); }
-    command.arg("--out-dir").arg(&merged)
-        .arg("--output").arg("merged_registered")
-        .arg("--chunk-size").arg(payload.chunk_size.to_string());
-    let status = command.status().map_err(|error| format!("launch registered merge: {error}"))?;
-    if !status.success() { return Err(format!("registered merge exited with {status}")); }
+    for pair in &pair_files {
+        command.arg(pair);
+    }
+    command
+        .arg("--out-dir")
+        .arg(&merged)
+        .arg("--output")
+        .arg("merged_registered")
+        .arg("--chunk-size")
+        .arg(payload.chunk_size.to_string());
+    let status = command
+        .status()
+        .map_err(|error| format!("launch registered merge: {error}"))?;
+    if !status.success() {
+        return Err(format!("registered merge exited with {status}"));
+    }
     for entry in fs::read_dir(&merged).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
         fs::rename(entry.path(), staging_root.join(entry.file_name()))
             .map_err(|error| format!("stage merged output: {error}"))?;
     }
     fs::remove_dir(&merged).map_err(|error| error.to_string())?;
-    write_json_atomic(&job_dir.join("result.json"), &json!({
-        "kind":"registeredMerge", "referenceDataset":manifest.input_dataset,
-        "movingDatasets":payload.moving_datasets, "registrationChannel":payload.registration_channel,
-        "provenance":{"jobId":manifest.id,"definition":manifest.definition_id,"implementation":manifest.implementation_artifact}
-    }))?;
-    write_json_atomic(&job_dir.join("launch/terminal.json"),
-        &json!({"atMs":now_ms(),"outcome":"succeeded","exitCode":0}))?;
+    write_json_atomic(
+        &job_dir.join("result.json"),
+        &json!({
+            "kind":"registeredMerge", "referenceDataset":manifest.input_dataset,
+            "movingDatasets":payload.moving_datasets, "registrationChannel":payload.registration_channel,
+            "provenance":{"jobId":manifest.id,"definition":manifest.definition_id,"implementation":manifest.implementation_artifact}
+        }),
+    )?;
+    write_json_atomic(
+        &job_dir.join("launch/terminal.json"),
+        &json!({"atMs":now_ms(),"outcome":"succeeded","exitCode":0}),
+    )?;
     Ok(())
 }
 
@@ -610,12 +648,18 @@ fn validate_implementation_artifact(
     Ok(())
 }
 
-fn validate_executable_implementation(manifest: &JobManifest, executable: &Path) -> Result<(), String> {
-    let artifact = manifest.implementation_artifact.as_ref()
+fn validate_executable_implementation(
+    manifest: &JobManifest,
+    executable: &Path,
+) -> Result<(), String> {
+    let artifact = manifest
+        .implementation_artifact
+        .as_ref()
         .ok_or("job manifest has no implementation artifact identity")?;
     if artifact.kind != JobArtifactKind::Executable
         || artifact.identity != executable.display().to_string()
-        || artifact.sha256 != executable_sha256(executable)? {
+        || artifact.sha256 != executable_sha256(executable)?
+    {
         return Err("configured executable differs from the immutable manifest artifact".into());
     }
     Ok(())

@@ -69,13 +69,27 @@ pub struct RegisterMergeJobPayload {
     pub chunk_size: usize,
 }
 
-fn default_registration_level() -> usize { 6 }
-fn default_registration_window() -> u32 { 512 }
-fn default_registration_step() -> u32 { 512 }
-fn default_registration_search() -> u32 { 64 }
-fn default_registration_grid() -> u32 { 6 }
-fn default_registration_lambda() -> f64 { 0.001 }
-fn default_registration_chunk() -> usize { 512 }
+fn default_registration_level() -> usize {
+    6
+}
+fn default_registration_window() -> u32 {
+    512
+}
+fn default_registration_step() -> u32 {
+    512
+}
+fn default_registration_search() -> u32 {
+    64
+}
+fn default_registration_grid() -> u32 {
+    6
+}
+fn default_registration_lambda() -> f64 {
+    0.001
+}
+fn default_registration_chunk() -> usize {
+    512
+}
 
 /// Payload of `dataset.build-pyramid`: append coarser intensity levels to the dataset's image
 /// group. The storage layout of the new levels is not a payload choice: the job always writes
@@ -742,6 +756,9 @@ pub struct SegmentationModelRevision {
     pub tasks: Vec<SegmentationTaskKind>,
     pub prompts: Vec<SegmentationPromptCapability>,
     pub dimensionality: Vec<SegmentationDimensionality>,
+    /// Orthogonal planes accepted for interactive crops and prompts.
+    #[serde(default = "all_orthogonal_planes")]
+    pub interactive_planes: Vec<OrthogonalPlane>,
     pub training_scopes: Vec<ModelTrainingScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_schema: Option<AnnotationClassSchema>,
@@ -754,6 +771,14 @@ pub struct SegmentationModelRevision {
     pub deployment_aliases: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evaluation: Option<ModelEvaluationSummary>,
+}
+
+fn all_orthogonal_planes() -> Vec<OrthogonalPlane> {
+    vec![
+        OrthogonalPlane::Xy,
+        OrthogonalPlane::Xz,
+        OrthogonalPlane::Yz,
+    ]
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -1154,16 +1179,52 @@ pub struct SamWorkAreaImageRecipe {
     pub channels: Vec<SamWorkAreaChannel>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+/// A canonical spatial axis. Array indices throughout ROZT remain XYZ ordered.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub enum SamPlane {
+pub enum Axis3 {
+    X,
+    Y,
+    Z,
+}
+
+impl Axis3 {
+    pub const fn index(self) -> usize {
+        match self {
+            Self::X => 0,
+            Self::Y => 1,
+            Self::Z => 2,
+        }
+    }
+}
+
+/// One of the three axis-aligned slice planes.
+///
+/// This is shared by rendering, labels, annotations, profiles, and segmentation. Features that
+/// support fewer planes declare that as a capability rather than defining another plane enum.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Deserialize,
+    Eq,
+    Hash,
+    JsonSchema,
+    Ord,
+    PartialEq,
+    PartialOrd,
+    Serialize,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum OrthogonalPlane {
     #[default]
     Xy,
     Xz,
     Yz,
 }
 
-impl SamPlane {
+impl OrthogonalPlane {
     /// Horizontal, vertical, and cut axes in XYZ order.
     pub const fn axes(self) -> (usize, usize, usize) {
         match self {
@@ -1171,6 +1232,142 @@ impl SamPlane {
             Self::Xz => (0, 2, 1),
             Self::Yz => (1, 2, 0),
         }
+    }
+
+    pub const fn frame(self) -> PlaneFrame {
+        match self {
+            Self::Xy => PlaneFrame::new(self, Axis3::X, Axis3::Y, Axis3::Z),
+            Self::Xz => PlaneFrame::new(self, Axis3::X, Axis3::Z, Axis3::Y),
+            Self::Yz => PlaneFrame::new(self, Axis3::Y, Axis3::Z, Axis3::X),
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Xy => 0,
+            Self::Xz => 1,
+            Self::Yz => 2,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Xy => "XY",
+            Self::Xz => "XZ",
+            Self::Yz => "YZ",
+        }
+    }
+
+    pub const fn route_token(self) -> &'static str {
+        match self {
+            Self::Xy => "xy",
+            Self::Xz => "xz",
+            Self::Yz => "yz",
+        }
+    }
+
+    pub const fn from_route_token(value: &str) -> Option<Self> {
+        match value.as_bytes() {
+            b"xy" => Some(Self::Xy),
+            b"xz" => Some(Self::Xz),
+            b"yz" => Some(Self::Yz),
+            _ => None,
+        }
+    }
+}
+
+/// Derived coordinate frame for an orthogonal plane. It is never serialized: the plane is the
+/// single source of truth and this descriptor centralizes every axis permutation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlaneFrame {
+    pub plane: OrthogonalPlane,
+    pub horizontal: Axis3,
+    pub vertical: Axis3,
+    pub cut: Axis3,
+}
+
+impl PlaneFrame {
+    const fn new(plane: OrthogonalPlane, horizontal: Axis3, vertical: Axis3, cut: Axis3) -> Self {
+        Self {
+            plane,
+            horizontal,
+            vertical,
+            cut,
+        }
+    }
+
+    pub const fn axis_indices(self) -> (usize, usize, usize) {
+        (
+            self.horizontal.index(),
+            self.vertical.index(),
+            self.cut.index(),
+        )
+    }
+
+    pub fn plane_to_xyz<T: Copy>(self, uv: [T; 2], cut: T) -> [T; 3] {
+        let mut xyz = [cut; 3];
+        xyz[self.horizontal.index()] = uv[0];
+        xyz[self.vertical.index()] = uv[1];
+        xyz
+    }
+
+    pub fn xyz_to_plane<T: Copy>(self, xyz: [T; 3]) -> ([T; 2], T) {
+        (
+            [xyz[self.horizontal.index()], xyz[self.vertical.index()]],
+            xyz[self.cut.index()],
+        )
+    }
+
+    pub fn plane_values<T: Copy>(self, xyz: [T; 3]) -> [T; 2] {
+        [xyz[self.horizontal.index()], xyz[self.vertical.index()]]
+    }
+}
+
+/// Compatibility name for stored SAM contracts. New code should use `OrthogonalPlane`.
+pub type SamPlane = OrthogonalPlane;
+
+/// A fixed value for each orthogonal plane. This prevents a pane index or an array ordering from
+/// becoming a second, implicit plane contract.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PerPlane<T> {
+    pub xy: T,
+    pub xz: T,
+    pub yz: T,
+}
+
+impl<T> PerPlane<T> {
+    pub fn get(&self, plane: OrthogonalPlane) -> &T {
+        match plane {
+            OrthogonalPlane::Xy => &self.xy,
+            OrthogonalPlane::Xz => &self.xz,
+            OrthogonalPlane::Yz => &self.yz,
+        }
+    }
+
+    pub fn get_mut(&mut self, plane: OrthogonalPlane) -> &mut T {
+        match plane {
+            OrthogonalPlane::Xy => &mut self.xy,
+            OrthogonalPlane::Xz => &mut self.xz,
+            OrthogonalPlane::Yz => &mut self.yz,
+        }
+    }
+
+    pub fn from_fn(mut value: impl FnMut(OrthogonalPlane) -> T) -> Self {
+        Self {
+            xy: value(OrthogonalPlane::Xy),
+            xz: value(OrthogonalPlane::Xz),
+            yz: value(OrthogonalPlane::Yz),
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (OrthogonalPlane, &T)> {
+        [
+            (OrthogonalPlane::Xy, &self.xy),
+            (OrthogonalPlane::Xz, &self.xz),
+            (OrthogonalPlane::Yz, &self.yz),
+        ]
+        .into_iter()
     }
 }
 
@@ -1180,7 +1377,7 @@ pub struct SamWorkAreaCreate {
     pub name: String,
     pub timepoint: u32,
     #[serde(default)]
-    pub plane: SamPlane,
+    pub plane: OrthogonalPlane,
     /// Index on the plane's cut axis. Named `z` for backward compatibility with stored XY areas.
     pub z: u32,
     /// Half-open level-zero pixel bounds `[x0, y0, x1, y1]`.
@@ -1262,7 +1459,7 @@ pub struct SamWorkArea {
     pub name: String,
     pub timepoint: u32,
     #[serde(default)]
-    pub plane: SamPlane,
+    pub plane: OrthogonalPlane,
     pub z: u32,
     /// Half-open level-zero pixel bounds `[x0, y0, x1, y1]`.
     pub bounds: [u32; 4],
@@ -1286,7 +1483,7 @@ pub struct SamWorkArea {
 pub struct SamPreviewRequest {
     pub prompts: SamPromptSet,
     #[serde(default)]
-    pub plane: SamPlane,
+    pub plane: OrthogonalPlane,
     pub image_recipe_revision: u64,
     /// Immutable catalog revision. Omitted only for the deterministic development predictor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1748,6 +1945,9 @@ pub struct TrailOverlay {
     /// Only these tracks (over the whole window), instead of every track present at `t`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only: Option<Vec<u64>>,
+    /// Every track in view at any time in the window, instead of those present at `t`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub any_time: bool,
 }
 
 /// Default number of 3D object markers drawn per frame across all overlays; above it, a
@@ -1807,6 +2007,7 @@ mod tests {
                 width_pixels: 2.0,
                 max_tracks: 300,
                 only: Some(vec![7]),
+                any_time: false,
             }),
         };
         let wire = serde_json::to_value(&overlay).unwrap();
@@ -1962,7 +2163,7 @@ mod tests {
         let label_id = 9_007_199_254_740_993_u64;
         let request = SamAcceptRequest {
             preview: SamPreviewRequest {
-                plane: SamPlane::Xy,
+                plane: OrthogonalPlane::Xy,
                 prompts: SamPromptSet {
                     revision: 1,
                     z: 0,
@@ -2054,5 +2255,24 @@ mod tests {
             .validate()
             .unwrap_err()
             .contains("user-supplied name"));
+    }
+
+    #[test]
+    fn orthogonal_plane_frames_round_trip_axis_permutations() {
+        let xyz = [13_u32, 9, 5];
+        for plane in [
+            OrthogonalPlane::Xy,
+            OrthogonalPlane::Xz,
+            OrthogonalPlane::Yz,
+        ] {
+            let frame = plane.frame();
+            let (uv, cut) = frame.xyz_to_plane(xyz);
+            assert_eq!(frame.plane_to_xyz(uv, cut), xyz);
+            let (horizontal, vertical, cut_axis) = frame.axis_indices();
+            assert_ne!(horizontal, vertical);
+            assert_ne!(horizontal, cut_axis);
+            assert_ne!(vertical, cut_axis);
+            assert_eq!(plane.index(), 2 - cut_axis);
+        }
     }
 }
