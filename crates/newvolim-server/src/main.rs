@@ -3995,11 +3995,8 @@ async fn compute_sam_preview(
             "add a positive point, box, or mask stroke before preview".into(),
         ));
     }
-    let prompt_bounds = work_area
-        .as_ref()
-        .map(|area| area.bounds.map(f64::from))
-        .or_else(|| merge_bounds(sam_prompt_bounds(&request), mask_bounds))
-        .ok_or_else(|| {
+    let prompt_bounds =
+        merge_bounds(sam_prompt_bounds(&request), mask_bounds).ok_or_else(|| {
             (
                 StatusCode::BAD_REQUEST,
                 "add a positive point, box, or mask stroke before preview".into(),
@@ -4021,20 +4018,28 @@ async fn compute_sam_preview(
         let cut_axis = request.plane.axes().2;
         let recipe_revision = request.image_recipe_revision;
         let image_dataset = dataset.to_owned();
-        let explicit_area = work_area.is_some();
+        let work_area_bounds = work_area.as_ref().map(|area| area.bounds.map(f64::from));
+        let plane = request.plane;
         let image_recipe = work_area.as_ref().map(|area| area.image_recipe.clone());
         let image = tokio::task::spawn_blocking(move || {
             const CONTEXT: f64 = 128.0;
-            let bounds = if explicit_area {
-                prompt_bounds
-            } else {
-                [
-                    prompt_bounds[0] - CONTEXT,
-                    prompt_bounds[1] - CONTEXT,
-                    prompt_bounds[2] + CONTEXT,
-                    prompt_bounds[3] + CONTEXT,
-                ]
-            };
+            // The work area limits where prompts may be placed; it need not all be decoded for
+            // every object. Keep inference local to the actual prompts, with enough surrounding
+            // image context for SAM, and clip that crop to the durable work area. A box remains a
+            // stable crop when positive/negative points are subsequently added inside it, so the
+            // worker can reuse its image embedding.
+            let mut bounds = [
+                prompt_bounds[0] - CONTEXT,
+                prompt_bounds[1] - CONTEXT,
+                prompt_bounds[2] + CONTEXT,
+                prompt_bounds[3] + CONTEXT,
+            ];
+            if let Some(area) = work_area_bounds {
+                bounds[0] = bounds[0].max(area[0]);
+                bounds[1] = bounds[1].max(area[1]);
+                bounds[2] = bounds[2].min(area[2]);
+                bounds[3] = bounds[3].min(area[3]);
+            }
             let mut session = session;
             if let Some(recipe) = &image_recipe {
                 apply_sam_image_recipe(&mut session, recipe)?;
@@ -4043,7 +4048,7 @@ async fn compute_sam_preview(
             let rgb = rgba_over_black_rgb(&crop.rgba);
             Ok::<_, String>(SamImage {
                 key: format!(
-                    "{image_dataset}:z={}:level={}:crop={:?}:{:?}:recipe={recipe_revision}",
+                    "{image_dataset}:plane={plane:?}:z={}:level={}:crop={:?}:{:?}:recipe={recipe_revision}",
                     crop.z, crop.level, crop.origin_xy, crop.extent_xy
                 ),
                 rgb,

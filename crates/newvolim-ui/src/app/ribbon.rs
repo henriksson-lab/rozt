@@ -253,7 +253,6 @@ fn SamTab() -> impl IntoView {
             </RibbonGroup>
             <RibbonGroup label="Preview · Save mask">
                 <button class="tool-button primary" disabled=move || session.sam_inference.get()
-                    || session.sam_area_save_inflight.get() || session.sam_area_save_dirty.get()
                     || session.sam_work_area.get().is_none() || !can_preview()
                     title="Run SAM for the current prompts" on:click=move |_| session.request_sam_preview()>"Preview"</button>
                 <Show when=move || session.sam_inference.get()><span class="busy">"●"</span></Show>

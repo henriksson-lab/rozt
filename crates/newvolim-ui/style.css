@@ -151,7 +151,7 @@ button { cursor: pointer; }
 .pane .pane-label { position: absolute; left: 8px; bottom: 6px; font-size: 11px; color: var(--muted-light); letter-spacing: 1px; pointer-events: none; text-shadow: 0 0 3px #000; }
 .pane .crosshair-v { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--crosshair); pointer-events: none; }
 .pane .crosshair-h { position: absolute; left: 0; right: 0; height: 1px; background: var(--crosshair); pointer-events: none; }
-.pane.ortho { cursor: default; }
+.pane.ortho { cursor: default; touch-action: none; overscroll-behavior: contain; user-select: none; -webkit-user-select: none; -webkit-user-drag: none; }
 .pane.ortho.panning { cursor: grab; }
 .pane.ortho.panning:active { cursor: grabbing; }
 .pane .slice-image { position: absolute; display: block; image-rendering: auto; user-select: none; -webkit-user-drag: none; pointer-events: none; }

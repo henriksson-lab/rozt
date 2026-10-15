@@ -531,6 +531,9 @@ pub struct OrthogonalCapture {
     pub focus_xyz: [f64; 3],
     pub zooms: [f64; 3],
     pub pane_size: [u32; 2],
+    pub crosshair_xyz: [u32; 3],
+    pub timepoint: u32,
+    pub tile_generation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -544,6 +547,8 @@ struct SliceTilePlacement {
 
 #[derive(Clone, Debug, PartialEq)]
 struct SliceTileSet {
+    /// Image identity excluding viewport and pyramid level, which may reuse old pixels.
+    content_key: String,
     level: usize,
     tiles: Vec<SliceTilePlacement>,
 }
@@ -552,6 +557,8 @@ struct SliceTileSet {
 struct LabelTileSet {
     name: String,
     key: String,
+    /// Label identity excluding viewport and pyramid level.
+    content_key: String,
     level: usize,
     level_shape: [u32; 3],
     tiles: Vec<SliceTilePlacement>,
@@ -717,8 +724,13 @@ pub struct Session {
     pub sam_active_class_id: RwSignal<u32>,
     pub sam_work_areas: RwSignal<Vec<SamWorkArea>>,
     pub sam_work_area: RwSignal<Option<SamWorkArea>>,
+    /// Invalidates list responses that began before a newer refresh or local mutation.
+    sam_work_areas_generation: StoredValue<u64>,
     pub sam_area_save_inflight: RwSignal<bool>,
     pub sam_area_save_dirty: RwSignal<bool>,
+    /// A Preview click made while prompt persistence is still in flight. Run it as soon as the
+    /// last queued save completes instead of making the user click Preview a second time.
+    sam_preview_after_save: StoredValue<bool>,
     pub sam_prompts: RwSignal<SamPromptSet>,
     pub sam_prompt_undo: RwSignal<Vec<SamPromptSet>>,
     pub sam_prompt_redo: RwSignal<Vec<SamPromptSet>>,
@@ -818,6 +830,7 @@ pub struct Session {
     pub panel_open: RwSignal<bool>,
     pub busy: RwSignal<bool>,
     socket: StoredValue<Option<Rc<RefCell<Socket>>>, LocalStorage>,
+    socket_generation: StoredValue<u64>,
     next_request: StoredValue<u64>,
     volume_inflight: StoredValue<Option<u64>>,
     volume_dirty: StoredValue<bool>,
@@ -950,8 +963,10 @@ impl Session {
             sam_active_class_id: RwSignal::new(1),
             sam_work_areas: RwSignal::new(Vec::new()),
             sam_work_area: RwSignal::new(None),
+            sam_work_areas_generation: StoredValue::new(0),
             sam_area_save_inflight: RwSignal::new(false),
             sam_area_save_dirty: RwSignal::new(false),
+            sam_preview_after_save: StoredValue::new(false),
             sam_prompts: RwSignal::new(SamPromptSet {
                 revision: 0,
                 z: 0,
@@ -1036,6 +1051,7 @@ impl Session {
             panel_open: RwSignal::new(true),
             busy: RwSignal::new(false),
             socket: StoredValue::new_local(None),
+            socket_generation: StoredValue::new(0),
             next_request: StoredValue::new(1),
             volume_inflight: StoredValue::new(None),
             volume_dirty: StoredValue::new(false),
@@ -1318,6 +1334,8 @@ impl Session {
         self.volume_preview_generation
             .update_value(|generation| *generation = generation.wrapping_add(1));
         self.volume_preview.set_value(false);
+        self.socket_generation
+            .update_value(|generation| *generation = generation.wrapping_add(1));
         if let Some(socket) = self.socket.get_value() {
             let _ = socket.borrow().ws.close();
         }
@@ -1352,8 +1370,11 @@ impl Session {
         self.annotation_draft.set(Vec::new());
         self.sam_work_areas.set(Vec::new());
         self.sam_work_area.set(None);
+        self.sam_work_areas_generation
+            .update_value(|generation| *generation = generation.wrapping_add(1));
         self.sam_area_save_inflight.set(false);
         self.sam_area_save_dirty.set(false);
+        self.sam_preview_after_save.set_value(false);
         self.sam_prompts.set(SamPromptSet {
             revision: 0,
             z: 0,
@@ -2093,6 +2114,8 @@ impl Session {
                 .await
                 {
                     Ok(cleared) => {
+                        self.sam_work_areas_generation
+                            .update_value(|generation| *generation = generation.wrapping_add(1));
                         self.sam_prompts.set(cleared.prompts.clone());
                         self.sam_mask_session.set(Some(cleared.mask.clone()));
                         self.sam_mask_tiles.set_value(HashMap::new());
@@ -2289,6 +2312,8 @@ impl Session {
             });
         });
         if let Some(mut area) = self.sam_work_area.get_untracked() {
+            self.sam_work_areas_generation
+                .update_value(|generation| *generation = generation.wrapping_add(1));
             area.mask = state.clone();
             area.prompts.mask_session = self.sam_prompts.get_untracked().mask_session;
             self.sam_work_area.set(Some(area.clone()));
@@ -2312,8 +2337,10 @@ impl Session {
             return;
         }
         if self.sam_area_save_inflight.get_untracked() || self.sam_area_save_dirty.get_untracked() {
+            self.sam_preview_after_save.set_value(true);
+            self.sam_inference.set(true);
             self.status
-                .set("Saving SAM work area; Preview will be available when it is saved".into());
+                .set("Saving SAM prompts, then updating the preview…".into());
             return;
         }
         let prompts = self.sam_prompts.get_untracked();
@@ -2800,9 +2827,14 @@ impl Session {
         else {
             return;
         };
+        let generation = self.sam_work_areas_generation.get_value().wrapping_add(1);
+        self.sam_work_areas_generation.set_value(generation);
         spawn_local(async move {
             match get_json::<Vec<SamWorkArea>>(&sam_work_areas_url(&origin, &dataset)).await {
-                Ok(areas) if self.dataset.get_untracked().as_ref() == Some(&dataset) => {
+                Ok(areas)
+                    if self.dataset.get_untracked().as_ref() == Some(&dataset)
+                        && self.sam_work_areas_generation.get_value() == generation =>
+                {
                     self.sam_work_areas.set(areas);
                 }
                 Ok(_) => {}
@@ -3004,7 +3036,10 @@ impl Session {
             .flatten()
             .map(|name| name.trim().to_owned())
             .filter(|name| !name.is_empty());
-        let Some(name) = name else { return };
+        let Some(name) = name else {
+            self.annotation_draft.set(Vec::new());
+            return;
+        };
         let request = SamWorkAreaCreate {
             name,
             timepoint: self.timepoint.get_untracked(),
@@ -3025,11 +3060,15 @@ impl Session {
             {
                 Ok(area) => {
                     self.sam_inference.set(false);
+                    self.annotation_draft.set(Vec::new());
+                    self.sam_work_areas_generation
+                        .update_value(|generation| *generation = generation.wrapping_add(1));
                     self.sam_work_areas.update(|areas| areas.push(area.clone()));
                     self.select_sam_work_area(Some(area.id));
                 }
                 Err(message) => {
                     self.sam_inference.set(false);
+                    self.annotation_draft.set(Vec::new());
                     self.fail(message);
                 }
             }
@@ -3055,27 +3094,53 @@ impl Session {
         {
             return;
         }
+        // Remove the area before waiting for the request. On large 3D datasets the browser may
+        // have many tile requests ahead of this mutation, and leaving the area clickable makes a
+        // successful first click look ignored and invites duplicate DELETE requests.
+        let deleted_active = self
+            .sam_work_area
+            .get_untracked()
+            .is_some_and(|selected| selected.id == area.id);
+        let previous_tool = self.annotation_tool.get_untracked();
+        self.sam_work_areas_generation
+            .update_value(|generation| *generation = generation.wrapping_add(1));
+        self.sam_work_areas
+            .update(|areas| areas.retain(|item| item.id != area.id));
+        if deleted_active {
+            self.select_sam_work_area(None);
+            self.annotation_tool.set(AnnotationTool::SamArea);
+        }
+        self.status
+            .set(format!("Deleting SAM work area ‘{}’…", area.name));
         let origin = self.origin.get_untracked();
         spawn_local(async move {
             match delete_request(&sam_work_area_url(&origin, &dataset, &area.id)).await {
                 Ok(()) => {
-                    let deleted_active = self
-                        .sam_work_area
-                        .get_untracked()
-                        .is_some_and(|selected| selected.id == area.id);
-                    self.sam_work_areas
-                        .update(|areas| areas.retain(|item| item.id != area.id));
-                    if deleted_active {
-                        self.select_sam_work_area(None);
-                        self.annotation_tool.set(AnnotationTool::SamArea);
-                    }
+                    self.sam_work_areas_generation
+                        .update_value(|generation| *generation = generation.wrapping_add(1));
                     self.status.set(if deleted_active {
                         "SAM work area deleted; draw or select another area".into()
                     } else {
                         format!("Deleted SAM work area ‘{}’", area.name)
                     });
                 }
-                Err(message) => self.fail(message),
+                Err(message) => {
+                    self.sam_work_areas_generation
+                        .update_value(|generation| *generation = generation.wrapping_add(1));
+                    self.sam_work_areas.update(|areas| {
+                        if !areas.iter().any(|item| item.id == area.id) {
+                            areas.push(area.clone());
+                            areas.sort_by(|left, right| {
+                                left.name.cmp(&right.name).then(left.id.cmp(&right.id))
+                            });
+                        }
+                    });
+                    if deleted_active && self.sam_work_area.get_untracked().is_none() {
+                        self.select_sam_work_area(Some(area.id.clone()));
+                        self.annotation_tool.set(previous_tool);
+                    }
+                    self.fail(format!("Could not delete SAM work area: {message}"));
+                }
             }
         });
     }
@@ -3224,10 +3289,15 @@ impl Session {
         };
         let origin = self.origin.get_untracked();
         spawn_local(async move {
-            match patch_json::<SamWorkArea, _>(&sam_work_area_url(&origin, &dataset, &id), &request)
-                .await
+            let saved_ok = match patch_json::<SamWorkArea, _>(
+                &sam_work_area_url(&origin, &dataset, &id),
+                &request,
+            )
+            .await
             {
                 Ok(mut saved) => {
+                    self.sam_work_areas_generation
+                        .update_value(|generation| *generation = generation.wrapping_add(1));
                     let current_prompts = self.sam_prompts.get_untracked();
                     if current_prompts.revision != saved.prompts.revision {
                         saved.prompts = current_prompts;
@@ -3245,12 +3315,22 @@ impl Session {
                     {
                         self.sam_work_area.set(Some(saved));
                     }
+                    true
                 }
-                Err(message) => self.fail(message),
-            }
+                Err(message) => {
+                    self.fail(message);
+                    false
+                }
+            };
             self.sam_area_save_inflight.set(false);
             if self.sam_area_save_dirty.get_untracked() {
                 self.save_sam_work_area();
+            } else if self.sam_preview_after_save.get_value() {
+                self.sam_preview_after_save.set_value(false);
+                self.sam_inference.set(false);
+                if saved_ok {
+                    self.request_sam_preview();
+                }
             }
         });
     }
@@ -5116,6 +5196,8 @@ impl Session {
     }
 
     fn open_socket(self) {
+        let generation = self.socket_generation.get_value().wrapping_add(1);
+        self.socket_generation.set_value(generation);
         let url = frames_socket_url(&self.origin.get());
         let ws = match web_sys::WebSocket::new(&url) {
             Ok(ws) => ws,
@@ -5132,6 +5214,9 @@ impl Session {
         let on_open = {
             let socket = socket.clone();
             Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
+                if self.socket_generation.get_value() != generation {
+                    return;
+                }
                 let queued: Vec<String> = {
                     let mut inner = socket.borrow_mut();
                     inner.open = true;
@@ -5146,6 +5231,9 @@ impl Session {
         closures.push(on_open);
 
         let on_message = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
+            if self.socket_generation.get_value() != generation {
+                return;
+            }
             let Ok(event) = event.dyn_into::<web_sys::MessageEvent>() else {
                 return;
             };
@@ -5161,18 +5249,37 @@ impl Session {
         closures.push(on_message);
 
         let on_close = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
-            if self.dataset.get_untracked().is_some() {
-                self.status.set("Frame socket closed".into());
+            if self.socket_generation.get_value() != generation {
+                return;
             }
+            self.socket.set_value(None);
             self.volume_inflight.set_value(None);
             self.ortho_inflight.set_value(None);
             self.update_busy();
+            if self.dataset.get_untracked().is_none() {
+                return;
+            }
+            self.status.set("Frame socket closed; reconnecting…".into());
+            spawn_local(async move {
+                gloo_timers::future::TimeoutFuture::new(750).await;
+                if self.socket_generation.get_value() == generation
+                    && self.dataset.get_untracked().is_some()
+                {
+                    self.open_socket();
+                    self.request_orthogonal();
+                    self.request_volume();
+                }
+            });
         });
         ws.set_onclose(Some(on_close.as_ref().unchecked_ref()));
         closures.push(on_close);
 
         let on_error = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
-            self.fail("frame socket error (is the server reachable and CORS allowed?)");
+            if self.socket_generation.get_value() == generation
+                && self.dataset.get_untracked().is_some()
+            {
+                self.status.set("Frame socket error; reconnecting…".into());
+            }
         });
         ws.set_onerror(Some(on_error.as_ref().unchecked_ref()));
         closures.push(on_error);
@@ -5247,6 +5354,9 @@ impl Session {
                 focus_xyz: self.focus.get_untracked(),
                 zooms: zoom_values,
                 pane_size: [width, height],
+                crosshair_xyz: self.crosshair.get_untracked(),
+                timepoint: self.timepoint.get_untracked(),
+                tile_generation: self.tile_generation.get_untracked(),
             }));
         self.ortho_dirty.set_value(false);
         self.update_busy();
@@ -5769,6 +5879,9 @@ impl Session {
                                 focus_xyz: crosshair_xyz.map(|value| value as f64 + 0.5),
                                 zooms: [1.0; 3],
                                 pane_size: [256, 256],
+                                crosshair_xyz,
+                                timepoint,
+                                tile_generation: self.tile_generation.get_untracked(),
                             });
                     if first {
                         self.crosshair.set(crosshair_xyz);
@@ -9432,6 +9545,13 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
     let cached_view_placement = move || -> Option<(f64, f64, f64, f64)> {
         let slices = session.slices.get()?;
         let capture = slices.capture;
+        let cut_axis = plane.axes().2;
+        if capture.crosshair_xyz[cut_axis] != session.crosshair.get()[cut_axis]
+            || capture.timepoint != session.timepoint.get()
+            || capture.tile_generation != session.tile_generation.get()
+        {
+            return None;
+        }
         let (width, height, base_scale) = geometry()?;
         let shape = session.voxel_shape.get()?;
         let spacing = session.voxel_spacing.get();
@@ -9560,7 +9680,16 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 });
             }
         }
-        Some(SliceTileSet { level, tiles })
+        Some(SliceTileSet {
+            content_key: format!(
+                "{dataset}:{}:{}:{}:{generation}",
+                plane.route_token(),
+                session.crosshair.get()[plane.axes().2],
+                session.timepoint.get(),
+            ),
+            level,
+            tiles,
+        })
     };
     // Tile images keep source-level coordinates. One reactive parent transform moves them during
     // pan/zoom, so keyed tile nodes survive while their URL is valid. At a pyramid transition the
@@ -9764,6 +9893,12 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                         layer.summary.name,
                         plane.route_token()
                     ),
+                    content_key: format!(
+                        "{dataset}:{}:{}:{cut}:{}:{generation}",
+                        layer.summary.name,
+                        plane.route_token(),
+                        session.timepoint.get(),
+                    ),
                     level,
                     level_shape,
                     tiles,
@@ -9841,6 +9976,13 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                                 preview.job_id,
                                 plane.route_token()
                             ),
+                            content_key: format!(
+                                "{dataset}:@job-preview:{}:{}:{cut}:{}:{}",
+                                preview.job_id,
+                                plane.route_token(),
+                                session.timepoint.get(),
+                                session.tile_generation.get(),
+                            ),
                             level,
                             level_shape,
                             tiles,
@@ -9880,7 +10022,17 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
         if active_label_tiles.get_untracked() == desired {
             return;
         }
-        previous_label_tiles.set(last_complete_label_tiles.get_value());
+        let scopes = desired
+            .iter()
+            .map(|set| set.content_key.as_str())
+            .collect::<HashSet<_>>();
+        previous_label_tiles.set(
+            last_complete_label_tiles
+                .get_value()
+                .into_iter()
+                .filter(|set| scopes.contains(set.content_key.as_str()))
+                .collect(),
+        );
         pending_label_tiles.set_value(
             desired
                 .iter()
@@ -9905,7 +10057,11 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
         if active_tiles.get_untracked() == desired {
             return;
         }
-        previous_tiles.set(last_complete_tiles.get_value());
+        previous_tiles.set(last_complete_tiles.get_value().filter(|previous| {
+            desired
+                .as_ref()
+                .is_some_and(|next| previous.content_key == next.content_key)
+        }));
         pending_tiles.set_value(
             desired
                 .as_ref()
@@ -10062,6 +10218,9 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
         }
     });
     let last = StoredValue::new(None::<(i32, i32)>);
+    // Only a primary-button pointer-down may complete a drawing gesture. In particular, a right
+    // click or a browser-generated pointer-cancel must never finish a stale SAM-area draft.
+    let active_pointer = StoredValue::new(None::<i32>);
     let pan_drag = StoredValue::new(false);
     let click_pan = StoredValue::new(None::<ClickPanGesture>);
     let annotation_drag = StoredValue::new(None::<AnnotationDrag>);
@@ -10087,6 +10246,8 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
         if ev.button() != 0 {
             return;
         }
+        ev.prevent_default();
+        active_pointer.set_value(Some(ev.pointer_id()));
         let tool = session.annotation_tool.get_untracked();
         if is_sam_tool(tool) && !session.selected_sam_model_supports(plane) {
             session.status.set(format!(
@@ -10403,6 +10564,11 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
         session.set_focus(focus);
     };
     let on_up = move |ev: web_sys::PointerEvent| {
+        if active_pointer.get_value() != Some(ev.pointer_id()) {
+            return;
+        }
+        active_pointer.set_value(None);
+        ev.prevent_default();
         last.set_value(None);
         let was_panning = pan_drag.get_value();
         pan_drag.set_value(false);
@@ -10492,8 +10658,9 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 && (points[0][0] - points[1][0]).hypot(points[0][1] - points[1][1]) > 1e-6
             {
                 session.create_sam_work_area(plane, [points[0], points[1]]);
+            } else {
+                session.annotation_draft.set(Vec::new());
             }
-            session.annotation_draft.set(Vec::new());
         } else if tool == AnnotationTool::SamBox {
             let points = session.annotation_draft.get_untracked();
             if points.len() == 2
@@ -10543,6 +10710,22 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     session.edit_sam_prompts(|prompts| prompts.mask_strokes.push(stroke));
                 }
             }
+            session.annotation_draft.set(Vec::new());
+        }
+    };
+    let on_cancel = move |ev: web_sys::PointerEvent| {
+        if active_pointer.get_value() != Some(ev.pointer_id()) {
+            return;
+        }
+        active_pointer.set_value(None);
+        last.set_value(None);
+        pan_drag.set_value(false);
+        click_pan.set_value(None);
+        annotation_drag.set_value(None);
+        if !matches!(
+            session.annotation_tool.get_untracked(),
+            AnnotationTool::Polygon | AnnotationTool::Polyline | AnnotationTool::SamPolygon
+        ) {
             session.annotation_draft.set(Vec::new());
         }
     };
@@ -10706,7 +10889,8 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             on:pointerdown=on_down
             on:pointermove=on_move
             on:pointerup=on_up
-            on:pointercancel=on_up
+            on:pointercancel=on_cancel
+            on:dragstart=move |ev: web_sys::DragEvent| ev.prevent_default()
             on:pointerleave=move |_| {
                 sam_brush_cursor.set(None);
                 session.clear_hovered_labels();
@@ -10721,6 +10905,9 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                         style:left=format!("{left}px") style:top=format!("{top}px")
                         style:width=format!("{width}px") style:height=format!("{height}px")/>
                 }.into_any(),
+                // A viewport frame from another cut/timepoint/recipe is not a useful fallback.
+                // Source tiles will progressively fill this pane with the requested content.
+                (Some(_), true, None, _) => view! { <span></span> }.into_any(),
                 (Some(src), false, _, Some((left, top, width, height))) => view! {
                     <img class="slice-image" src=src alt=plane.label() draggable="false"
                         style:left=format!("{left}px") style:top=format!("{top}px")
@@ -10862,7 +11049,11 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                         Some((active, display, style.clone(), owning_plane))
                     })
                 }).collect::<Vec<_>>();
-                let draft = session.annotation_draft.get();
+                let draft = if session.annotation_draft_plane.get() == plane {
+                    session.annotation_draft.get()
+                } else {
+                    Vec::new()
+                };
                 let draft_path = if draft.is_empty() { String::new() } else {
                     // Preview drag-defined shapes with the same geometry that will be saved.
                     // Treating every two-point draft as a line made a rectangle appear as a
@@ -10882,9 +11073,18 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     }
                 };
                 let sam = session.sam_prompts.get();
-                let active_sam_area = session.sam_work_area.get().map(|area| area.id);
+                let selected_sam_area = session.sam_work_area.get();
+                let active_sam_area = selected_sam_area.as_ref().map(|area| area.id.clone());
                 let sam_visible = session.sam_work_area.get().is_some_and(|area| area.plane == plane);
-                let sam_areas = session.sam_work_areas.get();
+                let mut sam_areas = session.sam_work_areas.get();
+                // The selected area is also authoritative local state. Keep drawing it even if a
+                // delayed list response omitted it; generation checks normally reject that
+                // response, and this makes the overlay robust during any future list transition.
+                if let Some(area) = selected_sam_area {
+                    if !sam_areas.iter().any(|item| item.id == area.id) {
+                        sam_areas.push(area);
+                    }
+                }
                 let selected_candidate = session.sam_candidate.get();
                 // Production masks are painted by the raster canvas. This path remains only for
                 // the deterministic development fallback, which has a boundary but no mask.
