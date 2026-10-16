@@ -390,10 +390,25 @@ fn sam2_revision(path: &Path, variant: Sam2Variant) -> Result<SegmentationModelR
 
 fn sam1_vit_b_revision(path: &Path) -> Result<SegmentationModelRevision, String> {
     let revision_id = checkpoint_revision_id(path, "SAM1")?;
+    let file_name = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let (model_id, display_name) = if file_name.contains("em_organelles") {
+        (
+            "microsam-vit-b-em-organelles",
+            "microSAM ViT-B EM Organelles",
+        )
+    } else if file_name.contains("_lm") {
+        ("microsam-vit-b-lm", "microSAM ViT-B Light Microscopy")
+    } else {
+        ("sam1-vit-b", "SAM1 ViT-B")
+    };
     Ok(SegmentationModelRevision {
-        model_id: "sam1-vit-b".into(),
+        model_id: model_id.into(),
         revision_id,
-        display_name: "SAM1 ViT-B / micro-sam".into(),
+        display_name: display_name.into(),
         family: "sam1-vit".into(),
         runtime_id: "blockflow-sam1-candle-v1".into(),
         tasks: vec![SegmentationTaskKind::InteractiveBinaryInstance],
@@ -801,7 +816,7 @@ fn render_volume_frame(
                 // the one worth reading.
                 let attachments =
                     render_local_zarr_with_camera_attachments(root, size, controls)
-                        .map_err(|error| format!("{error} (portable route: {portable_error})"))?;
+                        .map_err(|error| format!("{portable_error} (Vulkan fallback: {error})"))?;
                 let (png, pfm) = palace_png::encode_attachments(&attachments).into_parts();
                 return Ok((png, pfm, "vulkan"));
             }
@@ -4191,6 +4206,7 @@ fn apply_sam_image_recipe(
                             window_start: channel.window[0],
                             window_end: channel.window[1],
                             opacity: channel.opacity,
+                            inverted: channel.inverted,
                         }
                         .into_state()?,
                     )
@@ -6448,6 +6464,11 @@ async fn dataset_region_counts(
 #[derive(Default, Deserialize)]
 struct XyTileQuery {
     windows: Option<String>,
+    /// The source timepoint is part of the immutable tile address. It must not be inferred from
+    /// mutable dataset session settings because another tab or a delayed settings request can
+    /// otherwise make the same URL return different pixels.
+    #[serde(default)]
+    t: Option<u32>,
 }
 
 #[derive(Default, Deserialize)]
@@ -6541,7 +6562,12 @@ async fn dataset_xy_tile(
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     let sessions = state.sessions.clone();
     let png = tokio::task::spawn_blocking(move || {
-        let session = sessions.session_for(&dataset, &root)?;
+        let mut session = sessions.session_for(&dataset, &root)?;
+        if let Some(timepoint) = query.t {
+            session
+                .set_timepoint(timepoint)
+                .map_err(|error| error.to_string())?;
+        }
         portable_xy_tile_png(&session, level, tile_x, tile_y, XY_TILE_EDGE, &windows)
             .map(|(png, _)| png)
     })
@@ -6588,7 +6614,12 @@ async fn dataset_plane_tile(
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     let sessions = state.sessions.clone();
     let png = tokio::task::spawn_blocking(move || {
-        let session = sessions.session_for(&dataset, &root)?;
+        let mut session = sessions.session_for(&dataset, &root)?;
+        if let Some(timepoint) = query.t {
+            session
+                .set_timepoint(timepoint)
+                .map_err(|error| error.to_string())?;
+        }
         portable_plane_tile_png(
             &session,
             plane,
@@ -8285,6 +8316,7 @@ mod tests {
                     window_start: 100.0,
                     window_end: 4000.0,
                     opacity: 0.25,
+                    inverted: false,
                 },
             )
             .unwrap();
@@ -8306,7 +8338,8 @@ mod tests {
                     color_srgb: [0; 3],
                     window_start: 0.0,
                     window_end: 1.0,
-                    opacity: 1.0
+                    opacity: 1.0,
+                    inverted: false,
                 }
             )
             .is_err());

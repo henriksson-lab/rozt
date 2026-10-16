@@ -352,6 +352,7 @@ pub struct ChannelSummary {
     pub window_start: f64,
     pub window_end: f64,
     pub opacity: f32,
+    pub inverted: bool,
 }
 
 /// A local, canonicalized OME-Zarr address for one image layer.  The layer plan selects display
@@ -925,6 +926,7 @@ impl LocalSession {
                             window_start: state.window.start,
                             window_end: state.window.end,
                             opacity: state.opacity,
+                            inverted: state.inverted,
                         })
                         .collect(),
                 }
@@ -3348,8 +3350,6 @@ fn image_layer_for_dataset(
         "uint32" | "<u4" => u32::MAX as f64,
         _ => 1.0,
     };
-    let disabled_window = ChannelWindow::new(0.0, dtype_max)
-        .map_err(|error| SessionError::LayerSource(error.to_string()))?;
     let mut used_colors = Vec::new();
     let channels = (0..channel_count)
         .map(|index| {
@@ -3387,17 +3387,8 @@ fn image_layer_for_dataset(
             let selected_window = ChannelWindow::new(window[0], window[1]).map_err(|error| {
                 SessionError::LayerSource(format!("invalid OME display window: {error}"))
             })?;
-            ChannelState::new(
-                enabled,
-                color_srgb,
-                if enabled {
-                    selected_window
-                } else {
-                    disabled_window
-                },
-                1.0,
-            )
-            .map_err(|error| SessionError::LayerSource(error.to_string()))
+            ChannelState::new(enabled, color_srgb, selected_window, 1.0)
+                .map_err(|error| SessionError::LayerSource(error.to_string()))
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok((Layer::image(layer_id, name, transform, channels), source))
@@ -4328,6 +4319,7 @@ mod tests {
             color_srgb: [10, 200, 30],
             window: ChannelWindow::new(1000.0, 4000.0).unwrap(),
             opacity: 0.25,
+            inverted: false,
         };
         session.set_channel_state(layer, 0, state.clone()).unwrap();
         let after = session.layer_channels();

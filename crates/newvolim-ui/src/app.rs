@@ -469,6 +469,9 @@ pub struct SamAreaContextMenu {
     pub client: [i32; 2],
     pub id: String,
     pub name: String,
+    /// Point in the active area's prompt vector hit by this right click. `None` means the area
+    /// rectangle itself was hit.
+    pub point_index: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -548,7 +551,7 @@ struct SliceTilePlacement {
 #[derive(Clone, Debug, PartialEq)]
 struct SliceTileSet {
     /// Image identity excluding viewport and pyramid level, which may reuse old pixels.
-    content_key: String,
+    content_key: TileContentKey,
     level: usize,
     tiles: Vec<SliceTilePlacement>,
 }
@@ -558,10 +561,23 @@ struct LabelTileSet {
     name: String,
     key: String,
     /// Label identity excluding viewport and pyramid level.
-    content_key: String,
+    content_key: TileContentKey,
     level: usize,
     level_shape: [u32; 3],
     tiles: Vec<SliceTilePlacement>,
+}
+
+/// Semantic identity of pixels in a progressive plane-tile layer. Viewport bounds and pyramid
+/// level are deliberately absent because those transitions may reproject pixels. Every field
+/// that can change pixel values is mandatory.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct TileContentKey {
+    dataset: String,
+    source: String,
+    plane: Plane,
+    cut: u32,
+    timepoint: u32,
+    render_generation: u64,
 }
 
 /// UI name retained while the implementation migrates to the shared protocol vocabulary.
@@ -1127,8 +1143,16 @@ impl Session {
                         .as_ref()
                         .is_some_and(|id| models.iter().any(|model| &model.revision_id == id))
                     {
-                        self.sam_model_revision_id
-                            .set(models.first().map(|model| model.revision_id.clone()));
+                        // The server catalog is sorted for stable presentation, not by runtime
+                        // cost. In particular, Base+ sorts before Small and Tiny. Pick the
+                        // responsive interactive model deliberately instead of making catalog
+                        // ordering an accidental performance policy.
+                        let default = models
+                            .iter()
+                            .find(|model| model.model_id == "sam2.1-hiera-tiny")
+                            .or_else(|| models.first())
+                            .map(|model| model.revision_id.clone());
+                        self.sam_model_revision_id.set(default);
                     }
                     self.segmentation_models.set(models);
                 }
@@ -2065,14 +2089,23 @@ impl Session {
         self.remember_sam_prompts();
         self.sam_prompt_redo.set(Vec::new());
         self.sam_preview.set(None);
-        let z = self.crosshair.get_untracked()[2];
+        self.error.set(None);
+        // `SamPromptSet::z` is the index along the work area's cut axis. The name is retained
+        // for wire compatibility, but XZ cuts on Y and YZ cuts on X. Using XYZ axis 2 here made
+        // every side-plane edit fail durable work-area validation and left Preview racing stale
+        // prompts/model state.
+        let z = self
+            .sam_work_area
+            .get_untracked()
+            .map(|area| area.z)
+            .unwrap_or_else(|| self.crosshair.get_untracked()[Axis3::Z.index()]);
         self.sam_prompts.update(|prompts| {
             prompts.revision = prompts.revision.wrapping_add(1);
             prompts.z = z;
             edit(prompts);
         });
         self.queue_sam_work_area_save();
-        self.status.set("SAM prompts changed; press Preview".into());
+        self.status.set("SAM prompts changed; saving…".into());
     }
 
     fn undo_sam_prompt(self) {
@@ -2142,6 +2175,16 @@ impl Session {
             prompts.mask_strokes.clear();
         });
         self.annotation_draft.set(Vec::new());
+    }
+
+    fn delete_sam_point(self, index: usize) {
+        if index >= self.sam_prompts.get_untracked().points.len() {
+            return;
+        }
+        self.edit_sam_prompts(|prompts| {
+            prompts.points.remove(index);
+        });
+        self.status.set("SAM point deleted; press Preview".into());
     }
 
     fn discard_sam_mask_session(self) {
@@ -2332,18 +2375,27 @@ impl Session {
         else {
             return;
         };
-        if self.sam_work_area.get_untracked().is_none() {
+        let Some(area) = self.sam_work_area.get_untracked() else {
             self.fail("Draw or select a SAM work area before Preview");
             return;
-        }
-        if self.sam_area_save_inflight.get_untracked() || self.sam_area_save_dirty.get_untracked() {
+        };
+        let prompts = self.sam_prompts.get_untracked();
+        let local_state_not_acknowledged = area.prompts != prompts
+            || area.model_revision_id != self.sam_model_revision_id.get_untracked();
+        if self.sam_area_save_inflight.get_untracked()
+            || self.sam_area_save_dirty.get_untracked()
+            || local_state_not_acknowledged
+        {
             self.sam_preview_after_save.set_value(true);
             self.sam_inference.set(true);
             self.status
                 .set("Saving SAM prompts, then updating the preview…".into());
+            if !self.sam_area_save_inflight.get_untracked() {
+                self.sam_area_save_dirty.set(true);
+                self.save_sam_work_area();
+            }
             return;
         }
-        let prompts = self.sam_prompts.get_untracked();
         if !sam_prompts_can_preview(&prompts)
             && !self
                 .sam_mask_session
@@ -2816,6 +2868,7 @@ impl Session {
                                 .copied()
                                 .unwrap_or([channel.window_start, channel.window_end]),
                             opacity: channel.opacity,
+                            inverted: channel.inverted,
                         })
                 })
                 .collect(),
@@ -2835,7 +2888,17 @@ impl Session {
                     if self.dataset.get_untracked().as_ref() == Some(&dataset)
                         && self.sam_work_areas_generation.get_value() == generation =>
                 {
+                    let sole_area = (areas.len() == 1).then(|| areas[0].id.clone());
                     self.sam_work_areas.set(areas);
+                    // A persisted work area being visible in the sidebar while every prompt tool
+                    // is disabled looks like a broken editor. With no choice to resolve, make the
+                    // sole area active immediately. Multiple areas still require an explicit
+                    // selection because changing the active plane/focus is consequential.
+                    if self.sam_work_area.get_untracked().is_none() {
+                        if let Some(id) = sole_area {
+                            self.select_sam_work_area(Some(id));
+                        }
+                    }
                 }
                 Ok(_) => {}
                 Err(message) => self.fail(message),
@@ -3331,6 +3394,8 @@ impl Session {
                 if saved_ok {
                     self.request_sam_preview();
                 }
+            } else if saved_ok {
+                self.status.set("SAM prompts saved; press Preview".into());
             }
         });
     }
@@ -6164,6 +6229,7 @@ impl Session {
                 if slot.enabled != state.enabled
                     || slot.color_srgb != state.color_srgb
                     || slot.opacity != state.opacity
+                    || slot.inverted != state.inverted
                 {
                     self.channel_tile_dirty.set_value(true);
                 }
@@ -6172,6 +6238,7 @@ impl Session {
                 slot.window_start = state.window_start;
                 slot.window_end = state.window_end;
                 slot.opacity = state.opacity;
+                slot.inverted = state.inverted;
             }
         });
         let edit = ChannelEdit {
@@ -9082,15 +9149,33 @@ fn SamAreaContextMenuView() -> impl IntoView {
     let session = expect_context::<Session>();
     view! { <Show when=move || session.sam_area_context_menu.get().is_some()>
         {move || session.sam_area_context_menu.get().map(|menu| {
-            let id = menu.id.clone();
+            let activate_id = menu.id.clone();
+            let delete_id = menu.id.clone();
+            let point_index = menu.point_index;
+            let active = session
+                .sam_work_area
+                .get_untracked()
+                .is_some_and(|area| area.id == menu.id);
             view! {
                 <div class="object-context-menu" style:left=format!("{}px", menu.client[0])
                     style:top=format!("{}px", menu.client[1])
                     on:pointerleave=move |_| session.sam_area_context_menu.set(None)>
                     <div class="context-title">{format!("SAM area · {}", menu.name)}</div>
+                    <Show when=move || point_index.is_some()>
+                        <button class="danger" on:click=move |_| {
+                            if let Some(index) = point_index {
+                                session.delete_sam_point(index);
+                            }
+                            session.sam_area_context_menu.set(None);
+                        }>"Delete point"</button>
+                    </Show>
+                    <button disabled=active on:click=move |_| {
+                        session.select_sam_work_area(Some(activate_id.clone()));
+                        session.sam_area_context_menu.set(None);
+                    }>{if active { "Active work area" } else { "Make active" }}</button>
                     <button class="danger" on:click=move |_| {
                         session.sam_area_context_menu.set(None);
-                        session.delete_sam_work_area_by_id(id.clone());
+                        session.delete_sam_work_area_by_id(delete_id.clone());
                     }>"Delete area"</button>
                 </div>
             }
@@ -9540,6 +9625,26 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
         let units = session.spatial_units.get();
         scale_bar_spec(pixels_per_voxel, spacing, units[h_axis].as_deref())
     };
+    // Crosshair motion in either of the other panes changes this pane's semantic slice. Starting
+    // an HTTP image request for every pointer event floods the browser and server with work that
+    // cannot commit. Placement still follows `focus` immediately; only source cut selection is
+    // coalesced to the last value after a short quiet period.
+    let render_cut = RwSignal::new(session.crosshair.get_untracked()[plane.axes().2]);
+    let render_cut_revision = StoredValue::new(0_u64);
+    Effect::new(move |_| {
+        let wanted = session.crosshair.get()[plane.axes().2];
+        if wanted == render_cut.get_untracked() {
+            return;
+        }
+        let revision = render_cut_revision.get_value().wrapping_add(1);
+        render_cut_revision.set_value(revision);
+        spawn_local(async move {
+            gloo_timers::future::TimeoutFuture::new(75).await;
+            if render_cut_revision.get_value() == revision {
+                render_cut.set(wanted);
+            }
+        });
+    });
     // A completed viewport remains a correctly registered fallback while focus and zoom move.
     // Reproject it immediately; source-aligned tiles below progressively replace it.
     let cached_view_placement = move || -> Option<(f64, f64, f64, f64)> {
@@ -9667,9 +9772,10 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                         &dataset,
                         plane,
                         level as u32,
-                        session.crosshair.get()[plane.axes().2],
+                        render_cut.get(),
                         tile_x,
                         tile_y,
+                        session.timepoint.get(),
                         generation,
                         &windows,
                     ),
@@ -9681,12 +9787,14 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             }
         }
         Some(SliceTileSet {
-            content_key: format!(
-                "{dataset}:{}:{}:{}:{generation}",
-                plane.route_token(),
-                session.crosshair.get()[plane.axes().2],
-                session.timepoint.get(),
-            ),
+            content_key: TileContentKey {
+                dataset,
+                source: "image".into(),
+                plane,
+                cut: render_cut.get(),
+                timepoint: session.timepoint.get(),
+                render_generation: generation,
+            },
             level,
             tiles,
         })
@@ -9736,7 +9844,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
         ];
         let origin = session.origin.get();
         let generation = session.feature_generation.get();
-        let cut = session.crosshair.get()[plane.axes().2];
+        let cut = render_cut.get();
         let mut sets = session
             .label_layers
             .get()
@@ -9893,12 +10001,14 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                         layer.summary.name,
                         plane.route_token()
                     ),
-                    content_key: format!(
-                        "{dataset}:{}:{}:{cut}:{}:{generation}",
-                        layer.summary.name,
-                        plane.route_token(),
-                        session.timepoint.get(),
-                    ),
+                    content_key: TileContentKey {
+                        dataset: dataset.clone(),
+                        source: format!("label:{}", layer.summary.name),
+                        plane,
+                        cut,
+                        timepoint: session.timepoint.get(),
+                        render_generation: generation,
+                    },
                     level,
                     level_shape,
                     tiles,
@@ -9976,13 +10086,14 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                                 preview.job_id,
                                 plane.route_token()
                             ),
-                            content_key: format!(
-                                "{dataset}:@job-preview:{}:{}:{cut}:{}:{}",
-                                preview.job_id,
-                                plane.route_token(),
-                                session.timepoint.get(),
-                                session.tile_generation.get(),
-                            ),
+                            content_key: TileContentKey {
+                                dataset: dataset.clone(),
+                                source: format!("job-preview:{}", preview.job_id),
+                                plane,
+                                cut,
+                                timepoint: session.timepoint.get(),
+                                render_generation: session.tile_generation.get(),
+                            },
                             level,
                             level_shape,
                             tiles,
@@ -10012,67 +10123,72 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
         )
     };
     let active_label_tiles = RwSignal::new(Vec::<LabelTileSet>::new());
-    let previous_label_tiles = RwSignal::new(Vec::<LabelTileSet>::new());
-    let last_complete_label_tiles = StoredValue::new(Vec::<LabelTileSet>::new());
-    let pending_label_tiles = StoredValue::new(HashSet::<String>::new());
-    let label_tile_transition = RwSignal::new(0_u64);
-    let label_tiles_ready = RwSignal::new(true);
+    let committed_label_tiles = RwSignal::new(Vec::<LabelTileSet>::new());
+    // Full tile URLs are immutable content addresses: dataset, plane, cut, timepoint, render
+    // generation and style are all encoded in them. DOM nodes can survive a keyed transition,
+    // so readiness must outlive an individual `onload` closure as well.
+    let loaded_label_tiles = StoredValue::new(HashSet::<String>::new());
+    let pending_label_tiles = RwSignal::new(HashSet::<String>::new());
+    let label_tile_epoch = RwSignal::new(0_u64);
+    let label_progressive = RwSignal::new(false);
     Effect::new(move |_| {
         let desired = label_tile_sets();
         if active_label_tiles.get_untracked() == desired {
             return;
         }
-        let scopes = desired
+        let committed = committed_label_tiles.get_untracked();
+        label_progressive.set(
+            !desired.is_empty()
+                && desired.iter().all(|next| {
+                    committed
+                        .iter()
+                        .any(|old| old.content_key == next.content_key)
+                }),
+        );
+        label_tile_epoch.update(|epoch| *epoch = epoch.wrapping_add(1));
+        let pending = desired
             .iter()
-            .map(|set| set.content_key.as_str())
+            .flat_map(|set| set.tiles.iter().map(|tile| tile.src.clone()))
+            .filter(|url| !loaded_label_tiles.with_value(|loaded| loaded.contains(url)))
             .collect::<HashSet<_>>();
-        previous_label_tiles.set(
-            last_complete_label_tiles
-                .get_value()
-                .into_iter()
-                .filter(|set| scopes.contains(set.content_key.as_str()))
-                .collect(),
-        );
-        pending_label_tiles.set_value(
-            desired
-                .iter()
-                .flat_map(|set| set.tiles.iter().map(|tile| tile.src.clone()))
-                .collect(),
-        );
-        label_tile_transition.update(|transition| *transition = transition.wrapping_add(1));
-        label_tiles_ready.set(pending_label_tiles.get_value().is_empty());
+        pending_label_tiles.set(pending.clone());
         active_label_tiles.set(desired.clone());
-        if pending_label_tiles.get_value().is_empty() {
-            last_complete_label_tiles.set_value(desired);
-            previous_label_tiles.set(Vec::new());
+        if pending.is_empty() {
+            committed_label_tiles.set(desired);
         }
     });
     let active_tiles = RwSignal::new(None::<SliceTileSet>);
-    let previous_tiles = RwSignal::new(None::<SliceTileSet>);
-    let last_complete_tiles = StoredValue::new(None::<SliceTileSet>);
-    let pending_tiles = StoredValue::new(HashSet::<String>::new());
-    let tile_transition = RwSignal::new(0_u64);
+    let committed_tiles = RwSignal::new(None::<SliceTileSet>);
+    let loaded_tiles = StoredValue::new(HashSet::<String>::new());
+    let pending_tiles = RwSignal::new(HashSet::<String>::new());
+    let tile_epoch = RwSignal::new(0_u64);
+    let tile_progressive = RwSignal::new(false);
     Effect::new(move |_| {
         let desired = visible_tiles();
         if active_tiles.get_untracked() == desired {
             return;
         }
-        previous_tiles.set(last_complete_tiles.get_value().filter(|previous| {
-            desired
-                .as_ref()
-                .is_some_and(|next| previous.content_key == next.content_key)
-        }));
-        pending_tiles.set_value(
-            desired
-                .as_ref()
-                .map(|set| set.tiles.iter().map(|tile| tile.src.clone()).collect())
-                .unwrap_or_default(),
+        tile_progressive.set(
+            committed_tiles
+                .get_untracked()
+                .zip(desired.clone())
+                .is_some_and(|(old, next)| old.content_key == next.content_key),
         );
-        tile_transition.update(|transition| *transition = transition.wrapping_add(1));
+        tile_epoch.update(|epoch| *epoch = epoch.wrapping_add(1));
+        let pending = desired
+            .as_ref()
+            .map(|set| {
+                set.tiles
+                    .iter()
+                    .map(|tile| tile.src.clone())
+                    .filter(|url| !loaded_tiles.with_value(|loaded| loaded.contains(url)))
+                    .collect::<HashSet<_>>()
+            })
+            .unwrap_or_default();
+        pending_tiles.set(pending.clone());
         active_tiles.set(desired.clone());
-        if pending_tiles.get_value().is_empty() {
-            last_complete_tiles.set_value(desired);
-            previous_tiles.set(None);
+        if pending.is_empty() {
+            committed_tiles.set(desired);
         }
     });
     Effect::new(move |_| {
@@ -10250,7 +10366,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
         active_pointer.set_value(Some(ev.pointer_id()));
         let tool = session.annotation_tool.get_untracked();
         if is_sam_tool(tool) && !session.selected_sam_model_supports(plane) {
-            session.status.set(format!(
+            session.fail(format!(
                 "The selected segmentation model does not support {} prompts",
                 plane.label()
             ));
@@ -10261,6 +10377,10 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
         if !panning {
             session.annotation_draft_plane.set(plane);
             let Some((at, scale)) = world_at(&ev) else {
+                if is_sam_tool(tool) {
+                    session
+                        .fail("Cannot place a SAM prompt because this pane has no image geometry");
+                }
                 return;
             };
             if matches!(
@@ -10272,24 +10392,28 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             ) || is_sam_brush_tool(tool)
             {
                 let Some(area) = session.sam_work_area.get_untracked() else {
-                    session
-                        .status
-                        .set("Draw or select a SAM work area first".into());
+                    session.fail("Draw or select a SAM work area first");
                     return;
                 };
                 if area.plane != plane {
-                    session.status.set(format!(
+                    session.fail(format!(
                         "The active work area is on {}; select or draw one on {}",
                         area.plane.label(),
                         plane.label()
                     ));
                     return;
                 }
+                let displayed_cut = session.crosshair.get_untracked()[plane.axes().2];
+                if displayed_cut != area.z {
+                    session.fail(format!(
+                        "The active work area is on {} slice {}; return to that slice before adding prompts",
+                        plane.label(), area.z
+                    ));
+                    return;
+                }
                 let [x0, y0, x1, y1] = area.bounds.map(f64::from);
                 if at[0] < x0 || at[1] < y0 || at[0] >= x1 || at[1] >= y1 {
-                    session
-                        .status
-                        .set("SAM prompts must be inside the active work area".into());
+                    session.fail("SAM prompts must be inside the active work area");
                     return;
                 }
             }
@@ -10804,7 +10928,36 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             focus[v_axis] + (ev.client_y() as f64 - rect.top() - height * 0.5) / scale[1],
         ];
         {
-            let active = session.sam_work_area.get_untracked().map(|area| area.id);
+            let active_area = session.sam_work_area.get_untracked();
+            let active = active_area.as_ref().map(|area| area.id.clone());
+            let point_index = active_area
+                .as_ref()
+                .filter(|area| area.plane == plane)
+                .and_then(|_| {
+                    session
+                        .sam_prompts
+                        .get_untracked()
+                        .points
+                        .iter()
+                        .enumerate()
+                        .map(|(index, point)| {
+                            (index, (point.xy[0] - at[0]).hypot(point.xy[1] - at[1]))
+                        })
+                        .filter(|(_, distance)| *distance <= 10.0 / hit_scale)
+                        .min_by(|left, right| left.1.total_cmp(&right.1))
+                        .map(|(index, _)| index)
+                });
+            if let (Some(area), Some(point_index)) = (active_area.as_ref(), point_index) {
+                ev.prevent_default();
+                session.object_context_menu.set(None);
+                session.sam_area_context_menu.set(Some(SamAreaContextMenu {
+                    client: [ev.client_x(), ev.client_y()],
+                    id: area.id.clone(),
+                    name: area.name.clone(),
+                    point_index: Some(point_index),
+                }));
+                return;
+            }
             let area = session
                 .sam_work_areas
                 .get_untracked()
@@ -10830,6 +10983,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     client: [ev.client_x(), ev.client_y()],
                     id: area.id,
                     name: area.name,
+                    point_index: None,
                 }));
                 return;
             }
@@ -10916,10 +11070,11 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 (Some(src), _, _, _) => view! { <img class="pane-image" src=src alt=plane.label() draggable="false"/> }.into_any(),
                 (None, _, _, _) => view! { <div class="pane-empty">"waiting for slices…"</div> }.into_any(),
             }}
-            <div class="slice-tile-layer previous" style:transform=move || previous_tiles.get()
-                .map(|set| tile_layer_transform(set.level)).unwrap_or_default()>
+            <div class="slice-tile-layer previous" style:transform=move || committed_tiles.get()
+                .map(|set| tile_layer_transform(set.level)).unwrap_or_default()
+                style:opacity=move || if pending_tiles.get().is_empty() { "0" } else { "1" }>
                 <For
-                    each=move || previous_tiles.get().map(|set| set.tiles).unwrap_or_default()
+                    each=move || committed_tiles.get().map(|set| set.tiles).unwrap_or_default()
                     key=|tile| tile.src.clone()
                     children=|tile| view! {
                         <img class="slice-tile loaded" src=tile.src draggable="false"
@@ -10931,23 +11086,33 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 />
             </div>
             <div class="slice-tile-layer active" style:transform=move || active_tiles.get()
-                .map(|set| tile_layer_transform(set.level)).unwrap_or_default()>
+                .map(|set| tile_layer_transform(set.level)).unwrap_or_default()
+                style:opacity=move || if tile_progressive.get() || pending_tiles.get().is_empty() { "1" } else { "0" }>
                 <For
-                    each=move || active_tiles.get().map(|set| set.tiles).unwrap_or_default()
-                    key=|tile| tile.src.clone()
-                    children=move |tile| {
-                        let loaded = RwSignal::new(false);
+                    each=move || {
+                        let epoch = tile_epoch.get();
+                        active_tiles.get().map(|set| set.tiles.into_iter().map(|tile|(epoch,tile)).collect::<Vec<_>>()).unwrap_or_default()
+                    }
+                    key=|(epoch, tile): &(u64, SliceTilePlacement)| (*epoch, tile.src.clone())
+                    children=move |(epoch, tile)| {
                         let src = tile.src.clone();
-                        let transition = tile_transition.get_untracked();
+                        let loaded = RwSignal::new(
+                            loaded_tiles.with_value(|urls| urls.contains(&src))
+                        );
                         view! {
                             <img class="slice-tile" class:loaded=move || loaded.get()
                                 src=tile.src draggable="false" on:load=move |_| {
                                     loaded.set(true);
-                                    if tile_transition.get_untracked() != transition { return; }
-                                    pending_tiles.update_value(|pending| { pending.remove(&src); });
-                                    if pending_tiles.get_value().is_empty() {
-                                        last_complete_tiles.set_value(active_tiles.get_untracked());
-                                        previous_tiles.set(None);
+                                    loaded_tiles.update_value(|urls| { urls.insert(src.clone()); });
+                                    // Only the currently desired transaction may commit. A stale
+                                    // load may warm the URL cache, but it cannot alter the frame.
+                                    if tile_epoch.get_untracked() != epoch { return; }
+                                    let mut complete = false;
+                                    pending_tiles.update(|pending| {
+                                        if pending.remove(&src) { complete = pending.is_empty(); }
+                                    });
+                                    if complete {
+                                        committed_tiles.set(active_tiles.get_untracked());
                                     }
                                 }
                                 style:left=format!("{}px", tile.source_x)
@@ -10958,31 +11123,33 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     }
                 />
             </div>
-            {move||previous_label_tiles.get().into_iter().map(|set|{
+            {move||committed_label_tiles.get().into_iter().map(|set|{
                 let opacity_name=set.name.clone();
                 view!{
                 <div class="slice-tile-layer label-tiles" data-layer=set.key style:transform=label_transform(set.level_shape)
-                    style:opacity=move || if opacity_name.starts_with("@job-preview:") {"0.72".into()} else {session.label_layers.get().iter().find(|layer|layer.summary.name==opacity_name).map(|layer|layer.opacity).unwrap_or(0.0).to_string()}>
+                    style:opacity=move || if pending_label_tiles.get().is_empty(){"0".into()}else if opacity_name.starts_with("@job-preview:") {"0.72".into()} else {session.label_layers.get().iter().find(|layer|layer.summary.name==opacity_name).map(|layer|layer.opacity).unwrap_or(0.0).to_string()}>
                     {set.tiles.into_iter().map(|tile|view!{<img class="slice-tile loaded" src=tile.src draggable="false" style:left=format!("{}px",tile.source_x) style:top=format!("{}px",tile.source_y) style:width=format!("{}px",tile.source_width) style:height=format!("{}px",tile.source_height)/>}).collect_view()}
                 </div>
             }}).collect_view()}
             {move||active_label_tiles.get().into_iter().map(|set|{
                 let opacity_name=set.name.clone();
+                let epoch=label_tile_epoch.get();
                 view!{
                 <div class="slice-tile-layer label-tiles" data-layer=set.key
                     style:transform=label_transform(set.level_shape)
-                    style:opacity=move || if label_tiles_ready.get() {if opacity_name.starts_with("@job-preview:") {"0.72".into()} else {session.label_layers.get().iter().find(|layer|layer.summary.name==opacity_name).map(|layer|layer.opacity).unwrap_or(0.0).to_string()}}else{"0".into()}>
+                    style:opacity=move || if !label_progressive.get()&&!pending_label_tiles.get().is_empty(){"0".into()}else if opacity_name.starts_with("@job-preview:") {"0.72".into()} else {session.label_layers.get().iter().find(|layer|layer.summary.name==opacity_name).map(|layer|layer.opacity).unwrap_or(0.0).to_string()}>
                     {set.tiles.into_iter().map(|tile|{
                         let src=tile.src.clone();
-                        let transition=label_tile_transition.get_untracked();
-                        view!{<img class="slice-tile loaded" src=tile.src draggable="false"
+                        let loaded=RwSignal::new(loaded_label_tiles.with_value(|urls|urls.contains(&src)));
+                        view!{<img class="slice-tile" class:loaded=move||loaded.get() src=tile.src draggable="false"
                             on:load=move |_| {
-                                if label_tile_transition.get_untracked()!=transition{return;}
-                                pending_label_tiles.update_value(|pending|{pending.remove(&src);});
-                                if pending_label_tiles.get_value().is_empty(){
-                                    last_complete_label_tiles.set_value(active_label_tiles.get_untracked());
-                                    previous_label_tiles.set(Vec::new());
-                                    label_tiles_ready.set(true);
+                                loaded.set(true);
+                                loaded_label_tiles.update_value(|urls|{urls.insert(src.clone());});
+                                if label_tile_epoch.get_untracked()!=epoch{return;}
+                                let mut complete=false;
+                                pending_label_tiles.update(|pending|if pending.remove(&src){complete=pending.is_empty()});
+                                if complete{
+                                    committed_label_tiles.set(active_label_tiles.get_untracked());
                                 }
                             }
                             style:left=format!("{}px",tile.source_x) style:top=format!("{}px",tile.source_y)
@@ -13331,6 +13498,166 @@ fn set_contrast_endpoint(window: RwSignal<[f64; 2]>, value: f64, endpoint: usize
     });
 }
 
+fn rgb_to_hsv(rgb: [u8; 3]) -> [f64; 3] {
+    let [red, green, blue] = rgb.map(|value| f64::from(value) / 255.0);
+    let maximum = red.max(green).max(blue);
+    let minimum = red.min(green).min(blue);
+    let delta = maximum - minimum;
+    let hue = if delta == 0.0 {
+        0.0
+    } else if maximum == red {
+        60.0 * ((green - blue) / delta).rem_euclid(6.0)
+    } else if maximum == green {
+        60.0 * ((blue - red) / delta + 2.0)
+    } else {
+        60.0 * ((red - green) / delta + 4.0)
+    };
+    [
+        hue,
+        if maximum == 0.0 { 0.0 } else { delta / maximum },
+        maximum,
+    ]
+}
+
+fn hsv_to_rgb([hue, saturation, value]: [f64; 3]) -> [u8; 3] {
+    let chroma = value * saturation;
+    let sector = hue.rem_euclid(360.0) / 60.0;
+    let secondary = chroma * (1.0 - (sector.rem_euclid(2.0) - 1.0).abs());
+    let [red, green, blue] = match sector.floor() as u8 {
+        0 => [chroma, secondary, 0.0],
+        1 => [secondary, chroma, 0.0],
+        2 => [0.0, chroma, secondary],
+        3 => [0.0, secondary, chroma],
+        4 => [secondary, 0.0, chroma],
+        _ => [chroma, 0.0, secondary],
+    };
+    let offset = value - chroma;
+    [red, green, blue].map(|component| ((component + offset) * 255.0).round() as u8)
+}
+
+fn color_pointer_fraction(ev: &web_sys::PointerEvent) -> Option<[f64; 2]> {
+    let target = ev.current_target()?.dyn_into::<web_sys::Element>().ok()?;
+    let rect = target.get_bounding_client_rect();
+    Some([
+        ((f64::from(ev.client_x()) - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0),
+        ((f64::from(ev.client_y()) - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0),
+    ])
+}
+
+#[component]
+fn ChannelColorPicker(
+    label: String,
+    state: RwSignal<ChannelStateInput>,
+    commit: Callback<()>,
+) -> impl IntoView {
+    let initial = rgb_to_hsv(state.get_untracked().color_srgb);
+    let hue = RwSignal::new(initial[0]);
+    let saturation = RwSignal::new(initial[1]);
+    let value = RwSignal::new(initial[2]);
+    let sv_drag = StoredValue::new(false);
+    let hue_drag = StoredValue::new(false);
+    let sync_color = move || {
+        state.update(|current| {
+            current.color_srgb = hsv_to_rgb([
+                hue.get_untracked(),
+                saturation.get_untracked(),
+                value.get_untracked(),
+            ]);
+        });
+    };
+    let update_sv = move |ev: &web_sys::PointerEvent| {
+        if let Some([x, y]) = color_pointer_fraction(ev) {
+            saturation.set(x);
+            value.set(1.0 - y);
+            sync_color();
+        }
+    };
+    let update_hue = move |ev: &web_sys::PointerEvent| {
+        if let Some([x, _]) = color_pointer_fraction(ev) {
+            hue.set(x * 360.0);
+            sync_color();
+        }
+    };
+    view! {
+        <details class="channel-color-control">
+            <summary aria-label=format!("Choose color for {label}") title="Channel color">
+                <span class="channel-color-swatch"
+                    style:background-color=move || color_hex(state.get().color_srgb)></span>
+            </summary>
+            <div class="channel-color-popup">
+                <div class="channel-color-sv"
+                    style:background-color=move || format!("hsl({} 100% 50%)", hue.get())
+                    on:pointerdown=move |ev: web_sys::PointerEvent| {
+                        if ev.button() == 0 {
+                            sv_drag.set_value(true);
+                            update_sv(&ev);
+                            if let Some(target) = ev.current_target().and_then(|target| target.dyn_into::<web_sys::Element>().ok()) {
+                                let _ = target.set_pointer_capture(ev.pointer_id());
+                            }
+                            ev.prevent_default();
+                        }
+                    }
+                    on:pointermove=move |ev: web_sys::PointerEvent| {
+                        if sv_drag.get_value() && ev.buttons() & 1 != 0 { update_sv(&ev); }
+                    }
+                    on:pointerup=move |ev: web_sys::PointerEvent| {
+                        if sv_drag.get_value() { update_sv(&ev); commit.run(()); }
+                        sv_drag.set_value(false);
+                    }
+                    on:pointercancel=move |_| sv_drag.set_value(false)>
+                    <span class="channel-color-sv-cursor"
+                        style:left=move || format!("{}%", saturation.get() * 100.0)
+                        style:top=move || format!("{}%", (1.0 - value.get()) * 100.0)></span>
+                </div>
+                <div class="channel-color-hue"
+                    on:pointerdown=move |ev: web_sys::PointerEvent| {
+                        if ev.button() == 0 {
+                            hue_drag.set_value(true);
+                            update_hue(&ev);
+                            if let Some(target) = ev.current_target().and_then(|target| target.dyn_into::<web_sys::Element>().ok()) {
+                                let _ = target.set_pointer_capture(ev.pointer_id());
+                            }
+                            ev.prevent_default();
+                        }
+                    }
+                    on:pointermove=move |ev: web_sys::PointerEvent| {
+                        if hue_drag.get_value() && ev.buttons() & 1 != 0 { update_hue(&ev); }
+                    }
+                    on:pointerup=move |ev: web_sys::PointerEvent| {
+                        if hue_drag.get_value() { update_hue(&ev); commit.run(()); }
+                        hue_drag.set_value(false);
+                    }
+                    on:pointercancel=move |_| hue_drag.set_value(false)>
+                    <span class="channel-color-hue-cursor"
+                        style:left=move || format!("{}%", hue.get() / 3.6)></span>
+                </div>
+                <div class="channel-color-fields">
+                    <span class="channel-color-preview"
+                        style:background-color=move || color_hex(state.get().color_srgb)></span>
+                    <input aria-label="Hex channel color" maxlength="7"
+                        prop:value=move || color_hex(state.get().color_srgb)
+                        on:change=move |ev| {
+                            if let Some(rgb) = parse_color_hex(&event_target_value(&ev)) {
+                                let hsv = rgb_to_hsv(rgb);
+                                hue.set(hsv[0]); saturation.set(hsv[1]); value.set(hsv[2]);
+                                state.update(|current| current.color_srgb = rgb);
+                                commit.run(());
+                            }
+                        }/>
+                    <button title="Reverse the channel intensity transfer"
+                        class:active=move || state.get().inverted
+                        on:click=move |_| {
+                            state.update(|current| current.inverted = !current.inverted);
+                            commit.run(());
+                        }>
+                        {move || if state.get().inverted { "Inverted" } else { "Invert" }}
+                    </button>
+                </div>
+            </div>
+        </details>
+    }
+}
+
 #[component]
 fn ContrastRange(
     label: &'static str,
@@ -13459,17 +13786,7 @@ fn ChannelRow(layer_id: u64, channel: ChannelSummary) -> impl IntoView {
                     on:change=move |ev| { state.update(|s| s.enabled = event_target_checked(&ev)); send(); }
                 />
                 <span class="channel-name" title=channel_name.clone()>{channel_name.clone()}</span>
-                <input
-                    type="color"
-                    class="color-picker"
-                    prop:value=move || color_hex(state.get().color_srgb)
-                    on:input=move |ev| {
-                        if let Some(rgb) = parse_color_hex(&event_target_value(&ev)) {
-                            state.update(|s| s.color_srgb = rgb);
-                            send();
-                        }
-                    }
-                />
+                <ChannelColorPicker label=channel_name.clone() state=state commit=Callback::new(move |_| send())/>
             </div>
             <Show when=move || state.get().enabled>
                 <ContrastRange label="2D contrast" window=slice_window bound=bound commit=commit_slice/>

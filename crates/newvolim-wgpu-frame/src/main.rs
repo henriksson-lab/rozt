@@ -63,6 +63,7 @@ struct TransferFunction {
     color_srgb: [u8; 3],
     window: [f32; 2],
     opacity: f32,
+    inverted: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -401,6 +402,7 @@ fn transfer_function(source: &DatasetSource) -> Result<TransferFunction, String>
         color_srgb,
         window,
         opacity: 1.0,
+        inverted: false,
     })
 }
 
@@ -787,7 +789,8 @@ pub fn pack_portable_scene_layers(scene: &NativePortableSceneInput) -> Result<[u
 
 /// Fixed eight-word records for the channel table referenced by [`pack_portable_scene_layers`].
 /// Page ranges stay absolute in the common four-page pool, while colour is narrowed once to
-/// linear `f32` for the native shader.
+/// linear `f32` for the native shader. Page counts need only three bits in the four-page pool;
+/// bit 31 is the explicit inverted-transfer flag, preserving the established record stride.
 pub fn pack_portable_scene_channels(
     scene: &NativePortableSceneInput,
 ) -> Result<[u32; MAX_PORTABLE_SCENE_CHANNELS * 8], String> {
@@ -805,7 +808,7 @@ pub fn pack_portable_scene_channels(
             let base = record * 8;
             packed[base..base + 8].copy_from_slice(&[
                 channel.page_offset,
-                channel.page_count,
+                channel.page_count | if transfer.inverted { 1 << 31 } else { 0 },
                 portable_scene_f32_bits(transfer.window_start, "channel window")?,
                 portable_scene_f32_bits(transfer.window_end, "channel window")?,
                 transfer.opacity.to_bits(),
@@ -970,6 +973,7 @@ fn portable_volume_u16_channels(
                     channel.transfer.window_end as f32,
                 ],
                 opacity: channel.transfer.opacity,
+                inverted: channel.transfer.inverted,
             };
             if !transfer.window.iter().all(|value| value.is_finite()) {
                 return Err("direct-volume native-unit window cannot be represented as f32".into());
@@ -1016,6 +1020,7 @@ fn direct_volume_input(
             window_start: f64::from(transfer.window[0]),
             window_end: f64::from(transfer.window[1]),
             opacity: transfer.opacity,
+            inverted: false,
         },
     )
     .map_err(|error| error.to_string())
@@ -1403,7 +1408,7 @@ fn render_projection_channels(
     ]);
     for (index, channel) in channels.iter().enumerate() {
         let base = 12 + index * 8;
-        config[base..base + 7].copy_from_slice(&[
+        config[base..base + 8].copy_from_slice(&[
             channel.transfer.window[0].to_bits(),
             channel.transfer.window[1].to_bits(),
             channel.transfer.opacity.to_bits(),
@@ -1411,6 +1416,7 @@ fn render_projection_channels(
             channel.transfer.color_linear[0].to_bits(),
             channel.transfer.color_linear[1].to_bits(),
             channel.transfer.color_linear[2].to_bits(),
+            u32::from(channel.transfer.inverted),
         ]);
     }
     let config_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1808,7 +1814,7 @@ struct Frame {
 }
 struct Channel {
   window_start: f32, window_end: f32, opacity: f32, page_table_offset: u32,
-  red: f32, green: f32, blue: f32, _pad: u32,
+  red: f32, green: f32, blue: f32, inverted: u32,
 }
 @group(0) @binding(6) var<uniform> frame: Frame;
 @group(0) @binding(7) var<storage, read_write> ray_distance: array<f32>;
@@ -1942,6 +1948,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
           1.0,
         );
       }
+      if (channel.inverted != 0u) { intensity = 1.0 - intensity; }
       let channel_alpha = intensity * channel.opacity;
       sample_colour = sample_colour + vec3f(channel.red, channel.green, channel.blue) * channel_alpha;
       sample_opacity = min(1.0, sample_opacity + channel_alpha);
@@ -2047,7 +2054,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
           for (var channel_index = 0u; channel_index < layer.channel_count; channel_index = channel_index + 1u) {
             let channel = scene.channels[layer.channel_offset + channel_index];
             let value = f32(sample(page_table[table_offset + channel_index * (layer.width * layer.height * layer.depth) + voxel_index]));
-            let intensity = select(clamp((value - channel.window_start) / (channel.window_end - channel.window_start), 0.0, 1.0), select(0.0, 1.0, value >= channel.window_end), channel.window_start == channel.window_end);
+            var intensity = select(clamp((value - channel.window_start) / (channel.window_end - channel.window_start), 0.0, 1.0), select(0.0, 1.0, value >= channel.window_end), channel.window_start == channel.window_end);
+            if ((channel.page_count & 0x80000000u) != 0u) { intensity = 1.0 - intensity; }
             let alpha = intensity * channel.opacity;
             layer_colour = layer_colour + vec3f(channel.red, channel.green, channel.blue) * alpha;
             layer_opacity = min(1.0, layer_opacity + alpha);
@@ -2315,6 +2323,7 @@ mod tests {
             color_srgb: [255, 255, 255],
             window: [0.0, 3.0],
             opacity: 1.0,
+            inverted: false,
         };
         let submission = PortablePageSubmission::from_uploads([
             PortablePageUpload {
@@ -2346,6 +2355,7 @@ mod tests {
                 window_start: 0.0,
                 window_end: 3.0,
                 opacity: 1.0,
+                inverted: false,
             },
         )
         .unwrap();
@@ -2363,6 +2373,7 @@ mod tests {
             window_start: 0.0,
             window_end: 10.0,
             opacity: 0.5,
+            inverted: false,
         };
         let first_transform = LayerTransform::IDENTITY;
         let second_transform = LayerTransform::new([2.0, 3.0, 4.0], [5.0, 6.0, 7.0]).unwrap();
@@ -2507,6 +2518,7 @@ mod tests {
             window_start: 0.0,
             window_end: 1.0,
             opacity: 1.0,
+            inverted: false,
         };
         let scene = NativePortableSceneInput::new(
             NativePortableFrameInput::new(
@@ -2591,6 +2603,7 @@ mod tests {
             window_start: 0.0,
             window_end: 1.0,
             opacity: 1.0,
+            inverted: false,
         };
         let scene = NativePortableSceneInput::new(
             NativePortableFrameInput::new(
@@ -2673,6 +2686,7 @@ mod tests {
             window_start: 0.0,
             window_end: 1.0,
             opacity: 1.0,
+            inverted: false,
         };
         let pages = PortablePageSubmission::from_uploads([
             PortablePageUpload {
@@ -2742,6 +2756,7 @@ mod tests {
             color_srgb: [255, 0, 0],
             window: [0.0, 1.0],
             opacity: 1.0,
+            inverted: false,
         };
         let volume = direct_volume_input(&[1; 8], [2, 2, 2], transfer).unwrap();
         let draw = NativePortableDrawInput::new(

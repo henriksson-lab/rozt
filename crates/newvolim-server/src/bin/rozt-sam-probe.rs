@@ -24,11 +24,17 @@ use newvolim_scene::{ChannelState, ChannelWindow, LayerId};
 struct Args {
     #[arg(long)]
     zarr: PathBuf,
+    #[arg(long, required_unless_present = "compose_only")]
+    checkpoint: Option<PathBuf>,
+    /// Compose and save the model input without loading or running SAM.
     #[arg(long)]
-    checkpoint: PathBuf,
+    compose_only: bool,
     /// Load the checkpoint as a native SAM1 ViT-B / micro-sam model.
     #[arg(long)]
     sam1: bool,
+    /// SAM2 checkpoint architecture. Ignored with --sam1.
+    #[arg(long, value_enum, default_value_t = ProbeSam2Variant::Tiny)]
+    variant: ProbeSam2Variant,
     #[arg(long)]
     output: PathBuf,
     /// Optional path for the unmodified image passed to SAM.
@@ -50,6 +56,10 @@ struct Args {
     /// Positive prompt Y in composed-image pixels. Defaults to the image centre.
     #[arg(long)]
     point_y: Option<f32>,
+    /// Positive prompt as x y in composed-image pixels. Repeatable. When omitted, point-x/y or
+    /// the image centre supplies one positive point.
+    #[arg(long, num_args = 2)]
+    positive_point: Vec<f32>,
     /// Additional negative point in composed-image pixels, as x y. Repeatable.
     #[arg(long, num_args = 2)]
     negative_point: Vec<f32>,
@@ -64,6 +74,25 @@ struct Args {
     /// SAM1 only: perform one native decoder update, save the overlay, and reload it for inference.
     #[arg(long)]
     train_smoke_decoder: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum ProbeSam2Variant {
+    Tiny,
+    Small,
+    BasePlus,
+    Large,
+}
+
+impl ProbeSam2Variant {
+    fn native(self) -> Sam2Variant {
+        match self {
+            Self::Tiny => Sam2Variant::HieraTiny,
+            Self::Small => Sam2Variant::HieraSmall,
+            Self::BasePlus => Sam2Variant::HieraBasePlus,
+            Self::Large => Sam2Variant::HieraLarge,
+        }
+    }
 }
 
 fn main() {
@@ -100,10 +129,37 @@ fn run(args: Args) -> Result<(), String> {
     let compose_ms = compose_started.elapsed().as_secs_f64() * 1_000.0;
     let rgb = rgba_over_black_rgb(&crop.rgba);
     if let Some(path) = &args.input_output {
-        let frame = palace_png::RgbaFrame::new(crop.width, crop.height, crop.rgba.clone())
+        let opaque = rgb
+            .chunks_exact(3)
+            .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
+            .collect();
+        let frame = palace_png::RgbaFrame::new(crop.width, crop.height, opaque)
             .map_err(|error| error.to_string())?;
         fs::write(path, palace_png::encode_rgba(&frame))
             .map_err(|error| format!("write {}: {error}", path.display()))?;
+    }
+    let mut values = rgb
+        .chunks_exact(3)
+        .map(|pixel| pixel[0].max(pixel[1]).max(pixel[2]))
+        .collect::<Vec<_>>();
+    values.sort_unstable();
+    let percentile = |numerator: usize| values[values.len().saturating_sub(1) * numerator / 100];
+    println!(
+        "input range {}..{}, p1={}, p50={}, p99={}, unique={}, level={}",
+        values.first().copied().unwrap_or(0),
+        values.last().copied().unwrap_or(0),
+        percentile(1),
+        percentile(50),
+        percentile(99),
+        {
+            values.dedup();
+            values.len()
+        },
+        crop.level
+    );
+    if args.compose_only {
+        println!("compose {compose_ms:.1} ms");
+        return Ok(());
     }
 
     let load_started = Instant::now();
@@ -112,11 +168,17 @@ fn run(args: Args) -> Result<(), String> {
         Sam1(Sam1CachedPredictor),
     }
     let mut predictor = if args.sam1 {
-        Predictor::Sam1(Sam1CachedPredictor::load_vit_b(&args.checkpoint)?)
+        Predictor::Sam1(Sam1CachedPredictor::load_vit_b(
+            args.checkpoint
+                .as_ref()
+                .expect("clap requires a checkpoint"),
+        )?)
     } else {
         Predictor::Sam2(CachedPredictor::load(
-            Sam2Variant::HieraTiny,
-            &args.checkpoint,
+            args.variant.native(),
+            args.checkpoint
+                .as_ref()
+                .expect("clap requires a checkpoint"),
         )?)
     };
     let load_ms = load_started.elapsed().as_secs_f64() * 1_000.0;
@@ -150,11 +212,22 @@ fn run(args: Args) -> Result<(), String> {
         x1: bounds[2],
         y1: bounds[3],
     });
-    let mut points = vec![PointPrompt {
-        x: point[0],
-        y: point[1],
-        positive: true,
-    }];
+    let mut points = if args.positive_point.is_empty() {
+        vec![PointPrompt {
+            x: point[0],
+            y: point[1],
+            positive: true,
+        }]
+    } else {
+        args.positive_point
+            .chunks_exact(2)
+            .map(|point| PointPrompt {
+                x: point[0],
+                y: point[1],
+                positive: true,
+            })
+            .collect()
+    };
     points.extend(
         args.negative_point
             .chunks_exact(2)
@@ -228,7 +301,9 @@ fn run(args: Args) -> Result<(), String> {
         }
         drop(predictor);
         let mut trainer = Sam1DecoderTrainingSession::load_on_device(
-            &args.checkpoint,
+            args.checkpoint
+                .as_ref()
+                .expect("clap requires a checkpoint"),
             None,
             Sam2TrainingDevice::Cpu,
             1e-6,
@@ -253,8 +328,12 @@ fn run(args: Args) -> Result<(), String> {
             .save_decoder(decoder_path)
             .map_err(|error| error.to_string())?;
         drop(trainer);
-        let mut reloaded =
-            Sam1CachedPredictor::load_vit_b_with_mask_decoder(&args.checkpoint, decoder_path)?;
+        let mut reloaded = Sam1CachedPredictor::load_vit_b_with_mask_decoder(
+            args.checkpoint
+                .as_ref()
+                .expect("clap requires a checkpoint"),
+            decoder_path,
+        )?;
         reloaded.set_image(&rgb, first.width, first.height)?;
         let reloaded_prediction = reloaded.predict(&prompts, false)?;
         if reloaded_prediction.masks.is_empty() {
@@ -312,6 +391,7 @@ fn select_single_channel(session: &mut LocalSession, selected: usize) -> Result<
                     } else {
                         channel.opacity
                     },
+                    inverted: channel.inverted,
                 },
             )
             .map_err(|error| error.to_string())?;

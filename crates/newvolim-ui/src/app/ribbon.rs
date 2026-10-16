@@ -216,6 +216,10 @@ fn SamTab() -> impl IntoView {
                 </select>
             </RibbonGroup>
             <RibbonGroup label="Prompts">
+                <Show when=move || session.sam_work_area.get().is_none()
+                    && !session.sam_work_areas.get().is_empty()>
+                    <span class="ribbon-note">"Select a SAM work area in the sidebar"</span>
+                </Show>
                 {[AnnotationTool::SamPositive, AnnotationTool::SamNegative, AnnotationTool::SamBox, AnnotationTool::SamPolygon,
                     AnnotationTool::SamBrushAdd, AnnotationTool::SamBrushSubtract, AnnotationTool::SamBrushErase]
                     .into_iter().map(|tool| view! {

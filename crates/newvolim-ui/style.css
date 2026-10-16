@@ -324,9 +324,21 @@ button { cursor: pointer; }
 }
 .channel-header .layer-remove { border: 0; background: none; color: var(--muted); font-size: 14px; }
 .channel-header .layer-remove:hover { color: var(--accent); }
-.color-picker { width: 20px; height: 20px; padding: 0; border: 1px solid var(--border-soft); border-radius: 4px; background: none; }
-.color-picker::-webkit-color-swatch-wrapper { padding: 0; }
-.color-picker::-webkit-color-swatch { border: 0; border-radius: 3px; }
+.channel-color-control { position: relative; flex: none; }
+.channel-color-control > summary { width: 20px; height: 20px; padding: 0; list-style: none; cursor: pointer; }
+.channel-color-control > summary::-webkit-details-marker { display: none; }
+.channel-color-swatch { display: block; width: 18px; height: 18px; border: 1px solid var(--border-soft); border-radius: 4px; }
+.channel-color-popup { position: absolute; z-index: 60; top: 23px; right: 0; width: 184px; padding: 7px; border: 1px solid var(--border); border-radius: 5px; background: var(--panel); box-shadow: 0 4px 14px #0008; }
+.channel-color-sv { position: relative; width: 184px; height: 116px; border-radius: 3px; cursor: crosshair; touch-action: none; background-image: linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff, transparent); }
+.channel-color-sv-cursor { position: absolute; width: 9px; height: 9px; margin: -5px 0 0 -5px; border: 1px solid #fff; border-radius: 50%; box-shadow: 0 0 0 1px #0008; pointer-events: none; }
+.channel-color-hue { position: relative; height: 12px; margin-top: 7px; border-radius: 3px; cursor: crosshair; touch-action: none; background: linear-gradient(to right, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00); }
+.channel-color-hue-cursor { position: absolute; top: -2px; width: 3px; height: 16px; margin-left: -2px; border: 1px solid #fff; border-radius: 2px; box-shadow: 0 0 0 1px #0008; pointer-events: none; }
+.channel-color-fields { display: flex; align-items: center; gap: 6px; margin-top: 7px; }
+.channel-color-preview { width: 20px; height: 20px; flex: none; border: 1px solid var(--border-soft); border-radius: 3px; }
+.channel-color-fields input { width: 66px; min-width: 0; padding: 3px 5px; border: 1px solid var(--border-soft); border-radius: 3px; background: var(--bg-deep); color: var(--text); font: 10px monospace; }
+.channel-color-popup button { padding: 3px 7px; border: 1px solid var(--border-soft); border-radius: 4px; background: none; color: var(--text); font-size: 10px; }
+.channel-color-popup button:hover { color: #fff; border-color: var(--accent); }
+.channel-color-popup button.active { color: #fff; border-color: var(--accent); background: var(--accent); }
 .layer-meta { font-size: 11px; color: var(--muted); margin: 2px 0 4px; }
 
 .slider-row { display: flex; align-items: center; gap: 5px; margin: 3px 0; }

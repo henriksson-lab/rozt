@@ -62,6 +62,12 @@ impl LevelGeometry {
     /// (chunk-index order, a chunk never split). `None` when one chunk exceeds a page. Counting
     /// stops past `GPU_PAGE_COUNT`, which is all the caller distinguishes.
     pub fn whole_level_pages(&self) -> Option<u64> {
+        self.whole_level_pages_for_channels(1)
+    }
+
+    /// Pages needed by `channels` copies of the level. Each enabled channel has independent
+    /// chunks and all of them share the same four-page frame budget.
+    pub fn whole_level_pages_for_channels(&self, channels: u32) -> Option<u64> {
         if self.chunk_voxels() > GPU_PAGE_VOXELS {
             return None;
         }
@@ -74,18 +80,20 @@ impl LevelGeometry {
                 .max(1)
         };
         let (mut pages, mut used) = (0_u64, GPU_PAGE_VOXELS);
-        for z in 0..counts[2] {
-            for y in 0..counts[1] {
-                for x in 0..counts[0] {
-                    let voxels = extent(0, x) * extent(1, y) * extent(2, z);
-                    if used + voxels > GPU_PAGE_VOXELS {
-                        pages += 1;
-                        used = 0;
-                        if pages > GPU_PAGE_COUNT {
-                            return Some(pages);
+        for _ in 0..channels.max(1) {
+            for z in 0..counts[2] {
+                for y in 0..counts[1] {
+                    for x in 0..counts[0] {
+                        let voxels = extent(0, x) * extent(1, y) * extent(2, z);
+                        if used + voxels > GPU_PAGE_VOXELS {
+                            pages += 1;
+                            used = 0;
+                            if pages > GPU_PAGE_COUNT {
+                                return Some(pages);
+                            }
                         }
+                        used += voxels;
                     }
-                    used += voxels;
                 }
             }
         }
@@ -143,7 +151,7 @@ pub fn assess_storage(
         .iter()
         .position(|level| level.chunk_voxels() <= GPU_PAGE_VOXELS)
         .map(|level| level as u32);
-    let coarsest_pages = coarsest.whole_level_pages();
+    let coarsest_pages = coarsest.whole_level_pages_for_channels(channels);
     let overview_3d = coarsest_pages.is_some_and(|pages| pages <= GPU_PAGE_COUNT);
     let suggested = suggested_chunk_xyz(level0);
     let fit_view_2d_decode_bytes = central_planes_chunk_count(coarsest)
@@ -249,7 +257,10 @@ fn fix_advice(budget: &StorageBudget, levels: &[LevelGeometry], for_3d: bool) ->
     let level0 = levels[0];
     let rechunk = level0.chunk_voxels() > GPU_PAGE_VOXELS;
     let target = dims_zyx(budget.suggested_chunk_zyx);
-    let more_levels = extra_levels_for_overview(*levels.last().expect("levels are not empty"));
+    let more_levels = extra_levels_for_overview(
+        *levels.last().expect("levels are not empty"),
+        budget.channels,
+    );
     let pyramid = if !budget.pyramid {
         Some(format!(
             "add a pyramid (≈{} 2× levels, so the coarsest is ≤{} voxels)",
@@ -279,10 +290,13 @@ fn fix_advice(budget: &StorageBudget, levels: &[LevelGeometry], for_3d: bool) ->
 }
 
 /// Uniform 2× halvings of the coarsest level until it fits the four pages whole.
-fn extra_levels_for_overview(coarsest: LevelGeometry) -> u32 {
+fn extra_levels_for_overview(coarsest: LevelGeometry, channels: u32) -> u32 {
     let mut shape = coarsest.shape_xyz;
     let mut levels = 0;
-    while product(shape) > GPU_PAGE_COUNT * GPU_PAGE_VOXELS && levels < 32 {
+    while product(shape).saturating_mul(u64::from(channels.max(1)))
+        > GPU_PAGE_COUNT * GPU_PAGE_VOXELS
+        && levels < 32
+    {
         shape = shape.map(|extent| extent.div_ceil(2).max(1));
         levels += 1;
     }
@@ -500,6 +514,17 @@ mod tests {
             chunk_xyz: [128, 64, 64],
         };
         assert!(one_too_many.whole_level_pages().unwrap() > GPU_PAGE_COUNT);
+    }
+
+    #[test]
+    fn overview_budget_counts_every_enabled_channel() {
+        let coarse = level([123, 256, 256], [32, 64, 64]);
+        assert!(coarse.whole_level_pages().unwrap() > GPU_PAGE_COUNT);
+        let smaller = level([62, 128, 128], [32, 64, 64]);
+        assert_eq!(smaller.whole_level_pages_for_channels(4), Some(4));
+        let budget = assess_storage(&[coarse], "uint16", 2, 4).unwrap();
+        assert!(!budget.overview_3d);
+        assert!(budget.three_d_warning.is_some());
     }
 
     #[test]

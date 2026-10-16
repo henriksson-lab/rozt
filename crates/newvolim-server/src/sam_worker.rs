@@ -102,7 +102,7 @@ enum SamModelFiles {
 }
 
 enum StillPredictor {
-    Sam2(Result<CachedPredictor, String>),
+    Sam2(Sam2Variant, Result<CachedPredictor, String>),
     Sam1(Result<Sam1CachedPredictor, String>),
 }
 
@@ -441,7 +441,7 @@ fn run(
             variant,
             checkpoint,
         } => (
-            StillPredictor::Sam2(CachedPredictor::load(variant, &checkpoint)),
+            StillPredictor::Sam2(variant, CachedPredictor::load(variant, &checkpoint)),
             Some((variant, checkpoint)),
         ),
         SamModelFiles::MaskDecoderOverlay {
@@ -449,9 +449,10 @@ fn run(
             parent,
             decoder,
         } => (
-            StillPredictor::Sam2(CachedPredictor::load_with_mask_decoder(
-                variant, parent, decoder,
-            )),
+            StillPredictor::Sam2(
+                variant,
+                CachedPredictor::load_with_mask_decoder(variant, parent, decoder),
+            ),
             None,
         ),
         SamModelFiles::Sam1VitB(checkpoint) => (
@@ -546,7 +547,7 @@ fn predict(
     let prompt_revision = prompts.revision;
     if image_key.as_ref() != Some(&image.key) {
         match predictor {
-            StillPredictor::Sam2(predictor) => predictor
+            StillPredictor::Sam2(_, predictor) => predictor
                 .as_mut()
                 .map_err(|message| message.clone())?
                 .set_image(&image.rgb, image.width, image.height)?,
@@ -624,12 +625,17 @@ fn predict(
         mask_input,
     };
     let (prediction, predictor_name) = match predictor {
-        StillPredictor::Sam2(predictor) => (
+        StillPredictor::Sam2(variant, predictor) => (
             predictor
                 .as_ref()
                 .map_err(Clone::clone)?
                 .predict(&prompts, true)?,
-            "blockflow-sam2.1-hiera-tiny",
+            match variant {
+                Sam2Variant::HieraTiny => "blockflow-sam2.1-hiera-tiny",
+                Sam2Variant::HieraSmall => "blockflow-sam2.1-hiera-small",
+                Sam2Variant::HieraBasePlus => "blockflow-sam2.1-hiera-base-plus",
+                Sam2Variant::HieraLarge => "blockflow-sam2.1-hiera-large",
+            },
         ),
         StillPredictor::Sam1(predictor) => (
             predictor

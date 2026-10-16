@@ -205,6 +205,8 @@ pub struct ChannelState {
     pub color_srgb: [u8; 3],
     pub window: ChannelWindow,
     pub opacity: f32,
+    #[serde(default)]
+    pub inverted: bool,
 }
 
 /// One semantic label's display intent. Label `0` is conventionally background, but the palette
@@ -290,6 +292,7 @@ impl ChannelState {
             color_srgb,
             window,
             opacity,
+            inverted: false,
         })
     }
 }

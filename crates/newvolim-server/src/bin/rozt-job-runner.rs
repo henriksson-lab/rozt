@@ -2053,6 +2053,7 @@ fn apply_training_image_recipe(
                             )
                             .map_err(|error| error.to_string())?,
                             opacity: channel.opacity,
+                            inverted: channel.inverted,
                         },
                     )
                     .map_err(|error| error.to_string())?;
@@ -2159,6 +2160,7 @@ fn select_single_channel(session: &mut LocalSession, selected: usize) -> Result<
                 window: newvolim_scene::ChannelWindow::new(chosen.window_start, chosen.window_end)
                     .map_err(|e| e.to_string())?,
                 opacity: 1.0,
+                inverted: chosen.inverted,
             },
         )
         .map_err(|error| error.to_string())?;
@@ -2180,6 +2182,7 @@ fn select_single_channel(session: &mut LocalSession, selected: usize) -> Result<
                     )
                     .map_err(|e| e.to_string())?,
                     opacity: channel.opacity,
+                    inverted: channel.inverted,
                 },
             )
             .map_err(|error| error.to_string())?;

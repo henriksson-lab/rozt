@@ -122,6 +122,17 @@ fn render_geometry(level: &PlannedLevel, xyz: [Option<usize>; 3]) -> LevelGeomet
     }
 }
 
+/// Number of independently stored channels that the renderer may need at once. Time points are
+/// selected one at a time, so only the C axis multiplies the page budget.
+fn channel_count(plan: &PyramidPlan) -> u32 {
+    plan.axes
+        .iter()
+        .position(|axis| axis.name.eq_ignore_ascii_case("c"))
+        .and_then(|axis| plan.existing.first()?.shape.get(axis).copied())
+        .unwrap_or(1)
+        .max(1) as u32
+}
+
 /// The chunk for new levels, spatial axes in array order: level 0's inner chunk when it fits a
 /// GPU page, else the render budget's suggested page-sized chunk derived from it.
 fn renderable_chunk(plan: &PyramidPlan, xyz: [Option<usize>; 3]) -> Vec<usize> {
@@ -162,6 +173,7 @@ pub fn plan(
     };
     let probe = plan_pyramid(image, &options).map_err(|error| error.to_string())?;
     let xyz = spatial_xyz(&probe)?;
+    let channels = channel_count(&probe);
     options.chunk = Some(renderable_chunk(&probe, xyz));
     options.shard = Some(ShardChoice::None);
     options.compression = None;
@@ -177,7 +189,7 @@ pub fn plan(
             .or(plan.existing.last())
             .expect("a plan has level 0");
         let overview = render_geometry(coarsest, xyz)
-            .whole_level_pages()
+            .whole_level_pages_for_channels(channels)
             .is_some_and(|pages| pages <= GPU_PAGE_COUNT);
         // An explicit target is the caller's choice; otherwise keep halving it until the
         // coarsest level renders as a whole-volume 3D overview.

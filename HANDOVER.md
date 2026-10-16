@@ -4,6 +4,22 @@ The viewer's public name is **ROZT — Rusty OmeZarr Tiles**. The GUI, browser
 title and root README use this name; `newvolim-*` crate and protocol identifiers
 remain internal names and have deliberately not been renamed.
 
+## 2026-10-15 — EM SAM diagnosis and model choices
+
+The saved six-point prompt on `EM-4johan-TiffImages_aligned` was reproduced against the exact
+342×162 level-zero crop. Point/crop coordinates and the rendered model input are correct; its
+opaque grayscale input spans 12–180 (1st/99th percentiles 49/164). The native SAM2 translation
+also has pinned Python mask-logit parity, so there is no evidence that a coordinate or inference
+regression explains the poor boundary. Tiny, Small, and Base+ all produce broad masks on this EM
+texture; increasing the generic model size alone does not solve it.
+
+The published microSAM ViT-B EM Organelles checkpoint is installed at
+`/home/mahogny/github/em/found/micro-sam-rs/checkpoints/vit_b_em_organelles.pt`. ROZT now derives
+specific microSAM display/model names from checkpoint filenames and reports the actual SAM2
+variant used in preview provenance. The server is running on `0.0.0.0:9876` with Tiny, Small,
+Base+, and microSAM EM in the model selector. Workers remain lazy. On this CPU and crop, microSAM
+EM took about 9 seconds for a new embedding and 0.5 seconds per cached prompt decode.
+
 ## 2026-10-13 — plate tracking is stored in-place
 
 The Aftab plate's 12 tracking results now live below their field image groups as

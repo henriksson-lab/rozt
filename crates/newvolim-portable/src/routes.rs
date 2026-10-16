@@ -703,6 +703,8 @@ pub struct ChannelStateInput {
     pub window_start: f64,
     pub window_end: f64,
     pub opacity: f32,
+    #[serde(default)]
+    pub inverted: bool,
 }
 
 impl ChannelStateInput {
@@ -713,6 +715,7 @@ impl ChannelStateInput {
             window: ChannelWindow::new(self.window_start, self.window_end)
                 .map_err(|error| format!("channel window: {error:?}"))?,
             opacity: self.opacity,
+            inverted: self.inverted,
         })
     }
 }
@@ -956,7 +959,13 @@ pub fn palace_transfer_from_native_camera(
     }
     let entries = (0..256)
         .map(|index| {
-            let alpha = ((index as f32 / 255.0) * channel.transfer.opacity * 255.0) as u8;
+            let intensity = index as f32 / 255.0;
+            let intensity = if channel.transfer.inverted {
+                1.0 - intensity
+            } else {
+                intensity
+            };
+            let alpha = (intensity * channel.transfer.opacity * 255.0) as u8;
             [
                 channel.transfer.color_srgb[0],
                 channel.transfer.color_srgb[1],
@@ -1395,7 +1404,13 @@ pub fn palace_transfer_from_native_volume(
     }
     let entries = (0..256)
         .map(|index| {
-            let alpha = ((index as f32 / 255.0) * channel.transfer.opacity * 255.0) as u8;
+            let intensity = index as f32 / 255.0;
+            let intensity = if channel.transfer.inverted {
+                1.0 - intensity
+            } else {
+                intensity
+            };
+            let alpha = (intensity * channel.transfer.opacity * 255.0) as u8;
             [
                 channel.transfer.color_srgb[0],
                 channel.transfer.color_srgb[1],
@@ -1633,7 +1648,7 @@ fn scene_route_frame_inner(
     // The fallbacks need the whole level-zero region in the static pages; when they cannot
     // have it either, say why the demand route declined first — that is the useful message.
     let packet = native_portable_scene_camera_draw_for_session(request, session)
-        .map_err(|error| format!("{error} (demand route: {demand_error})"))?;
+        .map_err(|error| format!("{demand_error} (static fallback: {error})"))?;
     let rays = if include_pick_rays {
         packet
             .rays
@@ -1719,11 +1734,17 @@ pub fn palace_dvr_scene_from_native_camera(
             }
             let lut = (0..256)
                 .map(|i| {
+                    let intensity = i as f32 / 255.0;
+                    let intensity = if transfer.inverted {
+                        1.0 - intensity
+                    } else {
+                        intensity
+                    };
                     [
                         transfer.color_srgb[0],
                         transfer.color_srgb[1],
                         transfer.color_srgb[2],
-                        ((i as f32 / 255.0) * transfer.opacity * 255.0) as u8,
+                        (intensity * transfer.opacity * 255.0) as u8,
                     ]
                 })
                 .collect();
@@ -4427,11 +4448,17 @@ pub fn palace_transfer_from_channel_state(
     }
     let lut = (0..256)
         .map(|index| {
+            let intensity = index as f32 / 255.0;
+            let intensity = if state.inverted {
+                1.0 - intensity
+            } else {
+                intensity
+            };
             [
                 state.color_srgb[0],
                 state.color_srgb[1],
                 state.color_srgb[2],
-                ((index as f32 / 255.0) * state.opacity * 255.0) as u8,
+                (intensity * state.opacity * 255.0) as u8,
             ]
         })
         .collect();
@@ -6687,6 +6714,7 @@ mod tests {
                 window_start: 0.0,
                 window_end: 1.0,
                 opacity: 1.0,
+                inverted: false,
             },
         )
         .unwrap();
@@ -6765,6 +6793,7 @@ mod tests {
             window_start: 0.0,
             window_end: 1.0,
             opacity: 1.0,
+            inverted: false,
         };
         let volume = newvolim_render::NativePortableVolumeInput {
             frame: newvolim_render::NativePortableFrameInput {
@@ -6839,6 +6868,7 @@ mod tests {
                     window_start: 0.0,
                     window_end: 65535.0,
                     opacity: 1.0,
+                    inverted: false,
                 },
             }],
         };
@@ -6948,6 +6978,7 @@ mod tests {
                     window_start: 10.0,
                     window_end: 20.0,
                     opacity: 0.5,
+                    inverted: false,
                 },
             }],
         };
@@ -6964,6 +6995,7 @@ mod tests {
             window_start: 0.0,
             window_end: 1.0,
             opacity: 0.5,
+            inverted: false,
         };
         let volume = newvolim_render::NativePortableVolumeInput {
             frame: newvolim_render::NativePortableFrameInput {
@@ -7043,6 +7075,7 @@ mod tests {
                     window_start: 0.0,
                     window_end: 1.0,
                     opacity: 0.5,
+                    inverted: false,
                 },
             }],
         };
@@ -7092,6 +7125,7 @@ mod tests {
                     window_start: 0.0,
                     window_end: 1.0,
                     opacity: 0.5,
+                    inverted: false,
                 },
             }],
         };
@@ -8448,6 +8482,7 @@ mod tests {
             color_srgb: [10, 200, 30],
             window: ChannelWindow::new(1000.0, 3000.0).unwrap(),
             opacity: 0.5,
+            inverted: false,
         };
         let transfer = palace_transfer_from_channel_state(&state).unwrap();
         assert_eq!((transfer.min(), transfer.max()), (1000.0, 3000.0));
@@ -8502,6 +8537,7 @@ mod tests {
             color_srgb: [255, 51, 85],
             window: ChannelWindow::new(0.0, 65535.0).unwrap(),
             opacity: 0.0,
+            inverted: false,
         };
         session.set_channel_state(layer, 0, state.clone()).unwrap();
         let transparent = render_demand_driven_scene_camera_draw(&session, request).unwrap();

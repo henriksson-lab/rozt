@@ -28,6 +28,11 @@ pub fn composite_additive_channels(channels: &[(ChannelState, f64)]) -> [f32; 4]
             ((*sample - channel.window.start) / (channel.window.end - channel.window.start))
                 .clamp(0.0, 1.0) as f32
         };
+        let density = if channel.inverted {
+            1.0 - density
+        } else {
+            density
+        };
         let alpha = density * channel.opacity;
         for (component, srgb) in output[..3].iter_mut().zip(channel.color_srgb) {
             *component += srgb_to_linear(srgb) * alpha;
@@ -95,6 +100,11 @@ pub fn composite_portable_scene_samples(
             } else {
                 ((*sample - channel.window_start) / (channel.window_end - channel.window_start))
                     .clamp(0.0, 1.0) as f32
+            };
+            let intensity = if channel.inverted {
+                1.0 - intensity
+            } else {
+                intensity
             };
             let alpha = intensity * channel.opacity;
             for (component, srgb) in layer[..3].iter_mut().zip(channel.color_srgb) {
@@ -434,6 +444,8 @@ pub struct PortableChannelTransfer {
     pub window_start: f64,
     pub window_end: f64,
     pub opacity: f32,
+    #[serde(default)]
+    pub inverted: bool,
 }
 
 impl From<&SelectedChannel> for PortableChannelTransfer {
@@ -443,6 +455,7 @@ impl From<&SelectedChannel> for PortableChannelTransfer {
             window_start: channel.state.window.start,
             window_end: channel.state.window.end,
             opacity: channel.state.opacity,
+            inverted: channel.state.inverted,
         }
     }
 }
@@ -2458,6 +2471,7 @@ mod tests {
             window_start: 0.0,
             window_end: 16.0,
             opacity: 0.5,
+            inverted: false,
         };
         let input = NativePortableVolumeInput::new(
             frame.clone(),
@@ -2550,6 +2564,7 @@ mod tests {
             window_start: 0.0,
             window_end: 1.0,
             opacity: 1.0,
+            inverted: false,
         };
         let first_transform = LayerTransform::IDENTITY;
         let second_transform = LayerTransform::new([2.0, 3.0, 4.0], [5.0, 6.0, 7.0]).unwrap();
@@ -2654,16 +2669,37 @@ mod tests {
             window_start: 0.0,
             window_end: 1.0,
             opacity: 0.5,
+            inverted: false,
         };
         let green = PortableChannelTransfer {
             color_srgb: [0, 255, 0],
             window_start: 0.0,
             window_end: 1.0,
             opacity: 0.5,
+            inverted: false,
         };
         assert_eq!(
             composite_portable_scene_samples(&[(&[red], &[1.0]), (&[green], &[1.0])]).unwrap(),
             [0.25, 0.5, 0.0, 0.75]
+        );
+    }
+
+    #[test]
+    fn inverted_white_transfer_maps_black_to_white_and_white_to_black() {
+        let transfer = PortableChannelTransfer {
+            color_srgb: [255; 3],
+            window_start: 0.0,
+            window_end: 255.0,
+            opacity: 1.0,
+            inverted: true,
+        };
+        assert_eq!(
+            composite_portable_scene_samples(&[(&[transfer], &[0.0])]).unwrap(),
+            [1.0, 1.0, 1.0, 1.0]
+        );
+        assert_eq!(
+            composite_portable_scene_samples(&[(&[transfer], &[255.0])]).unwrap(),
+            [0.0; 4]
         );
     }
 
@@ -2674,6 +2710,7 @@ mod tests {
             window_start: 0.0,
             window_end: 7.0,
             opacity: 0.5,
+            inverted: false,
         };
         let pages = PortablePageSubmission::from_uploads([
             PortablePageUpload {
@@ -2745,6 +2782,7 @@ mod tests {
             window_start: 0.0,
             window_end: 3.0,
             opacity: 1.0,
+            inverted: false,
         };
         let descriptor = NativeLayerDescriptor {
             layer_id: LayerId(4),

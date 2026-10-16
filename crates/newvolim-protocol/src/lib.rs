@@ -1170,6 +1170,8 @@ pub struct SamWorkAreaChannel {
     pub color_srgb: [u8; 3],
     pub window: [f64; 2],
     pub opacity: f32,
+    #[serde(default)]
+    pub inverted: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

@@ -405,6 +405,8 @@ pub struct ChannelSummary {
     pub window_start: f64,
     pub window_end: f64,
     pub opacity: f32,
+    #[serde(default)]
+    pub inverted: bool,
 }
 
 impl ChannelSummary {
@@ -415,6 +417,7 @@ impl ChannelSummary {
             window_start: self.window_start,
             window_end: self.window_end,
             opacity: self.opacity,
+            inverted: self.inverted,
         }
     }
 }
@@ -428,6 +431,8 @@ pub struct ChannelStateInput {
     pub window_start: f64,
     pub window_end: f64,
     pub opacity: f32,
+    #[serde(default)]
+    pub inverted: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -1418,6 +1423,7 @@ pub fn xy_tile_url(
     level: u32,
     tile_x: u32,
     tile_y: u32,
+    timepoint: u32,
     generation: u64,
     windows: &[(usize, [f64; 2])],
 ) -> String {
@@ -1427,7 +1433,7 @@ pub fn xy_tile_url(
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{origin}/v1/datasets/{}/tiles/xy/{level}/{tile_x}/{tile_y}?v={generation}&windows={windows}",
+        "{origin}/v1/datasets/{}/tiles/xy/{level}/{tile_x}/{tile_y}?t={timepoint}&v={generation}&windows={windows}",
         encode_path(dataset)
     )
 }
@@ -1440,6 +1446,7 @@ pub fn plane_tile_url(
     cut: u32,
     tile_u: u32,
     tile_v: u32,
+    timepoint: u32,
     generation: u64,
     windows: &[(usize, [f64; 2])],
 ) -> String {
@@ -1449,7 +1456,7 @@ pub fn plane_tile_url(
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{origin}/v1/datasets/{}/tiles/{}/{level}/{cut}/{tile_u}/{tile_v}?v={generation}&windows={windows}",
+        "{origin}/v1/datasets/{}/tiles/{}/{level}/{cut}/{tile_u}/{tile_v}?t={timepoint}&v={generation}&windows={windows}",
         encode_path(dataset), plane.route_token()
     )
 }
@@ -1932,6 +1939,7 @@ mod tests {
                     window_start: 10.0,
                     window_end: 4000.0,
                     opacity: 0.5,
+                    inverted: false,
                 },
             },
         })
@@ -1939,7 +1947,7 @@ mod tests {
         assert_eq!(
             value,
             serde_json::json!({"dataset":"demo","requestId":3,"layerId":1,"channel":0,
-                "state":{"enabled":true,"colorSrgb":[255,0,128],"windowStart":10.0,"windowEnd":4000.0,"opacity":0.5}})
+                "state":{"enabled":true,"colorSrgb":[255,0,128],"windowStart":10.0,"windowEnd":4000.0,"opacity":0.5,"inverted":false}})
         );
     }
 
@@ -2145,10 +2153,11 @@ mod tests {
                 7,
                 3,
                 4,
+                0,
                 9,
                 &[(0, [1.0, 8.0])],
             ),
-            "http://h/v1/datasets/a%20b/tiles/xz/2/7/3/4?v=9&windows=0:1:8"
+            "http://h/v1/datasets/a%20b/tiles/xz/2/7/3/4?t=0&v=9&windows=0:1:8"
         );
         let body = serde_json::to_value(SceneChunksRequest {
             layer_id: 1,
@@ -2428,7 +2437,6 @@ mod tracking_tests {
 
     #[test]
     fn hashed_colours_match_the_server_label_palette() {
-        // Values pinned from `newvolim-server`'s `hashed_color`; see its matching test.
         assert_eq!(hashed_color(42), [185, 162, 187]);
         assert_eq!(hashed_color(16_777_217), [110, 110, 105]);
     }
