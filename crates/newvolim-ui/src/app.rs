@@ -5770,9 +5770,9 @@ impl Session {
         Ok(summary)
     }
 
-    /// Finish a browser frame: splat the 3D detection markers with depth against the volume's
-    /// first-opacity attachment (`+∞` everywhere for an empty frame), composite annotations
-    /// occluded by both, and present. Returns a status suffix naming the marker counts.
+    /// Finish a browser frame: draw 3D detection markers over the intensity result, ordered
+    /// against each other in their own depth buffer, then composite vector annotations and
+    /// present. Returns a status suffix naming the marker counts.
     #[allow(clippy::too_many_arguments)]
     async fn composite_browser_overlays(
         self,
@@ -5785,7 +5785,7 @@ impl Session {
         focus_xyz: Option<[f32; 3]>,
         plan: &newvolim_residency::ScenePlan,
         mut rgba: Vec<u8>,
-        mut depths: Vec<f32>,
+        depths: Vec<f32>,
     ) -> Result<String, String> {
         let overlays = self.object_overlay_requests();
         let mut status = String::new();
@@ -5818,9 +5818,8 @@ impl Session {
             };
             let projection = newvolim_residency::points::ProjectionCamera::from(&plan.camera);
             let started = js_sys::Date::now();
-            newvolim_residency::points::splat_marker_set(
+            newvolim_residency::points::overlay_marker_set(
                 &mut rgba,
-                &mut depths,
                 width,
                 height,
                 &projection,

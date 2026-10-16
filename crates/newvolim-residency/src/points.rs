@@ -1,15 +1,17 @@
 //! Detection markers in the 3D view.
 //!
-//! Object tables (cFos-scale cell lists: 10^5–10^6 rows) are drawn as depth-tested, sphere-shaded
-//! screen-space discs splatted on the CPU into a finished volume frame. The same code runs on
-//! the server (after any volume route has produced its colour and first-opacity attachments) and
-//! in the browser (after the WebGPU residency pass), so both paths draw identical markers.
+//! Object tables (cFos-scale cell lists: 10^5–10^6 rows) are drawn as sphere-shaded screen-space
+//! discs splatted on the CPU into a finished volume frame. Scene compositors use
+//! [`overlay_marker_set`] so objects inside an opaque volume remain visible; the lower-level
+//! depth-tested routines remain available for ordering markers and track segments against each
+//! other. The same code runs on the server and in the browser, so both paths draw identical
+//! markers.
 //!
 //! Positions are Palace-local physical coordinates in ZYX order: the level-zero voxel position
 //! times the level-zero spacing, without the NGFF translation — exactly what the fitted camera
 //! basis (`palace_frame::CameraRayBasis`, the plan's [`crate::RayCamera`]) projects. The ray
-//! distance of a projection is therefore directly comparable with the raycaster's first-opacity
-//! attachment, which is how markers hide behind an opaque volume surface.
+//! distance of a projection supplies the private marker depth buffer used to order overlapping
+//! objects and track segments.
 
 use crate::RayCamera;
 
@@ -287,6 +289,28 @@ pub fn splat_marker_set(
 ) -> Result<usize, String> {
     splat_segments(rgba, depth, width, height, camera, &set.segments)?;
     splat_markers(rgba, depth, width, height, camera, &set.points)
+}
+
+/// Draw a marker set over a finished scene without letting the intensity volume hide objects.
+///
+/// The temporary depth attachment starts at infinity, so it orders trail segments and marker
+/// spheres against each other while remaining independent of the volume's first-opacity
+/// attachment. This is the public scene-overlay contract used by both rendering routes.
+pub fn overlay_marker_set(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    camera: &ProjectionCamera,
+    set: &MarkerSet,
+) -> Result<usize, String> {
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "marker overlay dimensions overflow usize".to_owned())?;
+    if rgba.len() != pixels.saturating_mul(4) {
+        return Err("marker overlay needs a matching colour attachment".into());
+    }
+    let mut marker_depth = vec![f32::INFINITY; pixels];
+    splat_marker_set(rgba, &mut marker_depth, width, height, camera, set)
 }
 
 /// The most stamps one segment may take, so a segment crossing the camera plane cannot stall
@@ -581,6 +605,37 @@ mod tests {
         .unwrap();
         assert_eq!(drawn, 0);
         assert!(rgba3.chunks(4).all(|pixel| pixel == EMPTY_FRAME_RGBA));
+    }
+
+    #[test]
+    fn scene_overlay_draws_objects_over_an_opaque_volume_and_orders_them_by_depth() {
+        let (width, height) = (32_u32, 32_u32);
+        let mut rgba = [12, 34, 56, 255].repeat((width * height) as usize);
+        let near = MarkerPoint {
+            position_zyx: [0.0, 0.0, 0.0],
+            radius_world: 0.0,
+            radius_pixels: 3.0,
+            rgba: [255, 0, 0, 255],
+        };
+        let far = MarkerPoint {
+            position_zyx: [5.0, 0.0, 0.0],
+            radius_pixels: 6.0,
+            rgba: [0, 255, 0, 255],
+            ..near
+        };
+        let set = MarkerSet {
+            points: vec![far, near],
+            ..MarkerSet::default()
+        };
+
+        assert_eq!(
+            overlay_marker_set(&mut rgba, width, height, &camera(), &set).unwrap(),
+            2
+        );
+        let centre = (16 * 32 + 16) * 4;
+        assert!(rgba[centre] > 0 && rgba[centre + 1] == 0);
+        let rim = (16 * 32 + 21) * 4;
+        assert!(rgba[rim + 1] > 0);
     }
 
     #[test]

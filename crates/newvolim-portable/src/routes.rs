@@ -1884,11 +1884,10 @@ pub fn composite_palace_scene_annotations(
     })
 }
 
-/// Composite the 3D overlays over a finished frame of any route: detection markers splatted
-/// with depth against the frame's first-opacity attachment, then (when `annotations`, i.e. the
-/// route did not draw them itself) the session's annotations, occluded by the volume and by the
-/// markers alike. The returned first-opacity attachment is the volume's own, so picking still
-/// tests against the surface the raymarch produced.
+/// Composite the 3D overlays over a finished frame of any route. Detection markers are ordered
+/// against each other in a private depth buffer and drawn over the intensity result, so objects
+/// inside an opaque volume remain visible. The returned first-opacity attachment is still the
+/// volume's own and remains available to the separate vector-annotation picker.
 pub fn composite_scene_overlays(
     session: &LocalSession,
     request: NativePortableDrawRequest,
@@ -1912,10 +1911,8 @@ pub fn composite_scene_overlays(
     .validate()
     .map_err(|error| error.to_string())?;
     let camera = session_marker_camera(session, controls)?;
-    let volume_depth = frame.first_opacity_distance.clone();
-    newvolim_residency::points::splat_marker_set(
+    newvolim_residency::points::overlay_marker_set(
         &mut frame.rgba,
-        &mut frame.first_opacity_distance,
         frame.width,
         frame.height,
         &camera,
@@ -1924,7 +1921,6 @@ pub fn composite_scene_overlays(
     if annotations {
         frame = composite_palace_scene_annotations(session, request, frame)?;
     }
-    frame.first_opacity_distance = volume_depth;
     Ok(frame)
 }
 
