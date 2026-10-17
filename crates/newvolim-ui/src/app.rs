@@ -23,9 +23,11 @@ use wasm_bindgen::JsCast;
 use crate::api::*;
 use crate::cube::CubeView;
 
+mod proofread;
 mod ribbon;
 mod tracking_view;
 use crate::overlay_colors::assign_distinct_colors;
+use proofread::{ProofContext, ProofreadState};
 use ribbon::Ribbon;
 use tracking_view::{
     is_identity_column, GateScopeControls, LineagePanel, SeriesState, TimeSeriesPanel,
@@ -497,6 +499,8 @@ pub struct ObjectContextMenu {
     pub toggled: bool,
     pub centroid: [f64; 3],
     pub label_only: bool,
+    /// Proofreading commands, when the label has a segment map.
+    pub proof: Option<ProofContext>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -909,6 +913,8 @@ pub struct Session {
     pub gate_editor: RwSignal<Option<GateEditorState>>,
     pub gate_polygon_draft: RwSignal<Vec<[f64; 2]>>,
     pub object_context_menu: RwSignal<Option<ObjectContextMenu>>,
+    /// The Proofread tab's tool, seeds and selection.
+    pub proofread: RwSignal<ProofreadState>,
     pub sam_area_context_menu: RwSignal<Option<SamAreaContextMenu>>,
     pub review_undo_toast: RwSignal<Option<(String, u64)>>,
     gate_generation: StoredValue<u64>,
@@ -1155,6 +1161,7 @@ impl Session {
             gate_editor: RwSignal::new(None),
             gate_polygon_draft: RwSignal::new(Vec::new()),
             object_context_menu: RwSignal::new(None),
+            proofread: RwSignal::new(ProofreadState::default()),
             sam_area_context_menu: RwSignal::new(None),
             review_undo_toast: RwSignal::new(None),
             gate_generation: StoredValue::new(0),
@@ -5446,6 +5453,9 @@ impl Session {
             spawn_local(async move {
                 match get_json::<LabelInspection>(&url).await {
                     Ok(value) => {
+                        if self.proof_click(&name, &value, xyz) {
+                            return;
+                        }
                         self.select_track_from_label(&name, value.id);
                         let mut merge = None;
                         self.label_layers.update(|layers| {
@@ -5580,13 +5590,16 @@ impl Session {
             .into_iter()
             .filter(|layer| layer.visible)
         {
-            let Some(result) = segmentations
+            let has_map = label.summary.has_segment_map
+                || label.segment_map.as_ref().is_some_and(|m| m.present);
+            let objects = match segmentations
                 .iter()
                 .find(|result| result.label.as_deref() == Some(&label.summary.name))
-            else {
-                continue;
+            {
+                Some(result) => result.objects.clone(),
+                None if has_map => None,
+                None => continue,
             };
-            let objects = result.objects.clone();
             let label_name = label.summary.name.clone();
             let value_url = label_value_url(
                 &origin,
@@ -5606,6 +5619,11 @@ impl Session {
                 if label.id == 0 {
                     return;
                 }
+                let proof = has_map.then(|| ProofContext {
+                    layer: label_name.clone(),
+                    segment: label.id,
+                    xyz: [x, y, z],
+                });
                 let Some(objects) = objects else {
                     let status_url =
                         label_review_item_url(&item_origin, &item_dataset, &label_name, label.id);
@@ -5621,6 +5639,7 @@ impl Session {
                         toggled,
                         centroid: [x as f64, y as f64, z as f64],
                         label_only: true,
+                        proof: proof.clone(),
                     }));
                     return;
                 };
@@ -5649,6 +5668,7 @@ impl Session {
                             toggled,
                             centroid,
                             label_only: false,
+                            proof: proof.clone(),
                         }));
                         self.object_layers.update(|layers| {
                             if let Some(layer) = layers
@@ -8205,6 +8225,14 @@ pub fn App() -> impl IntoView {
             session.request_volume();
         }
     });
+    // Leaving the Select annotation tool (Pan, a drawing tool, Esc) ends proofreading clicks.
+    Effect::new(move |_| {
+        if session.annotation_tool.get() != AnnotationTool::Select
+            && session.proofread.with_untracked(|s| s.tool.is_some())
+        {
+            session.set_proof_tool(None);
+        }
+    });
     window_event_listener(leptos::ev::keydown, move |ev| {
         let tag = ev
             .target()
@@ -8212,6 +8240,12 @@ pub fn App() -> impl IntoView {
             .map(|element| element.tag_name())
             .unwrap_or_default();
         if matches!(tag.as_str(), "INPUT" | "TEXTAREA" | "SELECT") {
+            return;
+        }
+        if session.workspace_page.get_untracked() != WorkspacePage::Plates
+            && session.proof_shortcut(&ev)
+        {
+            ev.prevent_default();
             return;
         }
         if session.workspace_page.get_untracked() == WorkspacePage::Plates
@@ -10458,6 +10492,22 @@ fn ObjectContextMenuView() -> impl IntoView {
                     <button on:click=move|_|{session.review_whole_track(include_name.clone(),menu.id,ReviewOperation::Include);session.object_context_menu.set(None)}>"Include whole track"</button>
                     <button on:click=move|_|{session.review_whole_track(exclude_name.clone(),menu.id,ReviewOperation::Exclude);session.object_context_menu.set(None)}>"Exclude whole track"</button>
                 }})}
+                {menu.proof.clone().map(|proof|{
+                    let selected=session.proofread.get_untracked().selected;
+                    let readonly=session.readonly();
+                    let can_split=session.label_layers.get_untracked().iter().find(|l|l.summary.name==proof.layer).is_some_and(|l|l.summary.has_region_graph||l.segment_map.as_ref().is_some_and(|m|m.region_graph));
+                    let (p1,p2,p3,p4,p5)=(proof.clone(),proof.clone(),proof.clone(),proof.clone(),proof.clone());
+                    view!{
+                    <div class="context-title">{format!("Proofread · segment {}",proof.segment)}</div>
+                    <button on:click=move|_|{session.proofread.update(|s|s.layer=Some(p1.layer.clone()));session.select_proof_segment(p1.layer.clone(),p1.segment);session.object_context_menu.set(None)}>"Select segment"</button>
+                    <button on:click=move|_|{session.proofread.update(|s|s.layer=Some(p2.layer.clone()));session.isolate_proof_segment(p2.layer.clone(),p2.segment);session.object_context_menu.set(None)}>"Isolate segment"</button>
+                    <button disabled=readonly||selected.is_none_or(|s|s==proof.segment) title=selected.map_or("Select a segment first".to_owned(),|s|format!("Merge segment {} into selected segment {s}",proof.segment))
+                        on:click=move|_|{session.merge_with_selected(p3.layer.clone(),p3.segment);session.object_context_menu.set(None)}>"Merge with selected segment"</button>
+                    <button disabled=readonly||!can_split title="Start splitting this segment with this point as a part A seed"
+                        on:click=move|_|{session.start_split_at(p4.layer.clone(),p4.segment,p4.xyz);session.object_context_menu.set(None)}>"Split segment here…"</button>
+                    <button disabled=readonly title="Move the fragment under the pointer into a new segment"
+                        on:click=move|_|{session.proof_detach(p5.layer.clone(),p5.xyz);session.object_context_menu.set(None)}>"Detach this fragment"</button>
+                }})}
                 <button class="danger" on:click=move|_|{if delete_label {session.mutate_label_review(delete_name.clone(),vec![menu.id],ReviewOperation::Delete)} else {session.mutate_object_review(delete_name.clone(),vec![menu.id],ReviewOperation::Delete)};session.object_context_menu.set(None)}>"Delete object"</button>
             </div>
         }})}
@@ -11244,6 +11294,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                                     )
                                 }),
                                 Session::segment_map_revision(&layer),
+                                session.shows_fragments(&layer.summary.name),
                             ),
                             source_x: sx,
                             source_y: sy,
@@ -11505,6 +11556,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                                     )
                                 }),
                                 Session::segment_map_revision(&layer),
+                                false,
                             ),
                             source_x: sx,
                             source_y: sy,
@@ -12447,6 +12499,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                             toggled: point.toggled,
                             centroid: [point.x, point.y, point.z],
                             label_only: false,
+                            proof: None,
                         },
                     ));
                 }
@@ -12690,6 +12743,22 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     }
                 };
                 let sam = session.sam_prompts.get();
+                // Split seeds on this plane's current cut, at voxel centres.
+                let proof_seeds = {
+                    let (h_axis, v_axis, cut_axis) = plane.axes();
+                    let shown = session.crosshair.get()[cut_axis];
+                    session.proofread.with(|state| {
+                        if state.tool != Some(proofread::ProofTool::Split) {
+                            return Vec::new();
+                        }
+                        [(0u8, &state.seeds_a), (1u8, &state.seeds_b)]
+                            .into_iter()
+                            .flat_map(|(side, seeds)| seeds.iter().map(move |seed| (side, *seed)))
+                            .filter(|(_, seed)| seed[cut_axis] == shown)
+                            .map(|(side, seed)| ([seed[h_axis] as f64 + 0.5, seed[v_axis] as f64 + 0.5], side))
+                            .collect::<Vec<_>>()
+                    })
+                };
                 let selected_sam_area = session.sam_work_area.get();
                 let active_sam_area = selected_sam_area.as_ref().map(|area| area.id.clone());
                 let sam_visible = session.sam_work_area.get().is_some_and(|area| area.plane == plane);
@@ -12819,6 +12888,12 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                             <g class="sam-prompt-point" class:positive=prompt.positive class:negative=!prompt.positive>
                                 <circle cx=prompt.xy[0] cy=prompt.xy[1] r=(6.0/scale).to_string()/>
                                 <text x=prompt.xy[0] y=prompt.xy[1]+3.5/scale font-size=10.0/scale text-anchor="middle">{if prompt.positive { "+" } else { "−" }}</text>
+                            </g>
+                        }).collect_view()}
+                        {proof_seeds.into_iter().map(|(point, side)| view! {
+                            <g class="proof-seed" class:seed-a=side == 0 class:seed-b=side == 1 pointer-events="none">
+                                <circle cx=point[0] cy=point[1] r=(6.0/scale).to_string() stroke-width=(2.0/scale).to_string()/>
+                                <text x=point[0] y=point[1]+3.5/scale font-size=9.0/scale text-anchor="middle">{if side == 0 { "A" } else { "B" }}</text>
                             </g>
                         }).collect_view()}
                         <path class="profile-measurement" d=profile_path stroke="#ffd848" stroke-width="2" fill="none"/>

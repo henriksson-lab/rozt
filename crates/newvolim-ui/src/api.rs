@@ -801,6 +801,9 @@ pub struct LabelSummary {
     /// The label declares a fragment -> segment map: ids shown are segment ids.
     #[serde(default)]
     pub has_segment_map: bool,
+    /// The label declares a supervoxel region graph, so segments can be split.
+    #[serde(default)]
+    pub has_region_graph: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -1086,6 +1089,11 @@ pub struct SegmentMapStatus {
     pub present: bool,
     pub revision: u64,
     pub can_undo: bool,
+    #[serde(default)]
+    pub can_redo: bool,
+    /// The label has a region graph, so split is available.
+    #[serde(default)]
+    pub region_graph: bool,
     pub fragments: usize,
     pub storage: String,
 }
@@ -1109,6 +1117,45 @@ pub struct SegmentMergeRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SegmentUndoRequest {
     pub expected_revision: u64,
+}
+
+/// `POST .../segment-map/split`; seeds are level-0 voxels `[z, y, x]`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentSplitRequest {
+    pub expected_revision: u64,
+    pub segment: Option<u64>,
+    pub seeds_a: Vec<[u32; 3]>,
+    pub seeds_b: Vec<[u32; 3]>,
+    pub t: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentSplitResponse {
+    pub status: SegmentMapStatus,
+    pub segment_a: u64,
+    pub segment_b: u64,
+    pub fragments_a: usize,
+    pub fragments_b: usize,
+    pub cut_edges: usize,
+}
+
+/// `POST .../segment-map/detach`: the fragment at level-0 voxel `point = [z, y, x]`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentDetachRequest {
+    pub expected_revision: u64,
+    pub point: [u32; 3],
+    pub t: u32,
+}
+
+/// `GET .../segment-map/segments/{segment}`.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentInfo {
+    pub segment: u64,
+    pub fragment_count: usize,
 }
 
 pub fn segment_map_url(origin: &str, dataset: &str, label: &str) -> String {
@@ -1154,6 +1201,7 @@ pub fn label_plane_tile_url(
         Option<&GateDefinition>,
     )>,
     segment_map_revision: Option<u64>,
+    fragments: bool,
 ) -> String {
     let (table, column, min, max) = measurement
         .map(|(table, column, [min, max])| {
@@ -1186,6 +1234,7 @@ pub fn label_plane_tile_url(
         toggled_only,
         review_revision,
         segment_map_revision,
+        fragments,
         gate,
         highlight_gate,
     })
@@ -1913,11 +1962,14 @@ mod tests {
                 None,
                 None,
                 revision,
+                revision == Some(9),
             )
         };
         assert!(url(Some(7)).contains("segmentMapRevision=7"));
         assert_ne!(url(Some(7)), url(Some(8)));
         assert!(!url(None).contains("segmentMapRevision"));
+        assert!(url(Some(9)).contains("fragments=true"));
+        assert!(!url(Some(7)).contains("fragments"));
         assert_eq!(
             segment_map_url("http://h", "em", "frag"),
             "http://h/v1/datasets/em/labels/frag/segment-map"
