@@ -15,16 +15,20 @@ pub use newvolim_protocol::{
     JobLogSlice, JobNotification, JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget,
     JobPhaseProgress, JobRunProgress, JobSubmission, JobSummary, JobTileState, LoginRequest,
     MeasureLabelsJobPayload, ModelAliasRequest, ModelArchiveRequest, ModelTrainingScope,
-    ObjectOverlayRequest, OrthogonalPlane, PerPlane, PlaneFrame, RegisterMergeJobPayload,
-    SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamBoxPrompt, SamMaskCandidate,
-    SamMaskMode, SamMaskPatch, SamMaskPatchHeader, SamMaskSessionCreate, SamMaskSessionRef,
-    SamMaskSessionState, SamMaskShape, SamMaskStroke, SamMaskTileDescriptor, SamMaskTilePlanes,
-    SamPointPrompt, SamPreviewRequest, SamPreviewResponse, SamPromptSet,
-    SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationDirection,
-    SamPropagationRequest, SamPropagationState, SamPropagationStatus, SamRleMask,
-    SamWholeImageJobPayload, SamWorkArea, SamWorkAreaChannel, SamWorkAreaCreate,
-    SamWorkAreaImageRecipe, SamWorkAreaUpdate, SegmentationModelRevision,
-    SegmentationPromptCapability, StardistJobPayload, TrainSamDecoderJobPayload,
+    MovieCamera, MovieChannelState, MovieEasing, MovieLayerKind, MovieLayerState,
+    MovieOutputFormat, MovieOverlayState, MovieProject, MovieProjectCreate, MovieProjectSummary,
+    MovieProjectUpdate, MovieProjection, MovieRenderJobPayload, MovieRenderQuality,
+    MovieRenderSettings, MovieSceneKeyframe, MovieTrack, ObjectOverlayRequest, OrthogonalPlane,
+    PerPlane, PlaneFrame, QuaternionKeyframe, RegisterMergeJobPayload, SamAcceptMode,
+    SamAcceptRequest, SamAcceptResponse, SamBoxPrompt, SamMaskCandidate, SamMaskMode, SamMaskPatch,
+    SamMaskPatchHeader, SamMaskSessionCreate, SamMaskSessionRef, SamMaskSessionState, SamMaskShape,
+    SamMaskStroke, SamMaskTileDescriptor, SamMaskTilePlanes, SamPointPrompt, SamPreviewRequest,
+    SamPreviewResponse, SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection,
+    SamPropagationDirection, SamPropagationRequest, SamPropagationState, SamPropagationStatus,
+    SamRleMask, SamWholeImageJobPayload, SamWorkArea, SamWorkAreaChannel, SamWorkAreaCreate,
+    SamWorkAreaImageRecipe, SamWorkAreaUpdate, ScalarKeyframe, SceneSnapshot,
+    SegmentationModelRevision, SegmentationPromptCapability, StardistJobPayload,
+    TrainSamDecoderJobPayload, U32Keyframe, Vec3Keyframe, MOVIE_SCHEMA_VERSION,
     SAM_MASK_PATCH_CONTENT_TYPE, SAM_MASK_TILE_SIDE,
 };
 use newvolim_protocol::{LabelTileQuery, ObjectsQuery};
@@ -33,6 +37,29 @@ use serde::{Deserialize, Serialize};
 
 pub fn jobs_url(origin: &str) -> String {
     format!("{origin}/v1/jobs")
+}
+
+pub fn movies_url(origin: &str, dataset: &str) -> String {
+    format!("{origin}/v1/datasets/{}/movies", encode_path(dataset))
+}
+
+pub fn movie_url(origin: &str, dataset: &str, id: &str) -> String {
+    format!("{}/{}", movies_url(origin, dataset), encode_path(id))
+}
+
+pub fn movie_keyframe_thumbnail_url(
+    origin: &str,
+    dataset: &str,
+    movie_id: &str,
+    keyframe_id: &str,
+    revision: u64,
+) -> String {
+    format!(
+        "{}/{}/keyframes/{}/thumbnail?v={revision}",
+        movies_url(origin, dataset),
+        encode_path(movie_id),
+        encode_path(keyframe_id),
+    )
 }
 
 pub fn job_label_preview_url(origin: &str, id: &str) -> String {
@@ -92,6 +119,10 @@ pub fn job_action_url(origin: &str, id: &str, action: &str) -> String {
 
 pub fn job_progress_url(origin: &str, id: &str) -> String {
     format!("{}/progress", job_url(origin, id))
+}
+
+pub fn job_artifact_url(origin: &str, id: &str, name: &str) -> String {
+    format!("{}/artifacts/{}", job_url(origin, id), encode_path(name))
 }
 
 pub fn job_events_url(origin: &str, id: &str, since: u64, limit: usize) -> String {
@@ -1283,6 +1314,8 @@ pub struct FrameRequest {
     pub slice_zooms: Option<[f64; 3]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub object_overlays: Vec<ObjectOverlayRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub movie_scene: Option<SceneSnapshot>,
 }
 
 /// A channel edit over the socket: the edit plus the dataset and a request id, flattened.
@@ -1855,6 +1888,7 @@ mod tests {
             slice_axis: 2,
             slice_zooms: None,
             object_overlays: Vec::new(),
+            movie_scene: None,
         })
         .unwrap();
         assert_eq!(
@@ -1878,6 +1912,7 @@ mod tests {
             slice_axis: 2,
             slice_zooms: Some([1.0, 2.0, 3.0]),
             object_overlays: Vec::new(),
+            movie_scene: None,
         })
         .unwrap();
         assert_eq!(orthogonal["view"], "orthogonal");
@@ -1910,6 +1945,7 @@ mod tests {
             slice_axis: 2,
             slice_zooms: None,
             object_overlays: Vec::new(),
+            movie_scene: None,
         };
         assert_eq!(
             serde_json::to_value(&request).unwrap()["orientation"],

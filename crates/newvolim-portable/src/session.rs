@@ -1035,21 +1035,24 @@ impl LocalSession {
         Ok(())
     }
 
-    /// Whether any image layer is visible: when none is, renderers draw overlays alone.
+    /// Whether any image layer is visible with at least one enabled channel: when none is,
+    /// renderers draw overlays alone. A layer whose channels are all disabled contributes
+    /// nothing to a render plan, so it counts as hidden here.
     pub fn has_visible_image_layer(&self) -> bool {
-        self.scene
-            .layers()
-            .iter()
-            .any(|layer| layer.kind == newvolim_scene::LayerKind::Image && layer.visible)
+        self.scene.layers().iter().any(|layer| {
+            layer.kind == newvolim_scene::LayerKind::Image
+                && layer.visible
+                && layer.channels.iter().any(|channel| channel.enabled)
+        })
     }
 
     /// Replace one channel's transfer state. The next render plan reads the scene, so every
     /// route — demand-driven, static, orthogonal — picks the change up on its next frame.
     ///
-    /// The last enabled channel of a layer cannot be disabled: a layer with no enabled channel
-    /// is dropped from the render plan, and the one-layer demand route would then refuse the
-    /// scene and fall back to a Vulkan render that ignores this state entirely. Hiding a layer
-    /// is a layer-level decision, not something to reach by switching off its channels.
+    /// Every channel of a layer may be disabled. A layer with no enabled channel is dropped
+    /// from the render plan exactly like a hidden layer, and `has_visible_image_layer` counts
+    /// it as hidden, so with nothing left to draw every route takes its empty-frame/blank-slice
+    /// path instead of keeping the last channel on screen.
     pub fn set_channel_state(
         &mut self,
         layer_id: LayerId,
@@ -1078,18 +1081,6 @@ impl LocalSession {
                 "layer {} has {} channels, so channel {channel} does not exist",
                 layer_id.0,
                 layer.channels.len()
-            )));
-        }
-        if !state.enabled
-            && !layer
-                .channels
-                .iter()
-                .enumerate()
-                .any(|(index, other)| index != channel && other.enabled)
-        {
-            return Err(SessionError::LayerSource(format!(
-                "channel {channel} is the last enabled channel of layer {}; hide the layer instead",
-                layer_id.0
             )));
         }
         layer.channels[channel] = state;
@@ -4352,10 +4343,6 @@ mod tests {
         assert!(session
             .set_channel_state(LayerId(999), 0, state.clone())
             .is_err());
-        // The only enabled channel cannot be switched off.
-        let mut disabled = state.clone();
-        disabled.enabled = false;
-        assert!(session.set_channel_state(layer, 0, disabled).is_err());
         assert_eq!(
             session
                 .layer_render_plan(LayerRenderLimits::new(4, 4))
@@ -4365,6 +4352,21 @@ mod tests {
                 .state,
             state
         );
+        // Regression: switching off the only enabled channel must take the layer off screen
+        // (it used to be refused, so the last channel kept rendering while its box showed off).
+        let mut disabled = state.clone();
+        disabled.enabled = false;
+        session.set_channel_state(layer, 0, disabled).unwrap();
+        assert!(!session.layer_channels()[0].channels[0].enabled);
+        assert!(!session.has_visible_image_layer());
+        assert!(session
+            .layer_render_plan(LayerRenderLimits::new(4, 4))
+            .unwrap()
+            .image_layers
+            .is_empty());
+        // Re-enabling brings it back.
+        session.set_channel_state(layer, 0, state.clone()).unwrap();
+        assert!(session.has_visible_image_layer());
     }
 
     #[test]

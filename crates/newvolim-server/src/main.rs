@@ -11,7 +11,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
     },
     time::Instant,
 };
@@ -26,6 +26,8 @@ mod inspect_job;
 mod job_review;
 mod job_store;
 mod model_catalog;
+mod movie_job;
+mod movie_store;
 mod pyramid_job;
 mod sam_mask_store;
 mod sam_worker;
@@ -39,6 +41,7 @@ use batch_backend::SlurmBackendConfig;
 use feature_store::FeatureStore;
 use job_store::{JobOutputRoot, JobStore, ModelJobConfig};
 use model_catalog::{BaseModelRuntime, ModelCatalog};
+use movie_store::MovieStore;
 use sam_mask_store::SamMaskStore;
 use sam_worker::{SamImage, SamWorker};
 
@@ -79,15 +82,16 @@ use newvolim_protocol::{
     JobLabelPreviewSummary, JobLogSlice, JobNotification, JobNotificationReason,
     JobOutputRootSummary, JobOutputTarget, JobRunProgress, JobSubmission, JobSummary,
     LabelTileQuery, LoginRequest, ModelAliasRequest, ModelArchiveRequest, ModelTrainingScope,
-    ObjectOverlayRequest, ObjectsQuery, OperationPolicy, OrthogonalPlane, SamAcceptMode,
-    SamAcceptRequest, SamAcceptResponse, SamMaskCandidate, SamMaskMode, SamMaskSessionCreate,
-    SamMaskSessionState, SamMaskShape, SamMaskStroke, SamPreviewRequest, SamPreviewResponse,
-    SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationRequest,
-    SamPropagationStatus, SamRleMask, SamWorkArea, SamWorkAreaCreate, SamWorkAreaImageRecipe,
-    SamWorkAreaPublishedResult, SamWorkAreaUpdate, SegmentationDimensionality,
-    SegmentationModelRevision, SegmentationPromptCapability, SegmentationTaskKind,
-    TrainSamDecoderJobPayload, MAX_SAM_MASK_PATCH_BYTES, SAM_MASK_PATCH_CONTENT_TYPE,
-    SAM_PREVIEW_BINARY_CONTENT_TYPE,
+    MovieProject, MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate,
+    MovieRenderJobPayload, ObjectOverlayRequest, ObjectsQuery, OperationPolicy, OrthogonalPlane,
+    SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamMaskCandidate, SamMaskMode,
+    SamMaskSessionCreate, SamMaskSessionState, SamMaskShape, SamMaskStroke, SamPreviewRequest,
+    SamPreviewResponse, SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection,
+    SamPropagationRequest, SamPropagationStatus, SamRleMask, SamWorkArea, SamWorkAreaCreate,
+    SamWorkAreaImageRecipe, SamWorkAreaPublishedResult, SamWorkAreaUpdate,
+    SegmentationDimensionality, SegmentationModelRevision, SegmentationPromptCapability,
+    SegmentationTaskKind, TrainSamDecoderJobPayload, MAX_SAM_MASK_PATCH_BYTES,
+    SAM_MASK_PATCH_CONTENT_TYPE, SAM_PREVIEW_BINARY_CONTENT_TYPE,
 };
 use newvolim_render::{ColorEncoding, ColorFormat, DepthAttachment, PhysicalExtent, RenderTarget};
 use newvolim_residency::points::MarkerSet;
@@ -99,6 +103,7 @@ use palace_frame::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::io::ReaderStream;
 use tower_http::{cors::CorsLayer, services::ServeDir};
 
 /// Bounds a single unauthenticated loopback frame request before it reaches the renderer.
@@ -109,6 +114,7 @@ const MAX_FRAME_PIXELS: u64 = 16 * 1024 * 1024;
 /// retained sessions so this protection cannot become an unbounded queue.
 const MAX_PENDING_SESSIONS: usize = 8;
 const PENDING_SESSION_LIMIT_MESSAGE: &str = "render session queue is full; retry the newest view";
+static MOVIE_THUMBNAIL_RENDER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[derive(Parser)]
 struct Args {
@@ -476,6 +482,7 @@ struct AppState {
     sam: Option<SamWorker>,
     sam_masks: SamMaskStore,
     annotation_snapshots: AnnotationSnapshotStore,
+    movies: MovieStore,
     /// Palace tasks are not yet cancellable. The dispatcher retains one active task and only
     /// the newest waiting request, preventing an unbounded stale-render backlog.
     render_queue: mpsc::Sender<FrameJob>,
@@ -730,6 +737,7 @@ struct FrameJob {
     annotations: AnnotationStore,
     features: FeatureStore,
     object_overlays: Vec<ObjectOverlayRequest>,
+    movie_scene: Option<newvolim_protocol::SceneSnapshot>,
     root: PathBuf,
     /// Where the overlays' tables live: `root`, or an overlay dataset's own root.
     feature_root: PathBuf,
@@ -908,6 +916,8 @@ struct FrameRequest {
     slice_zooms: Option<[f64; 3]>,
     #[serde(default)]
     object_overlays: Vec<ObjectOverlayRequest>,
+    #[serde(default)]
+    movie_scene: Option<newvolim_protocol::SceneSnapshot>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
@@ -1233,6 +1243,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(root) => AnnotationSnapshotStore::open(root.join("annotation-snapshots"))?,
         None => AnnotationSnapshotStore::default(),
     };
+    let movies = match &state_root {
+        Some(root) => MovieStore::open(root.join("movies"))?,
+        None => MovieStore::default(),
+    };
     let state = AppState {
         datasets: Arc::new(RwLock::new(datasets)),
         overlays: Arc::new(RwLock::new(overlays)),
@@ -1249,6 +1263,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         sam: args.sam_checkpoint.map(SamWorker::start),
         sam_masks,
         annotation_snapshots,
+        movies,
     };
     let evicting_sessions = state.sessions.clone();
     state
@@ -1391,6 +1406,7 @@ fn app_router(
         .route("/v1/jobs/{id}/events", get(job_events))
         .route("/v1/jobs/{id}/stdout", get(job_stdout))
         .route("/v1/jobs/{id}/stderr", get(job_stderr))
+        .route("/v1/jobs/{id}/artifacts/{name}", get(job_artifact))
         .route("/v1/jobs/{id}/cancel", post(cancel_job))
         .route("/v1/jobs/{id}/pause", post(pause_job))
         .route("/v1/jobs/{id}/resume", post(resume_job))
@@ -1421,6 +1437,18 @@ fn app_router(
         .route(
             "/v1/datasets/{dataset}/annotation-snapshots",
             get(list_annotation_snapshots).post(create_annotation_snapshot),
+        )
+        .route(
+            "/v1/datasets/{dataset}/movies",
+            get(list_movies).post(create_movie),
+        )
+        .route(
+            "/v1/datasets/{dataset}/movies/{id}",
+            get(get_movie).put(update_movie).delete(delete_movie),
+        )
+        .route(
+            "/v1/datasets/{dataset}/movies/{id}/keyframes/{keyframe}/thumbnail",
+            get(movie_keyframe_thumbnail),
         )
         .route(
             "/v1/datasets/{dataset}/sam/work-areas",
@@ -2847,6 +2875,312 @@ async fn get_annotation_snapshot(
         .map_err(|message| (StatusCode::NOT_FOUND, message))
 }
 
+async fn list_movies(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(dataset): AxumPath<String>,
+) -> Result<Json<Vec<MovieProjectSummary>>, ApiError> {
+    state.resolve_dataset(&dataset)?;
+    state
+        .movies
+        .list(&identity.0, &dataset)
+        .map(Json)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
+}
+
+async fn create_movie(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(dataset): AxumPath<String>,
+    Json(mut request): Json<MovieProjectCreate>,
+) -> Result<(StatusCode, Json<MovieProject>), ApiError> {
+    let root = state.resolve_dataset(&dataset)?;
+    let dataset_revision = zarr_metadata_revision(&root)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    hydrate_movie_scene_revisions(&state, &dataset, &mut request.initial_scene)?;
+    let movie = state
+        .movies
+        .create(&identity.0, &dataset, dataset_revision, request)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    state
+        .auth
+        .audit(
+            &identity.0,
+            "movie.create",
+            &format!("{dataset}/{}", movie.id),
+        )
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    Ok((StatusCode::CREATED, Json(movie)))
+}
+
+async fn get_movie(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath((dataset, id)): AxumPath<(String, String)>,
+) -> Result<Json<MovieProject>, ApiError> {
+    state.resolve_dataset(&dataset)?;
+    state
+        .movies
+        .get(&identity.0, &dataset, &id)
+        .map(Json)
+        .map_err(|message| (StatusCode::NOT_FOUND, message))
+}
+
+async fn movie_keyframe_thumbnail(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath((dataset, id, keyframe)): AxumPath<(String, String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let root = state.resolve_dataset(&dataset)?;
+    let feature_root = state.resolve_features(&dataset)?;
+    let project = state
+        .movies
+        .get(&identity.0, &dataset, &id)
+        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+    let scene = project
+        .scene_keyframes
+        .iter()
+        .find(|value| value.id == keyframe)
+        .map(|value| value.scene.clone())
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                "movie keyframe does not exist".into(),
+            )
+        })?;
+    if let Some(png) = state
+        .movies
+        .thumbnail(&id, &keyframe, project.revision)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?
+    {
+        return Ok((
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, max-age=31536000, immutable"),
+                ),
+            ],
+            png,
+        ));
+    }
+    let sources = scene
+        .layers
+        .iter()
+        .filter(|layer| layer.kind == newvolim_protocol::MovieLayerKind::Image)
+        .filter_map(|layer| layer.source_dataset.as_deref())
+        .map(|source| state.resolve_dataset(source))
+        .collect::<Result<Vec<_>, _>>()?;
+    let annotations = state.annotations.clone();
+    let features = state.features.clone();
+    let dataset_for_worker = dataset.clone();
+    let aspect = project.default_render.width as f64 / project.default_render.height.max(1) as f64;
+    let width = 192_u32;
+    let height = (f64::from(width) / aspect).round().clamp(64.0, 192.0) as u32;
+    let png = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let _render_slot = MOVIE_THUMBNAIL_RENDER_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .map_err(|_| "movie thumbnail render lock was poisoned")?;
+        let primary = sources.first().unwrap_or(&root);
+        let mut session = LocalSession::default();
+        let summary = session
+            .open_local_omezarr(primary)
+            .map_err(|error| error.to_string())?;
+        session
+            .prepare_default_portable_image_layer()
+            .map_err(|error| error.to_string())?;
+        for source in sources.iter().skip(1) {
+            session
+                .add_portable_image_layer(source)
+                .map_err(|error| error.to_string())?;
+        }
+        movie_job::apply_scene(&mut session, &scene)?;
+        let visible = annotations
+            .layers(&dataset_for_worker, &feature_root)?
+            .into_iter()
+            .filter(|layer| {
+                scene
+                    .layers
+                    .iter()
+                    .find(|state| state.id == format!("annotation:{}", layer.id))
+                    .map_or(layer.visible, |state| state.visible)
+            })
+            .flat_map(|layer| layer.annotations)
+            .collect::<Vec<_>>();
+        session
+            .set_qupath_annotations(&visible)
+            .map_err(|error| error.to_string())?;
+        let spacing = session
+            .portable_level_spacings()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .next()
+            .ok_or("movie thumbnail needs level-zero spacing")?
+            .map(f64::from);
+        let markers = features.object_markers(
+            &feature_root,
+            &scene.object_overlays,
+            spacing,
+            newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET,
+        )?;
+        let shape = summary
+            .voxel_shape_xyz
+            .ok_or("movie thumbnail input has no spatial shape")?;
+        let focus_xyz = Some(std::array::from_fn(|axis| {
+            (scene.camera.focus_xyz[axis] / shape[axis].max(1) as f64).clamp(0.0, 1.0) as f32
+        }));
+        render_volume_frame(
+            Some(&session),
+            primary,
+            FrameSize::new(width, height).map_err(|error| error.to_string())?,
+            CameraControls {
+                orbit_delta: [0; 2],
+                zoom: scene.camera.zoom,
+                focus_xyz,
+                orientation: Some(scene.camera.orientation),
+            },
+            &markers,
+        )
+        .map(|value| value.0)
+    })
+    .await
+    .map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("movie thumbnail task stopped: {error}"),
+        )
+    })?
+    .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    state
+        .movies
+        .store_thumbnail(&id, &keyframe, project.revision, &png)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=31536000, immutable"),
+            ),
+        ],
+        png,
+    ))
+}
+
+async fn update_movie(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath((dataset, id)): AxumPath<(String, String)>,
+    Json(mut request): Json<MovieProjectUpdate>,
+) -> Result<Json<MovieProject>, ApiError> {
+    state.resolve_dataset(&dataset)?;
+    for keyframe in &mut request.scene_keyframes {
+        hydrate_movie_scene_revisions(&state, &dataset, &mut keyframe.scene)?;
+    }
+    let movie = state
+        .movies
+        .update(&identity.0, &dataset, &id, request)
+        .map_err(|message| {
+            let status = if message.starts_with("movie revision changed") {
+                StatusCode::CONFLICT
+            } else if message == "movie does not exist" {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, message)
+        })?;
+    state
+        .auth
+        .audit(&identity.0, "movie.update", &format!("{dataset}/{id}"))
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    Ok(Json(movie))
+}
+
+fn hydrate_movie_scene_revisions(
+    state: &AppState,
+    primary_dataset: &str,
+    scene: &mut newvolim_protocol::SceneSnapshot,
+) -> Result<(), ApiError> {
+    let needs_annotations = scene
+        .layers
+        .iter()
+        .any(|layer| layer.kind == newvolim_protocol::MovieLayerKind::Annotation);
+    let needs_features = scene.layers.iter().any(|layer| {
+        matches!(
+            layer.kind,
+            newvolim_protocol::MovieLayerKind::Label
+                | newvolim_protocol::MovieLayerKind::Object
+                | newvolim_protocol::MovieLayerKind::Measurement
+                | newvolim_protocol::MovieLayerKind::Tracking
+        )
+    });
+    let feature_root = (needs_annotations || needs_features)
+        .then(|| state.resolve_features(primary_dataset))
+        .transpose()?;
+    let annotation_revision = if needs_annotations {
+        let root = feature_root.as_deref().expect("feature root was resolved");
+        Some(
+            movie_job::annotation_revision(
+                &state
+                    .annotations
+                    .layers(primary_dataset, root)
+                    .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
+            )
+            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
+        )
+    } else {
+        None
+    };
+    let feature_revision = if needs_features {
+        Some(
+            movie_job::feature_revision(
+                &state.features,
+                feature_root.as_deref().expect("feature root was resolved"),
+            )
+            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
+        )
+    } else {
+        None
+    };
+    for layer in &mut scene.layers {
+        match layer.kind {
+            newvolim_protocol::MovieLayerKind::Image => {
+                let dataset = layer.source_dataset.as_deref().unwrap_or(primary_dataset);
+                let root = state.resolve_dataset(dataset)?;
+                layer.source_dataset = Some(dataset.to_owned());
+                layer.source_revision = Some(
+                    zarr_metadata_revision(&root)
+                        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
+                );
+            }
+            newvolim_protocol::MovieLayerKind::Annotation => {
+                layer.source_revision = annotation_revision.clone();
+            }
+            _ => layer.source_revision = feature_revision.clone(),
+        }
+    }
+    Ok(())
+}
+
+async fn delete_movie(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath((dataset, id)): AxumPath<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    state.resolve_dataset(&dataset)?;
+    state
+        .movies
+        .delete(&identity.0, &dataset, &id)
+        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+    state
+        .auth
+        .audit(&identity.0, "movie.delete", &format!("{dataset}/{id}"))
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn list_annotation_snapshots(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
@@ -3147,6 +3481,35 @@ async fn submit_job(
     Extension(identity): Extension<Identity>,
     Json(mut request): Json<JobSubmission>,
 ) -> Result<(StatusCode, Json<JobSummary>), ApiError> {
+    if request.definition_id == job_store::MOVIE_RENDER_DEFINITION {
+        let mut payload: MovieRenderJobPayload =
+            serde_json::from_value(request.payload).map_err(|error| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid movie payload: {error}"),
+                )
+            })?;
+        let project = state
+            .movies
+            .get(&identity.0, &request.input_dataset, &payload.project_id)
+            .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        if project.revision != payload.project_revision {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "movie revision changed: expected {}, current {}",
+                    payload.project_revision, project.revision
+                ),
+            ));
+        }
+        payload.project = Some(project);
+        request.payload = serde_json::to_value(payload).map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("serialize frozen movie payload: {error}"),
+            )
+        })?;
+    }
     if matches!(
         request.definition_id.as_str(),
         "model.train-sam-decoder" | "model.train-sam2-decoder"
@@ -3276,13 +3639,75 @@ async fn submit_job(
             )
         })?;
         roots
+    } else if request.definition_id == job_store::MOVIE_RENDER_DEFINITION {
+        let payload: MovieRenderJobPayload = serde_json::from_value(request.payload.clone())
+            .map_err(|error| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid movie payload: {error}"),
+                )
+            })?;
+        let project = payload.project.ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "movie payload has no frozen project".to_owned(),
+            )
+        })?;
+        let sources = project
+            .scene_keyframes
+            .first()
+            .into_iter()
+            .flat_map(|keyframe| &keyframe.scene.layers)
+            .filter(|layer| layer.kind == newvolim_protocol::MovieLayerKind::Image)
+            .filter_map(|layer| layer.source_dataset.clone())
+            .collect::<Vec<_>>();
+        if sources.first().map(String::as_str) != Some(request.input_dataset.as_str())
+            || project.scene_keyframes.iter().any(|keyframe| {
+                keyframe
+                    .scene
+                    .layers
+                    .iter()
+                    .filter(|layer| layer.kind == newvolim_protocol::MovieLayerKind::Image)
+                    .filter_map(|layer| layer.source_dataset.as_deref())
+                    .ne(sources.iter().map(String::as_str))
+            })
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "movie image layers changed between keyframes".into(),
+            ));
+        }
+        sources
+            .into_iter()
+            .skip(1)
+            .map(|dataset| state.resolve_dataset(&dataset))
+            .collect::<Result<Vec<_>, _>>()?
     } else {
         Vec::new()
+    };
+    let feature_root = state.resolve_features(&request.input_dataset)?;
+    let movie_annotations = if request.definition_id == job_store::MOVIE_RENDER_DEFINITION {
+        Some(
+            state
+                .annotations
+                .layers(&request.input_dataset, &feature_root)
+                .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
+        )
+    } else {
+        None
     };
     let actor = identity.0;
     let job = state
         .jobs
-        .submit(request, root, additional_roots, actor.clone(), None)
+        .submit(
+            request,
+            root,
+            feature_root,
+            additional_roots,
+            movie_annotations,
+            actor.clone(),
+            None,
+        )
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     state
         .auth
@@ -3377,6 +3802,41 @@ fn job_log(
         .jobs
         .log(id, stream, query.offset, query.limit)
         .map_err(|message| (StatusCode::NOT_FOUND, message))
+}
+
+async fn job_artifact(
+    State(state): State<AppState>,
+    AxumPath((id, name)): AxumPath<(String, String)>,
+) -> Result<Response, ApiError> {
+    let path = state
+        .jobs
+        .artifact_path(&id, &name)
+        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+    let file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|error| (StatusCode::NOT_FOUND, error.to_string()))?;
+    let length = file
+        .metadata()
+        .await
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+        .len();
+    let content_type = if name.ends_with(".mp4") {
+        "video/mp4"
+    } else if name.ends_with(".webm") {
+        "video/webm"
+    } else if name.ends_with(".png") {
+        "image/png"
+    } else if name.ends_with(".json") {
+        "application/json"
+    } else {
+        "application/octet-stream"
+    };
+    Response::builder()
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, length)
+        .header(header::CONTENT_DISPOSITION, "attachment")
+        .body(Body::from_stream(ReaderStream::new(file)))
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
 }
 
 async fn cancel_job(
@@ -3609,6 +4069,7 @@ async fn retry_job(
         .retry_request(&id)
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     let root = state.resolve_dataset(&request.input_dataset)?;
+    let feature_root = state.resolve_features(&request.input_dataset)?;
     let additional_roots = if request.definition_id == "dataset.register-merge" {
         let payload: newvolim_protocol::RegisterMergeJobPayload =
             serde_json::from_value(request.payload.clone()).map_err(|error| {
@@ -3622,12 +4083,54 @@ async fn retry_job(
             .iter()
             .map(|dataset| state.resolve_dataset(dataset))
             .collect::<Result<Vec<_>, _>>()?
+    } else if request.definition_id == job_store::MOVIE_RENDER_DEFINITION {
+        let payload: MovieRenderJobPayload = serde_json::from_value(request.payload.clone())
+            .map_err(|error| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid movie payload: {error}"),
+                )
+            })?;
+        let project = payload.project.ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "movie payload has no frozen project".to_owned(),
+            )
+        })?;
+        project
+            .scene_keyframes
+            .first()
+            .into_iter()
+            .flat_map(|keyframe| &keyframe.scene.layers)
+            .filter(|layer| layer.kind == newvolim_protocol::MovieLayerKind::Image)
+            .filter_map(|layer| layer.source_dataset.as_deref())
+            .skip(1)
+            .map(|dataset| state.resolve_dataset(dataset))
+            .collect::<Result<Vec<_>, _>>()?
     } else {
         Vec::new()
     };
+    let movie_annotations = if request.definition_id == job_store::MOVIE_RENDER_DEFINITION {
+        Some(
+            state
+                .annotations
+                .layers(&request.input_dataset, &feature_root)
+                .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
+        )
+    } else {
+        None
+    };
     let job = state
         .jobs
-        .submit(request, root, additional_roots, identity.0, Some(id))
+        .submit(
+            request,
+            root,
+            feature_root,
+            additional_roots,
+            movie_annotations,
+            identity.0,
+            Some(id),
+        )
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     state
         .auth
@@ -7341,6 +7844,7 @@ async fn enqueue_render(
             annotations: state.annotations.clone(),
             features: state.features.clone(),
             object_overlays: request.object_overlays,
+            movie_scene: request.movie_scene,
             root,
             feature_root,
             size,
@@ -7706,12 +8210,24 @@ fn start_render(job: FrameJob, completed_tx: &mpsc::UnboundedSender<RenderComple
             RenderView::Volume => {
                 let mut session = job.sessions.session_for(&job.dataset, &job.root).ok();
                 let prepared = if let Some(session) = session.as_mut() {
-                    job.annotations
-                        .layers(&job.dataset, &job.root)
+                    job.movie_scene
+                        .as_ref()
+                        .map_or(Ok(()), |scene| movie_job::apply_scene(session, scene))
+                        .and_then(|()| job.annotations.layers(&job.dataset, &job.root))
                         .and_then(|layers| {
                             let visible = layers
                                 .iter()
-                                .filter(|layer| layer.visible)
+                                .filter(|layer| {
+                                    job.movie_scene.as_ref().map_or(layer.visible, |scene| {
+                                        scene
+                                            .layers
+                                            .iter()
+                                            .find(|state| {
+                                                state.id == format!("annotation:{}", layer.id)
+                                            })
+                                            .map_or(layer.visible, |state| state.visible)
+                                    })
+                                })
                                 .flat_map(|layer| layer.annotations.iter().cloned())
                                 .collect::<Vec<_>>();
                             session
@@ -7719,11 +8235,16 @@ fn start_render(job: FrameJob, completed_tx: &mpsc::UnboundedSender<RenderComple
                                 .map_err(|error| error.to_string())
                         })
                         .and_then(|()| {
+                            let overlays = job
+                                .movie_scene
+                                .as_ref()
+                                .map(|scene| scene.object_overlays.as_slice())
+                                .unwrap_or(&job.object_overlays);
                             session_object_markers(
                                 session,
                                 &job.features,
                                 &job.feature_root,
-                                &job.object_overlays,
+                                overlays,
                             )
                         })
                 } else {
@@ -7756,7 +8277,15 @@ fn start_render(job: FrameJob, completed_tx: &mpsc::UnboundedSender<RenderComple
             RenderView::Orthogonal => {
                 // Select a level from pane size and 2D zoom, then slice the whole base layer on
                 // the CPU. Palace's Vulkan slicer remains the fallback for unsupported stores.
-                let session = job.sessions.session_for(&job.dataset, &job.root);
+                let session =
+                    job.sessions
+                        .session_for(&job.dataset, &job.root)
+                        .and_then(|mut session| {
+                            if let Some(scene) = &job.movie_scene {
+                                movie_job::apply_scene(&mut session, scene)?;
+                            }
+                            Ok(session)
+                        });
                 let calibration = session
                     .as_ref()
                     .ok()
@@ -7979,6 +8508,7 @@ mod tests {
             annotations: AnnotationStore::default(),
             features: FeatureStore::default(),
             object_overlays: Vec::new(),
+            movie_scene: None,
             root: PathBuf::from("/tmp/test.ome.zarr"),
             feature_root: PathBuf::from("/tmp/test.ome.zarr"),
             size: FrameSize::new(1, 1).unwrap(),
@@ -8874,6 +9404,7 @@ mod tests {
             slice_axis: 2,
             slice_zooms: None,
             object_overlays: Vec::new(),
+            movie_scene: None,
         };
         assert_eq!(
             request_crosshair(&request(RenderView::Orthogonal, Some(5), Some(6), Some(7))),
@@ -9145,6 +9676,7 @@ mod tests {
             sam: None,
             sam_masks: SamMaskStore::default(),
             annotation_snapshots: AnnotationSnapshotStore::default(),
+            movies: MovieStore::default(),
         };
         let app = app_router(state, Vec::new(), None);
         let call = |method: &str, uri: &str, headers: Option<&HeaderMap>| {
@@ -9290,6 +9822,7 @@ mod tests {
             sam: None,
             sam_masks: SamMaskStore::default(),
             annotation_snapshots: AnnotationSnapshotStore::default(),
+            movies: MovieStore::default(),
         };
         let app = app_router(
             state,
@@ -9376,6 +9909,7 @@ mod tests {
                 sam: None,
                 sam_masks: SamMaskStore::default(),
                 annotation_snapshots: AnnotationSnapshotStore::default(),
+                movies: MovieStore::default(),
             },
             vec![],
             None,
@@ -9472,6 +10006,7 @@ mod tests {
                 sam: None,
                 sam_masks: SamMaskStore::default(),
                 annotation_snapshots: AnnotationSnapshotStore::default(),
+                movies: MovieStore::default(),
             }
         };
         let get = |app: Router, uri: &str| {
@@ -9552,6 +10087,7 @@ mod tests {
             sam: None,
             sam_masks: SamMaskStore::default(),
             annotation_snapshots: AnnotationSnapshotStore::default(),
+            movies: MovieStore::default(),
         };
         let app = app_router(state, vec![], None);
         let call = |app: Router, method: &str, uri: &str, body: Option<String>| {
@@ -9723,6 +10259,7 @@ mod tests {
             sam: None,
             sam_masks: SamMaskStore::default(),
             annotation_snapshots: AnnotationSnapshotStore::default(),
+            movies: MovieStore::default(),
         };
         let app = app_router(state, vec![], None);
         let call = |app: Router, method: &str, uri: String, body: Option<String>| {
@@ -9895,6 +10432,7 @@ mod tests {
             sam: None,
             sam_masks: SamMaskStore::default(),
             annotation_snapshots: AnnotationSnapshotStore::default(),
+            movies: MovieStore::default(),
         };
         let app = app_router(state.clone(), vec![], None);
 
@@ -9984,6 +10522,7 @@ mod tests {
                 slice_axis: 2,
                 slice_zooms: None,
                 object_overlays: Vec::new(),
+                movie_scene: None,
             },
         )
         .await
@@ -10022,6 +10561,7 @@ mod tests {
                 slice_axis: 2,
                 slice_zooms: None,
                 object_overlays: Vec::new(),
+                movie_scene: None,
             },
         )
         .await

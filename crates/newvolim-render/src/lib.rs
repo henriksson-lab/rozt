@@ -3548,6 +3548,24 @@ mod tests {
     }
 
     #[test]
+    fn layer_render_plan_is_empty_when_every_channel_of_the_only_layer_is_disabled() {
+        use newvolim_scene::{Layer, LayerId, LayerTransform, Scene};
+
+        let mut scene = Scene::default();
+        scene
+            .insert_layer(Layer::image(
+                LayerId(1),
+                "all-off",
+                LayerTransform::IDENTITY,
+                vec![channel(false, [255, 0, 0]), channel(false, [0, 255, 0])],
+            ))
+            .unwrap();
+        let plan = LayerRenderPlan::from_scene(&scene, LayerRenderLimits::new(4, 4)).unwrap();
+        assert!(plan.image_layers.is_empty());
+        assert!(native_layer_descriptors(&plan).unwrap().is_empty());
+    }
+
+    #[test]
     fn layer_render_plan_rejects_capacity_overflow_without_dropping_scene_content() {
         use newvolim_scene::{Layer, LayerId, LayerTransform, Scene};
 

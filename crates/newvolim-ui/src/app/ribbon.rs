@@ -106,10 +106,12 @@ fn ViewTab(is_2d: Signal<bool>) -> impl IntoView {
             <select aria-label="Pane layout" title="Pane layout" on:change=move|ev|match event_target_value(&ev).as_str(){
                 "grid"=>session.set_pane_preset(PanePreset::VolumeReview),
                 "volume-gate"=>session.set_pane_preset(PanePreset::VolumeGate),
+                "volume-movie"=>session.set_pane_preset(PanePreset::VolumeMovie),
                 "2d-gate"=>session.set_pane_preset(PanePreset::TwoDGate),
                 "2d-profile"=>session.set_pane_preset(PanePreset::TwoDProfile),
                 "2d-lineage"=>session.set_pane_preset(PanePreset::TwoDLineage),
                 "2d-series"=>session.set_pane_preset(PanePreset::TwoDSeries),
+                "2d-movie"=>session.set_pane_preset(PanePreset::TwoDMovie),
                 "xz"=>session.set_view_mode(ViewMode::Xz),
                 "yz"=>session.set_view_mode(ViewMode::Yz),
                 "3d"=>session.set_view_mode(ViewMode::Volume),
@@ -117,6 +119,7 @@ fn ViewTab(is_2d: Signal<bool>) -> impl IntoView {
             }>
                 <Show when=move||!is_2d.get()><option value="grid" prop:selected=move||session.pane_preset.get()==PanePreset::VolumeReview&&session.view_mode.get()==ViewMode::Grid>"2×2 review"</option></Show>
                 <Show when=move||!is_2d.get()><option value="volume-gate" prop:selected=move||session.pane_preset.get()==PanePreset::VolumeGate>"Volume + gate"</option></Show>
+                <Show when=move||!is_2d.get()><option value="volume-movie" prop:selected=move||session.pane_preset.get()==PanePreset::VolumeMovie>"3D + movie"</option></Show>
                 <option value="xy" prop:selected=move||session.pane_preset.get()==PanePreset::TwoDReview&&session.view_mode.get()==ViewMode::Xy>"XY"</option>
                 <Show when=move||!is_2d.get()>
                     <option value="xz" prop:selected=move||session.view_mode.get()==ViewMode::Xz>"XZ"</option>
@@ -124,6 +127,7 @@ fn ViewTab(is_2d: Signal<bool>) -> impl IntoView {
                     <option value="3d" prop:selected=move||session.view_mode.get()==ViewMode::Volume>"3D"</option>
                 </Show>
                 <option value="2d-gate" prop:selected=move||session.pane_preset.get()==PanePreset::TwoDGate>"XY + gate"</option>
+                <option value="2d-movie" prop:selected=move||session.pane_preset.get()==PanePreset::TwoDMovie>"XY + movie"</option>
                 <Show when=move||session.line_profile.get().is_some()><option value="2d-profile" prop:selected=move||session.pane_preset.get()==PanePreset::TwoDProfile>"XY + profile"</option></Show>
                 <Show when=move||!session.tracking.get().is_empty()><option value="2d-lineage" prop:selected=move||session.pane_preset.get()==PanePreset::TwoDLineage>"XY + lineage"</option><option value="2d-series" prop:selected=move||session.pane_preset.get()==PanePreset::TwoDSeries>"XY + time series"</option></Show>
             </select>

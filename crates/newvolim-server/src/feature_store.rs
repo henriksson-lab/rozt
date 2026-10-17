@@ -739,6 +739,7 @@ impl FeatureStore {
         let voxel_volume = spacing_xyz[0] * spacing_xyz[1] * spacing_xyz[2];
         let mut set = MarkerSet::default();
         for ((table, rows), request) in selections.into_iter().zip(requests) {
+            let opacity = request.opacity.clamp(0.0, 1.0);
             let color_values = request
                 .color_by
                 .and_then(|column| table.columns.get(column))
@@ -801,7 +802,12 @@ impl FeatureStore {
                     } else {
                         radius_pixels
                     },
-                    rgba: [color[0], color[1], color[2], 255],
+                    rgba: [
+                        color[0],
+                        color[1],
+                        color[2],
+                        (opacity * 255.0).round() as u8,
+                    ],
                 });
             }
             set.layers.push(MarkerLayerStats {
@@ -863,7 +869,10 @@ impl FeatureStore {
                     r,
                     g,
                     b,
-                    (fade(&[pair[0][0], pair[1][0]]) * 255.0).round() as u8,
+                    (fade(&[pair[0][0], pair[1][0]])
+                        * f64::from(request.opacity.clamp(0.0, 1.0))
+                        * 255.0)
+                        .round() as u8,
                 ];
                 // Gaps are dashed, as in 2D: an odd number of pieces, every other one drawn,
                 // about two voxels each.
@@ -896,7 +905,13 @@ impl FeatureStore {
                 position_zyx: place(&event.at),
                 radius_world: 0.0,
                 radius_pixels: (width_pixels * 2.5).max(4.0),
-                rgba: [r, g, b, (fade(&[event.at[0]]) * 255.0).round() as u8],
+                rgba: [
+                    r,
+                    g,
+                    b,
+                    (fade(&[event.at[0]]) * f64::from(request.opacity.clamp(0.0, 1.0)) * 255.0)
+                        .round() as u8,
+                ],
             });
         }
         Ok(())
@@ -6266,6 +6281,7 @@ mod tests {
         ObjectOverlayRequest {
             name: name.into(),
             color: [10, 20, 30],
+            opacity: 1.0,
             bounds: [-1.0, 1e9, -1.0, 1e9, -1.0, 1e9],
             toggled_only: false,
             gate: None,

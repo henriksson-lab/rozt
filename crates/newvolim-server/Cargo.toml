@@ -38,7 +38,8 @@ rpassword = "7"
 schemars = "1"
 sha2 = "0.10"
 libc = "0.2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "process", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "process", "time", "fs", "io-util"] }
+tokio-util = { version = "0.7", features = ["io"] }
 tower-http = { version = "0.6", features = ["cors", "fs"] }
 uuid = { version = "1", features = ["v4"] }
 

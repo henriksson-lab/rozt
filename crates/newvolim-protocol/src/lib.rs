@@ -7,6 +7,10 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+mod movie;
+
+pub use movie::*;
+
 /// Stable browser/server contract for durable background work. Job-specific payloads remain JSON,
 /// but every registered definition deserializes that value into its own strict Rust type before a
 /// job is accepted and again before it runs.
@@ -1896,11 +1900,13 @@ pub struct LabelTileQuery {
     pub highlight_gate: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ObjectOverlayRequest {
     pub name: String,
     pub color: [u8; 3],
+    #[serde(default = "default_opacity")]
+    pub opacity: f32,
     pub bounds: [f64; 6],
     #[serde(default)]
     pub toggled_only: bool,
@@ -1929,9 +1935,13 @@ pub struct ObjectOverlayRequest {
     pub trails: Option<TrailOverlay>,
 }
 
+fn default_opacity() -> f32 {
+    1.0
+}
+
 /// Track trails drawn with an object overlay's 3D markers: each track in its categorical
 /// colour, fading with distance from the shown timepoint.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TrailOverlay {
     /// Timepoints behind and ahead of the overlay's `t`.
@@ -1993,6 +2003,7 @@ mod tests {
         let overlay = ObjectOverlayRequest {
             name: "detections".into(),
             color: [1, 2, 3],
+            opacity: 0.5,
             bounds: [0.0, 10.0, 0.0, 20.0, 0.0, 30.0],
             toggled_only: true,
             gate: Some(r#"{"all":[]}"#.into()),
@@ -2019,6 +2030,7 @@ mod tests {
         assert_eq!(wire["categorical"], true);
         assert_eq!(wire["sizeBy"], 5);
         assert_eq!(wire["radiusPixels"], 3.5);
+        assert_eq!(wire["opacity"], 0.5);
         assert_eq!(wire["toggledOnly"], true);
         assert_eq!(wire["colorBy"], 4);
         assert_eq!(wire["colorRange"], serde_json::json!([2.0, 8.0]));

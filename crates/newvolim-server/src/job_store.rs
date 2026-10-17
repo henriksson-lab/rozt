@@ -16,8 +16,9 @@ use newvolim_protocol::{
     JobArtifactKind, JobCleanupStatus, JobDefinitionSummary, JobDetail, JobEventPage,
     JobLifecycleState, JobLogSlice, JobManifest, JobOutputConflictPolicy, JobOutputRootSummary,
     JobOutputTarget, JobPhaseProgress, JobProgress, JobProgressTile, JobResources, JobRunProgress,
-    JobSubmission, JobSummary, JobTileState, MeasureLabelsJobPayload, RegisterMergeJobPayload,
-    SamWholeImageJobPayload, StardistJobPayload, TrainSamDecoderJobPayload,
+    JobSubmission, JobSummary, JobTileState, MeasureLabelsJobPayload, MovieRenderJobPayload,
+    RegisterMergeJobPayload, SamWholeImageJobPayload, StardistJobPayload,
+    TrainSamDecoderJobPayload,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -42,6 +43,7 @@ const CELLPOSE_DEFINITION: &str = "cellpose.segment";
 const STARDIST_DEFINITION: &str = "stardist.segment";
 const BUILD_PYRAMID_DEFINITION: &str = "dataset.build-pyramid";
 const REGISTER_MERGE_DEFINITION: &str = "dataset.register-merge";
+pub const MOVIE_RENDER_DEFINITION: &str = "movie.render";
 const MEMORY_ADMISSION_UNIT: u64 = 1024 * 1024;
 
 fn is_sam_training_definition(definition: &str) -> bool {
@@ -146,8 +148,14 @@ impl JobMonitor {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ResolvedJobInput {
     input_root: PathBuf,
+    /// Dataset root containing labels, object tables and annotations for the primary image.
+    #[serde(default)]
+    feature_root: PathBuf,
     #[serde(default)]
     additional_input_roots: Vec<PathBuf>,
+    /// Typed, immutable annotation snapshot used by a movie render.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    movie_annotations: Option<Vec<crate::annotation_store::AnnotationLayer>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     separate_output: Option<ResolvedSeparateOutput>,
 }
@@ -432,6 +440,18 @@ impl JobStore {
             supports_pause: true,
             artifact: self.backend.artifact().ok(),
         });
+        definitions.push(JobDefinitionSummary {
+            id: MOVIE_RENDER_DEFINITION.into(),
+            version: 1,
+            name: "Render movie".into(),
+            description:
+                "Render a frozen movie project and atomically publish its video or frame sequence."
+                    .into(),
+            payload_schema: payload_schema::<MovieRenderJobPayload>(),
+            profile: self.resources_for_definition(MOVIE_RENDER_DEFINITION),
+            supports_pause: false,
+            artifact: Some(self.server_artifact.clone()),
+        });
         if self.registration_executable.is_some() {
             definitions.push(JobDefinitionSummary {
                 id: REGISTER_MERGE_DEFINITION.into(),
@@ -510,7 +530,7 @@ impl JobStore {
 
     fn resources_for_definition(&self, definition: &str) -> JobResources {
         let mut resources = self.profile.clone();
-        if definition == INSPECT_DEFINITION {
+        if matches!(definition, INSPECT_DEFINITION | MOVIE_RENDER_DEFINITION) {
             resources.backend = "embeddedLocal".into();
             resources.profile_id = "embedded-short".into();
             resources.gpus_per_node = 0;
@@ -540,7 +560,7 @@ impl JobStore {
     }
 
     fn artifact_for_definition(&self, definition: &str) -> Result<JobArtifact, String> {
-        if definition == INSPECT_DEFINITION {
+        if matches!(definition, INSPECT_DEFINITION | MOVIE_RENDER_DEFINITION) {
             Ok(self.server_artifact.clone())
         } else {
             self.backend.artifact()
@@ -767,11 +787,31 @@ impl JobStore {
         )
     }
 
+    pub fn artifact_path(&self, id: &str, name: &str) -> Result<PathBuf, String> {
+        if !self.lock()?.contains_key(id) {
+            return Err("job does not exist".into());
+        }
+        let relative = Path::new(name);
+        if name.is_empty()
+            || relative.components().count() != 1
+            || !matches!(relative.components().next(), Some(Component::Normal(_)))
+        {
+            return Err("invalid job artifact name".into());
+        }
+        let path = self.root.join(id).join("artifacts").join(relative);
+        if !path.is_file() {
+            return Err("job artifact does not exist".into());
+        }
+        Ok(path)
+    }
+
     pub fn submit(
         &self,
         request: JobSubmission,
         input_root: PathBuf,
+        feature_root: PathBuf,
         additional_input_roots: Vec<PathBuf>,
+        movie_annotations: Option<Vec<crate::annotation_store::AnnotationLayer>>,
         submitter: String,
         retry_of: Option<String>,
     ) -> Result<JobSummary, String> {
@@ -784,7 +824,9 @@ impl JobStore {
         let id = Uuid::new_v4().to_string();
         let resolved_input = ResolvedJobInput {
             input_root: input_root.clone(),
+            feature_root,
             additional_input_roots,
+            movie_annotations,
             separate_output: self.resolve_separate_output(
                 &request.definition_id,
                 &request.output,
@@ -906,7 +948,7 @@ impl JobStore {
         };
         if matches!(
             definition_id,
-            INSPECT_DEFINITION | INSPECT_PROCESS_DEFINITION
+            INSPECT_DEFINITION | INSPECT_PROCESS_DEFINITION | MOVIE_RENDER_DEFINITION
         ) {
             return Err("dataset inspection does not publish a dataset output".into());
         }
@@ -1328,7 +1370,20 @@ impl JobStore {
             .ok()
             .and_then(|jobs| jobs.get(&id).map(|job| job.manifest.backend.clone()));
         let result = match backend.as_deref() {
-            Some("embeddedLocal") => self.run_embedded_inspection(&id, &input.input_root).await,
+            Some("embeddedLocal") => {
+                let definition = self
+                    .lock()
+                    .ok()
+                    .and_then(|jobs| jobs.get(&id).map(|job| job.manifest.definition_id.clone()));
+                match definition.as_deref() {
+                    Some(INSPECT_DEFINITION) => {
+                        self.run_embedded_inspection(&id, &input.input_root).await
+                    }
+                    Some(MOVIE_RENDER_DEFINITION) => self.run_embedded_movie(&id, &input).await,
+                    Some(definition) => Err(format!("embedded job {definition} is unavailable")),
+                    None => Err("job disappeared".into()),
+                }
+            }
             Some("localProcess") | Some("slurm") => self.run_external_backend(&id, &input).await,
             Some(backend) => Err(format!("configured backend {backend} is unavailable")),
             None => Err("job disappeared".into()),
@@ -1421,6 +1476,92 @@ impl JobStore {
                 maximum_memory_per_node
             ),
         )?;
+        self.finish_succeeded_from_result(id)
+    }
+
+    async fn run_embedded_movie(&self, id: &str, input: &ResolvedJobInput) -> Result<(), String> {
+        self.check_cancelled(id)?;
+        self.update(
+            id,
+            JobLifecycleState::Starting,
+            "admission",
+            0,
+            1,
+            "Waiting for a movie rendering slot",
+        )?;
+        let _permit = self
+            .local_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "embedded execution admission is closed".to_owned())?;
+        self.check_cancelled(id)?;
+        let job = self.lock()?.get(id).cloned().ok_or("job disappeared")?;
+        let _resource_permits = self
+            .acquire_local_resources(&job.manifest.resources)
+            .await?;
+        let payload: MovieRenderJobPayload =
+            serde_json::from_value(job.manifest.payload.clone())
+                .map_err(|error| format!("stored movie.render payload is invalid: {error}"))?;
+        let directory = self.root.join(id);
+        write_json_atomic(
+            &directory.join("launch/intent.json"),
+            &json!({"atMs":now_ms(),"backend":"embeddedLocal"}),
+        )?;
+        let total = payload.settings.frame_count(
+            payload
+                .project
+                .as_ref()
+                .map_or(0.0, |project| project.duration_seconds),
+        );
+        self.update(
+            id,
+            JobLifecycleState::Running,
+            "rendering",
+            0,
+            total,
+            "Rendering movie frames",
+        )?;
+        let worker_store = self.clone();
+        let worker_id = id.to_owned();
+        let input_root = input.input_root.clone();
+        let feature_root = if input.feature_root.as_os_str().is_empty() {
+            input.input_root.clone()
+        } else {
+            input.feature_root.clone()
+        };
+        let additional_input_roots = input.additional_input_roots.clone();
+        let movie_annotations = input.movie_annotations.clone().unwrap_or_default();
+        let cancel = job.cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            let progress_store = worker_store.clone();
+            let progress_id = worker_id.clone();
+            crate::movie_job::run(
+                crate::movie_job::MovieJobContext {
+                    job_id: &worker_id,
+                    job_dir: &directory,
+                    input_root: &input_root,
+                    feature_root: &feature_root,
+                    additional_input_roots: &additional_input_roots,
+                    annotations: &movie_annotations,
+                    cancel,
+                    progress: &move |phase, completed, total, message| {
+                        progress_store.update(
+                            &progress_id,
+                            JobLifecycleState::Running,
+                            phase,
+                            completed,
+                            total,
+                            message,
+                        )
+                    },
+                },
+                payload,
+            )
+        })
+        .await
+        .map_err(|error| format!("movie rendering stopped: {error}"))??;
+        self.check_cancelled(id)?;
         self.finish_succeeded_from_result(id)
     }
 
@@ -2445,6 +2586,10 @@ fn owned_artifact_inventory(manifest: &JobManifest) -> Result<OwnedArtifactInven
         });
     } else if manifest.definition_id == BUILD_PYRAMID_DEFINITION {
         artifacts.push(OwnedArtifact::PyramidLevelsAttempt);
+    } else if manifest.definition_id == MOVIE_RENDER_DEFINITION {
+        artifacts.push(OwnedArtifact::JobDirectory {
+            relative_path: "artifacts".into(),
+        });
     } else if manifest.definition_id == MEASURE_LABELS_DEFINITION {
         let payload: MeasureLabelsJobPayload = serde_json::from_value(manifest.payload.clone())
             .map_err(|error| format!("stored measurement payload is invalid: {error}"))?;
@@ -3111,6 +3256,32 @@ fn validate_payload(definition: &str, value: Value) -> Result<Value, String> {
             let payload: BuildPyramidJobPayload = serde_json::from_value(value)
                 .map_err(|error| format!("invalid {definition} payload: {error}"))?;
             crate::pyramid_job::validate_payload(&payload)?;
+            serde_json::to_value(payload).map_err(|error| error.to_string())
+        }
+        MOVIE_RENDER_DEFINITION => {
+            let payload: MovieRenderJobPayload = serde_json::from_value(value)
+                .map_err(|error| format!("invalid {definition} payload: {error}"))?;
+            let project = payload
+                .project
+                .as_ref()
+                .ok_or("movie payload was not hydrated from the server project store")?;
+            project.validate().map_err(|error| error.to_string())?;
+            if project.id != payload.project_id
+                || project.revision != payload.project_revision
+                || payload.filename.trim().is_empty()
+                || payload.filename.starts_with('.')
+                || payload.filename.contains('/')
+                || payload.filename.contains('\\')
+                || payload.settings.width == 0
+                || payload.settings.height == 0
+                || payload.settings.width > 8192
+                || payload.settings.height > 8192
+                || payload.settings.frames_per_second == 0
+                || payload.settings.frames_per_second > 240
+                || project.default_render.frame_count(project.duration_seconds) > 1_000_000
+            {
+                return Err("invalid movie project, output name, dimensions, or frame rate".into());
+            }
             serde_json::to_value(payload).map_err(|error| error.to_string())
         }
         CELLPOSE_DEFINITION => {

@@ -25,6 +25,7 @@ use crate::cube::CubeView;
 
 mod ribbon;
 mod tracking_view;
+use crate::overlay_colors::assign_distinct_colors;
 use ribbon::Ribbon;
 use tracking_view::{
     is_identity_column, GateScopeControls, LineagePanel, SeriesState, TimeSeriesPanel,
@@ -96,6 +97,7 @@ pub enum PlateDisplayMode {
 pub enum PanePreset {
     VolumeReview,
     VolumeGate,
+    VolumeMovie,
     TwoDReview,
     TwoDGate,
     TwoDProfile,
@@ -103,6 +105,7 @@ pub enum PanePreset {
     TwoDLineage,
     /// XY beside measurements over time.
     TwoDSeries,
+    TwoDMovie,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -119,6 +122,7 @@ pub enum PaneContent {
     LineProfile,
     Lineage,
     TimeSeries,
+    MovieEditor,
     #[allow(dead_code)] // Reserved for user-created panes in the authoritative split tree.
     Empty,
 }
@@ -211,6 +215,20 @@ impl PanePreset {
                 ratio: analysis_ratio,
                 first: leaf(0, PaneContent::Slice(Plane::Xy)),
                 second: leaf(1, PaneContent::TimeSeries),
+            },
+            Self::VolumeMovie | Self::TwoDMovie => PaneLayout::Split {
+                id: PaneSplitId::Analysis,
+                axis: SplitAxis::Horizontal,
+                ratio: analysis_ratio,
+                first: leaf(
+                    0,
+                    if self == Self::VolumeMovie {
+                        PaneContent::Volume3D
+                    } else {
+                        PaneContent::Slice(Plane::Xy)
+                    },
+                ),
+                second: leaf(1, PaneContent::MovieEditor),
             },
         }
     }
@@ -425,6 +443,23 @@ impl Default for Camera {
     }
 }
 
+fn quaternion_product(left: [f32; 4], right: [f32; 4]) -> [f32; 4] {
+    let [lx, ly, lz, lw] = left;
+    let [rx, ry, rz, rw] = right;
+    let value = [
+        lw * rx + lx * rw + ly * rz - lz * ry,
+        lw * ry - lx * rz + ly * rw + lz * rx,
+        lw * rz + lx * ry - ly * rx + lz * rw,
+        lw * rw - lx * rx - ly * ry - lz * rz,
+    ];
+    let norm = value.iter().map(|part| part * part).sum::<f32>().sqrt();
+    if norm > f32::EPSILON {
+        value.map(|part| part / norm)
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Slices {
     pub images: PerPlane<String>,
@@ -482,6 +517,8 @@ pub struct LabelUiState {
     pub visible: bool,
     pub opacity: f64,
     pub outline: bool,
+    /// Draw the boundary of the label currently beneath the pointer without outlining every ID.
+    pub hover_outline: bool,
     pub isolate: bool,
     pub selected: Option<LabelInspection>,
     pub review: Option<ReviewSummary>,
@@ -565,6 +602,85 @@ struct LabelTileSet {
     level: usize,
     level_shape: [u32; 3],
     tiles: Vec<SliceTilePlacement>,
+}
+
+#[derive(Clone)]
+struct LabelTileReviewStyle {
+    objects: String,
+    toggled_only: bool,
+    revision: u64,
+    gate: Option<GateDefinition>,
+    highlight_gate: Option<GateDefinition>,
+}
+
+fn label_tile_measurement_style(
+    session: Session,
+    layer: &LabelUiState,
+) -> Option<(String, usize, [f64; 2])> {
+    session
+        .measurement_tables
+        .get()
+        .into_iter()
+        .find(|table| {
+            table.color_by.is_some()
+                && table
+                    .summary
+                    .region
+                    .as_deref()
+                    .is_none_or(|region| region == layer.summary.name)
+        })
+        .and_then(|table| {
+            let column = table.color_by?;
+            let range = table
+                .filter
+                .or_else(|| table.summary.columns.get(column)?.range)?;
+            Some((table.summary.name, column, range))
+        })
+}
+
+fn label_tile_review_style(session: Session, layer: &LabelUiState) -> Option<LabelTileReviewStyle> {
+    let paired_objects = session
+        .segmentations
+        .get()
+        .into_iter()
+        .find(|result| result.label.as_deref() == Some(&layer.summary.name))
+        .and_then(|result| result.objects);
+    session
+        .object_layers
+        .get()
+        .into_iter()
+        .find(|objects| Some(&objects.summary.name) == paired_objects.as_ref())
+        .and_then(|objects| {
+            objects.review.map(|review| {
+                let current_gate = session
+                    .gate_editor
+                    .get()
+                    .filter(|editor| editor.object_name == objects.summary.name)
+                    .map(|editor| editor.gate);
+                let gate = (objects.display_mode == ObjectDisplayMode::Gated)
+                    .then(|| current_gate.clone())
+                    .flatten();
+                let highlight_gate = (objects.display_mode != ObjectDisplayMode::Gated)
+                    .then_some(current_gate)
+                    .flatten();
+                LabelTileReviewStyle {
+                    objects: objects.summary.name,
+                    toggled_only: objects.display_mode == ObjectDisplayMode::Toggled,
+                    revision: review.revision,
+                    gate,
+                    highlight_gate,
+                }
+            })
+        })
+        .or_else(|| {
+            layer.review.clone().map(|review| LabelTileReviewStyle {
+                objects: format!("@label:{}", layer.summary.name),
+                toggled_only: layer.toggled_only,
+                revision: review.revision,
+                gate: None,
+                highlight_gate: None,
+            })
+        })
 }
 
 /// Semantic identity of pixels in a progressive plane-tile layer. Viewport bounds and pyramid
@@ -665,6 +781,12 @@ pub struct Session {
     pub auth_session: RwSignal<Option<AuthSession>>,
     pub auth_checked: RwSignal<bool>,
     pub jobs: RwSignal<Vec<JobSummary>>,
+    pub movies: RwSignal<Vec<MovieProjectSummary>>,
+    pub movie: RwSignal<Option<MovieProject>>,
+    pub movie_time: RwSignal<f64>,
+    pub movie_playing: RwSignal<bool>,
+    pub movie_frame_scene: RwSignal<Option<SceneSnapshot>>,
+    movie_preview_generation: StoredValue<u64>,
     pub job_definitions: RwSignal<Vec<JobDefinitionSummary>>,
     pub job_output_roots: RwSignal<Vec<JobOutputRootSummary>>,
     pub selected_job: RwSignal<Option<JobDetail>>,
@@ -917,6 +1039,12 @@ impl Session {
             auth_session: RwSignal::new(None),
             auth_checked: RwSignal::new(false),
             jobs: RwSignal::new(Vec::new()),
+            movies: RwSignal::new(Vec::new()),
+            movie: RwSignal::new(None),
+            movie_time: RwSignal::new(0.0),
+            movie_playing: RwSignal::new(false),
+            movie_frame_scene: RwSignal::new(None),
+            movie_preview_generation: StoredValue::new(0),
             job_definitions: RwSignal::new(Vec::new()),
             job_output_roots: RwSignal::new(Vec::new()),
             selected_job: RwSignal::new(None),
@@ -1319,6 +1447,7 @@ impl Session {
         self.volume_unrenderable.set(None);
         self.status.set(format!("Opening {name}…"));
         self.refresh_layers();
+        self.refresh_movies();
         self.refresh_sam_work_areas();
         self.refresh_features();
         self.refresh_annotations();
@@ -1366,6 +1495,13 @@ impl Session {
         self.socket.set_value(None);
         self.dataset.set(None);
         self.job_label_preview.set(None);
+        self.movies.set(Vec::new());
+        self.movie.set(None);
+        self.movie_time.set(0.0);
+        self.movie_playing.set(false);
+        self.movie_frame_scene.set(None);
+        self.movie_preview_generation
+            .update_value(|value| *value = value.wrapping_add(1));
         self.layers.set(Vec::new());
         self.select_annotation_layer(None);
         self.annotation_styles.set_value(HashMap::new());
@@ -2837,7 +2973,53 @@ impl Session {
                             })
                             .collect(),
                     );
+                    let channel_colors = layers
+                        .iter()
+                        .flat_map(|layer| layer.channels.iter())
+                        .map(|channel| channel.color_srgb)
+                        .collect::<Vec<_>>();
                     self.layers.set(layers);
+
+                    // Feature and channel metadata are fetched concurrently. If features won the
+                    // race, repeat their automatic assignment now that channel colours are known.
+                    let object_names = self
+                        .object_layers
+                        .get_untracked()
+                        .into_iter()
+                        .map(|layer| layer.summary.name)
+                        .collect::<Vec<_>>();
+                    let object_colors = assign_distinct_colors(
+                        object_names.iter().map(String::as_str),
+                        channel_colors.iter().copied(),
+                    );
+                    self.object_layers.update(|objects| {
+                        for object in objects {
+                            object.color = object_colors[&object.summary.name];
+                        }
+                    });
+
+                    let annotation_layers = self.annotation_layers.get_untracked();
+                    let annotation_keys = annotation_layers
+                        .iter()
+                        .map(|layer| format!("{}:{}", layer.id, layer.name))
+                        .collect::<Vec<_>>();
+                    let annotation_colors = assign_distinct_colors(
+                        annotation_keys.iter().map(String::as_str),
+                        channel_colors
+                            .into_iter()
+                            .chain(object_colors.values().copied()),
+                    );
+                    self.annotation_styles.update_value(|styles| {
+                        for (layer, key) in annotation_layers.iter().zip(&annotation_keys) {
+                            styles.entry(layer.id).or_default().class_color =
+                                annotation_colors[key];
+                        }
+                    });
+                    if let Some(id) = self.annotation_layer.get_untracked() {
+                        if let Some(style) = self.annotation_styles.get_value().get(&id) {
+                            self.annotation_class_color.set(style.class_color);
+                        }
+                    }
                 }
                 Err(message) => self.fail(message),
             }
@@ -2915,6 +3097,848 @@ impl Session {
             .await
             {
                 Ok(snapshots) => self.annotation_snapshots.set(snapshots),
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn current_movie_scene(self) -> SceneSnapshot {
+        let dataset = self.dataset.get_untracked().unwrap_or_default();
+        let image_layers = self.layers.get_untracked();
+        let channels = image_layers
+            .iter()
+            .enumerate()
+            .flat_map(|(index, layer)| {
+                let source = if index == 0 {
+                    dataset.clone()
+                } else {
+                    layer.name.clone()
+                };
+                layer.channels.iter().map(move |channel| MovieChannelState {
+                    id: format!("{}:{}", source, channel.source_index),
+                    enabled: layer.visible && channel.enabled,
+                    color: channel.color_srgb.map(|value| f32::from(value) / 255.0),
+                    window: [channel.window_start as f32, channel.window_end as f32],
+                    opacity: channel.opacity,
+                    inverted: channel.inverted,
+                    rendering_mode: "composite".into(),
+                })
+            })
+            .collect();
+        let mut layers = image_layers
+            .iter()
+            .enumerate()
+            .map(|(index, layer)| MovieLayerState {
+                id: format!("image:{}", layer.layer_id),
+                kind: MovieLayerKind::Image,
+                source_dataset: Some(if index == 0 {
+                    dataset.clone()
+                } else {
+                    layer.name.clone()
+                }),
+                source_revision: None,
+                visible: layer.visible,
+                opacity: 1.0,
+                style_revision: None,
+                filter_revision: None,
+            })
+            .collect::<Vec<_>>();
+        layers.extend(
+            self.label_layers
+                .get_untracked()
+                .iter()
+                .map(|layer| MovieLayerState {
+                    id: format!("label:{}", layer.summary.name),
+                    kind: MovieLayerKind::Label,
+                    source_dataset: None,
+                    source_revision: None,
+                    visible: layer.visible,
+                    opacity: layer.opacity as f32,
+                    style_revision: None,
+                    filter_revision: None,
+                }),
+        );
+        layers.extend(
+            self.object_layers
+                .get_untracked()
+                .iter()
+                .map(|layer| MovieLayerState {
+                    id: format!("object:{}", layer.summary.name),
+                    kind: MovieLayerKind::Object,
+                    source_dataset: None,
+                    source_revision: None,
+                    visible: layer.visible,
+                    opacity: layer.opacity as f32,
+                    style_revision: None,
+                    filter_revision: None,
+                }),
+        );
+        layers.extend(
+            self.annotation_layers
+                .get_untracked()
+                .iter()
+                .map(|layer| MovieLayerState {
+                    id: format!("annotation:{}", layer.id),
+                    kind: MovieLayerKind::Annotation,
+                    source_dataset: None,
+                    source_revision: None,
+                    visible: layer.visible,
+                    opacity: self.annotation_opacity.get_untracked() as f32,
+                    style_revision: None,
+                    filter_revision: None,
+                }),
+        );
+        let camera = self.camera.get_untracked();
+        SceneSnapshot {
+            camera: MovieCamera {
+                orientation: camera.orientation,
+                focus_xyz: self.focus.get_untracked(),
+                zoom: camera.zoom,
+                projection: MovieProjection::Orthographic,
+            },
+            timepoint: self.timepoint.get_untracked(),
+            channels,
+            layers,
+            object_overlays: self.object_overlay_requests(),
+            slices_xyz: self.focus.get_untracked(),
+            depth_scale: self.depth_scale.get_untracked(),
+            overlays: MovieOverlayState {
+                scale_bar: false,
+                scale_unit: self
+                    .spatial_units
+                    .get_untracked()
+                    .into_iter()
+                    .flatten()
+                    .next(),
+                timestamp: false,
+                title: None,
+            },
+        }
+    }
+
+    fn apply_movie_scene(self, scene: SceneSnapshot) {
+        if self.renderer.get_untracked() == Renderer::Browser {
+            self.renderer.set(Renderer::Server);
+            self.notice.set(Some(
+                "Movie preview uses the deterministic server renderer".into(),
+            ));
+        }
+        self.movie_frame_scene.set(Some(scene.clone()));
+        self.camera.set(Camera {
+            orientation: scene.camera.orientation,
+            zoom: scene.camera.zoom,
+        });
+        self.focus.set(scene.camera.focus_xyz);
+        self.crosshair.set(
+            scene
+                .camera
+                .focus_xyz
+                .map(|value| value.max(0.0).floor() as u32),
+        );
+        self.depth_scale.set(scene.depth_scale);
+        self.timepoint.set(
+            scene
+                .timepoint
+                .min(self.timepoint_count.get_untracked().saturating_sub(1)),
+        );
+        let primary_dataset = self.dataset.get_untracked().unwrap_or_default();
+        self.layers.update(|layers| {
+            for (layer_index, layer) in layers.iter_mut().enumerate() {
+                let source = if layer_index == 0 {
+                    primary_dataset.as_str()
+                } else {
+                    layer.name.as_str()
+                };
+                if let Some(state) = scene
+                    .layers
+                    .iter()
+                    .find(|state| state.id == format!("image:{}", layer.layer_id))
+                {
+                    layer.visible = state.visible;
+                }
+                for channel in &mut layer.channels {
+                    if let Some(state) = scene
+                        .channels
+                        .iter()
+                        .find(|state| state.id == format!("{}:{}", source, channel.source_index))
+                    {
+                        channel.enabled = state.enabled;
+                        channel.color_srgb = state
+                            .color
+                            .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8);
+                        channel.window_start = f64::from(state.window[0]);
+                        channel.window_end = f64::from(state.window[1]);
+                        channel.opacity = state.opacity;
+                        channel.inverted = state.inverted;
+                    }
+                }
+            }
+        });
+        self.label_layers.update(|layers| {
+            for layer in layers {
+                if let Some(state) = scene
+                    .layers
+                    .iter()
+                    .find(|state| state.id == format!("label:{}", layer.summary.name))
+                {
+                    layer.visible = state.visible;
+                    layer.opacity = f64::from(state.opacity);
+                }
+            }
+        });
+        self.object_layers.update(|layers| {
+            for layer in layers {
+                if let Some(state) = scene
+                    .layers
+                    .iter()
+                    .find(|state| state.id == format!("object:{}", layer.summary.name))
+                {
+                    layer.visible = state.visible;
+                    layer.opacity = f64::from(state.opacity);
+                }
+            }
+        });
+        self.annotation_layers.update(|layers| {
+            for layer in layers {
+                if let Some(state) = scene
+                    .layers
+                    .iter()
+                    .find(|state| state.id == format!("annotation:{}", layer.id))
+                {
+                    layer.visible = state.visible;
+                }
+            }
+        });
+        self.feature_generation
+            .update(|value| *value = value.wrapping_add(1));
+        self.tile_generation
+            .update(|value| *value = value.wrapping_add(1));
+        self.request_orthogonal();
+        self.request_volume();
+    }
+
+    fn frame_movie_scene(self) -> Option<SceneSnapshot> {
+        self.movie.get_untracked()?;
+        if self.movie_playing.get_untracked() {
+            return self.movie_frame_scene.get_untracked();
+        }
+        let mut current = self.current_movie_scene();
+        if let Some(evaluated) = self.movie_frame_scene.get_untracked() {
+            current.overlays = evaluated.overlays;
+        }
+        Some(current)
+    }
+
+    fn refresh_movies(self) {
+        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
+        else {
+            return;
+        };
+        spawn_local(async move {
+            match get_json::<Vec<MovieProjectSummary>>(&movies_url(&origin, &dataset)).await {
+                Ok(movies) if self.dataset.get_untracked().as_ref() == Some(&dataset) => {
+                    self.movies.set(movies)
+                }
+                Ok(_) => {}
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn create_movie(self, name: String) {
+        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
+        else {
+            return;
+        };
+        let request = MovieProjectCreate {
+            name,
+            duration_seconds: 4.0,
+            initial_scene: self.current_movie_scene(),
+            default_render: MovieRenderSettings::default(),
+        };
+        spawn_local(async move {
+            match post_json::<MovieProject, _>(&movies_url(&origin, &dataset), &request).await {
+                Ok(project) => {
+                    self.movie.set(Some(project.clone()));
+                    if let Ok(scene) = project.evaluate(0.0) {
+                        self.apply_movie_scene(scene);
+                    }
+                    self.movie_time.set(0.0);
+                    self.refresh_movies();
+                }
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn open_movie(self, id: String) {
+        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
+        else {
+            return;
+        };
+        spawn_local(async move {
+            match get_json::<MovieProject>(&movie_url(&origin, &dataset, &id)).await {
+                Ok(project) => {
+                    self.movie_time.set(0.0);
+                    self.movie.set(Some(project.clone()));
+                    if let Ok(scene) = project.evaluate(0.0) {
+                        self.apply_movie_scene(scene);
+                    }
+                }
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn save_movie(self, project: MovieProject) {
+        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
+        else {
+            return;
+        };
+        let id = project.id.clone();
+        let request = MovieProjectUpdate {
+            expected_revision: project.revision,
+            name: project.name,
+            duration_seconds: project.duration_seconds,
+            scene_keyframes: project.scene_keyframes,
+            tracks: project.tracks,
+            default_render: project.default_render,
+        };
+        spawn_local(async move {
+            match put_json::<MovieProject, _>(&movie_url(&origin, &dataset, &id), &request).await {
+                Ok(project) => {
+                    self.movie.set(Some(project));
+                    self.refresh_movies();
+                }
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn add_movie_keyframe(self) {
+        let Some(mut project) = self.movie.get_untracked() else {
+            return;
+        };
+        let overlays = project
+            .scene_keyframes
+            .first()
+            .map(|keyframe| keyframe.scene.overlays.clone())
+            .unwrap_or_default();
+        let at_seconds = if project.scene_keyframes.len() == 1 {
+            project.duration_seconds
+        } else {
+            project.duration_seconds += 2.0;
+            project.duration_seconds
+        };
+        let mut scene = self.current_movie_scene();
+        scene.overlays = overlays;
+        project.scene_keyframes.push(MovieSceneKeyframe {
+            id: format!(
+                "kf-{}-{}",
+                js_sys::Date::now() as u64,
+                project.scene_keyframes.len()
+            ),
+            at_seconds,
+            easing_to_next: MovieEasing::Smooth,
+            scene,
+        });
+        self.save_movie(project);
+    }
+
+    fn apply_movie_template(self, template: &str) {
+        let Some(mut project) = self.movie.get_untracked() else {
+            return;
+        };
+        let base = self.current_movie_scene();
+        let (duration, scenes) = match template {
+            "turntable" => {
+                let scenes = (0..=4)
+                    .map(|step| {
+                        let angle = step as f32 * std::f32::consts::FRAC_PI_2;
+                        let rotation = [0.0, (angle * 0.5).sin(), 0.0, (angle * 0.5).cos()];
+                        let mut scene = base.clone();
+                        scene.camera.orientation =
+                            quaternion_product(rotation, base.camera.orientation);
+                        scene
+                    })
+                    .collect::<Vec<_>>();
+                (8.0, scenes)
+            }
+            "rock" => {
+                let scenes = [-20.0_f32, 20.0, -20.0]
+                    .into_iter()
+                    .map(|degrees| {
+                        let angle = degrees.to_radians();
+                        let rotation = [0.0, (angle * 0.5).sin(), 0.0, (angle * 0.5).cos()];
+                        let mut scene = base.clone();
+                        scene.camera.orientation =
+                            quaternion_product(rotation, base.camera.orientation);
+                        scene
+                    })
+                    .collect();
+                (4.0, scenes)
+            }
+            "views" => {
+                let Some(first) = project.scene_keyframes.first() else {
+                    return;
+                };
+                let Some(last) = project.scene_keyframes.last() else {
+                    return;
+                };
+                (4.0, vec![first.scene.clone(), last.scene.clone()])
+            }
+            "time" => {
+                let mut end = base.clone();
+                end.timepoint = self.timepoint_count.get_untracked().saturating_sub(1);
+                (6.0, vec![base, end])
+            }
+            "z-slice" => {
+                let mut start = base.clone();
+                let mut end = base.clone();
+                start.slices_xyz[2] = 0.0;
+                start.camera.focus_xyz[2] = 0.0;
+                end.slices_xyz[2] = self
+                    .voxel_shape
+                    .get_untracked()
+                    .map_or(0.0, |shape| f64::from(shape[2].saturating_sub(1)));
+                end.camera.focus_xyz[2] = end.slices_xyz[2];
+                (6.0, vec![start, end])
+            }
+            "x-slice" | "y-slice" => {
+                let axis = usize::from(template == "y-slice");
+                let mut start = base.clone();
+                let mut end = base.clone();
+                start.slices_xyz[axis] = 0.0;
+                start.camera.focus_xyz[axis] = 0.0;
+                end.slices_xyz[axis] = self
+                    .voxel_shape
+                    .get_untracked()
+                    .map_or(0.0, |shape| f64::from(shape[axis].saturating_sub(1)));
+                end.camera.focus_xyz[axis] = end.slices_xyz[axis];
+                (6.0, vec![start, end])
+            }
+            "hold" => (3.0, vec![base.clone(), base]),
+            "round-trip" => {
+                let mut scenes = project
+                    .scene_keyframes
+                    .iter()
+                    .map(|keyframe| keyframe.scene.clone())
+                    .collect::<Vec<_>>();
+                scenes.extend(scenes.iter().rev().skip(1).cloned().collect::<Vec<_>>());
+                (project.duration_seconds.max(1.0) * 2.0, scenes)
+            }
+            _ => return,
+        };
+        let last = scenes.len().saturating_sub(1).max(1);
+        project.duration_seconds = duration;
+        project.tracks.clear();
+        project.scene_keyframes = scenes
+            .into_iter()
+            .enumerate()
+            .map(|(index, scene)| MovieSceneKeyframe {
+                id: format!("template-{}-{index}", js_sys::Date::now() as u64),
+                at_seconds: duration * index as f64 / last as f64,
+                easing_to_next: MovieEasing::Smooth,
+                scene,
+            })
+            .collect();
+        self.save_movie(project);
+    }
+
+    fn update_movie_render_settings(
+        self,
+        width: u32,
+        height: u32,
+        fps: u32,
+        format: MovieOutputFormat,
+    ) {
+        let Some(mut project) = self.movie.get_untracked() else {
+            return;
+        };
+        project.default_render.width = width.clamp(16, 8192);
+        project.default_render.height = height.clamp(16, 8192);
+        project.default_render.frames_per_second = fps.clamp(1, 240);
+        project.default_render.format = format;
+        self.save_movie(project);
+    }
+
+    fn update_movie_overlays(self, scale_bar: bool, timestamp: bool, title: Option<String>) {
+        let Some(mut project) = self.movie.get_untracked() else {
+            return;
+        };
+        let title = title.and_then(|value| {
+            let value = value.trim().to_owned();
+            (!value.is_empty()).then_some(value)
+        });
+        for keyframe in &mut project.scene_keyframes {
+            let scale_unit = keyframe.scene.overlays.scale_unit.clone();
+            keyframe.scene.overlays = MovieOverlayState {
+                scale_bar,
+                scale_unit,
+                timestamp,
+                title: title.clone(),
+            };
+        }
+        self.save_movie(project);
+    }
+
+    fn add_movie_property_track(self, kind: &str) {
+        let Some(mut project) = self.movie.get_untracked() else {
+            return;
+        };
+        let (Some(first), Some(last)) = (
+            project.scene_keyframes.first().map(|value| &value.scene),
+            project.scene_keyframes.last().map(|value| &value.scene),
+        ) else {
+            return;
+        };
+        let duration = project.duration_seconds;
+        let scalar = |from, to| {
+            vec![
+                ScalarKeyframe {
+                    at_seconds: 0.0,
+                    value: from,
+                    easing_to_next: MovieEasing::Smooth,
+                },
+                ScalarKeyframe {
+                    at_seconds: duration,
+                    value: to,
+                    easing_to_next: MovieEasing::Smooth,
+                },
+            ]
+        };
+        let track = match kind {
+            "orientation" => MovieTrack::CameraOrientation {
+                keyframes: vec![
+                    QuaternionKeyframe {
+                        at_seconds: 0.0,
+                        value: first.camera.orientation,
+                        easing_to_next: MovieEasing::Smooth,
+                    },
+                    QuaternionKeyframe {
+                        at_seconds: duration,
+                        value: last.camera.orientation,
+                        easing_to_next: MovieEasing::Smooth,
+                    },
+                ],
+            },
+            "focus" => MovieTrack::CameraFocus {
+                keyframes: vec![
+                    Vec3Keyframe {
+                        at_seconds: 0.0,
+                        value: first.camera.focus_xyz,
+                        easing_to_next: MovieEasing::Smooth,
+                    },
+                    Vec3Keyframe {
+                        at_seconds: duration,
+                        value: last.camera.focus_xyz,
+                        easing_to_next: MovieEasing::Smooth,
+                    },
+                ],
+            },
+            "zoom" => MovieTrack::CameraZoom {
+                keyframes: scalar(first.camera.zoom, last.camera.zoom),
+            },
+            "time" => MovieTrack::Timepoint {
+                keyframes: vec![
+                    U32Keyframe {
+                        at_seconds: 0.0,
+                        value: first.timepoint,
+                        easing_to_next: MovieEasing::Linear,
+                    },
+                    U32Keyframe {
+                        at_seconds: duration,
+                        value: last.timepoint,
+                        easing_to_next: MovieEasing::Linear,
+                    },
+                ],
+            },
+            "depth" => MovieTrack::DepthScale {
+                keyframes: scalar(first.depth_scale, last.depth_scale),
+            },
+            "slice-x" | "slice-y" | "slice-z" => {
+                let axis = match kind {
+                    "slice-x" => 0,
+                    "slice-y" => 1,
+                    _ => 2,
+                };
+                MovieTrack::SlicePosition {
+                    axis,
+                    keyframes: scalar(
+                        first.slices_xyz[axis as usize] as f32,
+                        last.slices_xyz[axis as usize] as f32,
+                    ),
+                }
+            }
+            _ => return,
+        };
+        project.tracks.push(track);
+        self.save_movie(project);
+    }
+
+    fn remove_movie_track(self, index: usize) {
+        let Some(mut project) = self.movie.get_untracked() else {
+            return;
+        };
+        if index < project.tracks.len() {
+            project.tracks.remove(index);
+            self.save_movie(project);
+        }
+    }
+
+    fn render_movie(self) {
+        let Some(project) = self.movie.get_untracked() else {
+            return;
+        };
+        let extension = match project.default_render.format {
+            MovieOutputFormat::Mp4H264 => "mp4",
+            MovieOutputFormat::WebmVp9 => "webm",
+            MovieOutputFormat::PngSequence => "frames",
+            MovieOutputFormat::TiffSequence => "tiff-frames",
+            MovieOutputFormat::RoztFrames => "rozt-frames",
+        };
+        let stem = project
+            .name
+            .chars()
+            .map(|value| {
+                if value.is_ascii_alphanumeric() || matches!(value, '-' | '_') {
+                    value
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>();
+        let filename = format!(
+            "{}.{}",
+            stem.trim_matches('-')
+                .to_lowercase()
+                .chars()
+                .take(80)
+                .collect::<String>(),
+            extension
+        );
+        let request = JobSubmission {
+            definition_id: "movie.render".into(),
+            input_dataset: project.dataset_id.clone(),
+            payload: serde_json::to_value(MovieRenderJobPayload {
+                project_id: project.id,
+                project_revision: project.revision,
+                filename,
+                settings: project.default_render,
+                project: None,
+            })
+            .unwrap(),
+            output: JobOutputTarget::default(),
+        };
+        let origin = self.origin.get_untracked();
+        spawn_local(async move {
+            match post_json::<JobSummary, _>(&jobs_url(&origin), &request).await {
+                Ok(job) => {
+                    self.selected_job.set(None);
+                    self.show_jobs();
+                    self.select_job(job.id);
+                }
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn replace_movie_keyframe(self, id: String) {
+        let Some(mut project) = self.movie.get_untracked() else {
+            return;
+        };
+        let overlays = project
+            .scene_keyframes
+            .first()
+            .map(|keyframe| keyframe.scene.overlays.clone())
+            .unwrap_or_default();
+        let mut scene = self.current_movie_scene();
+        scene.overlays = overlays;
+        if let Some(keyframe) = project
+            .scene_keyframes
+            .iter_mut()
+            .find(|value| value.id == id)
+        {
+            keyframe.scene = scene;
+            self.save_movie(project);
+        }
+    }
+
+    fn duplicate_movie_keyframe(self, id: String) {
+        let Some(mut project) = self.movie.get_untracked() else {
+            return;
+        };
+        let Some(index) = project
+            .scene_keyframes
+            .iter()
+            .position(|value| value.id == id)
+        else {
+            return;
+        };
+        let mut duplicate = project.scene_keyframes[index].clone();
+        duplicate.id = format!("kf-{}-copy", js_sys::Date::now() as u64);
+        let next_time = project
+            .scene_keyframes
+            .get(index + 1)
+            .map(|value| value.at_seconds);
+        duplicate.at_seconds = next_time.map_or_else(
+            || {
+                project.duration_seconds += 1.0;
+                project.duration_seconds
+            },
+            |next| (project.scene_keyframes[index].at_seconds + next) * 0.5,
+        );
+        project.scene_keyframes.insert(index + 1, duplicate);
+        self.save_movie(project);
+    }
+
+    fn reorder_movie_keyframe(self, dragged_id: String, target_id: String) {
+        if dragged_id == target_id {
+            return;
+        }
+        let Some(mut project) = self.movie.get_untracked() else {
+            return;
+        };
+        let Some(from) = project
+            .scene_keyframes
+            .iter()
+            .position(|value| value.id == dragged_id)
+        else {
+            return;
+        };
+        let Some(mut to) = project
+            .scene_keyframes
+            .iter()
+            .position(|value| value.id == target_id)
+        else {
+            return;
+        };
+        let times = project
+            .scene_keyframes
+            .iter()
+            .map(|value| value.at_seconds)
+            .collect::<Vec<_>>();
+        let frame = project.scene_keyframes.remove(from);
+        if from < to {
+            to -= 1;
+        }
+        project.scene_keyframes.insert(to, frame);
+        for (keyframe, at_seconds) in project.scene_keyframes.iter_mut().zip(times) {
+            keyframe.at_seconds = at_seconds;
+        }
+        self.save_movie(project);
+    }
+
+    fn set_movie_transition(self, id: String, duration: f64, easing: MovieEasing) {
+        if !duration.is_finite() || duration < 0.0 {
+            self.fail("transition duration must be zero or greater");
+            return;
+        }
+        let Some(mut project) = self.movie.get_untracked() else {
+            return;
+        };
+        let Some(index) = project
+            .scene_keyframes
+            .iter()
+            .position(|value| value.id == id)
+        else {
+            return;
+        };
+        project.scene_keyframes[index].easing_to_next = easing;
+        if index + 1 < project.scene_keyframes.len() {
+            let old_next = project.scene_keyframes[index + 1].at_seconds;
+            let new_next = project.scene_keyframes[index].at_seconds + duration;
+            let shift = new_next - old_next;
+            for keyframe in &mut project.scene_keyframes[index + 1..] {
+                keyframe.at_seconds = (keyframe.at_seconds + shift).max(0.0);
+            }
+            project.duration_seconds = (project.duration_seconds + shift)
+                .max(
+                    project
+                        .scene_keyframes
+                        .last()
+                        .map_or(0.01, |value| value.at_seconds),
+                )
+                .max(0.01);
+        }
+        self.save_movie(project);
+    }
+
+    fn delete_movie_keyframe(self, id: String) {
+        let Some(mut project) = self.movie.get_untracked() else {
+            return;
+        };
+        if project.scene_keyframes.len() <= 1 {
+            self.fail("a movie needs at least one keyframe");
+            return;
+        }
+        project.scene_keyframes.retain(|value| value.id != id);
+        self.save_movie(project);
+    }
+
+    fn seek_movie(self, seconds: f64) {
+        let Some(project) = self.movie.get_untracked() else {
+            return;
+        };
+        let seconds = seconds.clamp(0.0, project.duration_seconds);
+        self.movie_time.set(seconds);
+        match project.evaluate(seconds) {
+            Ok(scene) => self.apply_movie_scene(scene),
+            Err(error) => self.fail(error.to_string()),
+        }
+    }
+
+    fn preview_movie(self) {
+        let Some(project) = self.movie.get_untracked() else {
+            return;
+        };
+        let generation = self.movie_preview_generation.get_value().wrapping_add(1);
+        self.movie_preview_generation.set_value(generation);
+        self.movie_playing.set(true);
+        let start = js_sys::Date::now();
+        spawn_local(async move {
+            loop {
+                if self.movie_preview_generation.get_value() != generation {
+                    break;
+                }
+                let seconds = (js_sys::Date::now() - start) / 1000.0;
+                if seconds >= project.duration_seconds {
+                    self.seek_movie(project.duration_seconds);
+                    break;
+                }
+                self.seek_movie(seconds);
+                gloo_timers::future::TimeoutFuture::new(33).await;
+            }
+            if self.movie_preview_generation.get_value() == generation {
+                self.movie_playing.set(false);
+            }
+        });
+    }
+
+    fn stop_movie_preview(self) {
+        self.movie_preview_generation
+            .update_value(|value| *value = value.wrapping_add(1));
+        self.movie_playing.set(false);
+    }
+
+    fn delete_movie(self, id: String) {
+        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
+        else {
+            return;
+        };
+        spawn_local(async move {
+            match delete_request(&movie_url(&origin, &dataset, &id)).await {
+                Ok(()) => {
+                    if self
+                        .movie
+                        .get_untracked()
+                        .is_some_and(|movie| movie.id == id)
+                    {
+                        self.movie.set(None);
+                        self.movie_frame_scene.set(None);
+                    }
+                    self.refresh_movies();
+                }
                 Err(message) => self.fail(message),
             }
         });
@@ -3433,12 +4457,21 @@ impl Session {
                                 visible: false,
                                 opacity: 0.65,
                                 outline: false,
+                                hover_outline: false,
                                 isolate: false,
                                 selected: None,
                                 review: None,
                                 toggled_only: false,
                             })
                             .collect(),
+                    );
+                    let object_colors = assign_distinct_colors(
+                        manifest.objects.iter().map(|summary| summary.name.as_str()),
+                        self.layers
+                            .get_untracked()
+                            .into_iter()
+                            .flat_map(|layer| layer.channels)
+                            .map(|channel| channel.color_srgb),
                     );
                     self.object_layers.set(
                         manifest
@@ -3459,10 +4492,10 @@ impl Session {
                                             .position(|column| column.name == set.track_column)
                                     });
                                 ObjectUiState {
+                                    color: object_colors[&summary.name],
                                     summary,
                                     expanded: false,
                                     visible: false,
-                                    color: [255, 190, 45],
                                     opacity: 0.9,
                                     size: 7.0,
                                     slab: 8.0,
@@ -4340,7 +5373,6 @@ impl Session {
             if self.label_hover_generation.get_value() != generation {
                 return;
             }
-            self.hovered_labels.set(Vec::new());
             self.hovered_label_position.set(Some((plane, xyz)));
             for name in names {
                 let url = label_value_url(
@@ -4354,6 +5386,10 @@ impl Session {
                 );
                 spawn_local(async move {
                     let Ok(value) = get_json::<LabelInspection>(&url).await else {
+                        if self.label_hover_generation.get_value() == generation {
+                            self.hovered_labels
+                                .update(|labels| labels.retain(|(layer, _)| layer != &name));
+                        }
                         return;
                     };
                     if self.label_hover_generation.get_value() != generation {
@@ -4509,6 +5545,30 @@ impl Session {
                         .iter()
                         .any(|layer| layer.visible && !layer.annotations.is_empty());
                     let active = self.annotation_layer.get_untracked();
+                    if let Some(id) = active {
+                        let current = self.current_annotation_style();
+                        self.annotation_styles.update_value(|styles| {
+                            styles.insert(id, current);
+                        });
+                    }
+                    let color_keys = layers
+                        .iter()
+                        .map(|layer| format!("{}:{}", layer.id, layer.name))
+                        .collect::<Vec<_>>();
+                    let defaults = assign_distinct_colors(
+                        color_keys.iter().map(String::as_str),
+                        self.reserved_overlay_colors(),
+                    );
+                    self.annotation_styles.update_value(|styles| {
+                        for (layer, key) in layers.iter().zip(&color_keys) {
+                            styles
+                                .entry(layer.id)
+                                .or_insert_with(|| AnnotationViewStyle {
+                                    class_color: defaults[key],
+                                    ..AnnotationViewStyle::default()
+                                });
+                        }
+                    });
                     self.select_annotation_layer(
                         active
                             .filter(|id| layers.iter().any(|layer| layer.id == *id))
@@ -4560,6 +5620,31 @@ impl Session {
                 layers.push(updated);
             }
         });
+    }
+
+    /// Colours already carrying meaning in the current dataset. New analysis overlays are
+    /// allocated around these rather than starting from a fixed yellow or cyan.
+    fn reserved_overlay_colors(self) -> Vec<[u8; 3]> {
+        let mut colors = self
+            .layers
+            .get_untracked()
+            .into_iter()
+            .flat_map(|layer| layer.channels)
+            .map(|channel| channel.color_srgb)
+            .collect::<Vec<_>>();
+        colors.extend(
+            self.object_layers
+                .get_untracked()
+                .into_iter()
+                .map(|layer| layer.color),
+        );
+        colors.extend(
+            self.annotation_styles
+                .get_value()
+                .values()
+                .map(|style| style.class_color),
+        );
+        colors
     }
 
     fn active_annotations(self) -> Vec<Annotation> {
@@ -4795,6 +5880,20 @@ impl Session {
         spawn_local(async move {
             match post_json::<AnnotationLayer, _>(&url, &serde_json::json!({"name": name})).await {
                 Ok(layer) => {
+                    let key = format!("{}:{}", layer.id, layer.name);
+                    let color = assign_distinct_colors(
+                        std::iter::once(key.as_str()),
+                        self.reserved_overlay_colors(),
+                    )[&key];
+                    self.annotation_styles.update_value(|styles| {
+                        styles.insert(
+                            layer.id,
+                            AnnotationViewStyle {
+                                class_color: color,
+                                ..AnnotationViewStyle::default()
+                            },
+                        );
+                    });
                     self.select_annotation_layer(Some(layer.id));
                     self.set_annotation_layer(layer);
                     self.error.set(None);
@@ -5442,6 +6541,7 @@ impl Session {
             slice_axis: plane.axes().2 as u32,
             slice_zooms: Some(zoom_values),
             object_overlays: Vec::new(),
+            movie_scene: self.frame_movie_scene(),
         };
         self.socket_send(serde_json::to_string(&request).expect("FrameRequest serializes"));
     }
@@ -5479,7 +6579,17 @@ impl Session {
         let (width, height) = self
             .volume_pane
             .get_untracked()
-            .map(|pane| preview_size(physical_size(&pane), self.volume_preview.get_value()))
+            .map(|pane| {
+                let size = physical_size(&pane);
+                let size = self.movie.get_untracked().map_or(size, |movie| {
+                    fit_size_to_aspect(
+                        size,
+                        movie.default_render.width,
+                        movie.default_render.height,
+                    )
+                });
+                preview_size(size, self.volume_preview.get_value())
+            })
             .unwrap_or((256, 256));
         let camera = self.camera.get_untracked();
         let focus_xyz = self
@@ -5507,6 +6617,7 @@ impl Session {
             slice_axis: 2,
             slice_zooms: None,
             object_overlays: self.object_overlay_requests(),
+            movie_scene: self.frame_movie_scene(),
         };
         self.socket_send(serde_json::to_string(&request).expect("FrameRequest serializes"));
     }
@@ -5561,6 +6672,7 @@ impl Session {
                         .map(|_| self.timepoint.get_untracked()),
                     name: layer.summary.name.clone(),
                     color: layer.color,
+                    opacity: layer.opacity.clamp(0.0, 1.0) as f32,
                     bounds: extent,
                     size_by: layer.size_by,
                     radius_pixels: Some(layer.size as f32 * 0.5 * pixel_ratio),
@@ -6187,6 +7299,8 @@ impl Session {
                 | PanePreset::TwoDProfile
                 | PanePreset::TwoDLineage
                 | PanePreset::TwoDSeries
+                | PanePreset::VolumeMovie
+                | PanePreset::TwoDMovie
         ) || self.view_mode.get() == ViewMode::Grid
         {
             return preset.layout(self.analysis_split_ratio.get(), self.grid_split_ratio.get());
@@ -6208,11 +7322,13 @@ impl Session {
         self.pane_preset.set(preset);
         match preset {
             PanePreset::VolumeReview | PanePreset::VolumeGate => self.view_mode.set(ViewMode::Grid),
+            PanePreset::VolumeMovie => self.view_mode.set(ViewMode::Volume),
             PanePreset::TwoDReview
             | PanePreset::TwoDGate
             | PanePreset::TwoDProfile
             | PanePreset::TwoDLineage
             | PanePreset::TwoDSeries => self.view_mode.set(ViewMode::Xy),
+            PanePreset::TwoDMovie => self.view_mode.set(ViewMode::Xy),
         }
         self.relayout();
     }
@@ -6282,10 +7398,14 @@ impl Session {
         });
     }
 
-    /// Whether any image layer is shown; with none, panes draw overlays alone.
+    /// Whether any image layer is shown with at least one enabled channel; with none, panes
+    /// draw overlays alone (a layer whose channels are all switched off counts as hidden).
     pub fn any_image_visible(self) -> bool {
-        self.layers
-            .with(|layers| layers.iter().any(|layer| layer.visible))
+        self.layers.with(|layers| {
+            layers
+                .iter()
+                .any(|layer| layer.visible && layer.channels.iter().any(|channel| channel.enabled))
+        })
     }
 
     pub fn set_slice_window(self, layer_id: u64, channel: usize, window: [f64; 2]) {
@@ -6868,6 +7988,23 @@ fn preview_size(size: (u32, u32), preview: bool) -> (u32, u32) {
         (size.0.div_ceil(2), size.1.div_ceil(2))
     } else {
         size
+    }
+}
+
+fn fit_size_to_aspect(size: (u32, u32), aspect_width: u32, aspect_height: u32) -> (u32, u32) {
+    let (width, height) = size;
+    let aspect_width = u64::from(aspect_width.max(1));
+    let aspect_height = u64::from(aspect_height.max(1));
+    if u64::from(width) * aspect_height > u64::from(height) * aspect_width {
+        (
+            (u64::from(height) * aspect_width / aspect_height).max(1) as u32,
+            height,
+        )
+    } else {
+        (
+            width,
+            (u64::from(width) * aspect_height / aspect_width).max(1) as u32,
+        )
     }
 }
 
@@ -8552,7 +9689,15 @@ fn JobsPage() -> impl IntoView {
                             <button class="plain-button" title=if training_retry { "Continues from the latest completed epoch when a checkpoint is available" } else { "Submit this job again" } disabled=move || session.readonly() on:click=move |_| session.job_action(id_retry.clone(), "retry")>{retry_label}</button>
                         });
                         let has_result = detail.result.is_some();
-                        let can_open_result = has_result && detail.summary.state == JobLifecycleState::Succeeded;
+                        let can_open_result = has_result && detail.summary.state == JobLifecycleState::Succeeded && detail.summary.definition_id != "movie.render";
+                        let movie_artifact = (detail.summary.definition_id == "movie.render" && detail.summary.state == JobLifecycleState::Succeeded)
+                            .then(|| detail.result.as_ref()?.get("artifact")?.as_str()?.strip_prefix("artifacts/").map(str::to_owned)).flatten();
+                        let movie_download = movie_artifact.as_ref().map(|name| job_artifact_url(&session.origin.get_untracked(), &detail.summary.id, name));
+                        let movie_manifest = movie_artifact.as_ref().map(|_| job_artifact_url(&session.origin.get_untracked(), &detail.summary.id, "movie.json"));
+                        let movie_poster = movie_artifact.as_ref().map(|_| job_artifact_url(&session.origin.get_untracked(), &detail.summary.id, "poster.png"));
+                        let movie_live_preview = (detail.summary.definition_id == "movie.render" && !terminal).then(|| {
+                            format!("{}?v={}", job_artifact_url(&session.origin.get_untracked(), &detail.summary.id, "preview.png"), detail.summary.progress.completed)
+                        });
                         let result_text = detail.result.as_ref().map(|result| serde_json::to_string_pretty(result).unwrap_or_default());
                         let has_result_text = result_text.is_some();
                         let output_dataset = StoredValue::new(
@@ -8619,6 +9764,19 @@ fn JobsPage() -> impl IntoView {
                                 <dt>"Last heartbeat"</dt><dd>{detail.summary.last_heartbeat_at_ms.map(format_job_timestamp).unwrap_or_else(|| "—".into())}</dd>
                             </dl>
                             {cleanup_view}
+                            {movie_download.map(|download| view! {
+                                <section class="job-movie-result">
+                                    <h3>"Rendered movie"</h3>
+                                    {movie_poster.map(|poster| view!{<img src=poster alt="First movie frame"/>})}
+                                    <div class="row"><a class="accent-button" href=download download>"Download movie"</a>{movie_manifest.map(|manifest|view!{<a class="plain-button" href=manifest download>"Download manifest"</a>})}</div>
+                                </section>
+                            })}
+                            {movie_live_preview.map(|preview| view! {
+                                <section class="job-movie-result">
+                                    <h3>"Current rendered frame"</h3>
+                                    <img src=preview alt="Most recently completed movie frame"/>
+                                </section>
+                            })}
                             {move || session.selected_job_progress.get().map(|progress| {
                                 let eta = progress.eta_ms.map(|ms| format!(" · ETA {}", format_duration_ms(ms))).unwrap_or_default();
                                 let selected = selected_job_phase.get();
@@ -8959,6 +10117,7 @@ fn pane_layout_view(layout: PaneLayout) -> AnyView {
                 PaneContent::LineProfile => view! { <LineProfilePanel/> }.into_any(),
                 PaneContent::Lineage => view! { <LineagePanel/> }.into_any(),
                 PaneContent::TimeSeries => view! { <TimeSeriesPanel/> }.into_any(),
+                PaneContent::MovieEditor => view! { <MoviePane/> }.into_any(),
                 PaneContent::Empty => view! { <section class="pane"><div class="pane-empty">"Empty pane"</div></section> }.into_any(),
             };
             view! { <div class="pane-leaf" data-pane-id=id.0>{content}</div> }.into_any()
@@ -9888,69 +11047,8 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 let selected = layer
                     .isolate
                     .then_some(layer.selected.as_ref().map(|v| v.id).unwrap_or(0));
-                let measurement = session
-                    .measurement_tables
-                    .get()
-                    .into_iter()
-                    .find(|table| {
-                        table.color_by.is_some()
-                            && table
-                                .summary
-                                .region
-                                .as_deref()
-                                .is_none_or(|region| region == layer.summary.name)
-                    })
-                    .and_then(|table| {
-                        let column = table.color_by?;
-                        let range = table
-                            .filter
-                            .or_else(|| table.summary.columns.get(column)?.range)?;
-                        Some((table.summary.name, column, range))
-                    });
-                let paired_objects = session
-                    .segmentations
-                    .get()
-                    .into_iter()
-                    .find(|result| result.label.as_deref() == Some(&layer.summary.name))
-                    .and_then(|result| result.objects);
-                let review = session
-                    .object_layers
-                    .get()
-                    .into_iter()
-                    .find(|objects| Some(&objects.summary.name) == paired_objects.as_ref())
-                    .and_then(|objects| {
-                        objects.review.map(|review| {
-                            let current_gate = session
-                                .gate_editor
-                                .get()
-                                .filter(|editor| editor.object_name == objects.summary.name)
-                                .map(|editor| editor.gate);
-                            let gate = (objects.display_mode == ObjectDisplayMode::Gated)
-                                .then(|| current_gate.clone())
-                                .flatten();
-                            let highlight_gate = (objects.display_mode != ObjectDisplayMode::Gated)
-                                .then_some(current_gate)
-                                .flatten();
-                            (
-                                objects.summary.name,
-                                objects.display_mode == ObjectDisplayMode::Toggled,
-                                review.revision,
-                                gate,
-                                highlight_gate,
-                            )
-                        })
-                    })
-                    .or_else(|| {
-                        layer.review.clone().map(|review| {
-                            (
-                                format!("@label:{}", layer.summary.name),
-                                layer.toggled_only,
-                                review.revision,
-                                None,
-                                None,
-                            )
-                        })
-                    });
+                let measurement = label_tile_measurement_style(session, &layer);
+                let review = label_tile_review_style(session, &layer);
                 let mut tiles = Vec::new();
                 for ty in min[1]..=max[1] {
                     for tx in min[0]..=max[0] {
@@ -9974,17 +11072,15 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                                 measurement
                                     .as_ref()
                                     .map(|(name, column, range)| (name.as_str(), *column, *range)),
-                                review.as_ref().map(
-                                    |(name, toggled, revision, gate, highlight_gate)| {
-                                        (
-                                            name.as_str(),
-                                            *toggled,
-                                            *revision,
-                                            gate.as_ref(),
-                                            highlight_gate.as_ref(),
-                                        )
-                                    },
-                                ),
+                                review.as_ref().map(|style| {
+                                    (
+                                        style.objects.as_str(),
+                                        style.toggled_only,
+                                        style.revision,
+                                        style.gate.as_ref(),
+                                        style.highlight_gate.as_ref(),
+                                    )
+                                }),
                             ),
                             source_x: sx,
                             source_y: sy,
@@ -10102,6 +11198,180 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             }
         }
         sets
+    };
+    // Hover feedback is a separate transparent overlay, so changing the hovered ID never replaces
+    // or blanks the already committed label tiles. Limit work to the tile beneath the pointer and
+    // its neighbours; normal cell-sized objects are fully covered without re-rendering the whole
+    // viewport on every mouse move.
+    let hover_label_tile_sets = move || -> Vec<LabelTileSet> {
+        let Some((hover_plane, xyz)) = session.hovered_label_position.get() else {
+            return Vec::new();
+        };
+        if hover_plane != plane {
+            return Vec::new();
+        }
+        let Some(base_shape) = session.voxel_shape.get() else {
+            return Vec::new();
+        };
+        let Some((width, height, base_scale)) = geometry() else {
+            return Vec::new();
+        };
+        let Some(dataset) = session.dataset.get() else {
+            return Vec::new();
+        };
+        let pane: web_sys::Element = match node_ref.get() {
+            Some(pane) => pane.into(),
+            None => return Vec::new(),
+        };
+        let physical = physical_size(&pane);
+        let zoom = *session.zoom_2d.get().get(plane);
+        let scale = base_scale.map(|value| value * zoom);
+        let focus = session.focus.get();
+        let bounds = [
+            (focus[h_axis] - width * 0.5 / scale[0]).max(0.0),
+            (focus[v_axis] - height * 0.5 / scale[1]).max(0.0),
+            (focus[h_axis] + width * 0.5 / scale[0]).min(base_shape[h_axis] as f64),
+            (focus[v_axis] + height * 0.5 / scale[1]).min(base_shape[v_axis] as f64),
+        ];
+        let hovered = session.hovered_labels.get();
+        let origin = session.origin.get();
+        let generation = session.feature_generation.get();
+        let cut = render_cut.get();
+        session
+            .label_layers
+            .get()
+            .into_iter()
+            .filter(|layer| {
+                layer.visible
+                    && layer.hover_outline
+                    && label_supports_plane(layer.summary.shape_xyz, plane)
+            })
+            .filter_map(|layer| {
+                let id = hovered
+                    .iter()
+                    .find(|(name, _)| name == &layer.summary.name)
+                    .map(|(_, value)| value.id)?;
+                if id == 0
+                    || (layer.isolate
+                        && layer
+                            .selected
+                            .as_ref()
+                            .is_none_or(|selected| selected.id != id))
+                {
+                    return None;
+                }
+                let level = plane_tile_level(
+                    plane,
+                    layer.summary.shape_xyz,
+                    &layer.summary.levels,
+                    [physical.0, physical.1],
+                    zoom,
+                    session.voxel_spacing.get(),
+                );
+                let level_shape = *layer.summary.levels.get(level)?;
+                const TILE: u32 = 512;
+                let level_u = ((u64::from(xyz[h_axis]) * u64::from(level_shape[h_axis]))
+                    / u64::from(base_shape[h_axis].max(1)))
+                .min(u64::from(level_shape[h_axis].saturating_sub(1)))
+                    as u32;
+                let level_v = ((u64::from(xyz[v_axis]) * u64::from(level_shape[v_axis]))
+                    / u64::from(base_shape[v_axis].max(1)))
+                .min(u64::from(level_shape[v_axis].saturating_sub(1)))
+                    as u32;
+                let source = [
+                    (bounds[0] * level_shape[h_axis] as f64 / base_shape[h_axis].max(1) as f64)
+                        .floor() as u32,
+                    (bounds[1] * level_shape[v_axis] as f64 / base_shape[v_axis].max(1) as f64)
+                        .floor() as u32,
+                    (bounds[2] * level_shape[h_axis] as f64 / base_shape[h_axis].max(1) as f64)
+                        .ceil()
+                        .min(level_shape[h_axis] as f64) as u32,
+                    (bounds[3] * level_shape[v_axis] as f64 / base_shape[v_axis].max(1) as f64)
+                        .ceil()
+                        .min(level_shape[v_axis] as f64) as u32,
+                ];
+                if source[2] <= source[0] || source[3] <= source[1] {
+                    return None;
+                }
+                let visible_min = [source[0] / TILE, source[1] / TILE];
+                let visible_max = [
+                    source[2].saturating_sub(1) / TILE,
+                    source[3].saturating_sub(1) / TILE,
+                ];
+                let centre = [level_u / TILE, level_v / TILE];
+                let min = [
+                    centre[0].saturating_sub(1).max(visible_min[0]),
+                    centre[1].saturating_sub(1).max(visible_min[1]),
+                ];
+                let max = [
+                    centre[0].saturating_add(1).min(visible_max[0]),
+                    centre[1].saturating_add(1).min(visible_max[1]),
+                ];
+                let measurement = label_tile_measurement_style(session, &layer);
+                let review = label_tile_review_style(session, &layer);
+                let mut tiles = Vec::new();
+                for ty in min[1]..=max[1] {
+                    for tx in min[0]..=max[0] {
+                        let sx = tx * TILE;
+                        let sy = ty * TILE;
+                        tiles.push(SliceTilePlacement {
+                            src: label_plane_tile_url(
+                                &origin,
+                                &dataset,
+                                &layer.summary.name,
+                                plane,
+                                level as u32,
+                                tx,
+                                ty,
+                                generation,
+                                true,
+                                Some(id),
+                                1.0,
+                                cut,
+                                session.timepoint.get(),
+                                measurement
+                                    .as_ref()
+                                    .map(|(name, column, range)| (name.as_str(), *column, *range)),
+                                review.as_ref().map(|style| {
+                                    (
+                                        style.objects.as_str(),
+                                        style.toggled_only,
+                                        style.revision,
+                                        style.gate.as_ref(),
+                                        style.highlight_gate.as_ref(),
+                                    )
+                                }),
+                            ),
+                            source_x: sx,
+                            source_y: sy,
+                            source_width: TILE.min(level_shape[h_axis] - sx),
+                            source_height: TILE.min(level_shape[v_axis] - sy),
+                        });
+                    }
+                }
+                Some(LabelTileSet {
+                    name: layer.summary.name.clone(),
+                    key: format!(
+                        "hover:{}:{id}:{}:{cut}:{level}:{generation}:{}:{}",
+                        layer.summary.name,
+                        plane.route_token(),
+                        centre[0],
+                        centre[1]
+                    ),
+                    content_key: TileContentKey {
+                        dataset: dataset.clone(),
+                        source: format!("label-hover:{}:{id}", layer.summary.name),
+                        plane,
+                        cut,
+                        timepoint: session.timepoint.get(),
+                        render_generation: generation,
+                    },
+                    level,
+                    level_shape,
+                    tiles,
+                })
+            })
+            .collect()
     };
     let label_transform = move |level_shape: [u32; 3]| -> String {
         let Some(shape0) = session.voxel_shape.get() else {
@@ -11156,6 +12426,23 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     }).collect_view()}
                 </div>
             }}).collect_view()}
+            <For
+                each=hover_label_tile_sets
+                key=|set|set.key.clone()
+                children=move|set|{
+                    let level_shape=set.level_shape;
+                    view!{
+                        <div class="slice-tile-layer label-hover-border" data-layer=set.key
+                            style:transform=move||label_transform(level_shape)>
+                            {set.tiles.into_iter().map(|tile|view!{
+                                <img class="slice-tile loaded" src=tile.src draggable="false"
+                                    style:left=format!("{}px",tile.source_x) style:top=format!("{}px",tile.source_y)
+                                    style:width=format!("{}px",tile.source_width) style:height=format!("{}px",tile.source_height)/>
+                            }).collect_view()}
+                        </div>
+                    }
+                }
+            />
             <canvas class="object-overlay" node_ref=object_canvas></canvas>
             <canvas class="sam-preview-raster" node_ref=sam_preview_canvas style=move || {
                 let selected = session.sam_candidate.get();
@@ -12457,6 +13744,7 @@ fn VolumePane() -> impl IntoView {
     view! {
         <div
             class="pane volume"
+            class:movie-framing=move || session.movie.get().is_some()
             class:hidden-pane=hidden
             node_ref=session.volume_pane
             on:pointerdown=on_down
@@ -12477,6 +13765,22 @@ fn VolumePane() -> impl IntoView {
                 (Renderer::Server, None) => view! { <div class="pane-empty">"waiting for the volume frame…"</div> }.into_any(),
                 (Renderer::Browser, _) => view! { <span></span> }.into_any(),
             }}
+            {move || session.movie.get().map(|movie| view! {
+                <svg class="movie-frame-boundary"
+                    viewBox=format!("0 0 {} {}", movie.default_render.width, movie.default_render.height)
+                    preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+                    <rect x="1" y="1"
+                        width=movie.default_render.width.saturating_sub(2)
+                        height=movie.default_render.height.saturating_sub(2)/>
+                </svg>
+            })}
+            {move || session.movie_frame_scene.get().map(|scene| view! {
+                <div class="movie-preview-overlays">
+                    {scene.overlays.title.map(|title|view!{<strong class="movie-preview-title">{title}</strong>})}
+                    {scene.overlays.timestamp.then(||view!{<span class="movie-preview-time">{format!("T {} · {:.2} s",scene.timepoint,session.movie_time.get())}</span>})}
+                    {scene.overlays.scale_bar.then(||view!{<span class="movie-preview-scale-note">"Scale bar is calibrated in export"</span>})}
+                </div>
+            })}
             {move || {
                 let masks = session.sam_propagation_masks.get();
                 let status = session.sam_propagation.get();
@@ -12851,6 +14155,7 @@ fn Sidebar() -> impl IntoView {
                     <div class="hint">"Each channel's window start is its transparency cutoff and its opacity scales alpha; depth changes how far the ray sees before it saturates."</div>
                 </div>
             </Show>
+            <MovieControls/>
             <FeatureControls/>
             <SamObjectControls/>
             <TrackingControls/>
@@ -12869,6 +14174,200 @@ fn Sidebar() -> impl IntoView {
                 <div class="hint">"Another configured OME-Zarr rendered in its own box over this one; its levels are chosen per layer."</div>
             </div>
         </aside>
+    }
+}
+
+#[component]
+fn MovieControls(#[prop(optional)] initially_expanded: bool) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let expanded = RwSignal::new(initially_expanded);
+    let template = RwSignal::new("turntable".to_owned());
+    let property_track = RwSignal::new("orientation".to_owned());
+    let dragged_keyframe = RwSignal::new(None::<String>);
+    view! {
+        <div class="layer-block movie-controls">
+            <div class="card-header section-card-header">
+                <button class="card-disclosure" aria-label="Show or hide movies" aria-expanded=move||expanded.get().to_string()
+                    on:click=move |_| expanded.update(|value| *value = !*value)>{move||if expanded.get(){"▼"}else{"▶"}}</button>
+                <h3>"Movies"</h3>
+                <button class="plain-button compact-button" on:click=move |_| {
+                    if let Ok(Some(name)) = window().prompt_with_message_and_default("Movie name", "Turntable") {
+                        let name = name.trim();
+                        if !name.is_empty() { session.create_movie(name.to_owned()); }
+                    }
+                }>"New"</button>
+            </div>
+            <Show when=move||expanded.get()>
+                <Show when=move||!session.movies.get().is_empty() fallback=||view!{<div class="hint">"No saved movies."</div>}>
+                    <div class="movie-list">
+                        {move||session.movies.get().into_iter().map(|movie|{let id=movie.id.clone();let delete_id=movie.id.clone();let selected_id=movie.id.clone();view!{
+                            <div class="movie-list-row" class:selected=move||session.movie.get().is_some_and(|active|active.id==selected_id)>
+                                <button class="plain-button movie-open" on:click=move |_|session.open_movie(id.clone())>
+                                    <span>{movie.name}</span><small>{format!("{} keyframes · {:.1}s",movie.keyframe_count,movie.duration_seconds)}</small>
+                                </button>
+                                <button class="icon-button" title="Delete movie" aria-label="Delete movie" on:click=move |_|{
+                                    if window().confirm_with_message("Delete this movie project?").unwrap_or(false){session.delete_movie(delete_id.clone())}
+                                }>"×"</button>
+                            </div>
+                        }}).collect_view()}
+                    </div>
+                </Show>
+                {move||session.movie.get().map(|project|{
+                    let duration=project.duration_seconds;
+                    let movie_id=project.id.clone();
+                    let movie_revision=project.revision;
+                    let movie_origin=session.origin.get_untracked();
+                    let movie_dataset=project.dataset_id.clone();
+                    let overlays=project.scene_keyframes.first().map(|keyframe|keyframe.scene.overlays.clone()).unwrap_or_default();
+                    view!{
+                        <div class="movie-editor">
+                            <div class="row movie-actions">
+                                <button class="accent-button" on:click=move |_|session.add_movie_keyframe()>"Add keyframe"</button>
+                                <button class="plain-button" on:click=move |_|if session.movie_playing.get_untracked(){session.stop_movie_preview()}else{session.preview_movie()}>{move||if session.movie_playing.get(){"Stop"}else{"Preview"}}</button>
+                            </div>
+                            <div class="row movie-template">
+                                <select aria-label="Movie template" on:change=move|ev|template.set(event_target_value(&ev))>
+                                    <option value="turntable">"360° turntable"</option>
+                                    <option value="rock">"Rocking rotation"</option>
+                                    <option value="views">"First to last view"</option>
+                                    <option value="time">"Timepoint sweep"</option>
+                                    <option value="x-slice">"X slice sweep"</option>
+                                    <option value="y-slice">"Y slice sweep"</option>
+                                    <option value="z-slice">"Z slice sweep"</option>
+                                    <option value="hold">"Pause / hold"</option>
+                                    <option value="round-trip">"Round trip"</option>
+                                </select>
+                                <button class="plain-button" on:click=move |_|session.apply_movie_template(&template.get_untracked())>"Apply template"</button>
+                            </div>
+                            <input class="movie-scrubber" aria-label="Movie time" type="range" min="0" max=duration.to_string() step="0.01"
+                                prop:value=move||session.movie_time.get().to_string()
+                                on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.stop_movie_preview();session.seek_movie(value)}/>
+                            <div class="movie-time">{move||format!("{:.2} / {:.2} s",session.movie_time.get(),duration)}</div>
+                            <div class="movie-storyboard">
+                                {project.scene_keyframes.iter().cloned().enumerate().map(|(index,keyframe)|{
+                                    let seek=keyframe.at_seconds;
+                                    let replace_id=keyframe.id.clone();
+                                    let duplicate_id=keyframe.id.clone();
+                                    let delete_id=keyframe.id.clone();
+                                    let drag_id=keyframe.id.clone();
+                                    let drop_id=keyframe.id.clone();
+                                    let transition_id=keyframe.id.clone();
+                                    let easing_id=keyframe.id.clone();
+                                    let thumbnail=movie_keyframe_thumbnail_url(&movie_origin,&movie_dataset,&movie_id,&keyframe.id,movie_revision);
+                                    let transition_duration=project.scene_keyframes.get(index+1).map(|next|next.at_seconds-keyframe.at_seconds);
+                                    let current_easing=keyframe.easing_to_next;
+                                    view!{
+                                    <div class="movie-keyframe" draggable="true"
+                                        on:dragstart=move |_|dragged_keyframe.set(Some(drag_id.clone()))
+                                        on:dragover=move |event|event.prevent_default()
+                                        on:drop=move |event|{event.prevent_default();if let Some(from)=dragged_keyframe.get_untracked(){session.reorder_movie_keyframe(from,drop_id.clone())}dragged_keyframe.set(None)}>
+                                        <button class="movie-keyframe-preview" title="Show this keyframe" on:click=move |_|session.seek_movie(seek)>
+                                            <img src=thumbnail alt=format!("Keyframe {}",index+1) loading="lazy"/>
+                                            <span>{index+1}</span><small>{format!("{seek:.1}s")}</small>
+                                        </button>
+                                        <div class="movie-keyframe-actions">
+                                            <button title="Replace with current view" on:click=move |_|session.replace_movie_keyframe(replace_id.clone())>"↻"</button>
+                                            <button title="Duplicate keyframe" on:click=move |_|session.duplicate_movie_keyframe(duplicate_id.clone())>"⧉"</button>
+                                            <button title="Delete keyframe" on:click=move |_|session.delete_movie_keyframe(delete_id.clone())>"×"</button>
+                                        </div>
+                                        {transition_duration.map(|seconds|view!{
+                                            <div class="movie-transition" title="Transition to the next keyframe">
+                                                <label>"Next"<input aria-label="Transition duration in seconds" type="number" min="0" step="0.1" prop:value=format!("{seconds:.2}")
+                                                    on:change=move|event|if let Ok(value)=event_target_value(&event).parse(){session.set_movie_transition(transition_id.clone(),value,current_easing)}/></label>
+                                                <select aria-label="Transition easing" on:change=move|event|{
+                                                    let easing=match event_target_value(&event).as_str(){"linear"=>MovieEasing::Linear,"hold"=>MovieEasing::Hold,_=>MovieEasing::Smooth};
+                                                    session.set_movie_transition(easing_id.clone(),seconds,easing)
+                                                }>
+                                                    <option value="smooth" prop:selected=current_easing==MovieEasing::Smooth>"Smooth"</option>
+                                                    <option value="linear" prop:selected=current_easing==MovieEasing::Linear>"Linear"</option>
+                                                    <option value="hold" prop:selected=current_easing==MovieEasing::Hold>"Hold"</option>
+                                                </select>
+                                            </div>
+                                        })}
+                                    </div>
+                                }}).collect_view()}
+                            </div>
+                            <details class="movie-track-editor">
+                                <summary>{format!("Property tracks ({})",project.tracks.len())}</summary>
+                                <div class="row">
+                                    <select aria-label="Property track" on:change=move|event|property_track.set(event_target_value(&event))>
+                                        <option value="orientation">"Camera orientation"</option>
+                                        <option value="focus">"Camera focus"</option>
+                                        <option value="zoom">"Camera zoom"</option>
+                                        <option value="time">"Dataset time"</option>
+                                        <option value="depth">"Ray depth"</option>
+                                        <option value="slice-x">"X slice"</option>
+                                        <option value="slice-y">"Y slice"</option>
+                                        <option value="slice-z">"Z slice"</option>
+                                    </select>
+                                    <button class="plain-button" on:click=move |_|session.add_movie_property_track(&property_track.get_untracked())>"Add"</button>
+                                </div>
+                                <div class="movie-track-list">
+                                    {project.tracks.iter().enumerate().map(|(index,track)|view!{
+                                        <div><span>{movie_track_label(track)}</span><button title="Remove property track" on:click=move |_|session.remove_movie_track(index)>"×"</button></div>
+                                    }).collect_view()}
+                                </div>
+                            </details>
+                            <div class="movie-overlay-settings">
+                                <label><input type="checkbox" prop:checked=overlays.scale_bar on:change=move|event|{
+                                    if let Some(movie)=session.movie.get_untracked(){let current=movie.scene_keyframes.first().map(|keyframe|keyframe.scene.overlays.clone()).unwrap_or_default();session.update_movie_overlays(event_target_checked(&event),current.timestamp,current.title)}
+                                }/>" Scale bar"</label>
+                                <label><input type="checkbox" prop:checked=overlays.timestamp on:change=move|event|{
+                                    if let Some(movie)=session.movie.get_untracked(){let current=movie.scene_keyframes.first().map(|keyframe|keyframe.scene.overlays.clone()).unwrap_or_default();session.update_movie_overlays(current.scale_bar,event_target_checked(&event),current.title)}
+                                }/>" Time"</label>
+                                <label class="movie-title">"Title"<input type="text" placeholder="none" prop:value=overlays.title.unwrap_or_default() on:change=move|event|{
+                                    if let Some(movie)=session.movie.get_untracked(){let current=movie.scene_keyframes.first().map(|keyframe|keyframe.scene.overlays.clone()).unwrap_or_default();session.update_movie_overlays(current.scale_bar,current.timestamp,Some(event_target_value(&event)))}
+                                }/></label>
+                            </div>
+                            <div class="movie-export-settings">
+                                <label>"Width" <input type="number" min="16" max="8192" prop:value=project.default_render.width.to_string()
+                                    on:change=move|ev|if let Ok(width)=event_target_value(&ev).parse(){if let Some(movie)=session.movie.get_untracked(){session.update_movie_render_settings(width,movie.default_render.height,movie.default_render.frames_per_second,movie.default_render.format)}}/></label>
+                                <label>"Height" <input type="number" min="16" max="8192" prop:value=project.default_render.height.to_string()
+                                    on:change=move|ev|if let Ok(height)=event_target_value(&ev).parse(){if let Some(movie)=session.movie.get_untracked(){session.update_movie_render_settings(movie.default_render.width,height,movie.default_render.frames_per_second,movie.default_render.format)}}/></label>
+                                <label>"FPS" <input type="number" min="1" max="240" prop:value=project.default_render.frames_per_second.to_string()
+                                    on:change=move|ev|if let Ok(fps)=event_target_value(&ev).parse(){if let Some(movie)=session.movie.get_untracked(){session.update_movie_render_settings(movie.default_render.width,movie.default_render.height,fps,movie.default_render.format)}}/></label>
+                                <label>"Format" <select on:change=move|ev|{let format=match event_target_value(&ev).as_str(){"webm"=>MovieOutputFormat::WebmVp9,"frames"=>MovieOutputFormat::PngSequence,_=>MovieOutputFormat::Mp4H264};if let Some(movie)=session.movie.get_untracked(){session.update_movie_render_settings(movie.default_render.width,movie.default_render.height,movie.default_render.frames_per_second,format)}}>
+                                    <option value="mp4" prop:selected=project.default_render.format==MovieOutputFormat::Mp4H264>"MP4 / H.264"</option>
+                                    <option value="webm" prop:selected=project.default_render.format==MovieOutputFormat::WebmVp9>"WebM / VP9"</option>
+                                    <option value="frames" prop:selected=project.default_render.format==MovieOutputFormat::PngSequence>"PNG sequence"</option>
+                                </select></label>
+                            </div>
+                            <button class="accent-button movie-render" on:click=move |_|session.render_movie()>"Render in background"</button>
+                        </div>
+                    }
+                })}
+            </Show>
+        </div>
+    }
+}
+
+fn movie_track_label(track: &MovieTrack) -> String {
+    match track {
+        MovieTrack::CameraOrientation { .. } => "Camera orientation".into(),
+        MovieTrack::CameraFocus { .. } => "Camera focus".into(),
+        MovieTrack::CameraZoom { .. } => "Camera zoom".into(),
+        MovieTrack::Timepoint { .. } => "Dataset time".into(),
+        MovieTrack::SlicePosition { axis, .. } => format!(
+            "{} slice",
+            ["X", "Y", "Z"].get(*axis as usize).unwrap_or(&"?")
+        ),
+        MovieTrack::DepthScale { .. } => "Ray depth".into(),
+        MovieTrack::ChannelEnabled { channel_id, .. } => format!("Channel {channel_id} visibility"),
+        MovieTrack::ChannelColor { channel_id, .. } => format!("Channel {channel_id} colour"),
+        MovieTrack::ChannelWindow { channel_id, .. } => format!("Channel {channel_id} window"),
+        MovieTrack::ChannelOpacity { channel_id, .. } => format!("Channel {channel_id} opacity"),
+        MovieTrack::ChannelInverted { channel_id, .. } => format!("Channel {channel_id} inversion"),
+        MovieTrack::LayerOpacity { layer_id, .. } => format!("Layer {layer_id} opacity"),
+        MovieTrack::LayerVisibility { layer_id, .. } => format!("Layer {layer_id} visibility"),
+    }
+}
+
+#[component]
+fn MoviePane() -> impl IntoView {
+    view! {
+        <section class="pane movie-pane">
+            <MovieControls initially_expanded=true/>
+        </section>
     }
 }
 
@@ -13051,7 +14550,7 @@ fn FeatureControls() -> impl IntoView {
     view! {
         <Show when=move||!session.label_layers.get().is_empty()>
             <div class="layer-block"><h3>"Labels"</h3>
-            {move||session.label_layers.get().into_iter().map(|label|{let name=label.summary.name.clone();let expand_name=name.clone();let edit_name=name.clone();let opacity_name=name.clone();let outline_name=name.clone();let isolate_name=name.clone();let toggled_name=name.clone();let restore_name=name.clone();let delete_name=name.clone();view!{
+            {move||session.label_layers.get().into_iter().map(|label|{let name=label.summary.name.clone();let expand_name=name.clone();let edit_name=name.clone();let opacity_name=name.clone();let outline_name=name.clone();let hover_outline_name=name.clone();let isolate_name=name.clone();let toggled_name=name.clone();let restore_name=name.clone();let delete_name=name.clone();view!{
                 <div class="feature-card">
                     <div class="card-header">
                         <button class="card-disclosure" aria-label="Show or hide label settings" aria-expanded=label.expanded.to_string() on:click=move|_|session.label_layers.update(|layers|if let Some(layer)=layers.iter_mut().find(|layer|layer.summary.name==expand_name){layer.expanded=!layer.expanded})>{if label.expanded{"▼"}else{"▶"}}</button>
@@ -13062,7 +14561,7 @@ fn FeatureControls() -> impl IntoView {
                     </div>
                     <div class="card-content" class:hidden=!label.expanded>
                         <label class="compact-control">"Opacity" <input type="range" min="0" max="1" step="0.05" prop:value=label.opacity.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==opacity_name){v.opacity=value});}/></label>
-                        <div class="row"><label><input type="checkbox" prop:checked=label.outline on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==outline_name){v.outline=checked});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>" Outlines"</label><label><input type="checkbox" prop:checked=label.isolate on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==isolate_name){v.isolate=checked});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>" Isolate selected"</label></div>
+                        <div class="row"><label><input type="checkbox" prop:checked=label.outline on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==outline_name){v.outline=checked});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>" Outlines"</label><label title="Highlight only the boundary of the label under the mouse"><input type="checkbox" prop:checked=label.hover_outline on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==hover_outline_name){v.hover_outline=checked});}/>" Hovered border"</label><label><input type="checkbox" prop:checked=label.isolate on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==isolate_name){v.isolate=checked});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>" Isolate selected"</label></div>
                         <label><input type="checkbox" prop:checked=label.toggled_only on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==toggled_name){v.toggled_only=checked});session.tile_generation.update(|v|*v=v.wrapping_add(1));}/>" Included IDs only"</label>
                         {label.review.as_ref().filter(|review|!review.recently_deleted.is_empty()).map(|review|view!{<div class="recently-deleted">{review.recently_deleted.iter().copied().map(|id|{let name=restore_name.clone();view!{<button class="plain-button" on:click=move|_|session.mutate_label_review(name.clone(),vec![id],ReviewOperation::Restore)>{format!("Restore {id}")}</button>}}).collect_view()}</div>})}
                         {label.selected.map(|v|view!{<div class="feature-inspection">{format!("ID {}{}",v.id,v.name.map(|name|format!(" · {}{}",v.acronym.map(|a|format!("{a} — ")).unwrap_or_default(),name)).unwrap_or_default())}</div>})}

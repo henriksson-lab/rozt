@@ -11,6 +11,7 @@
 
 pub mod api;
 pub mod cube;
+pub mod overlay_colors;
 
 #[cfg(target_arch = "wasm32")]
 mod app;
