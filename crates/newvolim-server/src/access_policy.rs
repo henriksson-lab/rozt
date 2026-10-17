@@ -366,6 +366,24 @@ pub const OPERATIONS: &[Operation] = &[
     ),
     op(
         "GET",
+        "/v1/datasets/{dataset}/labels/{label}/segment-map",
+        "labels.segment_map",
+        Read,
+    ),
+    op(
+        "POST",
+        "/v1/datasets/{dataset}/labels/{label}/segment-map/merge",
+        "labels.segment_map_merge",
+        Write,
+    ),
+    op(
+        "POST",
+        "/v1/datasets/{dataset}/labels/{label}/segment-map/undo",
+        "labels.segment_map_undo",
+        Write,
+    ),
+    op(
+        "GET",
         "/v1/datasets/{dataset}/objects/{objects}",
         "objects.query",
         Read,

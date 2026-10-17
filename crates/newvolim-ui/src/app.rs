@@ -523,6 +523,19 @@ pub struct LabelUiState {
     pub selected: Option<LabelInspection>,
     pub review: Option<ReviewSummary>,
     pub toggled_only: bool,
+    /// The fragment -> segment map's status; `None` until fetched.
+    pub segment_map: Option<SegmentMapStatus>,
+    /// The merge tool's progress, when it is active.
+    pub merge_pick: Option<MergePick>,
+}
+
+/// The two clicks of the segment merge tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergePick {
+    /// Waiting for the first segment.
+    First,
+    /// The first segment was picked; the next click names the one to merge it with.
+    Second(u64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -4462,6 +4475,8 @@ impl Session {
                                 selected: None,
                                 review: None,
                                 toggled_only: false,
+                                segment_map: None,
+                                merge_pick: None,
                             })
                             .collect(),
                     );
@@ -4530,6 +4545,7 @@ impl Session {
                         .update(|value| *value = value.wrapping_add(1));
                     self.refresh_object_reviews();
                     self.refresh_label_reviews();
+                    self.refresh_segment_maps(false);
                     self.refresh_segmentation_trash();
                     request_animation_frame(move || {
                         if self.dataset.get_untracked().as_ref() == Some(&dataset) {
@@ -4625,6 +4641,134 @@ impl Session {
                 }
             });
         }
+    }
+
+    /// Fetch every label's segment map status (`visible_only`: just the visible labels that
+    /// have a map, for the periodic multi-client refresh). The revision is part of the tile URL,
+    /// so a changed map redraws its tiles.
+    fn refresh_segment_maps(self, visible_only: bool) {
+        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
+        else {
+            return;
+        };
+        let names = self
+            .label_layers
+            .get_untracked()
+            .into_iter()
+            .filter(|layer| {
+                !visible_only
+                    || (layer.visible && layer.segment_map.as_ref().is_some_and(|m| m.present))
+            })
+            .map(|layer| layer.summary.name)
+            .collect::<Vec<_>>();
+        for name in names {
+            let url = segment_map_url(&origin, &dataset, &name);
+            spawn_local(async move {
+                if let Ok(status) = get_json::<SegmentMapStatus>(&url).await {
+                    self.set_segment_map_status(&name, status);
+                }
+            });
+        }
+    }
+
+    fn set_segment_map_status(self, name: &str, status: SegmentMapStatus) {
+        let changed = self
+            .label_layers
+            .get_untracked()
+            .iter()
+            .find(|layer| layer.summary.name == name)
+            .is_some_and(|layer| layer.segment_map.as_ref() != Some(&status));
+        if !changed {
+            return;
+        }
+        self.label_layers.update(|layers| {
+            if let Some(layer) = layers.iter_mut().find(|layer| layer.summary.name == name) {
+                // The selection names a segment id that an edit may have retired.
+                if layer
+                    .segment_map
+                    .as_ref()
+                    .is_some_and(|old| old.revision != status.revision)
+                {
+                    layer.selected = None;
+                }
+                layer.segment_map = Some(status);
+            }
+        });
+        self.tile_generation
+            .update(|value| *value = value.wrapping_add(1));
+    }
+
+    /// The label's segment map revision to put in tile URLs.
+    fn segment_map_revision(layer: &LabelUiState) -> Option<u64> {
+        layer
+            .segment_map
+            .as_ref()
+            .filter(|status| status.present)
+            .map(|status| status.revision)
+    }
+
+    /// Merge segments `a` and `b` of label `name` at the revision this client last saw.
+    fn merge_segments(self, name: String, a: u64, b: u64) {
+        let Some(dataset) = self.dataset.get_untracked() else {
+            return;
+        };
+        let expected_revision = self
+            .label_layers
+            .get_untracked()
+            .iter()
+            .find(|layer| layer.summary.name == name)
+            .and_then(|layer| layer.segment_map.as_ref().map(|m| m.revision))
+            .unwrap_or(0);
+        let url = format!(
+            "{}/merge",
+            segment_map_url(&self.origin.get_untracked(), &dataset, &name)
+        );
+        spawn_local(async move {
+            let request = SegmentMergeRequest {
+                expected_revision,
+                a,
+                b,
+            };
+            match post_json::<SegmentMapEditResponse, _>(&url, &request).await {
+                Ok(response) => self.set_segment_map_status(&name, response.status),
+                Err(message) => {
+                    self.fail(format!("merge {a} + {b}: {message}"));
+                    self.refresh_segment_maps(false);
+                }
+            }
+        });
+    }
+
+    /// Undo the latest live edit of label `name`'s segment map.
+    fn undo_segment_map(self, name: String) {
+        let (Some(dataset), Some(expected_revision)) = (
+            self.dataset.get_untracked(),
+            self.label_layers
+                .get_untracked()
+                .iter()
+                .find(|layer| layer.summary.name == name)
+                .and_then(|layer| layer.segment_map.as_ref().map(|m| m.revision)),
+        ) else {
+            return;
+        };
+        let url = format!(
+            "{}/undo",
+            segment_map_url(&self.origin.get_untracked(), &dataset, &name)
+        );
+        spawn_local(async move {
+            match post_json::<SegmentMapEditResponse, _>(
+                &url,
+                &SegmentUndoRequest { expected_revision },
+            )
+            .await
+            {
+                Ok(response) => self.set_segment_map_status(&name, response.status),
+                Err(message) => {
+                    self.fail(format!("undo merge: {message}"));
+                    self.refresh_segment_maps(false);
+                }
+            }
+        });
     }
 
     fn mutate_label_review(self, name: String, ids: Vec<u64>, operation: ReviewOperation) {
@@ -5303,12 +5447,29 @@ impl Session {
                 match get_json::<LabelInspection>(&url).await {
                     Ok(value) => {
                         self.select_track_from_label(&name, value.id);
+                        let mut merge = None;
                         self.label_layers.update(|layers| {
                             if let Some(layer) = layers.iter_mut().find(|v| v.summary.name == name)
                             {
+                                // The merge tool consumes clicks on segments (not background).
+                                if value.id != 0 {
+                                    match layer.merge_pick {
+                                        Some(MergePick::First) => {
+                                            layer.merge_pick = Some(MergePick::Second(value.id))
+                                        }
+                                        Some(MergePick::Second(first)) if first != value.id => {
+                                            layer.merge_pick = None;
+                                            merge = Some((first, value.id));
+                                        }
+                                        _ => {}
+                                    }
+                                }
                                 layer.selected = Some(value)
                             }
                         });
+                        if let Some((a, b)) = merge {
+                            self.merge_segments(name.clone(), a, b);
+                        }
                         self.feature_generation.update(|v| *v = v.wrapping_add(1));
                     }
                     Err(message) => self.fail(format!("label inspection: {message}")),
@@ -8033,6 +8194,7 @@ pub fn App() -> impl IntoView {
             if session.dataset.get_untracked().is_some() {
                 session.refresh_object_reviews();
                 session.refresh_label_reviews();
+                session.refresh_segment_maps(true);
             }
         }
     });
@@ -11081,6 +11243,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                                         style.highlight_gate.as_ref(),
                                     )
                                 }),
+                                Session::segment_map_revision(&layer),
                             ),
                             source_x: sx,
                             source_y: sy,
@@ -11341,6 +11504,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                                         style.highlight_gate.as_ref(),
                                     )
                                 }),
+                                Session::segment_map_revision(&layer),
                             ),
                             source_x: sx,
                             source_y: sy,
@@ -14550,7 +14714,7 @@ fn FeatureControls() -> impl IntoView {
     view! {
         <Show when=move||!session.label_layers.get().is_empty()>
             <div class="layer-block"><h3>"Labels"</h3>
-            {move||session.label_layers.get().into_iter().map(|label|{let name=label.summary.name.clone();let expand_name=name.clone();let edit_name=name.clone();let opacity_name=name.clone();let outline_name=name.clone();let hover_outline_name=name.clone();let isolate_name=name.clone();let toggled_name=name.clone();let restore_name=name.clone();let delete_name=name.clone();view!{
+            {move||session.label_layers.get().into_iter().map(|label|{let name=label.summary.name.clone();let expand_name=name.clone();let edit_name=name.clone();let opacity_name=name.clone();let outline_name=name.clone();let hover_outline_name=name.clone();let isolate_name=name.clone();let toggled_name=name.clone();let restore_name=name.clone();let delete_name=name.clone();let merge_name=name.clone();let undo_name=name.clone();let segment_map=label.segment_map.clone();let merge_pick=label.merge_pick;view!{
                 <div class="feature-card">
                     <div class="card-header">
                         <button class="card-disclosure" aria-label="Show or hide label settings" aria-expanded=label.expanded.to_string() on:click=move|_|session.label_layers.update(|layers|if let Some(layer)=layers.iter_mut().find(|layer|layer.summary.name==expand_name){layer.expanded=!layer.expanded})>{if label.expanded{"▼"}else{"▶"}}</button>
@@ -14564,7 +14728,12 @@ fn FeatureControls() -> impl IntoView {
                         <div class="row"><label><input type="checkbox" prop:checked=label.outline on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==outline_name){v.outline=checked});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>" Outlines"</label><label title="Highlight only the boundary of the label under the mouse"><input type="checkbox" prop:checked=label.hover_outline on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==hover_outline_name){v.hover_outline=checked});}/>" Hovered border"</label><label><input type="checkbox" prop:checked=label.isolate on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==isolate_name){v.isolate=checked});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>" Isolate selected"</label></div>
                         <label><input type="checkbox" prop:checked=label.toggled_only on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==toggled_name){v.toggled_only=checked});session.tile_generation.update(|v|*v=v.wrapping_add(1));}/>" Included IDs only"</label>
                         {label.review.as_ref().filter(|review|!review.recently_deleted.is_empty()).map(|review|view!{<div class="recently-deleted">{review.recently_deleted.iter().copied().map(|id|{let name=restore_name.clone();view!{<button class="plain-button" on:click=move|_|session.mutate_label_review(name.clone(),vec![id],ReviewOperation::Restore)>{format!("Restore {id}")}</button>}}).collect_view()}</div>})}
-                        {label.selected.map(|v|view!{<div class="feature-inspection">{format!("ID {}{}",v.id,v.name.map(|name|format!(" · {}{}",v.acronym.map(|a|format!("{a} — ")).unwrap_or_default(),name)).unwrap_or_default())}</div>})}
+                        <div class="row proofread-controls">
+                            <button class="plain-button" class:active=merge_pick.is_some() title="Click a segment, then the segment to merge it with" on:click=move|_|session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==merge_name){v.merge_pick=if v.merge_pick.is_some(){None}else{Some(MergePick::First)}})>{match merge_pick{None=>"Merge…".to_owned(),Some(MergePick::First)=>"Merge: pick segment A".to_owned(),Some(MergePick::Second(a))=>format!("Merge {a} with: pick B")}}</button>
+                            <button class="plain-button" title="Undo the latest segment map edit" disabled=!segment_map.as_ref().is_some_and(|m|m.can_undo) on:click=move|_|session.undo_segment_map(undo_name.clone())>"Undo merge"</button>
+                            {segment_map.as_ref().filter(|m|m.present).map(|m|view!{<span class="layer-meta" title=format!("{} mapped fragments, stored in the {}",m.fragments,m.storage)>{format!("map rev {}",m.revision)}</span>})}
+                        </div>
+                        {label.selected.map(|v|view!{<div class="feature-inspection">{format!("ID {}{}{}",v.id,v.fragment.filter(|f|*f!=v.id).map(|f|format!(" (fragment {f})")).unwrap_or_default(),v.name.map(|name|format!(" · {}{}",v.acronym.map(|a|format!("{a} — ")).unwrap_or_default(),name)).unwrap_or_default())}</div>})}
                     </div>
                 </div>
             }}).collect_view()}</div>

@@ -798,6 +798,9 @@ pub struct LabelSummary {
     /// Extent of the label's `t` axis; 1 when it has none.
     #[serde(default = "one_timepoint")]
     pub timepoints: u32,
+    /// The label declares a fragment -> segment map: ids shown are segment ids.
+    #[serde(default)]
+    pub has_segment_map: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -1067,9 +1070,53 @@ pub struct GatePlotResponse {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct LabelInspection {
+    /// The id as drawn (the segment id when the label has a segment map).
     pub id: u64,
     pub name: Option<String>,
     pub acronym: Option<String>,
+    /// The stored fragment id, when a segment map translated it.
+    #[serde(default)]
+    pub fragment: Option<u64>,
+}
+
+/// `GET .../labels/{label}/segment-map`.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentMapStatus {
+    pub present: bool,
+    pub revision: u64,
+    pub can_undo: bool,
+    pub fragments: usize,
+    pub storage: String,
+}
+
+/// Response of a segment map merge or undo.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentMapEditResponse {
+    pub status: SegmentMapStatus,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentMergeRequest {
+    pub expected_revision: u64,
+    pub a: u64,
+    pub b: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentUndoRequest {
+    pub expected_revision: u64,
+}
+
+pub fn segment_map_url(origin: &str, dataset: &str, label: &str) -> String {
+    format!(
+        "{origin}/v1/datasets/{}/labels/{}/segment-map",
+        encode_path(dataset),
+        encode_path(label)
+    )
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -1106,6 +1153,7 @@ pub fn label_plane_tile_url(
         Option<&GateDefinition>,
         Option<&GateDefinition>,
     )>,
+    segment_map_revision: Option<u64>,
 ) -> String {
     let (table, column, min, max) = measurement
         .map(|(table, column, [min, max])| {
@@ -1137,6 +1185,7 @@ pub fn label_plane_tile_url(
         objects,
         toggled_only,
         review_revision,
+        segment_map_revision,
         gate,
         highlight_gate,
     })
@@ -1843,6 +1892,37 @@ pub fn parse_color_hex(text: &str) -> Option<[u8; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn label_tiles_carry_the_segment_map_revision_as_cache_identity() {
+        let url = |revision| {
+            label_plane_tile_url(
+                "http://h",
+                "em",
+                "frag",
+                OrthogonalPlane::Xy,
+                0,
+                1,
+                2,
+                3,
+                true,
+                None,
+                1.0,
+                4,
+                0,
+                None,
+                None,
+                revision,
+            )
+        };
+        assert!(url(Some(7)).contains("segmentMapRevision=7"));
+        assert_ne!(url(Some(7)), url(Some(8)));
+        assert!(!url(None).contains("segmentMapRevision"));
+        assert_eq!(
+            segment_map_url("http://h", "em", "frag"),
+            "http://h/v1/datasets/em/labels/frag/segment-map"
+        );
+    }
 
     #[test]
     fn tile_level_tracks_physical_pixels_and_has_no_zoom_ceiling() {

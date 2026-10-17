@@ -28,6 +28,7 @@ newvolim-residency = { path = "../newvolim-residency" }
 newvolim-scene = { path = "../newvolim-scene" }
 newvolim-render = { path = "../newvolim-render" }
 ngff-object-table = { path = "../../../blockflow/crates/ngff-object-table" }
+ngff-label-map = { path = "../../../blockflow/crates/ngff-label-map" }
 palace-frame = { path = "../../palace-dev/palace-frame" }
 palace-png = { path = "../../palace-dev/palace-png" }
 palace-wgpu = { path = "../../palace-dev/palace-wgpu" }

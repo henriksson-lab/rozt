@@ -19,6 +19,13 @@ use newvolim_residency::points::{MarkerLayerStats, MarkerPoint, MarkerSegment, M
 use ngff_object_table::{DType as NativeDType, TableReader as NativeTableReader};
 use serde::{Deserialize, Serialize};
 
+mod segment_map;
+#[cfg(test)]
+pub(crate) use segment_map::fixture as segment_map_fixture;
+pub use segment_map::{
+    SegmentMapEditResponse, SegmentMapStatus, SegmentMergeRequest, SegmentUndoRequest,
+};
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeatureManifest {
@@ -63,6 +70,9 @@ pub struct LabelSummary {
     pub has_color_table: bool,
     /// Extent of the label's `t` axis; 1 when it has none.
     pub timepoints: u32,
+    /// The label declares a fragment -> segment map (`attributes.segment_map`); tiles and
+    /// inspection then show segment ids.
+    pub has_segment_map: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -125,7 +135,14 @@ pub struct ObjectQueryResult {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LabelInspection {
+    /// The id as drawn: the segment id when the label has a segment map, else the stored id.
     pub id: u64,
+    /// The stored (fragment) id, present when a segment map translated it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fragment: Option<u64>,
+    /// Revision of the segment map that translated it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub segment_map_revision: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -154,6 +171,8 @@ struct LabelLayer {
     timepoints: u32,
     colors: HashMap<u64, [u8; 4]>,
     properties: HashMap<u64, AtlasEntry>,
+    /// The fragment -> segment map store the label group declares, if any.
+    segment_map: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -641,6 +660,8 @@ pub struct FeatureStore {
     /// The last 3D marker set per dataset, keyed by everything it was built from: a camera
     /// move re-renders with the same overlays, so only the first frame pays for the build.
     markers: Arc<Mutex<HashMap<PathBuf, (String, Arc<MarkerSet>)>>>,
+    /// Loaded segment maps, refreshed from disk on use.
+    segment_maps: segment_map::SegmentMapCache,
 }
 
 impl FeatureStore {
@@ -657,6 +678,7 @@ impl FeatureStore {
             .lock()
             .map_err(|_| "gate cache lock was poisoned")?
             .clear();
+        self.segment_maps.clear()?;
         Ok(())
     }
 
@@ -1103,6 +1125,7 @@ impl FeatureStore {
                     levels: label.levels.clone(),
                     has_color_table: !label.colors.is_empty(),
                     timepoints: label.timepoints,
+                    has_segment_map: label.segment_map.is_some(),
                 })
                 .collect(),
             objects: data.objects.iter().map(ObjectTable::summary).collect(),
@@ -1112,18 +1135,22 @@ impl FeatureStore {
         })
     }
 
+    /// This dataset's directory in the server state root, when one is configured. Edits go
+    /// there instead of into the dataset (which may be read-only).
+    fn state_dataset_dir(&self, root: &Path) -> Option<PathBuf> {
+        let state_root = self.state_root.as_ref()?;
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+        let mut hash = 0xcbf29ce484222325_u64;
+        for byte in canonical.to_string_lossy().as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        Some(state_root.join(format!("{hash:016x}")))
+    }
+
     fn review_dir(&self, root: &Path, name: &str) -> PathBuf {
-        if let Some(state_root) = &self.state_root {
-            let canonical = root.canonicalize().unwrap_or_else(|_| root.to_owned());
-            let mut hash = 0xcbf29ce484222325_u64;
-            for byte in canonical.to_string_lossy().as_bytes() {
-                hash ^= u64::from(*byte);
-                hash = hash.wrapping_mul(0x100000001b3);
-            }
-            state_root
-                .join(format!("{hash:016x}"))
-                .join(name)
-                .join("default")
+        if let Some(dataset) = self.state_dataset_dir(root) {
+            dataset.join(name).join("default")
         } else {
             root.join("tables").join(name).join("reviews/default")
         }
@@ -2293,6 +2320,49 @@ impl FeatureStore {
         measurement: Option<(&str, usize, [f64; 2])>,
         review_filter: Option<(&str, bool, Option<&GateDefinition>, Option<&GateDefinition>)>,
     ) -> Result<Vec<u8>, String> {
+        let frame = self.label_plane_rgba_at(
+            root,
+            name,
+            plane,
+            level,
+            cut,
+            tile_u,
+            tile_v,
+            edge,
+            outline,
+            selected,
+            opacity,
+            t,
+            measurement,
+            review_filter,
+        )?;
+        Ok(palace_png::encode_rgba(&frame))
+    }
+
+    /// [`Self::label_plane_tile_at`] before PNG encoding.
+    ///
+    /// When the label has a segment map, the tile's ids (including the one-pixel halo) are
+    /// translated fragment -> segment first, once per distinct id, so selection, review state,
+    /// outlines and colours all see segments: an outline is drawn between segments, never
+    /// between two fragments of one segment.
+    #[allow(clippy::too_many_arguments)]
+    fn label_plane_rgba_at(
+        &self,
+        root: &Path,
+        name: &str,
+        plane: OrthogonalPlane,
+        level: usize,
+        cut: u32,
+        tile_u: u32,
+        tile_v: u32,
+        edge: u32,
+        outline: bool,
+        selected: Option<u64>,
+        opacity: f32,
+        t: u32,
+        measurement: Option<(&str, usize, [f64; 2])>,
+        review_filter: Option<(&str, bool, Option<&GateDefinition>, Option<&GateDefinition>)>,
+    ) -> Result<palace_png::RgbaFrame, String> {
         let data = self.dataset(root)?;
         let label = data
             .labels
@@ -2315,7 +2385,7 @@ impl FeatureStore {
         let halo_y1 = (y0 + height + 1).min(shape[v_axis]);
         let scaled_cut = ((cut as u64 * label.levels[level][cut_axis] as u64)
             / label.levels[0][cut_axis].max(1) as u64) as u32;
-        let (ids, halo_w, _halo_h) = read_label_plane_region(
+        let (mut ids, halo_w, _halo_h) = read_label_plane_region(
             label,
             level,
             plane,
@@ -2326,6 +2396,9 @@ impl FeatureStore {
             scaled_cut,
             t,
         )?;
+        self.with_segment_map(root, label, |map| {
+            ngff_label_map::remap_ids_in_place(&mut ids, &[map.map()])
+        })?;
         let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
         let mut rgba = vec![0u8; width as usize * height as usize * 4];
         let paint = measurement.and_then(|(name, column, range)| {
@@ -2442,8 +2515,7 @@ impl FeatureStore {
                 rgba[out + 3] = ((alpha as u16 * color[3] as u16) / 255) as u8;
             }
         }
-        let frame = palace_png::RgbaFrame::new(width, height, rgba).map_err(|e| e.to_string())?;
-        Ok(palace_png::encode_rgba(&frame))
+        palace_png::RgbaFrame::new(width, height, rgba).map_err(|e| e.to_string())
     }
 
     /// Render a label group that is still owned by a background job and therefore deliberately
@@ -2526,10 +2598,15 @@ impl FeatureStore {
             .find(|item| item.name == name)
             .ok_or("unknown label layer")?;
         let (values, _, _) = read_label_region(label, 0, x, y, 1, 1, z, t)?;
-        let id = values[0];
+        let fragment = values[0];
+        let mapped =
+            self.with_segment_map(root, label, |map| (map.map().get(fragment), map.revision()))?;
+        let id = mapped.map_or(fragment, |(segment, _)| segment);
         let atlas = label.properties.get(&id).or_else(|| data.atlas.get(&id));
         Ok(LabelInspection {
             id,
+            fragment: mapped.map(|_| fragment),
+            segment_map_revision: mapped.map(|(_, revision)| revision),
             name: atlas.and_then(|v| v.name.clone()),
             acronym: atlas.and_then(|v| v.acronym.clone()),
         })
@@ -3969,6 +4046,16 @@ fn open_label(root: &Path, name: String) -> Result<LabelLayer, String> {
     };
     let colors = read_label_colors(root);
     let properties = read_label_properties(root);
+    let segment_map = match ngff_label_map::store::discover(root) {
+        Ok(found) => found.map(|store| store.dir().to_owned()),
+        Err(error) => {
+            eprintln!(
+                "label {}: ignoring its segment map: {error}",
+                root.display()
+            );
+            None
+        }
+    };
     Ok(LabelLayer {
         name,
         root: root.to_owned(),
@@ -3978,6 +4065,7 @@ fn open_label(root: &Path, name: String) -> Result<LabelLayer, String> {
         timepoints,
         colors,
         properties,
+        segment_map,
     })
 }
 
@@ -4000,6 +4088,7 @@ fn open_staged_label(root: &Path) -> Result<LabelLayer, String> {
         timepoints: 1,
         colors: HashMap::new(),
         properties: HashMap::new(),
+        segment_map: None,
     })
 }
 fn shape_xyz(shape: &[u64], axes: &[String]) -> Result<[u32; 3], String> {

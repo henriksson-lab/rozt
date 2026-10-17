@@ -1894,6 +1894,9 @@ pub struct LabelTileQuery {
     /// Explicit cache identity for the durable review state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_revision: Option<u64>,
+    /// Explicit cache identity for the label's fragment -> segment map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment_map_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2065,11 +2068,13 @@ mod tests {
             objects: Some("cells".into()),
             toggled_only: true,
             review_revision: Some(7),
+            segment_map_revision: Some(4),
             gate: None,
             highlight_gate: None,
         };
         let wire = serde_urlencoded::to_string(&query).unwrap();
         assert!(wire.contains("reviewRevision=7"));
+        assert!(wire.contains("segmentMapRevision=4"));
         assert_eq!(
             serde_urlencoded::from_str::<LabelTileQuery>(&wire).unwrap(),
             query

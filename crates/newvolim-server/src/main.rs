@@ -1585,6 +1585,18 @@ fn app_router(
             get(dataset_label_review_item),
         )
         .route(
+            "/v1/datasets/{dataset}/labels/{label}/segment-map",
+            get(dataset_segment_map),
+        )
+        .route(
+            "/v1/datasets/{dataset}/labels/{label}/segment-map/merge",
+            post(merge_dataset_segments),
+        )
+        .route(
+            "/v1/datasets/{dataset}/labels/{label}/segment-map/undo",
+            post(undo_dataset_segment_map),
+        )
+        .route(
             "/v1/datasets/{dataset}/segmentations/trash",
             get(dataset_segmentation_trash),
         )
@@ -6759,6 +6771,79 @@ async fn mutate_dataset_label_review(
         })
 }
 
+/// `GET .../labels/{label}/segment-map`: the fragment -> segment map's revision and undo state.
+async fn dataset_segment_map(
+    State(state): State<AppState>,
+    AxumPath((dataset, label)): AxumPath<(String, String)>,
+) -> Result<Json<feature_store::SegmentMapStatus>, ApiError> {
+    let root = state.resolve_features(&dataset)?;
+    let features = state.features.clone();
+    tokio::task::spawn_blocking(move || features.segment_map_status(&root, &label))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "segment map task failed".into(),
+            )
+        })?
+        .map(Json)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+}
+
+/// A segment map edit's error: 409 when the caller's revision is stale.
+fn segment_map_error(message: String) -> (StatusCode, String) {
+    let status = if message.contains("revision conflict") {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (status, message)
+}
+
+/// `POST .../labels/{label}/segment-map/merge`: merge segments `a` and `b`.
+async fn merge_dataset_segments(
+    State(state): State<AppState>,
+    identity: Option<Extension<Identity>>,
+    AxumPath((dataset, label)): AxumPath<(String, String)>,
+    Json(request): Json<feature_store::SegmentMergeRequest>,
+) -> Result<Json<feature_store::SegmentMapEditResponse>, ApiError> {
+    let root = state.resolve_features(&dataset)?;
+    let features = state.features.clone();
+    let author = identity.map(|Extension(identity)| identity.0);
+    tokio::task::spawn_blocking(move || features.merge_segments(&root, &label, request, author))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "segment merge task failed".into(),
+            )
+        })?
+        .map(Json)
+        .map_err(segment_map_error)
+}
+
+/// `POST .../labels/{label}/segment-map/undo`: undo the latest live map edit.
+async fn undo_dataset_segment_map(
+    State(state): State<AppState>,
+    identity: Option<Extension<Identity>>,
+    AxumPath((dataset, label)): AxumPath<(String, String)>,
+    Json(request): Json<feature_store::SegmentUndoRequest>,
+) -> Result<Json<feature_store::SegmentMapEditResponse>, ApiError> {
+    let root = state.resolve_features(&dataset)?;
+    let features = state.features.clone();
+    let author = identity.map(|Extension(identity)| identity.0);
+    tokio::task::spawn_blocking(move || features.undo_segment_map(&root, &label, request, author))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "segment map undo task failed".into(),
+            )
+        })?
+        .map(Json)
+        .map_err(segment_map_error)
+}
+
 async fn mutate_dataset_object_review(
     State(state): State<AppState>,
     AxumPath((dataset, objects)): AxumPath<(String, String)>,
@@ -9794,6 +9879,123 @@ mod tests {
             HeaderValue::from_str(csrf).unwrap(),
         );
         headers
+    }
+
+    #[tokio::test]
+    async fn segment_map_routes_merge_refuse_stale_revisions_and_undo() {
+        let dataset = feature_store::segment_map_fixture(true);
+        let (render_queue, _receiver) = mpsc::channel(1);
+        let (jobs, auth) = test_services();
+        let state = AppState {
+            datasets: Arc::new(RwLock::new(HashMap::from([(
+                "em".to_owned(),
+                dataset.path().to_owned(),
+            )]))),
+            dataset_entries: Arc::new(Vec::new().into()),
+            overlays: Arc::new(RwLock::new(HashMap::new())),
+            registry_config: RegistryConfig::default(),
+            render_queue,
+            next_session_id: Arc::new(AtomicU64::new(1)),
+            sessions: SessionStore::default(),
+            annotations: AnnotationStore::default(),
+            features: FeatureStore::default(),
+            jobs,
+            auth,
+            model_catalog: ModelCatalog::default(),
+            sam: None,
+            sam_masks: SamMaskStore::default(),
+            annotation_snapshots: AnnotationSnapshotStore::default(),
+            movies: MovieStore::default(),
+        };
+        let app = app_router(state, Vec::new(), None);
+        let call = |method: &'static str, uri: String, body: Option<serde_json::Value>| {
+            let app = app.clone();
+            async move {
+                let mut request = Request::builder().method(method).uri(uri);
+                if body.is_some() {
+                    request = request.header(header::CONTENT_TYPE, "application/json");
+                }
+                let body = body.map_or_else(Body::empty, |json| Body::from(json.to_string()));
+                let response = app.oneshot(request.body(body).unwrap()).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                (status, bytes)
+            }
+        };
+        let json = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).unwrap();
+        let base = "/v1/datasets/em/labels/frag";
+
+        let (status, body) = call("GET", format!("{base}/segment-map"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let body = json(&body);
+        assert_eq!(
+            (body["present"].as_bool(), body["revision"].as_u64()),
+            (Some(true), Some(0))
+        );
+
+        let (status, body) = call("GET", format!("{base}/value?x=4&y=1"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let body = json(&body);
+        assert_eq!(
+            (body["id"].as_u64(), body["fragment"].as_u64()),
+            (Some(10), Some(2))
+        );
+
+        let merge = |expected: u64| {
+            Some(serde_json::json!({"expectedRevision": expected, "a": 20, "b": 30}))
+        };
+        let (status, body) = call("POST", format!("{base}/segment-map/merge"), merge(0)).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let body = json(&body);
+        assert_eq!(body["status"]["revision"], 1);
+        assert_eq!(body["edit"]["op"], "merge");
+        assert_eq!(body["edit"]["segments"], serde_json::json!([20, 30]));
+
+        let (status, _) = call("POST", format!("{base}/segment-map/merge"), merge(0)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = call(
+            "POST",
+            format!("{base}/segment-map/merge"),
+            Some(serde_json::json!({"expectedRevision": 1, "a": 20, "b": 20})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // The tile route accepts the map revision as its cache identity.
+        let (status, body) = call(
+            "GET",
+            format!("{base}/tiles/xy/0/0/0/0?outline=true&segmentMapRevision=1"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert!(body.starts_with(b"\x89PNG"));
+
+        let (status, _) = call(
+            "POST",
+            format!("{base}/segment-map/undo"),
+            Some(serde_json::json!({"expectedRevision": 0})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, body) = call(
+            "POST",
+            format!("{base}/segment-map/undo"),
+            Some(serde_json::json!({"expectedRevision": 1})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body = json(&body);
+        assert_eq!(
+            (
+                body["status"]["revision"].as_u64(),
+                body["edit"]["undoes"].as_u64()
+            ),
+            (Some(2), Some(1))
+        );
+        assert_eq!(body["status"]["canUndo"], false);
     }
 
     #[tokio::test]

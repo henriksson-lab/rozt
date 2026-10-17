@@ -24,6 +24,8 @@ remain internal implementation identifiers.
 - Editable point, rectangle, ellipse, polygon, freehand, and line annotations in every orthogonal
   plane, with read-only cross-sections in the other planes
 - Exact integer label overlays with hashed or NGFF colors, outlines, isolation, and ID inspection
+- Proofreading of fragment labels through an editable fragment -> segment map (`ngff-label-map`):
+  segment-level colors, outlines and inspection, two-click merge, undo, and revision-checked edits
 - Spatially indexed object and measurement overlays with dense-view protection, column coloring,
   numeric filters, and row inspection
 - First-class segmentation results with exact label/object identity pairing

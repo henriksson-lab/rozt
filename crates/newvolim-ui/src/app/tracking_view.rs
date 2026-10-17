@@ -292,6 +292,7 @@ impl Session {
                     id,
                     name: None,
                     acronym: None,
+                    fragment: None,
                 });
             }
         });
