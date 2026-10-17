@@ -6,7 +6,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    io::Read,
+    io::{BufReader, Read},
     net::SocketAddr,
     path::{Component, Path, PathBuf},
     sync::{
@@ -90,8 +90,8 @@ use newvolim_protocol::{
     SamPropagationRequest, SamPropagationStatus, SamRleMask, SamWorkArea, SamWorkAreaCreate,
     SamWorkAreaImageRecipe, SamWorkAreaPublishedResult, SamWorkAreaUpdate,
     SegmentationDimensionality, SegmentationModelRevision, SegmentationPromptCapability,
-    SegmentationTaskKind, TrainSamDecoderJobPayload, MAX_SAM_MASK_PATCH_BYTES,
-    SAM_MASK_PATCH_CONTENT_TYPE, SAM_PREVIEW_BINARY_CONTENT_TYPE,
+    SegmentationTaskKind, SelectedLabel3dRequest, TrainSamDecoderJobPayload,
+    MAX_SAM_MASK_PATCH_BYTES, SAM_MASK_PATCH_CONTENT_TYPE, SAM_PREVIEW_BINARY_CONTENT_TYPE,
 };
 use newvolim_render::{ColorEncoding, ColorFormat, DepthAttachment, PhysicalExtent, RenderTarget};
 use newvolim_residency::points::MarkerSet;
@@ -349,8 +349,12 @@ enum GuestCommand {
     Disable,
 }
 
-fn sam2_revision(path: &Path, variant: Sam2Variant) -> Result<SegmentationModelRevision, String> {
-    let revision_id = checkpoint_revision_id(path, "SAM2")?;
+fn sam2_revision(
+    path: &Path,
+    variant: Sam2Variant,
+    digests: &mut CheckpointDigestCache,
+) -> Result<SegmentationModelRevision, String> {
+    let revision_id = digests.revision_id(path, "SAM2")?;
     let (suffix, display_name, family) = match variant {
         Sam2Variant::HieraTiny => ("tiny", "SAM 2.1 Hiera Tiny", "sam2.1-hiera"),
         Sam2Variant::HieraSmall => ("small", "SAM 2.1 Hiera Small", "sam2.1-hiera-small"),
@@ -394,8 +398,11 @@ fn sam2_revision(path: &Path, variant: Sam2Variant) -> Result<SegmentationModelR
     })
 }
 
-fn sam1_vit_b_revision(path: &Path) -> Result<SegmentationModelRevision, String> {
-    let revision_id = checkpoint_revision_id(path, "SAM1")?;
+fn sam1_vit_b_revision(
+    path: &Path,
+    digests: &mut CheckpointDigestCache,
+) -> Result<SegmentationModelRevision, String> {
+    let revision_id = digests.revision_id(path, "SAM1")?;
     let file_name = path
         .file_stem()
         .and_then(|name| name.to_str())
@@ -440,21 +447,93 @@ fn sam1_vit_b_revision(path: &Path) -> Result<SegmentationModelRevision, String>
     })
 }
 
-fn checkpoint_revision_id(path: &Path, kind: &str) -> Result<String, String> {
-    let mut file = std::fs::File::open(path)
-        .map_err(|error| format!("open {kind} checkpoint {}: {error}", path.display()))?;
-    let mut digest = Sha256::new();
-    let mut buffer = vec![0_u8; 1024 * 1024];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|error| format!("hash {kind} checkpoint {}: {error}", path.display()))?;
-        if read == 0 {
-            break;
-        }
-        digest.update(&buffer[..read]);
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct CachedCheckpointDigest {
+    bytes: u64,
+    modified_ns: u128,
+    revision_id: String,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct CheckpointDigestCache {
+    #[serde(skip)]
+    file: Option<PathBuf>,
+    entries: HashMap<String, CachedCheckpointDigest>,
+}
+
+impl CheckpointDigestCache {
+    fn open(state_root: Option<&Path>) -> Self {
+        let file = state_root.map(|root| root.join("model-digests.json"));
+        let mut cache = file
+            .as_ref()
+            .and_then(|file| std::fs::read(file).ok())
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
+            .unwrap_or_default();
+        cache.file = file;
+        cache
     }
-    Ok(format!("sha256:{:x}", digest.finalize()))
+
+    fn revision_id(&mut self, path: &Path, kind: &str) -> Result<String, String> {
+        let canonical = std::fs::canonicalize(path)
+            .map_err(|error| format!("resolve {kind} checkpoint {}: {error}", path.display()))?;
+        let metadata = canonical
+            .metadata()
+            .map_err(|error| format!("stat {kind} checkpoint {}: {error}", path.display()))?;
+        let modified_ns = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |duration| duration.as_nanos());
+        let key = canonical.to_string_lossy().into_owned();
+        if let Some(cached) = self
+            .entries
+            .get(&key)
+            .filter(|cached| cached.bytes == metadata.len() && cached.modified_ns == modified_ns)
+        {
+            return Ok(cached.revision_id.clone());
+        }
+
+        let mut file = std::fs::File::open(&canonical)
+            .map_err(|error| format!("open {kind} checkpoint {}: {error}", path.display()))?;
+        let mut digest = Sha256::new();
+        let mut buffer = vec![0_u8; 1024 * 1024];
+        loop {
+            let read = file
+                .read(&mut buffer)
+                .map_err(|error| format!("hash {kind} checkpoint {}: {error}", path.display()))?;
+            if read == 0 {
+                break;
+            }
+            digest.update(&buffer[..read]);
+        }
+        let revision_id = format!("sha256:{:x}", digest.finalize());
+        self.entries.insert(
+            key,
+            CachedCheckpointDigest {
+                bytes: metadata.len(),
+                modified_ns,
+                revision_id: revision_id.clone(),
+            },
+        );
+        if let Some(cache_file) = &self.file {
+            if let Some(parent) = cache_file.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let temporary = cache_file.with_extension("json.tmp");
+            let saved = serde_json::to_vec_pretty(self)
+                .map_err(|error| error.to_string())
+                .and_then(|bytes| {
+                    std::fs::write(&temporary, bytes).map_err(|error| error.to_string())
+                })
+                .and_then(|()| {
+                    std::fs::rename(&temporary, cache_file).map_err(|error| error.to_string())
+                });
+            if let Err(error) = saved {
+                eprintln!("checkpoint digest cache {}: {error}", cache_file.display());
+            }
+        }
+        Ok(revision_id)
+    }
 }
 
 #[derive(Clone)]
@@ -737,6 +816,7 @@ struct FrameJob {
     annotations: AnnotationStore,
     features: FeatureStore,
     object_overlays: Vec<ObjectOverlayRequest>,
+    selected_label_overlays: Vec<SelectedLabel3dRequest>,
     movie_scene: Option<newvolim_protocol::SceneSnapshot>,
     root: PathBuf,
     /// Where the overlays' tables live: `root`, or an overlay dataset's own root.
@@ -916,6 +996,8 @@ struct FrameRequest {
     slice_zooms: Option<[f64; 3]>,
     #[serde(default)]
     object_overlays: Vec<ObjectOverlayRequest>,
+    #[serde(default)]
+    selected_label_overlays: Vec<SelectedLabel3dRequest>,
     #[serde(default)]
     movie_scene: Option<newvolim_protocol::SceneSnapshot>,
 }
@@ -1121,11 +1203,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &listing_roots,
     );
     let maximum_memory = args.job_max_memory_per_node;
+    let state_root = args.state_dir.clone().or_else(default_state_dir);
+    let mut checkpoint_digests = CheckpointDigestCache::open(state_root.as_deref());
     let sam_checkpoint = args.sam_checkpoint.clone();
     let mut models = Vec::new();
     if let Some(checkpoint) = sam_checkpoint.as_ref() {
         models.push((
-            sam2_revision(checkpoint, Sam2Variant::HieraTiny)?,
+            sam2_revision(checkpoint, Sam2Variant::HieraTiny, &mut checkpoint_digests)?,
             checkpoint.clone(),
             BaseModelRuntime::Sam2(Sam2Variant::HieraTiny),
         ));
@@ -1137,7 +1221,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ] {
         if let Some(checkpoint) = checkpoint {
             models.push((
-                sam2_revision(checkpoint, variant)?,
+                sam2_revision(checkpoint, variant, &mut checkpoint_digests)?,
                 checkpoint.clone(),
                 BaseModelRuntime::Sam2(variant),
             ));
@@ -1145,7 +1229,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(checkpoint) = args.sam1_checkpoint.as_ref() {
         models.push((
-            sam1_vit_b_revision(checkpoint)?,
+            sam1_vit_b_revision(checkpoint, &mut checkpoint_digests)?,
             checkpoint.clone(),
             BaseModelRuntime::Sam1VitB,
         ));
@@ -1234,7 +1318,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut output_publications = jobs.subscribe_publications();
     let pixel_cache_capacity = (maximum_memory / 4).min(512 * 1024 * 1024);
     let pixels = DatasetPixels::new(maximum_memory, pixel_cache_capacity);
-    let state_root = args.state_dir.or_else(default_state_dir);
     let sam_masks = match &state_root {
         Some(root) => SamMaskStore::open(root.join("sam-work-areas"))?,
         None => SamMaskStore::default(),
@@ -1271,6 +1354,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .on_dataset_changed(Arc::new(move |dataset: &str, root: &Path| {
             evicting_sessions.evict_dataset(dataset, root);
         }));
+    let app = app_router(state.clone(), args.cors_origin, args.page_dir);
+    // Open the socket before scheduling the expensive recursive metadata scan. This makes the
+    // page and health endpoints reachable while the initial registry is populated in the
+    // background, even when the configured root is a high-latency network filesystem.
+    let listener = tokio::net::TcpListener::bind(args.bind).await?;
     let registry_state = state.clone();
     tokio::spawn(async move {
         let _ = rescan_datasets(State(registry_state.clone())).await;
@@ -1283,8 +1371,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
-    let app = app_router(state, args.cors_origin, args.page_dir);
-    let listener = tokio::net::TcpListener::bind(args.bind).await?;
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -2646,6 +2732,9 @@ async fn apply_layer_visibility(
 struct ObjectMarkersQuery {
     /// JSON array of `ObjectOverlayRequest`.
     overlays: String,
+    /// JSON array of selected label masks to surface in 3D.
+    #[serde(default)]
+    labels: Option<String>,
     #[serde(default)]
     budget: Option<usize>,
     /// Client cache generation; not interpreted.
@@ -2672,6 +2761,18 @@ async fn dataset_object_markers(
                 format!("invalid object overlays: {error}"),
             )
         })?;
+    let labels: Vec<SelectedLabel3dRequest> = query
+        .labels
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|error| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("invalid selected label overlays: {error}"),
+            )
+        })?
+        .unwrap_or_default();
     let budget = query
         .budget
         .unwrap_or(newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET)
@@ -2691,7 +2792,13 @@ async fn dataset_object_markers(
             .next()
             .ok_or("object markers need level-zero spacing")?;
         features
-            .object_markers(&feature_root, &requests, spacing.map(f64::from), budget)
+            .scene_markers(
+                &feature_root,
+                &requests,
+                &labels,
+                spacing.map(f64::from),
+                budget,
+            )
             .map(|set| set.encode())
     })
     .await
@@ -7617,7 +7724,8 @@ fn declares_ome_container(directory: &Path) -> Result<bool, Box<dyn std::error::
         if !path.is_file() {
             continue;
         }
-        let metadata: serde_json::Value = serde_json::from_reader(std::fs::File::open(path)?)?;
+        let metadata: serde_json::Value =
+            serde_json::from_reader(BufReader::new(std::fs::File::open(path)?))?;
         let attributes = if nested {
             metadata.get("attributes").unwrap_or(&metadata)
         } else {
@@ -7636,7 +7744,8 @@ fn declares_multiscales(directory: &Path) -> Result<bool, Box<dyn std::error::Er
         if !path.is_file() {
             continue;
         }
-        let metadata: serde_json::Value = serde_json::from_reader(std::fs::File::open(path)?)?;
+        let metadata: serde_json::Value =
+            serde_json::from_reader(BufReader::new(std::fs::File::open(path)?))?;
         let attributes = if nested {
             metadata.get("attributes").unwrap_or(&metadata)
         } else {
@@ -7663,7 +7772,8 @@ fn is_zarr_array(directory: &Path) -> Result<bool, Box<dyn std::error::Error>> {
     if !metadata.is_file() {
         return Ok(false);
     }
-    let metadata: serde_json::Value = serde_json::from_reader(std::fs::File::open(metadata)?)?;
+    let metadata: serde_json::Value =
+        serde_json::from_reader(BufReader::new(std::fs::File::open(metadata)?))?;
     Ok(metadata.get("node_type").and_then(|value| value.as_str()) == Some("array"))
 }
 
@@ -8033,6 +8143,7 @@ async fn enqueue_render(
             annotations: state.annotations.clone(),
             features: state.features.clone(),
             object_overlays: request.object_overlays,
+            selected_label_overlays: request.selected_label_overlays,
             movie_scene: request.movie_scene,
             root,
             feature_root,
@@ -8373,8 +8484,9 @@ fn session_object_markers(
     features: &FeatureStore,
     root: &Path,
     overlays: &[ObjectOverlayRequest],
+    selected_labels: &[SelectedLabel3dRequest],
 ) -> Result<Arc<MarkerSet>, String> {
-    if overlays.is_empty() {
+    if overlays.is_empty() && selected_labels.is_empty() {
         return Ok(Arc::new(MarkerSet::default()));
     }
     let spacing = session
@@ -8383,9 +8495,10 @@ fn session_object_markers(
         .into_iter()
         .next()
         .ok_or("object markers need level-zero spacing")?;
-    features.object_markers(
+    features.scene_markers(
         root,
         overlays,
+        selected_labels,
         spacing.map(f64::from),
         newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET,
     )
@@ -8434,6 +8547,7 @@ fn start_render(job: FrameJob, completed_tx: &mpsc::UnboundedSender<RenderComple
                                 &job.features,
                                 &job.feature_root,
                                 overlays,
+                                &job.selected_label_overlays,
                             )
                         })
                 } else {
@@ -8697,6 +8811,7 @@ mod tests {
             annotations: AnnotationStore::default(),
             features: FeatureStore::default(),
             object_overlays: Vec::new(),
+            selected_label_overlays: Vec::new(),
             movie_scene: None,
             root: PathBuf::from("/tmp/test.ome.zarr"),
             feature_root: PathBuf::from("/tmp/test.ome.zarr"),
@@ -9593,6 +9708,7 @@ mod tests {
             slice_axis: 2,
             slice_zooms: None,
             object_overlays: Vec::new(),
+            selected_label_overlays: Vec::new(),
             movie_scene: None,
         };
         assert_eq!(
@@ -10968,6 +11084,7 @@ mod tests {
                 slice_axis: 2,
                 slice_zooms: None,
                 object_overlays: Vec::new(),
+                selected_label_overlays: Vec::new(),
                 movie_scene: None,
             },
         )
@@ -11007,6 +11124,7 @@ mod tests {
                 slice_axis: 2,
                 slice_zooms: None,
                 object_overlays: Vec::new(),
+                selected_label_overlays: Vec::new(),
                 movie_scene: None,
             },
         )

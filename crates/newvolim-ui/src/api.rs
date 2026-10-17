@@ -27,8 +27,8 @@ pub use newvolim_protocol::{
     SamPropagationDirection, SamPropagationRequest, SamPropagationState, SamPropagationStatus,
     SamRleMask, SamWholeImageJobPayload, SamWorkArea, SamWorkAreaChannel, SamWorkAreaCreate,
     SamWorkAreaImageRecipe, SamWorkAreaUpdate, ScalarKeyframe, SceneSnapshot,
-    SegmentationModelRevision, SegmentationPromptCapability, StardistJobPayload,
-    TrainSamDecoderJobPayload, U32Keyframe, Vec3Keyframe, MOVIE_SCHEMA_VERSION,
+    SegmentationModelRevision, SegmentationPromptCapability, SelectedLabel3dRequest,
+    StardistJobPayload, TrainSamDecoderJobPayload, U32Keyframe, Vec3Keyframe, MOVIE_SCHEMA_VERSION,
     SAM_MASK_PATCH_CONTENT_TYPE, SAM_MASK_TILE_SIDE,
 };
 use newvolim_protocol::{LabelTileQuery, ObjectsQuery};
@@ -337,13 +337,15 @@ pub fn object_markers_url(
     origin: &str,
     dataset: &str,
     overlays: &[ObjectOverlayRequest],
+    labels: &[SelectedLabel3dRequest],
     budget: usize,
     generation: u64,
 ) -> String {
     format!(
-        "{origin}/v1/datasets/{}/objects-3d?budget={budget}&v={generation}&overlays={}",
+        "{origin}/v1/datasets/{}/objects-3d?budget={budget}&v={generation}&overlays={}&labels={}",
         encode_path(dataset),
-        encode_path(&serde_json::to_string(overlays).unwrap_or_default())
+        encode_path(&serde_json::to_string(overlays).unwrap_or_default()),
+        encode_path(&serde_json::to_string(labels).unwrap_or_default())
     )
 }
 
@@ -1080,6 +1082,9 @@ pub struct LabelInspection {
     /// The stored fragment id, when a segment map translated it.
     #[serde(default)]
     pub fragment: Option<u64>,
+    /// Revision of the fragment-to-segment map that produced `id`.
+    #[serde(default)]
+    pub segment_map_revision: Option<u64>,
 }
 
 /// `GET .../labels/{label}/segment-map`.
@@ -1412,6 +1417,8 @@ pub struct FrameRequest {
     pub slice_zooms: Option<[f64; 3]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub object_overlays: Vec<ObjectOverlayRequest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_label_overlays: Vec<SelectedLabel3dRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub movie_scene: Option<SceneSnapshot>,
 }
@@ -2020,6 +2027,7 @@ mod tests {
             slice_axis: 2,
             slice_zooms: None,
             object_overlays: Vec::new(),
+            selected_label_overlays: Vec::new(),
             movie_scene: None,
         })
         .unwrap();
@@ -2044,6 +2052,7 @@ mod tests {
             slice_axis: 2,
             slice_zooms: Some([1.0, 2.0, 3.0]),
             object_overlays: Vec::new(),
+            selected_label_overlays: Vec::new(),
             movie_scene: None,
         })
         .unwrap();
@@ -2077,6 +2086,7 @@ mod tests {
             slice_axis: 2,
             slice_zooms: None,
             object_overlays: Vec::new(),
+            selected_label_overlays: Vec::new(),
             movie_scene: None,
         };
         assert_eq!(
@@ -2236,7 +2246,7 @@ mod tests {
             layer_visibility_url("http://h", "demo", 3),
             "http://h/v1/datasets/demo/layers/3/visibility"
         );
-        assert!(object_markers_url("http://h", "demo", &[], 1000, 2)
+        assert!(object_markers_url("http://h", "demo", &[], &[], 1000, 2)
             .starts_with("http://h/v1/datasets/demo/objects-3d?budget=1000&v=2&overlays="));
         assert_eq!(frames_socket_url("http://h:1"), "ws://h:1/v1/frames");
         assert_eq!(frames_socket_url("https://h"), "wss://h/v1/frames");

@@ -293,6 +293,7 @@ impl Session {
                     name: None,
                     acronym: None,
                     fragment: None,
+                    segment_map_revision: None,
                 });
             }
         });

@@ -4,7 +4,7 @@
 //! an id above 2^24 is never rounded on its way to picking, outlining, or an atlas lookup.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
@@ -14,7 +14,7 @@ use std::{
 
 use fs2::FileExt;
 use newvolim_io::{read_array_info, read_array_region, read_dataset_metadata};
-use newvolim_protocol::{ObjectOverlayRequest, OrthogonalPlane};
+use newvolim_protocol::{ObjectOverlayRequest, OrthogonalPlane, SelectedLabel3dRequest};
 use newvolim_residency::points::{MarkerLayerStats, MarkerPoint, MarkerSegment, MarkerSet};
 use ngff_object_table::{DType as NativeDType, TableReader as NativeTableReader};
 use serde::{Deserialize, Serialize};
@@ -707,6 +707,22 @@ impl FeatureStore {
         spacing_xyz: [f64; 3],
         budget: usize,
     ) -> Result<Arc<MarkerSet>, String> {
+        self.scene_markers(root, requests, &[], spacing_xyz, budget)
+    }
+
+    /// The requested object markers and sampled surfaces of selected label masks.
+    ///
+    /// Label surfaces reserve at most 50,000 points apiece and are extracted from the finest
+    /// pyramid level whose full volume is bounded. This keeps camera moves cheap: extraction is
+    /// cached independently of the camera and the browser/server render the same marker packet.
+    pub fn scene_markers(
+        &self,
+        root: &Path,
+        requests: &[ObjectOverlayRequest],
+        selected_labels: &[SelectedLabel3dRequest],
+        spacing_xyz: [f64; 3],
+        budget: usize,
+    ) -> Result<Arc<MarkerSet>, String> {
         let data = self.dataset(root)?;
         // Everything the set depends on: the discovered tables (a rediscovery replaces the
         // Arc), each table's review revision, the requests, spacing and budget.
@@ -714,7 +730,8 @@ impl FeatureStore {
             "{:p}|{budget}|{:?}|{}",
             Arc::as_ptr(&data),
             spacing_xyz.map(f64::to_bits),
-            serde_json::to_string(requests).map_err(|error| error.to_string())?
+            serde_json::to_string(&(requests, selected_labels))
+                .map_err(|error| error.to_string())?
         );
         for request in requests {
             let table = Self::table(&data, &request.name)?;
@@ -730,13 +747,248 @@ impl FeatureStore {
                 return Ok(set.clone());
             }
         }
-        let set =
-            Arc::new(self.build_object_markers(root, &data, requests, spacing_xyz, budget)?);
+        let mut set = MarkerSet::default();
+        let label_budget = budget.min(selected_labels.len().saturating_mul(50_000));
+        for request in selected_labels {
+            if set.points.len() >= label_budget {
+                break;
+            }
+            self.push_selected_label_surface(
+                root,
+                &data,
+                request,
+                spacing_xyz,
+                (label_budget - set.points.len()).min(50_000),
+                &mut set,
+            )?;
+        }
+        let mut objects = self.build_object_markers(
+            root,
+            &data,
+            requests,
+            spacing_xyz,
+            budget.saturating_sub(set.points.len()),
+        )?;
+        set.layers.append(&mut objects.layers);
+        set.points.append(&mut objects.points);
+        set.segments.append(&mut objects.segments);
+        let set = Arc::new(set);
         self.markers
             .lock()
             .map_err(|_| "marker cache lock was poisoned")?
             .insert(root.to_owned(), (key, set.clone()));
         Ok(set)
+    }
+
+    fn push_selected_label_surface(
+        &self,
+        root: &Path,
+        data: &DatasetFeatures,
+        request: &SelectedLabel3dRequest,
+        spacing_xyz: [f64; 3],
+        budget: usize,
+        set: &mut MarkerSet,
+    ) -> Result<(), String> {
+        const MAX_SCAN_VOXELS: u64 = 16 * 1024 * 1024;
+        if request.id == 0 || budget == 0 {
+            return Ok(());
+        }
+        Self::validate_feature_name(&request.name)?;
+        let label = data
+            .labels
+            .iter()
+            .find(|label| label.name == request.name)
+            .ok_or_else(|| format!("unknown label layer {}", request.name))?;
+        let level = label
+            .levels
+            .iter()
+            .position(|shape| {
+                shape
+                    .iter()
+                    .try_fold(1_u64, |total, extent| total.checked_mul(u64::from(*extent)))
+                    .is_some_and(|total| total <= MAX_SCAN_VOXELS)
+            })
+            .unwrap_or_else(|| label.levels.len().saturating_sub(1));
+        let shape = label.levels[level];
+        let fragments = self
+            .with_segment_map(root, label, |loaded| loaded.map().fragments_of(request.id))?
+            .unwrap_or_else(|| vec![request.id]);
+        let wanted = fragments.into_iter().collect::<HashSet<_>>();
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let plane_len = (shape[0] as usize)
+            .checked_mul(shape[1] as usize)
+            .ok_or("selected label plane is too large")?;
+        let volume_len = plane_len
+            .checked_mul(shape[2] as usize)
+            .ok_or("selected label volume is too large")?;
+        let mut selected = vec![false; volume_len];
+        let target_len = set.points.len().saturating_add(budget);
+        for z in 0..shape[2] {
+            let (ids, width, height) =
+                read_label_region(label, level, 0, 0, shape[0], shape[1], z, request.t)?;
+            if width != shape[0] || height != shape[1] || ids.len() != plane_len {
+                return Err("selected label plane has an unexpected shape".into());
+            }
+            let start = z as usize * plane_len;
+            for (offset, id) in ids.into_iter().enumerate() {
+                selected[start + offset] = wanted.contains(&id);
+            }
+        }
+        let inside = |x: i64, y: i64, z: i64| {
+            if x < 0
+                || y < 0
+                || z < 0
+                || x >= i64::from(shape[0])
+                || y >= i64::from(shape[1])
+                || z >= i64::from(shape[2])
+            {
+                return false;
+            }
+            selected[z as usize * plane_len + y as usize * shape[0] as usize + x as usize]
+        };
+        let in_bounds = |x: i64, y: i64, z: i64| {
+            x >= 0
+                && y >= 0
+                && z >= 0
+                && x < i64::from(shape[0])
+                && y < i64::from(shape[1])
+                && z < i64::from(shape[2])
+        };
+        let is_surface = |index: usize, x: u32, y: u32, z: u32| {
+            let (x, y, z) = (i64::from(x), i64::from(y), i64::from(z));
+            selected[index]
+                && [
+                    (x - 1, y, z),
+                    (x + 1, y, z),
+                    (x, y - 1, z),
+                    (x, y + 1, z),
+                    (x, y, z - 1),
+                    (x, y, z + 1),
+                ]
+                .into_iter()
+                .any(|(nx, ny, nz)| {
+                    if in_bounds(nx, ny, nz) {
+                        !inside(nx, ny, nz)
+                    } else {
+                        !request.exclude_volume_boundary
+                    }
+                })
+        };
+        let included = |index: usize, x: u32, y: u32, z: u32| {
+            selected[index] && (!request.surface_only || is_surface(index, x, y, z))
+        };
+        let mut included_count = 0usize;
+        for z in 0..shape[2] {
+            for y in 0..shape[1] {
+                for x in 0..shape[0] {
+                    let index =
+                        z as usize * plane_len + y as usize * shape[0] as usize + x as usize;
+                    included_count += usize::from(included(index, x, y, z));
+                }
+            }
+        }
+        let threshold = decimation_threshold(included_count, budget);
+        let scale_xyz = [
+            label.levels[0][0] as f64 / shape[0].max(1) as f64,
+            label.levels[0][1] as f64 / shape[1].max(1) as f64,
+            label.levels[0][2] as f64 / shape[2].max(1) as f64,
+        ];
+        let radius_world = scale_xyz
+            .into_iter()
+            .zip(spacing_xyz)
+            .map(|(scale, spacing)| scale * spacing)
+            .fold(0.0_f64, f64::max)
+            * 0.55;
+        for z in 0..shape[2] {
+            for y in 0..shape[1] {
+                for x in 0..shape[0] {
+                    let index =
+                        z as usize * plane_len + y as usize * shape[0] as usize + x as usize;
+                    if !included(index, x, y, z)
+                        || threshold.is_some_and(|limit| splitmix64(index as u64) >= limit)
+                    {
+                        continue;
+                    }
+                    let shade = if request.shaded {
+                        let (x, y, z) = (i64::from(x), i64::from(y), i64::from(z));
+                        // A 3D Sobel gradient averages over each tangent plane. Compared with
+                        // six immediate neighbours this gives stable lighting across stair-step
+                        // boundaries. Dividing by the physical voxel pitch keeps anisotropic
+                        // label pyramids from tilting the normals.
+                        let weights = [1.0_f64, 2.0, 1.0];
+                        let mut normal = [0.0_f64; 3];
+                        for oz in -1_i64..=1 {
+                            for oy in -1_i64..=1 {
+                                let weight =
+                                    weights[(oz + 1) as usize] * weights[(oy + 1) as usize];
+                                normal[0] += weight
+                                    * (f64::from(inside(x - 1, y + oy, z + oz) as u8)
+                                        - f64::from(inside(x + 1, y + oy, z + oz) as u8));
+                            }
+                        }
+                        for oz in -1_i64..=1 {
+                            for ox in -1_i64..=1 {
+                                let weight =
+                                    weights[(oz + 1) as usize] * weights[(ox + 1) as usize];
+                                normal[1] += weight
+                                    * (f64::from(inside(x + ox, y - 1, z + oz) as u8)
+                                        - f64::from(inside(x + ox, y + 1, z + oz) as u8));
+                            }
+                        }
+                        for oy in -1_i64..=1 {
+                            for ox in -1_i64..=1 {
+                                let weight =
+                                    weights[(oy + 1) as usize] * weights[(ox + 1) as usize];
+                                normal[2] += weight
+                                    * (f64::from(inside(x + ox, y + oy, z - 1) as u8)
+                                        - f64::from(inside(x + ox, y + oy, z + 1) as u8));
+                            }
+                        }
+                        for axis in 0..3 {
+                            normal[axis] /= (scale_xyz[axis] * spacing_xyz[axis])
+                                .abs()
+                                .max(f64::EPSILON);
+                        }
+                        let length = normal.iter().map(|value| value * value).sum::<f64>().sqrt();
+                        if length > 0.0 {
+                            // Fixed world-space key light: rotating the camera preserves the
+                            // lighting field and makes the object's changing shape easier to read.
+                            let light = [-0.577_350_269, -0.577_350_269, 0.577_350_269];
+                            let diffuse = normal
+                                .into_iter()
+                                .zip(light)
+                                .map(|(normal, light)| normal / length * light)
+                                .sum::<f64>()
+                                .max(0.0);
+                            0.28 + 0.72 * diffuse
+                        } else {
+                            0.65
+                        }
+                    } else {
+                        1.0
+                    };
+                    let color = request
+                        .color
+                        .map(|channel| (f64::from(channel) * shade).round() as u8);
+                    set.points.push(MarkerPoint {
+                        position_zyx: [
+                            ((z as f64 + 0.5) * scale_xyz[2] * spacing_xyz[2]) as f32,
+                            ((y as f64 + 0.5) * scale_xyz[1] * spacing_xyz[1]) as f32,
+                            ((x as f64 + 0.5) * scale_xyz[0] * spacing_xyz[0]) as f32,
+                        ],
+                        radius_world: radius_world as f32,
+                        radius_pixels: 1.25,
+                        rgba: [color[0], color[1], color[2], 255],
+                    });
+                    if set.points.len() >= target_len {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn build_object_markers(
@@ -756,7 +1008,7 @@ impl FeatureStore {
                 .map(serde_json::from_str::<GateDefinition>)
                 .transpose()
                 .map_err(|error| format!("invalid object overlay gate: {error}"))?;
-            let rows = self.matching_rows(
+            let mut rows = self.matching_rows(
                 root,
                 table,
                 request.bounds,
@@ -764,6 +1016,12 @@ impl FeatureStore {
                 gate.as_ref(),
                 request.t,
             )?;
+            if let Some(selected_id) = request.selected_id {
+                match table.rows_by_id.get(&selected_id).copied() {
+                    Some(selected_row) => rows.retain(|row| *row == selected_row),
+                    None => rows.clear(),
+                }
+            }
             selections.push((table, rows));
         }
         let total: usize = selections.iter().map(|(_, rows)| rows.len()).sum();
@@ -2512,9 +2770,12 @@ impl FeatureStore {
                     || at(hx as isize + 1, hy as isize) != id
                     || at(hx as isize, hy as isize - 1) != id
                     || at(hx as isize, hy as isize + 1) != id;
+                let fragment_id = fragment_ids
+                    .as_ref()
+                    .map(|stored| stored[hy * halo_w as usize + hx]);
                 let fragment_edge = !boundary
                     && fragment_ids.as_ref().is_some_and(|stored| {
-                        let own = stored[hy * halo_w as usize + hx];
+                        let own = fragment_id.unwrap_or(id);
                         let at = |xx: isize, yy: isize| -> u64 {
                             if xx < 0 || yy < 0 || xx >= halo_w as isize {
                                 own
@@ -2525,10 +2786,12 @@ impl FeatureStore {
                                     .unwrap_or(own)
                             }
                         };
-                        // Only one side draws an edge between two fragments: the higher id.
+                        // Both sides draw the internal seam, making it two pixels thick at this
+                        // pyramid level. The black/white pattern below remains visible on any
+                        // segment colour.
                         [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().any(|&(dx, dy)| {
                             let other = at(hx as isize + dx, hy as isize + dy);
-                            other != own && other < own
+                            other != own
                         })
                     });
                 if outline && !boundary && !fragment_edge {
@@ -2552,10 +2815,23 @@ impl FeatureStore {
                         .copied()
                         .unwrap_or_else(|| hashed_color(id))
                 };
-                // A fragment boundary inside a segment: the segment colour lifted towards white.
+                // Fragment mode preserves the segment hue while making its constituent fragments
+                // unambiguous. Interior fills get a stable light/dark tint; internal seams use an
+                // alternating neutral pattern so they contrast with every possible label colour.
                 let color = if fragment_edge {
-                    let lift = |c: u8| ((c as u16 + 2 * 255) / 3) as u8;
-                    [lift(color[0]), lift(color[1]), lift(color[2]), color[3]]
+                    if (x + y) % 4 < 2 {
+                        [255, 255, 255, color[3]]
+                    } else {
+                        [12, 12, 12, color[3]]
+                    }
+                } else if let Some(fragment) = fragment_id {
+                    let variant = fragment.wrapping_mul(0x9e37_79b9_7f4a_7c15) % 3;
+                    let tint = |channel: u8| match variant {
+                        0 => (u16::from(channel) * 3 / 4) as u8,
+                        2 => ((u16::from(channel) * 3 + 255) / 4) as u8,
+                        _ => channel,
+                    };
+                    [tint(color[0]), tint(color[1]), tint(color[2]), color[3]]
                 } else {
                     color
                 };
@@ -6425,6 +6701,7 @@ mod tests {
             opacity: 1.0,
             bounds: [-1.0, 1e9, -1.0, 1e9, -1.0, 1e9],
             toggled_only: false,
+            selected_id: None,
             gate: None,
             color_by: None,
             color_range: None,
@@ -6497,6 +6774,77 @@ mod tests {
             );
             assert!(point.radius_pixels <= 1.0);
         }
+    }
+
+    #[test]
+    fn object_markers_can_isolate_one_typed_identity_before_decimation() {
+        let root = marker_fixture(3_000);
+        let store = FeatureStore::default();
+        let mut request = overlay("cells");
+        // marker_fixture assigns row 123 the stable identity 123 * 3 + 11.
+        request.selected_id = Some(380);
+        let selected = store
+            .object_markers(root.path(), &[request], [1.0; 3], 1)
+            .unwrap();
+        assert_eq!(selected.layers[0].total, 1);
+        assert_eq!(selected.points.len(), 1);
+        assert_eq!(selected.points[0].position_zyx, [0.25, 3.0, 3.0]);
+    }
+
+    #[test]
+    fn selected_label_surface_uses_the_segment_map_and_physical_coordinates() {
+        let root = segment_map_fixture(true);
+        let store = FeatureStore::default();
+        let selected = store
+            .scene_markers(
+                root.path(),
+                &[],
+                &[SelectedLabel3dRequest {
+                    name: "frag".into(),
+                    id: 10,
+                    color: [0, 229, 255],
+                    shaded: false,
+                    surface_only: true,
+                    exclude_volume_boundary: false,
+                    t: 0,
+                    segment_map_revision: Some(0),
+                }],
+                [2.0, 3.0, 5.0],
+                50_000,
+            )
+            .unwrap();
+        // Segment 10 is the union of fragments 1 and 2: the top three complete rows.
+        assert_eq!(selected.points.len(), 18);
+        assert!(selected
+            .points
+            .iter()
+            .all(|point| point.rgba == [0, 229, 255, 255]));
+        assert_eq!(selected.points[0].position_zyx, [2.5, 1.5, 1.0]);
+        assert_eq!(selected.points[17].position_zyx, [2.5, 7.5, 11.0]);
+
+        let shaded = store
+            .scene_markers(
+                root.path(),
+                &[],
+                &[SelectedLabel3dRequest {
+                    name: "frag".into(),
+                    id: 10,
+                    color: [0, 229, 255],
+                    shaded: true,
+                    surface_only: true,
+                    exclude_volume_boundary: false,
+                    t: 0,
+                    segment_map_revision: Some(0),
+                }],
+                [2.0, 3.0, 5.0],
+                50_000,
+            )
+            .unwrap();
+        assert_eq!(shaded.points.len(), selected.points.len());
+        assert!(shaded
+            .points
+            .iter()
+            .any(|point| point.rgba != [0, 229, 255, 255]));
     }
 
     #[test]

@@ -524,6 +524,13 @@ pub struct LabelUiState {
     /// Draw the boundary of the label currently beneath the pointer without outlining every ID.
     pub hover_outline: bool,
     pub isolate: bool,
+    /// Render the selected mask's sampled voxel surface in the 3D pane.
+    pub highlight_selected_3d: bool,
+    /// Colour the sampled surface using normals derived from the mask boundary.
+    pub shade_selected_3d: bool,
+    /// Hide intensity volume rendering while this selected surface is enabled.
+    pub selected_surface_only: bool,
+    pub selected_surface_excludes_volume_boundary: bool,
     pub selected: Option<LabelInspection>,
     pub review: Option<ReviewSummary>,
     pub toggled_only: bool,
@@ -564,6 +571,8 @@ pub struct ObjectUiState {
     /// Each point set is a deterministic sample of its plane's total when true.
     pub plane_decimated: PerPlane<bool>,
     pub selected: Option<serde_json::Value>,
+    /// Restrict all 3D object overlays to this layer's selected identity.
+    pub isolate_selected_3d: bool,
     pub review: Option<ReviewSummary>,
     pub display_mode: ObjectDisplayMode,
 }
@@ -573,6 +582,21 @@ pub enum ObjectDisplayMode {
     All,
     Toggled,
     Gated,
+}
+
+fn selected_object_id(layer: &ObjectUiState) -> Option<u64> {
+    let selected = layer.selected.as_ref()?;
+    let value = layer
+        .summary
+        .identity_column
+        .as_deref()
+        .and_then(|column| selected.get(column))
+        .or_else(|| selected.get("id"))
+        .or_else(|| selected.get("label_id"))?;
+    value
+        .as_u64()
+        .or_else(|| value.as_i64().and_then(|value| u64::try_from(value).ok()))
+        .or_else(|| value.as_str().and_then(|value| value.parse().ok()))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -4465,25 +4489,46 @@ impl Session {
                     self.lineage_overview.set(Vec::new());
                     self.trails
                         .set(PerPlane::from_fn(|_| PaneTrails::default()));
+                    // Feature discovery can be refreshed while the user is working (for example
+                    // when a job publishes output). Reconcile metadata by stable layer name;
+                    // replacing the vector used to erase visibility, selection and 3D highlight
+                    // a few seconds after the user changed them.
+                    let mut previous = self
+                        .label_layers
+                        .get_untracked()
+                        .into_iter()
+                        .map(|layer| (layer.summary.name.clone(), layer))
+                        .collect::<HashMap<_, _>>();
                     self.label_layers.set(
                         manifest
                             .labels
                             .into_iter()
-                            .map(|summary| LabelUiState {
-                                summary,
-                                expanded: false,
-                                // Labels can be much larger than the image tiles. List them at
-                                // open time, but load their pixels only after the user enables one.
-                                visible: false,
-                                opacity: 0.65,
-                                outline: false,
-                                hover_outline: false,
-                                isolate: false,
-                                selected: None,
-                                review: None,
-                                toggled_only: false,
-                                segment_map: None,
-                                merge_pick: None,
+                            .map(|summary| {
+                                if let Some(mut layer) = previous.remove(&summary.name) {
+                                    layer.summary = summary;
+                                    layer
+                                } else {
+                                    LabelUiState {
+                                        summary,
+                                        expanded: false,
+                                        // Labels can be much larger than the image tiles. List
+                                        // them initially, but load pixels only after enabling one.
+                                        visible: false,
+                                        opacity: 0.65,
+                                        outline: false,
+                                        hover_outline: false,
+                                        isolate: false,
+                                        highlight_selected_3d: true,
+                                        shade_selected_3d: true,
+                                        selected_surface_only: false,
+                                        selected_surface_excludes_volume_boundary: false,
+                                        selected: None,
+                                        review: None,
+                                        toggled_only: false,
+                                        segment_map: None,
+                                        merge_pick: None,
+                                    }
+                                }
                             })
                             .collect(),
                     );
@@ -4530,6 +4575,7 @@ impl Session {
                                     plane_too_dense: PerPlane::from_fn(|_| false),
                                     plane_decimated: PerPlane::from_fn(|_| false),
                                     selected: None,
+                                    isolate_selected_3d: false,
                                     review: None,
                                     display_mode: ObjectDisplayMode::All,
                                 }
@@ -5315,15 +5361,56 @@ impl Session {
         let url = object_item_url(&self.origin.get_untracked(), &dataset, &name, id);
         spawn_local(async move {
             match get_json::<serde_json::Value>(&url).await {
-                Ok(item) => self.object_layers.update(|layers| {
-                    if let Some(layer) = layers.iter_mut().find(|layer| layer.summary.name == name)
-                    {
-                        layer.selected = Some(item);
-                    }
-                }),
+                Ok(item) => self.store_selected_object(&name, item),
                 Err(message) => self.fail(format!("object inspection: {message}")),
             }
         });
+    }
+
+    /// Keep object selection in one place so every selection route updates the slice highlight
+    /// and, when requested, the isolated 3D overlay from the same typed identity.
+    fn store_selected_object(self, name: &str, item: serde_json::Value) {
+        let isolate = self
+            .object_layers
+            .get_untracked()
+            .iter()
+            .find(|layer| layer.summary.name == name)
+            .is_some_and(|layer| layer.isolate_selected_3d);
+        self.object_layers.update(|layers| {
+            for layer in layers {
+                if layer.summary.name == name {
+                    layer.selected = Some(item.clone());
+                } else {
+                    layer.selected = None;
+                    layer.isolate_selected_3d = false;
+                }
+            }
+        });
+        if let Some(id) = self
+            .object_layers
+            .get_untracked()
+            .iter()
+            .find(|layer| layer.summary.name == name)
+            .and_then(selected_object_id)
+        {
+            self.status.set(format!("Selected {name} · ID {id}"));
+            // A segmentation result can expose both a label image and its measurement table.
+            // Their declared identity contract means selecting either representation selects the
+            // same biological object; keep the mask editor and 3D mask highlight in sync.
+            if let Some(label) = self
+                .segmentations
+                .get_untracked()
+                .into_iter()
+                .find(|result| result.reviewable && result.objects.as_deref() == Some(name))
+                .and_then(|result| result.label)
+            {
+                self.select_proof_segment(label, id);
+            }
+        }
+        if isolate {
+            self.object_marker_cache.set_value(None);
+            self.request_volume();
+        }
     }
 
     fn load_plane_objects(self, plane: Plane, bounds: [f64; 6]) {
@@ -5457,6 +5544,10 @@ impl Session {
                             return;
                         }
                         self.select_track_from_label(&name, value.id);
+                        let selected_id = value.id;
+                        let is_active_proof_layer = self
+                            .proof_layer()
+                            .is_some_and(|layer| layer.summary.name == name);
                         let mut merge = None;
                         self.label_layers.update(|layers| {
                             if let Some(layer) = layers.iter_mut().find(|v| v.summary.name == name)
@@ -5480,7 +5571,20 @@ impl Session {
                         if let Some((a, b)) = merge {
                             self.merge_segments(name.clone(), a, b);
                         }
-                        self.feature_generation.update(|v| *v = v.wrapping_add(1));
+                        if is_active_proof_layer && merge.is_none() {
+                            // Ordinary label inspection and the Edit mask Select tool must feed
+                            // the same selection state. This also fetches the fragment count and
+                            // refreshes an enabled 3D highlight.
+                            self.select_proof_segment(name.clone(), selected_id);
+                        } else {
+                            self.feature_generation.update(|v| *v = v.wrapping_add(1));
+                            if self.label_layers.get_untracked().iter().any(|layer| {
+                                layer.summary.name == name && layer.highlight_selected_3d
+                            }) {
+                                self.object_marker_cache.set_value(None);
+                                self.request_volume();
+                            }
+                        }
                     }
                     Err(message) => self.fail(format!("label inspection: {message}")),
                 }
@@ -5511,12 +5615,7 @@ impl Session {
                 match get_json::<serde_json::Value>(&url).await {
                     Ok(value) => {
                         self.select_track_from_object(&name, &value);
-                        self.object_layers.update(|layers| {
-                            if let Some(layer) = layers.iter_mut().find(|v| v.summary.name == name)
-                            {
-                                layer.selected = Some(value)
-                            }
-                        })
+                        self.store_selected_object(&name, value);
                     }
                     Err(message) => self.fail(format!("object inspection: {message}")),
                 }
@@ -5670,14 +5769,7 @@ impl Session {
                             label_only: false,
                             proof: proof.clone(),
                         }));
-                        self.object_layers.update(|layers| {
-                            if let Some(layer) = layers
-                                .iter_mut()
-                                .find(|layer| layer.summary.name == objects)
-                            {
-                                layer.selected = Some(item);
-                            }
-                        });
+                        self.store_selected_object(&objects, item);
                     }
                     Err(message) => self.fail(format!("label object inspection: {message}")),
                 }
@@ -6722,6 +6814,7 @@ impl Session {
             slice_axis: plane.axes().2 as u32,
             slice_zooms: Some(zoom_values),
             object_overlays: Vec::new(),
+            selected_label_overlays: Vec::new(),
             movie_scene: self.frame_movie_scene(),
         };
         self.socket_send(serde_json::to_string(&request).expect("FrameRequest serializes"));
@@ -6798,6 +6891,7 @@ impl Session {
             slice_axis: 2,
             slice_zooms: None,
             object_overlays: self.object_overlay_requests(),
+            selected_label_overlays: self.selected_label_overlay_requests(),
             movie_scene: self.frame_movie_scene(),
         };
         self.socket_send(serde_json::to_string(&request).expect("FrameRequest serializes"));
@@ -6819,11 +6913,25 @@ impl Session {
         ];
         let pixel_ratio = window().device_pixel_ratio().max(0.5) as f32;
         let editor = self.gate_editor.get_untracked();
-        self.object_layers
-            .get_untracked()
+        let layers = self.object_layers.get_untracked();
+        let isolated = layers.iter().find_map(|layer| {
+            (layer.visible && layer.isolate_selected_3d)
+                .then(|| selected_object_id(layer).map(|id| (layer.summary.name.clone(), id)))
+                .flatten()
+        });
+        layers
             .into_iter()
             .filter(|layer| layer.visible)
+            .filter(|layer| {
+                isolated
+                    .as_ref()
+                    .is_none_or(|(name, _)| layer.summary.name == *name)
+            })
             .map(|layer| {
+                let selected_id = isolated
+                    .as_ref()
+                    .filter(|(name, _)| *name == layer.summary.name)
+                    .map(|(_, id)| *id);
                 let mut gate = GateDefinition::default();
                 for (index, range) in layer.filters.iter().enumerate() {
                     if let (Some([min, max]), Some(column)) =
@@ -6858,13 +6966,19 @@ impl Session {
                     size_by: layer.size_by,
                     radius_pixels: Some(layer.size as f32 * 0.5 * pixel_ratio),
                     toggled_only: layer.display_mode == ObjectDisplayMode::Toggled,
+                    selected_id,
                     gate: (!gate.all.is_empty())
                         .then(|| serde_json::to_string(&gate).expect("gate serializes")),
                     categorical: layer.categorical && layer.color_by.is_some(),
-                    trails: layer
-                        .summary
-                        .timepoints
-                        .and_then(|_| self.trail_overlay(&layer.summary.name, pixel_ratio)),
+                    trails: selected_id
+                        .is_none()
+                        .then(|| {
+                            layer
+                                .summary
+                                .timepoints
+                                .and_then(|_| self.trail_overlay(&layer.summary.name, pixel_ratio))
+                        })
+                        .flatten(),
                     color_by: layer.color_by,
                     color_range: layer.color_by.and_then(|column| {
                         layer
@@ -6874,6 +6988,31 @@ impl Session {
                             .and_then(|metadata| metadata.range)
                     }),
                 }
+            })
+            .collect()
+    }
+
+    fn selected_label_overlay_requests(self) -> Vec<SelectedLabel3dRequest> {
+        self.label_layers
+            .get_untracked()
+            .into_iter()
+            .filter(|layer| layer.highlight_selected_3d)
+            .filter_map(|layer| {
+                let selected = layer.selected.filter(|selected| selected.id != 0)?;
+                Some(SelectedLabel3dRequest {
+                    name: layer.summary.name,
+                    id: selected.id,
+                    // Bright cyan stays distinct from the default warm label and annotation
+                    // palette and is recognizable under the marker sphere shading.
+                    color: [0, 229, 255],
+                    shaded: layer.shade_selected_3d,
+                    surface_only: layer.selected_surface_only,
+                    exclude_volume_boundary: layer.selected_surface_excludes_volume_boundary,
+                    t: self.timepoint.get_untracked(),
+                    segment_map_revision: selected
+                        .segment_map_revision
+                        .or_else(|| layer.segment_map.as_ref().map(|status| status.revision)),
+                })
             })
             .collect()
     }
@@ -7081,14 +7220,16 @@ impl Session {
         depths: Vec<f32>,
     ) -> Result<String, String> {
         let overlays = self.object_overlay_requests();
+        let selected_labels = self.selected_label_overlay_requests();
         let mut status = String::new();
-        if overlays.is_empty() {
+        if overlays.is_empty() && selected_labels.is_empty() {
             self.object_marker_stats.set(None);
         } else {
             let url = object_markers_url(
                 origin,
                 dataset,
                 &overlays,
+                &selected_labels,
                 newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET,
                 self.feature_generation.get_untracked(),
             );
@@ -10498,7 +10639,7 @@ fn ObjectContextMenuView() -> impl IntoView {
                     let can_split=session.label_layers.get_untracked().iter().find(|l|l.summary.name==proof.layer).is_some_and(|l|l.summary.has_region_graph||l.segment_map.as_ref().is_some_and(|m|m.region_graph));
                     let (p1,p2,p3,p4,p5)=(proof.clone(),proof.clone(),proof.clone(),proof.clone(),proof.clone());
                     view!{
-                    <div class="context-title">{format!("Proofread · segment {}",proof.segment)}</div>
+                    <div class="context-title">{format!("Edit mask · segment {}",proof.segment)}</div>
                     <button on:click=move|_|{session.proofread.update(|s|s.layer=Some(p1.layer.clone()));session.select_proof_segment(p1.layer.clone(),p1.segment);session.object_context_menu.set(None)}>"Select segment"</button>
                     <button on:click=move|_|{session.proofread.update(|s|s.layer=Some(p2.layer.clone()));session.isolate_proof_segment(p2.layer.clone(),p2.segment);session.object_context_menu.set(None)}>"Isolate segment"</button>
                     <button disabled=readonly||selected.is_none_or(|s|s==proof.segment) title=selected.map_or("Select a segment first".to_owned(),|s|format!("Merge segment {} into selected segment {s}",proof.segment))
@@ -10845,6 +10986,9 @@ struct ClickPanGesture {
     tool: AnnotationTool,
     at: [f64; 2],
     client: [i32; 2],
+    /// Annotation selected by a click in Select mode. Committed only on pointer-up after the
+    /// gesture has remained below the pan threshold.
+    annotation: Option<u64>,
 }
 
 fn selected_handle(annotation: &Annotation, at: [f64; 2], pad: f64) -> AnnotationHandle {
@@ -11413,17 +11557,15 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
         }
         sets
     };
-    // Hover feedback is a separate transparent overlay, so changing the hovered ID never replaces
-    // or blanks the already committed label tiles. Limit work to the tile beneath the pointer and
-    // its neighbours; normal cell-sized objects are fully covered without re-rendering the whole
-    // viewport on every mouse move.
+    // Selection and hover feedback are separate transparent overlays, so changing an ID never
+    // replaces or blanks the committed label tiles. Selection covers the viewport and persists;
+    // hover remains limited to nearby tiles to avoid re-rendering the viewport on every move.
     let hover_label_tile_sets = move || -> Vec<LabelTileSet> {
-        let Some((hover_plane, xyz)) = session.hovered_label_position.get() else {
-            return Vec::new();
-        };
-        if hover_plane != plane {
-            return Vec::new();
-        }
+        let hovered_position = session
+            .hovered_label_position
+            .get()
+            .filter(|(hover_plane, _)| *hover_plane == plane)
+            .map(|(_, xyz)| xyz);
         let Some(base_shape) = session.voxel_shape.get() else {
             return Vec::new();
         };
@@ -11455,16 +11597,25 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             .label_layers
             .get()
             .into_iter()
-            .filter(|layer| {
-                layer.visible
-                    && layer.hover_outline
-                    && label_supports_plane(layer.summary.shape_xyz, plane)
-            })
+            .filter(|layer| layer.visible && label_supports_plane(layer.summary.shape_xyz, plane))
             .filter_map(|layer| {
-                let id = hovered
-                    .iter()
-                    .find(|(name, _)| name == &layer.summary.name)
-                    .map(|(_, value)| value.id)?;
+                let selected_id = layer
+                    .selected
+                    .as_ref()
+                    .map(|selected| selected.id)
+                    .filter(|id| *id != 0);
+                let hovered_id = layer
+                    .hover_outline
+                    .then(|| {
+                        hovered
+                            .iter()
+                            .find(|(name, _)| name == &layer.summary.name)
+                            .map(|(_, value)| value.id)
+                    })
+                    .flatten()
+                    .filter(|id| *id != 0);
+                let selected_highlight = selected_id.is_some();
+                let id = selected_id.or(hovered_id)?;
                 if id == 0
                     || (layer.isolate
                         && layer
@@ -11484,14 +11635,6 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 );
                 let level_shape = *layer.summary.levels.get(level)?;
                 const TILE: u32 = 512;
-                let level_u = ((u64::from(xyz[h_axis]) * u64::from(level_shape[h_axis]))
-                    / u64::from(base_shape[h_axis].max(1)))
-                .min(u64::from(level_shape[h_axis].saturating_sub(1)))
-                    as u32;
-                let level_v = ((u64::from(xyz[v_axis]) * u64::from(level_shape[v_axis]))
-                    / u64::from(base_shape[v_axis].max(1)))
-                .min(u64::from(level_shape[v_axis].saturating_sub(1)))
-                    as u32;
                 let source = [
                     (bounds[0] * level_shape[h_axis] as f64 / base_shape[h_axis].max(1) as f64)
                         .floor() as u32,
@@ -11512,15 +11655,31 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     source[2].saturating_sub(1) / TILE,
                     source[3].saturating_sub(1) / TILE,
                 ];
-                let centre = [level_u / TILE, level_v / TILE];
-                let min = [
-                    centre[0].saturating_sub(1).max(visible_min[0]),
-                    centre[1].saturating_sub(1).max(visible_min[1]),
-                ];
-                let max = [
-                    centre[0].saturating_add(1).min(visible_max[0]),
-                    centre[1].saturating_add(1).min(visible_max[1]),
-                ];
+                let (min, max, position_key) = if selected_highlight {
+                    (visible_min, visible_max, "viewport".to_owned())
+                } else {
+                    let xyz = hovered_position?;
+                    let level_u = ((u64::from(xyz[h_axis]) * u64::from(level_shape[h_axis]))
+                        / u64::from(base_shape[h_axis].max(1)))
+                    .min(u64::from(level_shape[h_axis].saturating_sub(1)))
+                        as u32;
+                    let level_v = ((u64::from(xyz[v_axis]) * u64::from(level_shape[v_axis]))
+                        / u64::from(base_shape[v_axis].max(1)))
+                    .min(u64::from(level_shape[v_axis].saturating_sub(1)))
+                        as u32;
+                    let centre = [level_u / TILE, level_v / TILE];
+                    (
+                        [
+                            centre[0].saturating_sub(1).max(visible_min[0]),
+                            centre[1].saturating_sub(1).max(visible_min[1]),
+                        ],
+                        [
+                            centre[0].saturating_add(1).min(visible_max[0]),
+                            centre[1].saturating_add(1).min(visible_max[1]),
+                        ],
+                        format!("{}:{}", centre[0], centre[1]),
+                    )
+                };
                 let measurement = label_tile_measurement_style(session, &layer);
                 let review = label_tile_review_style(session, &layer);
                 let mut tiles = Vec::new();
@@ -11568,15 +11727,26 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 Some(LabelTileSet {
                     name: layer.summary.name.clone(),
                     key: format!(
-                        "hover:{}:{id}:{}:{cut}:{level}:{generation}:{}:{}",
+                        "{}:{}:{id}:{}:{cut}:{level}:{generation}:{position_key}",
+                        if selected_highlight {
+                            "selected"
+                        } else {
+                            "hover"
+                        },
                         layer.summary.name,
-                        plane.route_token(),
-                        centre[0],
-                        centre[1]
+                        plane.route_token()
                     ),
                     content_key: TileContentKey {
                         dataset: dataset.clone(),
-                        source: format!("label-hover:{}:{id}", layer.summary.name),
+                        source: format!(
+                            "label-{}:{}:{id}",
+                            if selected_highlight {
+                                "selected"
+                            } else {
+                                "hover"
+                            },
+                            layer.summary.name
+                        ),
                         plane,
                         cut,
                         timepoint: session.timepoint.get(),
@@ -11916,6 +12086,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     tool,
                     at,
                     client: [ev.client_x(), ev.client_y()],
+                    annotation: None,
                 }));
                 last.set_value(Some((ev.client_x(), ev.client_y())));
                 return;
@@ -11940,23 +12111,17 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                         .or_else(|| {
                             qupath::pick_annotation(&visible, at[0], at[1], 8.0 / scale).cloned()
                         });
-                    session
-                        .selected_annotation
-                        .set(chosen.as_ref().map(|item| item.id));
-                    let xyz = plane.frame().plane_to_xyz(
-                        [at[0].max(0.0).floor() as u32, at[1].max(0.0).floor() as u32],
-                        session.crosshair.get_untracked()[cut_axis],
-                    );
-                    session.inspect_features(xyz, plane, at, 1.0 / scale);
-                    if chosen.is_none() {
+                    if chosen.as_ref().is_none_or(|item| item.locked) {
                         click_pan.set_value(Some(ClickPanGesture {
                             tool,
                             at,
                             client: [ev.client_x(), ev.client_y()],
+                            annotation: chosen.as_ref().map(|item| item.id),
                         }));
                         last.set_value(Some((ev.client_x(), ev.client_y())));
                     }
                     if let Some(item) = chosen.filter(|item| !item.locked) {
+                        session.selected_annotation.set(Some(item.id));
                         let handle = selected_handle(&item, at, 8.0 / scale);
                         if ev.alt_key() {
                             if let Some((path, edge)) =
@@ -12202,7 +12367,21 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                             });
                         });
                     }
-                    AnnotationTool::Select => {}
+                    AnnotationTool::Select => {
+                        session.selected_annotation.set(pending.annotation);
+                        if pending.annotation.is_none() {
+                            let cut_axis = plane.axes().2;
+                            let xyz = plane.frame().plane_to_xyz(
+                                [
+                                    pending.at[0].max(0.0).floor() as u32,
+                                    pending.at[1].max(0.0).floor() as u32,
+                                ],
+                                session.crosshair.get_untracked()[cut_axis],
+                            );
+                            let scale = world_at(&ev).map(|(_, scale)| scale).unwrap_or(1.0);
+                            session.inspect_features(xyz, plane, pending.at, 1.0 / scale);
+                        }
+                    }
                     _ => {
                         unreachable!("only click tools and empty Select create click-pan gestures")
                     }
@@ -12648,8 +12827,9 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 key=|set|set.key.clone()
                 children=move|set|{
                     let level_shape=set.level_shape;
+                    let selected=set.key.starts_with("selected:");
                     view!{
-                        <div class="slice-tile-layer label-hover-border" data-layer=set.key
+                        <div class="slice-tile-layer label-hover-border" class:selected-label-border=selected data-layer=set.key
                             style:transform=move||label_transform(level_shape)>
                             {set.tiles.into_iter().map(|tile|view!{
                                 <img class="slice-tile loaded" src=tile.src draggable="false"
@@ -13505,6 +13685,7 @@ fn draw_object_overlay(
             .and_then(|value| value.get("row"))
             .and_then(|value| value.as_u64())
             .map(|value| value as usize);
+        let selected_id = selected_object_id(layer);
         let radius = layer.size * 0.5;
         let points = layer.plane_points.get(plane);
         // A table without Z has every object on plane 0: XY shows them all, the side panes
@@ -13585,19 +13766,27 @@ fn draw_object_overlay(
                 context.set_line_width(2.5);
                 context.stroke();
             }
-            let selected = selected_row == Some(point.row);
+            let selected = selected_row == Some(point.row)
+                || selected_id.is_some_and(|id| point.id == Some(id));
             context.set_global_alpha(alpha);
-            if selected {
-                context.begin_path();
-                let _ = context.arc(x, y, radius + 2.0, 0.0, std::f64::consts::TAU);
-                context.set_stroke_style_str("white");
-                context.set_line_width(2.0);
-                context.stroke();
-            }
             context.begin_path();
             let _ = context.arc(x, y, radius, 0.0, std::f64::consts::TAU);
             context.set_fill_style_str(&paint);
             context.fill();
+            if selected {
+                context.set_global_alpha(1.0);
+                context.begin_path();
+                let _ = context.arc(x, y, radius + 3.0, 0.0, std::f64::consts::TAU);
+                context.set_stroke_style_str("#111");
+                context.set_line_width(5.0);
+                context.stroke();
+                context.begin_path();
+                let _ = context.arc(x, y, radius + 3.0, 0.0, std::f64::consts::TAU);
+                context.set_stroke_style_str("white");
+                context.set_line_width(2.5);
+                context.stroke();
+                context.set_global_alpha(alpha);
+            }
             if gated {
                 context.begin_path();
                 let _ = context.arc(x, y, radius + 2.5, 0.0, std::f64::consts::TAU);
@@ -14789,7 +14978,7 @@ fn FeatureControls() -> impl IntoView {
     view! {
         <Show when=move||!session.label_layers.get().is_empty()>
             <div class="layer-block"><h3>"Labels"</h3>
-            {move||session.label_layers.get().into_iter().map(|label|{let name=label.summary.name.clone();let expand_name=name.clone();let edit_name=name.clone();let opacity_name=name.clone();let outline_name=name.clone();let hover_outline_name=name.clone();let isolate_name=name.clone();let toggled_name=name.clone();let restore_name=name.clone();let delete_name=name.clone();let merge_name=name.clone();let undo_name=name.clone();let segment_map=label.segment_map.clone();let merge_pick=label.merge_pick;view!{
+            {move||session.label_layers.get().into_iter().map(|label|{let name=label.summary.name.clone();let expand_name=name.clone();let edit_name=name.clone();let opacity_name=name.clone();let outline_name=name.clone();let hover_outline_name=name.clone();let isolate_name=name.clone();let toggled_name=name.clone();let restore_name=name.clone();let delete_name=name.clone();let merge_name=name.clone();let undo_name=name.clone();let segment_map=label.segment_map.clone();let can_edit_map=label.summary.has_segment_map||segment_map.as_ref().is_some_and(|map|map.present);let merge_pick=label.merge_pick;view!{
                 <div class="feature-card">
                     <div class="card-header">
                         <button class="card-disclosure" aria-label="Show or hide label settings" aria-expanded=label.expanded.to_string() on:click=move|_|session.label_layers.update(|layers|if let Some(layer)=layers.iter_mut().find(|layer|layer.summary.name==expand_name){layer.expanded=!layer.expanded})>{if label.expanded{"▼"}else{"▶"}}</button>
@@ -14804,11 +14993,10 @@ fn FeatureControls() -> impl IntoView {
                         <label><input type="checkbox" prop:checked=label.toggled_only on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==toggled_name){v.toggled_only=checked});session.tile_generation.update(|v|*v=v.wrapping_add(1));}/>" Included IDs only"</label>
                         {label.review.as_ref().filter(|review|!review.recently_deleted.is_empty()).map(|review|view!{<div class="recently-deleted">{review.recently_deleted.iter().copied().map(|id|{let name=restore_name.clone();view!{<button class="plain-button" on:click=move|_|session.mutate_label_review(name.clone(),vec![id],ReviewOperation::Restore)>{format!("Restore {id}")}</button>}}).collect_view()}</div>})}
                         <div class="row proofread-controls">
-                            <button class="plain-button" class:active=merge_pick.is_some() title="Click a segment, then the segment to merge it with" on:click=move|_|session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==merge_name){v.merge_pick=if v.merge_pick.is_some(){None}else{Some(MergePick::First)}})>{match merge_pick{None=>"Merge…".to_owned(),Some(MergePick::First)=>"Merge: pick segment A".to_owned(),Some(MergePick::Second(a))=>format!("Merge {a} with: pick B")}}</button>
+                            <button class="plain-button" class:active=merge_pick.is_some() disabled=!can_edit_map title="Click a segment, then the segment to merge it with" on:click=move|_|session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==merge_name){v.merge_pick=if v.merge_pick.is_some(){None}else{Some(MergePick::First)}})>{match merge_pick{None=>"Merge…".to_owned(),Some(MergePick::First)=>"Merge: pick segment A".to_owned(),Some(MergePick::Second(a))=>format!("Merge {a} with: pick B")}}</button>
                             <button class="plain-button" title="Undo the latest segment map edit" disabled=!segment_map.as_ref().is_some_and(|m|m.can_undo) on:click=move|_|session.undo_segment_map(undo_name.clone())>"Undo merge"</button>
                             {segment_map.as_ref().filter(|m|m.present).map(|m|view!{<span class="layer-meta" title=format!("{} mapped fragments, stored in the {}",m.fragments,m.storage)>{format!("map rev {}",m.revision)}</span>})}
                         </div>
-                        {label.selected.map(|v|view!{<div class="feature-inspection">{format!("ID {}{}{}",v.id,v.fragment.filter(|f|*f!=v.id).map(|f|format!(" (fragment {f})")).unwrap_or_default(),v.name.map(|name|format!(" · {}{}",v.acronym.map(|a|format!("{a} — ")).unwrap_or_default(),name)).unwrap_or_default())}</div>})}
                     </div>
                 </div>
             }}).collect_view()}</div>
@@ -14830,11 +15018,12 @@ fn FeatureControls() -> impl IntoView {
         </Show>
         <Show when=move||!session.object_layers.get().is_empty()>
             <div class="layer-block"><h3>"Objects & measurements"</h3>
-            {move||session.object_layers.get().into_iter().map(|layer|{let name=layer.summary.name.clone();let count_plane=session.view_mode.get().single_plane().unwrap_or(Plane::Xy);let drawn=session.object_drawn_counts.get()[count_plane.index()].get(&name).copied().unwrap_or(0);let table_status=match layer.summary.timepoints{Some(count)=>format!("{} rows · t {}/{}",layer.summary.count,session.timepoint.get()+1,count),None=>format!("{} rows",layer.summary.count)};let view_status=if *layer.plane_too_dense.get(count_plane){format!("{} detections in view · zoom in to show them (limit 100,000)",layer.plane_totals.get(count_plane))}else if layer.visible&&*layer.plane_decimated.get(count_plane){format!("{drawn} drawn · showing a {} sample of {} in view · zoom in for all",layer.plane_points.get(count_plane).len(),layer.plane_totals.get(count_plane))}else if layer.visible&&drawn!=layer.plane_points.get(count_plane).len(){format!("{drawn} drawn · {} loaded",layer.plane_points.get(count_plane).len())}else if layer.visible{format!("{drawn} detections in view")}else{"Hidden".into()};let gated_count=session.gate_editor.get().filter(|editor|editor.object_name==name).and_then(|editor|editor.response.map(|response|response.matching));let expand_name=name.clone();let visible_name=name.clone();let color_name=name.clone();let size_name=name.clone();let opacity_name=name.clone();let slab_name=name.clone();let color_by_name=name.clone();let size_by_name=name.clone();let mode_name=name.clone();let gate_mode_name=name.clone();let restore_name=name.clone();let undo_name=name.clone();let tracking=session.tracking.get();view!{
+            {move||session.object_layers.get().into_iter().map(|layer|{let name=layer.summary.name.clone();let count_plane=session.view_mode.get().single_plane().unwrap_or(Plane::Xy);let drawn=session.object_drawn_counts.get()[count_plane.index()].get(&name).copied().unwrap_or(0);let table_status=match layer.summary.timepoints{Some(count)=>format!("{} rows · t {}/{}",layer.summary.count,session.timepoint.get()+1,count),None=>format!("{} rows",layer.summary.count)};let view_status=if *layer.plane_too_dense.get(count_plane){format!("{} detections in view · zoom in to show them (limit 100,000)",layer.plane_totals.get(count_plane))}else if layer.visible&&*layer.plane_decimated.get(count_plane){format!("{drawn} drawn · showing a {} sample of {} in view · zoom in for all",layer.plane_points.get(count_plane).len(),layer.plane_totals.get(count_plane))}else if layer.visible&&drawn!=layer.plane_points.get(count_plane).len(){format!("{drawn} drawn · {} loaded",layer.plane_points.get(count_plane).len())}else if layer.visible{format!("{drawn} detections in view")}else{"Hidden".into()};let gated_count=session.gate_editor.get().filter(|editor|editor.object_name==name).and_then(|editor|editor.response.map(|response|response.matching));let expand_name=name.clone();let visible_name=name.clone();let color_name=name.clone();let size_name=name.clone();let opacity_name=name.clone();let slab_name=name.clone();let color_by_name=name.clone();let size_by_name=name.clone();let mode_name=name.clone();let gate_mode_name=name.clone();let restore_name=name.clone();let undo_name=name.clone();let isolate_3d_name=name.clone();let selected_id=selected_object_id(&layer);let tracking=session.tracking.get();view!{
                 <div class="feature-card">
                     <div class="card-header">
                         <button class="card-disclosure" aria-label="Show or hide object settings" aria-expanded=layer.expanded.to_string() on:click=move|_|session.object_layers.update(|layers|if let Some(layer)=layers.iter_mut().find(|layer|layer.summary.name==expand_name){layer.expanded=!layer.expanded})>{if layer.expanded{"▼"}else{"▶"}}</button>
                         <label class="card-title"><input type="checkbox" prop:checked=layer.visible on:change=move|ev|{let checked=event_target_checked(&ev);session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==visible_name){v.visible=checked;if !checked{v.plane_points=PerPlane::from_fn(|_|Vec::new());v.plane_totals=PerPlane::from_fn(|_|0);v.plane_too_dense=PerPlane::from_fn(|_|false);v.plane_decimated=PerPlane::from_fn(|_|false)}});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>{name.clone()}</label>
+                        {selected_id.map(|id|view!{<span class="layer-meta selected-object-id">{format!("Selected: ID {id}")}</span>})}
                         <ObjectCardMenu name=name.clone() table_status=table_status view_status=view_status/>
                     </div>
                     <div class="card-content" class:hidden=!layer.expanded>
@@ -14842,6 +15031,7 @@ fn FeatureControls() -> impl IntoView {
                     <label class="compact-control">"Size"<input type="range" min="2" max="40" step="1" prop:value=layer.size.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==size_name){v.size=value});session.request_volume();}/></label>
                     <label class="compact-control">"Opacity"<input type="range" min="0" max="1" step="0.05" prop:value=layer.opacity.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==opacity_name){v.opacity=value})}/></label>
                     <label class="compact-control">"Show"<select on:change=move|ev|{let mode=match event_target_value(&ev).as_str(){"toggled"=>ObjectDisplayMode::Toggled,"gated"=>ObjectDisplayMode::Gated,_=>ObjectDisplayMode::All};session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==mode_name){v.display_mode=mode});session.feature_generation.update(|v|*v=v.wrapping_add(1));}><option value="all" prop:selected=layer.display_mode==ObjectDisplayMode::All>"all"</option><option value="toggled" prop:selected=layer.display_mode==ObjectDisplayMode::Toggled>"toggled"</option><option value="gated" disabled=move||session.gate_editor.get().as_ref().is_none_or(|editor|editor.object_name!=gate_mode_name||editor.gate.all.is_empty()) prop:selected=layer.display_mode==ObjectDisplayMode::Gated>"gated"</option></select></label>
+                    <label title="Render only the selected object from this table in the 3D view"><input type="checkbox" disabled=selected_id.is_none() prop:checked=layer.isolate_selected_3d on:change=move|ev|{let checked=event_target_checked(&ev);session.object_layers.update(|layers|for v in layers{v.isolate_selected_3d=checked&&v.summary.name==isolate_3d_name});session.object_marker_cache.set_value(None);session.request_volume();}/><span>" Only selected in 3D"</span></label>
                     {layer.review.as_ref().map(|review|view!{<div class="feature-inspection">{format!("{} total · {} toggled{} · {} deleted",review.total,review.toggled,gated_count.map(|count|format!(" · {count} gated")).unwrap_or_default(),review.deleted)}</div>})}
                     {layer.review.as_ref().filter(|review|review.can_undo).map(|_|view!{<button class="plain-button" on:click=move|_|session.mutate_object_review(undo_name.clone(),Vec::new(),ReviewOperation::Undo)>"Undo gate application"</button>})}
                     {layer.review.as_ref().filter(|review|!review.recently_deleted.is_empty()).map(|review|view!{<details><summary>{format!("Recently deleted ({})",review.recently_deleted.len())}</summary><div class="recently-deleted">{review.recently_deleted.iter().copied().map(|id|{let name=restore_name.clone();view!{<button class="plain-button" on:click=move|_|session.mutate_object_review(name.clone(),vec![id],ReviewOperation::Restore)>{format!("Restore {id}")}</button>}}).collect_view()}</div></details>})}
@@ -14853,7 +15043,7 @@ fn FeatureControls() -> impl IntoView {
                     {layer.summary.columns.iter().enumerate().filter(|(_,meta)|!is_identity_column(&meta.name,&layer.summary,&tracking)).filter_map(|(column,meta)|meta.range.map(|range|{let filter=layer.filters[column].unwrap_or(range);let low_name=name.clone();let high_name=name.clone();view!{<div class="measurement-filter"><span>{meta.name.clone()}</span><input type="number" step="any" prop:value=filter[0].to_string() on:change=move|ev|{if let Ok(value)=event_target_value(&ev).parse::<f64>(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==low_name){let mut f=v.filters[column].unwrap_or(range);f[0]=value.min(f[1]);v.filters[column]=Some(f)});session.feature_generation.update(|v|*v=v.wrapping_add(1));}}/><span>"–"</span><input type="number" step="any" prop:value=filter[1].to_string() on:change=move|ev|{if let Ok(value)=event_target_value(&ev).parse::<f64>(){session.object_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==high_name){let mut f=v.filters[column].unwrap_or(range);f[1]=value.max(f[0]);v.filters[column]=Some(f)});session.feature_generation.update(|v|*v=v.wrapping_add(1));}}/></div>}})).collect_view()}
                     </div></details>
                     {(layer.visible&&layer.plane_decimated.iter().any(|(_,value)|*value)).then(||view!{<div class="feature-inspection">{format!("XZ/YZ: sampled {} of {} / {} of {} in slab",layer.plane_points.xz.len(),layer.plane_totals.xz,layer.plane_points.yz.len(),layer.plane_totals.yz)}</div>})}
-                    {layer.selected.as_ref().and_then(|selected|selected.get("id").and_then(|id|id.as_u64()).map(|id|(id,selected.get("toggled").and_then(|v|v.as_bool()).unwrap_or(true)))).map(|(id,toggled)|{let toggle_name=name.clone();let delete_object_name=name.clone();view!{<div class="row"><button class="plain-button" on:click=move|_|session.mutate_object_review(toggle_name.clone(),vec![id],if toggled{ReviewOperation::Exclude}else{ReviewOperation::Include})>{if toggled{"Exclude"}else{"Include"}}</button><button class="plain-button" on:click=move|_|session.mutate_object_review(delete_object_name.clone(),vec![id],ReviewOperation::Delete)>"Delete object"</button></div>}})}
+                    {selected_id.map(|id|(id,layer.selected.as_ref().and_then(|selected|selected.get("toggled")).and_then(|v|v.as_bool()).unwrap_or(true))).map(|(id,toggled)|{let toggle_name=name.clone();let delete_object_name=name.clone();view!{<div class="row"><button class="plain-button" on:click=move|_|session.mutate_object_review(toggle_name.clone(),vec![id],if toggled{ReviewOperation::Exclude}else{ReviewOperation::Include})>{if toggled{"Exclude"}else{"Include"}}</button><button class="plain-button" on:click=move|_|session.mutate_object_review(delete_object_name.clone(),vec![id],ReviewOperation::Delete)>"Delete object"</button></div>}})}
                     {layer.selected.clone().map(|selected|view!{<ObjectInspectionTable value=selected/>})}
                     </div>
                 </div>

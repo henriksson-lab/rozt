@@ -1917,6 +1917,11 @@ pub struct ObjectOverlayRequest {
     pub bounds: [f64; 6],
     #[serde(default)]
     pub toggled_only: bool,
+    /// Restrict this 3D overlay to one table identity. This is a typed identity filter rather
+    /// than a synthetic numeric gate, so it also works when the identity column is textual on
+    /// disk and was normalized by the object-table loader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1940,6 +1945,30 @@ pub struct ObjectOverlayRequest {
     /// Draw the track trails of a tracking detections table in 3D around `t`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trails: Option<TrailOverlay>,
+}
+
+/// One selected integer label rendered as a highlighted 3D surface. The server derives the
+/// surface from a bounded label-pyramid level; clients never send filesystem paths or geometry.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SelectedLabel3dRequest {
+    pub name: String,
+    pub id: u64,
+    pub color: [u8; 3],
+    /// Apply directional lighting from the label surface normal.
+    #[serde(default)]
+    pub shaded: bool,
+    /// Keep only boundary voxels from the selected mask. The image volume remains visible.
+    #[serde(default)]
+    pub surface_only: bool,
+    /// Do not classify a mask voxel as surface merely because it touches the volume extent.
+    #[serde(default)]
+    pub exclude_volume_boundary: bool,
+    #[serde(default)]
+    pub t: u32,
+    /// Makes marker caches follow edits to the fragment -> segment map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment_map_revision: Option<u64>,
 }
 
 fn default_opacity() -> f32 {
@@ -2013,6 +2042,7 @@ mod tests {
             opacity: 0.5,
             bounds: [0.0, 10.0, 0.0, 20.0, 0.0, 30.0],
             toggled_only: true,
+            selected_id: Some(42),
             gate: Some(r#"{"all":[]}"#.into()),
             color_by: Some(4),
             color_range: Some([2.0, 8.0]),
@@ -2037,6 +2067,7 @@ mod tests {
         assert_eq!(wire["categorical"], true);
         assert_eq!(wire["sizeBy"], 5);
         assert_eq!(wire["radiusPixels"], 3.5);
+        assert_eq!(wire["selectedId"], 42);
         assert_eq!(wire["opacity"], 0.5);
         assert_eq!(wire["toggledOnly"], true);
         assert_eq!(wire["colorBy"], 4);

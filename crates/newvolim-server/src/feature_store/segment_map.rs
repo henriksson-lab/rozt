@@ -952,14 +952,18 @@ mod tests {
         let store = FeatureStore::default();
         let plain = rgba_with(&store, root.path(), true, false, 8, 4);
         let fragments = rgba_with(&store, root.path(), true, true, 8, 4);
-        // (2, 1) is fragment 2 next to fragment 1, inside segment 10
+        // Both sides of the fragment 1 | 2 seam are drawn for a clear two-pixel boundary.
         assert_eq!(plain[8 + 2][3], 0);
         assert_ne!(fragments[8 + 2][3], 0);
-        // the fragment edge is lighter than the segment's own colour
-        let colour = super::super::hashed_color(10);
-        assert!(fragments[8 + 2][0] >= colour[0] && fragments[8 + 2] != colour);
+        assert_ne!(fragments[8 + 3][3], 0);
+        assert_ne!(fragments[8 + 2], fragments[8 + 3]);
         // without a split request nothing else changed: segment outlines are the same pixels
         assert_eq!(plain[0][3] != 0, fragments[0][3] != 0);
+
+        // Filled mode also makes fragment interiors visibly distinct without changing the
+        // segment's base hue into unrelated per-fragment colours.
+        let filled = rgba_with(&store, root.path(), false, true, 8, 4);
+        assert_ne!(filled[0], filled[5]);
     }
 
     fn rgba(store: &FeatureStore, root: &Path, outline: bool) -> Vec<[u8; 4]> {

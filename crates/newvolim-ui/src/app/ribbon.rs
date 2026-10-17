@@ -22,7 +22,7 @@ impl RibbonTab {
             Self::Annotate => "Annotate",
             Self::Sam => "SAM",
             Self::Tracking => "Tracking",
-            Self::Proofread => "Proofread",
+            Self::Proofread => "Mask",
         }
     }
 }
@@ -45,17 +45,13 @@ pub fn Ribbon() -> impl IntoView {
     let collapsed = RwSignal::new(false);
     let is_2d = move || session.voxel_shape.get().is_some_and(|shape| shape[2] == 1);
     let has_tracking = move || !session.tracking.get().is_empty();
-    let has_segment_map = move || {
-        session.label_layers.get().iter().any(|layer| {
-            layer.summary.has_segment_map || layer.segment_map.as_ref().is_some_and(|m| m.present)
-        })
-    };
+    let has_labels = move || !session.label_layers.get().is_empty();
     // A tab that disappears (no tracking result any more) falls back to View.
     Effect::new(move |_| {
         if tab.get() == RibbonTab::Tracking && !has_tracking() {
             tab.set(RibbonTab::View);
         }
-        if tab.get() == RibbonTab::Proofread && !has_segment_map() {
+        if tab.get() == RibbonTab::Proofread && !has_labels() {
             tab.set(RibbonTab::View);
         }
     });
@@ -66,6 +62,22 @@ pub fn Ribbon() -> impl IntoView {
                 on:click=move |_| {
                     tab.set(which);
                     collapsed.set(false);
+                    if which == RibbonTab::Proofread {
+                        session.set_proof_tool(Some(super::proofread::ProofTool::Select));
+                        if let Some(layer) = session.proof_layer() {
+                            let name = layer.summary.name;
+                            session.proofread.update(|state| {
+                                state.layer = Some(name.clone());
+                                state.selected = layer.selected.as_ref().map(|selected| selected.id);
+                            });
+                            session.label_layers.update(|layers| {
+                                if let Some(layer) = layers.iter_mut().find(|layer| layer.summary.name == name) {
+                                    layer.visible = true;
+                                }
+                            });
+                            session.feature_generation.update(|generation| *generation = generation.wrapping_add(1));
+                        }
+                    }
                 }>{which.label()}</button>
         }
     };
@@ -85,7 +97,7 @@ pub fn Ribbon() -> impl IntoView {
                 {tab_button(RibbonTab::Annotate)}
                 {tab_button(RibbonTab::Sam)}
                 <Show when=has_tracking>{tab_button(RibbonTab::Tracking)}</Show>
-                <Show when=has_segment_map>{tab_button(RibbonTab::Proofread)}</Show>
+                <Show when=has_labels>{tab_button(RibbonTab::Proofread)}</Show>
                 <span class="ribbon-mode"></span>
                 <button class="ribbon-collapse" title=move || if collapsed.get() { "Show the ribbon" } else { "Hide the ribbon (a tab click shows it again)" }
                     on:click=move |_| collapsed.update(|c| *c = !*c)>{move || if collapsed.get() { "▾" } else { "▴" }}</button>

@@ -55,7 +55,7 @@ pub enum SeedSide {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProofreadState {
-    /// The label layer being proofread; `None` picks the first with a segment map.
+    /// The label layer being inspected or edited; `None` picks a visible layer, then the first.
     pub layer: Option<String>,
     pub tool: Option<ProofTool>,
     pub merge_first: Option<u64>,
@@ -100,15 +100,10 @@ impl Session {
         layers: &[LabelUiState],
         wanted: Option<&str>,
     ) -> Option<LabelUiState> {
-        let candidates = || {
-            layers.iter().filter(|layer| {
-                layer.summary.has_segment_map
-                    || layer.segment_map.as_ref().is_some_and(|m| m.present)
-            })
-        };
         wanted
-            .and_then(|name| candidates().find(|layer| layer.summary.name == name))
-            .or_else(|| candidates().next())
+            .and_then(|name| layers.iter().find(|layer| layer.summary.name == name))
+            .or_else(|| layers.iter().find(|layer| layer.visible))
+            .or_else(|| layers.first())
             .cloned()
     }
 
@@ -171,36 +166,81 @@ impl Session {
         ))
     }
 
-    /// Select segment `id` of the proofread layer and fetch its fragment count.
+    /// Select mask `id`; mapped layers also fetch the segment's fragment count.
     pub(super) fn select_proof_segment(self, name: String, id: u64) {
+        let has_map = self.label_layers.get_untracked().iter().any(|layer| {
+            layer.summary.name == name
+                && (layer.summary.has_segment_map
+                    || layer.segment_map.as_ref().is_some_and(|map| map.present))
+        });
         self.proofread.update(|state| {
+            state.layer = Some(name.clone());
             state.selected = (id != 0).then_some(id);
             state.selected_fragments = None;
+            state.message = Some(if id == 0 {
+                "No mask at this position".into()
+            } else if has_map {
+                format!("Selected segment {id}")
+            } else {
+                format!("Selected mask ID {id}")
+            });
         });
         self.label_layers.update(|layers| {
             if let Some(layer) = layers.iter_mut().find(|layer| layer.summary.name == name) {
-                layer.selected = (id != 0).then(|| LabelInspection {
-                    id,
-                    name: None,
-                    acronym: None,
-                    fragment: None,
-                });
+                if id == 0 {
+                    layer.selected = None;
+                } else if layer
+                    .selected
+                    .as_ref()
+                    .is_none_or(|selected| selected.id != id)
+                {
+                    layer.selected = Some(LabelInspection {
+                        id,
+                        name: None,
+                        acronym: None,
+                        fragment: None,
+                        segment_map_revision: None,
+                    });
+                }
             }
         });
         self.feature_generation.update(|v| *v = v.wrapping_add(1));
+        if self
+            .label_layers
+            .get_untracked()
+            .iter()
+            .any(|layer| layer.summary.name == name && layer.highlight_selected_3d)
+        {
+            self.object_marker_cache.set_value(None);
+            self.request_volume();
+        }
         if id == 0 {
+            self.status.set("No mask at this position".into());
+            return;
+        }
+        self.status.set(if has_map {
+            format!("Selected {name} · segment {id}")
+        } else {
+            format!("Selected {name} · ID {id}")
+        });
+        if !has_map {
             return;
         }
         let Some(url) = self.proof_url(&name, &format!("/segments/{id}")) else {
             return;
         };
         spawn_local(async move {
-            if let Ok(info) = get_json::<SegmentInfo>(&url).await {
-                self.proofread.update(|state| {
-                    if state.selected == Some(info.segment) {
+            match get_json::<SegmentInfo>(&url).await {
+                Ok(info) => self.proofread.update(|state| {
+                    if state.layer.as_deref() == Some(name.as_str())
+                        && state.selected == Some(info.segment)
+                    {
                         state.selected_fragments = Some(info.fragment_count);
                     }
-                });
+                }),
+                Err(message) => {
+                    self.proof_message(format!("Fragment count unavailable: {message}"))
+                }
             }
         });
     }
@@ -583,31 +623,49 @@ impl Session {
 pub fn ProofreadTab() -> impl IntoView {
     let session = expect_context::<Session>();
     let state = session.proofread;
-    let layers = move || {
-        session
-            .label_layers
-            .get()
-            .into_iter()
-            .filter(|layer| {
-                layer.summary.has_segment_map
-                    || layer.segment_map.as_ref().is_some_and(|m| m.present)
-            })
-            .collect::<Vec<_>>()
-    };
+    let layers = move || session.label_layers.get();
     let current = move || {
         let wanted = state.with(|s| s.layer.clone());
         Session::pick_proof_layer(&session.label_layers.get(), wanted.as_deref())
     };
+    // A normal image click can select a visible label before the Mask layer chooser has
+    // followed it. Display actions should follow that real selection instead of silently acting
+    // on an unselected layer.
+    let selected_layer = move || {
+        current()
+            .filter(|layer| layer.selected.is_some())
+            .or_else(|| layers().into_iter().find(|layer| layer.selected.is_some()))
+    };
     let can_split = move || {
         current().is_some_and(|layer| {
-            layer.summary.has_region_graph
-                || layer.segment_map.as_ref().is_some_and(|m| m.region_graph)
+            (layer.summary.has_segment_map || layer.segment_map.as_ref().is_some_and(|m| m.present))
+                && (layer.summary.has_region_graph
+                    || layer.segment_map.as_ref().is_some_and(|m| m.region_graph))
         })
+    };
+    let can_edit_map = move || {
+        current().is_some_and(|layer| {
+            layer.summary.has_segment_map
+                || layer.segment_map.as_ref().is_some_and(|map| map.present)
+        })
+    };
+    // `ProofreadState::selected` predates per-layer inspection state. Treat it as the fallback
+    // for the active layer so old selection routes and the newer 2D outline/3D path cannot
+    // disagree about whether a mask is selected.
+    let active_selection = move || {
+        if let Some(layer) = selected_layer() {
+            let id = layer.selected.as_ref().map(|selected| selected.id)?;
+            return Some((layer, id));
+        }
+        let layer = current()?;
+        let id = state.with(|state| state.selected)?;
+        Some((layer, id))
     };
     let tool_button = move |tool: ProofTool| {
         view! {
             <button class="tool-button" title=tool.title() aria-label=tool.label()
                 disabled=move || session.readonly() && tool != ProofTool::Select
+                    || (tool != ProofTool::Select && !can_edit_map())
                     || (tool == ProofTool::Split && !can_split())
                 class:active=move || state.with(|s| s.tool == Some(tool))
                     && session.annotation_tool.get() == AnnotationTool::Select
@@ -620,10 +678,23 @@ pub fn ProofreadTab() -> impl IntoView {
     view! {
         <Show when=move || { layers().len() > 1 }>
             <RibbonGroupView label="Layer">
-                <select aria-label="Proofread layer" on:change=move |ev| {
+                <select aria-label="Mask layer" on:change=move |ev| {
                     let name = event_target_value(&ev);
-                    state.update(|s| s.layer = Some(name));
-                    session.tile_generation.update(|v| *v = v.wrapping_add(1));
+                    let selected = session.label_layers.with_untracked(|layers| {
+                        layers.iter().find(|layer| layer.summary.name == name)
+                            .and_then(|layer| layer.selected.as_ref().map(|selected| selected.id))
+                    });
+                    state.update(|s| {
+                        s.layer = Some(name.clone());
+                        s.selected = selected;
+                        s.selected_fragments = None;
+                    });
+                    session.label_layers.update(|layers| {
+                        if let Some(layer) = layers.iter_mut().find(|layer| layer.summary.name == name) {
+                            layer.visible = true;
+                        }
+                    });
+                    session.feature_generation.update(|v| *v = v.wrapping_add(1));
                 }>
                     {move || {
                         let selected = current().map(|layer| layer.summary.name);
@@ -658,7 +729,7 @@ pub fn ProofreadTab() -> impl IntoView {
             </RibbonGroupView>
         </Show>
         <RibbonGroupView label="History">
-            <button class="tool-button" title="Undo the latest map edit (Ctrl+Z while a proofreading tool is active)"
+            <button class="tool-button" title="Undo the latest map edit (Ctrl+Z while a mask editing tool is active)"
                 aria-label="Undo map edit"
                 disabled=move || session.readonly() || !current().and_then(|l| l.segment_map).is_some_and(|m| m.can_undo)
                 on:click=move |_| session.proof_history(false)>"↶ Undo"</button>
@@ -668,13 +739,14 @@ pub fn ProofreadTab() -> impl IntoView {
                 on:click=move |_| session.proof_history(true)>"↷ Redo"</button>
         </RibbonGroupView>
         <RibbonGroupView label="Display">
-            <label class="ribbon-check" title="Draw the boundaries between the fragments of each segment, lighter than segment boundaries (F)">
-                <input type="checkbox" prop:checked=move || state.with(|s| s.show_fragments)
+            <label class="ribbon-check" title="Tint individual fragments and draw thick black/white seams inside each segment (F)">
+                <input type="checkbox" disabled=move || !can_edit_map()
+                    prop:checked=move || state.with(|s| s.show_fragments)
                     on:change=move |ev| {
                         let checked = event_target_checked(&ev);
                         state.update(|s| s.show_fragments = checked);
                         session.tile_generation.update(|v| *v = v.wrapping_add(1));
-                    }/>" Show fragments"
+                    }/>" Fragment structure"
             </label>
             <label class="ribbon-check" title="Show only the selected segment">
                 <input type="checkbox"
@@ -692,20 +764,131 @@ pub fn ProofreadTab() -> impl IntoView {
                         }
                     }/>" Isolate"
             </label>
+            <label class="ribbon-check" title="Show or hide the selected mask's sampled surface in the 3D view">
+                <input type="checkbox"
+                    prop:checked=move || active_selection().is_some_and(|(layer, _)| layer.highlight_selected_3d)
+                    on:change=move |ev| {
+                    let checked = event_target_checked(&ev);
+                    let Some((layer, id)) = active_selection() else {
+                        session.status.set("Select a mask in a 2D view first".into());
+                        return;
+                    };
+                    let name = layer.summary.name;
+                    state.update(|state| {
+                        state.layer = Some(name.clone());
+                        state.selected = Some(id);
+                    });
+                    session.label_layers.update(|layers| {
+                        for candidate in layers {
+                            candidate.highlight_selected_3d =
+                                checked && candidate.summary.name == name;
+                            if candidate.summary.name == name && candidate.selected.is_none() {
+                                candidate.selected = Some(LabelInspection {
+                                    id,
+                                    name: None,
+                                    acronym: None,
+                                    fragment: None,
+                                    segment_map_revision: candidate
+                                        .segment_map
+                                        .as_ref()
+                                        .map(|map| map.revision),
+                                });
+                            }
+                        }
+                    });
+                    session.object_marker_cache.set_value(None);
+                    session.status.set(if checked {
+                        format!("Highlighting the selected {name} mask in 3D")
+                    } else {
+                        format!("3D highlight hidden for {name}")
+                    });
+                    session.request_volume();
+                }/>" Highlight in 3D"
+            </label>
+            <label class="ribbon-check" title="Shade the selected surface using mask boundary normals">
+                <input type="checkbox"
+                    disabled=move || !active_selection().is_some_and(|(layer, _)| layer.highlight_selected_3d)
+                    prop:checked=move || active_selection().is_some_and(|(layer, _)| layer.shade_selected_3d)
+                    on:change=move |ev| {
+                        let shaded = event_target_checked(&ev);
+                        let Some((layer, _)) = active_selection() else { return };
+                        let name = layer.summary.name;
+                        session.label_layers.update(|layers| {
+                            if let Some(layer) = layers.iter_mut().find(|layer| layer.summary.name == name) {
+                                layer.shade_selected_3d = shaded;
+                            }
+                        });
+                        session.object_marker_cache.set_value(None);
+                        session.request_volume();
+                    }/>" Shaded surface"
+            </label>
+            <label title="Choose whether to draw every selected-mask voxel or only its boundary">
+                "3D shape "
+                <select
+                    disabled=move || !active_selection().is_some_and(|(layer, _)| layer.highlight_selected_3d)
+                    prop:value=move || active_selection().map_or("filled", |(layer, _)| {
+                        if !layer.selected_surface_only { "filled" }
+                        else if layer.selected_surface_excludes_volume_boundary { "surface-inner" }
+                        else { "surface-edge" }
+                    })
+                    on:change=move |ev| {
+                        let mode = event_target_value(&ev);
+                        let Some((layer, _)) = active_selection() else { return };
+                        let name = layer.summary.name;
+                        session.label_layers.update(|layers| {
+                            if let Some(layer) = layers.iter_mut().find(|layer| layer.summary.name == name) {
+                                layer.selected_surface_only = mode != "filled";
+                                layer.selected_surface_excludes_volume_boundary = mode == "surface-inner";
+                            }
+                        });
+                        session.object_marker_cache.set_value(None);
+                        session.request_volume();
+                    }>
+                    <option value="filled">"Filled"</option>
+                    <option value="surface-edge">"Surface · volume edge included"</option>
+                    <option value="surface-inner">"Surface · volume edge excluded"</option>
+                </select>
+            </label>
+        </RibbonGroupView>
+        <RibbonGroupView label="Selected mask">
+            <div class="proof-selection" aria-live="polite">
+                {move || {
+                    match active_selection() {
+                        Some((layer, id)) => format!("{} · ID {id}", layer.summary.name),
+                        None => "no label layer".into(),
+                    }
+                }}
+            </div>
         </RibbonGroupView>
         <RibbonGroupView label="Status">
             <div class="proof-status" aria-live="polite">
                 <span>{move || {
-                    let layer = current();
-                    let revision = layer.as_ref().and_then(|l| l.segment_map.as_ref()).map(|m| m.revision);
-                    let (selected, fragments) = state.with(|s| (s.selected, s.selected_fragments));
-                    format!(
-                        "{} · rev {} · segment {} · {} fragment(s)",
-                        layer.map(|l| l.summary.name).unwrap_or_default(),
-                        revision.map_or("–".into(), |r| r.to_string()),
-                        selected.map_or("–".into(), |s| s.to_string()),
-                        fragments.map_or("–".into(), |f| f.to_string()),
-                    )
+                    let selection = active_selection();
+                    let status_layer = selection
+                        .as_ref()
+                        .map(|(layer, _)| layer.clone())
+                        .or_else(current);
+                    let revision = status_layer
+                        .as_ref()
+                        .and_then(|layer| layer.segment_map.as_ref())
+                        .map(|map| map.revision);
+                    let selected = selection.as_ref().map(|(_, id)| *id);
+                    let fragments = state.with(|state| {
+                        (state.selected == selected).then_some(state.selected_fragments).flatten()
+                    });
+                    if revision.is_none() {
+                        return selected.map_or_else(
+                            || "no selection".into(),
+                            |id| format!("ID {id} · direct label"),
+                        );
+                    }
+                    let revision = revision.map_or("–".into(), |r| r.to_string());
+                    match (selected, fragments) {
+                        (None, _) => format!("rev {revision} · no selection"),
+                        (Some(_), None) => format!("rev {revision} · loading fragment count…"),
+                        (Some(_), Some(1)) => format!("rev {revision} · 1 fragment"),
+                        (Some(_), Some(count)) => format!("rev {revision} · {count} fragments"),
+                    }
                 }}</span>
                 <span class="proof-message">{move || state.with(|s| s.message.clone().unwrap_or_default())}</span>
             </div>

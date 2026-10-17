@@ -162,6 +162,13 @@ button { cursor: pointer; }
   background: transparent;
   filter: brightness(0) invert(1) drop-shadow(0 0 1px #000) drop-shadow(0 0 2px #000);
 }
+.pane .selected-label-border .slice-tile.loaded {
+  filter:
+    brightness(0) invert(1)
+    drop-shadow(2px 0 0 #000) drop-shadow(-2px 0 0 #000)
+    drop-shadow(0 2px 0 #000) drop-shadow(0 -2px 0 #000)
+    drop-shadow(0 0 2px #fff);
+}
 .pane .object-overlay { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 3; pointer-events: none; }
 .pane .sam-preview-raster { position: absolute; z-index: 4; display: block; image-rendering: auto; pointer-events: none; }
 .pane .slice-tile { position: absolute; display: block; opacity: 0; image-rendering: auto; user-select: none; -webkit-user-drag: none; pointer-events: none; }
@@ -394,6 +401,13 @@ button { cursor: pointer; }
 .card-header .card-title { flex: 1; min-width: 4.5em; display: flex; align-items: center; gap: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; }
 .card-header .card-title input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); flex: none; }
 .card-header .layer-meta { margin: 0; white-space: nowrap; }
+.card-header .selected-object-id {
+  color: var(--text);
+  font-weight: 700;
+  padding: 2px 5px;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+}
 .movie-list { display: grid; gap: 3px; margin: 4px 0; }
 .movie-list-row { display: flex; align-items: stretch; border: 1px solid var(--border); border-radius: 4px; }
 .movie-list-row.selected { border-color: var(--accent); }
@@ -703,6 +717,15 @@ button { cursor: pointer; }
 .ribbon-check { display: flex; align-items: center; gap: 3px; font-size: 11px; white-space: nowrap; }
 .proof-status { display: flex; flex-direction: column; gap: 2px; font-size: 11px; max-width: 420px; }
 .proof-status .proof-message { color: var(--muted-light); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.proof-selection {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 700;
+  padding: 4px 8px;
+  border: 2px solid var(--accent);
+  border-radius: 5px;
+  white-space: nowrap;
+}
 .tool-button.proof-seed-a.active { box-shadow: inset 0 -3px 0 #4fc3f7; }
 .tool-button.proof-seed-b.active { box-shadow: inset 0 -3px 0 #ffb74d; }
 .proof-seed circle { fill-opacity: 0.35; }
