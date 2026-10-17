@@ -1897,6 +1897,10 @@ pub struct LabelTileQuery {
     /// Explicit cache identity for the label's fragment -> segment map.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub segment_map_revision: Option<u64>,
+    /// Also draw the boundaries between fragments of one segment (a label with a segment map),
+    /// lighter than segment boundaries.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fragments: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2069,12 +2073,14 @@ mod tests {
             toggled_only: true,
             review_revision: Some(7),
             segment_map_revision: Some(4),
+            fragments: true,
             gate: None,
             highlight_gate: None,
         };
         let wire = serde_urlencoded::to_string(&query).unwrap();
         assert!(wire.contains("reviewRevision=7"));
         assert!(wire.contains("segmentMapRevision=4"));
+        assert!(wire.contains("fragments=true"));
         assert_eq!(
             serde_urlencoded::from_str::<LabelTileQuery>(&wire).unwrap(),
             query

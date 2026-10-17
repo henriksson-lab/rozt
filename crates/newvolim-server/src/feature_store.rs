@@ -22,8 +22,11 @@ use serde::{Deserialize, Serialize};
 mod segment_map;
 #[cfg(test)]
 pub(crate) use segment_map::fixture as segment_map_fixture;
+#[cfg(test)]
+pub(crate) use segment_map::split_fixture as segment_map_split_fixture;
 pub use segment_map::{
-    SegmentMapEditResponse, SegmentMapStatus, SegmentMergeRequest, SegmentUndoRequest,
+    SegmentDetachRequest, SegmentInfo, SegmentMapEditResponse, SegmentMapStatus,
+    SegmentMergeRequest, SegmentSplitRequest, SegmentSplitResponse, SegmentUndoRequest,
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -73,6 +76,9 @@ pub struct LabelSummary {
     /// The label declares a fragment -> segment map (`attributes.segment_map`); tiles and
     /// inspection then show segment ids.
     pub has_segment_map: bool,
+    /// The label declares a supervoxel region graph (`attributes.region_graph`), so segments
+    /// can be split along their weakest membrane.
+    pub has_region_graph: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -173,6 +179,8 @@ struct LabelLayer {
     properties: HashMap<u64, AtlasEntry>,
     /// The fragment -> segment map store the label group declares, if any.
     segment_map: Option<PathBuf>,
+    /// The supervoxel region adjacency graph (`attributes.region_graph`), if declared.
+    region_graph: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -662,6 +670,8 @@ pub struct FeatureStore {
     markers: Arc<Mutex<HashMap<PathBuf, (String, Arc<MarkerSet>)>>>,
     /// Loaded segment maps, refreshed from disk on use.
     segment_maps: segment_map::SegmentMapCache,
+    /// Region graphs of label layers, loaded once (they can be gigabytes) and kept.
+    region_graphs: segment_map::RegionGraphCache,
 }
 
 impl FeatureStore {
@@ -1126,6 +1136,7 @@ impl FeatureStore {
                     has_color_table: !label.colors.is_empty(),
                     timepoints: label.timepoints,
                     has_segment_map: label.segment_map.is_some(),
+                    has_region_graph: label.region_graph.is_some(),
                 })
                 .collect(),
             objects: data.objects.iter().map(ObjectTable::summary).collect(),
@@ -2254,6 +2265,7 @@ impl FeatureStore {
             tile_y,
             edge,
             outline,
+            false,
             selected,
             opacity,
             z,
@@ -2275,6 +2287,7 @@ impl FeatureStore {
         tile_y: u32,
         edge: u32,
         outline: bool,
+        fragments: bool,
         selected: Option<u64>,
         opacity: f32,
         z: u32,
@@ -2292,6 +2305,7 @@ impl FeatureStore {
             tile_y,
             edge,
             outline,
+            fragments,
             selected,
             opacity,
             t,
@@ -2314,6 +2328,7 @@ impl FeatureStore {
         tile_v: u32,
         edge: u32,
         outline: bool,
+        fragments: bool,
         selected: Option<u64>,
         opacity: f32,
         t: u32,
@@ -2330,6 +2345,7 @@ impl FeatureStore {
             tile_v,
             edge,
             outline,
+            fragments,
             selected,
             opacity,
             t,
@@ -2357,6 +2373,7 @@ impl FeatureStore {
         tile_v: u32,
         edge: u32,
         outline: bool,
+        fragments: bool,
         selected: Option<u64>,
         opacity: f32,
         t: u32,
@@ -2396,7 +2413,13 @@ impl FeatureStore {
             scaled_cut,
             t,
         )?;
+        // With `fragments`, the stored ids are kept so the boundaries between fragments of one
+        // segment can be drawn as well (proofreading's "show fragments").
+        let mut fragment_ids = None;
         self.with_segment_map(root, label, |map| {
+            if fragments {
+                fragment_ids = Some(ids.clone());
+            }
             ngff_label_map::remap_ids_in_place(&mut ids, &[map.map()])
         })?;
         let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -2489,7 +2512,26 @@ impl FeatureStore {
                     || at(hx as isize + 1, hy as isize) != id
                     || at(hx as isize, hy as isize - 1) != id
                     || at(hx as isize, hy as isize + 1) != id;
-                if outline && !boundary {
+                let fragment_edge = !boundary
+                    && fragment_ids.as_ref().is_some_and(|stored| {
+                        let own = stored[hy * halo_w as usize + hx];
+                        let at = |xx: isize, yy: isize| -> u64 {
+                            if xx < 0 || yy < 0 || xx >= halo_w as isize {
+                                own
+                            } else {
+                                stored
+                                    .get(yy as usize * halo_w as usize + xx as usize)
+                                    .copied()
+                                    .unwrap_or(own)
+                            }
+                        };
+                        // Only one side draws an edge between two fragments: the higher id.
+                        [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().any(|&(dx, dy)| {
+                            let other = at(hx as isize + dx, hy as isize + dy);
+                            other != own && other < own
+                        })
+                    });
+                if outline && !boundary && !fragment_edge {
                     continue;
                 }
                 let color = if gate_highlight && boundary {
@@ -2509,6 +2551,13 @@ impl FeatureStore {
                         .get(&id)
                         .copied()
                         .unwrap_or_else(|| hashed_color(id))
+                };
+                // A fragment boundary inside a segment: the segment colour lifted towards white.
+                let color = if fragment_edge {
+                    let lift = |c: u8| ((c as u16 + 2 * 255) / 3) as u8;
+                    [lift(color[0]), lift(color[1]), lift(color[2]), color[3]]
+                } else {
+                    color
                 };
                 let out = (y as usize * width as usize + x as usize) * 4;
                 rgba[out..out + 3].copy_from_slice(&color[..3]);
@@ -4066,6 +4115,7 @@ fn open_label(root: &Path, name: String) -> Result<LabelLayer, String> {
         colors,
         properties,
         segment_map,
+        region_graph: segment_map::discover_region_graph(root),
     })
 }
 
@@ -4089,6 +4139,7 @@ fn open_staged_label(root: &Path) -> Result<LabelLayer, String> {
         colors: HashMap::new(),
         properties: HashMap::new(),
         segment_map: None,
+        region_graph: None,
     })
 }
 fn shape_xyz(shape: &[u64], axes: &[String]) -> Result<[u32; 3], String> {
@@ -5223,6 +5274,7 @@ mod tests {
                     0,
                     0,
                     512,
+                    false,
                     false,
                     None,
                     1.0,

@@ -1597,6 +1597,22 @@ fn app_router(
             post(undo_dataset_segment_map),
         )
         .route(
+            "/v1/datasets/{dataset}/labels/{label}/segment-map/redo",
+            post(redo_dataset_segment_map),
+        )
+        .route(
+            "/v1/datasets/{dataset}/labels/{label}/segment-map/split",
+            post(split_dataset_segment),
+        )
+        .route(
+            "/v1/datasets/{dataset}/labels/{label}/segment-map/detach",
+            post(detach_dataset_fragment),
+        )
+        .route(
+            "/v1/datasets/{dataset}/labels/{label}/segment-map/segments/{segment}",
+            get(dataset_segment_info),
+        )
+        .route(
             "/v1/datasets/{dataset}/segmentations/trash",
             get(dataset_segmentation_trash),
         )
@@ -6184,6 +6200,7 @@ async fn dataset_label_tile(
             tile_y,
             XY_TILE_EDGE,
             query.outline,
+            query.fragments,
             query.selected,
             query.opacity,
             query.z,
@@ -6273,6 +6290,7 @@ async fn dataset_label_plane_tile(
             tile_v,
             XY_TILE_EDGE,
             query.outline,
+            query.fragments,
             query.selected,
             query.opacity,
             query.t,
@@ -6842,6 +6860,92 @@ async fn undo_dataset_segment_map(
         })?
         .map(Json)
         .map_err(segment_map_error)
+}
+
+/// `POST .../labels/{label}/segment-map/redo`: re-apply the latest undone map edit.
+async fn redo_dataset_segment_map(
+    State(state): State<AppState>,
+    identity: Option<Extension<Identity>>,
+    AxumPath((dataset, label)): AxumPath<(String, String)>,
+    Json(request): Json<feature_store::SegmentUndoRequest>,
+) -> Result<Json<feature_store::SegmentMapEditResponse>, ApiError> {
+    let root = state.resolve_features(&dataset)?;
+    let features = state.features.clone();
+    let author = identity.map(|Extension(identity)| identity.0);
+    tokio::task::spawn_blocking(move || features.redo_segment_map(&root, &label, request, author))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "segment map redo task failed".into(),
+            )
+        })?
+        .map(Json)
+        .map_err(segment_map_error)
+}
+
+/// `POST .../labels/{label}/segment-map/split`: split a segment between seed sets A and B
+/// along the minimum cut of the label's region graph; side B gets a new segment id.
+async fn split_dataset_segment(
+    State(state): State<AppState>,
+    identity: Option<Extension<Identity>>,
+    AxumPath((dataset, label)): AxumPath<(String, String)>,
+    Json(request): Json<feature_store::SegmentSplitRequest>,
+) -> Result<Json<feature_store::SegmentSplitResponse>, ApiError> {
+    let root = state.resolve_features(&dataset)?;
+    let features = state.features.clone();
+    let author = identity.map(|Extension(identity)| identity.0);
+    tokio::task::spawn_blocking(move || features.split_segment(&root, &label, request, author))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "segment split task failed".into(),
+            )
+        })?
+        .map(Json)
+        .map_err(segment_map_error)
+}
+
+/// `POST .../labels/{label}/segment-map/detach`: move one fragment into a new segment.
+async fn detach_dataset_fragment(
+    State(state): State<AppState>,
+    identity: Option<Extension<Identity>>,
+    AxumPath((dataset, label)): AxumPath<(String, String)>,
+    Json(request): Json<feature_store::SegmentDetachRequest>,
+) -> Result<Json<feature_store::SegmentMapEditResponse>, ApiError> {
+    let root = state.resolve_features(&dataset)?;
+    let features = state.features.clone();
+    let author = identity.map(|Extension(identity)| identity.0);
+    tokio::task::spawn_blocking(move || features.detach_fragment(&root, &label, request, author))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "fragment detach task failed".into(),
+            )
+        })?
+        .map(Json)
+        .map_err(segment_map_error)
+}
+
+/// `GET .../labels/{label}/segment-map/segments/{segment}`: a segment's fragments.
+async fn dataset_segment_info(
+    State(state): State<AppState>,
+    AxumPath((dataset, label, segment)): AxumPath<(String, String, u64)>,
+) -> Result<Json<feature_store::SegmentInfo>, ApiError> {
+    let root = state.resolve_features(&dataset)?;
+    let features = state.features.clone();
+    tokio::task::spawn_blocking(move || features.segment_info(&root, &label, segment))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "segment info task failed".into(),
+            )
+        })?
+        .map(Json)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))
 }
 
 async fn mutate_dataset_object_review(
@@ -9879,6 +9983,146 @@ mod tests {
             HeaderValue::from_str(csrf).unwrap(),
         );
         headers
+    }
+
+    #[tokio::test]
+    async fn segment_map_routes_split_redo_detach_and_list_fragments() {
+        let dataset = feature_store::segment_map_split_fixture();
+        let (render_queue, _receiver) = mpsc::channel(1);
+        let (jobs, auth) = test_services();
+        let state = AppState {
+            datasets: Arc::new(RwLock::new(HashMap::from([(
+                "em".to_owned(),
+                dataset.path().to_owned(),
+            )]))),
+            dataset_entries: Arc::new(Vec::new().into()),
+            overlays: Arc::new(RwLock::new(HashMap::new())),
+            registry_config: RegistryConfig::default(),
+            render_queue,
+            next_session_id: Arc::new(AtomicU64::new(1)),
+            sessions: SessionStore::default(),
+            annotations: AnnotationStore::default(),
+            features: FeatureStore::default(),
+            jobs,
+            auth,
+            model_catalog: ModelCatalog::default(),
+            sam: None,
+            sam_masks: SamMaskStore::default(),
+            annotation_snapshots: AnnotationSnapshotStore::default(),
+            movies: MovieStore::default(),
+        };
+        let app = app_router(state, Vec::new(), None);
+        let call = |method: &'static str, uri: String, body: Option<serde_json::Value>| {
+            let app = app.clone();
+            async move {
+                let mut request = Request::builder().method(method).uri(uri);
+                if body.is_some() {
+                    request = request.header(header::CONTENT_TYPE, "application/json");
+                }
+                let body = body.map_or_else(Body::empty, |json| Body::from(json.to_string()));
+                let response = app.oneshot(request.body(body).unwrap()).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                (status, bytes)
+            }
+        };
+        let json = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).unwrap();
+        let base = "/v1/datasets/em/labels/frag";
+
+        let (status, body) = call("GET", format!("{base}/segment-map/segments/10"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["fragmentCount"], 5);
+
+        let split = |expected: u64| {
+            Some(serde_json::json!({
+                "expectedRevision": expected, "segment": 10,
+                "seedsA": [[0, 0, 0]], "seedsB": [4]
+            }))
+        };
+        let (status, body) = call("POST", format!("{base}/segment-map/split"), split(0)).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let body = json(&body);
+        assert_eq!(
+            (body["segmentA"].as_u64(), body["segmentB"].as_u64()),
+            (Some(10), Some(11))
+        );
+        assert_eq!(
+            (body["fragmentsA"].as_u64(), body["fragmentsB"].as_u64()),
+            (Some(2), Some(3))
+        );
+        assert_eq!(body["status"]["revision"], 1);
+        assert_eq!(body["status"]["regionGraph"], true);
+        let (status, _) = call("POST", format!("{base}/segment-map/split"), split(0)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (status, body) = call(
+            "POST",
+            format!("{base}/segment-map/undo"),
+            Some(serde_json::json!({"expectedRevision": 1})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["status"]["canRedo"], true);
+        let (status, _) = call(
+            "POST",
+            format!("{base}/segment-map/redo"),
+            Some(serde_json::json!({"expectedRevision": 1})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, body) = call(
+            "POST",
+            format!("{base}/segment-map/redo"),
+            Some(serde_json::json!({"expectedRevision": 2})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body = json(&body);
+        assert_eq!(
+            (body["edit"]["op"].as_str(), body["edit"]["redoes"].as_u64()),
+            (Some("redo"), Some(2))
+        );
+        assert_eq!(body["status"]["canRedo"], false);
+
+        let (status, body) = call("GET", format!("{base}/value?x=5&y=0"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["id"], 11);
+
+        // detach fragment 1 (voxel z=0, y=2, x=1) out of segment 10
+        let (status, body) = call(
+            "POST",
+            format!("{base}/segment-map/detach"),
+            Some(serde_json::json!({"expectedRevision": 3, "point": [0, 2, 1]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(json(&body)["edit"]["segments"], serde_json::json!([12]));
+        let (status, body) = call("GET", format!("{base}/segment-map/segments/10"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["fragments"], serde_json::json!([2]));
+        let (status, _) = call(
+            "POST",
+            format!("{base}/segment-map/detach"),
+            Some(serde_json::json!({"expectedRevision": 4, "fragment": 2})),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "2 is alone in segment 10 now"
+        );
+
+        // show-fragments tiles
+        let (status, body) = call(
+            "GET",
+            format!("{base}/tiles/xy/0/0/0/0?outline=true&fragments=true&segmentMapRevision=4"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert!(body.starts_with(b"\x89PNG"));
     }
 
     #[tokio::test]

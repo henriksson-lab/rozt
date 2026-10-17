@@ -8,10 +8,21 @@
 //! the dataset's map (or empty, when the label has none), so read-only datasets can be
 //! proofread. Without a state root, edits go to the map inside the dataset; a label without
 //! one gets `labels/<name>/segment-map` and the attribute on its first edit.
+//!
+//! Splitting needs the supervoxel region adjacency graph a pipeline publishes next to the
+//! fragments (`attributes.region_graph = {"version": 1, "path": "region-graph.bin", "format":
+//! "blockflow-rag", "value": "boundary probability"}`, blockflow `Rag::to_bytes`). It is loaded
+//! on the first split of a layer and kept (with its adjacency index) until the file changes; a
+//! split is then an exact minimum cut over the segment's subgraph
+//! (`blockflow::ops::segment_split`), and side B is assigned to a new segment id.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+use blockflow::ops::rag::Rag;
+use blockflow::ops::segment_split::{split_segment, RagIndex, SplitOptions};
 
 use ngff_label_map::store::{self, SegmentMapStore};
 use ngff_label_map::{EditMeta, EditRecord, LoadedSegmentMap, SegmentMap, SegmentMapState};
@@ -54,6 +65,90 @@ impl SegmentMapCache {
     }
 }
 
+/// The `attributes.region_graph` of a label group, resolved to the file, if declared and valid.
+pub(super) fn discover_region_graph(label_dir: &Path) -> Option<PathBuf> {
+    let attributes = [label_dir.join("zarr.json"), label_dir.join(".zattrs")]
+        .into_iter()
+        .filter_map(|path| std::fs::read(path).ok())
+        .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .find_map(|json| {
+            json.get("attributes")
+                .unwrap_or(&json)
+                .get("region_graph")
+                .cloned()
+        })?;
+    let version = attributes.get("version").and_then(|v| v.as_u64());
+    let format = attributes.get("format").and_then(|v| v.as_str());
+    let path = attributes.get("path").and_then(|v| v.as_str())?;
+    let relative = Path::new(path);
+    if version != Some(1)
+        || format.is_some_and(|f| f != "blockflow-rag")
+        || relative.is_absolute()
+        || relative
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        eprintln!(
+            "label {}: ignoring its region graph declaration {attributes}",
+            label_dir.display()
+        );
+        return None;
+    }
+    Some(label_dir.join(relative))
+}
+
+/// A loaded region graph with its adjacency index.
+pub(super) struct RegionGraph {
+    rag: Rag,
+    index: RagIndex,
+    stamp: (u64, Option<SystemTime>),
+}
+
+type GraphSlot = Arc<Mutex<Option<Arc<RegionGraph>>>>;
+
+/// Region graphs by file. Each has its own lock, so loading one (seconds for gigabytes) does
+/// not block another layer; a changed file (size or mtime) is reloaded on next use.
+#[derive(Clone, Default)]
+pub(super) struct RegionGraphCache {
+    slots: Arc<Mutex<HashMap<PathBuf, GraphSlot>>>,
+}
+
+impl RegionGraphCache {
+    fn get(&self, path: &Path) -> Result<Arc<RegionGraph>, String> {
+        let slot = self
+            .slots
+            .lock()
+            .map_err(|_| "region graph cache lock was poisoned")?
+            .entry(path.to_owned())
+            .or_default()
+            .clone();
+        let mut graph = slot.lock().map_err(|_| "region graph lock was poisoned")?;
+        let metadata = std::fs::metadata(path)
+            .map_err(|error| format!("region graph {}: {error}", path.display()))?;
+        let stamp = (metadata.len(), metadata.modified().ok());
+        if let Some(loaded) = graph.as_ref().filter(|g| g.stamp == stamp) {
+            return Ok(loaded.clone());
+        }
+        let started = std::time::Instant::now();
+        let bytes = std::fs::read(path)
+            .map_err(|error| format!("region graph {}: {error}", path.display()))?;
+        let rag = Rag::from_bytes(&bytes)
+            .map_err(|error| format!("region graph {}: {error}", path.display()))?;
+        drop(bytes);
+        let index = RagIndex::new(&rag).map_err(|error| error.to_string())?;
+        eprintln!(
+            "region graph {}: {} nodes, {} edges loaded in {:.1} s",
+            path.display(),
+            rag.node_count(),
+            rag.edge_count(),
+            started.elapsed().as_secs_f64()
+        );
+        let loaded = Arc::new(RegionGraph { rag, index, stamp });
+        *graph = Some(loaded.clone());
+        Ok(loaded)
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SegmentMapStatus {
@@ -65,6 +160,12 @@ pub struct SegmentMapStatus {
     /// The revision an undo would revert.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub undo_revision: Option<u64>,
+    pub can_redo: bool,
+    /// The undo record a redo would revert.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redo_revision: Option<u64>,
+    /// The label declares a region graph, so split is available.
+    pub region_graph: bool,
     /// Fragments with an explicit entry.
     pub fragments: usize,
     /// `dataset`, `state` or `none`: where the map in use lives.
@@ -83,6 +184,8 @@ pub struct SegmentMapEdit {
     pub moved_fragments: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub undoes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redoes: Option<u64>,
 }
 
 impl From<&EditRecord> for SegmentMapEdit {
@@ -93,6 +196,7 @@ impl From<&EditRecord> for SegmentMapEdit {
             segments: record.segments.clone(),
             moved_fragments: record.moves.len(),
             undoes: record.undoes,
+            redoes: record.redoes,
         }
     }
 }
@@ -118,6 +222,77 @@ pub struct SegmentUndoRequest {
 pub struct SegmentMapEditResponse {
     pub edit: SegmentMapEdit,
     pub status: SegmentMapStatus,
+}
+
+/// A seed of a split: a fragment id, or a level-0 voxel `[z, y, x]` whose fragment is used.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum SeedRef {
+    Fragment(u64),
+    Voxel([u32; 3]),
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SegmentSplitRequest {
+    pub expected_revision: u64,
+    /// The segment to split; when absent, the segment of the first seed of A.
+    #[serde(default)]
+    pub segment: Option<u64>,
+    pub seeds_a: Vec<SeedRef>,
+    pub seeds_b: Vec<SeedRef>,
+    /// Timepoint the voxel seeds are read at.
+    #[serde(default)]
+    pub t: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentSplitResponse {
+    pub edit: SegmentMapEdit,
+    pub status: SegmentMapStatus,
+    /// The segment id side A keeps (the split segment's id).
+    pub segment_a: u64,
+    /// The new segment id of side B.
+    pub segment_b: u64,
+    pub fragments_a: usize,
+    pub fragments_b: usize,
+    /// RAG edges the cut separates.
+    pub cut_edges: usize,
+    /// Fragments without a RAG path to any seed, given to the larger side.
+    pub unseeded: usize,
+}
+
+/// Detach one fragment into a new segment of its own.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SegmentDetachRequest {
+    pub expected_revision: u64,
+    #[serde(default)]
+    pub fragment: Option<u64>,
+    /// Level-0 voxel `[z, y, x]`, when `fragment` is not given.
+    #[serde(default)]
+    pub point: Option<[u32; 3]>,
+    #[serde(default)]
+    pub t: u32,
+}
+
+/// `GET .../segment-map/segments/{segment}`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentInfo {
+    pub segment: u64,
+    pub fragment_count: usize,
+    /// The first fragments, ascending (at most [`SEGMENT_INFO_FRAGMENTS`]).
+    pub fragments: Vec<u64>,
+    pub truncated: bool,
+    pub revision: u64,
+}
+
+pub const SEGMENT_INFO_FRAGMENTS: usize = 1000;
+
+fn invalid(message: impl Into<String>) -> ngff_label_map::Error {
+    ngff_label_map::Error::Invalid(message.into())
 }
 
 impl FeatureStore {
@@ -196,26 +371,37 @@ impl FeatureStore {
     pub fn segment_map_status(&self, root: &Path, name: &str) -> Result<SegmentMapStatus, String> {
         let label = self.label_layer(root, name)?;
         let storage = self.active_segment_map(root, &label).map(|(_, s)| s);
+        let region_graph = label.region_graph.is_some();
         let status = self.with_segment_map(root, &label, |loaded| {
-            Self::status_of(loaded.state(), storage.unwrap_or("none"))
+            Self::status_of(loaded.state(), storage.unwrap_or("none"), region_graph)
         })?;
         Ok(status.unwrap_or(SegmentMapStatus {
             present: false,
             revision: 0,
             can_undo: false,
             undo_revision: None,
+            can_redo: false,
+            redo_revision: None,
+            region_graph,
             fragments: 0,
             storage: "none",
             last_edit: None,
         }))
     }
 
-    fn status_of(state: &SegmentMapState, storage: &'static str) -> SegmentMapStatus {
+    fn status_of(
+        state: &SegmentMapState,
+        storage: &'static str,
+        region_graph: bool,
+    ) -> SegmentMapStatus {
         SegmentMapStatus {
             present: true,
             revision: state.revision(),
             can_undo: state.can_undo(),
             undo_revision: state.undo_target(),
+            can_redo: state.can_redo(),
+            redo_revision: state.redo_target(),
+            region_graph,
             fragments: state.map().len(),
             storage,
             last_edit: state.records().last().map(SegmentMapEdit::from),
@@ -280,7 +466,193 @@ impl FeatureStore {
             .map_err(|error| error.to_string())?;
         Ok(SegmentMapEditResponse {
             edit: SegmentMapEdit::from(&record),
-            status: Self::status_of(loaded.state(), storage),
+            status: Self::status_of(loaded.state(), storage, label.region_graph.is_some()),
+        })
+    }
+
+    /// Redo the latest undone edit of label `name`'s map if it is at `expected_revision`.
+    pub fn redo_segment_map(
+        &self,
+        root: &Path,
+        name: &str,
+        request: SegmentUndoRequest,
+        author: Option<String>,
+    ) -> Result<SegmentMapEditResponse, String> {
+        self.edit_segment_map(
+            root,
+            name,
+            request.expected_revision,
+            author,
+            SegmentMapState::plan_redo,
+        )
+    }
+
+    /// The fragment stored at level-0 voxel `[z, y, x]`.
+    fn fragment_at(label: &LabelLayer, [z, y, x]: [u32; 3], t: u32) -> Result<u64, String> {
+        let shape = label.levels[0];
+        if x >= shape[0] || y >= shape[1] || z >= shape[2] {
+            return Err(format!("voxel [{z}, {y}, {x}] lies outside the label"));
+        }
+        let (values, _, _) = super::read_label_region(label, 0, x, y, 1, 1, z, t)?;
+        Ok(values[0])
+    }
+
+    fn resolve_seeds(label: &LabelLayer, seeds: &[SeedRef], t: u32) -> Result<Vec<u64>, String> {
+        seeds
+            .iter()
+            .map(|seed| match *seed {
+                SeedRef::Fragment(fragment) => Ok(fragment),
+                SeedRef::Voxel(voxel) => Self::fragment_at(label, voxel, t),
+            })
+            .collect()
+    }
+
+    /// An id above every fragment and segment the map or the region graph knows.
+    fn unused_segment_id(state: &SegmentMapState, graph_max: u64) -> u64 {
+        state
+            .map()
+            .entries()
+            .map(|(fragment, segment)| fragment.max(segment))
+            .chain([graph_max])
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
+    /// Fragment count (and the first fragments) of one segment.
+    pub fn segment_info(
+        &self,
+        root: &Path,
+        name: &str,
+        segment: u64,
+    ) -> Result<SegmentInfo, String> {
+        let label = self.label_layer(root, name)?;
+        let info = self.with_segment_map(root, &label, |loaded| {
+            let map = loaded.map();
+            let mut fragments = map.fragments_of(segment);
+            let fragment_count = fragments.len();
+            let truncated = fragments.len() > SEGMENT_INFO_FRAGMENTS;
+            fragments.truncate(SEGMENT_INFO_FRAGMENTS);
+            SegmentInfo {
+                segment,
+                fragment_count,
+                fragments,
+                truncated,
+                revision: loaded.revision(),
+            }
+        })?;
+        // Without a map every id is its own single fragment.
+        Ok(info.unwrap_or(SegmentInfo {
+            segment,
+            fragment_count: usize::from(segment != 0),
+            fragments: if segment == 0 { vec![] } else { vec![segment] },
+            truncated: false,
+            revision: 0,
+        }))
+    }
+
+    /// Split a segment between seed sets A and B along the minimum cut of its region graph;
+    /// side B moves to a new segment id.
+    pub fn split_segment(
+        &self,
+        root: &Path,
+        name: &str,
+        request: SegmentSplitRequest,
+        author: Option<String>,
+    ) -> Result<SegmentSplitResponse, String> {
+        let label = self.label_layer(root, name)?;
+        let graph_path = label.region_graph.clone().ok_or(
+            "this label declares no region graph (attributes.region_graph), so it cannot be split",
+        )?;
+        let seeds_a = Self::resolve_seeds(&label, &request.seeds_a, request.t)?;
+        let seeds_b = Self::resolve_seeds(&label, &request.seeds_b, request.t)?;
+        if seeds_a.is_empty() || seeds_b.is_empty() {
+            return Err("a split needs at least one seed on each side".into());
+        }
+        let graph = self.region_graphs.get(&graph_path)?;
+        let graph_max = u64::from(graph.index.max_label());
+        let mut outcome = None;
+        let response = self.edit_segment_map(
+            root,
+            name,
+            request.expected_revision,
+            author,
+            |state| {
+                let map = state.map();
+                let segment = match request.segment {
+                    Some(segment) => segment,
+                    None => map.get(seeds_a[0]),
+                };
+                if segment == 0 {
+                    return Err(invalid("background cannot be split"));
+                }
+                for &seed in seeds_a.iter().chain(&seeds_b) {
+                    let owner = map.get(seed);
+                    if seed == 0 || owner != segment {
+                        return Err(invalid(format!(
+                            "seed fragment {seed} belongs to segment {owner}, not to segment {segment}"
+                        )));
+                    }
+                }
+                let fragments = map.fragments_of(segment);
+                let split = split_segment(
+                    &graph.rag,
+                    &graph.index,
+                    &fragments,
+                    &seeds_a,
+                    &seeds_b,
+                    &SplitOptions::default(),
+                )
+                .map_err(|error| invalid(error.to_string()))?;
+                let new_id = Self::unused_segment_id(state, graph_max);
+                let record = state.plan_assign(&split.parts[1], new_id)?;
+                outcome = Some((segment, new_id, split));
+                Ok(record)
+            },
+        )?;
+        let (segment_a, segment_b, split) = outcome.expect("the plan ran");
+        Ok(SegmentSplitResponse {
+            edit: response.edit,
+            status: response.status,
+            segment_a,
+            segment_b,
+            fragments_a: split.parts[0].len(),
+            fragments_b: split.parts[1].len(),
+            cut_edges: split.cut_edges,
+            unseeded: split.unseeded.len(),
+        })
+    }
+
+    /// Move one fragment into a new segment of its own.
+    pub fn detach_fragment(
+        &self,
+        root: &Path,
+        name: &str,
+        request: SegmentDetachRequest,
+        author: Option<String>,
+    ) -> Result<SegmentMapEditResponse, String> {
+        let label = self.label_layer(root, name)?;
+        let fragment = match (request.fragment, request.point) {
+            (Some(fragment), _) => fragment,
+            (None, Some(point)) => Self::fragment_at(&label, point, request.t)?,
+            (None, None) => return Err("give a fragment id or a point".into()),
+        };
+        if fragment == 0 {
+            return Err("background cannot be detached".into());
+        }
+        let graph_max = match &label.region_graph {
+            Some(path) => u64::from(self.region_graphs.get(path)?.index.max_label()),
+            None => 0,
+        };
+        self.edit_segment_map(root, name, request.expected_revision, author, |state| {
+            let segment = state.map().get(fragment);
+            if state.map().segment_size(segment) <= 1 {
+                return Err(invalid(format!(
+                    "fragment {fragment} is already the only fragment of segment {segment}"
+                )));
+            }
+            let new_id = Self::unused_segment_id(state, graph_max.max(fragment));
+            state.plan_assign(&[fragment], new_id)
         })
     }
 
@@ -367,12 +739,241 @@ pub(crate) fn fixture(with_map: bool) -> tempfile::TempDir {
     root
 }
 
+/// A 4 x 8 label of four fragments, two columns each, all in segment 10, with a region graph
+/// whose only strong membrane is between fragments 2 and 3:
+///
+/// ```text
+/// 1 1 2 2 3 3 4 4      boundary probability: 1|2 0.05, 2|3 0.9, 3|4 0.05
+/// ```
+///
+/// Fragment 9 (one voxel at the bottom right corner instead of a 4) is in segment 10 too.
+#[cfg(test)]
+pub(crate) fn split_fixture() -> tempfile::TempDir {
+    use blockflow::ops::rag::{rag, RagOptions};
+    let root = tempfile::tempdir().unwrap();
+    let label = root.path().join("labels/frag");
+    std::fs::create_dir_all(label.join("0")).unwrap();
+    let attributes = serde_json::json!({
+        "multiscales": [{"axes": [{"name": "y"}, {"name": "x"}], "datasets": [{"path": "0"}]}],
+        "segment_map": {"version": 1, "path": "segment-map"},
+        "region_graph": {"version": 1, "path": "region-graph.bin", "format": "blockflow-rag",
+                         "value": "boundary probability"},
+    });
+    std::fs::write(label.join(".zattrs"), attributes.to_string()).unwrap();
+    let map = SegmentMap::from_pairs([(1, 10), (2, 10), (3, 10), (4, 10), (9, 10)])
+        .unwrap()
+        .with_complete(true);
+    SegmentMapStore::create(label.join("segment-map"), &map).unwrap();
+    std::fs::write(
+        label.join("0/.zarray"),
+        r#"{"zarr_format":2,"shape":[4,8],"chunks":[4,8],"dtype":"<u8","compressor":null,"fill_value":0,"order":"C","filters":null}"#,
+    )
+    .unwrap();
+    let mut ids = ndarray::Array3::<u32>::zeros((1, 4, 8));
+    let mut evidence = ndarray::Array3::<f64>::from_elem((1, 4, 8), 0.05);
+    for y in 0..4 {
+        for x in 0..8 {
+            ids[[0, y, x]] = (x / 2) as u32 + 1;
+            if x == 3 || x == 4 {
+                evidence[[0, y, x]] = 0.9;
+            }
+        }
+    }
+    ids[[0, 3, 7]] = 9;
+    let graph = rag(
+        ids.view(),
+        evidence.view(),
+        None,
+        &RagOptions::new([1.0, 1.0, 1.0], 0, (0.0, 1.0)),
+    )
+    .unwrap();
+    std::fs::write(label.join("region-graph.bin"), graph.to_bytes()).unwrap();
+    std::fs::write(
+        label.join("0/0.0"),
+        ids.iter()
+            .flat_map(|&v| u64::from(v).to_le_bytes())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    root
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use newvolim_protocol::OrthogonalPlane;
 
+    fn split(a: Vec<SeedRef>, b: Vec<SeedRef>, expected_revision: u64) -> SegmentSplitRequest {
+        SegmentSplitRequest {
+            expected_revision,
+            segment: None,
+            seeds_a: a,
+            seeds_b: b,
+            t: 0,
+        }
+    }
+
+    #[test]
+    fn split_cuts_the_strong_membrane_and_redo_reapplies_it() {
+        let root = split_fixture();
+        let store = FeatureStore::default();
+        let status = store.segment_map_status(root.path(), "frag").unwrap();
+        assert!(status.region_graph);
+        assert!(store.manifest(root.path()).unwrap().labels[0].has_region_graph);
+        assert_eq!(
+            store
+                .segment_info(root.path(), "frag", 10)
+                .unwrap()
+                .fragment_count,
+            5
+        );
+        // seeds: fragment 1 by id, and the voxel z=0, y=0, x=6 (fragment 4)
+        let response = store
+            .split_segment(
+                root.path(),
+                "frag",
+                split(
+                    vec![SeedRef::Fragment(1)],
+                    vec![SeedRef::Voxel([0, 0, 6])],
+                    0,
+                ),
+                None,
+            )
+            .unwrap();
+        assert_eq!(response.segment_a, 10);
+        assert_eq!(
+            response.segment_b, 11,
+            "an id above every fragment and segment"
+        );
+        // fragment 9 touches only fragment 4, so it follows side B
+        assert_eq!((response.fragments_a, response.fragments_b), (2, 3));
+        assert_eq!(response.status.revision, 1);
+        let at = |x, y| {
+            store
+                .inspect_label(root.path(), "frag", x, y, 0)
+                .unwrap()
+                .id
+        };
+        assert_eq!((at(0, 0), at(3, 0), at(4, 0), at(7, 3)), (10, 10, 11, 11));
+        // stale revision is a conflict
+        let stale = store
+            .split_segment(
+                root.path(),
+                "frag",
+                split(vec![SeedRef::Fragment(1)], vec![SeedRef::Fragment(2)], 0),
+                None,
+            )
+            .unwrap_err();
+        assert!(stale.contains("revision conflict"), "{stale}");
+        // seeds in different segments are refused
+        let mixed = store
+            .split_segment(
+                root.path(),
+                "frag",
+                split(vec![SeedRef::Fragment(1)], vec![SeedRef::Fragment(4)], 1),
+                None,
+            )
+            .unwrap_err();
+        assert!(mixed.contains("belongs to segment 11"), "{mixed}");
+        let undone = store
+            .undo_segment_map(
+                root.path(),
+                "frag",
+                SegmentUndoRequest {
+                    expected_revision: 1,
+                },
+                None,
+            )
+            .unwrap();
+        assert!(undone.status.can_redo);
+        assert_eq!(at(4, 0), 10);
+        let redone = store
+            .redo_segment_map(
+                root.path(),
+                "frag",
+                SegmentUndoRequest {
+                    expected_revision: 2,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(redone.edit.redoes, Some(2));
+        assert!(!redone.status.can_redo);
+        assert_eq!(at(4, 0), 11);
+    }
+
+    #[test]
+    fn detach_moves_one_fragment_to_a_new_segment() {
+        let root = split_fixture();
+        let store = FeatureStore::default();
+        let response = store
+            .detach_fragment(
+                root.path(),
+                "frag",
+                SegmentDetachRequest {
+                    expected_revision: 0,
+                    fragment: None,
+                    point: Some([0, 1, 2]),
+                    t: 0,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(response.edit.segments, vec![11]);
+        let at = |x, y| {
+            store
+                .inspect_label(root.path(), "frag", x, y, 0)
+                .unwrap()
+                .id
+        };
+        assert_eq!((at(1, 1), at(2, 1), at(4, 1)), (10, 11, 10));
+        let info = store.segment_info(root.path(), "frag", 11).unwrap();
+        assert_eq!((info.fragment_count, info.fragments), (1, vec![2]));
+        // a lone fragment cannot be detached from itself
+        let alone = store
+            .detach_fragment(
+                root.path(),
+                "frag",
+                SegmentDetachRequest {
+                    expected_revision: 1,
+                    fragment: Some(2),
+                    point: None,
+                    t: 0,
+                },
+                None,
+            )
+            .unwrap_err();
+        assert!(alone.contains("only fragment"), "{alone}");
+    }
+
+    #[test]
+    fn fragment_outlines_are_drawn_inside_a_segment_on_request() {
+        let root = split_fixture();
+        let store = FeatureStore::default();
+        let plain = rgba_with(&store, root.path(), true, false, 8, 4);
+        let fragments = rgba_with(&store, root.path(), true, true, 8, 4);
+        // (2, 1) is fragment 2 next to fragment 1, inside segment 10
+        assert_eq!(plain[8 + 2][3], 0);
+        assert_ne!(fragments[8 + 2][3], 0);
+        // the fragment edge is lighter than the segment's own colour
+        let colour = super::super::hashed_color(10);
+        assert!(fragments[8 + 2][0] >= colour[0] && fragments[8 + 2] != colour);
+        // without a split request nothing else changed: segment outlines are the same pixels
+        assert_eq!(plain[0][3] != 0, fragments[0][3] != 0);
+    }
+
     fn rgba(store: &FeatureStore, root: &Path, outline: bool) -> Vec<[u8; 4]> {
+        rgba_with(store, root, outline, false, 6, 4)
+    }
+
+    fn rgba_with(
+        store: &FeatureStore,
+        root: &Path,
+        outline: bool,
+        fragments: bool,
+        width: u32,
+        height: u32,
+    ) -> Vec<[u8; 4]> {
         let frame = store
             .label_plane_rgba_at(
                 root,
@@ -384,6 +985,7 @@ mod tests {
                 0,
                 512,
                 outline,
+                fragments,
                 None,
                 1.0,
                 0,
@@ -391,7 +993,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert_eq!((frame.width(), frame.height()), (6, 4));
+        assert_eq!((frame.width(), frame.height()), (width, height));
         frame.pixels().as_chunks::<4>().0.to_vec()
     }
 
