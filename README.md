@@ -29,6 +29,8 @@ remain internal implementation identifiers.
 - Spatially indexed object and measurement overlays with dense-view protection, column coloring,
   numeric filters, and row inspection
 - First-class segmentation results with exact label/object identity pairing
+- Typed fragment, detection, track, and lineage identities with stable colors, time aware maps,
+  revisioned tracking edits, and exact cache generations ([extension specification](docs/identity-graph-v1.md))
 - Durable inclusion and deletion review for object tables and labels-only masks, with direct
   context-menu editing, undo, read-only dataset sidecars, and multi-client revision refresh
 - Exact 1D histogram and 2D scatter gating with rectangle or polygon gates and click-to-centre

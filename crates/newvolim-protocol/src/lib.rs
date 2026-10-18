@@ -1862,6 +1862,47 @@ pub struct ObjectsQuery {
     pub t: Option<u32>,
 }
 
+/// Domain-aware durable review mutation shared by browser and server. Numeric `ids` are the
+/// compatibility adapter; new callers send `entities`.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReviewOperation {
+    Include,
+    Exclude,
+    Delete,
+    Restore,
+    Undo,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviewMutation {
+    pub expected_revision: u64,
+    #[serde(default)]
+    pub ids: Vec<u64>,
+    #[serde(default)]
+    #[schemars(with = "Vec<serde_json::Value>")]
+    pub entities: Vec<ngff_label_map::EntityKey>,
+    pub operation: ReviewOperation,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TrackingEditRequest {
+    pub expected_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction_id: Option<String>,
+    #[schemars(with = "serde_json::Value")]
+    pub operation: ngff_label_map::TrackingEditOperation,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackingEditResponse {
+    pub revision: u64,
+    pub edit: ngff_label_map::TrackingEdit,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LabelTileQuery {
@@ -1872,6 +1913,10 @@ pub struct LabelTileQuery {
     pub outline: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected: Option<u64>,
+    /// JSON encoded `EntityKey`; new clients use this to select tracks or lineages as well as
+    /// the displayed numeric label. `selected` remains the legacy display-domain adapter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_entity: Option<String>,
     #[serde(default = "default_label_opacity")]
     pub opacity: f32,
     #[serde(default)]
@@ -1897,6 +1942,12 @@ pub struct LabelTileQuery {
     /// Explicit cache identity for the label's fragment -> segment map.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub segment_map_revision: Option<u64>,
+    /// Identity domain used to color the displayed label IDs, for example tracks or lineages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_domain: Option<ngff_label_map::DomainId>,
+    /// JSON encoded `ngff_label_map::Generation` for the complete stored-to-color path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_generation: Option<String>,
     /// Also draw the boundaries between fragments of one segment (a label with a segment map),
     /// lighter than segment boundaries.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1954,6 +2005,10 @@ pub struct ObjectOverlayRequest {
 pub struct SelectedLabel3dRequest {
     pub name: String,
     pub id: u64,
+    /// Typed selection. Older clients may omit it and use `id` in the display domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<serde_json::Value>")]
+    pub entity: Option<ngff_label_map::EntityKey>,
     pub color: [u8; 3],
     /// Apply directional lighting from the label surface normal.
     #[serde(default)]
@@ -1969,6 +2024,9 @@ pub struct SelectedLabel3dRequest {
     /// Makes marker caches follow edits to the fragment -> segment map.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub segment_map_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<serde_json::Value>")]
+    pub identity_generation: Option<ngff_label_map::Generation>,
 }
 
 fn default_opacity() -> f32 {
@@ -2093,6 +2151,7 @@ mod tests {
             v: 9,
             outline: true,
             selected: None,
+            selected_entity: None,
             opacity: 0.5,
             z: 3,
             t: 6,
@@ -2104,6 +2163,8 @@ mod tests {
             toggled_only: true,
             review_revision: Some(7),
             segment_map_revision: Some(4),
+            color_domain: Some(ngff_label_map::DomainId::new("cells.tracks").unwrap()),
+            identity_generation: Some("[]".into()),
             fragments: true,
             gate: None,
             highlight_gate: None,
@@ -2111,11 +2172,48 @@ mod tests {
         let wire = serde_urlencoded::to_string(&query).unwrap();
         assert!(wire.contains("reviewRevision=7"));
         assert!(wire.contains("segmentMapRevision=4"));
+        assert!(wire.contains("colorDomain=cells.tracks"));
         assert!(wire.contains("fragments=true"));
         assert_eq!(
             serde_urlencoded::from_str::<LabelTileQuery>(&wire).unwrap(),
             query
         );
+    }
+
+    #[test]
+    fn identity_mutations_are_one_shared_strict_camel_case_contract() {
+        let entity = ngff_label_map::EntityKey {
+            domain: ngff_label_map::DomainId::new("cells.detections").unwrap(),
+            id: ngff_label_map::ScopedId::at_time(3, 42),
+        };
+        let review = ReviewMutation {
+            expected_revision: 7,
+            ids: Vec::new(),
+            entities: vec![entity.clone()],
+            operation: ReviewOperation::Exclude,
+        };
+        let wire = serde_json::to_value(&review).unwrap();
+        assert_eq!(wire["expectedRevision"], 7);
+        assert_eq!(wire["entities"][0]["timepoint"], 3);
+        assert!(serde_json::from_value::<ReviewMutation>(serde_json::json!({
+            "expected_revision": 7,
+            "entities": [entity],
+            "operation": "exclude"
+        }))
+        .is_err());
+
+        let edit = TrackingEditRequest {
+            expected_revision: 2,
+            transaction_id: Some("tx-1".into()),
+            operation: ngff_label_map::TrackingEditOperation::Unlink {
+                from: ngff_label_map::ScopedId::at_time(0, 1),
+                to: ngff_label_map::ScopedId::at_time(1, 2),
+            },
+        };
+        let wire = serde_json::to_value(&edit).unwrap();
+        assert_eq!(wire["expectedRevision"], 2);
+        assert_eq!(wire["transactionId"], "tx-1");
+        assert_eq!(wire["operation"]["op"], "unlink");
     }
 
     #[test]

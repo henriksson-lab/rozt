@@ -520,12 +520,18 @@ pub struct LabelUiState {
     pub expanded: bool,
     pub visible: bool,
     pub opacity: f64,
+    /// Identity domain used for deterministic label colors; `None` uses the display domain.
+    pub color_domain: Option<ngff_label_map::DomainId>,
     pub outline: bool,
     /// Draw the boundary of the label currently beneath the pointer without outlining every ID.
     pub hover_outline: bool,
+    /// Tint source fragments and draw their internal seams for this label layer.
+    pub show_fragments: bool,
     pub isolate: bool,
     /// Render the selected mask's sampled voxel surface in the 3D pane.
     pub highlight_selected_3d: bool,
+    /// RGB colour used for this label layer's selected mask in the 3D pane.
+    pub selected_3d_color: [u8; 3],
     /// Colour the sampled surface using normals derived from the mask boundary.
     pub shade_selected_3d: bool,
     /// Hide intensity volume rendering while this selected surface is enabled.
@@ -4515,10 +4521,13 @@ impl Session {
                                         // them initially, but load pixels only after enabling one.
                                         visible: false,
                                         opacity: 0.65,
+                                        color_domain: None,
                                         outline: false,
                                         hover_outline: false,
+                                        show_fragments: false,
                                         isolate: false,
                                         highlight_selected_3d: true,
+                                        selected_3d_color: [0, 229, 255],
                                         shade_selected_3d: true,
                                         selected_surface_only: false,
                                         selected_surface_excludes_volume_boundary: false,
@@ -4744,6 +4753,21 @@ impl Session {
                 {
                     layer.selected = None;
                 }
+                if let Some(graph) = &layer.summary.identity_graph {
+                    let partition_relations = graph
+                        .relations
+                        .iter()
+                        .filter(|relation| relation.kind == ngff_label_map::RelationKind::Partition)
+                        .map(|relation| relation.name.as_str())
+                        .collect::<std::collections::BTreeSet<_>>();
+                    for generation in layer.summary.identity_generations.values_mut() {
+                        for component in &mut generation.0 {
+                            if partition_relations.contains(component.relation.as_str()) {
+                                component.revision = status.revision;
+                            }
+                        }
+                    }
+                }
                 layer.segment_map = Some(status);
             }
         });
@@ -4758,6 +4782,29 @@ impl Session {
             .as_ref()
             .filter(|status| status.present)
             .map(|status| status.revision)
+    }
+
+    fn identity_generation(layer: &LabelUiState) -> Option<&ngff_label_map::Generation> {
+        let target = layer.color_domain.as_ref().or_else(|| {
+            layer
+                .summary
+                .identity_graph
+                .as_ref()
+                .map(|graph| &graph.default_display_domain)
+        })?;
+        layer.summary.identity_generations.get(target)
+    }
+
+    fn selection_generation(
+        layer: &LabelUiState,
+        selected: &LabelInspection,
+    ) -> Option<ngff_label_map::Generation> {
+        selected
+            .display_entity
+            .as_ref()
+            .and_then(|entity| layer.summary.identity_generations.get(&entity.domain))
+            .or_else(|| Self::identity_generation(layer))
+            .cloned()
     }
 
     /// Merge segments `a` and `b` of label `name` at the revision this client last saw.
@@ -4825,16 +4872,46 @@ impl Session {
     }
 
     fn mutate_label_review(self, name: String, ids: Vec<u64>, operation: ReviewOperation) {
-        let (Some(dataset), Some(review)) = (
-            self.dataset.get_untracked(),
-            self.label_layers
-                .get_untracked()
-                .iter()
-                .find(|layer| layer.summary.name == name)
-                .and_then(|layer| layer.review.clone()),
-        ) else {
+        let Some(dataset) = self.dataset.get_untracked() else {
             return;
         };
+        let Some(layer) = self
+            .label_layers
+            .get_untracked()
+            .into_iter()
+            .find(|layer| layer.summary.name == name)
+        else {
+            return;
+        };
+        let Some(review) = layer.review.clone() else {
+            return;
+        };
+        let timepoint = self.timepoint.get_untracked();
+        let entities = layer
+            .summary
+            .identity_graph
+            .as_ref()
+            .and_then(|graph| {
+                let domain = graph.default_display_domain.clone();
+                let scope = graph.domains.get(&domain)?.scope;
+                Some(
+                    ids.iter()
+                        .copied()
+                        .map(|local_id| ngff_label_map::EntityKey {
+                            domain: domain.clone(),
+                            id: match scope {
+                                ngff_label_map::IdScope::Dataset => {
+                                    ngff_label_map::ScopedId::dataset(local_id)
+                                }
+                                ngff_label_map::IdScope::Timepoint => {
+                                    ngff_label_map::ScopedId::at_time(timepoint, local_id)
+                                }
+                            },
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .unwrap_or_default();
         let url = label_review_url(&self.origin.get_untracked(), &dataset, &name);
         spawn_local(async move {
             match patch_json::<ReviewSummary, _>(
@@ -4842,6 +4919,7 @@ impl Session {
                 &ReviewMutation {
                     expected_revision: review.revision,
                     ids,
+                    entities,
                     operation,
                 },
             )
@@ -4867,16 +4945,34 @@ impl Session {
     }
 
     fn mutate_object_review(self, name: String, ids: Vec<u64>, operation: ReviewOperation) {
-        let (Some(dataset), Some(review)) = (
-            self.dataset.get_untracked(),
-            self.object_layers
-                .get_untracked()
-                .iter()
-                .find(|layer| layer.summary.name == name)
-                .and_then(|layer| layer.review.clone()),
-        ) else {
+        let Some(dataset) = self.dataset.get_untracked() else {
             return;
         };
+        let Some(layer) = self
+            .object_layers
+            .get_untracked()
+            .into_iter()
+            .find(|layer| layer.summary.name == name)
+        else {
+            return;
+        };
+        let Some(review) = layer.review.clone() else {
+            return;
+        };
+        let entities = layer
+            .summary
+            .identity_domain
+            .as_ref()
+            .map(|domain| {
+                ids.iter()
+                    .copied()
+                    .map(|local_id| ngff_label_map::EntityKey {
+                        domain: domain.clone(),
+                        id: ngff_label_map::ScopedId::dataset(local_id),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let deleted_id = (operation == ReviewOperation::Delete)
             .then(|| ids.first().copied())
             .flatten();
@@ -4887,6 +4983,7 @@ impl Session {
                 &ReviewMutation {
                     expected_revision: review.revision,
                     ids,
+                    entities,
                     operation,
                 },
             )
@@ -6998,13 +7095,16 @@ impl Session {
             .into_iter()
             .filter(|layer| layer.highlight_selected_3d)
             .filter_map(|layer| {
-                let selected = layer.selected.filter(|selected| selected.id != 0)?;
+                let selected = layer
+                    .selected
+                    .as_ref()
+                    .filter(|selected| selected.id != 0)?;
+                let identity_generation = Session::selection_generation(&layer, &selected);
                 Some(SelectedLabel3dRequest {
                     name: layer.summary.name,
                     id: selected.id,
-                    // Bright cyan stays distinct from the default warm label and annotation
-                    // palette and is recognizable under the marker sphere shading.
-                    color: [0, 229, 255],
+                    entity: selected.display_entity.clone(),
+                    color: layer.selected_3d_color,
                     shaded: layer.shade_selected_3d,
                     surface_only: layer.selected_surface_only,
                     exclude_volume_boundary: layer.selected_surface_excludes_volume_boundary,
@@ -7012,6 +7112,7 @@ impl Session {
                     segment_map_revision: selected
                         .segment_map_revision
                         .or_else(|| layer.segment_map.as_ref().map(|status| status.revision)),
+                    identity_generation,
                 })
             })
             .collect()
@@ -7261,16 +7362,28 @@ impl Session {
             )?;
             let (shown, total) = (markers.shown(), markers.total());
             self.object_marker_stats.set(Some((shown, total)));
-            status = format!(
-                "; {} markers{} in {:.0} ms",
-                shown,
-                if shown < total {
-                    format!(" of {total} (sampled)")
-                } else {
-                    String::new()
-                },
-                js_sys::Date::now() - started
-            );
+            let masks = markers.masks.len();
+            let contents = match (masks, total) {
+                (0, _) => format!(
+                    "{shown} markers{}",
+                    if shown < total {
+                        format!(" of {total} (sampled)")
+                    } else {
+                        String::new()
+                    }
+                ),
+                (_, 0) => format!("{masks} mask volume{}", if masks == 1 { "" } else { "s" }),
+                _ => format!(
+                    "{masks} mask volume{} · {shown} markers{}",
+                    if masks == 1 { "" } else { "s" },
+                    if shown < total {
+                        format!(" of {total} (sampled)")
+                    } else {
+                        String::new()
+                    }
+                ),
+            };
+            status = format!("; {contents} in {:.0} ms", js_sys::Date::now() - started);
         }
         if self
             .annotation_layers
@@ -11403,8 +11516,21 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 let selected = layer
                     .isolate
                     .then_some(layer.selected.as_ref().map(|v| v.id).unwrap_or(0));
+                let selected_entity = layer
+                    .isolate
+                    .then(|| {
+                        layer
+                            .selected
+                            .as_ref()
+                            .and_then(|v| v.display_entity.as_ref())
+                    })
+                    .flatten();
                 let measurement = label_tile_measurement_style(session, &layer);
                 let review = label_tile_review_style(session, &layer);
+                let color_key = layer
+                    .color_domain
+                    .as_ref()
+                    .map_or("display", ngff_label_map::DomainId::as_str);
                 let mut tiles = Vec::new();
                 for ty in min[1]..=max[1] {
                     for tx in min[0]..=max[0] {
@@ -11422,6 +11548,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                                 generation,
                                 layer.outline,
                                 selected,
+                                selected_entity,
                                 1.0,
                                 cut,
                                 session.timepoint.get(),
@@ -11438,6 +11565,8 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                                     )
                                 }),
                                 Session::segment_map_revision(&layer),
+                                layer.color_domain.as_ref(),
+                                Session::identity_generation(&layer),
                                 session.shows_fragments(&layer.summary.name),
                             ),
                             source_x: sx,
@@ -11450,7 +11579,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 Some(LabelTileSet {
                     name: layer.summary.name.clone(),
                     key: format!(
-                        "{}:{}:{cut}:{level}:{generation}",
+                        "{}:{}:{color_key}:{cut}:{level}:{generation}",
                         layer.summary.name,
                         plane.route_token()
                     ),
@@ -11682,6 +11811,10 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 };
                 let measurement = label_tile_measurement_style(session, &layer);
                 let review = label_tile_review_style(session, &layer);
+                let color_key = layer
+                    .color_domain
+                    .as_ref()
+                    .map_or("display", ngff_label_map::DomainId::as_str);
                 let mut tiles = Vec::new();
                 for ty in min[1]..=max[1] {
                     for tx in min[0]..=max[0] {
@@ -11699,6 +11832,11 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                                 generation,
                                 true,
                                 Some(id),
+                                layer
+                                    .selected
+                                    .as_ref()
+                                    .filter(|selected| selected.id == id)
+                                    .and_then(|selected| selected.display_entity.as_ref()),
                                 1.0,
                                 cut,
                                 session.timepoint.get(),
@@ -11715,6 +11853,8 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                                     )
                                 }),
                                 Session::segment_map_revision(&layer),
+                                layer.color_domain.as_ref(),
+                                Session::identity_generation(&layer),
                                 false,
                             ),
                             source_x: sx,
@@ -11727,7 +11867,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 Some(LabelTileSet {
                     name: layer.summary.name.clone(),
                     key: format!(
-                        "{}:{}:{id}:{}:{cut}:{level}:{generation}:{position_key}",
+                        "{}:{}:{id}:{color_key}:{}:{cut}:{level}:{generation}:{position_key}",
                         if selected_highlight {
                             "selected"
                         } else {
@@ -14978,7 +15118,7 @@ fn FeatureControls() -> impl IntoView {
     view! {
         <Show when=move||!session.label_layers.get().is_empty()>
             <div class="layer-block"><h3>"Labels"</h3>
-            {move||session.label_layers.get().into_iter().map(|label|{let name=label.summary.name.clone();let expand_name=name.clone();let edit_name=name.clone();let opacity_name=name.clone();let outline_name=name.clone();let hover_outline_name=name.clone();let isolate_name=name.clone();let toggled_name=name.clone();let restore_name=name.clone();let delete_name=name.clone();let merge_name=name.clone();let undo_name=name.clone();let segment_map=label.segment_map.clone();let can_edit_map=label.summary.has_segment_map||segment_map.as_ref().is_some_and(|map|map.present);let merge_pick=label.merge_pick;view!{
+            {move||session.label_layers.get().into_iter().map(|label|{let name=label.summary.name.clone();let expand_name=name.clone();let edit_name=name.clone();let opacity_name=name.clone();let color_name=name.clone();let outline_name=name.clone();let hover_outline_name=name.clone();let fragment_name=name.clone();let isolate_name=name.clone();let selected_color_name=name.clone();let shade_name=name.clone();let shape_name=name.clone();let toggled_name=name.clone();let restore_name=name.clone();let delete_name=name.clone();let merge_name=name.clone();let undo_name=name.clone();let segment_map=label.segment_map.clone();let can_edit_map=label.summary.has_segment_map||segment_map.as_ref().is_some_and(|map|map.present);let merge_pick=label.merge_pick;let color_domains=label.summary.identity_graph.as_ref().and_then(|metadata|ngff_label_map::IdentityGraph::new(metadata.clone()).ok().map(|graph|(metadata,graph))).map(|(metadata,graph)|metadata.domains.iter().filter(|(domain,descriptor)|descriptor.role!="fragment"&&domain!=&&metadata.default_display_domain&&graph.path(&metadata.default_display_domain,domain).is_ok()).map(|(domain,descriptor)|(domain.clone(),descriptor.role.clone())).collect::<Vec<_>>()).unwrap_or_default();view!{
                 <div class="feature-card">
                     <div class="card-header">
                         <button class="card-disclosure" aria-label="Show or hide label settings" aria-expanded=label.expanded.to_string() on:click=move|_|session.label_layers.update(|layers|if let Some(layer)=layers.iter_mut().find(|layer|layer.summary.name==expand_name){layer.expanded=!layer.expanded})>{if label.expanded{"▼"}else{"▶"}}</button>
@@ -14989,7 +15129,17 @@ fn FeatureControls() -> impl IntoView {
                     </div>
                     <div class="card-content" class:hidden=!label.expanded>
                         <label class="compact-control">"Opacity" <input type="range" min="0" max="1" step="0.05" prop:value=label.opacity.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==opacity_name){v.opacity=value});}/></label>
-                        <div class="row"><label><input type="checkbox" prop:checked=label.outline on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==outline_name){v.outline=checked});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>" Outlines"</label><label title="Highlight only the boundary of the label under the mouse"><input type="checkbox" prop:checked=label.hover_outline on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==hover_outline_name){v.hover_outline=checked});}/>" Hovered border"</label><label><input type="checkbox" prop:checked=label.isolate on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==isolate_name){v.isolate=checked});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>" Isolate selected"</label></div>
+                        {(!color_domains.is_empty()).then(||view!{<label class="compact-control">"Color by "<select on:change=move|ev|{let value=event_target_value(&ev);let target=if value.is_empty(){None}else{ngff_label_map::DomainId::new(value).ok()};session.label_layers.update(|layers|if let Some(layer)=layers.iter_mut().find(|layer|layer.summary.name==color_name){layer.color_domain=target});session.tile_generation.update(|v|*v=v.wrapping_add(1));}><option value="" prop:selected=label.color_domain.is_none()>"Object ID"</option>{color_domains.into_iter().map(|(domain,role)|{let value=domain.as_str().to_owned();let selected=label.color_domain.as_ref()==Some(&domain);let title=match role.as_str(){"track"=>"Track ID","lineage"=>"Lineage","class"=>"Class",_=>role.as_str()}.to_owned();view!{<option value=value prop:selected=selected>{title}</option>}}).collect_view()}</select></label>})}
+                        <div class="row"><label><input type="checkbox" prop:checked=label.outline on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==outline_name){v.outline=checked});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>" Outlines"</label><label title="Highlight only the boundary of the label under the mouse"><input type="checkbox" prop:checked=label.hover_outline on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==hover_outline_name){v.hover_outline=checked});}/>" Hovered border"</label></div>
+                        <div class="row label-visualization-controls">
+                            <label title="Tint individual source fragments and show seams inside mapped objects"><input type="checkbox" disabled=!can_edit_map prop:checked=label.show_fragments on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==fragment_name){v.show_fragments=checked});session.tile_generation.update(|v|*v=v.wrapping_add(1));}/>" Fragment structure"</label>
+                            <label title="Show only the selected identity in this label layer"><input type="checkbox" prop:checked=label.isolate on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==isolate_name){v.isolate=checked});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>" Isolate"</label>
+                        </div>
+                        <div class="row label-visualization-controls">
+                            <label class="compact-control" title="Choose how the selected identity from this label layer is rendered in 3D">"Selected in 3D "<select prop:value=if !label.highlight_selected_3d{"none"}else if !label.selected_surface_only{"filled"}else if label.selected_surface_excludes_volume_boundary{"surface-inner"}else{"surface-edge"} on:change=move|ev|{let mode=event_target_value(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==shape_name){v.highlight_selected_3d=mode!="none";v.selected_surface_only=matches!(mode.as_str(),"surface-edge"|"surface-inner");v.selected_surface_excludes_volume_boundary=mode=="surface-inner"});session.object_marker_cache.set_value(None);session.request_volume();}><option value="none">"None"</option><option value="filled">"Filled volume"</option><option value="surface-edge">"Surface · include volume edge"</option><option value="surface-inner">"Surface · exclude volume edge"</option></select></label>
+                            <label title="Color of this label layer's selected mask in 3D">"Color "<input type="color" prop:value=color_hex(label.selected_3d_color) on:input=move|ev|if let Some(color)=parse_color_hex(&event_target_value(&ev)){session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==selected_color_name){v.selected_3d_color=color});session.object_marker_cache.set_value(None);session.request_volume();}/></label>
+                            <label title="Shade the selected mask using smoothed boundary normals"><input type="checkbox" disabled=!label.highlight_selected_3d prop:checked=label.shade_selected_3d on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==shade_name){v.shade_selected_3d=checked});session.object_marker_cache.set_value(None);session.request_volume();}/>" Shade mask"</label>
+                        </div>
                         <label><input type="checkbox" prop:checked=label.toggled_only on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==toggled_name){v.toggled_only=checked});session.tile_generation.update(|v|*v=v.wrapping_add(1));}/>" Included IDs only"</label>
                         {label.review.as_ref().filter(|review|!review.recently_deleted.is_empty()).map(|review|view!{<div class="recently-deleted">{review.recently_deleted.iter().copied().map(|id|{let name=restore_name.clone();view!{<button class="plain-button" on:click=move|_|session.mutate_label_review(name.clone(),vec![id],ReviewOperation::Restore)>{format!("Restore {id}")}</button>}}).collect_view()}</div>})}
                         <div class="row proofread-controls">

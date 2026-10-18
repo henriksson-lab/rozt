@@ -14,8 +14,18 @@ use std::{
 
 use fs2::FileExt;
 use newvolim_io::{read_array_info, read_array_region, read_dataset_metadata};
-use newvolim_protocol::{ObjectOverlayRequest, OrthogonalPlane, SelectedLabel3dRequest};
-use newvolim_residency::points::{MarkerLayerStats, MarkerPoint, MarkerSegment, MarkerSet};
+use newvolim_protocol::{
+    ObjectOverlayRequest, OrthogonalPlane, ReviewMutation, ReviewOperation, SelectedLabel3dRequest,
+    TrackingEditRequest, TrackingEditResponse,
+};
+use newvolim_residency::points::{
+    MarkerLayerStats, MarkerPoint, MarkerSegment, MarkerSet, MaskVolume,
+};
+use ngff_label_map::{
+    DomainId, EntityKey, Error as IdentityError, Generation, IdScope, IdentityDomain,
+    IdentityGraph, IdentityGraphMetadata, IdentityResolver, RelationDescriptor, RelationKind,
+    ScopedId, ScopedRelation, TrackingIdentityState, UnmappedBehavior,
+};
 use ngff_object_table::{DType as NativeDType, TableReader as NativeTableReader};
 use serde::{Deserialize, Serialize};
 
@@ -79,6 +89,13 @@ pub struct LabelSummary {
     /// The label declares a supervoxel region graph (`attributes.region_graph`), so segments
     /// can be split along their weakest membrane.
     pub has_region_graph: bool,
+    /// Typed identity domains and transforms used by rendering, selection and review.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_graph: Option<IdentityGraphMetadata>,
+    /// Exact relation revisions for each reachable render domain. Clients put the selected
+    /// token in tile requests, so immutable browser URLs cannot return an older identity view.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub identity_generations: BTreeMap<DomainId, Generation>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -89,6 +106,9 @@ pub struct ObjectSummary {
     pub has_z: bool,
     pub columns: Vec<ObjectColumn>,
     pub identity_column: Option<String>,
+    /// Typed identity owned by each row, when declared by the table writer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_domain: Option<DomainId>,
     /// Column whose value is each row's timepoint, when the table is timed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time_column: Option<String>,
@@ -149,6 +169,15 @@ pub struct LabelInspection {
     /// Revision of the segment map that translated it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub segment_map_revision: Option<u64>,
+    /// Stored raster identity and displayed identity are explicit so equal numbers in different
+    /// domains cannot be confused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stored_entity: Option<EntityKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_entity: Option<EntityKey>,
+    /// Reachable identities keyed by semantic role, such as `track` and `lineage`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub related_entities: BTreeMap<String, EntityKey>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -181,6 +210,9 @@ struct LabelLayer {
     segment_map: Option<PathBuf>,
     /// The supervoxel region adjacency graph (`attributes.region_graph`), if declared.
     region_graph: Option<PathBuf>,
+    identity_graph: Option<IdentityGraph>,
+    /// Explicit compound-key relations for timepoint-scoped external IDs.
+    scoped_relations: BTreeMap<String, ScopedRelation>,
 }
 
 #[derive(Clone, Debug)]
@@ -295,6 +327,7 @@ struct ObjectTable {
     has_z: bool,
     columns: Vec<(String, ColumnValues)>,
     identity_column: Option<String>,
+    identity_domain: Option<DomainId>,
     ids: Option<Vec<u64>>,
     rows_by_id: HashMap<u64, usize>,
     source_toggled: Vec<bool>,
@@ -425,7 +458,12 @@ struct DatasetFeatures {
 #[serde(rename_all = "camelCase")]
 struct ReviewDisk {
     revision: u64,
+    /// Domain of every numeric ID in this store. Missing only in legacy stores until rewritten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    domain: Option<DomainId>,
     states: HashMap<u64, ReviewFlags>,
+    #[serde(skip)]
+    scoped_states: HashMap<ScopedId, ReviewFlags>,
     #[serde(default)]
     deleted_order: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -434,6 +472,19 @@ struct ReviewDisk {
     toggled_dense: Vec<bool>,
     #[serde(skip)]
     deleted_dense: Vec<bool>,
+}
+
+impl ReviewDisk {
+    fn flags(&self, id: u64, timepoint: Option<u32>) -> ReviewFlags {
+        timepoint
+            .and_then(|timepoint| {
+                self.scoped_states
+                    .get(&ScopedId::at_time(timepoint, id))
+                    .copied()
+            })
+            .or_else(|| self.states.get(&id).copied())
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -455,6 +506,185 @@ enum LabelReviewFilter<'a> {
     Labels(ReviewDisk, bool),
 }
 
+struct LabelIdentityResolver<'a> {
+    store: &'a FeatureStore,
+    root: &'a Path,
+    data: &'a DatasetFeatures,
+    label: &'a LabelLayer,
+}
+
+impl LabelIdentityResolver<'_> {
+    fn invalid(error: impl std::fmt::Display) -> IdentityError {
+        IdentityError::Invalid(error.to_string())
+    }
+
+    fn tracking(&self) -> Option<(&crate::tracking::TrackingSet, Option<&ObjectTable>)> {
+        let tracking = self.data.tracking.iter().find(|set| {
+            set.label.as_deref() == Some(self.label.name.as_str())
+                || set.track_label.as_deref() == Some(self.label.name.as_str())
+        })?;
+        let detections = if tracking.track_label.as_deref() == Some(self.label.name.as_str()) {
+            None
+        } else {
+            self.data
+                .objects
+                .iter()
+                .find(|table| table.name == tracking.detections)
+        };
+        Some((tracking, detections))
+    }
+
+    fn in_target_scope(
+        &self,
+        relation: &RelationDescriptor,
+        source: ScopedId,
+        local_id: u64,
+    ) -> ScopedId {
+        match self.graph().metadata().domains[&relation.to].scope {
+            IdScope::Dataset => ScopedId::dataset(local_id),
+            IdScope::Timepoint => ScopedId {
+                local_id,
+                timepoint: source.timepoint,
+            },
+        }
+    }
+}
+
+impl IdentityResolver for LabelIdentityResolver<'_> {
+    fn graph(&self) -> &IdentityGraph {
+        self.label
+            .identity_graph
+            .as_ref()
+            .expect("every discovered label has an identity graph")
+    }
+
+    fn relation_revision(&self, relation: &RelationDescriptor) -> ngff_label_map::Result<u64> {
+        if let Some(stored) = self.label.scoped_relations.get(&relation.name) {
+            return Ok(stored.revision);
+        }
+        match relation.kind {
+            RelationKind::Partition => self
+                .store
+                .with_segment_map(self.root, self.label, |map| map.revision())
+                .map_err(Self::invalid)
+                .map(|revision| revision.unwrap_or(0)),
+            RelationKind::Column | RelationKind::GraphComponent => self
+                .tracking()
+                .map(|(tracking, _)| tracking.generation)
+                .ok_or_else(|| Self::invalid("identity relation has no tracking result")),
+            RelationKind::Identity | RelationKind::Lookup => Ok(0),
+        }
+    }
+
+    fn apply_relation(
+        &self,
+        relation: &RelationDescriptor,
+        source: ScopedId,
+    ) -> ngff_label_map::Result<Option<ScopedId>> {
+        if let Some(stored) = self.label.scoped_relations.get(&relation.name) {
+            return stored.resolve(source);
+        }
+        let mapped = match relation.kind {
+            RelationKind::Partition => self
+                .store
+                .with_segment_map(self.root, self.label, |map| map.map().get(source.local_id))
+                .map_err(Self::invalid)?
+                .unwrap_or(source.local_id),
+            RelationKind::Column => {
+                let (tracking, Some(table)) = self.tracking().ok_or_else(|| {
+                    Self::invalid("tracking relation or detections table is unavailable")
+                })?
+                else {
+                    return Ok(None);
+                };
+                let Some(row) = table.rows_by_id.get(&source.local_id).copied() else {
+                    return Ok(None);
+                };
+                let Some(track) = tracking.track_of(row) else {
+                    return Ok(None);
+                };
+                track
+            }
+            RelationKind::GraphComponent => {
+                let (tracking, _) = self
+                    .tracking()
+                    .ok_or_else(|| Self::invalid("lineage relation is unavailable"))?;
+                let Some(lineage) = tracking.lineage_of(source.local_id) else {
+                    return Ok(None);
+                };
+                lineage
+            }
+            RelationKind::Identity => source.local_id,
+            RelationKind::Lookup => {
+                return Err(Self::invalid(
+                    "lookup identity relations are not loaded yet",
+                ));
+            }
+        };
+        Ok(Some(self.in_target_scope(relation, source, mapped)))
+    }
+
+    fn relation_members(
+        &self,
+        relation: &RelationDescriptor,
+        target: ScopedId,
+    ) -> ngff_label_map::Result<Vec<ScopedId>> {
+        if let Some(stored) = self.label.scoped_relations.get(&relation.name) {
+            return stored.members(target);
+        }
+        let ids = match relation.kind {
+            RelationKind::Partition => self
+                .store
+                .with_segment_map(self.root, self.label, |map| {
+                    map.map().fragments_of(target.local_id)
+                })
+                .map_err(Self::invalid)?
+                .unwrap_or_else(|| vec![target.local_id]),
+            RelationKind::Column => {
+                let (tracking, Some(table)) = self.tracking().ok_or_else(|| {
+                    Self::invalid("tracking relation or detections table is unavailable")
+                })?
+                else {
+                    return Ok(Vec::new());
+                };
+                let Some(row_ids) = table.ids.as_ref() else {
+                    return Ok(Vec::new());
+                };
+                tracking
+                    .track_of_row
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(row, track)| (*track == target.local_id).then_some(row_ids[row]))
+                    .collect()
+            }
+            RelationKind::GraphComponent => self
+                .tracking()
+                .into_iter()
+                .flat_map(|(tracking, _)| &tracking.lineage_of_track)
+                .filter_map(|(track, lineage)| (*lineage == target.local_id).then_some(*track))
+                .collect(),
+            RelationKind::Identity => vec![target.local_id],
+            RelationKind::Lookup => {
+                return Err(Self::invalid(
+                    "lookup identity relations are not loaded yet",
+                ));
+            }
+        };
+        let source_scope = self.graph().metadata().domains[&relation.from].scope;
+        Ok(ids
+            .into_iter()
+            .map(|local_id| ScopedId {
+                local_id,
+                timepoint: if source_scope == IdScope::Timepoint {
+                    target.timepoint
+                } else {
+                    None
+                },
+            })
+            .collect())
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewSummary {
@@ -466,24 +696,8 @@ pub struct ReviewSummary {
     pub recently_deleted: Vec<u64>,
     pub can_undo: bool,
     pub total_known: bool,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ReviewOperation {
-    Include,
-    Exclude,
-    Delete,
-    Restore,
-    Undo,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReviewMutation {
-    pub expected_revision: u64,
-    pub ids: Vec<u64>,
-    pub operation: ReviewOperation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub domain: Option<DomainId>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -571,6 +785,17 @@ pub struct GateEvaluateResponse {
     pub gate_token: String,
     pub review_revision: u64,
     pub expires_in_seconds: u64,
+    pub population: TypedPopulation,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TypedPopulation {
+    pub domain: DomainId,
+    pub generation: ngff_label_map::Generation,
+    pub count: usize,
+    /// The server-side set is addressed by the same short-lived token as the gate evaluation.
+    pub token: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -710,11 +935,10 @@ impl FeatureStore {
         self.scene_markers(root, requests, &[], spacing_xyz, budget)
     }
 
-    /// The requested object markers and sampled surfaces of selected label masks.
+    /// The requested object markers and voxel volumes of selected label masks.
     ///
-    /// Label surfaces reserve at most 50,000 points apiece and are extracted from the finest
-    /// pyramid level whose full volume is bounded. This keeps camera moves cheap: extraction is
-    /// cached independently of the camera and the browser/server render the same marker packet.
+    /// Selected labels are packed as bit volumes from the finest bounded pyramid level. Camera
+    /// moves then ray cast the cached occupancy without rereading or expanding it into markers.
     pub fn scene_markers(
         &self,
         root: &Path,
@@ -748,30 +972,14 @@ impl FeatureStore {
             }
         }
         let mut set = MarkerSet::default();
-        let label_budget = budget.min(selected_labels.len().saturating_mul(50_000));
         for request in selected_labels {
-            if set.points.len() >= label_budget {
-                break;
-            }
-            self.push_selected_label_surface(
-                root,
-                &data,
-                request,
-                spacing_xyz,
-                (label_budget - set.points.len()).min(50_000),
-                &mut set,
-            )?;
+            self.push_selected_label_volume(root, &data, request, spacing_xyz, &mut set)?;
         }
-        let mut objects = self.build_object_markers(
-            root,
-            &data,
-            requests,
-            spacing_xyz,
-            budget.saturating_sub(set.points.len()),
-        )?;
+        let mut objects = self.build_object_markers(root, &data, requests, spacing_xyz, budget)?;
         set.layers.append(&mut objects.layers);
         set.points.append(&mut objects.points);
         set.segments.append(&mut objects.segments);
+        set.masks.append(&mut objects.masks);
         let set = Arc::new(set);
         self.markers
             .lock()
@@ -780,17 +988,16 @@ impl FeatureStore {
         Ok(set)
     }
 
-    fn push_selected_label_surface(
+    fn push_selected_label_volume(
         &self,
         root: &Path,
         data: &DatasetFeatures,
         request: &SelectedLabel3dRequest,
         spacing_xyz: [f64; 3],
-        budget: usize,
         set: &mut MarkerSet,
     ) -> Result<(), String> {
         const MAX_SCAN_VOXELS: u64 = 16 * 1024 * 1024;
-        if request.id == 0 || budget == 0 {
+        if request.id == 0 && request.entity.is_none() {
             return Ok(());
         }
         Self::validate_feature_name(&request.name)?;
@@ -799,6 +1006,32 @@ impl FeatureStore {
             .iter()
             .find(|label| label.name == request.name)
             .ok_or_else(|| format!("unknown label layer {}", request.name))?;
+        let resolver = LabelIdentityResolver {
+            store: self,
+            root,
+            data,
+            label,
+        };
+        let metadata = resolver.graph().metadata();
+        let target = request.entity.clone().unwrap_or_else(|| EntityKey {
+            domain: metadata.default_display_domain.clone(),
+            id: match metadata.domains[&metadata.default_display_domain].scope {
+                IdScope::Dataset => ScopedId::dataset(request.id),
+                IdScope::Timepoint => ScopedId::at_time(request.t, request.id),
+            },
+        });
+        let members = resolver
+            .members(target, &metadata.stored_domain)
+            .map_err(|error| error.to_string())?;
+        if let Some(expected) = &request.identity_generation {
+            if expected != &members.generation {
+                return Err(format!(
+                    "selected label identity generation changed: supplied {}, current {}",
+                    serde_json::to_string(expected).unwrap_or_default(),
+                    serde_json::to_string(&members.generation).unwrap_or_default()
+                ));
+            }
+        }
         let level = label
             .levels
             .iter()
@@ -810,10 +1043,12 @@ impl FeatureStore {
             })
             .unwrap_or_else(|| label.levels.len().saturating_sub(1));
         let shape = label.levels[level];
-        let fragments = self
-            .with_segment_map(root, label, |loaded| loaded.map().fragments_of(request.id))?
-            .unwrap_or_else(|| vec![request.id]);
-        let wanted = fragments.into_iter().collect::<HashSet<_>>();
+        let wanted = members
+            .members
+            .into_iter()
+            .filter(|member| member.id.timepoint.is_none_or(|time| time == request.t))
+            .map(|member| member.id.local_id)
+            .collect::<HashSet<_>>();
         if wanted.is_empty() {
             return Ok(());
         }
@@ -823,8 +1058,7 @@ impl FeatureStore {
         let volume_len = plane_len
             .checked_mul(shape[2] as usize)
             .ok_or("selected label volume is too large")?;
-        let mut selected = vec![false; volume_len];
-        let target_len = set.points.len().saturating_add(budget);
+        let mut occupancy = vec![0_u8; volume_len.div_ceil(8)];
         for z in 0..shape[2] {
             let (ids, width, height) =
                 read_label_region(label, level, 0, 0, shape[0], shape[1], z, request.t)?;
@@ -833,161 +1067,28 @@ impl FeatureStore {
             }
             let start = z as usize * plane_len;
             for (offset, id) in ids.into_iter().enumerate() {
-                selected[start + offset] = wanted.contains(&id);
-            }
-        }
-        let inside = |x: i64, y: i64, z: i64| {
-            if x < 0
-                || y < 0
-                || z < 0
-                || x >= i64::from(shape[0])
-                || y >= i64::from(shape[1])
-                || z >= i64::from(shape[2])
-            {
-                return false;
-            }
-            selected[z as usize * plane_len + y as usize * shape[0] as usize + x as usize]
-        };
-        let in_bounds = |x: i64, y: i64, z: i64| {
-            x >= 0
-                && y >= 0
-                && z >= 0
-                && x < i64::from(shape[0])
-                && y < i64::from(shape[1])
-                && z < i64::from(shape[2])
-        };
-        let is_surface = |index: usize, x: u32, y: u32, z: u32| {
-            let (x, y, z) = (i64::from(x), i64::from(y), i64::from(z));
-            selected[index]
-                && [
-                    (x - 1, y, z),
-                    (x + 1, y, z),
-                    (x, y - 1, z),
-                    (x, y + 1, z),
-                    (x, y, z - 1),
-                    (x, y, z + 1),
-                ]
-                .into_iter()
-                .any(|(nx, ny, nz)| {
-                    if in_bounds(nx, ny, nz) {
-                        !inside(nx, ny, nz)
-                    } else {
-                        !request.exclude_volume_boundary
-                    }
-                })
-        };
-        let included = |index: usize, x: u32, y: u32, z: u32| {
-            selected[index] && (!request.surface_only || is_surface(index, x, y, z))
-        };
-        let mut included_count = 0usize;
-        for z in 0..shape[2] {
-            for y in 0..shape[1] {
-                for x in 0..shape[0] {
-                    let index =
-                        z as usize * plane_len + y as usize * shape[0] as usize + x as usize;
-                    included_count += usize::from(included(index, x, y, z));
+                if wanted.contains(&id) {
+                    let index = start + offset;
+                    occupancy[index / 8] |= 1 << (index % 8);
                 }
             }
         }
-        let threshold = decimation_threshold(included_count, budget);
         let scale_xyz = [
             label.levels[0][0] as f64 / shape[0].max(1) as f64,
             label.levels[0][1] as f64 / shape[1].max(1) as f64,
             label.levels[0][2] as f64 / shape[2].max(1) as f64,
         ];
-        let radius_world = scale_xyz
-            .into_iter()
-            .zip(spacing_xyz)
-            .map(|(scale, spacing)| scale * spacing)
-            .fold(0.0_f64, f64::max)
-            * 0.55;
-        for z in 0..shape[2] {
-            for y in 0..shape[1] {
-                for x in 0..shape[0] {
-                    let index =
-                        z as usize * plane_len + y as usize * shape[0] as usize + x as usize;
-                    if !included(index, x, y, z)
-                        || threshold.is_some_and(|limit| splitmix64(index as u64) >= limit)
-                    {
-                        continue;
-                    }
-                    let shade = if request.shaded {
-                        let (x, y, z) = (i64::from(x), i64::from(y), i64::from(z));
-                        // A 3D Sobel gradient averages over each tangent plane. Compared with
-                        // six immediate neighbours this gives stable lighting across stair-step
-                        // boundaries. Dividing by the physical voxel pitch keeps anisotropic
-                        // label pyramids from tilting the normals.
-                        let weights = [1.0_f64, 2.0, 1.0];
-                        let mut normal = [0.0_f64; 3];
-                        for oz in -1_i64..=1 {
-                            for oy in -1_i64..=1 {
-                                let weight =
-                                    weights[(oz + 1) as usize] * weights[(oy + 1) as usize];
-                                normal[0] += weight
-                                    * (f64::from(inside(x - 1, y + oy, z + oz) as u8)
-                                        - f64::from(inside(x + 1, y + oy, z + oz) as u8));
-                            }
-                        }
-                        for oz in -1_i64..=1 {
-                            for ox in -1_i64..=1 {
-                                let weight =
-                                    weights[(oz + 1) as usize] * weights[(ox + 1) as usize];
-                                normal[1] += weight
-                                    * (f64::from(inside(x + ox, y - 1, z + oz) as u8)
-                                        - f64::from(inside(x + ox, y + 1, z + oz) as u8));
-                            }
-                        }
-                        for oy in -1_i64..=1 {
-                            for ox in -1_i64..=1 {
-                                let weight =
-                                    weights[(oy + 1) as usize] * weights[(ox + 1) as usize];
-                                normal[2] += weight
-                                    * (f64::from(inside(x + ox, y + oy, z - 1) as u8)
-                                        - f64::from(inside(x + ox, y + oy, z + 1) as u8));
-                            }
-                        }
-                        for axis in 0..3 {
-                            normal[axis] /= (scale_xyz[axis] * spacing_xyz[axis])
-                                .abs()
-                                .max(f64::EPSILON);
-                        }
-                        let length = normal.iter().map(|value| value * value).sum::<f64>().sqrt();
-                        if length > 0.0 {
-                            // Fixed world-space key light: rotating the camera preserves the
-                            // lighting field and makes the object's changing shape easier to read.
-                            let light = [-0.577_350_269, -0.577_350_269, 0.577_350_269];
-                            let diffuse = normal
-                                .into_iter()
-                                .zip(light)
-                                .map(|(normal, light)| normal / length * light)
-                                .sum::<f64>()
-                                .max(0.0);
-                            0.28 + 0.72 * diffuse
-                        } else {
-                            0.65
-                        }
-                    } else {
-                        1.0
-                    };
-                    let color = request
-                        .color
-                        .map(|channel| (f64::from(channel) * shade).round() as u8);
-                    set.points.push(MarkerPoint {
-                        position_zyx: [
-                            ((z as f64 + 0.5) * scale_xyz[2] * spacing_xyz[2]) as f32,
-                            ((y as f64 + 0.5) * scale_xyz[1] * spacing_xyz[1]) as f32,
-                            ((x as f64 + 0.5) * scale_xyz[0] * spacing_xyz[0]) as f32,
-                        ],
-                        radius_world: radius_world as f32,
-                        radius_pixels: 1.25,
-                        rgba: [color[0], color[1], color[2], 255],
-                    });
-                    if set.points.len() >= target_len {
-                        return Ok(());
-                    }
-                }
-            }
-        }
+        set.masks.push(MaskVolume {
+            dimensions_xyz: shape,
+            voxel_size_xyz: std::array::from_fn(|axis| {
+                (scale_xyz[axis] * spacing_xyz[axis]) as f32
+            }),
+            occupancy,
+            rgba: [request.color[0], request.color[1], request.color[2], 220],
+            shaded: request.shaded,
+            surface_only: request.surface_only,
+            exclude_volume_boundary: request.exclude_volume_boundary,
+        });
         Ok(())
     }
 
@@ -1034,6 +1135,29 @@ impl FeatureStore {
                 .color_by
                 .and_then(|column| table.columns.get(column))
                 .and_then(|(_, values)| values.as_numbers());
+            let categorical_domain = request.color_by.and_then(|column| {
+                let column_name = &table.columns.get(column)?.0;
+                let tracking = table.tracking.as_ref()?;
+                let role = if column_name == &tracking.track_column {
+                    "track"
+                } else if column_name == "lineage_id" {
+                    "lineage"
+                } else {
+                    return None;
+                };
+                let label_name = tracking.label.as_deref()?;
+                data.labels
+                    .iter()
+                    .find(|label| label.name == label_name)?
+                    .identity_graph
+                    .as_ref()?
+                    .metadata()
+                    .domains
+                    .iter()
+                    .find_map(|(domain, description)| {
+                        (description.role == role).then_some(domain.clone())
+                    })
+            });
             let size_values = request
                 .size_by
                 .and_then(|column| table.columns.get(column))
@@ -1057,7 +1181,10 @@ impl FeatureStore {
                     .map(|values| values[row])
                     .filter(|value| value.is_finite() && *value >= 0.0)
                     .map(|value| {
-                        let [r, g, b, _] = hashed_color(value as u64);
+                        let [r, g, b, _] = categorical_domain.as_ref().map_or_else(
+                            || hashed_color(value as u64),
+                            |domain| hashed_domain_color(domain, value as u64),
+                        );
                         [r, g, b]
                     });
                 let color = categorical
@@ -1272,6 +1399,7 @@ impl FeatureStore {
         let deleted = review
             .states
             .values()
+            .chain(review.scoped_states.values())
             .filter(|state| state.deleted == Some(true))
             .count();
         let recently_deleted = review
@@ -1295,6 +1423,13 @@ impl FeatureStore {
             recently_deleted,
             can_undo: false,
             total_known: false,
+            domain: review.domain.clone().or_else(|| {
+                data.labels
+                    .iter()
+                    .find(|label| label.name == name)
+                    .and_then(|label| label.identity_graph.as_ref())
+                    .map(|graph| graph.metadata().default_display_domain.clone())
+            }),
         })
     }
 
@@ -1334,8 +1469,53 @@ impl FeatureStore {
         if matches!(mutation.operation, ReviewOperation::Undo) {
             return Err("there is no gate application to undo".into());
         }
-        for id in mutation.ids {
-            let state = next.states.entry(id).or_default();
+        let label = self
+            .dataset(root)?
+            .labels
+            .iter()
+            .find(|label| label.name == name)
+            .cloned()
+            .ok_or("unknown label layer")?;
+        let domain = label
+            .identity_graph
+            .as_ref()
+            .expect("discovered labels have an identity graph")
+            .metadata()
+            .default_display_domain
+            .clone();
+        let scope = label.identity_graph.as_ref().unwrap().metadata().domains[&domain].scope;
+        let ids: Vec<ScopedId> = if mutation.entities.is_empty() {
+            if scope == IdScope::Timepoint && !mutation.ids.is_empty() {
+                return Err(
+                    "timepoint-scoped label reviews require typed entities with a timepoint".into(),
+                );
+            }
+            mutation.ids.into_iter().map(ScopedId::dataset).collect()
+        } else {
+            mutation
+                .entities
+                .into_iter()
+                .map(|entity| {
+                    if entity.domain != domain {
+                        return Err(format!(
+                            "review entity domain {} does not match {}",
+                            entity.domain, domain
+                        ));
+                    }
+                    Ok(entity.id)
+                })
+                .collect::<Result<Vec<_>, String>>()?
+        };
+        next.domain = Some(domain);
+        for id in ids {
+            if id.local_id == 0 {
+                return Err("label ID zero is background".into());
+            }
+            let state = if id.timepoint.is_some() {
+                next.scoped_states.entry(id).or_default()
+            } else {
+                next.states.entry(id.local_id).or_default()
+            };
             match mutation.operation {
                 ReviewOperation::Include => state.toggled = Some(true),
                 ReviewOperation::Exclude => state.toggled = Some(false),
@@ -1344,11 +1524,13 @@ impl FeatureStore {
                 ReviewOperation::Undo => unreachable!(),
             }
             if matches!(mutation.operation, ReviewOperation::Delete) {
-                next.deleted_order.retain(|existing| *existing != id);
-                next.deleted_order.insert(0, id);
+                next.deleted_order
+                    .retain(|existing| *existing != id.local_id);
+                next.deleted_order.insert(0, id.local_id);
             }
             if matches!(mutation.operation, ReviewOperation::Restore) {
-                next.deleted_order.retain(|existing| *existing != id);
+                next.deleted_order
+                    .retain(|existing| *existing != id.local_id);
             }
         }
         next.revision = next.revision.wrapping_add(1);
@@ -1372,7 +1554,9 @@ impl FeatureStore {
         {
             return Ok(found);
         }
-        let loaded = Arc::new(discover(root)?);
+        let mut loaded = discover(root)?;
+        self.apply_tracking_identity_overlays(root, &mut loaded)?;
+        let loaded = Arc::new(loaded);
         self.datasets
             .lock()
             .map_err(|_| "feature cache lock was poisoned")?
@@ -1380,14 +1564,198 @@ impl FeatureStore {
         Ok(loaded)
     }
 
+    fn tracking_identity_path(&self, root: &Path, name: &str) -> PathBuf {
+        self.state_dataset_dir(root)
+            .map(|state| {
+                state
+                    .join("tracking")
+                    .join(name)
+                    .join("identity-state.json")
+            })
+            .unwrap_or_else(|| root.join("tracking").join(name).join("identity-state.json"))
+    }
+
+    fn source_tracking_identity_path(root: &Path, name: &str) -> PathBuf {
+        root.join("tracking").join(name).join("identity-state.json")
+    }
+
+    fn apply_tracking_identity_overlays(
+        &self,
+        root: &Path,
+        data: &mut DatasetFeatures,
+    ) -> Result<(), String> {
+        for set in &mut data.tracking {
+            let sidecar = self.tracking_identity_path(root, &set.detections);
+            let source = Self::source_tracking_identity_path(root, &set.detections);
+            let path = if sidecar.is_file() { &sidecar } else { &source };
+            if !path.is_file() {
+                continue;
+            }
+            let state: TrackingIdentityState = serde_json::from_slice(
+                &fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?,
+            )
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+            let table = data
+                .objects
+                .iter()
+                .find(|table| table.name == set.detections)
+                .ok_or("tracking detections table disappeared")?;
+            let ids = table
+                .ids
+                .as_ref()
+                .ok_or("tracking detections table has no IDs")?;
+            Arc::make_mut(set).apply_identity_state(ids, &state)?;
+        }
+        for table in &mut data.objects {
+            if let Some(set) = data
+                .tracking
+                .iter()
+                .find(|set| set.detections == table.name)
+            {
+                table.tracking = Some(set.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn synthesize_tracking_identity(
+        set: &crate::tracking::TrackingSet,
+        ids: &[u64],
+    ) -> Result<TrackingIdentityState, String> {
+        let track_of_detection = ids
+            .iter()
+            .enumerate()
+            .map(|(row, id)| {
+                Ok((
+                    ScopedId::at_time(set.time_of_row[row], *id),
+                    *set.track_of_row.get(row).ok_or("tracking row is missing")?,
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>, String>>()?;
+        let mut links = BTreeMap::new();
+        for node in set.tracks.values() {
+            for pair in node.rows.windows(2) {
+                links.insert(
+                    (
+                        ScopedId::at_time(set.time_of_row[pair[0]], ids[pair[0]]),
+                        ScopedId::at_time(set.time_of_row[pair[1]], ids[pair[1]]),
+                    ),
+                    crate::tracking::KIND_CONTINUE,
+                );
+            }
+            let Some(&last) = node.rows.last() else {
+                continue;
+            };
+            for edge in &node.children {
+                let Some(&first) = set
+                    .tracks
+                    .get(&edge.track)
+                    .and_then(|child| child.rows.first())
+                else {
+                    continue;
+                };
+                links.insert(
+                    (
+                        ScopedId::at_time(set.time_of_row[last], ids[last]),
+                        ScopedId::at_time(set.time_of_row[first], ids[first]),
+                    ),
+                    edge.kind,
+                );
+            }
+        }
+        TrackingIdentityState::new(track_of_detection, set.lineage_of_track.clone(), links)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn mutate_tracking_identity(
+        &self,
+        root: &Path,
+        name: &str,
+        request: TrackingEditRequest,
+    ) -> Result<TrackingEditResponse, String> {
+        Self::validate_feature_name(name)?;
+        let data = self.dataset(root)?;
+        let set = data
+            .tracking
+            .iter()
+            .find(|set| set.detections == name)
+            .ok_or("unknown tracking result")?;
+        let table = Self::table(&data, name)?;
+        let ids = table.ids.as_ref().ok_or("tracking table has no IDs")?;
+        let target = self.tracking_identity_path(root, name);
+        let directory = target.parent().expect("identity state has parent");
+        fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(directory.join(".identity.lock"))
+            .map_err(|error| error.to_string())?;
+        FileExt::lock_exclusive(&lock).map_err(|error| error.to_string())?;
+        let source = Self::source_tracking_identity_path(root, name);
+        let mut state = if target.is_file() {
+            serde_json::from_slice(&fs::read(&target).map_err(|error| error.to_string())?)
+                .map_err(|error| error.to_string())?
+        } else if source.is_file() {
+            serde_json::from_slice(&fs::read(source).map_err(|error| error.to_string())?)
+                .map_err(|error| error.to_string())?
+        } else {
+            Self::synthesize_tracking_identity(set, ids)?
+        };
+        let transaction_id = request.transaction_id;
+        let mut edit = state
+            .apply(request.expected_revision, request.operation)
+            .map_err(|error| error.to_string())?;
+        edit.transaction_id = transaction_id;
+        let temporary = directory.join(".identity-state.tmp");
+        fs::write(
+            &temporary,
+            serde_json::to_vec_pretty(&state).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        fs::rename(temporary, &target).map_err(|error| error.to_string())?;
+        let mut log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(directory.join("identity-edits.jsonl"))
+            .map_err(|error| error.to_string())?;
+        serde_json::to_writer(&mut log, &edit).map_err(|error| error.to_string())?;
+        log.write_all(b"\n").map_err(|error| error.to_string())?;
+        log.sync_all().map_err(|error| error.to_string())?;
+        drop(data);
+        self.invalidate(root)?;
+        Ok(TrackingEditResponse {
+            revision: state.revision,
+            edit,
+        })
+    }
+
     pub fn manifest(&self, root: &Path) -> Result<FeatureManifest, String> {
         let data = self.dataset(root)?;
         let segmentations = segmentation_summaries(root, &data);
-        Ok(FeatureManifest {
-            labels: data
-                .labels
-                .iter()
-                .map(|label| LabelSummary {
+        let labels = data
+            .labels
+            .iter()
+            .map(|label| {
+                let resolver = LabelIdentityResolver {
+                    store: self,
+                    root,
+                    data: &data,
+                    label,
+                };
+                let metadata = resolver.graph().metadata();
+                let mut identity_generations = BTreeMap::new();
+                for domain in metadata.domains.keys() {
+                    let Ok(path) = resolver.graph().path(&metadata.stored_domain, domain) else {
+                        continue;
+                    };
+                    let generation = resolver
+                        .graph()
+                        .generation(&path, |relation| resolver.relation_revision(relation))
+                        .map_err(|error| error.to_string())?;
+                    identity_generations.insert(domain.clone(), generation);
+                }
+                Ok(LabelSummary {
                     name: label.name.clone(),
                     shape_xyz: label.levels[0],
                     levels: label.levels.clone(),
@@ -1395,13 +1763,64 @@ impl FeatureStore {
                     timepoints: label.timepoints,
                     has_segment_map: label.segment_map.is_some(),
                     has_region_graph: label.region_graph.is_some(),
+                    identity_graph: Some(metadata.clone()),
+                    identity_generations,
                 })
-                .collect(),
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(FeatureManifest {
+            labels,
             objects: data.objects.iter().map(ObjectTable::summary).collect(),
             tables: data.tables.iter().map(MeasurementTable::summary).collect(),
             segmentations,
             tracking: data.tracking.iter().map(|set| set.summary()).collect(),
         })
+    }
+
+    /// Refuse a tile URL whose identity generation no longer names the current relation state.
+    /// The token is exact JSON rather than a hash, so diagnostics identify the changed relation.
+    pub fn validate_identity_generation(
+        &self,
+        root: &Path,
+        name: &str,
+        color_domain: Option<&DomainId>,
+        supplied: Option<&str>,
+    ) -> Result<(), String> {
+        let Some(supplied) = supplied else {
+            return Ok(());
+        };
+        let supplied: Generation = serde_json::from_str(supplied)
+            .map_err(|error| format!("invalid identity generation: {error}"))?;
+        let data = self.dataset(root)?;
+        let label = data
+            .labels
+            .iter()
+            .find(|label| label.name == name)
+            .ok_or_else(|| format!("unknown label layer {name}"))?;
+        let resolver = LabelIdentityResolver {
+            store: self,
+            root,
+            data: &data,
+            label,
+        };
+        let metadata = resolver.graph().metadata();
+        let target = color_domain.unwrap_or(&metadata.default_display_domain);
+        let path = resolver
+            .graph()
+            .path(&metadata.stored_domain, target)
+            .map_err(|error| error.to_string())?;
+        let current = resolver
+            .graph()
+            .generation(&path, |relation| resolver.relation_revision(relation))
+            .map_err(|error| error.to_string())?;
+        if supplied != current {
+            return Err(format!(
+                "stale identity generation: supplied {}, current {}",
+                serde_json::to_string(&supplied).unwrap_or_default(),
+                serde_json::to_string(&current).unwrap_or_default()
+            ));
+        }
+        Ok(())
     }
 
     /// This dataset's directory in the server state root, when one is configured. Edits go
@@ -1499,6 +1918,12 @@ impl FeatureStore {
             .pointer("/attributes/revision")
             .and_then(|value| value.as_u64())
             .unwrap_or(0);
+        let domain = metadata
+            .pointer("/attributes/domain")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|error| format!("invalid review identity domain: {error}"))?;
         let deleted_order = metadata
             .pointer("/attributes/recently_deleted")
             .and_then(|value| serde_json::from_value(value.clone()).ok())
@@ -1509,21 +1934,35 @@ impl FeatureStore {
         let ids = fs::read(path.join("ids/c/0")).map_err(|error| error.to_string())?;
         let toggled = fs::read(path.join("toggled/c/0")).map_err(|error| error.to_string())?;
         let deleted = fs::read(path.join("deleted/c/0")).map_err(|error| error.to_string())?;
+        let timepoints = fs::read(path.join("timepoints/c/0")).ok();
         if ids.len() % 8 != 0 || toggled.len() != ids.len() / 8 || deleted.len() != ids.len() / 8 {
             return Err("review Zarr arrays have inconsistent lengths".into());
         }
         let mut states = HashMap::with_capacity(toggled.len());
+        let mut scoped_states = HashMap::new();
         for (row, bytes) in ids.chunks_exact(8).enumerate() {
             let id = u64::from_le_bytes(bytes.try_into().expect("eight-byte ID"));
             let flags = ReviewFlags {
                 toggled: Some(toggled[row] != 0),
                 deleted: Some(deleted[row] != 0),
             };
-            states.insert(id, flags);
+            let timepoint = timepoints.as_ref().and_then(|bytes| {
+                bytes
+                    .get(row * 4..row * 4 + 4)
+                    .map(|bytes| u32::from_le_bytes(bytes.try_into().expect("four-byte time")))
+                    .filter(|time| *time != u32::MAX)
+            });
+            if let Some(timepoint) = timepoint {
+                scoped_states.insert(ScopedId::at_time(timepoint, id), flags);
+            } else {
+                states.insert(id, flags);
+            }
         }
         Ok(ReviewDisk {
             revision,
+            domain,
             states,
+            scoped_states,
             deleted_order,
             undo_states,
             toggled_dense: Vec::new(),
@@ -1550,16 +1989,25 @@ impl FeatureStore {
             serde_json::to_vec_pretty(&serde_json::json!({
                 "zarr_format": 3,
                 "node_type": "group",
-                "attributes": {"revision": review.revision, "review": "default", "version": 1, "recently_deleted": review.deleted_order, "undo_states": review.undo_states}
+                "attributes": {"revision": review.revision, "review": "default", "version": 2, "domain": review.domain, "recently_deleted": review.deleted_order, "undo_states": review.undo_states}
             }))
             .map_err(|error| error.to_string())?,
         )
         .map_err(|error| error.to_string())?;
-        let mut rows = review.states.iter().collect::<Vec<_>>();
-        rows.sort_by_key(|(id, _)| **id);
+        let mut rows = review
+            .states
+            .iter()
+            .map(|(id, flags)| (ScopedId::dataset(*id), flags))
+            .chain(review.scoped_states.iter().map(|(id, flags)| (*id, flags)))
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|(id, _)| *id);
         let ids = rows
             .iter()
-            .flat_map(|(id, _)| id.to_le_bytes())
+            .flat_map(|(id, _)| id.local_id.to_le_bytes())
+            .collect::<Vec<_>>();
+        let timepoints = rows
+            .iter()
+            .flat_map(|(id, _)| id.timepoint.unwrap_or(u32::MAX).to_le_bytes())
             .collect::<Vec<_>>();
         let toggled = rows
             .iter()
@@ -1591,6 +2039,7 @@ impl FeatureStore {
             fs::write(directory.join("c/0"), bytes).map_err(|error| error.to_string())
         };
         write_array("ids", "uint64", &ids)?;
+        write_array("timepoints", "uint32", &timepoints)?;
         write_array("toggled", "bool", &toggled)?;
         write_array("deleted", "bool", &deleted)?;
         Self::sync_tree(&temporary)?;
@@ -1964,6 +2413,10 @@ impl FeatureStore {
             recently_deleted,
             can_undo: review.undo_states.is_some(),
             total_known: true,
+            domain: review
+                .domain
+                .clone()
+                .or_else(|| table.ids.as_ref().map(|_| table.identity_domain())),
         })
     }
 
@@ -1980,14 +2433,28 @@ impl FeatureStore {
             .ids
             .as_ref()
             .ok_or("object table has no stable identity column")?;
-        if mutation.ids.len() > rows.len() {
+        let domain = table.identity_domain();
+        let ids = if mutation.entities.is_empty() {
+            mutation.ids
+        } else {
+            mutation
+                .entities
+                .into_iter()
+                .map(|entity| {
+                    if entity.domain != domain {
+                        return Err(format!(
+                            "review entity domain {} does not match {}",
+                            entity.domain, domain
+                        ));
+                    }
+                    Ok(entity.id.local_id)
+                })
+                .collect::<Result<Vec<_>, String>>()?
+        };
+        if ids.len() > rows.len() {
             return Err("review mutation contains too many IDs".into());
         }
-        if mutation
-            .ids
-            .iter()
-            .any(|id| !table.rows_by_id.contains_key(id))
-        {
+        if ids.iter().any(|id| !table.rows_by_id.contains_key(id)) {
             return Err("review mutation contains an unknown object ID".into());
         }
         let key = (root.to_owned(), name.to_owned());
@@ -2016,6 +2483,7 @@ impl FeatureStore {
             ));
         }
         let mut next = review.clone();
+        next.domain = Some(domain);
         if matches!(mutation.operation, ReviewOperation::Undo) {
             next.states = next
                 .undo_states
@@ -2023,7 +2491,7 @@ impl FeatureStore {
                 .ok_or("there is no gate application to undo")?;
         } else {
             next.undo_states = None;
-            for id in mutation.ids {
+            for id in ids {
                 let state = next.states.entry(id).or_default();
                 match mutation.operation {
                     ReviewOperation::Include => state.toggled = Some(true),
@@ -2313,9 +2781,15 @@ impl FeatureStore {
         Ok(GateEvaluateResponse {
             matching,
             changed_if_replaced,
-            gate_token: token,
+            gate_token: token.clone(),
             review_revision: review.revision,
             expires_in_seconds,
+            population: TypedPopulation {
+                domain: table.identity_domain(),
+                generation: table.population_generation(review.revision),
+                count: matching,
+                token,
+            },
         })
     }
 
@@ -2514,6 +2988,7 @@ impl FeatureStore {
         z: u32,
         measurement: Option<(&str, usize, [f64; 2])>,
         review_filter: Option<(&str, bool, Option<&GateDefinition>, Option<&GateDefinition>)>,
+        color_domain: Option<&DomainId>,
     ) -> Result<Vec<u8>, String> {
         self.label_tile_at(
             root,
@@ -2525,11 +3000,13 @@ impl FeatureStore {
             outline,
             false,
             selected,
+            None,
             opacity,
             z,
             0,
             measurement,
             review_filter,
+            color_domain,
         )
     }
 
@@ -2547,11 +3024,13 @@ impl FeatureStore {
         outline: bool,
         fragments: bool,
         selected: Option<u64>,
+        selected_entity: Option<&EntityKey>,
         opacity: f32,
         z: u32,
         t: u32,
         measurement: Option<(&str, usize, [f64; 2])>,
         review_filter: Option<(&str, bool, Option<&GateDefinition>, Option<&GateDefinition>)>,
+        color_domain: Option<&DomainId>,
     ) -> Result<Vec<u8>, String> {
         self.label_plane_tile_at(
             root,
@@ -2565,10 +3044,12 @@ impl FeatureStore {
             outline,
             fragments,
             selected,
+            selected_entity,
             opacity,
             t,
             measurement,
             review_filter,
+            color_domain,
         )
     }
 
@@ -2588,10 +3069,12 @@ impl FeatureStore {
         outline: bool,
         fragments: bool,
         selected: Option<u64>,
+        selected_entity: Option<&EntityKey>,
         opacity: f32,
         t: u32,
         measurement: Option<(&str, usize, [f64; 2])>,
         review_filter: Option<(&str, bool, Option<&GateDefinition>, Option<&GateDefinition>)>,
+        color_domain: Option<&DomainId>,
     ) -> Result<Vec<u8>, String> {
         let frame = self.label_plane_rgba_at(
             root,
@@ -2605,10 +3088,12 @@ impl FeatureStore {
             outline,
             fragments,
             selected,
+            selected_entity,
             opacity,
             t,
             measurement,
             review_filter,
+            color_domain,
         )?;
         Ok(palace_png::encode_rgba(&frame))
     }
@@ -2633,10 +3118,12 @@ impl FeatureStore {
         outline: bool,
         fragments: bool,
         selected: Option<u64>,
+        selected_entity: Option<&EntityKey>,
         opacity: f32,
         t: u32,
         measurement: Option<(&str, usize, [f64; 2])>,
         review_filter: Option<(&str, bool, Option<&GateDefinition>, Option<&GateDefinition>)>,
+        color_domain: Option<&DomainId>,
     ) -> Result<palace_png::RgbaFrame, String> {
         let data = self.dataset(root)?;
         let label = data
@@ -2644,6 +3131,37 @@ impl FeatureStore {
             .iter()
             .find(|item| item.name == name)
             .ok_or("unknown label layer")?;
+        let identity_resolver = LabelIdentityResolver {
+            store: self,
+            root,
+            data: &data,
+            label,
+        };
+        let identity_metadata = identity_resolver.graph().metadata();
+        let display_domain = &identity_metadata.default_display_domain;
+        let color_domain = color_domain.unwrap_or(display_domain);
+        identity_resolver
+            .graph()
+            .path(display_domain, color_domain)
+            .map_err(|error| error.to_string())?;
+        let display_scope = identity_metadata.domains[display_domain].scope;
+        let has_selection = selected_entity.is_some() || selected.is_some();
+        let selected_ids: BTreeSet<u64> = if let Some(entity) = selected_entity {
+            if &entity.domain == display_domain {
+                [entity.id.local_id].into_iter().collect()
+            } else {
+                identity_resolver
+                    .members(entity.clone(), display_domain)
+                    .map_err(|error| error.to_string())?
+                    .members
+                    .into_iter()
+                    .filter(|member| member.id.timepoint.is_none_or(|time| time == t))
+                    .map(|member| member.id.local_id)
+                    .collect()
+            }
+        } else {
+            selected.into_iter().collect()
+        };
         let level = level.min(label.paths.len().saturating_sub(1));
         let shape = label.levels[level];
         let (h_axis, v_axis, cut_axis) = plane.axes();
@@ -2673,13 +3191,47 @@ impl FeatureStore {
         )?;
         // With `fragments`, the stored ids are kept so the boundaries between fragments of one
         // segment can be drawn as well (proofreading's "show fragments").
-        let mut fragment_ids = None;
-        self.with_segment_map(root, label, |map| {
-            if fragments {
-                fragment_ids = Some(ids.clone());
+        let fragment_ids = fragments.then(|| ids.clone());
+        let stored_domain = &identity_metadata.stored_domain;
+        let stored_scope = identity_metadata.domains[stored_domain].scope;
+        let display_path = identity_resolver
+            .graph()
+            .path(stored_domain, display_domain)
+            .map_err(|error| error.to_string())?;
+        let is_legacy_partition = display_path.relations.len() == 1
+            && identity_metadata.relations[display_path.relations[0]].kind
+                == RelationKind::Partition
+            && label.scoped_relations.is_empty();
+        if is_legacy_partition {
+            self.with_segment_map(root, label, |map| {
+                ngff_label_map::remap_ids_in_place(&mut ids, &[map.map()])
+            })?;
+        } else if stored_domain != display_domain {
+            let mut displayed = HashMap::<u64, u64>::new();
+            for id in &mut ids {
+                if *id == 0 {
+                    continue;
+                }
+                let mapped = if let Some(mapped) = displayed.get(id) {
+                    *mapped
+                } else {
+                    let source = EntityKey {
+                        domain: stored_domain.clone(),
+                        id: match stored_scope {
+                            IdScope::Dataset => ScopedId::dataset(*id),
+                            IdScope::Timepoint => ScopedId::at_time(t, *id),
+                        },
+                    };
+                    let mapped = identity_resolver
+                        .resolve(source, display_domain)
+                        .map_err(|error| error.to_string())?
+                        .map_or(0, |entity| entity.id.local_id);
+                    displayed.insert(*id, mapped);
+                    mapped
+                };
+                *id = mapped;
             }
-            ngff_label_map::remap_ids_in_place(&mut ids, &[map.map()])
-        })?;
+        }
         let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
         let mut rgba = vec![0u8; width as usize * height as usize * 4];
         let paint = measurement.and_then(|(name, column, range)| {
@@ -2717,12 +3269,14 @@ impl FeatureStore {
                 },
             )
             .transpose()?;
+        let display_colors = color_domain == display_domain;
+        let mut projected_colors: HashMap<u64, Option<u64>> = HashMap::new();
         for y in 0..height {
             for x in 0..width {
                 let hx = (x0 + x - halo_x0) as usize;
                 let hy = (y0 + y - halo_y0) as usize;
                 let id = ids[hy * halo_w as usize + hx];
-                if id == 0 || selected.is_some_and(|wanted| wanted != id) {
+                if id == 0 || (has_selection && !selected_ids.contains(&id)) {
                     continue;
                 }
                 let mut gate_highlight = false;
@@ -2748,7 +3302,7 @@ impl FeatureStore {
                             gate_highlight = highlight_gate.as_ref().is_some_and(|mask| mask[row]);
                         }
                         LabelReviewFilter::Labels(review, toggled_only) => {
-                            let state = review.states.get(&id).copied().unwrap_or_default();
+                            let state = review.flags(id, Some(t));
                             if state.deleted == Some(true)
                                 || (*toggled_only && state.toggled == Some(false))
                             {
@@ -2809,11 +3363,33 @@ impl FeatureStore {
                     }
                     measurement_color((value - lo) / (hi - lo).max(f64::EPSILON))
                 } else {
-                    label
-                        .colors
-                        .get(&id)
-                        .copied()
-                        .unwrap_or_else(|| hashed_color(id))
+                    let projected = if let Some(projected) = projected_colors.get(&id) {
+                        *projected
+                    } else {
+                        let source = EntityKey {
+                            domain: display_domain.clone(),
+                            id: match display_scope {
+                                IdScope::Dataset => ScopedId::dataset(id),
+                                IdScope::Timepoint => ScopedId::at_time(t, id),
+                            },
+                        };
+                        let projected = identity_resolver
+                            .resolve(source, color_domain)
+                            .map_err(|error| error.to_string())?
+                            .map(|entity| entity.id.local_id);
+                        projected_colors.insert(id, projected);
+                        projected
+                    };
+                    let Some(projected) = projected else { continue };
+                    if display_colors {
+                        label
+                            .colors
+                            .get(&id)
+                            .copied()
+                            .unwrap_or_else(|| hashed_domain_color(color_domain, projected))
+                    } else {
+                        hashed_domain_color(color_domain, projected)
+                    }
                 };
                 // Fragment mode preserves the segment hue while making its constituent fragments
                 // unambiguous. Interior fills get a stable light/dark tint; internal seams use an
@@ -2924,14 +3500,62 @@ impl FeatureStore {
             .ok_or("unknown label layer")?;
         let (values, _, _) = read_label_region(label, 0, x, y, 1, 1, z, t)?;
         let fragment = values[0];
-        let mapped =
-            self.with_segment_map(root, label, |map| (map.map().get(fragment), map.revision()))?;
-        let id = mapped.map_or(fragment, |(segment, _)| segment);
+        let resolver = LabelIdentityResolver {
+            store: self,
+            root,
+            data: &data,
+            label,
+        };
+        let metadata = resolver.graph().metadata();
+        let scoped = |scope: IdScope, local_id| match scope {
+            IdScope::Dataset => ScopedId::dataset(local_id),
+            IdScope::Timepoint => ScopedId::at_time(t, local_id),
+        };
+        let stored_entity = (fragment != 0).then(|| EntityKey {
+            domain: metadata.stored_domain.clone(),
+            id: scoped(metadata.domains[&metadata.stored_domain].scope, fragment),
+        });
+        let display_entity = stored_entity
+            .clone()
+            .map(|stored| {
+                resolver
+                    .resolve(stored, &metadata.default_display_domain)
+                    .map_err(|error| error.to_string())
+            })
+            .transpose()?
+            .flatten();
+        let id = display_entity
+            .as_ref()
+            .map_or(0, |entity| entity.id.local_id);
         let atlas = label.properties.get(&id).or_else(|| data.atlas.get(&id));
+        let segment_map_revision = self.with_segment_map(root, label, |map| map.revision())?;
+        let mut related_entities = BTreeMap::new();
+        if let Some(display) = display_entity.clone() {
+            for (domain, description) in &metadata.domains {
+                if domain == &metadata.default_display_domain
+                    || resolver
+                        .graph()
+                        .path(&metadata.default_display_domain, domain)
+                        .is_err()
+                {
+                    continue;
+                }
+                if let Some(entity) = resolver
+                    .resolve(display.clone(), domain)
+                    .map_err(|error| error.to_string())?
+                {
+                    related_entities.insert(description.role.clone(), entity);
+                }
+            }
+        }
         Ok(LabelInspection {
             id,
-            fragment: mapped.map(|_| fragment),
-            segment_map_revision: mapped.map(|(_, revision)| revision),
+            fragment: (metadata.stored_domain != metadata.default_display_domain)
+                .then_some(fragment),
+            segment_map_revision,
+            stored_entity,
+            display_entity,
+            related_entities,
             name: atlas.and_then(|v| v.name.clone()),
             acronym: atlas.and_then(|v| v.acronym.clone()),
         })
@@ -3616,12 +4240,61 @@ fn object_measurement_color(value: f64) -> [u8; 3] {
 }
 
 impl ObjectTable {
+    fn identity_domain(&self) -> DomainId {
+        self.identity_domain.clone().unwrap_or_else(|| {
+            let safe = self
+                .name
+                .bytes()
+                .map(|byte| {
+                    if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') {
+                        byte as char
+                    } else {
+                        '_'
+                    }
+                })
+                .collect::<String>();
+            DomainId::new(format!("objects.{safe}")).expect("sanitized table domain is valid")
+        })
+    }
+
+    fn population_generation(&self, review_revision: u64) -> ngff_label_map::Generation {
+        let mut revision = 0xcbf2_9ce4_8422_2325_u64;
+        let mut mix = |value: u64| {
+            revision = (revision ^ value).wrapping_mul(0x100_0000_01b3);
+        };
+        for id in self.ids.iter().flatten() {
+            mix(*id);
+        }
+        for (_, values) in &self.columns {
+            match values {
+                ColumnValues::Number(values) => {
+                    values.iter().for_each(|value| mix(value.to_bits()))
+                }
+                ColumnValues::Text(values) => values
+                    .iter()
+                    .flat_map(|value| value.bytes())
+                    .for_each(|byte| mix(u64::from(byte))),
+            }
+        }
+        ngff_label_map::Generation(vec![
+            ngff_label_map::RelationGeneration {
+                relation: format!("table.{}", self.name),
+                revision,
+            },
+            ngff_label_map::RelationGeneration {
+                relation: "review".into(),
+                revision: review_revision,
+            },
+        ])
+    }
+
     fn summary(&self) -> ObjectSummary {
         ObjectSummary {
             name: self.name.clone(),
             count: self.positions.len(),
             has_z: self.has_z,
             identity_column: self.identity_column.clone(),
+            identity_domain: self.ids.as_ref().map(|_| self.identity_domain()),
             time_column: self.times.as_ref().and(self.time_column.clone()),
             timepoints: self
                 .times
@@ -3889,9 +4562,241 @@ fn discover(root: &Path) -> Result<DatasetFeatures, String> {
         }
     }
     attach_tracking(root, &mut out);
+    attach_identity_graphs(&mut out);
     out.labels.sort_by(|a, b| a.name.cmp(&b.name));
     out.objects.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
+}
+
+/// Read an explicitly published identity graph. Existing datasets generally have none and are
+/// adapted in memory by [`attach_identity_graphs`].
+fn read_declared_identity_graph(root: &Path) -> Result<Option<IdentityGraph>, String> {
+    let metadata = [root.join("zarr.json"), root.join(".zattrs")]
+        .into_iter()
+        .filter_map(|path| fs::read(path).ok())
+        .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .find_map(|json| {
+            json.get("attributes")
+                .unwrap_or(&json)
+                .get("identity_graph")
+                .cloned()
+        });
+    let Some(metadata) = metadata else {
+        return Ok(None);
+    };
+    let metadata: IdentityGraphMetadata = serde_json::from_value(metadata)
+        .map_err(|error| format!("invalid identity_graph in {}: {error}", root.display()))?;
+    IdentityGraph::new(metadata)
+        .map(Some)
+        .map_err(|error| format!("invalid identity_graph in {}: {error}", root.display()))
+}
+
+fn read_scoped_relations(
+    root: &Path,
+    graph: Option<&IdentityGraph>,
+) -> Result<BTreeMap<String, ScopedRelation>, String> {
+    let mut loaded = BTreeMap::new();
+    let Some(graph) = graph else {
+        return Ok(loaded);
+    };
+    for relation in &graph.metadata().relations {
+        let storage = relation
+            .parameters
+            .get("storage")
+            .and_then(serde_json::Value::as_str);
+        let source_scope = graph.metadata().domains[&relation.from].scope;
+        if relation.kind == RelationKind::Partition
+            && relation.editable
+            && source_scope == IdScope::Timepoint
+            && !matches!(storage, Some("compound_key") | Some("per_timepoint"))
+        {
+            return Err(format!(
+                "identity relation {:?} is editable over timepoint-scoped IDs but has no time-aware storage",
+                relation.name
+            ));
+        }
+        let Some(storage @ ("compound_key" | "per_timepoint")) = storage else {
+            continue;
+        };
+        let relative = relation
+            .parameters
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("identity relation {:?} has no path", relation.name))?;
+        let path = root.join(relative);
+        let bytes = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let relation_store: ScopedRelation = if storage == "compound_key" {
+            serde_json::from_slice(&bytes)
+                .map_err(|error| format!("{}: {error}", path.display()))?
+        } else {
+            #[derive(Deserialize)]
+            struct PerTimepoint {
+                #[serde(default)]
+                revision: u64,
+                maps: BTreeMap<u32, BTreeMap<u64, u64>>,
+            }
+            let maps: PerTimepoint = serde_json::from_slice(&bytes)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            ScopedRelation::from_timepoint_maps(
+                maps.revision,
+                maps.maps,
+                graph.metadata().domains[&relation.to].scope,
+            )
+            .map_err(|error| error.to_string())?
+        };
+        if relation_store.source_scope != source_scope
+            || relation_store.target_scope != graph.metadata().domains[&relation.to].scope
+        {
+            return Err(format!(
+                "identity relation {:?} storage scopes disagree with its domains",
+                relation.name
+            ));
+        }
+        loaded.insert(relation.name.clone(), relation_store);
+    }
+    Ok(loaded)
+}
+
+fn identity_domain_base(name: &str) -> String {
+    let slug = name
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') {
+                char::from(byte)
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    format!("label.{}", if slug.is_empty() { "unnamed" } else { &slug })
+}
+
+fn declared_domain(base: &str, role: &str) -> DomainId {
+    DomainId::new(format!("{base}.{role}")).expect("sanitised identity domain")
+}
+
+/// Turn the current segment-map and tracking contracts into one typed graph without rewriting the
+/// dataset. Explicit identity-graph metadata always wins.
+fn attach_identity_graphs(out: &mut DatasetFeatures) {
+    for label in &mut out.labels {
+        if label.identity_graph.is_some() {
+            continue;
+        }
+        let tracking = out.tracking.iter().find(|set| {
+            set.label.as_deref() == Some(label.name.as_str())
+                || set.track_label.as_deref() == Some(label.name.as_str())
+        });
+        let is_track_raster =
+            tracking.is_some_and(|set| set.track_label.as_deref() == Some(label.name.as_str()));
+        let base = identity_domain_base(&label.name);
+        let fragment = declared_domain(&base, "fragments");
+        let detection = declared_domain(&base, "detections");
+        let track = declared_domain(&base, "tracks");
+        let lineage = declared_domain(&base, "lineages");
+        // A legacy timed raster with no stronger declaration may reuse IDs per frame. Blockflow
+        // tracking output and a global segment map both establish dataset-wide IDs.
+        let stored_scope =
+            if label.timepoints > 1 && label.segment_map.is_none() && tracking.is_none() {
+                IdScope::Timepoint
+            } else {
+                IdScope::Dataset
+            };
+        let stored = if is_track_raster {
+            track.clone()
+        } else if label.segment_map.is_some() {
+            fragment.clone()
+        } else {
+            detection.clone()
+        };
+        let display = if is_track_raster {
+            track.clone()
+        } else {
+            detection.clone()
+        };
+        let mut domains = BTreeMap::new();
+        let mut insert = |id: DomainId, role: &str, scope| {
+            domains.insert(
+                id,
+                IdentityDomain {
+                    role: role.into(),
+                    scope,
+                },
+            );
+        };
+        insert(
+            stored.clone(),
+            if is_track_raster {
+                "track"
+            } else if label.segment_map.is_some() {
+                "fragment"
+            } else {
+                "detection"
+            },
+            stored_scope,
+        );
+        if stored != detection && !is_track_raster {
+            insert(detection.clone(), "detection", IdScope::Dataset);
+        }
+        if tracking.is_some() {
+            if stored != track {
+                insert(track.clone(), "track", IdScope::Dataset);
+            }
+            insert(lineage.clone(), "lineage", IdScope::Dataset);
+        }
+        let mut relations = Vec::new();
+        if label.segment_map.is_some() {
+            relations.push(RelationDescriptor {
+                name: "segmentation".into(),
+                kind: RelationKind::Partition,
+                from: fragment,
+                to: detection.clone(),
+                editable: true,
+                unmapped: UnmappedBehavior::Identity,
+                parameters: serde_json::from_value(serde_json::json!({"path":"segment-map"}))
+                    .expect("object parameters"),
+            });
+        }
+        if let Some(set) = tracking {
+            if !is_track_raster {
+                relations.push(RelationDescriptor {
+                    name: "tracking".into(),
+                    kind: RelationKind::Column,
+                    from: detection,
+                    to: track.clone(),
+                    editable: false,
+                    unmapped: UnmappedBehavior::Missing,
+                    parameters: serde_json::from_value(serde_json::json!({
+                        "table": set.detections,
+                        "sourceColumn": "detection_id",
+                        "targetColumn": set.track_column,
+                    }))
+                    .expect("object parameters"),
+                });
+            }
+            relations.push(RelationDescriptor {
+                name: "lineage".into(),
+                kind: RelationKind::GraphComponent,
+                from: track,
+                to: lineage,
+                editable: false,
+                unmapped: UnmappedBehavior::Missing,
+                parameters: serde_json::Map::new(),
+            });
+        }
+        match IdentityGraph::new(IdentityGraphMetadata {
+            version: IdentityGraph::VERSION,
+            stored_domain: stored,
+            default_display_domain: display,
+            domains,
+            relations,
+        }) {
+            Ok(graph) => label.identity_graph = Some(graph),
+            Err(error) => eprintln!(
+                "label {}: cannot synthesize identity graph: {error}",
+                label.name
+            ),
+        }
+    }
 }
 
 /// The last path component of a relative reference such as `../cells-tracks`.
@@ -4045,6 +4950,7 @@ fn build_tracking(
         }
     }
     let mut reasons = HashMap::new();
+    let mut declared_lineages = BTreeMap::new();
     if let Some(tracks_table) = tracks_name
         .as_ref()
         .and_then(|n| out.objects.iter().find(|t| &t.name == n))
@@ -4056,6 +4962,16 @@ fn build_tracking(
         ) {
             for ((id, start), end) in id.into_iter().zip(start).zip(end) {
                 reasons.insert(id as u64, (start as u8, end as u8));
+            }
+        }
+        if let (Some(ids), Some(lineages)) = (
+            numbers(tracks_table, "track_id"),
+            numbers(tracks_table, "lineage_id"),
+        ) {
+            for (track, lineage) in ids.into_iter().zip(lineages) {
+                if track.is_finite() && lineage.is_finite() && track > 0.0 && lineage > 0.0 {
+                    declared_lineages.insert(track as u64, lineage as u64);
+                }
             }
         }
     }
@@ -4093,7 +5009,7 @@ fn build_tracking(
         .as_deref()
         .and_then(reference_name)
         .filter(|n| out.labels.iter().any(|l| &l.name == n));
-    let set = TrackingSet::build(TrackingInput {
+    let mut set = TrackingSet::build(TrackingInput {
         detections: name.to_owned(),
         track_column,
         time_column: table.time_column.clone(),
@@ -4108,6 +5024,20 @@ fn build_tracking(
         links,
         reasons,
     })?;
+    if !declared_lineages.is_empty() {
+        if set
+            .tracks
+            .keys()
+            .any(|track| !declared_lineages.contains_key(track))
+        {
+            return Err("tracks table lineage_id does not cover every track".into());
+        }
+        for (&track, &lineage) in &declared_lineages {
+            set.generation = (set.generation ^ track).wrapping_mul(0x100_0000_01b3);
+            set.generation = (set.generation ^ lineage).wrapping_mul(0x100_0000_01b3);
+        }
+        set.lineage_of_track = declared_lineages;
+    }
     Ok((set, tracks_name, links_name))
 }
 
@@ -4381,6 +5311,8 @@ fn open_label(root: &Path, name: String) -> Result<LabelLayer, String> {
             None
         }
     };
+    let identity_graph = read_declared_identity_graph(root)?;
+    let scoped_relations = read_scoped_relations(root, identity_graph.as_ref())?;
     Ok(LabelLayer {
         name,
         root: root.to_owned(),
@@ -4392,6 +5324,8 @@ fn open_label(root: &Path, name: String) -> Result<LabelLayer, String> {
         properties,
         segment_map,
         region_graph: segment_map::discover_region_graph(root),
+        identity_graph,
+        scoped_relations,
     })
 }
 
@@ -4416,6 +5350,8 @@ fn open_staged_label(root: &Path) -> Result<LabelLayer, String> {
         properties: HashMap::new(),
         segment_map: None,
         region_graph: None,
+        identity_graph: None,
+        scoped_relations: BTreeMap::new(),
     })
 }
 fn shape_xyz(shape: &[u64], axes: &[String]) -> Result<[u32; 3], String> {
@@ -4517,7 +5453,21 @@ fn decode_ids(bytes: &[u8], dtype: &str) -> Result<Vec<u64>, String> {
         .collect())
 }
 fn hashed_color(id: u64) -> [u8; 4] {
-    let mut x = id.wrapping_mul(0x9E3779B97F4A7C15);
+    hashed_seed_color(id)
+}
+
+fn hashed_domain_color(domain: &DomainId, id: u64) -> [u8; 4] {
+    let salt = domain
+        .as_str()
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+        });
+    hashed_seed_color(id ^ salt.rotate_left(17))
+}
+
+fn hashed_seed_color(seed: u64) -> [u8; 4] {
+    let mut x = seed.wrapping_mul(0x9E3779B97F4A7C15);
     x ^= x >> 30;
     x = x.wrapping_mul(0xBF58476D1CE4E5B9);
     x ^= x >> 27;
@@ -4811,6 +5761,15 @@ fn read_native_object_table(path: &Path, name: String) -> Result<ObjectTable, St
             serde_json::from_value::<crate::tracking::TrackingExtension>(value.clone()).ok()
         })
         .filter(|extension| extension.version == 1);
+    let identity_domain = spec
+        .extensions
+        .get("identity_graph")
+        .and_then(|value| serde_json::from_value::<IdentityGraphMetadata>(value.clone()).ok())
+        .and_then(|metadata| {
+            IdentityGraph::new(metadata.clone())
+                .ok()
+                .map(|_| metadata.default_display_domain)
+        });
     Ok(ObjectTable {
         time_column,
         times: None,
@@ -4821,6 +5780,7 @@ fn read_native_object_table(path: &Path, name: String) -> Result<ObjectTable, St
         has_z: z_name.is_some(),
         columns,
         identity_column: Some(identity_column),
+        identity_domain,
         ids: Some(ids),
         rows_by_id,
         source_toggled,
@@ -5085,6 +6045,7 @@ fn read_object_cache(path: &Path, source: &Path, name: String) -> Result<ObjectT
         has_z,
         columns,
         identity_column,
+        identity_domain: None,
         ids,
         rows_by_id,
         source_toggled,
@@ -5410,6 +6371,7 @@ fn read_csv_bytes_with_identity(
         has_z: zi.is_some(),
         columns,
         identity_column,
+        identity_domain: None,
         ids,
         rows_by_id,
         source_toggled,
@@ -5519,6 +6481,13 @@ mod tests {
         let manifest = store.manifest(root.path()).unwrap();
         assert_eq!(manifest.labels[0].timepoints, 3);
         assert_eq!(manifest.labels[0].shape_xyz, [2, 2, 1]);
+        let identities = manifest.labels[0].identity_graph.as_ref().unwrap();
+        assert_eq!(identities.stored_domain, identities.default_display_domain);
+        assert_eq!(
+            identities.domains[&identities.stored_domain].scope,
+            IdScope::Timepoint,
+            "an undeclared legacy time series must not silently treat repeated frame IDs as global"
+        );
         for t in 0..3u32 {
             let picked = store
                 .inspect_label_at(root.path(), "cells", 1, 0, 0, t)
@@ -5553,9 +6522,11 @@ mod tests {
                     false,
                     false,
                     None,
+                    None,
                     1.0,
                     0,
                     t,
+                    None,
                     None,
                     None,
                 )
@@ -5726,6 +6697,22 @@ mod tests {
     /// 2 and 3 (t 2); track 9 lives alone at t 0-2. The stage drifts 2 voxels in x per frame.
     fn tracking_fixture() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
+        let label = root.path().join("labels/cells");
+        fs::create_dir_all(label.join("0")).unwrap();
+        fs::write(label.join(".zattrs"),r#"{"multiscales":[{"axes":[{"name":"t","type":"time"},{"name":"y"},{"name":"x"}],"datasets":[{"path":"0"}]}]}"#).unwrap();
+        fs::write(label.join("0/.zarray"),r#"{"zarr_format":2,"shape":[3,1,3],"chunks":[1,1,3],"dtype":"<u8","compressor":null,"fill_value":0,"order":"C","filters":null}"#).unwrap();
+        for (t, ids) in [[1u64, 9, 0], [2, 10, 0], [3, 4, 11]]
+            .into_iter()
+            .enumerate()
+        {
+            fs::write(
+                label.join(format!("0/{t}.0.0")),
+                ids.into_iter()
+                    .flat_map(u64::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        }
         for name in ["cells", "cells-tracks", "cells-links"] {
             fs::create_dir_all(root.path().join("tables").join(name)).unwrap();
         }
@@ -5751,6 +6738,161 @@ mod tests {
         )
         .unwrap();
         root
+    }
+
+    #[test]
+    fn detection_masks_can_be_colored_by_track_or_lineage_without_a_track_raster() {
+        let root = tracking_fixture();
+        let store = FeatureStore::default();
+        let manifest = store.manifest(root.path()).unwrap();
+        let metadata = manifest.labels[0].identity_graph.as_ref().unwrap();
+        let domain = |role: &str| {
+            metadata
+                .domains
+                .iter()
+                .find_map(|(id, domain)| (domain.role == role).then_some(id))
+                .unwrap()
+        };
+        let track_generation = manifest.labels[0]
+            .identity_generations
+            .get(domain("track"))
+            .unwrap()
+            .clone();
+        let generation_json = serde_json::to_string(&track_generation).unwrap();
+        store
+            .validate_identity_generation(
+                root.path(),
+                "cells",
+                Some(domain("track")),
+                Some(&generation_json),
+            )
+            .unwrap();
+        assert!(store
+            .validate_identity_generation(root.path(), "cells", Some(domain("track")), Some("[]"),)
+            .is_err());
+        let render = |t, color_domain| {
+            store
+                .label_plane_rgba_at(
+                    root.path(),
+                    "cells",
+                    OrthogonalPlane::Xy,
+                    0,
+                    0,
+                    0,
+                    0,
+                    512,
+                    false,
+                    false,
+                    None,
+                    None,
+                    1.0,
+                    t,
+                    None,
+                    None,
+                    color_domain,
+                )
+                .unwrap()
+                .pixels()
+                .as_chunks::<4>()
+                .0
+                .to_vec()
+        };
+        let default_t0 = render(0, None);
+        let default_t1 = render(1, None);
+        assert_ne!(default_t0[0], default_t1[0], "detection IDs differ");
+        let track_t0 = render(0, Some(domain("track")));
+        let track_t1 = render(1, Some(domain("track")));
+        assert_eq!(track_t0[0], track_t1[0], "track 1 keeps one color");
+        let lineage_t2 = render(2, Some(domain("lineage")));
+        assert_eq!(
+            lineage_t2[0], lineage_t2[1],
+            "daughter tracks 3 and 4 share lineage 1 color"
+        );
+        assert!(metadata
+            .relations
+            .iter()
+            .any(|relation| relation.kind == RelationKind::Column));
+        let at_t0 = store
+            .inspect_label_at(root.path(), "cells", 0, 0, 0, 0)
+            .unwrap();
+        let at_t1 = store
+            .inspect_label_at(root.path(), "cells", 0, 0, 0, 1)
+            .unwrap();
+        assert_eq!(at_t0.display_entity.as_ref().unwrap().id.local_id, 1);
+        assert_eq!(at_t1.display_entity.as_ref().unwrap().id.local_id, 2);
+        assert_eq!(at_t0.related_entities["track"].id.local_id, 1);
+        assert_eq!(at_t1.related_entities["track"].id.local_id, 1);
+        assert_eq!(at_t0.related_entities["lineage"].id.local_id, 1);
+        let selected_track = store
+            .scene_markers(
+                root.path(),
+                &[],
+                &[SelectedLabel3dRequest {
+                    name: "cells".into(),
+                    id: 2,
+                    entity: Some(EntityKey {
+                        domain: domain("track").clone(),
+                        id: ScopedId::dataset(1),
+                    }),
+                    color: [0, 229, 255],
+                    shaded: true,
+                    surface_only: true,
+                    exclude_volume_boundary: false,
+                    t: 1,
+                    segment_map_revision: None,
+                    identity_generation: Some(track_generation),
+                }],
+                [1.0; 3],
+                50_000,
+            )
+            .unwrap();
+        assert_eq!(selected_track.masks.len(), 1);
+        assert!(selected_track.masks[0]
+            .occupancy
+            .iter()
+            .any(|byte| *byte != 0));
+    }
+
+    #[test]
+    fn tracking_edits_are_revisioned_persisted_and_rebuild_durable_tracks() {
+        let root = tracking_fixture();
+        let state = tempfile::tempdir().unwrap();
+        let store = FeatureStore::with_state_root(Some(state.path().to_owned()));
+        let edit = store
+            .mutate_tracking_identity(
+                root.path(),
+                "cells",
+                TrackingEditRequest {
+                    expected_revision: 0,
+                    transaction_id: Some("split-at-1".into()),
+                    operation: ngff_label_map::TrackingEditOperation::Unlink {
+                        from: ScopedId::at_time(0, 1),
+                        to: ScopedId::at_time(1, 2),
+                    },
+                },
+            )
+            .unwrap();
+        assert_eq!(edit.revision, 1);
+        assert_eq!(edit.edit.transaction_id.as_deref(), Some("split-at-1"));
+        let first = store.tracking_resolve(root.path(), "cells", 1).unwrap();
+        let second = store.tracking_resolve(root.path(), "cells", 2).unwrap();
+        assert_ne!(first.track_id, second.track_id);
+        assert!(store
+            .mutate_tracking_identity(
+                root.path(),
+                "cells",
+                TrackingEditRequest {
+                    expected_revision: 0,
+                    transaction_id: None,
+                    operation: ngff_label_map::TrackingEditOperation::Link {
+                        from: ScopedId::at_time(0, 1),
+                        to: ScopedId::at_time(1, 2),
+                        kind: 0,
+                    },
+                },
+            )
+            .unwrap_err()
+            .contains("revision conflict"));
     }
 
     #[test]
@@ -6146,6 +7288,7 @@ mod tests {
                 0,
                 None,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
@@ -6166,6 +7309,7 @@ mod tests {
                 ReviewMutation {
                     expected_revision: 0,
                     ids: vec![7],
+                    entities: Vec::new(),
                     operation: ReviewOperation::Exclude,
                 },
             )
@@ -6181,6 +7325,7 @@ mod tests {
                 ReviewMutation {
                     expected_revision: 1,
                     ids: vec![8],
+                    entities: Vec::new(),
                     operation: ReviewOperation::Delete,
                 },
             )
@@ -6198,6 +7343,7 @@ mod tests {
                 ReviewMutation {
                     expected_revision: 0,
                     ids: vec![9],
+                    entities: Vec::new(),
                     operation: ReviewOperation::Exclude,
                 }
             )
@@ -6260,6 +7406,7 @@ mod tests {
                 0,
                 None,
                 Some(("nuclei", false, None, None)),
+                None,
             )
             .unwrap();
         store
@@ -6269,6 +7416,7 @@ mod tests {
                 ReviewMutation {
                     expected_revision: 0,
                     ids: vec![2],
+                    entities: Vec::new(),
                     operation: ReviewOperation::Exclude,
                 },
             )
@@ -6287,6 +7435,7 @@ mod tests {
                 0,
                 None,
                 Some(("nuclei", true, None, None)),
+                None,
             )
             .unwrap();
         assert_ne!(all, toggled);
@@ -6409,6 +7558,7 @@ mod tests {
                 ReviewMutation {
                     expected_revision: 1,
                     ids: Vec::new(),
+                    entities: Vec::new(),
                     operation: ReviewOperation::Undo,
                 },
             )
@@ -6613,6 +7763,7 @@ mod tests {
                 ReviewMutation {
                     expected_revision: 0,
                     ids: vec![1],
+                    entities: Vec::new(),
                     operation: ReviewOperation::Include,
                 },
             )
@@ -6625,6 +7776,7 @@ mod tests {
                 ReviewMutation {
                     expected_revision: 1,
                     ids: vec![2],
+                    entities: Vec::new(),
                     operation: ReviewOperation::Restore,
                 },
             )
@@ -6795,6 +7947,20 @@ mod tests {
     fn selected_label_surface_uses_the_segment_map_and_physical_coordinates() {
         let root = segment_map_fixture(true);
         let store = FeatureStore::default();
+        let manifest = store.manifest(root.path()).unwrap();
+        let identities = manifest.labels[0].identity_graph.as_ref().unwrap();
+        let path = IdentityGraph::new(identities.clone())
+            .unwrap()
+            .path(
+                &identities.stored_domain,
+                &identities.default_display_domain,
+            )
+            .unwrap();
+        assert_eq!(path.relations.len(), 1);
+        assert_eq!(
+            identities.relations[path.relations[0]].kind,
+            RelationKind::Partition
+        );
         let selected = store
             .scene_markers(
                 root.path(),
@@ -6802,25 +7968,36 @@ mod tests {
                 &[SelectedLabel3dRequest {
                     name: "frag".into(),
                     id: 10,
+                    entity: None,
                     color: [0, 229, 255],
                     shaded: false,
                     surface_only: true,
                     exclude_volume_boundary: false,
                     t: 0,
                     segment_map_revision: Some(0),
+                    identity_generation: None,
                 }],
                 [2.0, 3.0, 5.0],
                 50_000,
             )
             .unwrap();
-        // Segment 10 is the union of fragments 1 and 2: the top three complete rows.
-        assert_eq!(selected.points.len(), 18);
-        assert!(selected
-            .points
-            .iter()
-            .all(|point| point.rgba == [0, 229, 255, 255]));
-        assert_eq!(selected.points[0].position_zyx, [2.5, 1.5, 1.0]);
-        assert_eq!(selected.points[17].position_zyx, [2.5, 7.5, 11.0]);
+        // Segment 10 is the union of fragments 1 and 2: the top three complete rows. It stays
+        // one coherent bit volume rather than becoming eighteen sphere markers.
+        assert!(selected.points.is_empty());
+        assert_eq!(selected.masks.len(), 1);
+        let mask = &selected.masks[0];
+        assert_eq!(mask.dimensions_xyz, [6, 4, 1]);
+        assert_eq!(mask.voxel_size_xyz, [2.0, 3.0, 5.0]);
+        assert_eq!(
+            mask.occupancy
+                .iter()
+                .map(|byte| byte.count_ones())
+                .sum::<u32>(),
+            18
+        );
+        assert_eq!(mask.rgba, [0, 229, 255, 220]);
+        assert!(mask.surface_only);
+        assert!(!mask.shaded);
 
         let shaded = store
             .scene_markers(
@@ -6829,22 +8006,21 @@ mod tests {
                 &[SelectedLabel3dRequest {
                     name: "frag".into(),
                     id: 10,
+                    entity: None,
                     color: [0, 229, 255],
                     shaded: true,
                     surface_only: true,
                     exclude_volume_boundary: false,
                     t: 0,
                     segment_map_revision: Some(0),
+                    identity_generation: None,
                 }],
                 [2.0, 3.0, 5.0],
                 50_000,
             )
             .unwrap();
-        assert_eq!(shaded.points.len(), selected.points.len());
-        assert!(shaded
-            .points
-            .iter()
-            .any(|point| point.rgba != [0, 229, 255, 255]));
+        assert_eq!(shaded.masks[0].occupancy, mask.occupancy);
+        assert!(shaded.masks[0].shaded);
     }
 
     #[test]

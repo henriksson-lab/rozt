@@ -286,14 +286,33 @@ impl Session {
             return;
         };
         let id = self.current_detection().and_then(|d| d.id).unwrap_or(0);
+        let timepoint = self.timepoint.get_untracked();
         self.label_layers.update(|layers| {
             if let Some(layer) = layers.iter_mut().find(|layer| layer.summary.name == label) {
+                let track_entity = layer.summary.identity_graph.as_ref().and_then(|graph| {
+                    graph.domains.iter().find_map(|(domain, description)| {
+                        (description.role == "track").then(|| ngff_label_map::EntityKey {
+                            domain: domain.clone(),
+                            id: match description.scope {
+                                ngff_label_map::IdScope::Dataset => {
+                                    ngff_label_map::ScopedId::dataset(selection.track_id)
+                                }
+                                ngff_label_map::IdScope::Timepoint => {
+                                    ngff_label_map::ScopedId::at_time(timepoint, selection.track_id)
+                                }
+                            },
+                        })
+                    })
+                });
                 layer.selected = Some(LabelInspection {
                     id,
                     name: None,
                     acronym: None,
                     fragment: None,
                     segment_map_revision: None,
+                    stored_entity: None,
+                    display_entity: track_entity,
+                    related_entities: Default::default(),
                 });
             }
         });

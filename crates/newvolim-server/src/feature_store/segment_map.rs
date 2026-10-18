@@ -991,8 +991,10 @@ mod tests {
                 outline,
                 fragments,
                 None,
+                None,
                 1.0,
                 0,
+                None,
                 None,
                 None,
             )

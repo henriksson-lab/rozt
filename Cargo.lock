@@ -4779,6 +4779,7 @@ dependencies = [
 name = "newvolim-protocol"
 version = "0.1.0"
 dependencies = [
+ "ngff-label-map",
  "schemars 1.2.2",
  "serde",
  "serde_json",
@@ -4868,6 +4869,7 @@ dependencies = [
  "newvolim-protocol",
  "newvolim-residency",
  "newvolim-scene",
+ "ngff-label-map",
  "palace-core",
  "serde",
  "serde_json",

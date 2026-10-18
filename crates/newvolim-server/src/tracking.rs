@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
+use ngff_label_map::TrackingIdentityState;
 use serde::{Deserialize, Serialize};
 
 /// Link kinds as the tracker encodes them in the links table's `kind` column. The server passes
@@ -76,6 +77,8 @@ pub struct TrackNode {
 /// Everything the viewer knows about one tracking result.
 #[derive(Clone, Debug)]
 pub struct TrackingSet {
+    /// Content generation of detection-to-track assignments and temporal links.
+    pub generation: u64,
     pub detections: String,
     pub track_column: String,
     pub time_column: Option<String>,
@@ -88,6 +91,8 @@ pub struct TrackingSet {
     pub tracks: BTreeMap<u64, TrackNode>,
     /// Track of every detections-table row.
     pub track_of_row: Vec<u64>,
+    /// Stable representative of each connected lineage component (the smallest current track id).
+    pub lineage_of_track: BTreeMap<u64, u64>,
     /// Timepoint of every detections-table row.
     pub time_of_row: Vec<u32>,
 }
@@ -143,6 +148,20 @@ impl TrackingSet {
             node.t_start = input.times[node.rows[0]];
             node.t_end = input.times[*node.rows.last().expect("a track has a row")];
         }
+        let mut generation = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |value: u64| {
+            generation = (generation ^ value).wrapping_mul(0x100_0000_01b3);
+        };
+        for ((&id, &track), &time) in input.ids.iter().zip(&track_of_row).zip(input.times) {
+            mix(id);
+            mix(track);
+            mix(u64::from(time));
+        }
+        for &(from, to, kind) in &input.links {
+            mix(from);
+            mix(to);
+            mix(u64::from(kind));
+        }
         let mut seen = BTreeSet::new();
         for (from, to, kind) in input.links {
             let (Some(&a), Some(&b)) = (row_of_id.get(&from), row_of_id.get(&to)) else {
@@ -167,7 +186,30 @@ impl TrackingSet {
                 node.end_reason = Some(end);
             }
         }
+        let mut lineage_of_track = BTreeMap::new();
+        for &seed in tracks.keys() {
+            if lineage_of_track.contains_key(&seed) {
+                continue;
+            }
+            let mut component = BTreeSet::new();
+            let mut pending = vec![seed];
+            while let Some(track) = pending.pop() {
+                if !component.insert(track) {
+                    continue;
+                }
+                if let Some(node) = tracks.get(&track) {
+                    pending.extend(node.parents.iter().map(|edge| edge.track));
+                    pending.extend(node.children.iter().map(|edge| edge.track));
+                }
+            }
+            let lineage = *component
+                .iter()
+                .next()
+                .expect("component contains its seed");
+            lineage_of_track.extend(component.into_iter().map(|track| (track, lineage)));
+        }
         Ok(Self {
+            generation,
             detections: input.detections,
             track_column: input.track_column,
             time_column: input.time_column,
@@ -178,8 +220,108 @@ impl TrackingSet {
             drift_voxels: input.drift_voxels,
             tracks,
             track_of_row,
+            lineage_of_track,
             time_of_row: input.times.to_vec(),
         })
+    }
+
+    /// Apply the canonical durable assignments and links from the revisioned tracking editor.
+    /// Table coordinates and measurements remain immutable; only identity topology is rebuilt.
+    pub fn apply_identity_state(
+        &mut self,
+        detection_ids: &[u64],
+        state: &TrackingIdentityState,
+    ) -> Result<(), String> {
+        let reasons = self
+            .tracks
+            .iter()
+            .map(|(track, node)| (*track, (node.start_reason, node.end_reason)))
+            .collect::<BTreeMap<_, _>>();
+        let row_of_id = detection_ids
+            .iter()
+            .enumerate()
+            .map(|(row, id)| (*id, row))
+            .collect::<HashMap<_, _>>();
+        let mut track_of_row = Vec::with_capacity(detection_ids.len());
+        for (row, id) in detection_ids.iter().enumerate() {
+            let key = ngff_label_map::ScopedId::at_time(self.time_of_row[row], *id);
+            track_of_row.push(
+                *state
+                    .track_of_detection
+                    .get(&key)
+                    .ok_or_else(|| format!("tracking identity state omits detection {id}"))?,
+            );
+        }
+        let mut tracks: BTreeMap<u64, TrackNode> = BTreeMap::new();
+        for (row, &track) in track_of_row.iter().enumerate() {
+            tracks.entry(track).or_default().rows.push(row);
+        }
+        for node in tracks.values_mut() {
+            node.rows
+                .sort_by_key(|&row| (self.time_of_row[row], detection_ids[row]));
+            node.t_start = self.time_of_row[node.rows[0]];
+            node.t_end = self.time_of_row[*node.rows.last().expect("track has rows")];
+        }
+        let mut seen = BTreeSet::new();
+        for ((from, to), &kind) in &state.links {
+            let (Some(&a), Some(&b)) = (row_of_id.get(&from.local_id), row_of_id.get(&to.local_id))
+            else {
+                return Err("tracking identity state links an unknown detection".into());
+            };
+            let (ta, tb) = (track_of_row[a], track_of_row[b]);
+            if ta != tb && seen.insert((ta, tb)) {
+                tracks
+                    .get_mut(&ta)
+                    .expect("assigned track exists")
+                    .children
+                    .push(TrackEdge { track: tb, kind });
+                tracks
+                    .get_mut(&tb)
+                    .expect("assigned track exists")
+                    .parents
+                    .push(TrackEdge { track: ta, kind });
+            }
+        }
+        for node in tracks.values_mut() {
+            node.parents.sort();
+            node.children.sort();
+        }
+        for (track, node) in &mut tracks {
+            if let Some((start, end)) = reasons.get(track) {
+                node.start_reason = *start;
+                node.end_reason = *end;
+            }
+        }
+        if tracks
+            .keys()
+            .any(|track| !state.lineage_of_track.contains_key(track))
+        {
+            return Err("tracking identity state omits a lineage assignment".into());
+        }
+        let mut generation = 0xcbf2_9ce4_8422_2325_u64;
+        let mut mix = |value: u64| {
+            generation = (generation ^ value).wrapping_mul(0x100_0000_01b3);
+        };
+        mix(state.revision);
+        for (detection, track) in &state.track_of_detection {
+            mix(detection.local_id);
+            mix(u64::from(detection.timepoint.unwrap_or(u32::MAX)));
+            mix(*track);
+        }
+        for (track, lineage) in &state.lineage_of_track {
+            mix(*track);
+            mix(*lineage);
+        }
+        for ((from, to), kind) in &state.links {
+            mix(from.local_id);
+            mix(to.local_id);
+            mix(u64::from(*kind));
+        }
+        self.generation = generation;
+        self.track_of_row = track_of_row;
+        self.tracks = tracks;
+        self.lineage_of_track = state.lineage_of_track.clone();
+        Ok(())
     }
 
     pub fn summary(&self) -> TrackingSummary {
@@ -205,6 +347,10 @@ impl TrackingSet {
     /// The track a detections-table row belongs to.
     pub fn track_of(&self, row: usize) -> Option<u64> {
         self.track_of_row.get(row).copied()
+    }
+
+    pub fn lineage_of(&self, track: u64) -> Option<u64> {
+        self.lineage_of_track.get(&track).copied()
     }
 
     /// The connected lineage around `track`: ancestors up to `up` generations and descendants

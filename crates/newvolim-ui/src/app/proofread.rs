@@ -5,6 +5,24 @@
 
 use super::*;
 
+fn typed_display_entity(
+    summary: &LabelSummary,
+    local_id: u64,
+    timepoint: u32,
+) -> Option<ngff_label_map::EntityKey> {
+    let graph = summary.identity_graph.as_ref()?;
+    let description = graph.domains.get(&graph.default_display_domain)?;
+    Some(ngff_label_map::EntityKey {
+        domain: graph.default_display_domain.clone(),
+        id: match description.scope {
+            ngff_label_map::IdScope::Dataset => ngff_label_map::ScopedId::dataset(local_id),
+            ngff_label_map::IdScope::Timepoint => {
+                ngff_label_map::ScopedId::at_time(timepoint, local_id)
+            }
+        },
+    })
+}
+
 /// The active proofreading tool. Clicks go to it while the annotation tool is Select.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProofTool {
@@ -67,7 +85,6 @@ pub struct ProofreadState {
     pub side: SeedSide,
     pub selected: Option<u64>,
     pub selected_fragments: Option<usize>,
-    pub show_fragments: bool,
     /// The last result or error, shown in the ribbon.
     pub message: Option<String>,
     pub busy: bool,
@@ -109,11 +126,12 @@ impl Session {
 
     /// Whether "show fragments" applies to tiles of label `name`.
     pub(super) fn shows_fragments(self, name: &str) -> bool {
-        let (show, wanted) = self
-            .proofread
-            .with(|state| (state.show_fragments, state.layer.clone()));
-        show && Self::pick_proof_layer(&self.label_layers.get(), wanted.as_deref())
-            .is_some_and(|layer| layer.summary.name == name)
+        self.label_layers.with(|layers| {
+            layers
+                .iter()
+                .find(|layer| layer.summary.name == name)
+                .is_some_and(|layer| layer.show_fragments)
+        })
     }
 
     pub(super) fn set_proof_tool(self, tool: Option<ProofTool>) {
@@ -200,6 +218,13 @@ impl Session {
                         acronym: None,
                         fragment: None,
                         segment_map_revision: None,
+                        stored_entity: None,
+                        display_entity: typed_display_entity(
+                            &layer.summary,
+                            id,
+                            self.timepoint.get_untracked(),
+                        ),
+                        related_entities: Default::default(),
                     });
                 }
             }
@@ -609,10 +634,16 @@ impl Session {
             }
         }
         if key.eq_ignore_ascii_case("f") {
-            self.proofread
-                .update(|state| state.show_fragments = !state.show_fragments);
-            self.tile_generation.update(|v| *v = v.wrapping_add(1));
-            return true;
+            if let Some(name) = self.proof_layer().map(|layer| layer.summary.name) {
+                self.label_layers.update(|layers| {
+                    if let Some(layer) = layers.iter_mut().find(|layer| layer.summary.name == name)
+                    {
+                        layer.show_fragments = !layer.show_fragments;
+                    }
+                });
+                self.tile_generation.update(|v| *v = v.wrapping_add(1));
+                return true;
+            }
         }
         false
     }
@@ -737,118 +768,6 @@ pub fn ProofreadTab() -> impl IntoView {
                 aria-label="Redo map edit"
                 disabled=move || session.readonly() || !current().and_then(|l| l.segment_map).is_some_and(|m| m.can_redo)
                 on:click=move |_| session.proof_history(true)>"↷ Redo"</button>
-        </RibbonGroupView>
-        <RibbonGroupView label="Display">
-            <label class="ribbon-check" title="Tint individual fragments and draw thick black/white seams inside each segment (F)">
-                <input type="checkbox" disabled=move || !can_edit_map()
-                    prop:checked=move || state.with(|s| s.show_fragments)
-                    on:change=move |ev| {
-                        let checked = event_target_checked(&ev);
-                        state.update(|s| s.show_fragments = checked);
-                        session.tile_generation.update(|v| *v = v.wrapping_add(1));
-                    }/>" Fragment structure"
-            </label>
-            <label class="ribbon-check" title="Show only the selected segment">
-                <input type="checkbox"
-                    prop:checked=move || current().is_some_and(|l| l.isolate)
-                    on:change=move |ev| {
-                        let checked = event_target_checked(&ev);
-                        if let Some(layer) = current() {
-                            let name = layer.summary.name;
-                            session.label_layers.update(|layers| {
-                                if let Some(v) = layers.iter_mut().find(|v| v.summary.name == name) {
-                                    v.isolate = checked;
-                                }
-                            });
-                            session.feature_generation.update(|v| *v = v.wrapping_add(1));
-                        }
-                    }/>" Isolate"
-            </label>
-            <label class="ribbon-check" title="Show or hide the selected mask's sampled surface in the 3D view">
-                <input type="checkbox"
-                    prop:checked=move || active_selection().is_some_and(|(layer, _)| layer.highlight_selected_3d)
-                    on:change=move |ev| {
-                    let checked = event_target_checked(&ev);
-                    let Some((layer, id)) = active_selection() else {
-                        session.status.set("Select a mask in a 2D view first".into());
-                        return;
-                    };
-                    let name = layer.summary.name;
-                    state.update(|state| {
-                        state.layer = Some(name.clone());
-                        state.selected = Some(id);
-                    });
-                    session.label_layers.update(|layers| {
-                        for candidate in layers {
-                            candidate.highlight_selected_3d =
-                                checked && candidate.summary.name == name;
-                            if candidate.summary.name == name && candidate.selected.is_none() {
-                                candidate.selected = Some(LabelInspection {
-                                    id,
-                                    name: None,
-                                    acronym: None,
-                                    fragment: None,
-                                    segment_map_revision: candidate
-                                        .segment_map
-                                        .as_ref()
-                                        .map(|map| map.revision),
-                                });
-                            }
-                        }
-                    });
-                    session.object_marker_cache.set_value(None);
-                    session.status.set(if checked {
-                        format!("Highlighting the selected {name} mask in 3D")
-                    } else {
-                        format!("3D highlight hidden for {name}")
-                    });
-                    session.request_volume();
-                }/>" Highlight in 3D"
-            </label>
-            <label class="ribbon-check" title="Shade the selected surface using mask boundary normals">
-                <input type="checkbox"
-                    disabled=move || !active_selection().is_some_and(|(layer, _)| layer.highlight_selected_3d)
-                    prop:checked=move || active_selection().is_some_and(|(layer, _)| layer.shade_selected_3d)
-                    on:change=move |ev| {
-                        let shaded = event_target_checked(&ev);
-                        let Some((layer, _)) = active_selection() else { return };
-                        let name = layer.summary.name;
-                        session.label_layers.update(|layers| {
-                            if let Some(layer) = layers.iter_mut().find(|layer| layer.summary.name == name) {
-                                layer.shade_selected_3d = shaded;
-                            }
-                        });
-                        session.object_marker_cache.set_value(None);
-                        session.request_volume();
-                    }/>" Shaded surface"
-            </label>
-            <label title="Choose whether to draw every selected-mask voxel or only its boundary">
-                "3D shape "
-                <select
-                    disabled=move || !active_selection().is_some_and(|(layer, _)| layer.highlight_selected_3d)
-                    prop:value=move || active_selection().map_or("filled", |(layer, _)| {
-                        if !layer.selected_surface_only { "filled" }
-                        else if layer.selected_surface_excludes_volume_boundary { "surface-inner" }
-                        else { "surface-edge" }
-                    })
-                    on:change=move |ev| {
-                        let mode = event_target_value(&ev);
-                        let Some((layer, _)) = active_selection() else { return };
-                        let name = layer.summary.name;
-                        session.label_layers.update(|layers| {
-                            if let Some(layer) = layers.iter_mut().find(|layer| layer.summary.name == name) {
-                                layer.selected_surface_only = mode != "filled";
-                                layer.selected_surface_excludes_volume_boundary = mode == "surface-inner";
-                            }
-                        });
-                        session.object_marker_cache.set_value(None);
-                        session.request_volume();
-                    }>
-                    <option value="filled">"Filled"</option>
-                    <option value="surface-edge">"Surface · volume edge included"</option>
-                    <option value="surface-inner">"Surface · volume edge excluded"</option>
-                </select>
-            </label>
         </RibbonGroupView>
         <RibbonGroupView label="Selected mask">
             <div class="proof-selection" aria-live="polite">

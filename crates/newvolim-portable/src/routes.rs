@@ -1895,7 +1895,7 @@ pub fn composite_scene_overlays(
     markers: &newvolim_residency::points::MarkerSet,
     annotations: bool,
 ) -> Result<palace_core::gpu::PortableFrameAttachments, String> {
-    if markers.points.is_empty() && markers.segments.is_empty() {
+    if markers.points.is_empty() && markers.segments.is_empty() && markers.masks.is_empty() {
         return if annotations {
             composite_palace_scene_annotations(session, request, frame)
         } else {

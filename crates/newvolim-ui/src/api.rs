@@ -19,17 +19,19 @@ pub use newvolim_protocol::{
     MovieOutputFormat, MovieOverlayState, MovieProject, MovieProjectCreate, MovieProjectSummary,
     MovieProjectUpdate, MovieProjection, MovieRenderJobPayload, MovieRenderQuality,
     MovieRenderSettings, MovieSceneKeyframe, MovieTrack, ObjectOverlayRequest, OrthogonalPlane,
-    PerPlane, PlaneFrame, QuaternionKeyframe, RegisterMergeJobPayload, SamAcceptMode,
-    SamAcceptRequest, SamAcceptResponse, SamBoxPrompt, SamMaskCandidate, SamMaskMode, SamMaskPatch,
-    SamMaskPatchHeader, SamMaskSessionCreate, SamMaskSessionRef, SamMaskSessionState, SamMaskShape,
-    SamMaskStroke, SamMaskTileDescriptor, SamMaskTilePlanes, SamPointPrompt, SamPreviewRequest,
-    SamPreviewResponse, SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection,
-    SamPropagationDirection, SamPropagationRequest, SamPropagationState, SamPropagationStatus,
-    SamRleMask, SamWholeImageJobPayload, SamWorkArea, SamWorkAreaChannel, SamWorkAreaCreate,
+    PerPlane, PlaneFrame, QuaternionKeyframe, RegisterMergeJobPayload, ReviewMutation,
+    ReviewOperation, SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamBoxPrompt,
+    SamMaskCandidate, SamMaskMode, SamMaskPatch, SamMaskPatchHeader, SamMaskSessionCreate,
+    SamMaskSessionRef, SamMaskSessionState, SamMaskShape, SamMaskStroke, SamMaskTileDescriptor,
+    SamMaskTilePlanes, SamPointPrompt, SamPreviewRequest, SamPreviewResponse, SamPromptSet,
+    SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationDirection,
+    SamPropagationRequest, SamPropagationState, SamPropagationStatus, SamRleMask,
+    SamWholeImageJobPayload, SamWorkArea, SamWorkAreaChannel, SamWorkAreaCreate,
     SamWorkAreaImageRecipe, SamWorkAreaUpdate, ScalarKeyframe, SceneSnapshot,
     SegmentationModelRevision, SegmentationPromptCapability, SelectedLabel3dRequest,
-    StardistJobPayload, TrainSamDecoderJobPayload, U32Keyframe, Vec3Keyframe, MOVIE_SCHEMA_VERSION,
-    SAM_MASK_PATCH_CONTENT_TYPE, SAM_MASK_TILE_SIDE,
+    StardistJobPayload, TrackingEditRequest, TrackingEditResponse, TrainSamDecoderJobPayload,
+    U32Keyframe, Vec3Keyframe, MOVIE_SCHEMA_VERSION, SAM_MASK_PATCH_CONTENT_TYPE,
+    SAM_MASK_TILE_SIDE,
 };
 use newvolim_protocol::{LabelTileQuery, ObjectsQuery};
 use newvolim_scene::qupath::Annotation;
@@ -806,6 +808,12 @@ pub struct LabelSummary {
     /// The label declares a supervoxel region graph, so segments can be split.
     #[serde(default)]
     pub has_region_graph: bool,
+    /// Typed stored/display identities and their available mappings.
+    #[serde(default)]
+    pub identity_graph: Option<ngff_label_map::IdentityGraphMetadata>,
+    #[serde(default)]
+    pub identity_generations:
+        std::collections::BTreeMap<ngff_label_map::DomainId, ngff_label_map::Generation>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -816,6 +824,8 @@ pub struct ObjectSummary {
     pub has_z: bool,
     pub columns: Vec<ObjectColumn>,
     pub identity_column: Option<String>,
+    #[serde(default)]
+    pub identity_domain: Option<ngff_label_map::DomainId>,
     /// Column whose value is each row's timepoint, when the table is timed.
     #[serde(default)]
     pub time_column: Option<String>,
@@ -889,28 +899,12 @@ pub struct ReviewSummary {
     pub can_undo: bool,
     #[serde(default = "default_true")]
     pub total_known: bool,
+    #[serde(default)]
+    pub domain: Option<ngff_label_map::DomainId>,
 }
 
 fn default_true() -> bool {
     true
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ReviewOperation {
-    Include,
-    Exclude,
-    Delete,
-    Restore,
-    Undo,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReviewMutation {
-    pub expected_revision: u64,
-    pub ids: Vec<u64>,
-    pub operation: ReviewOperation,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -1017,6 +1011,16 @@ pub struct GateEvaluateResponse {
     pub gate_token: String,
     pub review_revision: u64,
     pub expires_in_seconds: u64,
+    pub population: TypedPopulation,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TypedPopulation {
+    pub domain: ngff_label_map::DomainId,
+    pub generation: ngff_label_map::Generation,
+    pub count: usize,
+    pub token: String,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -1085,6 +1089,12 @@ pub struct LabelInspection {
     /// Revision of the fragment-to-segment map that produced `id`.
     #[serde(default)]
     pub segment_map_revision: Option<u64>,
+    #[serde(default)]
+    pub stored_entity: Option<ngff_label_map::EntityKey>,
+    #[serde(default)]
+    pub display_entity: Option<ngff_label_map::EntityKey>,
+    #[serde(default)]
+    pub related_entities: std::collections::BTreeMap<String, ngff_label_map::EntityKey>,
 }
 
 /// `GET .../labels/{label}/segment-map`.
@@ -1194,6 +1204,7 @@ pub fn label_plane_tile_url(
     generation: u64,
     outline: bool,
     selected: Option<u64>,
+    selected_entity: Option<&ngff_label_map::EntityKey>,
     opacity: f64,
     z: u32,
     t: u32,
@@ -1206,6 +1217,8 @@ pub fn label_plane_tile_url(
         Option<&GateDefinition>,
     )>,
     segment_map_revision: Option<u64>,
+    color_domain: Option<&ngff_label_map::DomainId>,
+    identity_generation: Option<&ngff_label_map::Generation>,
     fragments: bool,
 ) -> String {
     let (table, column, min, max) = measurement
@@ -1228,6 +1241,7 @@ pub fn label_plane_tile_url(
         v: generation,
         outline,
         selected,
+        selected_entity: selected_entity.and_then(|value| serde_json::to_string(value).ok()),
         opacity: opacity as f32,
         z,
         t,
@@ -1239,6 +1253,9 @@ pub fn label_plane_tile_url(
         toggled_only,
         review_revision,
         segment_map_revision,
+        color_domain: color_domain.cloned(),
+        identity_generation: identity_generation
+            .and_then(|value| serde_json::to_string(value).ok()),
         fragments,
         gate,
         highlight_gate,
@@ -1963,12 +1980,15 @@ mod tests {
                 3,
                 true,
                 None,
+                None,
                 1.0,
                 4,
                 0,
                 None,
                 None,
                 revision,
+                None,
+                None,
                 revision == Some(9),
             )
         };

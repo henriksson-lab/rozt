@@ -123,6 +123,72 @@ pub struct MarkerSegment {
     pub rgba: [u8; 4],
 }
 
+/// One selected integer mask retained as exact voxel occupancy for 3D ray casting.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaskVolume {
+    pub dimensions_xyz: [u32; 3],
+    /// Physical size of one voxel in XYZ order.
+    pub voxel_size_xyz: [f32; 3],
+    /// X-fastest occupancy, packed eight voxels per byte.
+    pub occupancy: Vec<u8>,
+    pub rgba: [u8; 4],
+    pub shaded: bool,
+    pub surface_only: bool,
+    pub exclude_volume_boundary: bool,
+}
+
+impl MaskVolume {
+    fn occupied(&self, x: i32, y: i32, z: i32) -> bool {
+        if x < 0
+            || y < 0
+            || z < 0
+            || x >= self.dimensions_xyz[0] as i32
+            || y >= self.dimensions_xyz[1] as i32
+            || z >= self.dimensions_xyz[2] as i32
+        {
+            return false;
+        }
+        let index = z as usize * self.dimensions_xyz[0] as usize * self.dimensions_xyz[1] as usize
+            + y as usize * self.dimensions_xyz[0] as usize
+            + x as usize;
+        self.occupancy
+            .get(index / 8)
+            .is_some_and(|byte| byte & (1 << (index % 8)) != 0)
+    }
+
+    fn in_bounds(&self, x: i32, y: i32, z: i32) -> bool {
+        x >= 0
+            && y >= 0
+            && z >= 0
+            && x < self.dimensions_xyz[0] as i32
+            && y < self.dimensions_xyz[1] as i32
+            && z < self.dimensions_xyz[2] as i32
+    }
+
+    fn included(&self, x: i32, y: i32, z: i32) -> bool {
+        if !self.occupied(x, y, z) {
+            return false;
+        }
+        !self.surface_only
+            || [
+                (x - 1, y, z),
+                (x + 1, y, z),
+                (x, y - 1, z),
+                (x, y + 1, z),
+                (x, y, z - 1),
+                (x, y, z + 1),
+            ]
+            .into_iter()
+            .any(|(nx, ny, nz)| {
+                if self.in_bounds(nx, ny, nz) {
+                    !self.occupied(nx, ny, nz)
+                } else {
+                    !self.exclude_volume_boundary
+                }
+            })
+    }
+}
+
 /// The markers of every visible object overlay plus per-overlay counts, and the trail
 /// segments of overlays that asked for them.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -130,13 +196,16 @@ pub struct MarkerSet {
     pub layers: Vec<MarkerLayerStats>,
     pub points: Vec<MarkerPoint>,
     pub segments: Vec<MarkerSegment>,
+    pub masks: Vec<MaskVolume>,
 }
 
 /// Version 1 has no segment count and no segments; it is still decoded.
 const MARKER_MAGIC_V1: &[u8; 8] = b"RZMARK01";
-const MARKER_MAGIC: &[u8; 8] = b"RZMARK02";
+const MARKER_MAGIC_V2: &[u8; 8] = b"RZMARK02";
+const MARKER_MAGIC: &[u8; 8] = b"RZMARK03";
 const MARKER_BYTES: usize = 24;
 const SEGMENT_BYTES: usize = 32;
+const MASK_HEADER_BYTES: usize = 36;
 /// The splat never draws a disc larger than this, whatever the camera distance.
 pub const MAX_MARKER_RADIUS_PIXELS: f32 = 48.0;
 /// Nor smaller: a sub-pixel cell still lights one pixel.
@@ -156,7 +225,7 @@ impl MarkerSet {
     /// `f32` and RGBA, then per segment both ZYX end points and the width as `f32` and RGBA.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
-            20 + self.layers.len() * 16
+            24 + self.layers.len() * 16
                 + self.points.len() * MARKER_BYTES
                 + self.segments.len() * SEGMENT_BYTES,
         );
@@ -164,6 +233,7 @@ impl MarkerSet {
         out.extend_from_slice(&(self.layers.len() as u32).to_le_bytes());
         out.extend_from_slice(&(self.points.len() as u32).to_le_bytes());
         out.extend_from_slice(&(self.segments.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.masks.len() as u32).to_le_bytes());
         for layer in &self.layers {
             out.extend_from_slice(&layer.total.to_le_bytes());
             out.extend_from_slice(&layer.shown.to_le_bytes());
@@ -183,6 +253,23 @@ impl MarkerSet {
             out.extend_from_slice(&segment.width_pixels.to_le_bytes());
             out.extend_from_slice(&segment.rgba);
         }
+        for mask in &self.masks {
+            for value in mask.dimensions_xyz {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            for value in mask.voxel_size_xyz {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            out.extend_from_slice(&mask.rgba);
+            out.extend_from_slice(&[
+                mask.shaded as u8,
+                mask.surface_only as u8,
+                mask.exclude_volume_boundary as u8,
+                0,
+            ]);
+            out.extend_from_slice(&(mask.occupancy.len() as u32).to_le_bytes());
+            out.extend_from_slice(&mask.occupancy);
+        }
         out
     }
 
@@ -192,9 +279,10 @@ impl MarkerSet {
                 .get(at..at.checked_add(len).ok_or("marker offset overflows")?)
                 .ok_or_else(|| "marker set is truncated".to_owned())
         };
-        let version_one = match take(0, 8)? {
-            magic if magic == MARKER_MAGIC => false,
-            magic if magic == MARKER_MAGIC_V1 => true,
+        let version = match take(0, 8)? {
+            magic if magic == MARKER_MAGIC => 3,
+            magic if magic == MARKER_MAGIC_V2 => 2,
+            magic if magic == MARKER_MAGIC_V1 => 1,
             _ => return Err("not a marker set".into()),
         };
         let u32_at = |at: usize| -> Result<u32, String> {
@@ -214,10 +302,10 @@ impl MarkerSet {
         };
         let layer_count = u32_at(8)? as usize;
         let point_count = u32_at(12)? as usize;
-        let (segment_count, header) = if version_one {
-            (0, 16)
-        } else {
-            (u32_at(16)? as usize, 20)
+        let (segment_count, mask_count, header) = match version {
+            1 => (0, 0, 16),
+            2 => (u32_at(16)? as usize, 0, 20),
+            _ => (u32_at(16)? as usize, u32_at(20)? as usize, 24),
         };
         let points_at = header + layer_count * 16;
         let segments_at = points_at
@@ -227,19 +315,13 @@ impl MarkerSet {
                     .ok_or("too many markers")?,
             )
             .ok_or("too many markers")?;
-        let expected = segments_at
+        let masks_at = segments_at
             .checked_add(
                 segment_count
                     .checked_mul(SEGMENT_BYTES)
                     .ok_or("too many segments")?,
             )
             .ok_or("too many segments")?;
-        if bytes.len() != expected {
-            return Err(format!(
-                "marker set has {} bytes, expected {expected}",
-                bytes.len()
-            ));
-        }
         let mut layers = Vec::with_capacity(layer_count);
         for index in 0..layer_count {
             let at = header + index * 16;
@@ -270,10 +352,40 @@ impl MarkerSet {
                 rgba: [rgba[0], rgba[1], rgba[2], rgba[3]],
             });
         }
+        let mut masks = Vec::with_capacity(mask_count);
+        let mut at = masks_at;
+        for _ in 0..mask_count {
+            let header = take(at, MASK_HEADER_BYTES)?;
+            let u32_from = |offset: usize| {
+                u32::from_le_bytes(header[offset..offset + 4].try_into().expect("four bytes"))
+            };
+            let f32_from = |offset: usize| f32::from_bits(u32_from(offset));
+            let len = u32_from(32) as usize;
+            let occupancy = take(at + MASK_HEADER_BYTES, len)?.to_vec();
+            masks.push(MaskVolume {
+                dimensions_xyz: [u32_from(0), u32_from(4), u32_from(8)],
+                voxel_size_xyz: [f32_from(12), f32_from(16), f32_from(20)],
+                rgba: [header[24], header[25], header[26], header[27]],
+                shaded: header[28] != 0,
+                surface_only: header[29] != 0,
+                exclude_volume_boundary: header[30] != 0,
+                occupancy,
+            });
+            at = at
+                .checked_add(MASK_HEADER_BYTES + len)
+                .ok_or("mask packet offset overflows")?;
+        }
+        if at != bytes.len() {
+            return Err(format!(
+                "marker set has {} bytes, expected {at}",
+                bytes.len()
+            ));
+        }
         Ok(Self {
             layers,
             points,
             segments,
+            masks,
         })
     }
 }
@@ -287,8 +399,206 @@ pub fn splat_marker_set(
     camera: &ProjectionCamera,
     set: &MarkerSet,
 ) -> Result<usize, String> {
+    raycast_masks(rgba, depth, width, height, camera, &set.masks)?;
     splat_segments(rgba, depth, width, height, camera, &set.segments)?;
     splat_markers(rgba, depth, width, height, camera, &set.points)
+}
+
+fn normalize(vector: [f32; 3]) -> Option<[f32; 3]> {
+    let length = dot(vector, vector).sqrt();
+    (length > f32::EPSILON && length.is_finite()).then(|| vector.map(|value| value / length))
+}
+
+fn camera_ray(camera: &ProjectionCamera, x: u32, y: u32, width: u32, height: u32) -> [f32; 3] {
+    let horizontal = (2.0 * (x as f32 + 0.5) / width as f32) - 1.0;
+    let vertical = 1.0 - (2.0 * (y as f32 + 0.5) / height as f32);
+    let aspect = width as f32 / height as f32;
+    normalize(std::array::from_fn(|axis| {
+        camera.forward[axis]
+            + camera.right[axis] * horizontal * aspect * camera.focal_scale
+            + camera.up[axis] * vertical * camera.focal_scale
+    }))
+    .unwrap_or(camera.forward)
+}
+
+fn mask_normal(mask: &MaskVolume, x: i32, y: i32, z: i32) -> [f32; 3] {
+    let weights = [1.0_f32, 2.0, 1.0];
+    let mut xyz = [0.0_f32; 3];
+    for oz in -1..=1 {
+        for oy in -1..=1 {
+            let weight = weights[(oz + 1) as usize] * weights[(oy + 1) as usize];
+            xyz[0] += weight
+                * (mask.occupied(x - 1, y + oy, z + oz) as u8 as f32
+                    - mask.occupied(x + 1, y + oy, z + oz) as u8 as f32);
+        }
+    }
+    for oz in -1..=1 {
+        for ox in -1..=1 {
+            let weight = weights[(oz + 1) as usize] * weights[(ox + 1) as usize];
+            xyz[1] += weight
+                * (mask.occupied(x + ox, y - 1, z + oz) as u8 as f32
+                    - mask.occupied(x + ox, y + 1, z + oz) as u8 as f32);
+        }
+    }
+    for oy in -1..=1 {
+        for ox in -1..=1 {
+            let weight = weights[(oy + 1) as usize] * weights[(ox + 1) as usize];
+            xyz[2] += weight
+                * (mask.occupied(x + ox, y + oy, z - 1) as u8 as f32
+                    - mask.occupied(x + ox, y + oy, z + 1) as u8 as f32);
+        }
+    }
+    for axis in 0..3 {
+        xyz[axis] /= mask.voxel_size_xyz[axis].max(f32::EPSILON);
+    }
+    normalize([xyz[2], xyz[1], xyz[0]]).unwrap_or([0.0; 3])
+}
+
+/// Selected masks are closed voxel boundaries, but surface-only masks can expose either side of
+/// a boundary (and imperfect segmentations can contain sheets). Orient the normal toward the
+/// camera for lighting so the same surface has the same brightness from either side.
+fn mask_shade(normal: [f32; 3], camera_ray: [f32; 3]) -> f32 {
+    let facing = dot(normal, camera_ray.map(|value| -value)).abs().min(1.0);
+    0.28 + 0.72 * facing
+}
+
+fn mask_ray_hit(
+    mask: &MaskVolume,
+    origin_zyx: [f32; 3],
+    direction_zyx: [f32; 3],
+) -> Option<(f32, [i32; 3])> {
+    if mask.dimensions_xyz.contains(&0)
+        || mask
+            .voxel_size_xyz
+            .iter()
+            .any(|value| *value <= 0.0 || !value.is_finite())
+    {
+        return None;
+    }
+    let origin = [
+        origin_zyx[2] / mask.voxel_size_xyz[0],
+        origin_zyx[1] / mask.voxel_size_xyz[1],
+        origin_zyx[0] / mask.voxel_size_xyz[2],
+    ];
+    let direction = [
+        direction_zyx[2] / mask.voxel_size_xyz[0],
+        direction_zyx[1] / mask.voxel_size_xyz[1],
+        direction_zyx[0] / mask.voxel_size_xyz[2],
+    ];
+    let mut enter = 0.0_f32;
+    let mut exit = f32::INFINITY;
+    for axis in 0..3 {
+        let extent = mask.dimensions_xyz[axis] as f32;
+        if direction[axis].abs() <= f32::EPSILON {
+            if origin[axis] < 0.0 || origin[axis] > extent {
+                return None;
+            }
+            continue;
+        }
+        let mut near = -origin[axis] / direction[axis];
+        let mut far = (extent - origin[axis]) / direction[axis];
+        if near > far {
+            std::mem::swap(&mut near, &mut far);
+        }
+        enter = enter.max(near);
+        exit = exit.min(far);
+    }
+    if enter > exit || exit < 0.0 {
+        return None;
+    }
+    let mut distance = enter.max(0.0) + 1e-4;
+    let start: [f32; 3] = std::array::from_fn(|axis| origin[axis] + direction[axis] * distance);
+    let mut voxel: [i32; 3] = std::array::from_fn(|axis| {
+        (start[axis].floor() as i32).clamp(0, mask.dimensions_xyz[axis] as i32 - 1)
+    });
+    let step: [i32; 3] = direction.map(|value| if value >= 0.0 { 1 } else { -1 });
+    let delta: [f32; 3] = direction.map(|value| {
+        if value.abs() <= f32::EPSILON {
+            f32::INFINITY
+        } else {
+            1.0 / value.abs()
+        }
+    });
+    let mut next: [f32; 3] = std::array::from_fn(|axis| {
+        if direction[axis].abs() <= f32::EPSILON {
+            f32::INFINITY
+        } else {
+            let boundary = if step[axis] > 0 {
+                voxel[axis] as f32 + 1.0
+            } else {
+                voxel[axis] as f32
+            };
+            (boundary - origin[axis]) / direction[axis]
+        }
+    });
+    while distance <= exit {
+        if mask.included(voxel[0], voxel[1], voxel[2]) {
+            return Some((distance, voxel));
+        }
+        let axis = if next[0] <= next[1] && next[0] <= next[2] {
+            0
+        } else if next[1] <= next[2] {
+            1
+        } else {
+            2
+        };
+        distance = next[axis];
+        next[axis] += delta[axis];
+        voxel[axis] += step[axis];
+        if voxel[axis] < 0 || voxel[axis] >= mask.dimensions_xyz[axis] as i32 {
+            break;
+        }
+    }
+    None
+}
+
+/// Ray cast selected masks as coherent voxel volumes. This shared CPU implementation keeps
+/// server and browser frames identical; it can later become a compute pass without changing the
+/// wire representation or selection contract.
+pub fn raycast_masks(
+    rgba: &mut [u8],
+    depth: &mut [f32],
+    width: u32,
+    height: u32,
+    camera: &ProjectionCamera,
+    masks: &[MaskVolume],
+) -> Result<usize, String> {
+    let pixels = width as usize * height as usize;
+    if rgba.len() != pixels * 4 || depth.len() != pixels {
+        return Err("mask ray cast needs matching colour and depth attachments".into());
+    }
+    let mut covered = 0usize;
+    for y in 0..height {
+        for x in 0..width {
+            let ray = camera_ray(camera, x, y, width, height);
+            let index = (y as usize * width as usize) + x as usize;
+            for mask in masks {
+                let Some((distance, voxel)) = mask_ray_hit(mask, camera.origin, ray) else {
+                    continue;
+                };
+                if distance >= depth[index] {
+                    continue;
+                }
+                let shade = if mask.shaded {
+                    let normal = mask_normal(mask, voxel[0], voxel[1], voxel[2]);
+                    mask_shade(normal, ray)
+                } else {
+                    1.0
+                };
+                let alpha = f32::from(mask.rgba[3]) / 255.0;
+                let out = &mut rgba[index * 4..index * 4 + 4];
+                for channel in 0..3 {
+                    out[channel] = (f32::from(mask.rgba[channel]) * shade * alpha
+                        + f32::from(out[channel]) * (1.0 - alpha))
+                        .round() as u8;
+                }
+                out[3] = 255;
+                depth[index] = distance;
+                covered += 1;
+            }
+        }
+    }
+    Ok(covered)
 }
 
 /// Draw a marker set over a finished scene without letting the intensity volume hide objects.
@@ -544,6 +854,57 @@ mod tests {
     }
 
     #[test]
+    fn selected_mask_is_raycast_as_a_voxel_volume_and_honours_boundary_mode() {
+        let camera = ProjectionCamera {
+            origin: [-10.0, 2.0, 2.0],
+            ..camera()
+        };
+        let mask = MaskVolume {
+            dimensions_xyz: [4, 4, 2],
+            voxel_size_xyz: [1.0; 3],
+            occupancy: vec![0xff; 4],
+            rgba: [200, 20, 10, 255],
+            shaded: false,
+            surface_only: false,
+            exclude_volume_boundary: false,
+        };
+        let (mut rgba, mut depth) = empty_frame(32, 32);
+        assert!(
+            raycast_masks(&mut rgba, &mut depth, 32, 32, &camera, &[mask.clone()]).unwrap() > 0
+        );
+        let centre = (16 * 32 + 16) * 4;
+        assert_eq!(&rgba[centre..centre + 4], &[200, 20, 10, 255]);
+        assert!(depth[16 * 32 + 16].is_finite());
+        assert_eq!(&rgba[..4], &EMPTY_FRAME_RGBA);
+
+        let (mut rgba, mut depth) = empty_frame(32, 32);
+        let clipped = MaskVolume {
+            surface_only: true,
+            exclude_volume_boundary: true,
+            ..mask
+        };
+        assert_eq!(
+            raycast_masks(&mut rgba, &mut depth, 32, 32, &camera, &[clipped]).unwrap(),
+            0,
+            "a mask filling the complete acquired extent has no internal boundary"
+        );
+    }
+
+    #[test]
+    fn selected_mask_shading_is_two_sided() {
+        let ray = [1.0, 0.0, 0.0];
+        let toward_camera = [-1.0, 0.0, 0.0];
+        let away_from_camera = [1.0, 0.0, 0.0];
+        assert_eq!(
+            mask_shade(toward_camera, ray),
+            mask_shade(away_from_camera, ray),
+            "a mask boundary must shade identically when its normal is reversed"
+        );
+        assert_eq!(mask_shade(toward_camera, ray), 1.0);
+        assert_eq!(mask_shade([0.0, 1.0, 0.0], ray), 0.28);
+    }
+
+    #[test]
     fn splat_respects_volume_depth_and_marker_order() {
         let (width, height) = (32_u32, 32_u32);
         let (mut rgba, mut depth) = empty_frame(width, height);
@@ -691,6 +1052,15 @@ mod tests {
                 width_pixels: 2.0,
                 rgba: [9, 8, 7, 200],
             }],
+            masks: vec![MaskVolume {
+                dimensions_xyz: [2, 2, 1],
+                voxel_size_xyz: [1.0, 2.0, 3.0],
+                occupancy: vec![0b0000_1001],
+                rgba: [10, 20, 30, 200],
+                shaded: true,
+                surface_only: true,
+                exclude_volume_boundary: false,
+            }],
         };
         let bytes = set.encode();
         assert_eq!(MarkerSet::decode(&bytes).unwrap(), set);
@@ -710,10 +1080,11 @@ mod tests {
                 rgba: [1, 2, 3, 255],
             }],
             segments: Vec::new(),
+            masks: Vec::new(),
         };
         let mut bytes = set.encode();
         bytes[..8].copy_from_slice(MARKER_MAGIC_V1);
-        bytes.drain(16..20);
+        bytes.drain(16..24);
         assert_eq!(MarkerSet::decode(&bytes).unwrap(), set);
     }
 
@@ -752,6 +1123,7 @@ mod tests {
             layers: Vec::new(),
             points: vec![behind],
             segments: vec![across],
+            masks: Vec::new(),
         };
         let (mut rgba2, mut depth2) = empty_frame(width, height);
         splat_marker_set(&mut rgba2, &mut depth2, width, height, &camera(), &set).unwrap();

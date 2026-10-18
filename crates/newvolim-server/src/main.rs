@@ -1635,6 +1635,10 @@ fn app_router(
             get(dataset_tracking_band),
         )
         .route(
+            "/v1/datasets/{dataset}/tracking/{objects}/edits",
+            post(mutate_dataset_tracking),
+        )
+        .route(
             "/v1/datasets/{dataset}/objects/{objects}/items/{id}",
             get(dataset_object_item),
         )
@@ -6281,6 +6285,14 @@ async fn dataset_label_tile(
 ) -> Result<impl IntoResponse, ApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
+    features
+        .validate_identity_generation(
+            &root,
+            &label,
+            query.color_domain.as_ref(),
+            query.identity_generation.as_deref(),
+        )
+        .map_err(|message| (StatusCode::CONFLICT, message))?;
     let gate = query
         .gate
         .as_deref()
@@ -6298,6 +6310,17 @@ async fn dataset_label_tile(
                 format!("invalid highlight gate: {error}"),
             )
         })?;
+    let selected_entity = query
+        .selected_entity
+        .as_deref()
+        .map(serde_json::from_str::<ngff_label_map::EntityKey>)
+        .transpose()
+        .map_err(|error| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("invalid selected entity: {error}"),
+            )
+        })?;
     let png = tokio::task::spawn_blocking(move || {
         features.label_tile_at(
             &root,
@@ -6309,6 +6332,7 @@ async fn dataset_label_tile(
             query.outline,
             query.fragments,
             query.selected,
+            selected_entity.as_ref(),
             query.opacity,
             query.z,
             query.t,
@@ -6326,6 +6350,7 @@ async fn dataset_label_tile(
                     highlight_gate.as_ref(),
                 )
             }),
+            query.color_domain.as_ref(),
         )
     })
     .await
@@ -6369,6 +6394,14 @@ async fn dataset_label_plane_tile(
     })?;
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
+    features
+        .validate_identity_generation(
+            &root,
+            &label,
+            query.color_domain.as_ref(),
+            query.identity_generation.as_deref(),
+        )
+        .map_err(|message| (StatusCode::CONFLICT, message))?;
     let gate = query
         .gate
         .as_deref()
@@ -6386,6 +6419,17 @@ async fn dataset_label_plane_tile(
                 format!("invalid highlight gate: {error}"),
             )
         })?;
+    let selected_entity = query
+        .selected_entity
+        .as_deref()
+        .map(serde_json::from_str::<ngff_label_map::EntityKey>)
+        .transpose()
+        .map_err(|error| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("invalid selected entity: {error}"),
+            )
+        })?;
     let png = tokio::task::spawn_blocking(move || {
         features.label_plane_tile_at(
             &root,
@@ -6399,6 +6443,7 @@ async fn dataset_label_plane_tile(
             query.outline,
             query.fragments,
             query.selected,
+            selected_entity.as_ref(),
             query.opacity,
             query.t,
             query
@@ -6415,6 +6460,7 @@ async fn dataset_label_plane_tile(
                     highlight_gate.as_ref(),
                 )
             }),
+            query.color_domain.as_ref(),
         )
     })
     .await
@@ -6552,6 +6598,17 @@ async fn dataset_tracking_track(
 ) -> Result<Json<tracking::TrackDetail>, ApiError> {
     tracking_call(state, dataset, true, move |features, root| {
         features.tracking_track(root, &objects, track)
+    })
+    .await
+}
+
+async fn mutate_dataset_tracking(
+    State(state): State<AppState>,
+    AxumPath((dataset, objects)): AxumPath<(String, String)>,
+    Json(request): Json<newvolim_protocol::TrackingEditRequest>,
+) -> Result<Json<newvolim_protocol::TrackingEditResponse>, ApiError> {
+    tracking_call(state, dataset, false, move |features, root| {
+        features.mutate_tracking_identity(root, &objects, request)
     })
     .await
 }
@@ -6873,7 +6930,7 @@ async fn dataset_label_review_item(
 async fn mutate_dataset_label_review(
     State(state): State<AppState>,
     AxumPath((dataset, label)): AxumPath<(String, String)>,
-    Json(mutation): Json<feature_store::ReviewMutation>,
+    Json(mutation): Json<newvolim_protocol::ReviewMutation>,
 ) -> Result<Json<feature_store::ReviewSummary>, ApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
@@ -7058,7 +7115,7 @@ async fn dataset_segment_info(
 async fn mutate_dataset_object_review(
     State(state): State<AppState>,
     AxumPath((dataset, objects)): AxumPath<(String, String)>,
-    Json(mutation): Json<feature_store::ReviewMutation>,
+    Json(mutation): Json<newvolim_protocol::ReviewMutation>,
 ) -> Result<Json<feature_store::ReviewSummary>, ApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();

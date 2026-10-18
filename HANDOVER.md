@@ -4,6 +4,32 @@ The viewer's public name is **ROZT — Rusty OmeZarr Tiles**. The GUI, browser
 title and root README use this name; `newvolim-*` crate and protocol identifiers
 remain internal names and have deliberately not been renamed.
 
+## 2026-10-17 — scoped identity graphs and durable tracking edits
+
+`IDENTITY_MAPPING_DESIGN.md` is implemented in ROZT and Blockflow. The shared
+`ngff-label-map` crate defines typed identity domains, explicit scopes, relation
+descriptors, compound `(timepoint, id)` keys, exact relation generations, unique-path
+validation and one resolver API. The independent on-disk contract is documented in
+`docs/identity-graph-v1.md`; `ngff-identity validate` and `ngff-identity migrate`
+validate new metadata and migrate legacy label maps.
+
+ROZT discovers explicit graphs and synthesizes compatible graphs for legacy segment maps
+and tracking tables. Tiles, inspection, selection, review state, isolation and selected-mask
+3D rendering all resolve through typed identities. Tile requests carry an exact generation
+and stale requests fail with 409. Color-by detection, track or lineage uses domain-salted
+colors, so equal numeric IDs in unrelated domains no longer imply identity. Timepoint-scoped
+review state is keyed by `(t, id)`.
+
+Tracking edits are optimistic, revisioned transactions exposed at
+`POST /v1/datasets/{dataset}/tracking/{objects}/edits`. Link, unlink, track assignment and
+lineage assignment update an atomic identity-state sidecar and append an audit record. Track
+IDs survive edits by strongest overlap; unmatched paths and components receive monotonic new
+IDs. Blockflow's plate tracking example publishes this identity graph and state directly.
+
+Focused release checks cover the strict shared camelCase mutation contract, stale generation
+handling, time-scoped resolution, track/lineage coloring and 3D selection, durable tracking
+edits, and the Blockflow tracking writer.
+
 ## 2026-10-15 — EM SAM diagnosis and model choices
 
 The saved six-point prompt on `EM-4johan-TiffImages_aligned` was reproduced against the exact
