@@ -5,32 +5,32 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use newvolim_protocol::{
-    BuildPyramidJobPayload, CellposeJobPayload, InspectDatasetJobPayload, JobArtifact,
-    JobArtifactKind, JobCleanupStatus, JobDefinitionSummary, JobDetail, JobEventPage,
-    JobLifecycleState, JobLogSlice, JobManifest, JobOutputConflictPolicy, JobOutputRootSummary,
-    JobOutputTarget, JobPhaseProgress, JobProgress, JobProgressTile, JobResources, JobRunProgress,
-    JobSubmission, JobSummary, JobTileState, JobViewerLink, MeasureLabelsJobPayload,
-    MovieRenderJobPayload, RegisterMergeJobPayload, SamWholeImageJobPayload, StardistJobPayload,
-    TrainSamDecoderJobPayload,
+    BuildCollectionJobPayload, BuildPyramidJobPayload, CellposeJobPayload,
+    InspectDatasetJobPayload, JobArtifact, JobArtifactKind, JobCleanupStatus, JobDefinitionSummary,
+    JobDetail, JobEventPage, JobLifecycleState, JobLogSlice, JobManifest, JobOutputConflictPolicy,
+    JobOutputRootSummary, JobOutputTarget, JobPhaseProgress, JobProgress, JobProgressTile,
+    JobResources, JobRunProgress, JobSubmission, JobSummary, JobTileState, JobViewerLink,
+    MeasureLabelsJobPayload, MovieRenderJobPayload, RegisterMergeJobPayload,
+    SamWholeImageJobPayload, StardistJobPayload, TrainSamDecoderJobPayload,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::{broadcast, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 use uuid::Uuid;
 
 use crate::batch_backend::{
-    executable_artifact, read_backend_handle, BackendHandle, BackendLaunch, BackendState,
-    BatchBackend, LocalProcessBackend, SlurmBackend, SlurmBackendConfig,
+    BackendHandle, BackendLaunch, BackendState, BatchBackend, LocalProcessBackend, SlurmBackend,
+    SlurmBackendConfig, executable_artifact, read_backend_handle,
 };
-use crate::job_review::{SamJobReview, SAM_REVIEW_SCHEMA_VERSION};
+use crate::job_review::{SAM_REVIEW_SCHEMA_VERSION, SamJobReview};
 
 const MANIFEST_SCHEMA_VERSION: u32 = 1;
 const INSPECT_DEFINITION: &str = "dataset.inspect";
@@ -43,6 +43,7 @@ const CELLPOSE_DEFINITION: &str = "cellpose.segment";
 const STARDIST_DEFINITION: &str = "stardist.segment";
 const BUILD_PYRAMID_DEFINITION: &str = "dataset.build-pyramid";
 const REGISTER_MERGE_DEFINITION: &str = "dataset.register-merge";
+pub const BUILD_COLLECTION_DEFINITION: &str = "analysis.build-collection";
 pub const MOVIE_RENDER_DEFINITION: &str = "movie.render";
 const MEMORY_ADMISSION_UNIT: u64 = 1024 * 1024;
 
@@ -60,7 +61,13 @@ fn viewer_links(summary: &JobSummary, result: Option<&Value>) -> Vec<JobViewerLi
         .into_iter()
         .flatten()
         .filter_map(|value| serde_json::from_value::<JobViewerLink>(value.clone()).ok())
-        .filter(|link| !link.dataset_id.trim().is_empty())
+        .filter(|link| {
+            !link.dataset_id.trim().is_empty()
+                || link
+                    .collection_id
+                    .as_ref()
+                    .is_some_and(|id| !id.trim().is_empty())
+        })
         .collect::<Vec<_>>();
     if !emitted.is_empty() {
         return emitted;
@@ -76,6 +83,7 @@ fn viewer_links(summary: &JobSummary, result: Option<&Value>) -> Vec<JobViewerLi
     vec![JobViewerLink {
         label: "Open output in ROZT".into(),
         dataset_id,
+        collection_id: None,
         shared_view_url: None,
     }]
 }
@@ -464,6 +472,16 @@ impl JobStore {
                 .into(),
             payload_schema: payload_schema::<MeasureLabelsJobPayload>(),
             profile: self.resources_for_definition(MEASURE_LABELS_DEFINITION),
+            supports_pause: true,
+            artifact: self.backend.artifact().ok(),
+        });
+        definitions.push(JobDefinitionSummary {
+            id: BUILD_COLLECTION_DEFINITION.into(),
+            version: 2,
+            name: "Build cross-dataset analysis".into(),
+            description: "Materialize selected object tables and compute or import a PCA/UMAP embedding into a portable cross-dataset analysis collection.".into(),
+            payload_schema: payload_schema::<BuildCollectionJobPayload>(),
+            profile: self.resources_for_definition(BUILD_COLLECTION_DEFINITION),
             supports_pause: true,
             artifact: self.backend.artifact().ok(),
         });
@@ -998,8 +1016,17 @@ impl JobStore {
             .file_name()
             .and_then(|value| value.to_str())
             .ok_or("separate output name must end in valid UTF-8")?;
-        if !leaf.ends_with(".zarr") {
-            return Err("separate output name must end in .zarr or .ome.zarr".into());
+        let valid_suffix = if definition_id == BUILD_COLLECTION_DEFINITION {
+            leaf.ends_with(".rozt-analysis")
+        } else {
+            leaf.ends_with(".zarr")
+        };
+        if !valid_suffix {
+            return Err(if definition_id == BUILD_COLLECTION_DEFINITION {
+                "analysis output name must end in .rozt-analysis".into()
+            } else {
+                "separate output name must end in .zarr or .ome.zarr".into()
+            });
         }
         let destination_root = configured_root.join(relative);
         if destination_root.starts_with(input_root) || input_root.starts_with(&destination_root) {
@@ -1756,6 +1783,14 @@ impl JobStore {
                 input.input_root.as_os_str().to_owned(),
             ));
         }
+        if manifest.definition_id == BUILD_COLLECTION_DEFINITION {
+            environment.push((
+                "ROZT_ADDITIONAL_INPUT_ROOTS".into(),
+                serde_json::to_string(&input.additional_input_roots)
+                    .map_err(|error| format!("serialize collection inputs: {error}"))?
+                    .into(),
+            ));
+        }
         if let Some(gpu_kind) = &resources.gpu_kind {
             environment.push(("ROZT_GPU_KIND".into(), gpu_kind.clone().into()));
         }
@@ -1842,7 +1877,10 @@ impl JobStore {
             .get(id)
             .map(|job| job.manifest.definition_id.clone())
             .ok_or("job disappeared while preparing output")?;
-        if definition == REGISTER_MERGE_DEFINITION {
+        if matches!(
+            definition.as_str(),
+            REGISTER_MERGE_DEFINITION | BUILD_COLLECTION_DEFINITION
+        ) {
             fs::create_dir(&output.staging_root)
                 .map_err(|error| format!("create {}: {error}", output.staging_root.display()))?;
             write_json_atomic(
@@ -2380,10 +2418,10 @@ impl JobStore {
                                     recover_cancelled.push(summary.id.clone());
                                 } else {
                                     mark_summary_lost(
-                                    &self.root,
-                                    &mut summary,
-                                    "Cancelled backend ended but its output location is unavailable",
-                                )?;
+                                        &self.root,
+                                        &mut summary,
+                                        "Cancelled backend ended but its output location is unavailable",
+                                    )?;
                                 }
                             }
                             Ok(BackendState::Exited) => {
@@ -3382,6 +3420,83 @@ fn validate_payload(definition: &str, value: Value) -> Result<Value, String> {
                 || payload.chunk_size == 0
             {
                 return Err(format!("invalid {definition} registration parameters"));
+            }
+            serde_json::to_value(payload).map_err(|error| error.to_string())
+        }
+        BUILD_COLLECTION_DEFINITION => {
+            let payload: BuildCollectionJobPayload = serde_json::from_value(value)
+                .map_err(|error| format!("invalid {definition} payload: {error}"))?;
+            let safe = |value: &str| {
+                !value.trim().is_empty()
+                    && !value.starts_with('.')
+                    && !value.contains('/')
+                    && !value.contains('\\')
+            };
+            let coordinate_names = [
+                Some(payload.embedding.x_column.as_str()),
+                Some(payload.embedding.y_column.as_str()),
+                payload.embedding.z_column.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+            let embedding_valid = match &payload.embedding.computation {
+                newvolim_protocol::CollectionEmbeddingComputation::ExistingColumns => true,
+                newvolim_protocol::CollectionEmbeddingComputation::Pca { feature_columns } => {
+                    feature_columns.len() >= coordinate_names.len()
+                        && feature_columns.iter().all(|column| safe(column))
+                }
+                newvolim_protocol::CollectionEmbeddingComputation::Umap {
+                    feature_columns,
+                    n_neighbors,
+                    min_dist,
+                    spread,
+                    epochs,
+                    pca_dimensions,
+                    ..
+                } => {
+                    feature_columns.len() >= coordinate_names.len()
+                        && feature_columns.iter().all(|column| safe(column))
+                        && *n_neighbors >= 2
+                        && min_dist.is_finite()
+                        && spread.is_finite()
+                        && *min_dist >= 0.0
+                        && *spread > 0.0
+                        && *min_dist <= *spread
+                        && epochs.is_none_or(|epochs| epochs > 0)
+                        && *pca_dimensions >= coordinate_names.len()
+                }
+            };
+            if !safe(&payload.collection_id.0)
+                || payload.display_name.trim().is_empty()
+                || payload.sources.is_empty()
+                || payload.sources.iter().any(|source| {
+                    !safe(&source.dataset_id.0)
+                        || !safe(&source.table_id.0)
+                        || source.identity_domain.0.trim().is_empty()
+                        || source
+                            .radius_column
+                            .as_deref()
+                            .is_some_and(|column| !safe(column))
+                        || source.fallback_radius <= 0.0
+                        || !source.fallback_radius.is_finite()
+                        || source
+                            .resolved_revision
+                            .as_deref()
+                            .is_none_or(str::is_empty)
+                })
+                || !safe(&payload.embedding.id.0)
+                || payload.embedding.display_name.trim().is_empty()
+                || coordinate_names.iter().any(|name| !safe(name))
+                || coordinate_names
+                    .iter()
+                    .enumerate()
+                    .any(|(index, name)| coordinate_names[..index].contains(name))
+                || !embedding_valid
+            {
+                return Err(format!(
+                    "invalid {definition} identifiers, sources, or embedding"
+                ));
             }
             serde_json::to_value(payload).map_err(|error| error.to_string())
         }

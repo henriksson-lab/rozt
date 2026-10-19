@@ -7,10 +7,12 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+mod collection;
 mod movie;
 mod view;
 
 pub use blockflow_label_edit::ConflictPolicy as LabelPaintConflictPolicy;
+pub use collection::*;
 pub use movie::*;
 pub use view::*;
 
@@ -518,6 +520,9 @@ pub struct JobDetail {
 pub struct JobViewerLink {
     pub label: String,
     pub dataset_id: String,
+    /// Cross-dataset analysis workspace opened by this link. Dataset links leave this absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_view_url: Option<String>,
 }

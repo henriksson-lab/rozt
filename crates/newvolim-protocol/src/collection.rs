@@ -1,0 +1,671 @@
+//! Stable contracts for cross-dataset observation collections.
+
+use std::collections::HashSet;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+pub const COLLECTION_MANIFEST_VERSION: u32 = 1;
+
+macro_rules! string_id {
+    ($name:ident) => {
+        #[derive(
+            Clone, Debug, Deserialize, Eq, Hash, JsonSchema, Ord, PartialEq, PartialOrd, Serialize,
+        )]
+        #[serde(transparent)]
+        pub struct $name(pub String);
+
+        impl From<String> for $name {
+            fn from(value: String) -> Self {
+                Self(value)
+            }
+        }
+
+        impl From<&str> for $name {
+            fn from(value: &str) -> Self {
+                Self(value.to_owned())
+            }
+        }
+    };
+}
+
+string_id!(CollectionId);
+string_id!(DatasetId);
+string_id!(ObjectTableId);
+string_id!(IdentityDomain);
+string_id!(EmbeddingId);
+string_id!(DisplayRecipeId);
+
+#[derive(Clone, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ObjectRef {
+    pub dataset_id: DatasetId,
+    pub table_id: ObjectTableId,
+    pub identity_domain: IdentityDomain,
+    pub object_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timepoint: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ObjectLocator {
+    pub centroid_xyz: [f64; 3],
+    pub bounds_min_xyz: [f64; 3],
+    pub bounds_max_xyz: [f64; 3],
+}
+
+impl ObjectLocator {
+    pub fn validate(&self) -> Result<(), String> {
+        if self
+            .centroid_xyz
+            .iter()
+            .chain(&self.bounds_min_xyz)
+            .chain(&self.bounds_max_xyz)
+            .any(|value| !value.is_finite())
+        {
+            return Err("object locator contains a non-finite coordinate".into());
+        }
+        if (0..3).any(|axis| self.bounds_min_xyz[axis] > self.bounds_max_xyz[axis]) {
+            return Err("object locator has reversed bounds".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CollectionColumnType {
+    Boolean,
+    UnsignedInteger,
+    SignedInteger,
+    Float,
+    String,
+    Categorical,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CollectionColumnRole {
+    Measurement,
+    Classification,
+    Population,
+    EmbeddingCoordinate,
+    Feature,
+    Locator,
+    Other,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CollectionColumn {
+    pub name: String,
+    pub data_type: CollectionColumnType,
+    pub role: CollectionColumnRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default)]
+    pub nullable: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CollectionSource {
+    pub dataset_id: DatasetId,
+    pub table_id: ObjectTableId,
+    pub identity_domain: IdentityDomain,
+    pub revision: String,
+    #[serde(default)]
+    pub locator_space: LocatorCoordinateSpace,
+    /// Registry-resolved URI. It is descriptive and never grants filesystem access by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    pub observation_path: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LocatorCoordinateSpace {
+    #[default]
+    Voxel,
+    Physical,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CollectionEmbedding {
+    pub id: EmbeddingId,
+    pub display_name: String,
+    pub coordinate_columns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algorithm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub random_seed: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChannelDisplayRecipe {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_names: Vec<String>,
+    pub color: [u8; 3],
+    #[serde(default)]
+    pub inverted: bool,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<[f64; 2]>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CropPolicy {
+    #[serde(default = "default_bounds_multiplier")]
+    pub bounds_multiplier: f64,
+    #[serde(default)]
+    pub minimum_padding_physical: f64,
+}
+
+impl Default for CropPolicy {
+    fn default() -> Self {
+        Self {
+            bounds_multiplier: default_bounds_multiplier(),
+            minimum_padding_physical: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImageDisplayRecipe {
+    pub id: DisplayRecipeId,
+    pub display_name: String,
+    #[serde(default)]
+    pub channels: Vec<ChannelDisplayRecipe>,
+    #[serde(default)]
+    pub crop: CropPolicy,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DatasetDisplayRecipe {
+    pub dataset_id: DatasetId,
+    pub recipe_id: DisplayRecipeId,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CollectionProvenance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producing_job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_model_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalization: Option<serde_json::Value>,
+    pub created_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectionManifest {
+    pub schema_version: u32,
+    pub id: CollectionId,
+    pub display_name: String,
+    pub observation_count: u64,
+    pub sources: Vec<CollectionSource>,
+    pub columns: Vec<CollectionColumn>,
+    #[serde(default)]
+    pub embeddings: Vec<CollectionEmbedding>,
+    #[serde(default)]
+    pub display_recipes: Vec<ImageDisplayRecipe>,
+    #[serde(default)]
+    pub dataset_display_recipes: Vec<DatasetDisplayRecipe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_store: Option<String>,
+    pub provenance: CollectionProvenance,
+}
+
+impl CollectionManifest {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != COLLECTION_MANIFEST_VERSION {
+            return Err(format!(
+                "unsupported collection manifest schema {}",
+                self.schema_version
+            ));
+        }
+        validate_component("collection ID", &self.id.0)?;
+        if self.display_name.trim().is_empty() {
+            return Err("collection display name is empty".into());
+        }
+        if self.sources.is_empty() {
+            return Err("collection has no sources".into());
+        }
+        let mut sources = HashSet::new();
+        for source in &self.sources {
+            validate_component("dataset ID", &source.dataset_id.0)?;
+            validate_component("object table ID", &source.table_id.0)?;
+            if source.identity_domain.0.trim().is_empty()
+                || source.identity_domain.0.chars().any(char::is_control)
+            {
+                return Err("invalid identity domain".into());
+            }
+            if source.revision.trim().is_empty() || source.observation_path.trim().is_empty() {
+                return Err("collection source has an empty revision or observation path".into());
+            }
+            if !sources.insert((
+                source.dataset_id.clone(),
+                source.table_id.clone(),
+                source.identity_domain.clone(),
+            )) {
+                return Err("collection has a duplicate source".into());
+            }
+        }
+        let mut columns = HashSet::new();
+        for column in &self.columns {
+            if column.name.trim().is_empty() || !columns.insert(column.name.as_str()) {
+                return Err("collection has an empty or duplicate column name".into());
+            }
+        }
+        let mut embeddings = HashSet::new();
+        for embedding in &self.embeddings {
+            validate_component("embedding ID", &embedding.id.0)?;
+            if !embeddings.insert(embedding.id.clone())
+                || !(2..=3).contains(&embedding.coordinate_columns.len())
+                || embedding
+                    .coordinate_columns
+                    .iter()
+                    .any(|column| !columns.contains(column.as_str()))
+            {
+                return Err("collection has an invalid embedding".into());
+            }
+        }
+        let recipe_ids = self
+            .display_recipes
+            .iter()
+            .map(|recipe| recipe.id.clone())
+            .collect::<HashSet<_>>();
+        if recipe_ids.len() != self.display_recipes.len()
+            || self.dataset_display_recipes.iter().any(|binding| {
+                !recipe_ids.contains(&binding.recipe_id)
+                    || !self
+                        .sources
+                        .iter()
+                        .any(|source| source.dataset_id == binding.dataset_id)
+            })
+        {
+            return Err("collection has an invalid display recipe binding".into());
+        }
+        for recipe in &self.display_recipes {
+            if !recipe.crop.bounds_multiplier.is_finite()
+                || recipe.crop.bounds_multiplier < 1.0
+                || !recipe.crop.minimum_padding_physical.is_finite()
+                || recipe.crop.minimum_padding_physical < 0.0
+                || recipe.channels.iter().any(|channel| {
+                    channel.channel_id.is_none() && channel.channel_name.is_none()
+                        || channel.window.is_some_and(|window| {
+                            window.iter().any(|value| !value.is_finite()) || window[0] > window[1]
+                        })
+                })
+            {
+                return Err("collection has an invalid display recipe".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CollectionSummary {
+    pub id: CollectionId,
+    pub display_name: String,
+    pub observation_count: u64,
+    pub source_count: usize,
+    pub embedding_count: usize,
+    pub created_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ObservationLookupRequest {
+    pub objects: Vec<ObjectRef>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LocatedObject {
+    pub object: ObjectRef,
+    pub source_revision: String,
+    pub locator: ObjectLocator,
+    #[serde(default)]
+    pub stale: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EmbeddingSampleQuery {
+    pub embedding_id: EmbeddingId,
+    #[serde(default = "default_embedding_sample_limit")]
+    pub limit: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EmbeddingPoint {
+    pub object: ObjectRef,
+    pub source_revision: String,
+    pub locator: ObjectLocator,
+    pub coordinates: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_value: Option<f64>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EmbeddingSample {
+    pub embedding_id: EmbeddingId,
+    pub total_count: u64,
+    pub points: Vec<EmbeddingPoint>,
+}
+
+/// One numeric clause in a collection query. Clauses are combined with logical AND. Keeping the
+/// predicate typed here prevents the browser and server from inventing incompatible JSON shapes.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CollectionRangePredicate {
+    pub column: String,
+    pub minimum: f64,
+    pub maximum: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CollectionHistogramRequest {
+    pub column: String,
+    #[serde(default = "default_histogram_bins")]
+    pub bins: u16,
+    #[serde(default)]
+    pub predicates: Vec<CollectionRangePredicate>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CollectionHistogram {
+    pub column: String,
+    pub range: [f64; 2],
+    pub counts: Vec<u64>,
+    pub matching_count: u64,
+    pub missing_count: u64,
+    pub total_count: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CollectionEmbeddingQuery {
+    pub embedding_id: EmbeddingId,
+    #[serde(default = "default_embedding_sample_limit")]
+    pub limit: u32,
+    #[serde(default)]
+    pub predicates: Vec<CollectionRangePredicate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_column: Option<String>,
+}
+
+/// Typed payload for the compiled `analysis.build-collection` Blockflow job. Paths are resolved
+/// by ROZT; the browser supplies registry and table identities only.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BuildCollectionJobPayload {
+    pub collection_id: CollectionId,
+    pub display_name: String,
+    pub sources: Vec<CollectionJobSource>,
+    #[serde(default)]
+    pub measurement_columns: Vec<String>,
+    pub embedding: CollectionJobEmbedding,
+    #[serde(default)]
+    pub display_recipes: Vec<ImageDisplayRecipe>,
+    #[serde(default)]
+    pub dataset_display_recipes: Vec<DatasetDisplayRecipe>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CollectionJobSource {
+    pub dataset_id: DatasetId,
+    pub table_id: ObjectTableId,
+    pub identity_domain: IdentityDomain,
+    #[serde(default = "default_identity_column")]
+    pub identity_column: String,
+    #[serde(default = "default_centroid_x")]
+    pub x_column: String,
+    #[serde(default = "default_centroid_y")]
+    pub y_column: String,
+    #[serde(default = "default_centroid_z")]
+    pub z_column: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timepoint_column: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds_columns: Option<BoundsColumnNames>,
+    /// Optional per-object radius, expressed in the same coordinate space as the locator.
+    /// Explicit bounds take precedence; `fallback_radius` is used when this is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_column: Option<String>,
+    #[serde(default = "default_object_radius")]
+    pub fallback_radius: f64,
+    #[serde(default)]
+    pub locator_space: LocatorCoordinateSpace,
+    /// Server-hydrated source revision. Clients cannot use it to select a filesystem resource.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_revision: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BoundsColumnNames {
+    pub min_x: String,
+    pub min_y: String,
+    pub min_z: String,
+    pub max_x: String,
+    pub max_y: String,
+    pub max_z: String,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CollectionJobEmbedding {
+    pub id: EmbeddingId,
+    pub display_name: String,
+    pub x_column: String,
+    pub y_column: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z_column: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algorithm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub random_seed: Option<u64>,
+    #[serde(default)]
+    pub computation: CollectionEmbeddingComputation,
+}
+
+/// How coordinates for an analysis collection are obtained. Existing columns
+/// remain useful for interoperability; computed variants make preprocessing
+/// and algorithm parameters part of the typed durable job contract.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum CollectionEmbeddingComputation {
+    #[default]
+    ExistingColumns,
+    Pca {
+        feature_columns: Vec<String>,
+    },
+    Umap {
+        feature_columns: Vec<String>,
+        #[serde(default = "default_umap_neighbors")]
+        n_neighbors: usize,
+        #[serde(default = "default_umap_min_dist")]
+        min_dist: f32,
+        #[serde(default = "default_umap_spread")]
+        spread: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epochs: Option<usize>,
+        #[serde(default = "default_umap_pca_dimensions")]
+        pca_dimensions: usize,
+        #[serde(default = "default_embedding_seed")]
+        initialization_seed: u64,
+    },
+}
+
+impl CollectionEmbeddingComputation {
+    pub fn feature_columns(&self) -> &[String] {
+        match self {
+            Self::ExistingColumns => &[],
+            Self::Pca { feature_columns }
+            | Self::Umap {
+                feature_columns, ..
+            } => feature_columns,
+        }
+    }
+}
+
+const fn default_umap_neighbors() -> usize {
+    15
+}
+
+const fn default_umap_min_dist() -> f32 {
+    0.1
+}
+
+const fn default_umap_spread() -> f32 {
+    1.0
+}
+
+const fn default_umap_pca_dimensions() -> usize {
+    50
+}
+
+const fn default_embedding_seed() -> u64 {
+    42
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_bounds_multiplier() -> f64 {
+    1.5
+}
+
+const fn default_embedding_sample_limit() -> u32 {
+    50_000
+}
+
+const fn default_histogram_bins() -> u16 {
+    64
+}
+
+fn default_identity_column() -> String {
+    "label_id".into()
+}
+
+fn default_centroid_x() -> String {
+    "centroid_x".into()
+}
+
+fn default_centroid_y() -> String {
+    "centroid_y".into()
+}
+
+fn default_centroid_z() -> String {
+    "centroid_z".into()
+}
+
+const fn default_object_radius() -> f64 {
+    4.0
+}
+
+fn validate_component(label: &str, value: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.contains('/')
+        || value.contains('\\')
+        || value.chars().any(char::is_control)
+    {
+        return Err(format!("invalid {label}"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn object_ref_json_uses_one_strict_camel_case_contract() {
+        let value = serde_json::json!({
+            "datasetId": "image-a",
+            "tableId": "cells",
+            "identityDomain": "label/cells",
+            "objectId": 42,
+            "timepoint": 3
+        });
+        let object: ObjectRef = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(object).unwrap(), value);
+        assert!(
+            serde_json::from_value::<ObjectRef>(serde_json::json!({
+                "dataset_id": "image-a",
+                "tableId": "cells",
+                "identityDomain": "label/cells",
+                "objectId": 42
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn embedding_computation_json_is_typed_and_strict() {
+        let value = serde_json::json!({
+            "kind": "umap",
+            "featureColumns": ["area", "mean_dapi"],
+            "nNeighbors": 20,
+            "minDist": 0.05,
+            "spread": 1.0,
+            "pcaDimensions": 2,
+            "initializationSeed": 7
+        });
+        let computation: CollectionEmbeddingComputation =
+            serde_json::from_value(value.clone()).unwrap();
+        let encoded = serde_json::to_value(&computation).unwrap();
+        assert_eq!(encoded["kind"], "umap");
+        assert_eq!(encoded["featureColumns"], value["featureColumns"]);
+        assert!(encoded.get("feature_columns").is_none());
+        assert_eq!(
+            serde_json::from_value::<CollectionEmbeddingComputation>(encoded).unwrap(),
+            computation
+        );
+        assert!(
+            serde_json::from_value::<CollectionEmbeddingComputation>(serde_json::json!({
+                "kind": "umap",
+                "feature_columns": ["area", "mean_dapi"]
+            }))
+            .is_err()
+        );
+    }
+}

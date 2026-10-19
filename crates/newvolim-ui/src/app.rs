@@ -12,13 +12,14 @@ use std::rc::Rc;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
+    sync::Arc,
 };
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_scene::qupath::{self, Annotation, Geometry, ObjectType, Plane as AnnotationPlane};
-use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
+use wasm_bindgen::prelude::*;
 
 use crate::api::*;
 use crate::cube::CubeView;
@@ -30,8 +31,8 @@ use crate::overlay_colors::assign_distinct_colors;
 use proofread::{ProofContext, ProofreadState};
 use ribbon::Ribbon;
 use tracking_view::{
-    is_identity_column, GateScopeControls, LineagePanel, SeriesState, TimeSeriesPanel,
-    TrackSelection, TrackingControls, TrailSettings, TrailSpan,
+    GateScopeControls, LineagePanel, SeriesState, TimeSeriesPanel, TrackSelection,
+    TrackingControls, TrailSettings, TrailSpan, is_identity_column,
 };
 
 const MAX_FRAME_SIDE: u32 = 4096;
@@ -80,8 +81,26 @@ pub enum ViewMode {
 pub enum WorkspacePage {
     Datasets,
     Plates,
+    Analysis,
     Jobs,
     Dataset,
+}
+
+const ANALYSIS_WORKSPACE_CACHE_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AnalysisWorkspaceCache {
+    version: u32,
+    collection_id: String,
+    #[serde(default)]
+    predicates: Vec<CollectionRangePredicate>,
+    #[serde(default)]
+    color_column: Option<String>,
+    #[serde(default)]
+    histogram_column: Option<String>,
+    #[serde(default)]
+    selected_objects: Vec<ObjectRef>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -844,6 +863,26 @@ fn saved_grid_split_ratio() -> [f64; 2] {
     })
 }
 
+fn analysis_workspace_cache_key(collection_id: &str) -> String {
+    format!("rozt.analysisWorkspace.v{ANALYSIS_WORKSPACE_CACHE_VERSION}.{collection_id}")
+}
+
+fn load_analysis_workspace_cache(collection_id: &str) -> Option<AnalysisWorkspaceCache> {
+    let value = window()
+        .local_storage()
+        .ok()
+        .flatten()?
+        .get_item(&analysis_workspace_cache_key(collection_id))
+        .ok()
+        .flatten()?;
+    serde_json::from_str::<AnalysisWorkspaceCache>(&value)
+        .ok()
+        .filter(|cache| {
+            cache.version == ANALYSIS_WORKSPACE_CACHE_VERSION
+                && cache.collection_id == collection_id
+        })
+}
+
 /// A pyramid build submitted from the viewer, as its "Build pyramid" action shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PyramidJobView {
@@ -904,6 +943,18 @@ pub struct Session {
     pub origin: RwSignal<String>,
     pub origin_entry: RwSignal<String>,
     pub datasets: RwSignal<Vec<String>>,
+    pub collections: RwSignal<Vec<CollectionSummary>>,
+    pub selected_collection: RwSignal<Option<CollectionManifest>>,
+    pub analysis_embedding: RwSignal<Option<Arc<EmbeddingSample>>>,
+    pub analysis_embedding_loading: RwSignal<bool>,
+    pub analysis_selected_object: RwSignal<Option<EmbeddingPoint>>,
+    pub analysis_located_object: RwSignal<Option<LocatedObject>>,
+    pub analysis_selected_objects: RwSignal<Vec<EmbeddingPoint>>,
+    pub analysis_predicates: RwSignal<Vec<CollectionRangePredicate>>,
+    pub analysis_histogram: RwSignal<Option<CollectionHistogram>>,
+    pub analysis_histogram_column: RwSignal<Option<String>>,
+    pub analysis_color_column: RwSignal<Option<String>>,
+    analysis_pending_selection: StoredValue<Vec<ObjectRef>>,
     pub dataset_entries: RwSignal<Vec<DatasetListEntry>>,
     pub dataset: RwSignal<Option<String>>,
     pub open_datasets: RwSignal<Vec<String>>,
@@ -1179,6 +1230,18 @@ impl Session {
             origin: RwSignal::new(String::new()),
             origin_entry: RwSignal::new(String::new()),
             datasets: RwSignal::new(Vec::new()),
+            collections: RwSignal::new(Vec::new()),
+            selected_collection: RwSignal::new(None),
+            analysis_embedding: RwSignal::new(None),
+            analysis_embedding_loading: RwSignal::new(false),
+            analysis_selected_object: RwSignal::new(None),
+            analysis_located_object: RwSignal::new(None),
+            analysis_selected_objects: RwSignal::new(Vec::new()),
+            analysis_predicates: RwSignal::new(Vec::new()),
+            analysis_histogram: RwSignal::new(None),
+            analysis_histogram_column: RwSignal::new(None),
+            analysis_color_column: RwSignal::new(None),
+            analysis_pending_selection: StoredValue::new(Vec::new()),
             dataset_entries: RwSignal::new(Vec::new()),
             dataset: RwSignal::new(None),
             open_datasets: RwSignal::new(Vec::new()),
@@ -1459,6 +1522,7 @@ impl Session {
                     let wanted_page = query_parameter("page");
                     let wanted_job = query_parameter("job");
                     let wanted_plate = query_parameter("plate");
+                    let wanted_collection = query_parameter("collection");
                     let wanted_shared_view = query_parameter("sharedView");
                     self.apply_dataset_list(list);
                     if let Some(token) = wanted_shared_view {
@@ -1484,6 +1548,11 @@ impl Session {
                         self.show_plates();
                         if let Some(id) = wanted_plate {
                             self.open_plate(id);
+                        }
+                    } else if wanted_page.as_deref() == Some("analysis") {
+                        self.show_analysis();
+                        if let Some(id) = wanted_collection {
+                            self.open_collection(id);
                         }
                     } else if let Some(name) = wanted {
                         if self.dataset.get_untracked().is_none() {
@@ -1547,6 +1616,10 @@ impl Session {
                 Ok(auth) => {
                     self.auth_session.set(Some(auth));
                     self.datasets.set(Vec::new());
+                    self.collections.set(Vec::new());
+                    self.selected_collection.set(None);
+                    self.analysis_embedding.set(None);
+                    self.analysis_selected_object.set(None);
                     self.dataset_entries.set(Vec::new());
                     self.workspace_page.set(WorkspacePage::Datasets);
                 }
@@ -1880,6 +1953,262 @@ impl Session {
         self.workspace_page.set(WorkspacePage::Jobs);
         update_workspace_url(WorkspacePage::Jobs, None, None);
         self.refresh_jobs();
+    }
+
+    fn show_analysis(self) {
+        self.workspace_page.set(WorkspacePage::Analysis);
+        let selected = self
+            .selected_collection
+            .get_untracked()
+            .map(|collection| collection.id.0);
+        update_workspace_url(WorkspacePage::Analysis, selected.as_deref(), None);
+        let origin = self.origin.get_untracked();
+        spawn_local(async move {
+            match get_json::<Vec<CollectionSummary>>(&collections_url(&origin)).await {
+                Ok(collections) => self.collections.set(collections),
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn open_collection(self, id: String) {
+        self.workspace_page.set(WorkspacePage::Analysis);
+        update_workspace_url(WorkspacePage::Analysis, Some(&id), None);
+        self.status.set(format!("Opening analysis {id}…"));
+        self.analysis_embedding.set(None);
+        self.analysis_selected_object.set(None);
+        self.analysis_located_object.set(None);
+        self.analysis_selected_objects.set(Vec::new());
+        self.analysis_predicates.set(Vec::new());
+        self.analysis_histogram.set(None);
+        self.analysis_histogram_column.set(None);
+        self.analysis_color_column.set(None);
+        self.analysis_pending_selection.set_value(Vec::new());
+        if let Some(cache) = load_analysis_workspace_cache(&id) {
+            self.analysis_predicates.set(cache.predicates);
+            self.analysis_color_column.set(cache.color_column);
+            self.analysis_histogram_column.set(cache.histogram_column);
+            self.analysis_pending_selection
+                .set_value(cache.selected_objects);
+        }
+        self.analysis_embedding_loading.set(true);
+        let origin = self.origin.get_untracked();
+        spawn_local(async move {
+            match get_json::<CollectionManifest>(&collection_url(&origin, &id)).await {
+                Ok(manifest) => {
+                    self.status
+                        .set(format!("{} observations", manifest.observation_count));
+                    let embedding = manifest.embeddings.first().map(|item| item.id.0.clone());
+                    let first_measurement = manifest
+                        .columns
+                        .iter()
+                        .find(|column| column.role == CollectionColumnRole::Measurement)
+                        .map(|column| column.name.clone());
+                    if self.analysis_histogram_column.get_untracked().is_none() {
+                        self.analysis_histogram_column
+                            .set(first_measurement.clone());
+                    }
+                    self.selected_collection.set(Some(manifest));
+                    if let Some(embedding) = embedding {
+                        let request = CollectionEmbeddingQuery {
+                            embedding_id: EmbeddingId(embedding),
+                            limit: 100_000,
+                            predicates: self.analysis_predicates.get_untracked(),
+                            color_column: self.analysis_color_column.get_untracked(),
+                        };
+                        match post_json::<EmbeddingSample, _>(
+                            &collection_embedding_query_url(&origin, &id),
+                            &request,
+                        )
+                        .await
+                        {
+                            Ok(sample) => {
+                                let pending = self.analysis_pending_selection.get_value();
+                                let selected = sample
+                                    .points
+                                    .iter()
+                                    .filter(|point| pending.contains(&point.object))
+                                    .cloned()
+                                    .collect::<Vec<_>>();
+                                self.analysis_selected_object.set(selected.last().cloned());
+                                self.analysis_selected_objects.set(selected);
+                                self.analysis_embedding.set(Some(Arc::new(sample)));
+                            }
+                            Err(message) => self.fail(message),
+                        }
+                    }
+                    if let Some(column) = self
+                        .analysis_histogram_column
+                        .get_untracked()
+                        .or(first_measurement)
+                    {
+                        self.load_analysis_histogram(column);
+                    }
+                }
+                Err(message) => self.fail(message),
+            }
+            self.analysis_embedding_loading.set(false);
+        });
+    }
+
+    fn refresh_analysis_query(self) {
+        let Some(collection) = self.selected_collection.get_untracked() else {
+            return;
+        };
+        let Some(embedding) = collection.embeddings.first() else {
+            return;
+        };
+        let request = CollectionEmbeddingQuery {
+            embedding_id: embedding.id.clone(),
+            limit: 100_000,
+            predicates: self.analysis_predicates.get_untracked(),
+            color_column: self.analysis_color_column.get_untracked(),
+        };
+        let url = collection_embedding_query_url(&self.origin.get_untracked(), &collection.id.0);
+        self.analysis_embedding_loading.set(true);
+        spawn_local(async move {
+            match post_json::<EmbeddingSample, _>(&url, &request).await {
+                Ok(sample) => self.analysis_embedding.set(Some(Arc::new(sample))),
+                Err(message) => self.fail(message),
+            }
+            self.analysis_embedding_loading.set(false);
+        });
+    }
+
+    fn load_analysis_histogram(self, column: String) {
+        let Some(collection) = self.selected_collection.get_untracked() else {
+            return;
+        };
+        self.analysis_histogram_column.set(Some(column.clone()));
+        let histogram_column = column.clone();
+        let request = CollectionHistogramRequest {
+            column,
+            bins: 64,
+            predicates: self
+                .analysis_predicates
+                .get_untracked()
+                .into_iter()
+                .filter(|predicate| predicate.column != histogram_column)
+                .collect(),
+        };
+        let url = collection_histogram_query_url(&self.origin.get_untracked(), &collection.id.0);
+        spawn_local(async move {
+            match post_json::<CollectionHistogram, _>(&url, &request).await {
+                Ok(histogram) => self.analysis_histogram.set(Some(histogram)),
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn set_analysis_range(self, column: String, range: Option<[f64; 2]>) {
+        self.analysis_predicates.update(|predicates| {
+            predicates.retain(|predicate| predicate.column != column);
+            if let Some([minimum, maximum]) = range.filter(|range| range[0] <= range[1]) {
+                predicates.push(CollectionRangePredicate {
+                    column: column.clone(),
+                    minimum,
+                    maximum,
+                });
+            }
+        });
+        self.refresh_analysis_query();
+        self.load_analysis_histogram(column);
+        self.save_analysis_workspace();
+    }
+
+    fn set_analysis_embedding_rectangle(
+        self,
+        x_column: String,
+        y_column: String,
+        x_range: [f64; 2],
+        y_range: [f64; 2],
+        additive: bool,
+    ) {
+        self.analysis_predicates.update(|predicates| {
+            if !additive {
+                predicates.clear();
+            }
+            predicates
+                .retain(|predicate| predicate.column != x_column && predicate.column != y_column);
+            predicates.push(CollectionRangePredicate {
+                column: x_column,
+                minimum: x_range[0].min(x_range[1]),
+                maximum: x_range[0].max(x_range[1]),
+            });
+            predicates.push(CollectionRangePredicate {
+                column: y_column,
+                minimum: y_range[0].min(y_range[1]),
+                maximum: y_range[0].max(y_range[1]),
+            });
+        });
+        self.refresh_analysis_query();
+        if let Some(column) = self.analysis_histogram_column.get_untracked() {
+            self.load_analysis_histogram(column);
+        }
+        self.save_analysis_workspace();
+    }
+
+    fn select_analysis_point(self, point: EmbeddingPoint, additive: bool) {
+        if additive {
+            self.analysis_selected_objects.update(|selected| {
+                if let Some(index) = selected
+                    .iter()
+                    .position(|candidate| candidate.object == point.object)
+                {
+                    selected.remove(index);
+                } else {
+                    selected.push(point.clone());
+                }
+            });
+        } else {
+            self.analysis_selected_objects.set(vec![point.clone()]);
+        }
+        let primary = self
+            .analysis_selected_objects
+            .get_untracked()
+            .last()
+            .cloned();
+        self.analysis_selected_object.set(primary.clone());
+        self.analysis_located_object.set(None);
+        self.save_analysis_workspace();
+        let (Some(primary), Some(collection)) = (primary, self.selected_collection.get_untracked())
+        else {
+            return;
+        };
+        let url = collection_object_lookup_url(&self.origin.get_untracked(), &collection.id.0);
+        let request = ObservationLookupRequest {
+            objects: vec![primary.object],
+        };
+        spawn_local(async move {
+            match post_json::<Vec<LocatedObject>, _>(&url, &request).await {
+                Ok(located) => self.analysis_located_object.set(located.into_iter().next()),
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn save_analysis_workspace(self) {
+        let Some(collection) = self.selected_collection.get_untracked() else {
+            return;
+        };
+        let cache = AnalysisWorkspaceCache {
+            version: ANALYSIS_WORKSPACE_CACHE_VERSION,
+            collection_id: collection.id.0.clone(),
+            predicates: self.analysis_predicates.get_untracked(),
+            color_column: self.analysis_color_column.get_untracked(),
+            histogram_column: self.analysis_histogram_column.get_untracked(),
+            selected_objects: self
+                .analysis_selected_objects
+                .get_untracked()
+                .into_iter()
+                .map(|point| point.object)
+                .collect(),
+        };
+        if let (Ok(Some(storage)), Ok(value)) =
+            (window().local_storage(), serde_json::to_string(&cache))
+        {
+            let _ = storage.set_item(&analysis_workspace_cache_key(&cache.collection_id), &value);
+        }
     }
 
     fn show_plates(self) {
@@ -2323,6 +2652,15 @@ impl Session {
         output: JobOutputTarget,
     ) {
         self.submit_model_job("dataset.register-merge", dataset, payload, output);
+    }
+
+    fn build_collection_job(
+        self,
+        dataset: String,
+        payload: BuildCollectionJobPayload,
+        output: JobOutputTarget,
+    ) {
+        self.submit_model_job("analysis.build-collection", dataset, payload, output);
     }
 
     fn submit_model_job(
@@ -8161,7 +8499,11 @@ impl Session {
                     break format!(
                         "Browser residency: levels {:?}, {passes} passes, {fetched} chunks fetched{}, {hits} of {pixels} pixels hit; cache {} chunks, {} MiB{drawn}",
                         client.plan().levels,
-                        if coarsened > 0 { format!(", coarsened {coarsened}×") } else { String::new() },
+                        if coarsened > 0 {
+                            format!(", coarsened {coarsened}×")
+                        } else {
+                            String::new()
+                        },
                         cache.len(),
                         cache.total_words() * 4 / (1024 * 1024)
                     );
@@ -9392,6 +9734,15 @@ fn update_workspace_url(page: WorkspacePage, dataset: Option<&str>, job: Option<
                 query.push(format!("plate={encoded}"));
             }
         }
+        WorkspacePage::Analysis => {
+            query.push("page=analysis".to_owned());
+            if let Some(collection) = dataset {
+                let encoded = js_sys::encode_uri_component(collection)
+                    .as_string()
+                    .unwrap_or_default();
+                query.push(format!("collection={encoded}"));
+            }
+        }
         WorkspacePage::Jobs => query.push("page=jobs".to_owned()),
         WorkspacePage::Dataset => {
             if let Some(dataset) = dataset {
@@ -9623,6 +9974,9 @@ pub fn App() -> impl IntoView {
                 <button class="tab" class:active=move || session.workspace_page.get() == WorkspacePage::Plates on:click=move |_| session.show_plates()>
                     {move || format!("Plates ({})", session.plates.get().len())}
                 </button>
+                <button class="tab" class:active=move || session.workspace_page.get() == WorkspacePage::Analysis on:click=move |_| session.show_analysis()>
+                    {move || format!("Analysis ({})", session.collections.get().len())}
+                </button>
                 <button class="tab" class:active=move || session.workspace_page.get() == WorkspacePage::Jobs on:click=move |_| session.show_jobs()>
                     {move || {
                         let jobs = session.jobs.get();
@@ -9659,6 +10013,7 @@ pub fn App() -> impl IntoView {
                 <span class="origin">{move || session.origin.get()}</span>
             </nav>
             <Show when=move || session.workspace_page.get() == WorkspacePage::Jobs fallback=move || view! {
+                <Show when=move || session.workspace_page.get() == WorkspacePage::Analysis fallback=move || view! {
                 <Show when=move || session.workspace_page.get() == WorkspacePage::Plates fallback=move || view! {
                     <Show when=move || session.dataset.get().is_some() && session.workspace_page.get() == WorkspacePage::Dataset fallback=move || view! { <FrontPage/> }>
                         <div class="app-container" class:probing=move || !session.dataset_layout_ready.get()>
@@ -9706,10 +10061,559 @@ pub fn App() -> impl IntoView {
                         </div>
                     </Show>
                 }><PlatesPage/></Show>
+                }><AnalysisPage/></Show>
             }>
                 <JobsPage/>
             </Show>
         </div>
+    }
+}
+
+#[component]
+fn AnalysisPage() -> impl IntoView {
+    let session = expect_context::<Session>();
+    view! {
+        <main class="plates-page analysis-page">
+            <Show when=move || session.selected_collection.get().is_some() fallback=move || view! {
+                <div class="analysis-catalog">
+                    <header class="plates-header">
+                        <div><h1>"Analysis"</h1><p>"Explore measurements and embeddings across image datasets."</p></div>
+                        <button class="plain-button" on:click=move |_| session.show_analysis()>"Refresh list"</button>
+                    </header>
+                    <div class="plate-list">
+                        <For each=move || session.collections.get() key=|item| item.id.0.clone() children=move |item| {
+                            let id = item.id.0.clone();
+                            view! {
+                                <button class="plate-list-item" on:click=move |_| session.open_collection(id.clone())>
+                                    <strong>{item.display_name}</strong>
+                                    <span>{format!("{} observations · {} datasets · {} embeddings", item.observation_count, item.source_count, item.embedding_count)}</span>
+                                </button>
+                            }
+                        }/>
+                        <Show when=move || session.collections.get().is_empty()>
+                            <div class="plates-empty">"No cross-dataset analysis collections were found under the configured analysis roots."</div>
+                        </Show>
+                    </div>
+                </div>
+            }>
+                {move || session.selected_collection.get().map(|collection| {
+                    let has_embeddings = !collection.embeddings.is_empty();
+                    let embedding_names = StoredValue::new(collection.embeddings.iter().map(|embedding| embedding.display_name.clone()).collect::<Vec<_>>().join(", "));
+                    view! {
+                    <section class="analysis-workspace">
+                        <header class="analysis-workspace-header">
+                            <button class="plain-button" on:click=move |_| {
+                                session.selected_collection.set(None);
+                                session.analysis_embedding.set(None);
+                                session.analysis_selected_object.set(None);
+                            }>"All analyses"</button>
+                            <div class="analysis-heading"><h2>{collection.display_name.clone()}</h2><span>{format!("{} observations · {} datasets", collection.observation_count, collection.sources.len())}</span></div>
+                            <button class="plain-button" on:click=move |_| session.show_analysis()>"Refresh"</button>
+                        </header>
+                        <div class="analysis-split">
+                            <section class="analysis-pane analysis-embedding-pane">
+                                <header class="analysis-pane-heading"><h3>"Embedding"</h3><span>{move || embedding_names.get_value()}</span></header>
+                                <Show when=move || has_embeddings fallback=|| view! { <p>"This collection has no embedding."</p> }>
+                                    <AnalysisControls/>
+                                    <div class="analysis-plot-area">
+                                        <Show when=move || !session.analysis_embedding_loading.get() fallback=|| view! { <div class="analysis-loading"><span class="busy">"●"</span>" Loading embedding…"</div> }>
+                                            <EmbeddingCanvas/>
+                                        </Show>
+                                    </div>
+                                </Show>
+                            </section>
+                            <section class="analysis-pane analysis-source-pane">
+                                <header class="analysis-pane-heading"><h3>"Source image"</h3></header>
+                                <div class="source-object-content"><SourceObjectPane/></div>
+                            </section>
+                        </div>
+                    </section>
+                }})}
+            </Show>
+        </main>
+    }
+}
+
+#[component]
+fn AnalysisControls() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let minimum = RwSignal::new(String::new());
+    let maximum = RwSignal::new(String::new());
+    Effect::new(move |_| {
+        if let Some(histogram) = session.analysis_histogram.get() {
+            let selected = session
+                .analysis_predicates
+                .get()
+                .into_iter()
+                .find(|predicate| predicate.column == histogram.column);
+            let range = selected
+                .map(|predicate| [predicate.minimum, predicate.maximum])
+                .unwrap_or(histogram.range);
+            minimum.set(format!("{:.5}", range[0]));
+            maximum.set(format!("{:.5}", range[1]));
+        }
+    });
+    view! {
+        <div class="analysis-controls">
+            {move || session.selected_collection.get().map(|collection| {
+                let numeric = collection.columns.into_iter().filter(|column| {
+                    matches!(column.role, CollectionColumnRole::Measurement | CollectionColumnRole::Classification | CollectionColumnRole::Population | CollectionColumnRole::Feature)
+                        && !matches!(column.data_type, CollectionColumnType::String | CollectionColumnType::Categorical)
+                }).collect::<Vec<_>>();
+                let range_columns = numeric.clone();
+                view! {
+                    <label>"Measure"
+                        <select on:change=move |event| { session.load_analysis_histogram(event_target_value(&event)); session.save_analysis_workspace(); }>
+                            {range_columns.into_iter().map(|column| {
+                                let selected = session.analysis_histogram_column.get_untracked().as_deref() == Some(&column.name);
+                                view! { <option value=column.name.clone() prop:selected=selected>{column.name.clone()}</option> }
+                            }).collect_view()}
+                        </select>
+                    </label>
+                    <label>"Color"
+                        <select on:change=move |event| {
+                            let value = event_target_value(&event);
+                            session.analysis_color_column.set((!value.is_empty()).then_some(value));
+                            session.refresh_analysis_query();
+                            session.save_analysis_workspace();
+                        }>
+                            <option value="" prop:selected=move || session.analysis_color_column.get().is_none()>"Single color"</option>
+                            {numeric.into_iter().map(|column| {
+                                let value = column.name.clone();
+                                let selected_value = value.clone();
+                                view! { <option value=value prop:selected=move || session.analysis_color_column.get().as_deref() == Some(selected_value.as_str())>{column.name}</option> }
+                            }).collect_view()}
+                        </select>
+                    </label>
+                }
+            })}
+            {move || session.analysis_histogram.get().map(|histogram| {
+                let maximum_count = histogram.counts.iter().copied().max().unwrap_or(1).max(1) as f64;
+                let width = 240.0 / histogram.counts.len().max(1) as f64;
+                let bars = histogram.counts.iter().enumerate().map(|(index, count)| {
+                    let height = *count as f64 / maximum_count * 54.0;
+                    view! { <rect x=index as f64 * width y=56.0-height width=width.max(0.5) height=height/> }
+                }).collect_view();
+                let column = histogram.column.clone();
+                let apply_column = column.clone();
+                view! {
+                    <div class="analysis-histogram">
+                        <svg viewBox="0 0 240 58" preserveAspectRatio="none">{bars}</svg>
+                        <div class="analysis-range">
+                            <input type="number" step="any" prop:value=move || minimum.get() on:input=move |event| minimum.set(event_target_value(&event))/>
+                            <span>"to"</span>
+                            <input type="number" step="any" prop:value=move || maximum.get() on:input=move |event| maximum.set(event_target_value(&event))/>
+                            <button on:click=move |_| {
+                                if let (Ok(low), Ok(high)) = (minimum.get_untracked().parse(), maximum.get_untracked().parse()) {
+                                    session.set_analysis_range(apply_column.clone(), Some([low, high]));
+                                }
+                            }>"Apply gate"</button>
+                            <button class="plain-button" on:click=move |_| session.set_analysis_range(column.clone(), None)>"Clear"</button>
+                        </div>
+                        <small>{format!("{} matching · {} missing · {} total", histogram.matching_count, histogram.missing_count, histogram.total_count)}</small>
+                    </div>
+                }
+            })}
+            <Show when=move || !session.analysis_predicates.get().is_empty()>
+                <div class="analysis-active-gates">
+                    <span>"Active gates"</span>
+                    <For each=move || session.analysis_predicates.get() key=|predicate| predicate.column.clone() children=|predicate| view! {
+                        <code>{format!("{} [{:.4}, {:.4}]", predicate.column, predicate.minimum, predicate.maximum)}</code>
+                    }/>
+                    <button class="plain-button" on:click=move |_| {
+                        session.analysis_predicates.set(Vec::new());
+                        session.refresh_analysis_query();
+                        if let Some(column) = session.analysis_histogram_column.get_untracked() { session.load_analysis_histogram(column); }
+                        session.save_analysis_workspace();
+                    }>"Clear all"</button>
+                </div>
+            </Show>
+        </div>
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EmbeddingCanvasTransform {
+    min: [f32; 2],
+    scale: [f32; 2],
+    size: [f64; 2],
+}
+
+impl EmbeddingCanvasTransform {
+    fn point(self, coordinates: &[f32]) -> Option<[f64; 2]> {
+        let [x, y] = *coordinates.first_chunk::<2>()?;
+        Some([
+            10.0 + f64::from((x - self.min[0]) * self.scale[0]) * (self.size[0] - 20.0),
+            self.size[1]
+                - 10.0
+                - f64::from((y - self.min[1]) * self.scale[1]) * (self.size[1] - 20.0),
+        ])
+    }
+
+    fn coordinate(self, point: [f64; 2]) -> [f64; 2] {
+        let x_fraction = ((point[0] - 10.0) / (self.size[0] - 20.0).max(1.0)).clamp(0.0, 1.0);
+        let y_fraction =
+            ((self.size[1] - 10.0 - point[1]) / (self.size[1] - 20.0).max(1.0)).clamp(0.0, 1.0);
+        [
+            f64::from(self.min[0]) + x_fraction / f64::from(self.scale[0]),
+            f64::from(self.min[1]) + y_fraction / f64::from(self.scale[1]),
+        ]
+    }
+}
+
+fn embedding_transform(
+    sample: &EmbeddingSample,
+    size: [f64; 2],
+) -> Option<EmbeddingCanvasTransform> {
+    let mut min = [f32::INFINITY; 2];
+    let mut max = [f32::NEG_INFINITY; 2];
+    for point in &sample.points {
+        let [x, y] = *point.coordinates.first_chunk::<2>()?;
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
+        min[0] = min[0].min(x);
+        min[1] = min[1].min(y);
+        max[0] = max[0].max(x);
+        max[1] = max[1].max(y);
+    }
+    min[0].is_finite().then_some(EmbeddingCanvasTransform {
+        min,
+        scale: [
+            1.0 / (max[0] - min[0]).max(f32::EPSILON),
+            1.0 / (max[1] - min[1]).max(f32::EPSILON),
+        ],
+        size,
+    })
+}
+
+fn nearest_embedding_point(
+    sample: &EmbeddingSample,
+    transform: EmbeddingCanvasTransform,
+    target: [f64; 2],
+) -> Option<(f64, EmbeddingPoint)> {
+    sample
+        .points
+        .iter()
+        .filter_map(|point| {
+            let at = transform.point(&point.coordinates)?;
+            let distance = (at[0] - target[0]).powi(2) + (at[1] - target[1]).powi(2);
+            Some((distance, point.clone()))
+        })
+        .min_by(|left, right| {
+            left.0
+                .partial_cmp(&right.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .filter(|(distance, _)| *distance <= 144.0)
+}
+
+#[component]
+fn EmbeddingCanvas() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
+    let hovered = RwSignal::new(None::<EmbeddingPoint>);
+    let drag_start = StoredValue::new(None::<[f64; 2]>);
+    let drag_additive = StoredValue::new(false);
+    let drag_current = RwSignal::new(None::<[f64; 2]>);
+    Effect::new(move |_| {
+        let sample = session.analysis_embedding.get();
+        let selected_points = session.analysis_selected_objects.get();
+        let hovered_point = hovered.get();
+        let current_drag = drag_current.get();
+        let _ = session.layout_tick.get();
+        let (Some(sample), Some(canvas)) = (sample, canvas_ref.get()) else {
+            return;
+        };
+        let canvas: web_sys::HtmlCanvasElement = canvas.clone();
+        let rect = canvas.get_bounding_client_rect();
+        let size = [rect.width().max(1.0), rect.height().max(1.0)];
+        let dpr = window().device_pixel_ratio().max(0.5);
+        canvas.set_width((size[0] * dpr).round() as u32);
+        canvas.set_height((size[1] * dpr).round() as u32);
+        let Some(context) = canvas
+            .get_context("2d")
+            .ok()
+            .flatten()
+            .and_then(|value| value.dyn_into::<web_sys::CanvasRenderingContext2d>().ok())
+        else {
+            return;
+        };
+        let _ = context.scale(dpr, dpr);
+        context.set_fill_style_str("#10131a");
+        context.fill_rect(0.0, 0.0, size[0], size[1]);
+        let Some(transform) = embedding_transform(&sample, size) else {
+            return;
+        };
+        let color_range = sample
+            .points
+            .iter()
+            .filter_map(|point| point.color_value)
+            .fold([f64::INFINITY, f64::NEG_INFINITY], |[low, high], value| {
+                [low.min(value), high.max(value)]
+            });
+        for point in &sample.points {
+            let Some(at) = transform.point(&point.coordinates) else {
+                continue;
+            };
+            if let Some(value) = point.color_value.filter(|_| color_range[0].is_finite()) {
+                let fraction = ((value - color_range[0])
+                    / (color_range[1] - color_range[0]).max(f64::EPSILON))
+                .clamp(0.0, 1.0);
+                context.set_fill_style_str(&format!(
+                    "rgb({:.0}, {:.0}, {:.0})",
+                    255.0 * fraction,
+                    110.0,
+                    255.0 * (1.0 - fraction)
+                ));
+            } else {
+                context.set_fill_style_str("rgba(95, 190, 255, 0.68)");
+            }
+            context.fill_rect(at[0] - 1.5, at[1] - 1.5, 3.0, 3.0);
+        }
+        for (index, selected) in selected_points.iter().enumerate() {
+            if let Some(at) = transform.point(&selected.coordinates) {
+                context.begin_path();
+                let _ = context.arc(at[0], at[1], 7.0, 0.0, std::f64::consts::TAU);
+                context.set_stroke_style_str(if index + 1 == selected_points.len() {
+                    "#ffffff"
+                } else {
+                    "#ffd166"
+                });
+                context.set_line_width(2.5);
+                context.stroke();
+            }
+        }
+        if let Some(hovered_point) = hovered_point {
+            if let Some(at) = transform.point(&hovered_point.coordinates) {
+                context.begin_path();
+                let _ = context.arc(at[0], at[1], 5.0, 0.0, std::f64::consts::TAU);
+                context.set_stroke_style_str("#ffdc73");
+                context.set_line_width(1.5);
+                context.stroke();
+            }
+        }
+        if let (Some(start), Some(current)) = (drag_start.get_value(), current_drag) {
+            context.set_stroke_style_str("#ffdc73");
+            context.set_line_width(1.5);
+            context.stroke_rect(
+                start[0].min(current[0]),
+                start[1].min(current[1]),
+                (current[0] - start[0]).abs(),
+                (current[1] - start[1]).abs(),
+            );
+        }
+    });
+    let select = move |event: web_sys::PointerEvent| {
+        let (Some(sample), Some(canvas)) = (
+            session.analysis_embedding.get_untracked(),
+            canvas_ref.get_untracked(),
+        ) else {
+            return;
+        };
+        let canvas: web_sys::HtmlCanvasElement = canvas.clone();
+        let rect = canvas.get_bounding_client_rect();
+        let Some(transform) = embedding_transform(&sample, [rect.width(), rect.height()]) else {
+            return;
+        };
+        let target = [
+            event.client_x() as f64 - rect.left(),
+            event.client_y() as f64 - rect.top(),
+        ];
+        if let Some((distance, point)) = nearest_embedding_point(&sample, transform, target) {
+            let _ = distance;
+            session.select_analysis_point(point, event.shift_key());
+        }
+    };
+    let pointer_position = move |event: &web_sys::PointerEvent| {
+        let canvas: web_sys::HtmlCanvasElement = canvas_ref.get_untracked()?.clone();
+        let rect = canvas.get_bounding_client_rect();
+        Some([
+            event.client_x() as f64 - rect.left(),
+            event.client_y() as f64 - rect.top(),
+        ])
+    };
+    let hover = move |event: web_sys::PointerEvent| {
+        if drag_start.get_value().is_some() {
+            drag_current.set(pointer_position(&event));
+            return;
+        }
+        let (Some(sample), Some(canvas)) = (
+            session.analysis_embedding.get_untracked(),
+            canvas_ref.get_untracked(),
+        ) else {
+            return;
+        };
+        let canvas: web_sys::HtmlCanvasElement = canvas.clone();
+        let rect = canvas.get_bounding_client_rect();
+        let Some(transform) = embedding_transform(&sample, [rect.width(), rect.height()]) else {
+            return;
+        };
+        hovered.set(
+            nearest_embedding_point(
+                &sample,
+                transform,
+                [
+                    event.client_x() as f64 - rect.left(),
+                    event.client_y() as f64 - rect.top(),
+                ],
+            )
+            .map(|(_, point)| point),
+        );
+    };
+    let pointer_down = move |event: web_sys::PointerEvent| {
+        drag_start.set_value(pointer_position(&event));
+        drag_current.set(pointer_position(&event));
+        drag_additive.set_value(event.shift_key());
+        if let Some(target) = event
+            .current_target()
+            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+        {
+            let _ = target.set_pointer_capture(event.pointer_id());
+        }
+    };
+    let pointer_up = move |event: web_sys::PointerEvent| {
+        let Some(start) = drag_start.get_value() else {
+            return;
+        };
+        let end = pointer_position(&event).unwrap_or(start);
+        drag_start.set_value(None);
+        drag_current.set(None);
+        if (end[0] - start[0]).hypot(end[1] - start[1]) < 5.0 {
+            select(event);
+            return;
+        }
+        let (Some(sample), Some(canvas), Some(collection)) = (
+            session.analysis_embedding.get_untracked(),
+            canvas_ref.get_untracked(),
+            session.selected_collection.get_untracked(),
+        ) else {
+            return;
+        };
+        let canvas: web_sys::HtmlCanvasElement = canvas.clone();
+        let rect = canvas.get_bounding_client_rect();
+        let Some(transform) = embedding_transform(&sample, [rect.width(), rect.height()]) else {
+            return;
+        };
+        let Some(embedding) = collection.embeddings.first() else {
+            return;
+        };
+        let Some([x_column, y_column]) = embedding.coordinate_columns.first_chunk::<2>() else {
+            return;
+        };
+        let first = transform.coordinate(start);
+        let second = transform.coordinate(end);
+        session.set_analysis_embedding_rectangle(
+            x_column.clone(),
+            y_column.clone(),
+            [first[0], second[0]],
+            [first[1], second[1]],
+            drag_additive.get_value(),
+        );
+    };
+    view! {
+        <div class="embedding-canvas-wrap">
+            <canvas class="embedding-canvas" node_ref=canvas_ref on:pointerdown=pointer_down on:pointermove=hover on:pointerup=pointer_up on:pointercancel=move |_| { drag_start.set_value(None); drag_current.set(None); } on:pointerleave=move |_| hovered.set(None)></canvas>
+            <span class="embedding-count">{move || session.analysis_embedding.get().map(|sample| {
+                format!("{} shown of {}", sample.points.len(), sample.total_count)
+            }).unwrap_or_default()}</span>
+            {move || hovered.get().map(|point| view! { <span class="embedding-hover">{format!("{} · {}", point.object.dataset_id.0, point.object.object_id)}</span> })}
+            <span class="embedding-gate-hint">"Drag to gate · Shift keeps other gates"</span>
+        </div>
+    }
+}
+
+#[component]
+fn SourceObjectPane() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let contrast_draft = RwSignal::new([0.0, 100.0]);
+    let contrast = RwSignal::new([0.0, 1.0]);
+    let inverted = RwSignal::new(false);
+    let selected_key = StoredValue::new(None::<ObjectRef>);
+    Effect::new(move |_| {
+        let next = session
+            .analysis_selected_object
+            .get()
+            .map(|point| point.object.clone());
+        if selected_key.get_value() != next {
+            selected_key.set_value(next);
+            contrast_draft.set([0.0, 100.0]);
+            contrast.set([0.0, 1.0]);
+            inverted.set(false);
+        }
+    });
+    view! {
+        <Show when=move || session.analysis_selected_object.get().is_some() fallback=|| view! {
+            <p>"Select a point in the embedding to inspect its source object."</p>
+        }>
+            {move || {
+                let point = session.analysis_selected_object.get()?;
+                let collection = session.selected_collection.get()?;
+                let collection_id = collection.id.0.clone();
+                let collection_created_at_ms = collection.provenance.created_at_ms;
+                let url = collection_object_crop_url(
+                    &session.origin.get(),
+                    &collection_id,
+                    collection_created_at_ms,
+                    &point.object,
+                    &point.source_revision,
+                    1024,
+                    contrast.get(),
+                    inverted.get(),
+                );
+                let dataset = point.object.dataset_id.0.clone();
+                let open_dataset = dataset.clone();
+                let gallery_collection_id = StoredValue::new(collection_id.clone());
+                Some(view! {
+                    <div class="source-object-heading">
+                        <span><strong>{dataset}</strong>{format!(" · object {}", point.object.object_id)}</span>
+                        <button class="plain-button" on:click=move |_| session.open(open_dataset.clone())>"Open dataset"</button>
+                    </div>
+                    <div class="source-crop-controls">
+                        <ContrastRange label="Contrast" window=contrast_draft bound=100.0 commit=Callback::new(move |window: [f64; 2]| {
+                            contrast.set([window[0] / 100.0, window[1] / 100.0]);
+                        })/>
+                        <button class="plain-button" class:active=move || inverted.get()
+                            on:click=move |_| inverted.update(|value| *value = !*value)>
+                            {move || if inverted.get() { "Inverted" } else { "Invert" }}
+                        </button>
+                        <button class="plain-button" on:click=move |_| {
+                            contrast_draft.set([0.0, 100.0]);
+                            contrast.set([0.0, 1.0]);
+                            inverted.set(false);
+                        }>"Auto"</button>
+                    </div>
+                    <div class="source-object-image-wrap">
+                        <img class="source-object-image" src=url alt="Selected source object"/>
+                    </div>
+                    <dl class="source-object-details">
+                        <dt>"Table"</dt><dd>{point.object.table_id.0}</dd>
+                        <dt>"Identity"</dt><dd>{point.object.identity_domain.0}</dd>
+                        <dt>"Centre"</dt><dd>{format!("{:.1}, {:.1}, {:.1}", point.locator.centroid_xyz[0], point.locator.centroid_xyz[1], point.locator.centroid_xyz[2])}</dd>
+                    </dl>
+                    {move || session.analysis_located_object.get().and_then(|located| located.stale.then(|| view! {
+                        <div class="warning">"Source measurements changed after this collection was built. Rebuild this source partition before bulk operations."</div>
+                    }))}
+                    <Show when=move || { session.analysis_selected_objects.get().len() > 1 }>
+                        <div class="analysis-crop-gallery">
+                            <strong>{move || format!("{} selected", session.analysis_selected_objects.get().len())}</strong>
+                            <div>
+                                <For each=move || { session.analysis_selected_objects.get().into_iter().take(24).collect::<Vec<_>>() } key=|point| point.object.clone() children=move |point| {
+                                    let object = point.object.clone();
+                                    let label = format!("{} · {}", object.dataset_id.0, object.object_id);
+                                    let url = collection_object_crop_url(&session.origin.get_untracked(), &gallery_collection_id.get_value(), collection_created_at_ms, &object, &point.source_revision, 256, [0.0, 1.0], false);
+                                    view! {
+                                        <button title=label on:click=move |_| session.select_analysis_point(point.clone(), false)>
+                                            <img src=url alt="Selected object crop"/>
+                                        </button>
+                                    }
+                                }/>
+                            </div>
+                        </div>
+                    </Show>
+                })
+            }}
+        </Show>
     }
 }
 
@@ -10559,6 +11463,14 @@ fn indexed_strings(values: Vec<String>) -> Vec<(usize, String)> {
     values.into_iter().enumerate().collect()
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct CollectionSourceDraft {
+    dataset: String,
+    table: String,
+    identity_domain: String,
+    radius_column: String,
+}
+
 #[component]
 fn JobsPage() -> impl IntoView {
     let session = expect_context::<Session>();
@@ -10570,7 +11482,7 @@ fn JobsPage() -> impl IntoView {
         .unwrap_or_default();
     let selected_dataset = RwSignal::new(initial_dataset.clone());
     if !initial_dataset.is_empty() {
-        session.refresh_annotation_snapshots(initial_dataset);
+        session.refresh_annotation_snapshots(initial_dataset.clone());
     }
     let sam_channel = RwSignal::new(0_u32);
     let sam_timepoint = RwSignal::new(0_u32);
@@ -10608,6 +11520,22 @@ fn JobsPage() -> impl IntoView {
     let registration_channel = RwSignal::new(String::new());
     let registration_channel_revision = RwSignal::new(0_u64);
     let registration_level = RwSignal::new(6_usize);
+    let collection_id = RwSignal::new("cross-dataset-analysis".to_owned());
+    let collection_name = RwSignal::new("Cross-dataset analysis".to_owned());
+    let collection_sources = RwSignal::new(vec![CollectionSourceDraft {
+        dataset: initial_dataset,
+        table: String::new(),
+        identity_domain: String::new(),
+        radius_column: String::new(),
+    }]);
+    let collection_measurements = RwSignal::new(String::new());
+    let collection_embedding_method = RwSignal::new("umap".to_owned());
+    let collection_embedding_features = RwSignal::new(String::new());
+    let collection_embedding_x = RwSignal::new("umap_x".to_owned());
+    let collection_embedding_y = RwSignal::new("umap_y".to_owned());
+    let collection_umap_neighbors = RwSignal::new(15_usize);
+    let collection_umap_min_dist = RwSignal::new(0.1_f32);
+    let collection_umap_pca_dimensions = RwSignal::new(50_usize);
     let new_job_kind = RwSignal::new(String::new());
     view! {
         <div class="jobs-page">
@@ -10636,6 +11564,14 @@ fn JobsPage() -> impl IntoView {
                                 output_name.set("merged_registered.ome.zarr".into());
                             }
                         }
+                        if kind == "collection" {
+                            if output_root.get_untracked().is_empty() {
+                                if let Some(root) = session.job_output_roots.get_untracked().first() {
+                                    output_root.set(root.id.clone());
+                                }
+                            }
+                            output_name.set(format!("{}.rozt-analysis", collection_id.get_untracked()));
+                        }
                     }>
                         <option value="">"Choose task…"</option>
                         <option value="sam" disabled=move || !session.job_definitions.get().iter().any(|definition| definition.id == "sam.whole-image")>"Whole-image SAM"</option>
@@ -10643,6 +11579,7 @@ fn JobsPage() -> impl IntoView {
                         <option value="stardist" disabled=move || !session.job_definitions.get().iter().any(|definition| definition.id == "stardist.segment")>"StarDist"</option>
                         <option value="measure" disabled=move || !session.job_definitions.get().iter().any(|definition| definition.id == "labels.measure")>"Measure label objects"</option>
                         <option value="register" disabled=move || !session.job_definitions.get().iter().any(|definition| definition.id == "dataset.register-merge")>"Register and merge rounds"</option>
+                        <option value="collection" disabled=move || !session.job_definitions.get().iter().any(|definition| definition.id == "analysis.build-collection")>"Build cross-dataset analysis"</option>
                         <option value="train" disabled=move || !session.job_definitions.get().iter().any(|definition| matches!(definition.id.as_str(), "model.train-sam-decoder" | "model.train-sam2-decoder"))>"Train SAM decoder"</option>
                     </select>
                 </label>
@@ -10687,7 +11624,7 @@ fn JobsPage() -> impl IntoView {
                 <div class="job-detail">
                     <Show when=move || !new_job_kind.get().is_empty()>
                         <div class="job-new-detail">
-                    <Show when=move || matches!(new_job_kind.get().as_str(), "sam" | "cellpose" | "stardist" | "measure" | "train" | "register")>
+                    <Show when=move || matches!(new_job_kind.get().as_str(), "sam" | "cellpose" | "stardist" | "measure" | "train" | "register" | "collection")>
                         <fieldset class="job-form-section">
                             <legend>"Input"</legend>
                             <p>"Choose the image this job reads. Registration uses this as the fixed reference round."</p>
@@ -10695,6 +11632,11 @@ fn JobsPage() -> impl IntoView {
                                 <select on:change=move |ev| {
                                     let dataset = event_target_value(&ev);
                                     selected_dataset.set(dataset.clone());
+                                    if new_job_kind.get_untracked() == "collection" {
+                                        collection_sources.update(|sources| {
+                                            if let Some(first) = sources.first_mut() { first.dataset = dataset.clone(); }
+                                        });
+                                    }
                                     if !dataset.is_empty() { session.refresh_annotation_snapshots(dataset.clone()); }
                                     if new_job_kind.get_untracked() == "register" {
                                         let mut datasets = vec![dataset];
@@ -10713,22 +11655,22 @@ fn JobsPage() -> impl IntoView {
                         </fieldset>
                     </Show>
                     <Show when=move || !session.job_output_roots.get().is_empty()
-                        && matches!(new_job_kind.get().as_str(), "sam" | "cellpose" | "stardist" | "measure" | "register")>
+                        && matches!(new_job_kind.get().as_str(), "sam" | "cellpose" | "stardist" | "measure" | "register" | "collection")>
                         <fieldset class="job-form-section">
                             <legend>"Output"</legend>
-                            <p>{move || if new_job_kind.get() == "register" { "A merged image is always written as a new dataset." } else { "Store the result with the input image, or create a separate dataset copy." }}</p>
+                            <p>{move || match new_job_kind.get().as_str() { "register" => "A merged image is always written as a new dataset.", "collection" => "The analysis is published as a separate portable collection.", _ => "Store the result with the input image, or create a separate dataset copy." }}</p>
                         <div class="job-output-target">
                             <label>"Output"
                                 <select on:change=move |ev| output_root.set(event_target_value(&ev))>
-                                    <option value="" disabled=move || new_job_kind.get() == "register">{move || if new_job_kind.get() == "register" { "Select output location…" } else { "Input dataset" }}</option>
+                                    <option value="" disabled=move || matches!(new_job_kind.get().as_str(), "register" | "collection")>{move || if matches!(new_job_kind.get().as_str(), "register" | "collection") { "Select output location…" } else { "Input dataset" }}</option>
                                     <For each=move || session.job_output_roots.get() key=|root| root.id.clone() children=move |root| view! {
                                         <option value=root.id.clone()>{root.display_name}</option>
                                     }/>
                                 </select>
                             </label>
                             <Show when=move || !output_root.get().is_empty()>
-                                <label>"Dataset name"
-                                    <input placeholder="result.ome.zarr" prop:value=move || output_name.get()
+                                <label>{move || if new_job_kind.get() == "collection" { "Collection directory" } else { "Dataset name" }}
+                                    <input placeholder=move || if new_job_kind.get() == "collection" { "analysis.rozt-analysis" } else { "result.ome.zarr" } prop:value=move || output_name.get()
                                         on:input=move |ev| output_name.set(event_target_value(&ev))/>
                                 </label>
                                 <label><input type="checkbox" prop:checked=move || output_replace.get()
@@ -10736,6 +11678,109 @@ fn JobsPage() -> impl IntoView {
                             </Show>
                         </div>
                         </fieldset>
+                    </Show>
+                    <Show when=move || session.job_definitions.get().iter().any(|definition| definition.id == "analysis.build-collection")>
+                        <div class="job-submit-panel selected" class:hidden=move || new_job_kind.get() != "collection"><h2>"Build cross-dataset analysis"</h2>
+                            <p class="job-form-intro">"Materialize compatible object tables from several images into one analysis collection. Compute PCA or UMAP from shared numeric features, or import existing coordinates."</p>
+                            <fieldset class="job-form-section">
+                                <legend>"Collection"</legend>
+                                <div class="job-submit-grid">
+                                    <label>"Stable ID"<input prop:value=move || collection_id.get() on:input=move |ev| collection_id.set(event_target_value(&ev))/></label>
+                                    <label>"Display name"<input prop:value=move || collection_name.get() on:input=move |ev| collection_name.set(event_target_value(&ev))/></label>
+                                </div>
+                            </fieldset>
+                            <fieldset class="job-form-section">
+                                <legend>"Source object tables"</legend>
+                                <p>"Add each dataset and native object table participating in the analysis. Identity domains distinguish equal numeric IDs belonging to different segmentations."</p>
+                                <div class="job-round-list">
+                                    <For each=move || { collection_sources.get().into_iter().enumerate().collect::<Vec<_>>() }
+                                        key=|(index, _): &(usize, CollectionSourceDraft)| *index children=move |(index, source)| {
+                                        view! { <div class="job-round-row collection-source-row">
+                                            <label>"Dataset"<select on:change=move |ev| collection_sources.update(|sources| if let Some(source) = sources.get_mut(index) { source.dataset = event_target_value(&ev); })>
+                                                <option value="">"Select dataset…"</option>
+                                                <For each=move || session.datasets.get() key=|name| name.clone() children={ let chosen=source.dataset.clone(); move |name| { let selected=name==chosen; view!{<option value=name.clone() prop:selected=selected>{name.clone()}</option>} } }/>
+                                            </select></label>
+                                            <label>"Object table"<input placeholder="cells" prop:value=source.table.clone() on:input=move |ev| collection_sources.update(|sources| if let Some(source) = sources.get_mut(index) { source.table = event_target_value(&ev); })/></label>
+                                            <label>"Identity domain"<input placeholder="labels/cells" prop:value=source.identity_domain.clone() on:input=move |ev| collection_sources.update(|sources| if let Some(source) = sources.get_mut(index) { source.identity_domain = event_target_value(&ev); })/></label>
+                                            <label>"Radius column"<input placeholder="optional, e.g. radius" prop:value=source.radius_column.clone() on:input=move |ev| collection_sources.update(|sources| if let Some(source) = sources.get_mut(index) { source.radius_column = event_target_value(&ev); })/></label>
+                                            <button class="plain-button" disabled=move || collection_sources.get().len() == 1 on:click=move |_| collection_sources.update(|sources| { if index < sources.len() { sources.remove(index); } })>"Remove"</button>
+                                        </div> }
+                                    }/>
+                                    <button class="plain-button" on:click=move |_| collection_sources.update(|sources| sources.push(CollectionSourceDraft { dataset: String::new(), table: String::new(), identity_domain: String::new(), radius_column: String::new() }))>"Add source"</button>
+                                </div>
+                            </fieldset>
+                            <fieldset class="job-form-section">
+                                <legend>"Embedding and measurements"</legend>
+                                <p>"Computed embeddings use one shared z-score normalization across every source. UMAP first reduces wide feature sets with PCA, then builds approximate nearest neighbours."</p>
+                                <div class="job-submit-grid">
+                                    <label>"Method"<select on:change=move |ev| {
+                                        let method = event_target_value(&ev);
+                                        collection_embedding_method.set(method.clone());
+                                        match method.as_str() {
+                                            "pca" => { collection_embedding_x.set("pca_1".into()); collection_embedding_y.set("pca_2".into()); }
+                                            "umap" => { collection_embedding_x.set("umap_x".into()); collection_embedding_y.set("umap_y".into()); }
+                                            _ => {}
+                                        }
+                                    }>
+                                        <option value="umap">"Compute UMAP"</option>
+                                        <option value="pca">"Compute PCA"</option>
+                                        <option value="existing">"Use existing columns"</option>
+                                    </select></label>
+                                    <Show when=move || collection_embedding_method.get() != "existing">
+                                        <label class="job-wide-field">"Feature columns"<input placeholder="area, mean_dapi, eccentricity" prop:value=move || collection_embedding_features.get()
+                                            on:input=move |ev| collection_embedding_features.set(event_target_value(&ev))/></label>
+                                    </Show>
+                                    <label>"Embedding X column"<input prop:value=move || collection_embedding_x.get() on:input=move |ev| collection_embedding_x.set(event_target_value(&ev))/></label>
+                                    <label>"Embedding Y column"<input prop:value=move || collection_embedding_y.get() on:input=move |ev| collection_embedding_y.set(event_target_value(&ev))/></label>
+                                    <Show when=move || collection_embedding_method.get() == "umap">
+                                        <label>"Neighbours"<input type="number" min="2" prop:value=move || collection_umap_neighbors.get().to_string()
+                                            on:input=move |ev| if let Ok(value) = event_target_value(&ev).parse() { collection_umap_neighbors.set(value); }/></label>
+                                        <label>"Minimum distance"<input type="number" min="0" step="0.01" prop:value=move || collection_umap_min_dist.get().to_string()
+                                            on:input=move |ev| if let Ok(value) = event_target_value(&ev).parse() { collection_umap_min_dist.set(value); }/></label>
+                                        <label>"PCA preprocessing dimensions"<input type="number" min="2" prop:value=move || collection_umap_pca_dimensions.get().to_string()
+                                            on:input=move |ev| if let Ok(value) = event_target_value(&ev).parse() { collection_umap_pca_dimensions.set(value); }/></label>
+                                    </Show>
+                                    <label class="job-wide-field">"Measurement columns"<input placeholder="area, mean_dapi, eccentricity" prop:value=move || collection_measurements.get() on:input=move |ev| collection_measurements.set(event_target_value(&ev))/></label>
+                                </div>
+                            </fieldset>
+                            <button class="accent-button" disabled=move || session.readonly()
+                                || collection_id.get().trim().is_empty() || collection_name.get().trim().is_empty()
+                                || output_root.get().is_empty() || !output_name.get().ends_with(".rozt-analysis")
+                                || collection_embedding_x.get().trim().is_empty() || collection_embedding_y.get().trim().is_empty()
+                                || (collection_embedding_method.get() != "existing" && collection_embedding_features.get().trim().is_empty())
+                                || collection_sources.get().is_empty() || collection_sources.get().iter().any(|source| source.dataset.is_empty() || source.table.trim().is_empty() || source.identity_domain.trim().is_empty())
+                                on:click=move |_| {
+                                    let drafts = collection_sources.get_untracked();
+                                    let Some(first_dataset) = drafts.first().map(|source| source.dataset.clone()) else { return; };
+                                    let sources = drafts.into_iter().map(|source| CollectionJobSource {
+                                        dataset_id: DatasetId(source.dataset), table_id: newvolim_protocol::ObjectTableId(source.table),
+                                        identity_domain: newvolim_protocol::IdentityDomain(source.identity_domain), identity_column: "label_id".into(),
+                                        x_column: "centroid_x".into(), y_column: "centroid_y".into(), z_column: "centroid_z".into(),
+                                        timepoint_column: None, bounds_columns: None,
+                                        radius_column: (!source.radius_column.trim().is_empty()).then(|| source.radius_column.trim().to_owned()),
+                                        fallback_radius: 4.0,
+                                        locator_space: LocatorCoordinateSpace::Voxel, resolved_revision: None,
+                                    }).collect();
+                                    let measurements = collection_measurements.get_untracked().split(',').map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned).collect();
+                                    let feature_columns = collection_embedding_features.get_untracked().split(',').map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned).collect();
+                                    let computation = match collection_embedding_method.get_untracked().as_str() {
+                                        "pca" => CollectionEmbeddingComputation::Pca { feature_columns },
+                                        "umap" => CollectionEmbeddingComputation::Umap { feature_columns,
+                                            n_neighbors: collection_umap_neighbors.get_untracked(), min_dist: collection_umap_min_dist.get_untracked(),
+                                            spread: 1.0, epochs: None, pca_dimensions: collection_umap_pca_dimensions.get_untracked(), initialization_seed: 42 },
+                                        _ => CollectionEmbeddingComputation::ExistingColumns,
+                                    };
+                                    let imported = matches!(&computation, CollectionEmbeddingComputation::ExistingColumns);
+                                    session.build_collection_job(first_dataset, BuildCollectionJobPayload {
+                                        collection_id: CollectionId(collection_id.get_untracked()), display_name: collection_name.get_untracked(), sources,
+                                        measurement_columns: measurements,
+                                        embedding: CollectionJobEmbedding { id: EmbeddingId(collection_embedding_method.get_untracked()), display_name: collection_embedding_method.get_untracked().to_uppercase(),
+                                            x_column: collection_embedding_x.get_untracked(), y_column: collection_embedding_y.get_untracked(), z_column: None,
+                                            algorithm: imported.then(|| "external".into()), parameters: None, random_seed: None, computation },
+                                        display_recipes: Vec::new(), dataset_display_recipes: Vec::new(),
+                                    }, selected_job_output(output_root, output_name, output_replace));
+                                }>"Build analysis collection"</button>
+                        </div>
                     </Show>
                     <div class="job-submit-panel selected" class:hidden=move || new_job_kind.get() != "models"><h2>"Models"</h2>
                         <p class="job-form-intro">"Model versions are immutable. An alias gives an interactive tool or future job a stable name that can be moved to a newer revision. Archive hides a custom revision without deleting its files; built-in pretrained models cannot be archived."</p>
@@ -11174,6 +12219,7 @@ fn JobsPage() -> impl IntoView {
                                 <h3>"View results"</h3>
                                 <div class="row">{viewer_links.into_iter().map(|link| {
                                     if let Some(url)=link.shared_view_url { view!{<a class="accent-button" href=url>{link.label}</a>}.into_any() }
+                                    else if let Some(collection)=link.collection_id { view!{<button class="accent-button" on:click=move |_|session.open_collection(collection.clone())>{link.label}</button>}.into_any() }
                                     else { let dataset=link.dataset_id; view!{<button class="accent-button" on:click=move |_|session.open(dataset.clone())>{link.label}</button>}.into_any() }
                                 }).collect_view()}</div>
                             </section>
@@ -15900,8 +16946,8 @@ fn draw_cube(
         for axis in 0..3 {
             let j = i ^ (1 << axis);
             if i < j {
-                context.move_to(corners[i].1 .0 as f64, corners[i].1 .1 as f64);
-                context.line_to(corners[j].1 .0 as f64, corners[j].1 .1 as f64);
+                context.move_to(corners[i].1.0 as f64, corners[i].1.1 as f64);
+                context.line_to(corners[j].1.0 as f64, corners[j].1.1 as f64);
             }
         }
     }

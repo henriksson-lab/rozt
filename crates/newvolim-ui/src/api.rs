@@ -11,32 +11,36 @@ pub use newvolim_protocol::{
     decode_sam_preview_binary, encode_sam_mask_patch, AnalysisView, AnnotationClassDefinition,
     AnnotationClassSchema, AnnotationDataSplit, AnnotationSnapshotCreate,
     AnnotationSnapshotSelection, AnnotationSnapshotSummary, AuthSession, Axis3, Bookmark,
-    BookmarkCreate, BookmarkSummary, BookmarkUpdate, CellposeJobPayload, JobDefinitionSummary,
-    JobDetail, JobEventPage, JobLabelPreviewSummary, JobLifecycleState, JobLogSlice,
-    JobNotification, JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget,
+    BookmarkCreate, BookmarkSummary, BookmarkUpdate, BoundsColumnNames, BuildCollectionJobPayload,
+    CellposeJobPayload, CollectionColumnRole, CollectionColumnType, CollectionEmbeddingComputation,
+    CollectionEmbeddingQuery, CollectionHistogram, CollectionHistogramRequest, CollectionId,
+    CollectionJobEmbedding, CollectionJobSource, CollectionManifest, CollectionRangePredicate,
+    CollectionSummary, DatasetId, EmbeddingId, EmbeddingPoint, EmbeddingSample,
+    JobDefinitionSummary, JobDetail, JobEventPage, JobLabelPreviewSummary, JobLifecycleState,
+    JobLogSlice, JobNotification, JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget,
     JobPhaseProgress, JobRunProgress, JobSubmission, JobSummary, JobTileState, JobViewerLink,
     LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintResponse, LabelPaintTarget,
-    LoginRequest, MeasureLabelsJobPayload, ModelAliasRequest, ModelArchiveRequest,
-    ModelTrainingScope, MovieCamera, MovieChannelState, MovieEasing, MovieLabelState,
-    MovieLayerKind, MovieLayerState, MovieOutputFormat, MovieOverlayState, MovieProject,
-    MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate, MovieProjection,
-    MovieRenderJobPayload, MovieRenderQuality, MovieRenderSettings, MovieSceneKeyframe,
-    MovieSelectedLabel3dMode, MovieTrack, ObjectOverlayRequest, OrthogonalPlane, PerPlane,
-    PlaneFrame, QuaternionKeyframe, RegisterMergeJobPayload, ReviewMutation, ReviewOperation,
-    SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamBoxPrompt, SamMaskCandidate,
-    SamMaskMode, SamMaskPatch, SamMaskPatchHeader, SamMaskSessionCreate, SamMaskSessionRef,
-    SamMaskSessionState, SamMaskShape, SamMaskStroke, SamMaskTileDescriptor, SamMaskTilePlanes,
-    SamPointPrompt, SamPreviewRequest, SamPreviewResponse, SamPromptSet,
-    SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationDirection,
-    SamPropagationRequest, SamPropagationState, SamPropagationStatus, SamRleMask,
-    SamWholeImageJobPayload, SamWorkArea, SamWorkAreaChannel, SamWorkAreaCreate,
+    LocatedObject, LocatorCoordinateSpace, LoginRequest, MeasureLabelsJobPayload,
+    ModelAliasRequest, ModelArchiveRequest, ModelTrainingScope, MovieCamera, MovieChannelState,
+    MovieEasing, MovieLabelState, MovieLayerKind, MovieLayerState, MovieOutputFormat,
+    MovieOverlayState, MovieProject, MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate,
+    MovieProjection, MovieRenderJobPayload, MovieRenderQuality, MovieRenderSettings,
+    MovieSceneKeyframe, MovieSelectedLabel3dMode, MovieTrack, ObjectLocator, ObjectOverlayRequest,
+    ObjectRef, ObservationLookupRequest, OrthogonalPlane, PerPlane, PlaneFrame, QuaternionKeyframe,
+    RegisterMergeJobPayload, ReviewMutation, ReviewOperation, SamAcceptMode, SamAcceptRequest,
+    SamAcceptResponse, SamBoxPrompt, SamMaskCandidate, SamMaskMode, SamMaskPatch,
+    SamMaskPatchHeader, SamMaskSessionCreate, SamMaskSessionRef, SamMaskSessionState, SamMaskShape,
+    SamMaskStroke, SamMaskTileDescriptor, SamMaskTilePlanes, SamPointPrompt, SamPreviewRequest,
+    SamPreviewResponse, SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection,
+    SamPropagationDirection, SamPropagationRequest, SamPropagationState, SamPropagationStatus,
+    SamRleMask, SamWholeImageJobPayload, SamWorkArea, SamWorkAreaChannel, SamWorkAreaCreate,
     SamWorkAreaImageRecipe, SamWorkAreaUpdate, SavedChannelWindow, SavedGateClause,
     SavedGateDefinition, SavedGatePlot, SavedPanePreset, ScalarKeyframe, SceneSnapshot,
     SegmentationModelRevision, SegmentationPromptCapability, SelectedLabel3dRequest,
     ShareCurrentView, ShareLink, SharedView, SharedViewSummary, StardistJobPayload,
     TrackingEditRequest, TrackingEditResponse, TrainSamDecoderJobPayload, U32Keyframe,
-    Vec3Keyframe, ViewerSnapshot, WorkspaceView, MOVIE_SCHEMA_VERSION, SAM_MASK_PATCH_CONTENT_TYPE,
-    SAM_MASK_TILE_SIDE, VIEWER_SNAPSHOT_VERSION,
+    Vec3Keyframe, ViewerSnapshot, WorkspaceView, COLLECTION_MANIFEST_VERSION, MOVIE_SCHEMA_VERSION,
+    SAM_MASK_PATCH_CONTENT_TYPE, SAM_MASK_TILE_SIDE, VIEWER_SNAPSHOT_VERSION,
 };
 use newvolim_protocol::{LabelTileQuery, ObjectsQuery};
 use newvolim_scene::qupath::Annotation;
@@ -44,6 +48,76 @@ use serde::{Deserialize, Serialize};
 
 pub fn jobs_url(origin: &str) -> String {
     format!("{origin}/v1/jobs")
+}
+
+pub fn collections_url(origin: &str) -> String {
+    format!("{origin}/v1/collections")
+}
+
+pub fn collection_url(origin: &str, id: &str) -> String {
+    format!("{}/{}", collections_url(origin), encode_path(id))
+}
+
+pub fn collection_embedding_url(origin: &str, id: &str, embedding_id: &str, limit: u32) -> String {
+    format!(
+        "{}/{}/embeddings/{}?limit={limit}",
+        collections_url(origin),
+        encode_path(id),
+        encode_path(embedding_id)
+    )
+}
+
+pub fn collection_embedding_query_url(origin: &str, id: &str) -> String {
+    format!(
+        "{}/{}/query/embedding",
+        collections_url(origin),
+        encode_path(id)
+    )
+}
+
+pub fn collection_histogram_query_url(origin: &str, id: &str) -> String {
+    format!(
+        "{}/{}/query/histogram",
+        collections_url(origin),
+        encode_path(id)
+    )
+}
+
+pub fn collection_object_lookup_url(origin: &str, id: &str) -> String {
+    format!(
+        "{}/{}/query/objects",
+        collections_url(origin),
+        encode_path(id)
+    )
+}
+
+pub fn collection_object_crop_url(
+    origin: &str,
+    collection_id: &str,
+    collection_created_at_ms: u64,
+    object: &ObjectRef,
+    source_revision: &str,
+    side: u32,
+    contrast: [f64; 2],
+    inverted: bool,
+) -> String {
+    let mut url = format!(
+        "{}/{}/object-crop?collectionCreatedAtMs={collection_created_at_ms}&datasetId={}&tableId={}&identityDomain={}&objectId={}&side={side}&contrastLow={}&contrastHigh={}&invert={inverted}",
+        collections_url(origin),
+        encode_path(collection_id),
+        encode_path(&object.dataset_id.0),
+        encode_path(&object.table_id.0),
+        encode_path(&object.identity_domain.0),
+        object.object_id,
+        contrast[0],
+        contrast[1],
+    );
+    if let Some(timepoint) = object.timepoint {
+        url.push_str(&format!("&timepoint={timepoint}"));
+    }
+    url.push_str("&sourceRevision=");
+    url.push_str(&encode_path(source_revision));
+    url
 }
 
 pub fn label_paint_url(origin: &str, dataset: &str, label: &str) -> String {

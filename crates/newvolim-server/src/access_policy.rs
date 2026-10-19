@@ -87,6 +87,44 @@ pub const OPERATIONS: &[Operation] = &[
     // Dataset discovery.
     op("GET", "/v1/datasets", "datasets.list", Read),
     op("POST", "/v1/datasets/rescan", "datasets.rescan", Write),
+    op("GET", "/v1/collections", "collections.list", Read),
+    op(
+        "POST",
+        "/v1/collections/rescan",
+        "collections.rescan",
+        Write,
+    ),
+    op("GET", "/v1/collections/{id}", "collections.get", Read),
+    op(
+        "GET",
+        "/v1/collections/{id}/embeddings/{embedding_id}",
+        "collections.embedding",
+        Read,
+    ),
+    op(
+        "POST",
+        "/v1/collections/{id}/query/embedding",
+        "collections.query_embedding",
+        Read,
+    ),
+    op(
+        "POST",
+        "/v1/collections/{id}/query/histogram",
+        "collections.query_histogram",
+        Read,
+    ),
+    op(
+        "POST",
+        "/v1/collections/{id}/query/objects",
+        "collections.lookup_objects",
+        Read,
+    ),
+    op(
+        "GET",
+        "/v1/collections/{id}/object-crop",
+        "collections.object_crop",
+        Read,
+    ),
     op("GET", "/v1/plates", "plates.list", Read),
     op("GET", "/v1/plates/{id}", "plates.detail", Read),
     op(

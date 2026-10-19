@@ -10,8 +10,8 @@ use std::{
     net::SocketAddr,
     path::{Component, Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc, Mutex, OnceLock, RwLock,
+        atomic::{AtomicU64, Ordering},
     },
     time::Instant,
 };
@@ -21,6 +21,7 @@ mod annotation_snapshot_store;
 mod annotation_store;
 mod auth_store;
 mod batch_backend;
+mod collection_store;
 mod feature_store;
 mod inspect_job;
 mod job_review;
@@ -39,6 +40,7 @@ use annotation_store::{
 };
 use auth_store::{AuthStore, Identity};
 use batch_backend::SlurmBackendConfig;
+use collection_store::{CollectionCatalog, CollectionQueryEngine};
 use feature_store::FeatureStore;
 use job_store::{JobOutputRoot, JobStore, ModelJobConfig};
 use model_catalog::{BaseModelRuntime, ModelCatalog};
@@ -48,59 +50,59 @@ use sam_worker::{SamImage, SamWorker};
 use view_store::ViewStore;
 
 use axum::{
+    Json, Router,
     body::Body,
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
         DefaultBodyLimit, Extension, MatchedPath, Path as AxumPath, Query, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post, put},
-    Json, Router,
 };
-use base64::{engine::general_purpose::STANDARD, Engine};
-use blockflow::sam::{apply_binary_mask_strokes, MaskRasterShape, Sam2Variant};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use blockflow::sam::{MaskRasterShape, Sam2Variant, apply_binary_mask_strokes};
 use bytes::Bytes;
 use clap::{Parser, Subcommand, ValueEnum};
-use newvolim_io::{read_array_info, read_dataset_metadata, LocalSourcePolicy};
+use newvolim_io::{LocalSourcePolicy, read_array_info, read_dataset_metadata};
 #[cfg(test)]
 use newvolim_portable::routes::scene_route_frame;
 use newvolim_portable::{
     render_budget::is_unrenderable,
     routes::{
-        composite_scene_overlays, demand_scene_plan, demand_scene_plan_only, empty_scene_frame,
+        ChannelStateInput, NativePortableDrawRequest, RouteRenderer, composite_scene_overlays,
+        demand_scene_plan, demand_scene_plan_only, empty_scene_frame,
         full_level_scene_inputs_fitting, layer_chunk_words,
         portable_orthogonal_slice_pngs_for_view, portable_plane_crop_rgba,
         portable_plane_line_profile, portable_plane_tile_png, portable_xy_crop_rgba,
         portable_xy_tile_png, rgba_over_black_rgb, scene_route_frame_for_display,
-        ChannelStateInput, NativePortableDrawRequest, RouteRenderer,
     },
     session::{DatasetPixels, LayerChannelSummary, LocalSession},
 };
 use newvolim_protocol::{
-    decode_sam_mask_patch, encode_sam_preview_binary, AccessClass, AnnotationSnapshot,
-    AnnotationSnapshotCreate, AnnotationSnapshotSummary, AuthSession, JobDetail, JobEventPage,
-    JobLabelPreviewSummary, JobLogSlice, JobNotification, JobNotificationReason,
-    JobOutputRootSummary, JobOutputTarget, JobRunProgress, JobSubmission, JobSummary,
-    LabelTileQuery, LoginRequest, ModelAliasRequest, ModelArchiveRequest, ModelTrainingScope,
-    MovieProject, MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate,
-    MovieRenderJobPayload, ObjectOverlayRequest, ObjectsQuery, OperationPolicy, OrthogonalPlane,
-    SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamMaskCandidate, SamMaskMode,
-    SamMaskSessionCreate, SamMaskSessionState, SamMaskShape, SamMaskStroke, SamPreviewRequest,
-    SamPreviewResponse, SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection,
-    SamPropagationRequest, SamPropagationStatus, SamRleMask, SamWorkArea, SamWorkAreaCreate,
-    SamWorkAreaImageRecipe, SamWorkAreaPublishedResult, SamWorkAreaUpdate,
-    SegmentationDimensionality, SegmentationModelRevision, SegmentationPromptCapability,
-    SegmentationTaskKind, SelectedLabel3dRequest, TrainSamDecoderJobPayload,
-    MAX_SAM_MASK_PATCH_BYTES, SAM_MASK_PATCH_CONTENT_TYPE, SAM_PREVIEW_BINARY_CONTENT_TYPE,
+    AccessClass, AnnotationSnapshot, AnnotationSnapshotCreate, AnnotationSnapshotSummary,
+    AuthSession, JobDetail, JobEventPage, JobLabelPreviewSummary, JobLogSlice, JobNotification,
+    JobNotificationReason, JobOutputRootSummary, JobOutputTarget, JobRunProgress, JobSubmission,
+    JobSummary, LabelTileQuery, LoginRequest, MAX_SAM_MASK_PATCH_BYTES, ModelAliasRequest,
+    ModelArchiveRequest, ModelTrainingScope, MovieProject, MovieProjectCreate, MovieProjectSummary,
+    MovieProjectUpdate, MovieRenderJobPayload, ObjectOverlayRequest, ObjectsQuery, OperationPolicy,
+    OrthogonalPlane, SAM_MASK_PATCH_CONTENT_TYPE, SAM_PREVIEW_BINARY_CONTENT_TYPE, SamAcceptMode,
+    SamAcceptRequest, SamAcceptResponse, SamMaskCandidate, SamMaskMode, SamMaskSessionCreate,
+    SamMaskSessionState, SamMaskShape, SamMaskStroke, SamPreviewRequest, SamPreviewResponse,
+    SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationRequest,
+    SamPropagationStatus, SamRleMask, SamWorkArea, SamWorkAreaCreate, SamWorkAreaImageRecipe,
+    SamWorkAreaPublishedResult, SamWorkAreaUpdate, SegmentationDimensionality,
+    SegmentationModelRevision, SegmentationPromptCapability, SegmentationTaskKind,
+    SelectedLabel3dRequest, TrainSamDecoderJobPayload, decode_sam_mask_patch,
+    encode_sam_preview_binary,
 };
 use newvolim_render::{ColorEncoding, ColorFormat, DepthAttachment, PhysicalExtent, RenderTarget};
 use newvolim_residency::points::MarkerSet;
 use newvolim_scene::{qupath::Annotation as QuPathAnnotation, qupath_geojson};
 use palace_frame::{
-    render_local_zarr_orthogonal_at_png, render_local_zarr_with_camera_attachments, CameraControls,
-    FrameSize,
+    CameraControls, FrameSize, render_local_zarr_orthogonal_at_png,
+    render_local_zarr_with_camera_attachments,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -141,6 +143,12 @@ struct Args {
     /// contained by an `--allow-root`. Repeat to scan multiple directory trees.
     #[arg(long, value_name = "DIR")]
     dataset_dir: Vec<PathBuf>,
+
+    /// Recursively discover `*.rozt-analysis/collection.json` artifacts below this directory.
+    /// Repeat for multiple shared or project-specific analysis roots. When omitted, dataset and
+    /// job-output roots are scanned for collections as well.
+    #[arg(long, value_name = "DIR")]
+    analysis_root: Vec<PathBuf>,
 
     /// Explicit browser origins allowed to read configured chunk datasets. Omit for same-origin
     /// use; wildcard CORS is never enabled by this service.
@@ -577,6 +585,8 @@ struct RegistryConfig {
     directories: Vec<PathBuf>,
     output_roots: Vec<JobOutputRoot>,
     listing_roots: Vec<PathBuf>,
+    analysis_roots: Vec<PathBuf>,
+    collections: CollectionCatalog,
     policy: LocalSourcePolicy,
     /// Plate roots are indexed by the explicit dataset rescan. Listing plates is then a
     /// metadata-only operation; individual wells are expanded only when a plate is opened.
@@ -1172,6 +1182,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(render_dispatcher(queue_receiver));
     let policy = LocalSourcePolicy::new(args.allow_root)?;
     let output_roots = parse_job_output_roots(&args.job_output_root, &policy)?;
+    let state_root = args.state_dir.clone().or_else(default_state_dir);
+    let collection_catalog = CollectionCatalog::open(state_root.as_deref())?;
     let dataset_directories = args.dataset_dir.clone();
     let mut listing_roots = dataset_directories
         .iter()
@@ -1182,11 +1194,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             listing_roots.push(output.path.clone());
         }
     }
+    let analysis_roots = if args.analysis_root.is_empty() {
+        output_roots.iter().map(|root| root.path.clone()).collect()
+    } else {
+        args.analysis_root
+            .iter()
+            .map(|root| policy.authorize(root))
+            .collect::<Result<Vec<_>, _>>()?
+    };
     let registry_config = RegistryConfig {
         explicit: args.dataset.clone(),
         directories: dataset_directories.clone(),
         output_roots: output_roots.clone(),
         listing_roots: listing_roots.clone(),
+        analysis_roots,
+        collections: collection_catalog,
         policy: policy.clone(),
         plates: Arc::new(RwLock::new(PlateCatalog::default())),
     };
@@ -1206,7 +1228,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &listing_roots,
     );
     let maximum_memory = args.job_max_memory_per_node;
-    let state_root = args.state_dir.clone().or_else(default_state_dir);
     let mut checkpoint_digests = CheckpointDigestCache::open(state_root.as_deref());
     let sam_checkpoint = args.sam_checkpoint.clone();
     let mut models = Vec::new();
@@ -1489,6 +1510,29 @@ fn app_router(
         .route("/v1/frames", get(frame_socket))
         .route("/v1/datasets", get(list_datasets))
         .route("/v1/datasets/rescan", post(rescan_datasets))
+        .route("/v1/collections", get(list_collections))
+        .route("/v1/collections/rescan", post(rescan_collections))
+        .route("/v1/collections/{id}", get(get_collection))
+        .route(
+            "/v1/collections/{id}/embeddings/{embedding_id}",
+            get(get_collection_embedding),
+        )
+        .route(
+            "/v1/collections/{id}/query/embedding",
+            post(query_collection_embedding),
+        )
+        .route(
+            "/v1/collections/{id}/query/histogram",
+            post(query_collection_histogram),
+        )
+        .route(
+            "/v1/collections/{id}/query/objects",
+            post(lookup_collection_objects),
+        )
+        .route(
+            "/v1/collections/{id}/object-crop",
+            get(get_collection_object_crop),
+        )
         .route("/v1/plates", get(list_plates))
         .route("/v1/plates/{id}", get(get_plate))
         .route("/v1/job-definitions", get(job_definitions))
@@ -3637,6 +3681,15 @@ fn zarr_metadata_revision(root: &Path) -> Result<String, String> {
     Ok(format!("zarr-metadata-sha256:{:x}", digest.finalize()))
 }
 
+fn object_table_revision(root: &Path, table_id: &str) -> Result<String, String> {
+    let metadata = std::fs::read(root.join("tables").join(table_id).join("zarr.json"))
+        .map_err(|error| format!("read object table metadata: {error}"))?;
+    let mut digest = Sha256::new();
+    digest.update(b"rozt-object-table-revision/v1\0");
+    digest.update(&metadata);
+    Ok(format!("{:x}", digest.finalize()))
+}
+
 /// `POST /v1/auth/guest`: sign in as the passwordless guest, when the server enables it.
 async fn auth_guest_login(
     State(state): State<AppState>,
@@ -3875,8 +3928,179 @@ async fn submit_job(
             )
         })?;
     }
+    if request.definition_id == job_store::BUILD_COLLECTION_DEFINITION {
+        if !matches!(request.output, JobOutputTarget::SeparateDataset { .. }) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "cross-dataset analysis requires a separate .rozt-analysis output".into(),
+            ));
+        }
+        let mut payload: newvolim_protocol::BuildCollectionJobPayload =
+            serde_json::from_value(request.payload).map_err(|error| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid collection payload: {error}"),
+                )
+            })?;
+        if payload
+            .sources
+            .first()
+            .map(|source| source.dataset_id.0.as_str())
+            != Some(request.input_dataset.as_str())
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "the first collection source must be the selected input dataset".into(),
+            ));
+        }
+        for source in &mut payload.sources {
+            let feature_root = state.resolve_features(&source.dataset_id.0)?;
+            let table_root = feature_root.join("tables").join(&source.table_id.0);
+            let reader = ngff_object_table::TableReader::open(&table_root).map_err(|error| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "cannot open object table {}/{}: {error}",
+                        source.dataset_id.0, source.table_id.0
+                    ),
+                )
+            })?;
+            let mut required = vec![
+                source.identity_column.as_str(),
+                source.x_column.as_str(),
+                source.y_column.as_str(),
+                source.z_column.as_str(),
+            ];
+            match &payload.embedding.computation {
+                newvolim_protocol::CollectionEmbeddingComputation::ExistingColumns => {
+                    required.push(payload.embedding.x_column.as_str());
+                    required.push(payload.embedding.y_column.as_str());
+                    required.extend(payload.embedding.z_column.as_deref());
+                }
+                computation => {
+                    required.extend(computation.feature_columns().iter().map(String::as_str))
+                }
+            }
+            required.extend(source.timepoint_column.as_deref());
+            required.extend(source.radius_column.as_deref());
+            required.extend(payload.measurement_columns.iter().map(String::as_str));
+            required.extend(source.bounds_columns.iter().flat_map(|bounds| {
+                [
+                    bounds.min_x.as_str(),
+                    bounds.min_y.as_str(),
+                    bounds.min_z.as_str(),
+                    bounds.max_x.as_str(),
+                    bounds.max_y.as_str(),
+                    bounds.max_z.as_str(),
+                ]
+            }));
+            for column in required {
+                if !reader
+                    .spec()
+                    .columns
+                    .iter()
+                    .any(|candidate| candidate.name == column)
+                {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "object table {}/{} has no column {column:?}",
+                            source.dataset_id.0, source.table_id.0
+                        ),
+                    ));
+                }
+            }
+            if reader.spec().identity != source.identity_column {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "object table {}/{} identifies rows by {:?}, not {:?}",
+                        source.dataset_id.0,
+                        source.table_id.0,
+                        reader.spec().identity,
+                        source.identity_column
+                    ),
+                ));
+            }
+            source.resolved_revision = Some(
+                object_table_revision(&feature_root, &source.table_id.0)
+                    .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
+            );
+        }
+        // Capture one named recipe per source while the registry and image metadata are available.
+        // This keeps channel meaning stable when a selected point switches between datasets with
+        // different channel orders. Explicit recipes supplied by an API client take precedence.
+        if payload.display_recipes.is_empty() && payload.dataset_display_recipes.is_empty() {
+            let source_datasets = payload
+                .sources
+                .iter()
+                .map(|source| source.dataset_id.clone())
+                .collect::<std::collections::BTreeSet<_>>();
+            for (index, dataset_id) in source_datasets.into_iter().enumerate() {
+                let image_root = state.resolve_dataset(&dataset_id.0)?;
+                let session = state
+                    .sessions
+                    .session_for(&dataset_id.0, &image_root)
+                    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+                let channels = session
+                    .layer_channels()
+                    .into_iter()
+                    .next()
+                    .map(|layer| {
+                        layer
+                            .channels
+                            .into_iter()
+                            .map(|channel| newvolim_protocol::ChannelDisplayRecipe {
+                                channel_id: Some(channel.source_index.to_string()),
+                                channel_name: channel.label,
+                                fallback_names: Vec::new(),
+                                color: channel.color_srgb,
+                                inverted: channel.inverted,
+                                visible: channel.enabled,
+                                window: Some([channel.window_start, channel.window_end]),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let recipe_id = newvolim_protocol::DisplayRecipeId(format!("source-{index}"));
+                payload
+                    .display_recipes
+                    .push(newvolim_protocol::ImageDisplayRecipe {
+                        id: recipe_id.clone(),
+                        display_name: format!("{} collection view", dataset_id.0),
+                        channels,
+                        crop: newvolim_protocol::CropPolicy::default(),
+                    });
+                payload
+                    .dataset_display_recipes
+                    .push(newvolim_protocol::DatasetDisplayRecipe {
+                        dataset_id,
+                        recipe_id,
+                    });
+            }
+        }
+        request.payload = serde_json::to_value(payload).map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("serialize resolved collection payload: {error}"),
+            )
+        })?;
+    }
     let root = state.resolve_dataset(&request.input_dataset)?;
-    let additional_roots = if request.definition_id == "dataset.register-merge" {
+    let additional_roots = if request.definition_id == job_store::BUILD_COLLECTION_DEFINITION {
+        let payload: newvolim_protocol::BuildCollectionJobPayload =
+            serde_json::from_value(request.payload.clone()).map_err(|error| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid collection payload: {error}"),
+                )
+            })?;
+        payload
+            .sources
+            .iter()
+            .map(|source| state.resolve_features(&source.dataset_id.0))
+            .collect::<Result<Vec<_>, _>>()?
+    } else if request.definition_id == "dataset.register-merge" {
         if !matches!(request.output, JobOutputTarget::SeparateDataset { .. }) {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -3928,7 +4152,7 @@ async fn submit_job(
                             "dataset {name:?} has no channel named {:?}",
                             payload.registration_channel
                         ),
-                    ))
+                    ));
                 }
                 _ => {
                     return Err((
@@ -3937,14 +4161,18 @@ async fn submit_job(
                             "dataset {name:?} has more than one channel named {:?}",
                             payload.registration_channel
                         ),
-                    ))
+                    ));
                 }
             }
         }
         if indices.windows(2).any(|pair| pair[0] != pair[1]) {
-            return Err((StatusCode::BAD_REQUEST, format!(
-                "channel {:?} exists in every dataset but has different source positions; this registration engine currently requires a consistent channel order",
-                payload.registration_channel)));
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "channel {:?} exists in every dataset but has different source positions; this registration engine currently requires a consistent channel order",
+                    payload.registration_channel
+                ),
+            ));
         }
         payload.resolved_channel_indices = Some(indices);
         request.payload = serde_json::to_value(payload).map_err(|error| {
@@ -6383,6 +6611,10 @@ async fn rescan_datasets(State(state): State<AppState>) -> Result<Json<DatasetLi
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
         let overlays = register_overlays(&mut datasets, &config.listing_roots, &config.policy);
         let plate_catalog = discover_plate_catalog(&config.listing_roots);
+        config
+            .collections
+            .replace_from_roots(&config.analysis_roots)
+            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
         let entries = with_overlay_entries(
             dataset_list_entries(&datasets, &config.listing_roots),
             &datasets,
@@ -6431,6 +6663,498 @@ async fn rescan_datasets(State(state): State<AppState>) -> Result<Json<DatasetLi
             "dataset rescan task failed".into(),
         )
     })?
+}
+
+async fn list_collections(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<newvolim_protocol::CollectionSummary>>, ApiError> {
+    state
+        .registry_config
+        .collections
+        .summaries()
+        .map(Json)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
+}
+
+async fn get_collection(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<newvolim_protocol::CollectionManifest>, ApiError> {
+    state
+        .registry_config
+        .collections
+        .manifest(&newvolim_protocol::CollectionId(id))
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?
+        .map(Json)
+        .ok_or((StatusCode::NOT_FOUND, "collection not found".into()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EmbeddingLimitQuery {
+    #[serde(default = "default_collection_sample_limit")]
+    limit: u32,
+}
+
+const fn default_collection_sample_limit() -> u32 {
+    50_000
+}
+
+async fn get_collection_embedding(
+    State(state): State<AppState>,
+    AxumPath((id, embedding_id)): AxumPath<(String, String)>,
+    Query(query): Query<EmbeddingLimitQuery>,
+) -> Result<Json<newvolim_protocol::EmbeddingSample>, ApiError> {
+    let catalog = state.registry_config.collections.clone();
+    tokio::task::spawn_blocking(move || {
+        catalog.embedding_sample(
+            &newvolim_protocol::CollectionId(id),
+            &newvolim_protocol::EmbeddingId(embedding_id),
+            query.limit,
+        )
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "embedding query task failed".into(),
+        )
+    })?
+    .map_err(|message| (StatusCode::BAD_REQUEST, message))?
+    .map(Json)
+    .ok_or((StatusCode::NOT_FOUND, "collection not found".into()))
+}
+
+async fn query_collection_embedding(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(request): Json<newvolim_protocol::CollectionEmbeddingQuery>,
+) -> Result<Json<newvolim_protocol::EmbeddingSample>, ApiError> {
+    let catalog = state.registry_config.collections.clone();
+    tokio::task::spawn_blocking(move || {
+        catalog.embedding(&newvolim_protocol::CollectionId(id), &request)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "collection query task failed".into(),
+        )
+    })?
+    .map_err(|message| (StatusCode::BAD_REQUEST, message))?
+    .map(Json)
+    .ok_or((StatusCode::NOT_FOUND, "collection not found".into()))
+}
+
+async fn query_collection_histogram(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(request): Json<newvolim_protocol::CollectionHistogramRequest>,
+) -> Result<Json<newvolim_protocol::CollectionHistogram>, ApiError> {
+    let catalog = state.registry_config.collections.clone();
+    tokio::task::spawn_blocking(move || {
+        catalog.histogram(&newvolim_protocol::CollectionId(id), &request)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "histogram query task failed".into(),
+        )
+    })?
+    .map_err(|message| (StatusCode::BAD_REQUEST, message))?
+    .map(Json)
+    .ok_or((StatusCode::NOT_FOUND, "collection not found".into()))
+}
+
+async fn lookup_collection_objects(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(request): Json<newvolim_protocol::ObservationLookupRequest>,
+) -> Result<Json<Vec<newvolim_protocol::LocatedObject>>, ApiError> {
+    if request.objects.len() > 1_000 {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "at most 1000 objects may be resolved at once".into(),
+        ));
+    }
+    let catalog = state.registry_config.collections.clone();
+    let roots = request
+        .objects
+        .iter()
+        .map(|object| {
+            state
+                .resolve_features(&object.dataset_id.0)
+                .map(|root| (object.clone(), root))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    tokio::task::spawn_blocking(move || {
+        let id = newvolim_protocol::CollectionId(id);
+        roots
+            .into_iter()
+            .map(|(object, root)| {
+                let mut located = catalog
+                    .lookup(&id, &object)?
+                    .ok_or_else(|| format!("object {} was not found", object.object_id))?;
+                located.stale = object_table_revision(&root, &object.table_id.0)
+                    .map(|revision| revision != located.source_revision)
+                    .unwrap_or(true);
+                Ok(located)
+            })
+            .collect::<Result<Vec<_>, String>>()
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "object lookup task failed".into(),
+        )
+    })?
+    .map(Json)
+    .map_err(|message| (StatusCode::BAD_REQUEST, message))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CollectionObjectCropQuery {
+    collection_created_at_ms: u64,
+    dataset_id: String,
+    table_id: String,
+    identity_domain: String,
+    object_id: u64,
+    source_revision: String,
+    #[serde(default)]
+    timepoint: Option<u32>,
+    #[serde(default = "default_collection_crop_side")]
+    side: u32,
+    #[serde(default)]
+    contrast_low: f64,
+    #[serde(default = "default_collection_contrast_high")]
+    contrast_high: f64,
+    #[serde(default)]
+    invert: bool,
+}
+
+const fn default_collection_crop_side() -> u32 {
+    768
+}
+
+const fn default_collection_contrast_high() -> f64 {
+    1.0
+}
+
+async fn get_collection_object_crop(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<CollectionObjectCropQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let collection_id = newvolim_protocol::CollectionId(id);
+    let object = newvolim_protocol::ObjectRef {
+        dataset_id: newvolim_protocol::DatasetId(query.dataset_id),
+        table_id: newvolim_protocol::ObjectTableId(query.table_id),
+        identity_domain: newvolim_protocol::IdentityDomain(query.identity_domain),
+        object_id: query.object_id,
+        timepoint: query.timepoint,
+    };
+    let catalog = state.registry_config.collections.clone();
+    let located = catalog
+        .locate(&collection_id, &object)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?
+        .ok_or((StatusCode::NOT_FOUND, "collection not found".into()))?;
+    if located.source_revision != query.source_revision {
+        return Err((
+            StatusCode::CONFLICT,
+            "the collection changed after this crop was requested; select the object again".into(),
+        ));
+    }
+    let manifest = catalog
+        .manifest(&collection_id)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?
+        .ok_or((StatusCode::NOT_FOUND, "collection not found".into()))?;
+    if manifest.provenance.created_at_ms != query.collection_created_at_ms {
+        return Err((
+            StatusCode::CONFLICT,
+            "the collection changed after this crop was requested; reload the collection".into(),
+        ));
+    }
+    let source = manifest
+        .sources
+        .iter()
+        .find(|source| {
+            source.dataset_id == object.dataset_id
+                && source.table_id == object.table_id
+                && source.identity_domain == object.identity_domain
+        })
+        .cloned()
+        .ok_or((
+            StatusCode::BAD_REQUEST,
+            "object source is not in collection".into(),
+        ))?;
+    let dataset = object.dataset_id.0.clone();
+    let root = state.resolve_dataset(&dataset)?;
+    let sessions = state.sessions.clone();
+    let side = query.side.clamp(128, 2048);
+    if !query.contrast_low.is_finite()
+        || !query.contrast_high.is_finite()
+        || query.contrast_low < 0.0
+        || query.contrast_high > 1.0
+        || query.contrast_low >= query.contrast_high
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "crop contrast must be an increasing range inside [0, 1]".into(),
+        ));
+    }
+    let contrast = [query.contrast_low, query.contrast_high];
+    let invert = query.invert;
+    let png = tokio::task::spawn_blocking(move || {
+        let mut session = sessions.session_for(&dataset, &root)?;
+        apply_collection_display_recipe(&mut session, &manifest, &object.dataset_id)?;
+        if let Some(timepoint) = object.timepoint {
+            session
+                .set_timepoint(timepoint)
+                .map_err(|error| error.to_string())?;
+        }
+        let mut locator = located.locator;
+        let (spacing, _) = session
+            .spatial_calibration()
+            .map_err(|error| error.to_string())?;
+        if source.locator_space == newvolim_protocol::LocatorCoordinateSpace::Physical {
+            for axis in 0..3 {
+                locator.centroid_xyz[axis] /= spacing[axis];
+                locator.bounds_min_xyz[axis] /= spacing[axis];
+                locator.bounds_max_xyz[axis] /= spacing[axis];
+            }
+        }
+        let recipe = collection_display_recipe(&manifest, &object.dataset_id);
+        let crop_policy = recipe.map(|recipe| recipe.crop.clone()).unwrap_or_default();
+        let minimum_width =
+            crop_policy.minimum_padding_physical * 2.0 / spacing[0].max(f64::EPSILON);
+        let minimum_height =
+            crop_policy.minimum_padding_physical * 2.0 / spacing[1].max(f64::EPSILON);
+        let center = locator.centroid_xyz;
+        let width = (locator.bounds_max_xyz[0] - locator.bounds_min_xyz[0])
+            .max(1.0)
+            .mul_add(crop_policy.bounds_multiplier, 0.0)
+            .max(minimum_width);
+        let height = (locator.bounds_max_xyz[1] - locator.bounds_min_xyz[1])
+            .max(1.0)
+            .mul_add(crop_policy.bounds_multiplier, 0.0)
+            .max(minimum_height);
+        let extent = width.max(height);
+        let bounds = [
+            center[0] - extent * 0.5,
+            center[1] - extent * 0.5,
+            center[0] + extent * 0.5,
+            center[1] + extent * 0.5,
+        ];
+        let z = center[2].round().clamp(0.0, u32::MAX as f64) as u32;
+        let crop = auto_contrast_collection_crop(&mut session, z, bounds, side, contrast, invert)?;
+        let frame = palace_png::RgbaFrame::new(crop.width, crop.height, crop.rgba)
+            .map_err(|error| error.to_string())?;
+        Ok::<_, String>(palace_png::encode_rgba(&frame))
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "collection crop task failed".into(),
+        )
+    })?
+    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=86400"),
+            ),
+        ],
+        png,
+    ))
+}
+
+/// Estimate each visible channel's local intensity range from an isolated probe render, then
+/// render the crop again from source data. The probe is only a range estimate: the final pass
+/// retains the source precision instead of stretching an already quantized PNG in the browser.
+fn auto_contrast_collection_crop(
+    session: &mut LocalSession,
+    z: u32,
+    bounds: [f64; 4],
+    side: u32,
+    contrast: [f64; 2],
+    invert: bool,
+) -> Result<newvolim_portable::routes::PortableXyCrop, String> {
+    let Some(layer) = session.layer_channels().into_iter().next() else {
+        return Err("source dataset has no image layer".into());
+    };
+    for channel in layer.channels.iter().filter(|channel| channel.enabled) {
+        let mut probe = session.clone();
+        for candidate in &layer.channels {
+            probe
+                .set_channel_state(
+                    newvolim_scene::LayerId(layer.layer_id),
+                    candidate.source_index,
+                    ChannelStateInput {
+                        enabled: candidate.source_index == channel.source_index,
+                        color_srgb: [255, 255, 255],
+                        window_start: candidate.window_start,
+                        window_end: candidate.window_end,
+                        opacity: 1.0,
+                        inverted: false,
+                    }
+                    .into_state()?,
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        let probe_crop = portable_xy_crop_rgba(&probe, z, bounds, side)?;
+        let window = auto_contrast_window(
+            &probe_crop.rgba,
+            [channel.window_start, channel.window_end],
+            contrast,
+        );
+        session
+            .set_channel_state(
+                newvolim_scene::LayerId(layer.layer_id),
+                channel.source_index,
+                ChannelStateInput {
+                    enabled: true,
+                    color_srgb: channel.color_srgb,
+                    window_start: window[0],
+                    window_end: window[1],
+                    opacity: channel.opacity,
+                    inverted: channel.inverted ^ invert,
+                }
+                .into_state()?,
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    portable_xy_crop_rgba(session, z, bounds, side)
+}
+
+fn auto_contrast_window(rgba: &[u8], source_window: [f64; 2], contrast: [f64; 2]) -> [f64; 2] {
+    let mut alpha = rgba
+        .chunks_exact(4)
+        .map(|pixel| pixel[3])
+        .collect::<Vec<_>>();
+    if alpha.len() < 2 || source_window[0] >= source_window[1] {
+        return source_window;
+    }
+    alpha.sort_unstable();
+    let percentile = |numerator: usize| {
+        f64::from(alpha[alpha.len().saturating_sub(1) * numerator / 100]) / 255.0
+    };
+    let mut fractions = [percentile(1), percentile(99)];
+    if fractions[1] - fractions[0] < 1.0 / 255.0 {
+        fractions = [
+            f64::from(alpha[0]) / 255.0,
+            f64::from(*alpha.last().unwrap_or(&alpha[0])) / 255.0,
+        ];
+    }
+    if fractions[1] <= fractions[0] {
+        return source_window;
+    }
+    let source_span = source_window[1] - source_window[0];
+    let automatic = [
+        source_window[0] + fractions[0] * source_span,
+        source_window[0] + fractions[1] * source_span,
+    ];
+    let automatic_span = automatic[1] - automatic[0];
+    [
+        automatic[0] + contrast[0] * automatic_span,
+        automatic[0] + contrast[1] * automatic_span,
+    ]
+}
+
+fn collection_display_recipe<'a>(
+    manifest: &'a newvolim_protocol::CollectionManifest,
+    dataset: &newvolim_protocol::DatasetId,
+) -> Option<&'a newvolim_protocol::ImageDisplayRecipe> {
+    let recipe_id = manifest
+        .dataset_display_recipes
+        .iter()
+        .find(|binding| &binding.dataset_id == dataset)?
+        .recipe_id
+        .clone();
+    manifest
+        .display_recipes
+        .iter()
+        .find(|recipe| recipe.id == recipe_id)
+}
+
+fn apply_collection_display_recipe(
+    session: &mut LocalSession,
+    manifest: &newvolim_protocol::CollectionManifest,
+    dataset: &newvolim_protocol::DatasetId,
+) -> Result<(), String> {
+    let Some(recipe) = collection_display_recipe(manifest, dataset) else {
+        return Ok(());
+    };
+    let Some(layer) = session.layer_channels().into_iter().next() else {
+        return Err("source dataset has no image layer".into());
+    };
+    for channel in layer.channels {
+        let matched = recipe.channels.iter().find(|candidate| {
+            candidate.channel_id.as_deref() == Some(&channel.source_index.to_string())
+                || channel.label.as_ref().is_some_and(|label| {
+                    candidate
+                        .channel_name
+                        .iter()
+                        .chain(&candidate.fallback_names)
+                        .any(|name| name.eq_ignore_ascii_case(label))
+                })
+        });
+        let state = if let Some(candidate) = matched {
+            let window = candidate
+                .window
+                .unwrap_or([channel.window_start, channel.window_end]);
+            ChannelStateInput {
+                enabled: candidate.visible,
+                color_srgb: candidate.color,
+                window_start: window[0],
+                window_end: window[1],
+                opacity: channel.opacity,
+                inverted: candidate.inverted,
+            }
+        } else {
+            ChannelStateInput {
+                enabled: recipe.channels.is_empty() && channel.enabled,
+                color_srgb: channel.color_srgb,
+                window_start: channel.window_start,
+                window_end: channel.window_end,
+                opacity: channel.opacity,
+                inverted: channel.inverted,
+            }
+        };
+        session
+            .set_channel_state(
+                newvolim_scene::LayerId(layer.layer_id),
+                channel.source_index,
+                state.into_state()?,
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+async fn rescan_collections(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<newvolim_protocol::CollectionSummary>>, ApiError> {
+    let catalog = state.registry_config.collections.clone();
+    let roots = state.registry_config.analysis_roots.clone();
+    tokio::task::spawn_blocking(move || {
+        catalog.replace_from_roots(&roots)?;
+        catalog.summaries()
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "collection rescan task failed".into(),
+        )
+    })?
+    .map(Json)
+    .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
 }
 
 const XY_TILE_EDGE: u32 = 512;
@@ -9021,7 +9745,7 @@ fn validate_render_extent(width: u32, height: u32, view: RenderView) -> Result<(
 mod tests {
     use super::*;
     use axum::{
-        body::{to_bytes, Body},
+        body::{Body, to_bytes},
         http::Request,
     };
     use tower::ServiceExt;
@@ -9418,22 +10142,24 @@ mod tests {
         let again = store.session_for("cells3d", &root).unwrap();
         assert_eq!(again.layer_channels()[0].channels[0].opacity, 0.25);
         assert_eq!(store.sessions.lock().unwrap().len(), 1);
-        assert!(store
-            .set_channel_state(
-                "cells3d",
-                &root,
-                layers[0].layer_id,
-                5,
-                ChannelStateInput {
-                    enabled: true,
-                    color_srgb: [0; 3],
-                    window_start: 0.0,
-                    window_end: 1.0,
-                    opacity: 1.0,
-                    inverted: false,
-                }
-            )
-            .is_err());
+        assert!(
+            store
+                .set_channel_state(
+                    "cells3d",
+                    &root,
+                    layers[0].layer_id,
+                    5,
+                    ChannelStateInput {
+                        enabled: true,
+                        color_srgb: [0; 3],
+                        window_start: 0.0,
+                        window_end: 1.0,
+                        opacity: 1.0,
+                        inverted: false,
+                    }
+                )
+                .is_err()
+        );
     }
 
     #[test]
@@ -9809,10 +10535,12 @@ mod tests {
             finite > 0,
             "the fixture paints volume, so its first-opacity surface must have finite distances"
         );
-        assert!(depth
-            .distances()
-            .iter()
-            .all(|d| (d.is_finite() && *d >= 0.0) || *d == f32::INFINITY));
+        assert!(
+            depth
+                .distances()
+                .iter()
+                .all(|d| (d.is_finite() && *d >= 0.0) || *d == f32::INFINITY)
+        );
         let (png, ray_distance_pfm) = palace_png::encode_attachments(&attachments).into_parts();
         let ray_distance_pfm = ray_distance_pfm.expect("Palace volume response must carry PFM");
         assert_eq!(png_dimensions(&png), [32, 24]);
@@ -9834,10 +10562,12 @@ mod tests {
         })
         .unwrap();
         assert_eq!(envelope["target"]["depth"], "rayDistanceF32");
-        assert!(envelope["rayDistancePfmBase64"]
-            .as_str()
-            .unwrap()
-            .starts_with("UGY"));
+        assert!(
+            envelope["rayDistancePfmBase64"]
+                .as_str()
+                .unwrap()
+                .starts_with("UGY")
+        );
     }
 
     #[test]
@@ -9861,14 +10591,16 @@ mod tests {
             r#"{"dataset":"cells3d","width":32,"height":24,"orientation":[0,-0.47942555,0,0.87758255]}"#,
         ).unwrap();
         assert!(quaternion.orientation.is_some());
-        assert!(CameraControls {
-            focus_xyz: None,
-            orientation: quaternion.orientation,
-            orbit_delta: [0, 0],
-            zoom: 1.0,
-        }
-        .validate()
-        .is_ok());
+        assert!(
+            CameraControls {
+                focus_xyz: None,
+                orientation: quaternion.orientation,
+                orbit_delta: [0, 0],
+                zoom: 1.0,
+            }
+            .validate()
+            .is_ok()
+        );
         assert!(parse_orientation_query(Some("0,-0.47942555,0,0.87758255")).is_ok());
         assert!(parse_orientation_query(Some("0,0,0")).is_err());
         let focused: FrameRequest = serde_json::from_str(
@@ -9881,14 +10613,16 @@ mod tests {
             focused.focus_xyz
         );
         assert!(parse_focus_query(Some("1.01,0.5,0.5")).is_err());
-        assert!(CameraControls {
-            focus_xyz: None,
-            orientation: Some([0.0; 4]),
-            orbit_delta: [0, 0],
-            zoom: 1.0,
-        }
-        .validate()
-        .is_err());
+        assert!(
+            CameraControls {
+                focus_xyz: None,
+                orientation: Some([0.0; 4]),
+                orbit_delta: [0, 0],
+                zoom: 1.0,
+            }
+            .validate()
+            .is_err()
+        );
 
         let socket_request: FrameRequest =
             serde_json::from_str(r#"{"dataset":"cells3d","width":32,"height":24,"requestId":73}"#)
@@ -9903,46 +10637,56 @@ mod tests {
             orthogonal.x.zip(orthogonal.y).zip(orthogonal.z),
             Some(((5, 6), 7))
         );
-        assert!(serde_json::from_str::<FrameRequest>(
-            r#"{"datasetPath":"/tmp/a.ome.zarr","width":32,"height":24}"#
-        )
-        .is_err());
+        assert!(
+            serde_json::from_str::<FrameRequest>(
+                r#"{"datasetPath":"/tmp/a.ome.zarr","width":32,"height":24}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn frame_controls_are_rejected_before_renderer_admission() {
-        assert!(CameraControls {
-            focus_xyz: None,
-            orientation: None,
-            orbit_delta: [10_000, -10_000],
-            zoom: 0.25,
-        }
-        .validate()
-        .is_ok());
-        assert!(CameraControls {
-            focus_xyz: None,
-            orientation: None,
-            orbit_delta: [10_001, 0],
-            zoom: 1.0,
-        }
-        .validate()
-        .is_err());
-        assert!(CameraControls {
-            focus_xyz: None,
-            orientation: None,
-            orbit_delta: [0, 0],
-            zoom: f32::NAN,
-        }
-        .validate()
-        .is_err());
-        assert!(CameraControls {
-            focus_xyz: None,
-            orientation: None,
-            orbit_delta: [0, 0],
-            zoom: 4.01,
-        }
-        .validate()
-        .is_err());
+        assert!(
+            CameraControls {
+                focus_xyz: None,
+                orientation: None,
+                orbit_delta: [10_000, -10_000],
+                zoom: 0.25,
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            CameraControls {
+                focus_xyz: None,
+                orientation: None,
+                orbit_delta: [10_001, 0],
+                zoom: 1.0,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            CameraControls {
+                focus_xyz: None,
+                orientation: None,
+                orbit_delta: [0, 0],
+                zoom: f32::NAN,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            CameraControls {
+                focus_xyz: None,
+                orientation: None,
+                orbit_delta: [0, 0],
+                zoom: 4.01,
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]
@@ -10701,10 +11445,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(denied.status(), StatusCode::OK);
-        assert!(denied
-            .headers()
-            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-            .is_none());
+        assert!(
+            denied
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -10771,9 +11517,11 @@ mod tests {
         let metadata = to_bytes(metadata.into_body(), MAX_ZARR_ASSET_BYTES as usize)
             .await
             .unwrap();
-        assert!(std::str::from_utf8(&metadata)
-            .unwrap()
-            .contains("multiscales"));
+        assert!(
+            std::str::from_utf8(&metadata)
+                .unwrap()
+                .contains("multiscales")
+        );
 
         for route in [
             "/v1/datasets/missing/zarr/zarr.json",
@@ -11175,9 +11923,11 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert!(serde_json::from_slice::<Vec<u32>>(&projection)
-            .unwrap()
-            .is_empty());
+        assert!(
+            serde_json::from_slice::<Vec<u32>>(&projection)
+                .unwrap()
+                .is_empty()
+        );
         let (status, _) = call(
             app.clone(),
             "PUT",
@@ -11196,16 +11946,20 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert!(serde_json::from_slice::<Vec<u32>>(&projection)
-            .unwrap()
-            .is_empty());
+        assert!(
+            serde_json::from_slice::<Vec<u32>>(&projection)
+                .unwrap()
+                .is_empty()
+        );
         let (status, _) = call(app.clone(), "DELETE", uri.clone(), None).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         let (status, layers) = call(app, "GET", prefix.into(), None).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(serde_json::from_slice::<Vec<AnnotationLayer>>(&layers)
-            .unwrap()
-            .is_empty());
+        assert!(
+            serde_json::from_slice::<Vec<AnnotationLayer>>(&layers)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// A socket frame request carries the ray-distance PFM only when it asks (`depth: true`);
@@ -11402,10 +12156,12 @@ mod tests {
         assert_eq!(orthogonal.voxel_shape_xyz, [128, 128, 32]);
         assert_eq!(orthogonal.crosshair_xyz, [127, 127, 31]);
         assert!(orthogonal.render_ms.is_finite() && orthogonal.render_ms >= 0.0);
-        assert!(orthogonal
-            .png
-            .iter()
-            .all(|png| png.starts_with(b"\x89PNG\r\n\x1a\n")));
+        assert!(
+            orthogonal
+                .png
+                .iter()
+                .all(|png| png.starts_with(b"\x89PNG\r\n\x1a\n"))
+        );
         // Interactive orthogonal responses are pane-sized viewports for every plane. Their
         // capture metadata registers them back into voxel space while the next viewport loads.
         assert!(orthogonal.viewport);
