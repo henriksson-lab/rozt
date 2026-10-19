@@ -286,6 +286,7 @@ pub enum AnnotationTool {
     SamBrushErase,
     SamCorrectionAdd,
     SamCorrectionRemove,
+    SamCorrectionPick,
 }
 
 fn is_sam_brush_tool(tool: AnnotationTool) -> bool {
@@ -296,6 +297,7 @@ fn is_sam_brush_tool(tool: AnnotationTool) -> bool {
             | AnnotationTool::SamBrushErase
             | AnnotationTool::SamCorrectionAdd
             | AnnotationTool::SamCorrectionRemove
+            | AnnotationTool::SamCorrectionPick
     )
 }
 
@@ -312,6 +314,7 @@ fn is_sam_tool(tool: AnnotationTool) -> bool {
             | AnnotationTool::SamBrushErase
             | AnnotationTool::SamCorrectionAdd
             | AnnotationTool::SamCorrectionRemove
+            | AnnotationTool::SamCorrectionPick
     )
 }
 
@@ -377,6 +380,7 @@ impl AnnotationTool {
             Self::SamBrushErase => "SAM mask brush erase",
             Self::SamCorrectionAdd => "Paint mask",
             Self::SamCorrectionRemove => "Erase mask",
+            Self::SamCorrectionPick => "Pick and paint mask",
         }
     }
 }
@@ -427,6 +431,7 @@ fn annotation_tool_icon(tool: AnnotationTool) -> AnyView {
         AnnotationTool::SamBrushErase => view! { <span class="tool-glyph">"⌫"</span> }.into_any(),
         AnnotationTool::SamCorrectionAdd => view! { <span class="tool-glyph">"●+"</span> }.into_any(),
         AnnotationTool::SamCorrectionRemove => view! { <span class="tool-glyph">"●−"</span> }.into_any(),
+        AnnotationTool::SamCorrectionPick => view! { <span class="tool-glyph">"◉"</span> }.into_any(),
     }
 }
 
@@ -530,20 +535,73 @@ pub struct LabelUiState {
     pub isolate: bool,
     /// Render the selected mask's sampled voxel surface in the 3D pane.
     pub highlight_selected_3d: bool,
-    /// RGB colour used for this label layer's selected mask in the 3D pane.
-    pub selected_3d_color: [u8; 3],
+    /// Custom RGB colour for selected masks in 3D. `None` uses each identity's label colour.
+    pub selected_3d_color: Option<[u8; 3]>,
     /// Colour the sampled surface using normals derived from the mask boundary.
     pub shade_selected_3d: bool,
     /// Hide intensity volume rendering while this selected surface is enabled.
     pub selected_surface_only: bool,
     pub selected_surface_excludes_volume_boundary: bool,
+    /// Most recently selected identity; mask editing commands operate on this one.
     pub selected: Option<LabelInspection>,
+    /// Other identities retained by Shift-click selection.
+    pub additional_selected: Vec<LabelInspection>,
     pub review: Option<ReviewSummary>,
     pub toggled_only: bool,
     /// The fragment -> segment map's status; `None` until fetched.
     pub segment_map: Option<SegmentMapStatus>,
     /// The merge tool's progress, when it is active.
     pub merge_pick: Option<MergePick>,
+}
+
+impl LabelUiState {
+    fn selections(&self) -> impl Iterator<Item = &LabelInspection> {
+        self.additional_selected.iter().chain(self.selected.iter())
+    }
+
+    fn select_inspection(&mut self, value: LabelInspection, additive: bool) {
+        if value.id == 0 {
+            if !additive {
+                self.selected = None;
+                self.additional_selected.clear();
+            }
+            return;
+        }
+        if !additive {
+            self.selected = Some(value);
+            self.additional_selected.clear();
+            return;
+        }
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|selected| selected.id == value.id)
+        {
+            self.selected = self.additional_selected.pop();
+        } else if let Some(index) = self
+            .additional_selected
+            .iter()
+            .position(|selected| selected.id == value.id)
+        {
+            self.additional_selected.remove(index);
+        } else {
+            if let Some(previous) = self.selected.replace(value) {
+                self.additional_selected.push(previous);
+            }
+        }
+    }
+
+    fn selection_variants(&self) -> Vec<Self> {
+        self.selections()
+            .cloned()
+            .map(|selected| {
+                let mut layer = self.clone();
+                layer.selected = Some(selected);
+                layer.additional_selected.clear();
+                layer
+            })
+            .collect()
+    }
 }
 
 /// The two clicks of the segment merge tool.
@@ -798,6 +856,31 @@ pub struct PyramidJobView {
 
 pub const BUILD_PYRAMID_DEFINITION: &str = "dataset.build-pyramid";
 
+/// The expensive, dataset-specific part of an inactive workspace tab. Durable bookmarks and
+/// tab switching deliberately share [`ViewerSnapshot`] for semantic state; this private cache
+/// also retains already rendered pixels and decoded browser chunks for an immediate repaint.
+struct DatasetTabCache {
+    viewer: ViewerSnapshot,
+    renderer: Renderer,
+    slices: Option<Slices>,
+    volume_png: Option<String>,
+    voxel_shape: Option<[u32; 3]>,
+    voxel_spacing: [f64; 3],
+    spatial_units: [Option<String>; 3],
+    pyramid_shapes_xyz: Vec<[u32; 3]>,
+    layers: Vec<LayerChannelSummary>,
+    annotation_layers: Vec<AnnotationLayer>,
+    annotation_layer: Option<u64>,
+    annotation_styles: HashMap<u64, AnnotationViewStyle>,
+    annotation_tool: AnnotationTool,
+    label_layers: Vec<LabelUiState>,
+    object_layers: Vec<ObjectUiState>,
+    measurement_tables: Vec<MeasurementUiState>,
+    segmentations: Vec<SegmentationSummary>,
+    tracking: Vec<TrackingSummary>,
+    chunk_cache: Option<newvolim_residency::ChunkCache>,
+}
+
 fn default_sam_label_schema() -> AnnotationClassSchema {
     AnnotationClassSchema {
         schema_id: "rozt-annotation-types".into(),
@@ -824,11 +907,20 @@ pub struct Session {
     pub dataset_entries: RwSignal<Vec<DatasetListEntry>>,
     pub dataset: RwSignal<Option<String>>,
     pub open_datasets: RwSignal<Vec<String>>,
+    tab_cache: StoredValue<HashMap<String, DatasetTabCache>>,
+    /// Dataset, semantic state, and the number of metadata refreshes which must settle before
+    /// that state is reapplied. This prevents whichever response finishes last from resetting a
+    /// restored tab.
+    pending_tab_snapshot: StoredValue<Option<(String, ViewerSnapshot, u8)>>,
     pub workspace_page: RwSignal<WorkspacePage>,
     pub auth_session: RwSignal<Option<AuthSession>>,
     pub auth_checked: RwSignal<bool>,
     pub jobs: RwSignal<Vec<JobSummary>>,
     pub movies: RwSignal<Vec<MovieProjectSummary>>,
+    pub bookmarks: RwSignal<Vec<BookmarkSummary>>,
+    pub shared_views: RwSignal<Vec<SharedViewSummary>>,
+    pub active_bookmark: RwSignal<Option<Bookmark>>,
+    pending_shared_view: StoredValue<Option<SharedView>>,
     pub movie: RwSignal<Option<MovieProject>>,
     pub movie_time: RwSignal<f64>,
     pub movie_playing: RwSignal<bool>,
@@ -921,6 +1013,8 @@ pub struct Session {
     pub sam_prompt_redo: RwSignal<Vec<SamPromptSet>>,
     /// Direct include/exclude/reset edits composed over the current model proposal.
     pub sam_corrections: RwSignal<Vec<SamMaskStroke>>,
+    /// Redo stack for direct mask corrections; each stroke is one drag/undo step.
+    pub sam_correction_redo: RwSignal<Vec<SamMaskStroke>>,
     pub sam_mask_session: RwSignal<Option<SamMaskSessionState>>,
     sam_mask_tiles: StoredValue<HashMap<(u32, u32), SamMaskTilePlanes>>,
     /// User-facing SAM brush diameter in CSS pixels. Strokes convert this to level-zero pixels
@@ -1003,6 +1097,10 @@ pub struct Session {
     previous_preset: StoredValue<Option<PanePreset>>,
     pub analysis_split_ratio: RwSignal<f64>,
     pub grid_split_ratio: RwSignal<[f64; 2]>,
+    /// Keep linked orthogonal panes spatially stable while wheel zooming. Enabled by default.
+    pub centered_2d_zoom: RwSignal<bool>,
+    /// Whether image intensity volumes participate in 3D rendering. Overlays remain visible.
+    pub image_volume_visible: RwSignal<bool>,
     pub renderer: RwSignal<Renderer>,
     pub slices: RwSignal<Option<Slices>>,
     pub volume_png: RwSignal<Option<String>>,
@@ -1084,11 +1182,17 @@ impl Session {
             dataset_entries: RwSignal::new(Vec::new()),
             dataset: RwSignal::new(None),
             open_datasets: RwSignal::new(Vec::new()),
+            tab_cache: StoredValue::new(HashMap::new()),
+            pending_tab_snapshot: StoredValue::new(None),
             workspace_page: RwSignal::new(WorkspacePage::Datasets),
             auth_session: RwSignal::new(None),
             auth_checked: RwSignal::new(false),
             jobs: RwSignal::new(Vec::new()),
             movies: RwSignal::new(Vec::new()),
+            bookmarks: RwSignal::new(Vec::new()),
+            shared_views: RwSignal::new(Vec::new()),
+            active_bookmark: RwSignal::new(None),
+            pending_shared_view: StoredValue::new(None),
             movie: RwSignal::new(None),
             movie_time: RwSignal::new(0.0),
             movie_playing: RwSignal::new(false),
@@ -1171,6 +1275,7 @@ impl Session {
             sam_prompt_undo: RwSignal::new(Vec::new()),
             sam_prompt_redo: RwSignal::new(Vec::new()),
             sam_corrections: RwSignal::new(Vec::new()),
+            sam_correction_redo: RwSignal::new(Vec::new()),
             sam_mask_session: RwSignal::new(None),
             sam_mask_tiles: StoredValue::new(HashMap::new()),
             sam_brush_diameter: RwSignal::new(24.0),
@@ -1235,6 +1340,8 @@ impl Session {
             previous_preset: StoredValue::new(None),
             analysis_split_ratio: RwSignal::new(saved_analysis_split_ratio()),
             grid_split_ratio: RwSignal::new(saved_grid_split_ratio()),
+            centered_2d_zoom: RwSignal::new(true),
+            image_volume_visible: RwSignal::new(true),
             renderer: RwSignal::new(Renderer::Server),
             slices: RwSignal::new(None),
             volume_png: RwSignal::new(None),
@@ -1352,8 +1459,23 @@ impl Session {
                     let wanted_page = query_parameter("page");
                     let wanted_job = query_parameter("job");
                     let wanted_plate = query_parameter("plate");
+                    let wanted_shared_view = query_parameter("sharedView");
                     self.apply_dataset_list(list);
-                    if wanted_page.as_deref() == Some("jobs") {
+                    if let Some(token) = wanted_shared_view {
+                        self.status.set("Opening shared view…".into());
+                        match get_json::<SharedView>(&shared_view_url(&origin, &token)).await {
+                            Ok(shared)
+                                if self.datasets.get_untracked().contains(&shared.dataset_id) =>
+                            {
+                                let dataset = shared.dataset_id.clone();
+                                self.pending_shared_view.set_value(Some(shared));
+                                self.open(dataset);
+                            }
+                            Ok(_) => self
+                                .fail("The shared view's dataset is not configured on this server"),
+                            Err(message) => self.fail(message),
+                        }
+                    } else if wanted_page.as_deref() == Some("jobs") {
                         self.show_jobs();
                         if let Some(id) = wanted_job {
                             self.select_job(id);
@@ -1471,13 +1593,77 @@ impl Session {
         });
     }
 
+    fn cache_active_tab(self) {
+        let Some(dataset) = self.dataset.get_untracked() else {
+            return;
+        };
+        let mut chunk_cache = None;
+        self.chunk_cache
+            .update_value(|active| chunk_cache = active.take());
+        let cached = DatasetTabCache {
+            viewer: self.current_viewer_snapshot(),
+            renderer: self.renderer.get_untracked(),
+            slices: self.slices.get_untracked(),
+            volume_png: self.volume_png.get_untracked(),
+            voxel_shape: self.voxel_shape.get_untracked(),
+            voxel_spacing: self.voxel_spacing.get_untracked(),
+            spatial_units: self.spatial_units.get_untracked(),
+            pyramid_shapes_xyz: self.pyramid_shapes_xyz.get_untracked(),
+            layers: self.layers.get_untracked(),
+            annotation_layers: self.annotation_layers.get_untracked(),
+            annotation_layer: self.annotation_layer.get_untracked(),
+            annotation_styles: self.annotation_styles.get_value(),
+            annotation_tool: self.annotation_tool.get_untracked(),
+            label_layers: self.label_layers.get_untracked(),
+            object_layers: self.object_layers.get_untracked(),
+            measurement_tables: self.measurement_tables.get_untracked(),
+            segmentations: self.segmentations.get_untracked(),
+            tracking: self.tracking.get_untracked(),
+            chunk_cache,
+        };
+        self.tab_cache
+            .update_value(|tabs| _ = tabs.insert(dataset, cached));
+    }
+
+    /// Restore pixels and metadata synchronously, then return the semantic state which is also
+    /// reapplied after fresh metadata arrives. Moving the cache instead of cloning its chunk
+    /// words keeps tab switching cheap even with a large WebGPU residency cache.
+    fn restore_cached_tab(self, dataset: &str) -> Option<ViewerSnapshot> {
+        let mut cached = None;
+        self.tab_cache
+            .update_value(|tabs| cached = tabs.remove(dataset));
+        let cached = cached?;
+        let viewer = cached.viewer.clone();
+        self.renderer.set(cached.renderer);
+        self.slices.set(cached.slices);
+        self.volume_png.set(cached.volume_png);
+        self.voxel_shape.set(cached.voxel_shape);
+        self.voxel_spacing.set(cached.voxel_spacing);
+        self.spatial_units.set(cached.spatial_units);
+        self.pyramid_shapes_xyz.set(cached.pyramid_shapes_xyz);
+        self.layers.set(cached.layers);
+        self.annotation_layers.set(cached.annotation_layers);
+        self.annotation_styles.set_value(cached.annotation_styles);
+        self.select_annotation_layer(cached.annotation_layer);
+        self.annotation_tool.set(cached.annotation_tool);
+        self.label_layers.set(cached.label_layers);
+        self.object_layers.set(cached.object_layers);
+        self.measurement_tables.set(cached.measurement_tables);
+        self.segmentations.set(cached.segmentations);
+        self.tracking.set(cached.tracking);
+        self.chunk_cache.set_value(cached.chunk_cache);
+        self.dataset_layout_ready
+            .set(self.voxel_shape.get_untracked().is_some());
+        Some(viewer)
+    }
+
     pub fn open(self, name: String) {
         if self.dataset.get_untracked().as_ref() == Some(&name) {
             self.workspace_page.set(WorkspacePage::Dataset);
             update_workspace_url(WorkspacePage::Dataset, Some(&name), None);
             return;
         }
-        if !self.close() {
+        if !self.close_preserving_tab() {
             return;
         }
         self.open_datasets.update(|datasets| {
@@ -1496,13 +1682,28 @@ impl Session {
         self.error.set(None);
         self.volume_unrenderable.set(None);
         self.status.set(format!("Opening {name}…"));
+        let cached = self.restore_cached_tab(&name);
+        let had_cached = cached.is_some();
+        if let Some(snapshot) = cached.as_ref() {
+            self.pending_tab_snapshot
+                .set_value(Some((name.clone(), snapshot.clone(), 2)));
+        }
         self.refresh_layers();
         self.refresh_movies();
+        self.refresh_bookmarks();
         self.refresh_sam_work_areas();
         self.refresh_features();
         self.refresh_annotations();
-        self.refresh_settings();
+        if !had_cached {
+            self.refresh_settings();
+        }
         self.open_socket();
+        if let Some(snapshot) = cached {
+            self.apply_viewer_snapshot(snapshot);
+            self.status.set(format!(
+                "Restored cached view for {name}; refreshing metadata…"
+            ));
+        }
         // The panes mount on the next frame; ask for the first frames at their real sizes. The
         // first orthogonal reply brings the voxel shape and a centred crosshair.
         request_animation_frame(move || {
@@ -1511,17 +1712,30 @@ impl Session {
     }
 
     pub fn close(self) -> bool {
-        if self
-            .annotation_layers
-            .get_untracked()
-            .iter()
-            .any(|layer| layer.dirty)
+        self.close_inner(false)
+    }
+
+    fn close_preserving_tab(self) -> bool {
+        self.close_inner(true)
+    }
+
+    fn close_inner(self, preserve_tab: bool) -> bool {
+        if !preserve_tab
+            && self
+                .annotation_layers
+                .get_untracked()
+                .iter()
+                .any(|layer| layer.dirty)
             && !window()
                 .confirm_with_message("Unsaved annotations will be lost. Close this dataset?")
                 .unwrap_or(false)
         {
             return false;
         }
+        if preserve_tab {
+            self.cache_active_tab();
+        }
+        self.pending_tab_snapshot.set_value(None);
         let mask_session = self.sam_mask_session.get_untracked();
         let mask_dataset = self.dataset.get_untracked();
         let mask_origin = self.origin.get_untracked();
@@ -1546,6 +1760,9 @@ impl Session {
         self.dataset.set(None);
         self.job_label_preview.set(None);
         self.movies.set(Vec::new());
+        self.bookmarks.set(Vec::new());
+        self.shared_views.set(Vec::new());
+        self.active_bookmark.set(None);
         self.movie.set(None);
         self.movie_time.set(0.0);
         self.movie_playing.set(false);
@@ -1646,6 +1863,9 @@ impl Session {
         }
         self.open_datasets
             .update(|datasets| datasets.retain(|dataset| dataset != &name));
+        self.tab_cache.update_value(|tabs| {
+            tabs.remove(&name);
+        });
         if active {
             if let Some(next) = self.open_datasets.get_untracked().last().cloned() {
                 self.open(next);
@@ -2987,6 +3207,7 @@ impl Session {
                     self.sam_inference.set(false);
                     self.sam_preview.set(None);
                     self.sam_corrections.set(Vec::new());
+                    self.sam_correction_redo.set(Vec::new());
                     self.clear_sam_prompts();
                     self.status.set(format!(
                         "Published {} ({} foreground voxels)",
@@ -3010,6 +3231,9 @@ impl Session {
         spawn_local(async move {
             match get_json::<Vec<LayerChannelSummary>>(&url).await {
                 Ok(layers) => {
+                    if self.dataset.get_untracked().as_ref() != Some(&dataset) {
+                        return;
+                    }
                     self.slice_windows.set(
                         layers
                             .iter()
@@ -3070,8 +3294,17 @@ impl Session {
                             self.annotation_class_color.set(style.class_color);
                         }
                     }
+                    self.try_apply_pending_shared_view();
+                    self.finish_pending_tab_refresh(&dataset);
+                    self.try_apply_pending_tab_snapshot();
                 }
-                Err(message) => self.fail(message),
+                Err(message) => {
+                    if self.dataset.get_untracked().as_ref() == Some(&dataset) {
+                        self.finish_pending_tab_refresh(&dataset);
+                        self.try_apply_pending_tab_snapshot();
+                        self.fail(message);
+                    }
+                }
             }
         });
     }
@@ -3152,7 +3385,7 @@ impl Session {
         });
     }
 
-    fn current_movie_scene(self) -> SceneSnapshot {
+    fn current_scientific_scene(self) -> SceneSnapshot {
         let dataset = self.dataset.get_untracked().unwrap_or_default();
         let image_layers = self.layers.get_untracked();
         let channels = image_layers
@@ -3164,8 +3397,22 @@ impl Session {
                 } else {
                     layer.name.clone()
                 };
+                let mut name_counts = HashMap::<String, usize>::new();
+                for name in layer
+                    .channels
+                    .iter()
+                    .filter_map(|channel| channel.label.as_ref())
+                    .filter(|name| !name.trim().is_empty())
+                {
+                    *name_counts.entry(name.clone()).or_default() += 1;
+                }
                 layer.channels.iter().map(move |channel| MovieChannelState {
-                    id: format!("{}:{}", source, channel.source_index),
+                    dataset_id: source.clone(),
+                    layer_key: format!("image:{source}"),
+                    channel_name: channel.label.clone().filter(|value| {
+                        !value.trim().is_empty() && name_counts.get(value) == Some(&1)
+                    }),
+                    source_index_fallback: channel.source_index,
                     enabled: layer.visible && channel.enabled,
                     color: channel.color_srgb.map(|value| f32::from(value) / 255.0),
                     window: [channel.window_start as f32, channel.window_end as f32],
@@ -3179,7 +3426,14 @@ impl Session {
             .iter()
             .enumerate()
             .map(|(index, layer)| MovieLayerState {
-                id: format!("image:{}", layer.layer_id),
+                stable_key: format!(
+                    "image:{}",
+                    if index == 0 {
+                        dataset.as_str()
+                    } else {
+                        layer.name.as_str()
+                    }
+                ),
                 kind: MovieLayerKind::Image,
                 source_dataset: Some(if index == 0 {
                     dataset.clone()
@@ -3198,7 +3452,7 @@ impl Session {
                 .get_untracked()
                 .iter()
                 .map(|layer| MovieLayerState {
-                    id: format!("label:{}", layer.summary.name),
+                    stable_key: format!("label:{}", layer.summary.name),
                     kind: MovieLayerKind::Label,
                     source_dataset: None,
                     source_revision: None,
@@ -3213,7 +3467,7 @@ impl Session {
                 .get_untracked()
                 .iter()
                 .map(|layer| MovieLayerState {
-                    id: format!("object:{}", layer.summary.name),
+                    stable_key: format!("object:{}", layer.summary.name),
                     kind: MovieLayerKind::Object,
                     source_dataset: None,
                     source_revision: None,
@@ -3228,7 +3482,7 @@ impl Session {
                 .get_untracked()
                 .iter()
                 .map(|layer| MovieLayerState {
-                    id: format!("annotation:{}", layer.id),
+                    stable_key: format!("annotation:{}", layer.id),
                     kind: MovieLayerKind::Annotation,
                     source_dataset: None,
                     source_revision: None,
@@ -3239,6 +3493,35 @@ impl Session {
                 }),
         );
         let camera = self.camera.get_untracked();
+        let label_styles = self
+            .label_layers
+            .get_untracked()
+            .into_iter()
+            .map(|layer| MovieLabelState {
+                stable_key: format!("label:{}", layer.summary.name),
+                color_domain: layer
+                    .color_domain
+                    .as_ref()
+                    .map(|value| value.as_str().to_owned()),
+                outline: layer.outline,
+                hover_outline: layer.hover_outline,
+                show_fragments: layer.show_fragments,
+                isolate: layer.isolate,
+                toggled_only: layer.toggled_only,
+                selected_ids: layer.selections().map(|value| value.id).collect(),
+                selected_3d_mode: if !layer.highlight_selected_3d {
+                    MovieSelectedLabel3dMode::None
+                } else if !layer.selected_surface_only {
+                    MovieSelectedLabel3dMode::Filled
+                } else if layer.selected_surface_excludes_volume_boundary {
+                    MovieSelectedLabel3dMode::SurfaceInner
+                } else {
+                    MovieSelectedLabel3dMode::SurfaceEdge
+                },
+                selected_3d_color: layer.selected_3d_color,
+                shade_selected_3d: layer.shade_selected_3d,
+            })
+            .collect();
         SceneSnapshot {
             camera: MovieCamera {
                 orientation: camera.orientation,
@@ -3249,6 +3532,7 @@ impl Session {
             timepoint: self.timepoint.get_untracked(),
             channels,
             layers,
+            label_styles,
             object_overlays: self.object_overlay_requests(),
             slices_xyz: self.focus.get_untracked(),
             depth_scale: self.depth_scale.get_untracked(),
@@ -3267,13 +3551,19 @@ impl Session {
     }
 
     fn apply_movie_scene(self, scene: SceneSnapshot) {
-        if self.renderer.get_untracked() == Renderer::Browser {
+        self.apply_scientific_scene(scene, true);
+    }
+
+    fn apply_scientific_scene(self, scene: SceneSnapshot, movie_preview: bool) {
+        if movie_preview && self.renderer.get_untracked() == Renderer::Browser {
             self.renderer.set(Renderer::Server);
             self.notice.set(Some(
                 "Movie preview uses the deterministic server renderer".into(),
             ));
         }
-        self.movie_frame_scene.set(Some(scene.clone()));
+        if movie_preview {
+            self.movie_frame_scene.set(Some(scene.clone()));
+        }
         self.camera.set(Camera {
             orientation: scene.camera.orientation,
             zoom: scene.camera.zoom,
@@ -3302,16 +3592,19 @@ impl Session {
                 if let Some(state) = scene
                     .layers
                     .iter()
-                    .find(|state| state.id == format!("image:{}", layer.layer_id))
+                    .find(|state| state.stable_key == format!("image:{source}"))
                 {
                     layer.visible = state.visible;
                 }
                 for channel in &mut layer.channels {
-                    if let Some(state) = scene
-                        .channels
-                        .iter()
-                        .find(|state| state.id == format!("{}:{}", source, channel.source_index))
-                    {
+                    if let Some(state) = scene.channels.iter().find(|state| {
+                        state.dataset_id == source
+                            && state.layer_key == format!("image:{source}")
+                            && match (&state.channel_name, &channel.label) {
+                                (Some(left), Some(right)) => left == right,
+                                _ => state.source_index_fallback == channel.source_index,
+                            }
+                    }) {
                         channel.enabled = state.enabled;
                         channel.color_srgb = state
                             .color
@@ -3329,10 +3622,53 @@ impl Session {
                 if let Some(state) = scene
                     .layers
                     .iter()
-                    .find(|state| state.id == format!("label:{}", layer.summary.name))
+                    .find(|state| state.stable_key == format!("label:{}", layer.summary.name))
                 {
                     layer.visible = state.visible;
                     layer.opacity = f64::from(state.opacity);
+                }
+                if let Some(style) = scene
+                    .label_styles
+                    .iter()
+                    .find(|style| style.stable_key == format!("label:{}", layer.summary.name))
+                {
+                    layer.color_domain = style
+                        .color_domain
+                        .as_deref()
+                        .and_then(|value| ngff_label_map::DomainId::new(value.to_owned()).ok());
+                    layer.outline = style.outline;
+                    layer.hover_outline = style.hover_outline;
+                    layer.show_fragments = style.show_fragments;
+                    layer.isolate = style.isolate;
+                    layer.toggled_only = style.toggled_only;
+                    let mut selected = style
+                        .selected_ids
+                        .iter()
+                        .copied()
+                        .map(|id| LabelInspection {
+                            id,
+                            name: None,
+                            acronym: None,
+                            fragment: None,
+                            segment_map_revision: None,
+                            stored_entity: None,
+                            display_entity: None,
+                            related_entities: Default::default(),
+                        })
+                        .collect::<Vec<_>>();
+                    layer.selected = selected.pop();
+                    layer.additional_selected = selected;
+                    layer.highlight_selected_3d =
+                        style.selected_3d_mode != MovieSelectedLabel3dMode::None;
+                    layer.selected_surface_only = matches!(
+                        style.selected_3d_mode,
+                        MovieSelectedLabel3dMode::SurfaceEdge
+                            | MovieSelectedLabel3dMode::SurfaceInner
+                    );
+                    layer.selected_surface_excludes_volume_boundary =
+                        style.selected_3d_mode == MovieSelectedLabel3dMode::SurfaceInner;
+                    layer.selected_3d_color = style.selected_3d_color;
+                    layer.shade_selected_3d = style.shade_selected_3d;
                 }
             }
         });
@@ -3341,10 +3677,49 @@ impl Session {
                 if let Some(state) = scene
                     .layers
                     .iter()
-                    .find(|state| state.id == format!("object:{}", layer.summary.name))
+                    .find(|state| state.stable_key == format!("object:{}", layer.summary.name))
                 {
                     layer.visible = state.visible;
                     layer.opacity = f64::from(state.opacity);
+                }
+                if let Some(overlay) = scene
+                    .object_overlays
+                    .iter()
+                    .find(|overlay| overlay.name == layer.summary.name)
+                {
+                    layer.color = overlay.color;
+                    layer.opacity = f64::from(overlay.opacity);
+                    layer.size_by = overlay.size_by;
+                    layer.color_by = overlay.color_by;
+                    layer.categorical = overlay.categorical;
+                    layer.display_mode = if overlay.toggled_only {
+                        ObjectDisplayMode::Toggled
+                    } else {
+                        ObjectDisplayMode::All
+                    };
+                    if let Some(radius) = overlay.radius_pixels {
+                        layer.size =
+                            f64::from(radius) * 2.0 / window().device_pixel_ratio().max(0.5);
+                    }
+                    layer.filters.fill(None);
+                    if let Some(gate) = overlay
+                        .gate
+                        .as_deref()
+                        .and_then(|value| serde_json::from_str::<GateDefinition>(value).ok())
+                    {
+                        for clause in gate.all {
+                            if let GateClause::Range { range } = clause {
+                                if let Some(index) = layer
+                                    .summary
+                                    .columns
+                                    .iter()
+                                    .position(|column| column.name == range.column)
+                                {
+                                    layer.filters[index] = Some([range.min, range.max]);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -3353,7 +3728,7 @@ impl Session {
                 if let Some(state) = scene
                     .layers
                     .iter()
-                    .find(|state| state.id == format!("annotation:{}", layer.id))
+                    .find(|state| state.stable_key == format!("annotation:{}", layer.id))
                 {
                     layer.visible = state.visible;
                 }
@@ -3372,11 +3747,31 @@ impl Session {
         if self.movie_playing.get_untracked() {
             return self.movie_frame_scene.get_untracked();
         }
-        let mut current = self.current_movie_scene();
+        let mut current = self.current_scientific_scene();
         if let Some(evaluated) = self.movie_frame_scene.get_untracked() {
             current.overlays = evaluated.overlays;
         }
         Some(current)
+    }
+
+    /// A volume-only display override. Hiding intensity must not mutate image layer visibility,
+    /// because those same layers still feed the linked 2D panes.
+    fn frame_volume_scene(self) -> Option<SceneSnapshot> {
+        let visible = self.image_volume_visible.get_untracked();
+        let mut scene = self
+            .frame_movie_scene()
+            .or_else(|| (!visible).then(|| self.current_scientific_scene()))?;
+        if !visible {
+            for layer in &mut scene.layers {
+                if layer.kind == MovieLayerKind::Image {
+                    layer.visible = false;
+                }
+            }
+            for channel in &mut scene.channels {
+                channel.enabled = false;
+            }
+        }
+        Some(scene)
     }
 
     fn refresh_movies(self) {
@@ -3395,6 +3790,414 @@ impl Session {
         });
     }
 
+    fn current_viewer_snapshot(self) -> ViewerSnapshot {
+        let analysis = if let Some(profile) = self.line_profile.get_untracked() {
+            Some(AnalysisView::LineProfile {
+                plane: profile.plane,
+                line: profile.line,
+                level: profile.level,
+                normalize: self.profile_normalize.get_untracked(),
+            })
+        } else {
+            self.gate_editor
+                .get_untracked()
+                .map(|editor| AnalysisView::Gate {
+                    object_table: editor.object_name,
+                    plot: match editor.kind {
+                        GatePlotKind::Histogram => SavedGatePlot::Histogram,
+                        GatePlotKind::Scatter => SavedGatePlot::Scatter,
+                    },
+                    x: editor.x,
+                    y: editor.y,
+                    gate: save_gate(&editor.gate),
+                })
+        };
+        ViewerSnapshot {
+            schema_version: VIEWER_SNAPSHOT_VERSION,
+            scene: self.current_scientific_scene(),
+            workspace: WorkspaceView {
+                pane_preset: save_pane_preset(
+                    self.pane_preset.get_untracked(),
+                    self.view_mode.get_untracked(),
+                ),
+                zoom_2d: {
+                    let zoom = self.zoom_2d.get_untracked();
+                    [zoom.xy, zoom.xz, zoom.yz]
+                },
+                analysis_split_ratio: self.analysis_split_ratio.get_untracked(),
+                grid_split_ratio: self.grid_split_ratio.get_untracked(),
+                centered_2d_zoom: self.centered_2d_zoom.get_untracked(),
+                image_volume_visible: self.image_volume_visible.get_untracked(),
+            },
+            slice_channel_windows: {
+                let windows = self.slice_windows.get_untracked();
+                let primary = self.dataset.get_untracked().unwrap_or_default();
+                self.layers
+                    .get_untracked()
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(index, layer)| {
+                        let dataset_id = if index == 0 {
+                            primary.clone()
+                        } else {
+                            layer.name.clone()
+                        };
+                        let layer_key = format!("image:{dataset_id}");
+                        let windows = &windows;
+                        layer.channels.iter().filter_map(move |channel| {
+                            windows
+                                .get(&(layer.layer_id, channel.source_index))
+                                .map(|window| SavedChannelWindow {
+                                    dataset_id: dataset_id.clone(),
+                                    layer_key: layer_key.clone(),
+                                    channel_name: channel
+                                        .label
+                                        .clone()
+                                        .filter(|value| !value.trim().is_empty()),
+                                    source_index_fallback: channel.source_index,
+                                    window: *window,
+                                })
+                        })
+                    })
+                    .collect()
+            },
+            analysis,
+        }
+    }
+
+    fn apply_viewer_snapshot(self, snapshot: ViewerSnapshot) {
+        let available_channels = self
+            .layers
+            .get_untracked()
+            .iter()
+            .map(|layer| layer.channels.len())
+            .sum::<usize>();
+        let applied_channels = snapshot
+            .scene
+            .channels
+            .iter()
+            .filter(|saved| {
+                self.layers
+                    .get_untracked()
+                    .iter()
+                    .enumerate()
+                    .any(|(index, layer)| {
+                        let source = if index == 0 {
+                            self.dataset.get_untracked().unwrap_or_default()
+                        } else {
+                            layer.name.clone()
+                        };
+                        source == saved.dataset_id
+                            && layer.channels.iter().any(|channel| {
+                                match (&saved.channel_name, &channel.label) {
+                                    (Some(left), Some(right)) => left == right,
+                                    _ => saved.source_index_fallback == channel.source_index,
+                                }
+                            })
+                    })
+            })
+            .count();
+        let mut warnings = Vec::new();
+        if applied_channels < snapshot.scene.channels.len() {
+            warnings.push(format!(
+                "{} saved channel(s) are no longer present",
+                snapshot.scene.channels.len() - applied_channels
+            ));
+        }
+        if available_channels == 0 {
+            warnings.push("dataset channel metadata is unavailable".into());
+        }
+        self.zoom_2d.set(PerPlane {
+            xy: snapshot.workspace.zoom_2d[0],
+            xz: snapshot.workspace.zoom_2d[1],
+            yz: snapshot.workspace.zoom_2d[2],
+        });
+        self.analysis_split_ratio
+            .set(snapshot.workspace.analysis_split_ratio.clamp(0.2, 0.8));
+        self.grid_split_ratio.set(
+            snapshot
+                .workspace
+                .grid_split_ratio
+                .map(|v| v.clamp(0.2, 0.8)),
+        );
+        self.centered_2d_zoom
+            .set(snapshot.workspace.centered_2d_zoom);
+        self.image_volume_visible
+            .set(snapshot.workspace.image_volume_visible);
+        let primary = self.dataset.get_untracked().unwrap_or_default();
+        let saved_windows = snapshot.slice_channel_windows.clone();
+        self.slice_windows.update(|windows| {
+            for (index, layer) in self.layers.get_untracked().iter().enumerate() {
+                let dataset_id = if index == 0 {
+                    primary.as_str()
+                } else {
+                    layer.name.as_str()
+                };
+                for channel in &layer.channels {
+                    if let Some(saved) = saved_windows.iter().find(|saved| {
+                        saved.dataset_id == dataset_id
+                            && match (&saved.channel_name, &channel.label) {
+                                (Some(left), Some(right)) => left == right,
+                                _ => saved.source_index_fallback == channel.source_index,
+                            }
+                    }) {
+                        windows.insert((layer.layer_id, channel.source_index), saved.window);
+                    }
+                }
+            }
+        });
+        apply_saved_pane(self, snapshot.workspace.pane_preset);
+        self.apply_scientific_scene(snapshot.scene, false);
+        match snapshot.analysis {
+            Some(AnalysisView::LineProfile {
+                plane,
+                line,
+                level,
+                normalize,
+            }) => {
+                self.profile_normalize.set(normalize);
+                self.request_line_profile(plane, line, level);
+            }
+            Some(AnalysisView::Gate {
+                object_table,
+                plot,
+                x,
+                y,
+                gate,
+            }) => {
+                if self
+                    .object_layers
+                    .get_untracked()
+                    .iter()
+                    .any(|layer| layer.summary.name == object_table)
+                {
+                    self.gate_editor.set(Some(GateEditorState {
+                        object_name: object_table,
+                        kind: match plot {
+                            SavedGatePlot::Histogram => GatePlotKind::Histogram,
+                            SavedGatePlot::Scatter => GatePlotKind::Scatter,
+                        },
+                        x,
+                        y,
+                        gate: load_gate(gate),
+                        response: None,
+                        loading: true,
+                        error: None,
+                    }));
+                    self.request_gate_plot();
+                } else {
+                    warnings.push("saved gate object table is no longer present".into());
+                }
+            }
+            None => {}
+        }
+        self.relayout();
+        let suffix = if warnings.is_empty() {
+            String::new()
+        } else {
+            format!("; {}", warnings.join("; "))
+        };
+        self.status.set(format!(
+            "Applied shared view ({applied_channels} channel settings){suffix}"
+        ));
+    }
+
+    fn try_apply_pending_shared_view(self) {
+        if self.feature_loading.get_untracked() || self.layers.get_untracked().is_empty() {
+            return;
+        }
+        let Some(shared) = self.pending_shared_view.get_value() else {
+            return;
+        };
+        if self.dataset.get_untracked().as_deref() != Some(shared.dataset_id.as_str()) {
+            return;
+        }
+        self.pending_shared_view.set_value(None);
+        self.apply_viewer_snapshot(shared.snapshot);
+    }
+
+    fn finish_pending_tab_refresh(self, dataset: &str) {
+        self.pending_tab_snapshot.update_value(|pending| {
+            if let Some((wanted, _, remaining)) = pending.as_mut() {
+                if wanted == dataset {
+                    *remaining = remaining.saturating_sub(1);
+                }
+            }
+        });
+    }
+
+    fn try_apply_pending_tab_snapshot(self) {
+        if self.feature_loading.get_untracked() || self.layers.get_untracked().is_empty() {
+            return;
+        }
+        let Some((dataset, snapshot, remaining)) = self.pending_tab_snapshot.get_value() else {
+            return;
+        };
+        if remaining != 0 || self.dataset.get_untracked().as_deref() != Some(dataset.as_str()) {
+            return;
+        }
+        self.pending_tab_snapshot.set_value(None);
+        self.apply_viewer_snapshot(snapshot);
+        self.status
+            .set(format!("Restored cached view for {dataset}"));
+    }
+
+    fn refresh_bookmarks(self) {
+        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
+        else {
+            return;
+        };
+        spawn_local(async move {
+            let bookmarks =
+                get_json::<Vec<BookmarkSummary>>(&bookmarks_url(&origin, &dataset)).await;
+            let shares =
+                get_json::<Vec<SharedViewSummary>>(&shared_views_url(&origin, &dataset)).await;
+            if self.dataset.get_untracked().as_ref() != Some(&dataset) {
+                return;
+            }
+            match (bookmarks, shares) {
+                (Ok(bookmarks), Ok(shares)) => {
+                    self.bookmarks.set(bookmarks);
+                    self.shared_views.set(shares);
+                }
+                (Err(message), _) | (_, Err(message)) => self.fail(message),
+            }
+        });
+    }
+
+    fn create_bookmark(self, name: String) {
+        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
+        else {
+            return;
+        };
+        let request = BookmarkCreate {
+            name,
+            snapshot: self.current_viewer_snapshot(),
+        };
+        spawn_local(async move {
+            match post_json::<Bookmark, _>(&bookmarks_url(&origin, &dataset), &request).await {
+                Ok(value) => {
+                    self.active_bookmark.set(Some(value));
+                    self.refresh_bookmarks();
+                    self.status.set("View bookmarked".into());
+                }
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn open_bookmark(self, id: String) {
+        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
+        else {
+            return;
+        };
+        spawn_local(async move {
+            match get_json::<Bookmark>(&bookmark_url(&origin, &dataset, &id)).await {
+                Ok(value) => {
+                    self.apply_viewer_snapshot(value.snapshot.clone());
+                    self.active_bookmark.set(Some(value));
+                }
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn update_bookmark_from_current(self, id: String) {
+        let (Some(dataset), Some(current), origin) = (
+            self.dataset.get_untracked(),
+            self.active_bookmark.get_untracked().filter(|v| v.id == id),
+            self.origin.get_untracked(),
+        ) else {
+            return;
+        };
+        let request = BookmarkUpdate {
+            expected_revision: current.revision,
+            name: current.name,
+            snapshot: self.current_viewer_snapshot(),
+        };
+        spawn_local(async move {
+            match put_json::<Bookmark, _>(&bookmark_url(&origin, &dataset, &id), &request).await {
+                Ok(value) => {
+                    self.active_bookmark.set(Some(value));
+                    self.refresh_bookmarks();
+                    self.status.set("Bookmark updated".into());
+                }
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn delete_bookmark(self, id: String) {
+        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
+        else {
+            return;
+        };
+        spawn_local(async move {
+            match delete_request(&bookmark_url(&origin, &dataset, &id)).await {
+                Ok(()) => {
+                    if self
+                        .active_bookmark
+                        .get_untracked()
+                        .is_some_and(|v| v.id == id)
+                    {
+                        self.active_bookmark.set(None);
+                    }
+                    self.refresh_bookmarks();
+                }
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn share_bookmark(self, id: String) {
+        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
+        else {
+            return;
+        };
+        spawn_local(async move {
+            match post_json::<ShareLink, _>(&bookmark_share_url(&origin, &dataset, &id), &()).await
+            {
+                Ok(link) => {
+                    show_share_link(&link.relative_url);
+                    self.refresh_bookmarks();
+                }
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn share_current_view(self) {
+        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
+        else {
+            return;
+        };
+        let request = ShareCurrentView {
+            snapshot: self.current_viewer_snapshot(),
+        };
+        spawn_local(async move {
+            match post_json::<ShareLink, _>(&shared_views_url(&origin, &dataset), &request).await {
+                Ok(link) => {
+                    show_share_link(&link.relative_url);
+                    self.refresh_bookmarks();
+                }
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn revoke_shared_view(self, token: String) {
+        let origin = self.origin.get_untracked();
+        spawn_local(async move {
+            match delete_request(&shared_view_url(&origin, &token)).await {
+                Ok(()) => {
+                    self.refresh_bookmarks();
+                    self.status.set("Shared link revoked".into());
+                }
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
     fn create_movie(self, name: String) {
         let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
         else {
@@ -3403,7 +4206,7 @@ impl Session {
         let request = MovieProjectCreate {
             name,
             duration_seconds: 4.0,
-            initial_scene: self.current_movie_scene(),
+            initial_scene: self.current_scientific_scene(),
             default_render: MovieRenderSettings::default(),
         };
         spawn_local(async move {
@@ -3480,7 +4283,7 @@ impl Session {
             project.duration_seconds += 2.0;
             project.duration_seconds
         };
-        let mut scene = self.current_movie_scene();
+        let mut scene = self.current_scientific_scene();
         scene.overlays = overlays;
         project.scene_keyframes.push(MovieSceneKeyframe {
             id: format!(
@@ -3499,7 +4302,7 @@ impl Session {
         let Some(mut project) = self.movie.get_untracked() else {
             return;
         };
-        let base = self.current_movie_scene();
+        let base = self.current_scientific_scene();
         let (duration, scenes) = match template {
             "turntable" => {
                 let scenes = (0..=4)
@@ -3802,7 +4605,7 @@ impl Session {
             .first()
             .map(|keyframe| keyframe.scene.overlays.clone())
             .unwrap_or_default();
-        let mut scene = self.current_movie_scene();
+        let mut scene = self.current_scientific_scene();
         scene.overlays = overlays;
         if let Some(keyframe) = project
             .scene_keyframes
@@ -4088,6 +4891,7 @@ impl Session {
         self.sam_work_area.set(selected.clone());
         self.sam_preview.set(None);
         self.sam_corrections.set(Vec::new());
+        self.sam_correction_redo.set(Vec::new());
         self.sam_prompt_undo.set(Vec::new());
         self.sam_prompt_redo.set(Vec::new());
         self.sam_mask_tiles.set_value(HashMap::new());
@@ -4304,6 +5108,7 @@ impl Session {
             self.sam_active_class_id.set(class_id);
             self.sam_preview.set(None);
             self.sam_corrections.set(Vec::new());
+            self.sam_correction_redo.set(Vec::new());
             self.queue_sam_work_area_save();
         }
     }
@@ -4357,6 +5162,7 @@ impl Session {
         self.sam_active_class_id.set(class_id);
         self.sam_preview.set(None);
         self.sam_corrections.set(Vec::new());
+        self.sam_correction_redo.set(Vec::new());
         self.queue_sam_work_area_save();
         self.status
             .set(format!("Annotation type ‘{name}’ selected"));
@@ -4527,11 +5333,12 @@ impl Session {
                                         show_fragments: false,
                                         isolate: false,
                                         highlight_selected_3d: true,
-                                        selected_3d_color: [0, 229, 255],
+                                        selected_3d_color: None,
                                         shade_selected_3d: true,
                                         selected_surface_only: false,
                                         selected_surface_excludes_volume_boundary: false,
                                         selected: None,
+                                        additional_selected: Vec::new(),
                                         review: None,
                                         toggled_only: false,
                                         segment_map: None,
@@ -4549,11 +5356,35 @@ impl Session {
                             .flat_map(|layer| layer.channels)
                             .map(|channel| channel.color_srgb),
                     );
+                    let mut previous_objects = self
+                        .object_layers
+                        .get_untracked()
+                        .into_iter()
+                        .map(|layer| (layer.summary.name.clone(), layer))
+                        .collect::<HashMap<_, _>>();
                     self.object_layers.set(
                         manifest
                             .objects
                             .into_iter()
                             .map(|summary| {
+                                if let Some(mut layer) = previous_objects.remove(&summary.name) {
+                                    let old_filters = layer
+                                        .summary
+                                        .columns
+                                        .iter()
+                                        .zip(layer.filters.iter().copied())
+                                        .map(|(column, filter)| (column.name.clone(), filter))
+                                        .collect::<HashMap<_, _>>();
+                                    layer.filters = summary
+                                        .columns
+                                        .iter()
+                                        .map(|column| {
+                                            old_filters.get(&column.name).copied().flatten()
+                                        })
+                                        .collect();
+                                    layer.summary = summary;
+                                    return layer;
+                                }
                                 let filters = vec![None; summary.columns.len()];
                                 let size_by = default_size_column(&summary);
                                 // A detections table is coloured by track, in the colours of
@@ -4591,15 +5422,28 @@ impl Session {
                             })
                             .collect(),
                     );
+                    let mut previous_tables = self
+                        .measurement_tables
+                        .get_untracked()
+                        .into_iter()
+                        .map(|table| (table.summary.name.clone(), table))
+                        .collect::<HashMap<_, _>>();
                     self.measurement_tables.set(
                         manifest
                             .tables
                             .into_iter()
-                            .map(|summary| MeasurementUiState {
-                                summary,
-                                expanded: false,
-                                color_by: None,
-                                filter: None,
+                            .map(|summary| {
+                                if let Some(mut table) = previous_tables.remove(&summary.name) {
+                                    table.summary = summary;
+                                    table
+                                } else {
+                                    MeasurementUiState {
+                                        summary,
+                                        expanded: false,
+                                        color_by: None,
+                                        filter: None,
+                                    }
+                                }
                             })
                             .collect(),
                     );
@@ -4613,6 +5457,9 @@ impl Session {
                         if self.dataset.get_untracked().as_ref() == Some(&dataset) {
                             self.feature_loading.set(false);
                             self.update_busy();
+                            self.try_apply_pending_shared_view();
+                            self.finish_pending_tab_refresh(&dataset);
+                            self.try_apply_pending_tab_snapshot();
                         }
                     });
                 }
@@ -4620,6 +5467,8 @@ impl Session {
                     if self.dataset.get_untracked().as_ref() == Some(&dataset) {
                         self.feature_loading.set(false);
                         self.update_busy();
+                        self.finish_pending_tab_refresh(&dataset);
+                        self.try_apply_pending_tab_snapshot();
                         self.fail(format!("feature layers: {message}"));
                     }
                 }
@@ -4717,10 +5566,7 @@ impl Session {
             .label_layers
             .get_untracked()
             .into_iter()
-            .filter(|layer| {
-                !visible_only
-                    || (layer.visible && layer.segment_map.as_ref().is_some_and(|m| m.present))
-            })
+            .filter(|layer| !visible_only || layer.visible)
             .map(|layer| layer.summary.name)
             .collect::<Vec<_>>();
         for name in names {
@@ -4746,12 +5592,11 @@ impl Session {
         self.label_layers.update(|layers| {
             if let Some(layer) = layers.iter_mut().find(|layer| layer.summary.name == name) {
                 // The selection names a segment id that an edit may have retired.
-                if layer
-                    .segment_map
-                    .as_ref()
-                    .is_some_and(|old| old.revision != status.revision)
-                {
+                if layer.segment_map.as_ref().is_some_and(|old| {
+                    (old.present || status.present) && old.revision != status.revision
+                }) {
                     layer.selected = None;
+                    layer.additional_selected.clear();
                 }
                 if let Some(graph) = &layer.summary.identity_graph {
                     let partition_relations = graph
@@ -4780,8 +5625,7 @@ impl Session {
         layer
             .segment_map
             .as_ref()
-            .filter(|status| status.present)
-            .map(|status| status.revision)
+            .and_then(|status| (status.revision > 0).then_some(status.revision))
     }
 
     fn identity_generation(layer: &LabelUiState) -> Option<&ngff_label_map::Generation> {
@@ -5612,12 +6456,27 @@ impl Session {
         });
     }
 
-    fn inspect_features(self, xyz: [u32; 3], plane: Plane, at: [f64; 2], world_per_screen: f64) {
+    fn inspect_features(
+        self,
+        xyz: [u32; 3],
+        plane: Plane,
+        at: [f64; 2],
+        world_per_screen: f64,
+        additive: bool,
+    ) {
         let [x, y, z] = xyz;
         let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
         else {
             return;
         };
+        if !additive {
+            self.label_layers.update(|layers| {
+                for layer in layers {
+                    layer.selected = None;
+                    layer.additional_selected.clear();
+                }
+            });
+        }
         for layer in self
             .label_layers
             .get_untracked()
@@ -5637,7 +6496,7 @@ impl Session {
             spawn_local(async move {
                 match get_json::<LabelInspection>(&url).await {
                     Ok(value) => {
-                        if self.proof_click(&name, &value, xyz) {
+                        if self.proof_click(&name, &value, xyz, additive) {
                             return;
                         }
                         self.select_track_from_label(&name, value.id);
@@ -5646,6 +6505,7 @@ impl Session {
                             .proof_layer()
                             .is_some_and(|layer| layer.summary.name == name);
                         let mut merge = None;
+                        let mut selected_after = None;
                         self.label_layers.update(|layers| {
                             if let Some(layer) = layers.iter_mut().find(|v| v.summary.name == name)
                             {
@@ -5662,13 +6522,19 @@ impl Session {
                                         _ => {}
                                     }
                                 }
-                                layer.selected = Some(value)
+                                layer.select_inspection(value, additive);
+                                selected_after = layer.selected.as_ref().map(|value| value.id);
                             }
                         });
                         if let Some((a, b)) = merge {
                             self.merge_segments(name.clone(), a, b);
                         }
-                        if is_active_proof_layer && merge.is_none() {
+                        if is_active_proof_layer && merge.is_none() && additive {
+                            self.sync_proof_selection_target(&name, selected_after);
+                            self.feature_generation.update(|v| *v = v.wrapping_add(1));
+                            self.object_marker_cache.set_value(None);
+                            self.request_volume();
+                        } else if is_active_proof_layer && merge.is_none() {
                             // Ordinary label inspection and the Edit mask Select tool must feed
                             // the same selection state. This also fetches the fragment count and
                             // refreshes an enabled 3D highlight.
@@ -5906,10 +6772,26 @@ impl Session {
         self.update_busy();
         spawn_local(async move {
             match get_json::<Vec<AnnotationLayer>>(&url).await {
-                Ok(layers) => {
+                Ok(mut layers) => {
                     if self.dataset.get_untracked().as_ref() != Some(&annotation_dataset) {
                         return;
                     }
+                    // A tab switch retains unsaved annotation layers in memory. Fresh server
+                    // metadata may update clean layers, but must never replace a dirty local
+                    // layer merely because its tab was inactive while this request ran.
+                    let mut dirty = self
+                        .annotation_layers
+                        .get_untracked()
+                        .into_iter()
+                        .filter(|layer| layer.dirty)
+                        .map(|layer| (layer.id, layer))
+                        .collect::<HashMap<_, _>>();
+                    for layer in &mut layers {
+                        if let Some(local) = dirty.remove(&layer.id) {
+                            *layer = local;
+                        }
+                    }
+                    layers.extend(dirty.into_values());
                     let annotation_count = layers.iter().map(|layer| layer.annotations.len()).sum();
                     let has_annotations = layers
                         .iter()
@@ -6618,18 +7500,24 @@ impl Session {
     }
 
     fn refresh_settings(self) {
-        let Some(dataset) = self.dataset.get() else {
+        let Some(dataset) = self.dataset.get_untracked() else {
             return;
         };
-        let url = settings_url(&self.origin.get(), &dataset);
+        let url = settings_url(&self.origin.get_untracked(), &dataset);
         spawn_local(async move {
             match get_json::<SceneSettings>(&url).await {
                 Ok(settings) => {
-                    self.depth_scale.set(settings.depth_scale);
-                    self.timepoint.set(settings.timepoint);
-                    self.timepoint_count.set(settings.timepoint_count.max(1));
+                    if self.dataset.get_untracked().as_ref() == Some(&dataset) {
+                        self.depth_scale.set(settings.depth_scale);
+                        self.timepoint.set(settings.timepoint);
+                        self.timepoint_count.set(settings.timepoint_count.max(1));
+                    }
                 }
-                Err(message) => self.fail(message),
+                Err(message) => {
+                    if self.dataset.get_untracked().as_ref() == Some(&dataset) {
+                        self.fail(message);
+                    }
+                }
             }
         });
     }
@@ -6929,11 +7817,16 @@ impl Session {
         // The server's storage assessment already says no route can draw this; trying the
         // browser, then each server route, only takes minutes to fail.
         let unrenderable = self
-            .layers
+            .image_volume_visible
             .get_untracked()
-            .iter()
-            .filter(|layer| layer.visible)
-            .find_map(|layer| layer.storage.as_ref()?.three_d_error.clone());
+            .then(|| {
+                self.layers
+                    .get_untracked()
+                    .iter()
+                    .filter(|layer| layer.visible)
+                    .find_map(|layer| layer.storage.as_ref()?.three_d_error.clone())
+            })
+            .flatten();
         if self.volume_unrenderable.get_untracked() != unrenderable {
             self.volume_unrenderable.set(unrenderable.clone());
         }
@@ -6989,7 +7882,7 @@ impl Session {
             slice_zooms: None,
             object_overlays: self.object_overlay_requests(),
             selected_label_overlays: self.selected_label_overlay_requests(),
-            movie_scene: self.frame_movie_scene(),
+            movie_scene: self.frame_volume_scene(),
         };
         self.socket_send(serde_json::to_string(&request).expect("FrameRequest serializes"));
     }
@@ -7095,24 +7988,25 @@ impl Session {
             .into_iter()
             .filter(|layer| layer.highlight_selected_3d)
             .filter_map(|layer| {
-                let selected = layer
-                    .selected
-                    .as_ref()
-                    .filter(|selected| selected.id != 0)?;
-                let identity_generation = Session::selection_generation(&layer, &selected);
-                Some(SelectedLabel3dRequest {
-                    name: layer.summary.name,
-                    id: selected.id,
-                    entity: selected.display_entity.clone(),
-                    color: layer.selected_3d_color,
+                let selections = layer
+                    .selections()
+                    .filter(|selected| selected.id != 0)
+                    .map(|selected| newvolim_protocol::SelectedLabel3dSelection {
+                        id: selected.id,
+                        entity: selected.display_entity.clone(),
+                        color: layer.selected_3d_color,
+                        identity_generation: Session::selection_generation(&layer, selected),
+                    })
+                    .collect::<Vec<_>>();
+                (!selections.is_empty()).then(|| SelectedLabel3dRequest {
+                    name: layer.summary.name.clone(),
+                    selections,
+                    color_domain: layer.color_domain.clone(),
                     shaded: layer.shade_selected_3d,
                     surface_only: layer.selected_surface_only,
                     exclude_volume_boundary: layer.selected_surface_excludes_volume_boundary,
                     t: self.timepoint.get_untracked(),
-                    segment_map_revision: selected
-                        .segment_map_revision
-                        .or_else(|| layer.segment_map.as_ref().map(|status| status.revision)),
-                    identity_generation,
+                    segment_map_revision: layer.segment_map.as_ref().map(|status| status.revision),
                 })
             })
             .collect()
@@ -7132,6 +8026,7 @@ impl Session {
             .map(|pane| preview_size(physical_size(&pane), self.volume_preview.get_value()))
             .unwrap_or((256, 256));
         let camera = self.camera.get_untracked();
+        let image_volume_visible = self.image_volume_visible.get_untracked();
         let focus_xyz = self
             .voxel_shape
             .get_untracked()
@@ -7143,7 +8038,16 @@ impl Session {
         spawn_local(async move {
             let canvas: web_sys::HtmlCanvasElement = canvas.clone();
             let outcome = self
-                .browser_frame(&origin, &dataset, &canvas, width, height, camera, focus_xyz)
+                .browser_frame(
+                    &origin,
+                    &dataset,
+                    &canvas,
+                    width,
+                    height,
+                    camera,
+                    focus_xyz,
+                    image_volume_visible,
+                )
                 .await;
             self.browser_busy.set_value(false);
             self.update_busy();
@@ -7187,6 +8091,7 @@ impl Session {
         height: u32,
         camera: Camera,
         focus_xyz: Option<[f32; 3]>,
+        image_volume_visible: bool,
     ) -> Result<String, String> {
         use newvolim_residency::{ChunkCache, ClientResidency, ScenePlan, StepOutcome};
         install_shader()?;
@@ -7205,14 +8110,14 @@ impl Session {
         .await?;
         // Every image layer hidden: the plan carries only the camera. Draw the overlays on an
         // empty frame of the same geometry.
-        if plan.layers.is_empty() {
+        if !image_volume_visible || plan.layers.is_empty() {
             let (rgba, depths) = newvolim_residency::points::empty_frame(width, height);
             let drawn = self
                 .composite_browser_overlays(
                     origin, dataset, canvas, width, height, camera, focus_xyz, &plan, rgba, depths,
                 )
                 .await?;
-            return Ok(format!("Image hidden · overlays only{drawn}"));
+            return Ok(format!("Image volume hidden · overlays only{drawn}"));
         }
         let mut ray_words = newvolim_residency::ray_words_for_plan(&plan)?;
         let cache = self
@@ -7353,8 +8258,9 @@ impl Session {
             };
             let projection = newvolim_residency::points::ProjectionCamera::from(&plan.camera);
             let started = js_sys::Date::now();
-            newvolim_residency::points::overlay_marker_set(
+            newvolim_residency::points::overlay_marker_set_with_volume_depth(
                 &mut rgba,
+                &depths,
                 width,
                 height,
                 &projection,
@@ -8366,6 +9272,107 @@ fn query_parameter(name: &str) -> Option<String> {
     serde_urlencoded::from_str::<HashMap<String, String>>(query)
         .ok()?
         .remove(name)
+}
+
+fn save_pane_preset(preset: PanePreset, mode: ViewMode) -> SavedPanePreset {
+    match (preset, mode) {
+        (PanePreset::VolumeReview, ViewMode::Volume) => SavedPanePreset::Volume,
+        (PanePreset::TwoDReview, ViewMode::Xz) => SavedPanePreset::Xz,
+        (PanePreset::TwoDReview, ViewMode::Yz) => SavedPanePreset::Yz,
+        (PanePreset::VolumeReview, _) => SavedPanePreset::VolumeReview,
+        (PanePreset::VolumeGate, _) => SavedPanePreset::VolumeGate,
+        (PanePreset::VolumeMovie, _) => SavedPanePreset::VolumeMovie,
+        (PanePreset::TwoDReview, _) => SavedPanePreset::TwoDReview,
+        (PanePreset::TwoDGate, _) => SavedPanePreset::TwoDGate,
+        (PanePreset::TwoDProfile, _) => SavedPanePreset::TwoDProfile,
+        (PanePreset::TwoDLineage, _) => SavedPanePreset::TwoDLineage,
+        (PanePreset::TwoDSeries, _) => SavedPanePreset::TwoDSeries,
+        (PanePreset::TwoDMovie, _) => SavedPanePreset::TwoDMovie,
+    }
+}
+
+fn apply_saved_pane(session: Session, saved: SavedPanePreset) {
+    match saved {
+        SavedPanePreset::Xz => session.set_view_mode(ViewMode::Xz),
+        SavedPanePreset::Yz => session.set_view_mode(ViewMode::Yz),
+        SavedPanePreset::Volume => session.set_view_mode(ViewMode::Volume),
+        SavedPanePreset::VolumeReview => session.set_pane_preset(PanePreset::VolumeReview),
+        SavedPanePreset::VolumeGate => session.set_pane_preset(PanePreset::VolumeGate),
+        SavedPanePreset::VolumeMovie => session.set_pane_preset(PanePreset::VolumeMovie),
+        SavedPanePreset::TwoDReview => session.set_pane_preset(PanePreset::TwoDReview),
+        SavedPanePreset::TwoDGate => session.set_pane_preset(PanePreset::TwoDGate),
+        SavedPanePreset::TwoDProfile => session.set_pane_preset(PanePreset::TwoDProfile),
+        SavedPanePreset::TwoDLineage => session.set_pane_preset(PanePreset::TwoDLineage),
+        SavedPanePreset::TwoDSeries => session.set_pane_preset(PanePreset::TwoDSeries),
+        SavedPanePreset::TwoDMovie => session.set_pane_preset(PanePreset::TwoDMovie),
+    }
+}
+
+fn save_gate(gate: &GateDefinition) -> SavedGateDefinition {
+    SavedGateDefinition {
+        all: gate
+            .all
+            .iter()
+            .map(|clause| match clause {
+                GateClause::Range { range } => SavedGateClause::Range {
+                    column: range.column.clone(),
+                    min: range.min,
+                    max: range.max,
+                },
+                GateClause::Polygon { polygon } => SavedGateClause::Polygon {
+                    x: polygon.x.clone(),
+                    y: polygon.y.clone(),
+                    vertices: polygon.vertices.clone(),
+                },
+                GateClause::Frame { frame } => SavedGateClause::Frame { timepoint: frame.t },
+                GateClause::Track { track } => SavedGateClause::Track {
+                    column: track.column.clone(),
+                    statistic: track.stat.clone(),
+                    min: track.min,
+                    max: track.max,
+                },
+            })
+            .collect(),
+    }
+}
+
+fn load_gate(gate: SavedGateDefinition) -> GateDefinition {
+    GateDefinition {
+        all: gate
+            .all
+            .into_iter()
+            .map(|clause| match clause {
+                SavedGateClause::Range { column, min, max } => GateClause::Range {
+                    range: RangeGate { column, min, max },
+                },
+                SavedGateClause::Polygon { x, y, vertices } => GateClause::Polygon {
+                    polygon: PolygonGate { x, y, vertices },
+                },
+                SavedGateClause::Frame { timepoint } => GateClause::Frame {
+                    frame: FrameGate { t: timepoint },
+                },
+                SavedGateClause::Track {
+                    column,
+                    statistic,
+                    min,
+                    max,
+                } => GateClause::Track {
+                    track: TrackGate {
+                        column,
+                        stat: statistic,
+                        min,
+                        max,
+                    },
+                },
+            })
+            .collect(),
+    }
+}
+
+fn show_share_link(relative: &str) {
+    let origin = window().location().origin().unwrap_or_default();
+    let url = format!("{}{}", origin.trim_end_matches('/'), relative);
+    let _ = window().prompt_with_message_and_default("Copy this shared view link", &url);
 }
 
 fn update_workspace_url(page: WorkspacePage, dataset: Option<&str>, job: Option<&str>) {
@@ -10161,6 +11168,16 @@ fn JobsPage() -> impl IntoView {
                         );
                         let lifecycle = detail.lifecycle.clone();
                         let cleanup = detail.cleanup.clone();
+                        let viewer_links = detail.viewer_links.clone();
+                        let viewer_links_view = (!viewer_links.is_empty()).then(|| view! {
+                            <section class="job-viewer-links">
+                                <h3>"View results"</h3>
+                                <div class="row">{viewer_links.into_iter().map(|link| {
+                                    if let Some(url)=link.shared_view_url { view!{<a class="accent-button" href=url>{link.label}</a>}.into_any() }
+                                    else { let dataset=link.dataset_id; view!{<button class="accent-button" on:click=move |_|session.open(dataset.clone())>{link.label}</button>}.into_any() }
+                                }).collect_view()}</div>
+                            </section>
+                        });
                         let retry_cleanup_button = cleanup_failed.then(|| view! {
                             <button class="plain-button" disabled=move || session.readonly() on:click=move |_| session.job_action(id_retry_cleanup.clone(), "retry-cleanup")>"Retry cleanup"</button>
                         });
@@ -10213,6 +11230,7 @@ fn JobsPage() -> impl IntoView {
                                 <dt>"Finished"</dt><dd>{detail.summary.finished_at_ms.map(format_job_timestamp).unwrap_or_else(|| "—".into())}</dd>
                                 <dt>"Last heartbeat"</dt><dd>{detail.summary.last_heartbeat_at_ms.map(format_job_timestamp).unwrap_or_else(|| "—".into())}</dd>
                             </dl>
+                            {viewer_links_view}
                             {cleanup_view}
                             {movie_download.map(|download| view! {
                                 <section class="job-movie-result">
@@ -10969,7 +11987,8 @@ fn LineProfilePanel() -> impl IntoView {
 
 /// One slice pane as a 2-D camera: the slice image is placed so the session's focus sits at
 /// the pane's centre at the pane's zoom; drag pans (moving the focus, hence the other panes'
-/// cuts), wheel zooms about the cursor. The crosshair is implicit — the centre — and not drawn.
+/// cuts). Wheel zoom defaults to that shared centre and can optionally anchor at the pointer.
+/// The crosshair is implicit — the centre — and not drawn.
 fn annotation_geometry(tool: AnnotationTool, points: &[[f64; 2]]) -> Option<(Geometry, bool)> {
     let first = *points.first()?;
     let last = *points.last()?;
@@ -11022,7 +12041,8 @@ fn annotation_geometry(tool: AnnotationTool, points: &[[f64; 2]]) -> Option<(Geo
         | AnnotationTool::SamBrushSubtract
         | AnnotationTool::SamBrushErase
         | AnnotationTool::SamCorrectionAdd
-        | AnnotationTool::SamCorrectionRemove => None,
+        | AnnotationTool::SamCorrectionRemove
+        | AnnotationTool::SamCorrectionPick => None,
     }
 }
 
@@ -11099,6 +12119,9 @@ struct ClickPanGesture {
     tool: AnnotationTool,
     at: [f64; 2],
     client: [i32; 2],
+    /// Capture the modifier at pointer-down; browsers do not guarantee that it is still present
+    /// on pointer-up, and users commonly release Shift while completing the click.
+    additive: bool,
     /// Annotation selected by a click in Select mode. Committed only on pointer-up after the
     /// gesture has remained below the pan threshold.
     annotation: Option<u64>,
@@ -11272,6 +12295,22 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             }
         });
     });
+    let plane_position = move || {
+        let axis = plane.axes().2;
+        let index = render_cut.get();
+        let physical = (f64::from(index) + 0.5) * session.voxel_spacing.get()[axis];
+        let units = session.spatial_units.get();
+        let unit = match units[axis].as_deref().unwrap_or("") {
+            "micrometer" | "micrometre" | "um" | "µm" => "µm",
+            other => other,
+        };
+        let axis_name = ["X", "Y", "Z"][axis];
+        if unit.is_empty() {
+            format!("{axis_name} {index}")
+        } else {
+            format!("{axis_name} {index} · {physical:.3} {unit}")
+        }
+    };
     // A completed viewport remains a correctly registered fallback while focus and zoom move.
     // Reproject it immediately; source-aligned tiles below progressively replace it.
     let cached_view_placement = move || -> Option<(f64, f64, f64, f64)> {
@@ -11477,6 +12516,13 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             .get()
             .into_iter()
             .filter(|layer| layer.visible)
+            .flat_map(|layer| {
+                if layer.isolate {
+                    layer.selection_variants()
+                } else {
+                    vec![layer]
+                }
+            })
             .filter_map(|layer| {
                 let pane: web_sys::Element = node_ref.get()?.into();
                 let physical = physical_size(&pane);
@@ -11531,6 +12577,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     .color_domain
                     .as_ref()
                     .map_or("display", ngff_label_map::DomainId::as_str);
+                let selection_key = selected.map_or_else(|| "all".to_owned(), |id| id.to_string());
                 let mut tiles = Vec::new();
                 for ty in min[1]..=max[1] {
                     for tx in min[0]..=max[0] {
@@ -11579,13 +12626,13 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 Some(LabelTileSet {
                     name: layer.summary.name.clone(),
                     key: format!(
-                        "{}:{}:{color_key}:{cut}:{level}:{generation}",
+                        "{}:{}:{color_key}:{selection_key}:{cut}:{level}:{generation}",
                         layer.summary.name,
                         plane.route_token()
                     ),
                     content_key: TileContentKey {
                         dataset: dataset.clone(),
-                        source: format!("label:{}", layer.summary.name),
+                        source: format!("label:{}:{selection_key}", layer.summary.name),
                         plane,
                         cut,
                         timepoint: session.timepoint.get(),
@@ -11727,6 +12774,14 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             .get()
             .into_iter()
             .filter(|layer| layer.visible && label_supports_plane(layer.summary.shape_xyz, plane))
+            .flat_map(|layer| {
+                let variants = layer.selection_variants();
+                if variants.is_empty() {
+                    vec![layer]
+                } else {
+                    variants
+                }
+            })
             .filter_map(|layer| {
                 let selected_id = layer
                     .selected
@@ -12100,7 +13155,9 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             let draft = session.annotation_draft.get();
             if matches!(
                 tool,
-                AnnotationTool::SamCorrectionAdd | AnnotationTool::SamCorrectionRemove
+                AnnotationTool::SamCorrectionAdd
+                    | AnnotationTool::SamCorrectionRemove
+                    | AnnotationTool::SamCorrectionPick
             ) && !draft.is_empty()
             {
                 let scale = geometry()
@@ -12110,12 +13167,20 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     })
                     .unwrap_or(1.0)
                     .max(f64::EPSILON);
+                let mode = match tool {
+                    AnnotationTool::SamCorrectionAdd => SamMaskMode::Add,
+                    AnnotationTool::SamCorrectionRemove => SamMaskMode::Subtract,
+                    AnnotationTool::SamCorrectionPick => {
+                        if sam_mask_value_at(&mask, &corrections, draft[0]).unwrap_or(false) {
+                            SamMaskMode::Add
+                        } else {
+                            SamMaskMode::Subtract
+                        }
+                    }
+                    _ => unreachable!(),
+                };
                 corrections.push(SamMaskStroke {
-                    mode: if tool == AnnotationTool::SamCorrectionAdd {
-                        SamMaskMode::Add
-                    } else {
-                        SamMaskMode::Subtract
-                    },
+                    mode,
                     shape: SamMaskShape::Brush,
                     radius_level_zero: session.sam_brush_diameter.get() * 0.5 / scale,
                     points: draft,
@@ -12136,6 +13201,8 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
     let click_pan = StoredValue::new(None::<ClickPanGesture>);
     let annotation_drag = StoredValue::new(None::<AnnotationDrag>);
     let sam_brush_cursor = RwSignal::new(None::<[f64; 2]>);
+    let sam_pick_mode = StoredValue::new(None::<SamMaskMode>);
+    let proof_paint_cursor = RwSignal::new(None::<[f64; 2]>);
     let world_at = move |ev: &web_sys::PointerEvent| -> Option<([f64; 2], f64)> {
         let (width, height, base_scale) = geometry()?;
         let pane = node_ref.get_untracked()?;
@@ -12218,6 +13285,39 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             {
                 let _ = target.set_pointer_capture(ev.pointer_id());
             }
+            if tool == AnnotationTool::Select
+                && session.proofread.with_untracked(|state| state.tool)
+                    == Some(proofread::ProofTool::Paint)
+            {
+                session.annotation_draft.set(vec![at]);
+                return;
+            }
+            if tool == AnnotationTool::SamCorrectionPick {
+                let selected = session.sam_candidate.get_untracked();
+                let sampled = session
+                    .sam_preview
+                    .get_untracked()
+                    .and_then(|preview| {
+                        preview
+                            .candidates
+                            .into_iter()
+                            .find(|candidate| candidate.candidate == selected)
+                            .and_then(|candidate| candidate.mask)
+                    })
+                    .and_then(|mask| {
+                        sam_mask_value_at(&mask, &session.sam_corrections.get_untracked(), at)
+                    });
+                let Some(inside) = sampled else {
+                    session.fail("The selected SAM candidate has no editable raster mask");
+                    session.annotation_draft.set(Vec::new());
+                    return;
+                };
+                sam_pick_mode.set_value(Some(if inside {
+                    SamMaskMode::Add
+                } else {
+                    SamMaskMode::Subtract
+                }));
+            }
             if matches!(
                 tool,
                 AnnotationTool::Point | AnnotationTool::SamPositive | AnnotationTool::SamNegative
@@ -12226,6 +13326,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     tool,
                     at,
                     client: [ev.client_x(), ev.client_y()],
+                    additive: ev.shift_key(),
                     annotation: None,
                 }));
                 last.set_value(Some((ev.client_x(), ev.client_y())));
@@ -12256,6 +13357,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                             tool,
                             at,
                             client: [ev.client_x(), ev.client_y()],
+                            additive: ev.shift_key(),
                             annotation: chosen.as_ref().map(|item| item.id),
                         }));
                         last.set_value(Some((ev.client_x(), ev.client_y())));
@@ -12323,7 +13425,8 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 | AnnotationTool::SamBrushSubtract
                 | AnnotationTool::SamBrushErase
                 | AnnotationTool::SamCorrectionAdd
-                | AnnotationTool::SamCorrectionRemove => session.annotation_draft.set(vec![at]),
+                | AnnotationTool::SamCorrectionRemove
+                | AnnotationTool::SamCorrectionPick => session.annotation_draft.set(vec![at]),
                 AnnotationTool::Pan => {}
             }
             return;
@@ -12348,6 +13451,14 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             sam_brush_cursor.set(world_at(&ev).map(|(at, _)| at));
         } else {
             sam_brush_cursor.set(None);
+        }
+        let proof_paint = tool == AnnotationTool::Select
+            && session.proofread.with_untracked(|state| state.tool)
+                == Some(proofread::ProofTool::Paint);
+        if proof_paint {
+            proof_paint_cursor.set(world_at(&ev).map(|(at, _)| at));
+        } else {
+            proof_paint_cursor.set(None);
         }
         if ev.buttons() == 0 {
             if let (Some((at, _)), Some(shape)) =
@@ -12401,7 +13512,16 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             }
             match tool {
                 AnnotationTool::Select => {
-                    if let Some(drag) = annotation_drag.get_value() {
+                    if proof_paint {
+                        session.annotation_draft.update(|points| {
+                            if points
+                                .last()
+                                .is_none_or(|last| (last[0] - at[0]).hypot(last[1] - at[1]) >= 0.5)
+                            {
+                                points.push(at);
+                            }
+                        });
+                    } else if let Some(drag) = annotation_drag.get_value() {
                         let edited = move_annotation_drag(&drag, at);
                         session.annotation_layers.update(|layers| {
                             if let Some(layer) = layers.iter_mut().find(|layer| {
@@ -12445,16 +13565,15 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 | AnnotationTool::SamBrushSubtract
                 | AnnotationTool::SamBrushErase
                 | AnnotationTool::SamCorrectionAdd
-                | AnnotationTool::SamCorrectionRemove => {
-                    session.annotation_draft.update(|points| {
-                        if points
-                            .last()
-                            .is_none_or(|last| (last[0] - at[0]).hypot(last[1] - at[1]) >= 0.5)
-                        {
-                            points.push(at);
-                        }
-                    })
-                }
+                | AnnotationTool::SamCorrectionRemove
+                | AnnotationTool::SamCorrectionPick => session.annotation_draft.update(|points| {
+                    if points
+                        .last()
+                        .is_none_or(|last| (last[0] - at[0]).hypot(last[1] - at[1]) >= 0.5)
+                    {
+                        points.push(at);
+                    }
+                }),
                 _ => {}
             }
             return;
@@ -12519,7 +13638,13 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                                 session.crosshair.get_untracked()[cut_axis],
                             );
                             let scale = world_at(&ev).map(|(_, scale)| scale).unwrap_or(1.0);
-                            session.inspect_features(xyz, plane, pending.at, 1.0 / scale);
+                            session.inspect_features(
+                                xyz,
+                                plane,
+                                pending.at,
+                                1.0 / scale,
+                                pending.additive,
+                            );
                         }
                     }
                     _ => {
@@ -12533,6 +13658,33 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             return;
         }
         let tool = session.annotation_tool.get_untracked();
+        if tool == AnnotationTool::Select
+            && session.proofread.with_untracked(|state| state.tool)
+                == Some(proofread::ProofTool::Paint)
+        {
+            let points = session.annotation_draft.get_untracked();
+            session.annotation_draft.set(Vec::new());
+            if let Some(first) = points.first().copied() {
+                let scale = world_at(&ev)
+                    .map(|(_, scale)| scale)
+                    .unwrap_or(1.0)
+                    .max(f64::EPSILON);
+                let diameter = session
+                    .proofread
+                    .with_untracked(|state| state.paint_diameter)
+                    / scale;
+                let cut_axis = plane.axes().2;
+                let sample_xyz = plane.frame().plane_to_xyz(
+                    [
+                        first[0].floor().max(0.0) as u32,
+                        first[1].floor().max(0.0) as u32,
+                    ],
+                    session.crosshair.get_untracked()[cut_axis],
+                );
+                session.paint_label_stroke(plane, points, diameter, sample_xyz);
+            }
+            return;
+        }
         if tool == AnnotationTool::Select {
             if let Some(drag) = annotation_drag.get_value() {
                 annotation_drag.set_value(None);
@@ -12617,6 +13769,9 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     AnnotationTool::SamBrushSubtract | AnnotationTool::SamCorrectionRemove => {
                         SamMaskMode::Subtract
                     }
+                    AnnotationTool::SamCorrectionPick => {
+                        sam_pick_mode.get_value().unwrap_or(SamMaskMode::Subtract)
+                    }
                     _ => SamMaskMode::Erase,
                 };
                 let scale = world_at(&ev).map(|(_, scale)| scale).unwrap_or(1.0);
@@ -12629,16 +13784,20 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 };
                 if matches!(
                     tool,
-                    AnnotationTool::SamCorrectionAdd | AnnotationTool::SamCorrectionRemove
+                    AnnotationTool::SamCorrectionAdd
+                        | AnnotationTool::SamCorrectionRemove
+                        | AnnotationTool::SamCorrectionPick
                 ) {
                     session
                         .sam_corrections
                         .update(|strokes| strokes.push(stroke));
+                    session.sam_correction_redo.set(Vec::new());
                 } else {
                     session.edit_sam_prompts(|prompts| prompts.mask_strokes.push(stroke));
                 }
             }
             session.annotation_draft.set(Vec::new());
+            sam_pick_mode.set_value(None);
         }
     };
     let on_cancel = move |ev: web_sys::PointerEvent| {
@@ -12650,6 +13809,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
         pan_drag.set_value(false);
         click_pan.set_value(None);
         annotation_drag.set_value(None);
+        sam_pick_mode.set_value(None);
         if !matches!(
             session.annotation_tool.get_untracked(),
             AnnotationTool::Polygon | AnnotationTool::Polyline | AnnotationTool::SamPolygon
@@ -12672,6 +13832,17 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
     };
     let on_wheel = move |ev: web_sys::WheelEvent| {
         ev.prevent_default();
+        if ev.shift_key()
+            && session.annotation_tool.get_untracked() == AnnotationTool::Select
+            && session.proofread.with_untracked(|state| state.tool)
+                == Some(proofread::ProofTool::Paint)
+        {
+            let factor = (-ev.delta_y() * 0.002).exp();
+            session.proofread.update(|state| {
+                state.paint_diameter = (state.paint_diameter * factor).clamp(2.0, 512.0)
+            });
+            return;
+        }
         if ev.shift_key() && is_sam_brush_tool(session.annotation_tool.get_untracked()) {
             let factor = (-ev.delta_y() * 0.002).exp();
             session
@@ -12685,11 +13856,15 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
         let Some(pane) = node_ref.get_untracked() else {
             return;
         };
-        let rect = pane.get_bounding_client_rect();
-        let cursor = (
-            ev.client_x() as f64 - rect.left() - width * 0.5,
-            ev.client_y() as f64 - rect.top() - height * 0.5,
-        );
+        let cursor = if session.centered_2d_zoom.get_untracked() {
+            (0.0, 0.0)
+        } else {
+            let rect = pane.get_bounding_client_rect();
+            (
+                ev.client_x() as f64 - rect.left() - width * 0.5,
+                ev.client_y() as f64 - rect.top() - height * 0.5,
+            )
+        };
         let old_zoom = *session.zoom_2d.get_untracked().get(plane);
         let candidate = old_zoom * (1.0 - ev.delta_y() * 0.001);
         let new_zoom = if candidate.is_finite() {
@@ -12697,7 +13872,8 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
         } else {
             old_zoom
         };
-        // The voxel under the cursor stays under the cursor.
+        // In linked-plane mode the shared focus stays fixed. Pointer mode instead keeps the
+        // voxel under the cursor under the cursor.
         let old_scale = base_scale.map(|value| value * old_zoom);
         let new_scale = base_scale.map(|value| value * new_zoom);
         let mut focus = session.focus.get_untracked();
@@ -12852,6 +14028,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             on:dragstart=move |ev: web_sys::DragEvent| ev.prevent_default()
             on:pointerleave=move |_| {
                 sam_brush_cursor.set(None);
+                proof_paint_cursor.set(None);
                 session.clear_hovered_labels();
             }
             on:dblclick=on_double
@@ -13054,11 +14231,15 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                         AnnotationTool::SamPolygon => AnnotationTool::Polygon,
                         _ => tool,
                     };
-                    if is_sam_brush_tool(tool) {
+                    if is_sam_brush_tool(tool)
+                        || (tool == AnnotationTool::Select
+                            && session.proofread.with(|state| state.tool)
+                                == Some(proofread::ProofTool::Paint))
+                    {
                         String::new()
                     } else {
                         let geometry = annotation_geometry(preview_tool, &draft).map(|(geometry, _)| geometry)
-                            .unwrap_or_else(|| if draft.len() == 1 { Geometry::Point(draft[0]) } else { Geometry::LineString(draft) });
+                            .unwrap_or_else(|| if draft.len() == 1 { Geometry::Point(draft[0]) } else { Geometry::LineString(draft.clone()) });
                         annotation_svg_path(&geometry, current_style.point_size * 0.5/scale)
                     }
                 };
@@ -13117,6 +14298,15 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     let fill = if stroke.shape == SamMaskShape::Polygon { color } else { "none" };
                     (path, width, class, color, fill)
                 }).collect::<Vec<_>>();
+                let proof_paint_active = session.proofread.with(|state| state.tool)
+                    == Some(proofread::ProofTool::Paint)
+                    && session.annotation_tool.get() == AnnotationTool::Select;
+                let proof_paint_width = session.proofread.with(|state| state.paint_diameter) / scale;
+                let proof_paint_path = if proof_paint_active && !draft.is_empty() {
+                    annotation_svg_path(&Geometry::LineString(draft.clone()), proof_paint_width * 0.5)
+                } else {
+                    String::new()
+                };
                 let profile_display = session.line_profile.get().filter(|profile| profile.plane == plane).map(|profile| {
                     let midpoint = [
                         (profile.line[0][0] + profile.line[1][0]) * 0.5,
@@ -13190,6 +14380,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                             let color = match session.annotation_tool.get() {
                                 AnnotationTool::SamBrushAdd | AnnotationTool::SamCorrectionAdd => "#52e38c",
                                 AnnotationTool::SamBrushSubtract | AnnotationTool::SamCorrectionRemove => "#ff6b78",
+                                AnnotationTool::SamCorrectionPick => "#ffd848",
                                 AnnotationTool::SamBrushErase => "#dddddd",
                                 _ => "transparent",
                             };
@@ -13201,6 +14392,24 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                                         stroke-width=3.0/scale/>
                                     <circle cx=point[0] cy=point[1] r=radius
                                         fill="none" stroke=color stroke-width=1.25/scale/>
+                                </g>
+                            }
+                        })}
+                        <path class="proof-paint-preview" d=proof_paint_path stroke="#ffd848"
+                            stroke-width=proof_paint_width fill="none" stroke-opacity="0.48"
+                            stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+                        {move || proof_paint_cursor.get().filter(|_| {
+                            session.annotation_tool.get() == AnnotationTool::Select
+                                && session.proofread.with(|state| state.tool)
+                                    == Some(proofread::ProofTool::Paint)
+                        }).map(|point| {
+                            let radius = session.proofread.with(|state| state.paint_diameter) * 0.5 / scale;
+                            view! {
+                                <g class="sam-brush-cursor" pointer-events="none">
+                                    <circle cx=point[0] cy=point[1] r=radius fill="#ffd848"
+                                        fill-opacity="0.12" stroke="#05070a" stroke-width=3.0/scale/>
+                                    <circle cx=point[0] cy=point[1] r=radius fill="none"
+                                        stroke="#ffd848" stroke-width=1.25/scale/>
                                 </g>
                             }
                         })}
@@ -13223,11 +14432,26 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     </svg>
                 }.into_any()
             }}
-            {move || scale_bar().map(|(width, label)| view! {
-                <div class="scale-bar" style:width=format!("{width}px")>
-                    <span>{label}</span>
+            <details class="pane-menu" on:pointerdown=|ev| ev.stop_propagation() on:wheel=|ev| ev.stop_propagation()>
+                <summary title=format!("{} view options", plane.label()) aria-label=format!("{} view options", plane.label())>"…"</summary>
+                <div class="pane-menu-popover">
+                    <strong>{format!("{} view", plane.label())}</strong>
+                    <span>{plane_position}</span>
+                    <label title="Keep the shared crosshair fixed while zooming linked planes">
+                        <input type="checkbox" prop:checked=move || session.centered_2d_zoom.get()
+                            on:change=move |ev| session.centered_2d_zoom.set(event_target_checked(&ev))/>
+                        " Zoom around centre"
+                    </label>
                 </div>
-            })}
+            </details>
+            <div class="scale-bar-row">
+                {move || scale_bar().map(|(width, label)| view! {
+                    <div class="scale-bar" style:width=format!("{width}px")>
+                        <span>{label}</span>
+                    </div>
+                })}
+                <span class="plane-position">{plane_position}</span>
+            </div>
             <span class="pane-label">{plane.label()}</span>
             <span class="pane-zoom">{move || format!("{:.2}×", session.zoom_2d.get().get(plane))}</span>
         </div>
@@ -13436,6 +14660,31 @@ fn apply_sam_preview_corrections(
         let y0 = to_y(bounds[1] - radius);
         let x1 = (to_x(bounds[2] + radius) + 1).min(width);
         let y1 = (to_y(bounds[3] + radius) + 1).min(height);
+        let brush_pixels = (stroke.shape == SamMaskShape::Brush).then(|| {
+            let scale = [
+                f64::from(mask.width) / mask.extent_xy[0],
+                f64::from(mask.height) / mask.extent_xy[1],
+            ];
+            blockflow_label_edit::rasterize_brush(
+                [mask.width, mask.height],
+                &blockflow_label_edit::BrushStroke {
+                    points: stroke
+                        .points
+                        .iter()
+                        .map(|point| {
+                            [
+                                (point[0] - mask.origin_xy[0]) * scale[0],
+                                (point[1] - mask.origin_xy[1]) * scale[1],
+                            ]
+                        })
+                        .collect(),
+                    diameter: stroke.radius_level_zero * 2.0 * scale[0].min(scale[1]),
+                },
+            )
+            .into_iter()
+            .map(|point| (point[0], point[1]))
+            .collect::<HashSet<_>>()
+        });
         for y in y0..y1 {
             for x in x0..x1 {
                 let point = [
@@ -13445,9 +14694,9 @@ fn apply_sam_preview_corrections(
                         + (y as f64 + 0.5) * mask.extent_xy[1] / f64::from(mask.height),
                 ];
                 let covered = match stroke.shape {
-                    SamMaskShape::Brush => {
-                        polyline_distance(point, &stroke.points) <= stroke.radius_level_zero
-                    }
+                    SamMaskShape::Brush => brush_pixels
+                        .as_ref()
+                        .is_some_and(|pixels| pixels.contains(&(x as u32, y as u32))),
                     SamMaskShape::Polygon => ui_point_in_polygon(point, &stroke.points),
                 };
                 if covered {
@@ -13478,6 +14727,83 @@ fn apply_sam_preview_corrections(
         runs,
         ..mask.clone()
     })
+}
+
+/// Exact binary value under a level-zero point. This samples the authoritative RLE and ordered
+/// correction geometry, never the colored preview canvas.
+fn sam_mask_value_at(
+    mask: &SamRleMask,
+    corrections: &[SamMaskStroke],
+    point: [f64; 2],
+) -> Option<bool> {
+    if mask.width == 0
+        || mask.height == 0
+        || mask.extent_xy[0] <= 0.0
+        || mask.extent_xy[1] <= 0.0
+        || point[0] < mask.origin_xy[0]
+        || point[1] < mask.origin_xy[1]
+        || point[0] >= mask.origin_xy[0] + mask.extent_xy[0]
+        || point[1] >= mask.origin_xy[1] + mask.extent_xy[1]
+    {
+        return None;
+    }
+    let x = (((point[0] - mask.origin_xy[0]) * f64::from(mask.width) / mask.extent_xy[0]).floor()
+        as u32)
+        .min(mask.width - 1);
+    let y = (((point[1] - mask.origin_xy[1]) * f64::from(mask.height) / mask.extent_xy[1]).floor()
+        as u32)
+        .min(mask.height - 1);
+    let wanted = u64::from(y) * u64::from(mask.width) + u64::from(x);
+    let mut cursor = 0_u64;
+    let mut foreground = false;
+    let mut original = None;
+    for length in &mask.runs {
+        let end = cursor.checked_add(u64::from(*length))?;
+        if wanted < end {
+            original = Some(foreground);
+            break;
+        }
+        cursor = end;
+        foreground = !foreground;
+    }
+    let original = original?;
+    let mut value = original;
+    for stroke in corrections {
+        let covered = match stroke.shape {
+            SamMaskShape::Brush => {
+                let scale = [
+                    f64::from(mask.width) / mask.extent_xy[0],
+                    f64::from(mask.height) / mask.extent_xy[1],
+                ];
+                blockflow_label_edit::rasterize_brush(
+                    [mask.width, mask.height],
+                    &blockflow_label_edit::BrushStroke {
+                        points: stroke
+                            .points
+                            .iter()
+                            .map(|p| {
+                                [
+                                    (p[0] - mask.origin_xy[0]) * scale[0],
+                                    (p[1] - mask.origin_xy[1]) * scale[1],
+                                ]
+                            })
+                            .collect(),
+                        diameter: stroke.radius_level_zero * 2.0 * scale[0].min(scale[1]),
+                    },
+                )
+                .contains(&[x, y])
+            }
+            SamMaskShape::Polygon => ui_point_in_polygon(point, &stroke.points),
+        };
+        if covered {
+            value = match stroke.mode {
+                SamMaskMode::Add => true,
+                SamMaskMode::Subtract => false,
+                SamMaskMode::Erase => original,
+            };
+        }
+    }
+    Some(value)
 }
 
 /// Paint the authoritative mask pixels directly. Turning the mask into an SVG polygon made the
@@ -13571,6 +14897,18 @@ fn rasterize_sam_mask_tiles(
         } else {
             0.0
         };
+        let brush_pixels = (stroke.shape == SamMaskShape::Brush).then(|| {
+            blockflow_label_edit::rasterize_brush(
+                image_size,
+                &blockflow_label_edit::BrushStroke {
+                    points: stroke.points.clone(),
+                    diameter: radius * 2.0,
+                },
+            )
+            .into_iter()
+            .map(|point| (point[0], point[1]))
+            .collect::<HashSet<_>>()
+        });
         let bounds = stroke.points.iter().fold(
             [
                 f64::INFINITY,
@@ -13633,9 +14971,9 @@ fn rasterize_sam_mask_tiles(
                         ];
                         let covered = match stroke.shape {
                             SamMaskShape::Polygon => ui_point_in_polygon(point, &stroke.points),
-                            SamMaskShape::Brush => {
-                                polyline_distance(point, &stroke.points) <= radius
-                            }
+                            SamMaskShape::Brush => brush_pixels.as_ref().is_some_and(|pixels| {
+                                pixels.contains(&(origin_x + local_x, origin_y + local_y))
+                            }),
                         };
                         if !covered {
                             continue;
@@ -13675,28 +15013,6 @@ fn set_packed_bit(plane: &mut [u8], index: u64, value: bool) {
     } else {
         plane[byte] &= !mask;
     }
-}
-
-fn polyline_distance(point: [f64; 2], vertices: &[[f64; 2]]) -> f64 {
-    if vertices.len() == 1 {
-        return (point[0] - vertices[0][0]).hypot(point[1] - vertices[0][1]);
-    }
-    vertices
-        .windows(2)
-        .map(|segment| {
-            let delta = [segment[1][0] - segment[0][0], segment[1][1] - segment[0][1]];
-            let length_squared = delta[0] * delta[0] + delta[1] * delta[1];
-            if length_squared <= f64::EPSILON {
-                return (point[0] - segment[0][0]).hypot(point[1] - segment[0][1]);
-            }
-            let t = (((point[0] - segment[0][0]) * delta[0]
-                + (point[1] - segment[0][1]) * delta[1])
-                / length_squared)
-                .clamp(0.0, 1.0);
-            let closest = [segment[0][0] + t * delta[0], segment[0][1] + t * delta[1]];
-            (point[0] - closest[0]).hypot(point[1] - closest[1])
-        })
-        .fold(f64::INFINITY, f64::min)
 }
 
 fn sam_prompts_can_preview(prompts: &SamPromptSet) -> bool {
@@ -14388,6 +15704,21 @@ fn VolumePane() -> impl IntoView {
                     </div>
                 }.into_any()
             }}
+            <details class="pane-menu" on:pointerdown=|ev| ev.stop_propagation() on:wheel=|ev| ev.stop_propagation()>
+                <summary title="3D view options" aria-label="3D view options">"…"</summary>
+                <div class="pane-menu-popover">
+                    <strong>"3D view"</strong>
+                    <label title="Show intensity image volumes while retaining segmentation and object overlays">
+                        <input type="checkbox" prop:checked=move || session.image_volume_visible.get()
+                            on:change=move |ev| {
+                                session.image_volume_visible.set(event_target_checked(&ev));
+                                session.object_marker_cache.set_value(None);
+                                session.request_volume();
+                            }/>
+                        " Show image volumes"
+                    </label>
+                </div>
+            </details>
             <span class="pane-label">"3D"</span>
             <CubePane/>
         </div>
@@ -14723,6 +16054,7 @@ fn Sidebar() -> impl IntoView {
                     <div class="hint">"Each channel's window start is its transparency cutoff and its opacity scales alpha; depth changes how far the ray sees before it saturates."</div>
                 </div>
             </Show>
+            <BookmarkControls/>
             <MovieControls/>
             <FeatureControls/>
             <SamObjectControls/>
@@ -14742,6 +16074,52 @@ fn Sidebar() -> impl IntoView {
                 <div class="hint">"Another configured OME-Zarr rendered in its own box over this one; its levels are chosen per layer."</div>
             </div>
         </aside>
+    }
+}
+
+#[component]
+fn BookmarkControls() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let expanded = RwSignal::new(false);
+    view! {
+        <div class="layer-block bookmark-controls">
+            <div class="card-header section-card-header">
+                <button class="card-disclosure" aria-label="Show or hide bookmarks" aria-expanded=move||expanded.get().to_string()
+                    on:click=move |_|expanded.update(|value|*value=!*value)>{move||if expanded.get(){"▼"}else{"▶"}}</button>
+                <h3>"Bookmarks"</h3>
+                <button class="plain-button compact-button" title="Create a link to the current view" on:click=move |_|session.share_current_view()>"Share"</button>
+                <button class="plain-button compact-button" on:click=move |_|{
+                    if let Ok(Some(name))=window().prompt_with_message_and_default("Bookmark name","View") {
+                        let name=name.trim(); if !name.is_empty(){session.create_bookmark(name.into())}
+                    }
+                }>"Save"</button>
+            </div>
+            <Show when=move||expanded.get()>
+                <Show when=move||!session.bookmarks.get().is_empty() fallback=||view!{<div class="hint">"No saved views."</div>}>
+                    <div class="movie-list">
+                        {move||session.bookmarks.get().into_iter().map(|bookmark|{
+                            let open_id=bookmark.id.clone(); let update_enabled_id=bookmark.id.clone(); let update_id=bookmark.id.clone(); let share_id=bookmark.id.clone(); let delete_id=bookmark.id.clone(); let selected_id=bookmark.id.clone();
+                            view!{<div class="movie-list-row" class:selected=move||session.active_bookmark.get().is_some_and(|v|v.id==selected_id)>
+                                <button class="plain-button movie-open" on:click=move |_|session.open_bookmark(open_id.clone())><span>{bookmark.name}</span></button>
+                                <button class="icon-button" title="Replace with current view" disabled=move||!session.active_bookmark.get().is_some_and(|v|v.id==update_enabled_id) on:click=move |_|session.update_bookmark_from_current(update_id.clone())>"↻"</button>
+                                <button class="icon-button" title="Create shared link" on:click=move |_|session.share_bookmark(share_id.clone())>"↗"</button>
+                                <button class="icon-button" title="Delete bookmark" on:click=move |_|if window().confirm_with_message("Delete this bookmark?").unwrap_or(false){session.delete_bookmark(delete_id.clone())}>"×"</button>
+                            </div>}
+                        }).collect_view()}
+                    </div>
+                </Show>
+                <Show when=move||!session.shared_views.get().is_empty()>
+                    <div class="hint">"Shared links"</div>
+                    <div class="movie-list">{move||session.shared_views.get().into_iter().map(|share|{
+                        let show_token=share.token.clone(); let revoke_token=share.token.clone(); let label=share.source_bookmark_id.as_deref().and_then(|id|session.bookmarks.get_untracked().into_iter().find(|bookmark|bookmark.id==id).map(|bookmark|bookmark.name)).unwrap_or_else(||"Current view".into());
+                        view!{<div class="movie-list-row">
+                            <button class="plain-button movie-open" title="Show link" on:click=move |_|show_share_link(&format!("/?sharedView={show_token}"))><span>{label}</span><small>{share.token.chars().take(12).collect::<String>()}</small></button>
+                            <button class="icon-button" title="Revoke shared link" on:click=move |_|if window().confirm_with_message("Revoke this shared link?").unwrap_or(false){session.revoke_shared_view(revoke_token.clone())}>"×"</button>
+                        </div>}
+                    }).collect_view()}</div>
+                </Show>
+            </Show>
+        </div>
     }
 }
 
@@ -14920,13 +16298,17 @@ fn movie_track_label(track: &MovieTrack) -> String {
             ["X", "Y", "Z"].get(*axis as usize).unwrap_or(&"?")
         ),
         MovieTrack::DepthScale { .. } => "Ray depth".into(),
-        MovieTrack::ChannelEnabled { channel_id, .. } => format!("Channel {channel_id} visibility"),
-        MovieTrack::ChannelColor { channel_id, .. } => format!("Channel {channel_id} colour"),
-        MovieTrack::ChannelWindow { channel_id, .. } => format!("Channel {channel_id} window"),
-        MovieTrack::ChannelOpacity { channel_id, .. } => format!("Channel {channel_id} opacity"),
-        MovieTrack::ChannelInverted { channel_id, .. } => format!("Channel {channel_id} inversion"),
-        MovieTrack::LayerOpacity { layer_id, .. } => format!("Layer {layer_id} opacity"),
-        MovieTrack::LayerVisibility { layer_id, .. } => format!("Layer {layer_id} visibility"),
+        MovieTrack::ChannelEnabled { channel_key, .. } => {
+            format!("Channel {channel_key} visibility")
+        }
+        MovieTrack::ChannelColor { channel_key, .. } => format!("Channel {channel_key} colour"),
+        MovieTrack::ChannelWindow { channel_key, .. } => format!("Channel {channel_key} window"),
+        MovieTrack::ChannelOpacity { channel_key, .. } => format!("Channel {channel_key} opacity"),
+        MovieTrack::ChannelInverted { channel_key, .. } => {
+            format!("Channel {channel_key} inversion")
+        }
+        MovieTrack::LayerOpacity { layer_key, .. } => format!("Layer {layer_key} opacity"),
+        MovieTrack::LayerVisibility { layer_key, .. } => format!("Layer {layer_key} visibility"),
     }
 }
 
@@ -15026,6 +16408,7 @@ fn SamObjectControls() -> impl IntoView {
                             session.sam_model_revision_id.set((!revision.is_empty()).then_some(revision));
                             session.sam_preview.set(None);
                             session.sam_corrections.set(Vec::new());
+                            session.sam_correction_redo.set(Vec::new());
                             session.queue_sam_work_area_save();
                             session.status.set("Segmentation model changed; run Preview again".into());
                         }>
@@ -15118,13 +16501,14 @@ fn FeatureControls() -> impl IntoView {
     view! {
         <Show when=move||!session.label_layers.get().is_empty()>
             <div class="layer-block"><h3>"Labels"</h3>
-            {move||session.label_layers.get().into_iter().map(|label|{let name=label.summary.name.clone();let expand_name=name.clone();let edit_name=name.clone();let opacity_name=name.clone();let color_name=name.clone();let outline_name=name.clone();let hover_outline_name=name.clone();let fragment_name=name.clone();let isolate_name=name.clone();let selected_color_name=name.clone();let shade_name=name.clone();let shape_name=name.clone();let toggled_name=name.clone();let restore_name=name.clone();let delete_name=name.clone();let merge_name=name.clone();let undo_name=name.clone();let segment_map=label.segment_map.clone();let can_edit_map=label.summary.has_segment_map||segment_map.as_ref().is_some_and(|map|map.present);let merge_pick=label.merge_pick;let color_domains=label.summary.identity_graph.as_ref().and_then(|metadata|ngff_label_map::IdentityGraph::new(metadata.clone()).ok().map(|graph|(metadata,graph))).map(|(metadata,graph)|metadata.domains.iter().filter(|(domain,descriptor)|descriptor.role!="fragment"&&domain!=&&metadata.default_display_domain&&graph.path(&metadata.default_display_domain,domain).is_ok()).map(|(domain,descriptor)|(domain.clone(),descriptor.role.clone())).collect::<Vec<_>>()).unwrap_or_default();view!{
+            {move||session.label_layers.get().into_iter().map(|label|{let name=label.summary.name.clone();let expand_name=name.clone();let edit_name=name.clone();let opacity_name=name.clone();let color_name=name.clone();let outline_name=name.clone();let hover_outline_name=name.clone();let fragment_name=name.clone();let isolate_name=name.clone();let selected_color_mode_name=name.clone();let selected_color_name=name.clone();let shade_name=name.clone();let shape_name=name.clone();let toggled_name=name.clone();let restore_name=name.clone();let delete_name=name.clone();let merge_name=name.clone();let undo_name=name.clone();let segment_map=label.segment_map.clone();let can_edit_map=label.summary.has_segment_map||segment_map.as_ref().is_some_and(|map|map.present);let merge_pick=label.merge_pick;let selection_count=label.selections().count();let color_domains=label.summary.identity_graph.as_ref().and_then(|metadata|ngff_label_map::IdentityGraph::new(metadata.clone()).ok().map(|graph|(metadata,graph))).map(|(metadata,graph)|metadata.domains.iter().filter(|(domain,descriptor)|descriptor.role!="fragment"&&domain!=&&metadata.default_display_domain&&graph.path(&metadata.default_display_domain,domain).is_ok()).map(|(domain,descriptor)|(domain.clone(),descriptor.role.clone())).collect::<Vec<_>>()).unwrap_or_default();view!{
                 <div class="feature-card">
                     <div class="card-header">
                         <button class="card-disclosure" aria-label="Show or hide label settings" aria-expanded=label.expanded.to_string() on:click=move|_|session.label_layers.update(|layers|if let Some(layer)=layers.iter_mut().find(|layer|layer.summary.name==expand_name){layer.expanded=!layer.expanded})>{if label.expanded{"▼"}else{"▶"}}</button>
                         <label class="card-title"><input type="checkbox" prop:checked=label.visible on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==edit_name){v.visible=checked});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>{name.clone()}</label>
                         {label.summary.has_color_table.then(||view!{<span class="layer-meta">"image-label colors"</span>})}
                         {(label.summary.timepoints>1).then(||{let count=label.summary.timepoints;view!{<span class="layer-meta">{move||format!("frame {} of {count}",session.timepoint.get().min(count-1)+1)}</span>}})}
+                        {(selection_count>0).then(||view!{<span class="layer-meta">{format!("{selection_count} selected")}</span>})}
                         <CardMenu on_delete=Callback::new(move |_|session.trash_segmentation(delete_name.clone()))/>
                     </div>
                     <div class="card-content" class:hidden=!label.expanded>
@@ -15137,7 +16521,8 @@ fn FeatureControls() -> impl IntoView {
                         </div>
                         <div class="row label-visualization-controls">
                             <label class="compact-control" title="Choose how the selected identity from this label layer is rendered in 3D">"Selected in 3D "<select prop:value=if !label.highlight_selected_3d{"none"}else if !label.selected_surface_only{"filled"}else if label.selected_surface_excludes_volume_boundary{"surface-inner"}else{"surface-edge"} on:change=move|ev|{let mode=event_target_value(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==shape_name){v.highlight_selected_3d=mode!="none";v.selected_surface_only=matches!(mode.as_str(),"surface-edge"|"surface-inner");v.selected_surface_excludes_volume_boundary=mode=="surface-inner"});session.object_marker_cache.set_value(None);session.request_volume();}><option value="none">"None"</option><option value="filled">"Filled volume"</option><option value="surface-edge">"Surface · include volume edge"</option><option value="surface-inner">"Surface · exclude volume edge"</option></select></label>
-                            <label title="Color of this label layer's selected mask in 3D">"Color "<input type="color" prop:value=color_hex(label.selected_3d_color) on:input=move|ev|if let Some(color)=parse_color_hex(&event_target_value(&ev)){session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==selected_color_name){v.selected_3d_color=color});session.object_marker_cache.set_value(None);session.request_volume();}/></label>
+                            <label class="compact-control" title="Use each selected identity's categorical label color, or override it">"3D color "<select prop:value=if label.selected_3d_color.is_none(){"label"}else{"custom"} on:change=move|ev|{let custom=event_target_value(&ev)=="custom";session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==selected_color_mode_name){v.selected_3d_color=custom.then_some(v.selected_3d_color.unwrap_or([0,229,255]))});session.object_marker_cache.set_value(None);session.request_volume();}><option value="label">"Label color"</option><option value="custom">"Custom"</option></select></label>
+                            {label.selected_3d_color.map(|custom|view!{<label title="Custom color for this label layer's selected masks in 3D"><input type="color" aria-label="Custom selected-mask color" prop:value=color_hex(custom) on:input=move|ev|if let Some(color)=parse_color_hex(&event_target_value(&ev)){session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==selected_color_name){v.selected_3d_color=Some(color)});session.object_marker_cache.set_value(None);session.request_volume();}/></label>})}
                             <label title="Shade the selected mask using smoothed boundary normals"><input type="checkbox" disabled=!label.highlight_selected_3d prop:checked=label.shade_selected_3d on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==shade_name){v.shade_selected_3d=checked});session.object_marker_cache.set_value(None);session.request_volume();}/>" Shade mask"</label>
                         </div>
                         <label><input type="checkbox" prop:checked=label.toggled_only on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==toggled_name){v.toggled_only=checked});session.tile_generation.update(|v|*v=v.wrapping_add(1));}/>" Included IDs only"</label>

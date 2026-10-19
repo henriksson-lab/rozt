@@ -136,7 +136,7 @@ pub fn run(context: MovieJobContext<'_>, payload: MovieRenderJobPayload) -> Resu
                     scene
                         .layers
                         .iter()
-                        .find(|state| state.id == format!("annotation:{}", layer.id))
+                        .find(|state| state.stable_key == format!("annotation:{}", layer.id))
                         .map_or(layer.visible, |state| state.visible)
                 })
                 .flat_map(|layer| layer.annotations.iter().cloned())
@@ -411,11 +411,11 @@ pub(crate) fn apply_scene(
         let source = captured_layer.and_then(|value| value.source_dataset.as_deref());
         for channel in &layer.channels {
             let captured = scene.channels.iter().find(|value| {
-                let Some((channel_source, index)) = value.id.rsplit_once(':') else {
-                    return false;
-                };
-                index.parse::<usize>().ok() == Some(channel.source_index)
-                    && source.is_none_or(|source| source == channel_source)
+                source.is_none_or(|source| source == value.dataset_id)
+                    && match (&value.channel_name, &channel.label) {
+                        (Some(left), Some(right)) => left == right,
+                        _ => value.source_index_fallback == channel.source_index,
+                    }
             });
             let Some(captured) = captured else { continue };
             session

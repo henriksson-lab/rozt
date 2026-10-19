@@ -32,6 +32,7 @@ mod pyramid_job;
 mod sam_mask_store;
 mod sam_worker;
 mod tracking;
+mod view_store;
 use annotation_snapshot_store::AnnotationSnapshotStore;
 use annotation_store::{
     AnnotationLayer, AnnotationSaveReport, AnnotationStore, RoiSaveReport, RoiTableSummary,
@@ -44,6 +45,7 @@ use model_catalog::{BaseModelRuntime, ModelCatalog};
 use movie_store::MovieStore;
 use sam_mask_store::SamMaskStore;
 use sam_worker::{SamImage, SamWorker};
+use view_store::ViewStore;
 
 use axum::{
     body::Body,
@@ -562,6 +564,7 @@ struct AppState {
     sam_masks: SamMaskStore,
     annotation_snapshots: AnnotationSnapshotStore,
     movies: MovieStore,
+    views: ViewStore,
     /// Palace tasks are not yet cancellable. The dispatcher retains one active task and only
     /// the newest waiting request, preventing an unbounded stale-render backlog.
     render_queue: mpsc::Sender<FrameJob>,
@@ -1330,6 +1333,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(root) => MovieStore::open(root.join("movies"))?,
         None => MovieStore::default(),
     };
+    let views = match &state_root {
+        Some(root) => ViewStore::open(root.join("views"))?,
+        None => ViewStore::default(),
+    };
     let state = AppState {
         datasets: Arc::new(RwLock::new(datasets)),
         overlays: Arc::new(RwLock::new(overlays)),
@@ -1347,6 +1354,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         sam_masks,
         annotation_snapshots,
         movies,
+        views,
     };
     let evicting_sessions = state.sessions.clone();
     state
@@ -1537,6 +1545,28 @@ fn app_router(
             get(movie_keyframe_thumbnail),
         )
         .route(
+            "/v1/datasets/{dataset}/bookmarks",
+            get(list_bookmarks).post(create_bookmark),
+        )
+        .route(
+            "/v1/datasets/{dataset}/bookmarks/{id}",
+            get(get_bookmark)
+                .put(update_bookmark)
+                .delete(delete_bookmark),
+        )
+        .route(
+            "/v1/datasets/{dataset}/bookmarks/{id}/shares",
+            post(share_bookmark),
+        )
+        .route(
+            "/v1/datasets/{dataset}/shared-views",
+            get(list_shared_views).post(share_current_view),
+        )
+        .route(
+            "/v1/shared-views/{token}",
+            get(get_shared_view).delete(revoke_shared_view),
+        )
+        .route(
             "/v1/datasets/{dataset}/sam/work-areas",
             get(list_sam_work_areas).post(create_sam_work_area),
         )
@@ -1697,6 +1727,10 @@ fn app_router(
         .route(
             "/v1/datasets/{dataset}/labels/{label}/segment-map/detach",
             post(detach_dataset_fragment),
+        )
+        .route(
+            "/v1/datasets/{dataset}/labels/{label}/paint",
+            post(paint_dataset_label),
         )
         .route(
             "/v1/datasets/{dataset}/labels/{label}/segment-map/segments/{segment}",
@@ -3027,6 +3061,148 @@ async fn list_movies(
         .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
 }
 
+async fn list_bookmarks(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(dataset): AxumPath<String>,
+) -> Result<Json<Vec<newvolim_protocol::BookmarkSummary>>, ApiError> {
+    state.resolve_dataset(&dataset)?;
+    state
+        .views
+        .list(&identity.0, &dataset)
+        .map(Json)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
+}
+
+async fn create_bookmark(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(dataset): AxumPath<String>,
+    Json(request): Json<newvolim_protocol::BookmarkCreate>,
+) -> Result<(StatusCode, Json<newvolim_protocol::Bookmark>), ApiError> {
+    let root = state.resolve_dataset(&dataset)?;
+    let revision = zarr_metadata_revision(&root).ok();
+    state
+        .views
+        .create(&identity.0, &dataset, revision, request)
+        .map(|value| (StatusCode::CREATED, Json(value)))
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+}
+
+async fn get_bookmark(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath((dataset, id)): AxumPath<(String, String)>,
+) -> Result<Json<newvolim_protocol::Bookmark>, ApiError> {
+    state.resolve_dataset(&dataset)?;
+    state
+        .views
+        .get(&identity.0, &dataset, &id)
+        .map(Json)
+        .map_err(|message| (StatusCode::NOT_FOUND, message))
+}
+
+async fn update_bookmark(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath((dataset, id)): AxumPath<(String, String)>,
+    Json(request): Json<newvolim_protocol::BookmarkUpdate>,
+) -> Result<Json<newvolim_protocol::Bookmark>, ApiError> {
+    state.resolve_dataset(&dataset)?;
+    state
+        .views
+        .update(&identity.0, &dataset, &id, request)
+        .map(Json)
+        .map_err(|message| {
+            (
+                if message.starts_with("bookmark revision changed") {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::BAD_REQUEST
+                },
+                message,
+            )
+        })
+}
+
+async fn delete_bookmark(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath((dataset, id)): AxumPath<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    state.resolve_dataset(&dataset)?;
+    state
+        .views
+        .delete(&identity.0, &dataset, &id)
+        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn share_bookmark(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath((dataset, id)): AxumPath<(String, String)>,
+) -> Result<(StatusCode, Json<newvolim_protocol::ShareLink>), ApiError> {
+    state.resolve_dataset(&dataset)?;
+    state
+        .views
+        .share_bookmark(&identity.0, &dataset, &id)
+        .map(|value| (StatusCode::CREATED, Json(value)))
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+}
+
+async fn share_current_view(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(dataset): AxumPath<String>,
+    Json(request): Json<newvolim_protocol::ShareCurrentView>,
+) -> Result<(StatusCode, Json<newvolim_protocol::ShareLink>), ApiError> {
+    let root = state.resolve_dataset(&dataset)?;
+    let revision = zarr_metadata_revision(&root).ok();
+    state
+        .views
+        .share_current(&identity.0, &dataset, revision, request)
+        .map(|value| (StatusCode::CREATED, Json(value)))
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+}
+
+async fn list_shared_views(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(dataset): AxumPath<String>,
+) -> Result<Json<Vec<newvolim_protocol::SharedViewSummary>>, ApiError> {
+    state.resolve_dataset(&dataset)?;
+    state
+        .views
+        .list_shares(&identity.0, &dataset)
+        .map(Json)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
+}
+
+async fn get_shared_view(
+    State(state): State<AppState>,
+    AxumPath(token): AxumPath<String>,
+) -> Result<Json<newvolim_protocol::SharedView>, ApiError> {
+    let value = state
+        .views
+        .shared(&token)
+        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+    state.resolve_dataset(&value.dataset_id)?;
+    Ok(Json(value))
+}
+
+async fn revoke_shared_view(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(token): AxumPath<String>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .views
+        .revoke(&identity.0, &token)
+        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn create_movie(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
@@ -3142,7 +3318,7 @@ async fn movie_keyframe_thumbnail(
                 scene
                     .layers
                     .iter()
-                    .find(|state| state.id == format!("annotation:{}", layer.id))
+                    .find(|state| state.stable_key == format!("annotation:{}", layer.id))
                     .map_or(layer.visible, |state| state.visible)
             })
             .flat_map(|layer| layer.annotations)
@@ -7093,6 +7269,29 @@ async fn detach_dataset_fragment(
         .map_err(segment_map_error)
 }
 
+/// One pick-and-paint drag against a fragment/supervoxel label layer. The target identity is
+/// frozen from pointer-down and every touched fragment is committed as one map revision.
+async fn paint_dataset_label(
+    State(state): State<AppState>,
+    identity: Option<Extension<Identity>>,
+    AxumPath((dataset, label)): AxumPath<(String, String)>,
+    Json(request): Json<newvolim_protocol::LabelPaintRequest>,
+) -> Result<Json<newvolim_protocol::LabelPaintResponse>, ApiError> {
+    let root = state.resolve_features(&dataset)?;
+    let features = state.features.clone();
+    let author = identity.map(|Extension(identity)| identity.0);
+    tokio::task::spawn_blocking(move || features.paint_fragments(&root, &label, request, author))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "label paint task failed".into(),
+            )
+        })?
+        .map(Json)
+        .map_err(segment_map_error)
+}
+
 /// `GET .../labels/{label}/segment-map/segments/{segment}`: a segment's fragments.
 async fn dataset_segment_info(
     State(state): State<AppState>,
@@ -8582,7 +8781,8 @@ fn start_render(job: FrameJob, completed_tx: &mpsc::UnboundedSender<RenderComple
                                             .layers
                                             .iter()
                                             .find(|state| {
-                                                state.id == format!("annotation:{}", layer.id)
+                                                state.stable_key
+                                                    == format!("annotation:{}", layer.id)
                                             })
                                             .map_or(layer.visible, |state| state.visible)
                                     })
@@ -10039,6 +10239,7 @@ mod tests {
             sam_masks: SamMaskStore::default(),
             annotation_snapshots: AnnotationSnapshotStore::default(),
             movies: MovieStore::default(),
+            views: ViewStore::default(),
         };
         let app = app_router(state, Vec::new(), None);
         let call = |method: &str, uri: &str, headers: Option<&HeaderMap>| {
@@ -10183,6 +10384,7 @@ mod tests {
             sam_masks: SamMaskStore::default(),
             annotation_snapshots: AnnotationSnapshotStore::default(),
             movies: MovieStore::default(),
+            views: ViewStore::default(),
         };
         let app = app_router(state, Vec::new(), None);
         let call = |method: &'static str, uri: String, body: Option<serde_json::Value>| {
@@ -10323,6 +10525,7 @@ mod tests {
             sam_masks: SamMaskStore::default(),
             annotation_snapshots: AnnotationSnapshotStore::default(),
             movies: MovieStore::default(),
+            views: ViewStore::default(),
         };
         let app = app_router(state, Vec::new(), None);
         let call = |method: &'static str, uri: String, body: Option<serde_json::Value>| {
@@ -10442,6 +10645,7 @@ mod tests {
             sam_masks: SamMaskStore::default(),
             annotation_snapshots: AnnotationSnapshotStore::default(),
             movies: MovieStore::default(),
+            views: ViewStore::default(),
         };
         let app = app_router(
             state,
@@ -10529,6 +10733,7 @@ mod tests {
                 sam_masks: SamMaskStore::default(),
                 annotation_snapshots: AnnotationSnapshotStore::default(),
                 movies: MovieStore::default(),
+                views: ViewStore::default(),
             },
             vec![],
             None,
@@ -10626,6 +10831,7 @@ mod tests {
                 sam_masks: SamMaskStore::default(),
                 annotation_snapshots: AnnotationSnapshotStore::default(),
                 movies: MovieStore::default(),
+                views: ViewStore::default(),
             }
         };
         let get = |app: Router, uri: &str| {
@@ -10707,6 +10913,7 @@ mod tests {
             sam_masks: SamMaskStore::default(),
             annotation_snapshots: AnnotationSnapshotStore::default(),
             movies: MovieStore::default(),
+            views: ViewStore::default(),
         };
         let app = app_router(state, vec![], None);
         let call = |app: Router, method: &str, uri: &str, body: Option<String>| {
@@ -10879,6 +11086,7 @@ mod tests {
             sam_masks: SamMaskStore::default(),
             annotation_snapshots: AnnotationSnapshotStore::default(),
             movies: MovieStore::default(),
+            views: ViewStore::default(),
         };
         let app = app_router(state, vec![], None);
         let call = |app: Router, method: &str, uri: String, body: Option<String>| {
@@ -11052,6 +11260,7 @@ mod tests {
             sam_masks: SamMaskStore::default(),
             annotation_snapshots: AnnotationSnapshotStore::default(),
             movies: MovieStore::default(),
+            views: ViewStore::default(),
         };
         let app = app_router(state.clone(), vec![], None);
 

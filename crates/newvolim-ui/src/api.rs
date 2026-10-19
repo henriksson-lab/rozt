@@ -8,30 +8,35 @@
 //! those tests run with the workspace.
 
 pub use newvolim_protocol::{
-    decode_sam_preview_binary, encode_sam_mask_patch, AnnotationClassDefinition,
+    decode_sam_preview_binary, encode_sam_mask_patch, AnalysisView, AnnotationClassDefinition,
     AnnotationClassSchema, AnnotationDataSplit, AnnotationSnapshotCreate,
-    AnnotationSnapshotSelection, AnnotationSnapshotSummary, AuthSession, Axis3, CellposeJobPayload,
-    JobDefinitionSummary, JobDetail, JobEventPage, JobLabelPreviewSummary, JobLifecycleState,
-    JobLogSlice, JobNotification, JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget,
-    JobPhaseProgress, JobRunProgress, JobSubmission, JobSummary, JobTileState, LoginRequest,
-    MeasureLabelsJobPayload, ModelAliasRequest, ModelArchiveRequest, ModelTrainingScope,
-    MovieCamera, MovieChannelState, MovieEasing, MovieLayerKind, MovieLayerState,
-    MovieOutputFormat, MovieOverlayState, MovieProject, MovieProjectCreate, MovieProjectSummary,
-    MovieProjectUpdate, MovieProjection, MovieRenderJobPayload, MovieRenderQuality,
-    MovieRenderSettings, MovieSceneKeyframe, MovieTrack, ObjectOverlayRequest, OrthogonalPlane,
-    PerPlane, PlaneFrame, QuaternionKeyframe, RegisterMergeJobPayload, ReviewMutation,
-    ReviewOperation, SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamBoxPrompt,
-    SamMaskCandidate, SamMaskMode, SamMaskPatch, SamMaskPatchHeader, SamMaskSessionCreate,
-    SamMaskSessionRef, SamMaskSessionState, SamMaskShape, SamMaskStroke, SamMaskTileDescriptor,
-    SamMaskTilePlanes, SamPointPrompt, SamPreviewRequest, SamPreviewResponse, SamPromptSet,
+    AnnotationSnapshotSelection, AnnotationSnapshotSummary, AuthSession, Axis3, Bookmark,
+    BookmarkCreate, BookmarkSummary, BookmarkUpdate, CellposeJobPayload, JobDefinitionSummary,
+    JobDetail, JobEventPage, JobLabelPreviewSummary, JobLifecycleState, JobLogSlice,
+    JobNotification, JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget,
+    JobPhaseProgress, JobRunProgress, JobSubmission, JobSummary, JobTileState, JobViewerLink,
+    LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintResponse, LabelPaintTarget,
+    LoginRequest, MeasureLabelsJobPayload, ModelAliasRequest, ModelArchiveRequest,
+    ModelTrainingScope, MovieCamera, MovieChannelState, MovieEasing, MovieLabelState,
+    MovieLayerKind, MovieLayerState, MovieOutputFormat, MovieOverlayState, MovieProject,
+    MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate, MovieProjection,
+    MovieRenderJobPayload, MovieRenderQuality, MovieRenderSettings, MovieSceneKeyframe,
+    MovieSelectedLabel3dMode, MovieTrack, ObjectOverlayRequest, OrthogonalPlane, PerPlane,
+    PlaneFrame, QuaternionKeyframe, RegisterMergeJobPayload, ReviewMutation, ReviewOperation,
+    SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamBoxPrompt, SamMaskCandidate,
+    SamMaskMode, SamMaskPatch, SamMaskPatchHeader, SamMaskSessionCreate, SamMaskSessionRef,
+    SamMaskSessionState, SamMaskShape, SamMaskStroke, SamMaskTileDescriptor, SamMaskTilePlanes,
+    SamPointPrompt, SamPreviewRequest, SamPreviewResponse, SamPromptSet,
     SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationDirection,
     SamPropagationRequest, SamPropagationState, SamPropagationStatus, SamRleMask,
     SamWholeImageJobPayload, SamWorkArea, SamWorkAreaChannel, SamWorkAreaCreate,
-    SamWorkAreaImageRecipe, SamWorkAreaUpdate, ScalarKeyframe, SceneSnapshot,
+    SamWorkAreaImageRecipe, SamWorkAreaUpdate, SavedChannelWindow, SavedGateClause,
+    SavedGateDefinition, SavedGatePlot, SavedPanePreset, ScalarKeyframe, SceneSnapshot,
     SegmentationModelRevision, SegmentationPromptCapability, SelectedLabel3dRequest,
-    StardistJobPayload, TrackingEditRequest, TrackingEditResponse, TrainSamDecoderJobPayload,
-    U32Keyframe, Vec3Keyframe, MOVIE_SCHEMA_VERSION, SAM_MASK_PATCH_CONTENT_TYPE,
-    SAM_MASK_TILE_SIDE,
+    ShareCurrentView, ShareLink, SharedView, SharedViewSummary, StardistJobPayload,
+    TrackingEditRequest, TrackingEditResponse, TrainSamDecoderJobPayload, U32Keyframe,
+    Vec3Keyframe, ViewerSnapshot, WorkspaceView, MOVIE_SCHEMA_VERSION, SAM_MASK_PATCH_CONTENT_TYPE,
+    SAM_MASK_TILE_SIDE, VIEWER_SNAPSHOT_VERSION,
 };
 use newvolim_protocol::{LabelTileQuery, ObjectsQuery};
 use newvolim_scene::qupath::Annotation;
@@ -41,8 +46,40 @@ pub fn jobs_url(origin: &str) -> String {
     format!("{origin}/v1/jobs")
 }
 
+pub fn label_paint_url(origin: &str, dataset: &str, label: &str) -> String {
+    format!(
+        "{origin}/v1/datasets/{}/labels/{}/paint",
+        encode_path(dataset),
+        encode_path(label)
+    )
+}
+
 pub fn movies_url(origin: &str, dataset: &str) -> String {
     format!("{origin}/v1/datasets/{}/movies", encode_path(dataset))
+}
+
+pub fn bookmarks_url(origin: &str, dataset: &str) -> String {
+    format!("{origin}/v1/datasets/{}/bookmarks", encode_path(dataset))
+}
+
+pub fn bookmark_url(origin: &str, dataset: &str, id: &str) -> String {
+    format!("{}/{}", bookmarks_url(origin, dataset), encode_path(id))
+}
+
+pub fn bookmark_share_url(origin: &str, dataset: &str, id: &str) -> String {
+    format!(
+        "{}/{}/shares",
+        bookmarks_url(origin, dataset),
+        encode_path(id)
+    )
+}
+
+pub fn shared_views_url(origin: &str, dataset: &str) -> String {
+    format!("{origin}/v1/datasets/{}/shared-views", encode_path(dataset))
+}
+
+pub fn shared_view_url(origin: &str, token: &str) -> String {
+    format!("{origin}/v1/shared-views/{}", encode_path(token))
 }
 
 pub fn movie_url(origin: &str, dataset: &str, id: &str) -> String {

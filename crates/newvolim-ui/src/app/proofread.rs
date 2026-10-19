@@ -27,6 +27,8 @@ fn typed_display_entity(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProofTool {
     Select,
+    /// Sample a segment on pointer-down and paint that frozen identity for the whole drag.
+    Paint,
     /// Click segment A, then segment B.
     Merge,
     /// Place seed points of part A and part B inside one segment, then Apply.
@@ -39,6 +41,7 @@ impl ProofTool {
     pub fn label(self) -> &'static str {
         match self {
             Self::Select => "Select",
+            Self::Paint => "Paint",
             Self::Merge => "Merge",
             Self::Split => "Split",
             Self::Detach => "Detach",
@@ -48,6 +51,7 @@ impl ProofTool {
     fn title(self) -> &'static str {
         match self {
             Self::Select => "Select a segment (V)",
+            Self::Paint => "Pick an object and paint its identity; start on background to erase (B)",
             Self::Merge => "Merge: click segment A, then segment B (M)",
             Self::Split => "Split: click seeds of part A and part B inside one segment, then Apply or Enter; Esc cancels (S)",
             Self::Detach => "Detach: click a fragment to move it into a new segment (D)",
@@ -57,6 +61,7 @@ impl ProofTool {
     fn key(self) -> &'static str {
         match self {
             Self::Select => "v",
+            Self::Paint => "b",
             Self::Merge => "m",
             Self::Split => "s",
             Self::Detach => "d",
@@ -71,7 +76,7 @@ pub enum SeedSide {
     B,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProofreadState {
     /// The label layer being inspected or edited; `None` picks a visible layer, then the first.
     pub layer: Option<String>,
@@ -88,6 +93,32 @@ pub struct ProofreadState {
     /// The last result or error, shown in the ribbon.
     pub message: Option<String>,
     pub busy: bool,
+    /// Brush diameter in CSS pixels. The pane converts it to level-zero voxels per stroke.
+    pub paint_diameter: f64,
+    /// Continue painting the selected object even when a stroke starts on background.
+    pub paint_lock_target: bool,
+    pub paint_conflict: LabelPaintConflictPolicy,
+}
+
+impl Default for ProofreadState {
+    fn default() -> Self {
+        Self {
+            layer: None,
+            tool: None,
+            merge_first: None,
+            split_segment: None,
+            seeds_a: Vec::new(),
+            seeds_b: Vec::new(),
+            side: SeedSide::A,
+            selected: None,
+            selected_fragments: None,
+            message: None,
+            busy: false,
+            paint_diameter: 24.0,
+            paint_lock_target: false,
+            paint_conflict: LabelPaintConflictPolicy::Overwrite,
+        }
+    }
 }
 
 /// Proofreading commands carried by the label context menu.
@@ -205,6 +236,7 @@ impl Session {
         });
         self.label_layers.update(|layers| {
             if let Some(layer) = layers.iter_mut().find(|layer| layer.summary.name == name) {
+                layer.additional_selected.clear();
                 if id == 0 {
                     layer.selected = None;
                 } else if layer
@@ -270,6 +302,31 @@ impl Session {
         });
     }
 
+    /// Reflect the latest member of a multi-selection in the Mask ribbon without replacing the
+    /// retained label selection set.
+    pub(super) fn sync_proof_selection_target(self, name: &str, id: Option<u64>) {
+        let has_map = self.label_layers.get_untracked().iter().any(|layer| {
+            layer.summary.name == name
+                && (layer.summary.has_segment_map
+                    || layer.segment_map.as_ref().is_some_and(|map| map.present))
+        });
+        self.proofread.update(|state| {
+            state.layer = Some(name.to_owned());
+            state.selected = id;
+            state.selected_fragments = None;
+            state.message = Some(match id {
+                None => "No mask selected".into(),
+                Some(id) if has_map => format!("Selected segment {id}"),
+                Some(id) => format!("Selected mask ID {id}"),
+            });
+        });
+        self.status.set(match id {
+            None => "No mask selected".into(),
+            Some(id) if has_map => format!("Selected {name} · segment {id}"),
+            Some(id) => format!("Selected {name} · ID {id}"),
+        });
+    }
+
     /// Show only segment `id` of label `name`.
     pub(super) fn isolate_proof_segment(self, name: String, id: u64) {
         self.select_proof_segment(name.clone(), id);
@@ -283,7 +340,13 @@ impl Session {
 
     /// A click on the proofread layer while a proofreading tool is active. Returns whether the
     /// click was consumed.
-    pub(super) fn proof_click(self, name: &str, value: &LabelInspection, xyz: [u32; 3]) -> bool {
+    pub(super) fn proof_click(
+        self,
+        name: &str,
+        value: &LabelInspection,
+        xyz: [u32; 3],
+        additive: bool,
+    ) -> bool {
         let Some(tool) = self.proofread.with_untracked(|state| state.tool) else {
             return false;
         };
@@ -296,7 +359,12 @@ impl Session {
         }
         let id = value.id;
         match tool {
+            // Additive selection is owned by LabelUiState. Keep the ribbon's editing target on
+            // the latest identity, then let the caller toggle that identity in the retained set.
+            // Calling `select_proof_segment` here would apply its intentional replace semantics.
+            ProofTool::Select if additive => return false,
             ProofTool::Select => self.select_proof_segment(name.to_owned(), id),
+            ProofTool::Paint => return false,
             ProofTool::Merge => {
                 if id == 0 {
                     return true;
@@ -521,6 +589,114 @@ impl Session {
         });
     }
 
+    /// Commit a whole pick-and-paint drag as one revision. Target sampling is authoritative on the
+    /// server; a locked target is a typed display entity from the active label's identity graph.
+    pub(super) fn paint_label_stroke(
+        self,
+        plane: Plane,
+        points: Vec<[f64; 2]>,
+        diameter_level_zero: f64,
+        sample_xyz: [u32; 3],
+    ) {
+        let Some(layer) = self.proof_layer() else {
+            self.proof_message("Choose a mask layer first");
+            return;
+        };
+        let name = layer.summary.name.clone();
+        let (locked, selected, conflict) = self.proofread.with_untracked(|state| {
+            (
+                state.paint_lock_target,
+                state.selected,
+                state.paint_conflict,
+            )
+        });
+        let target = if locked {
+            let Some(id) = selected else {
+                self.proof_message("Select a mask before locking the paint target");
+                return;
+            };
+            let Some(entity) =
+                typed_display_entity(&layer.summary, id, self.timepoint.get_untracked())
+            else {
+                self.proof_message("This layer has no typed display identity to lock");
+                return;
+            };
+            LabelPaintTarget::Entity { entity }
+        } else {
+            LabelPaintTarget::PickAtStart
+        };
+        let request = LabelPaintRequest {
+            expected_revision: self.proof_revision(&name),
+            plane,
+            cut: self.crosshair.get_untracked()[plane.axes().2],
+            timepoint: self.timepoint.get_untracked(),
+            sample_xyz,
+            target,
+            diameter_level_zero,
+            points,
+            conflict_policy: conflict,
+        };
+        let Some(dataset) = self.dataset.get_untracked() else {
+            return;
+        };
+        let url = label_paint_url(&self.origin.get_untracked(), &dataset, &name);
+        self.proofread.update(|state| {
+            state.busy = true;
+            state.message = Some("Painting mask…".into());
+        });
+        spawn_local(async move {
+            match post_json::<LabelPaintResponse, _>(&url, &request).await {
+                Ok(response) => {
+                    self.label_layers.update(|layers| {
+                        if let Some(status) = layers
+                            .iter_mut()
+                            .find(|layer| layer.summary.name == name)
+                            .and_then(|layer| layer.segment_map.as_mut())
+                        {
+                            status.revision = response.revision;
+                        }
+                    });
+                    self.proof_message(format!(
+                        "Painted {} fragment(s) as {}",
+                        response.changed,
+                        if response.target_id == 0 {
+                            "background".into()
+                        } else {
+                            format!("ID {}", response.target_id)
+                        }
+                    ));
+                    let inspect_url = label_value_url(
+                        &self.origin.get_untracked(),
+                        &dataset,
+                        &name,
+                        request.sample_xyz[0],
+                        request.sample_xyz[1],
+                        request.sample_xyz[2],
+                        request.timepoint,
+                    );
+                    if let Ok(value) = get_json::<LabelInspection>(&inspect_url).await {
+                        self.select_proof_segment(name.clone(), value.id);
+                        self.label_layers.update(|layers| {
+                            if let Some(layer) =
+                                layers.iter_mut().find(|layer| layer.summary.name == name)
+                            {
+                                layer.select_inspection(value, false);
+                            }
+                        });
+                    }
+                    self.refresh_segment_maps(false);
+                    self.tile_generation
+                        .update(|value| *value = value.wrapping_add(1));
+                    self.feature_generation
+                        .update(|value| *value = value.wrapping_add(1));
+                    self.request_orthogonal();
+                    self.request_volume();
+                }
+                Err(message) => self.proof_failed(&name, "Paint", message),
+            }
+        });
+    }
+
     /// Undo (`redo == false`) or redo the proofread layer's latest map edit.
     pub(super) fn proof_history(self, redo: bool) {
         let Some(layer) = self.proof_layer() else {
@@ -624,6 +800,7 @@ impl Session {
         }
         for candidate in [
             ProofTool::Select,
+            ProofTool::Paint,
             ProofTool::Merge,
             ProofTool::Split,
             ProofTool::Detach,
@@ -696,7 +873,7 @@ pub fn ProofreadTab() -> impl IntoView {
         view! {
             <button class="tool-button" title=tool.title() aria-label=tool.label()
                 disabled=move || session.readonly() && tool != ProofTool::Select
-                    || (tool != ProofTool::Select && !can_edit_map())
+                    || (!matches!(tool, ProofTool::Select | ProofTool::Paint) && !can_edit_map())
                     || (tool == ProofTool::Split && !can_split())
                 class:active=move || state.with(|s| s.tool == Some(tool))
                     && session.annotation_tool.get() == AnnotationTool::Select
@@ -739,9 +916,38 @@ pub fn ProofreadTab() -> impl IntoView {
             </RibbonGroupView>
         </Show>
         <RibbonGroupView label="Tools">
-            {[ProofTool::Select, ProofTool::Merge, ProofTool::Split, ProofTool::Detach]
+            {[ProofTool::Select, ProofTool::Paint, ProofTool::Merge, ProofTool::Split, ProofTool::Detach]
                 .into_iter().map(tool_button).collect_view()}
         </RibbonGroupView>
+        <Show when=move || state.with(|s| s.tool == Some(ProofTool::Paint))>
+            <RibbonGroupView label="Brush">
+                <label class="sam-brush-size" title="Brush diameter in screen pixels">
+                    "Size"
+                    <input type="range" min="2" max="256" step="1"
+                        prop:value=move || state.with(|s| s.paint_diameter.to_string())
+                        on:input=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<f64>() {
+                            state.update(|s| s.paint_diameter = value.clamp(2.0, 512.0));
+                        } }/>
+                    <input class="sam-brush-number" type="number" min="2" max="512" step="1"
+                        prop:value=move || format!("{:.0}", state.with(|s| s.paint_diameter))
+                        on:change=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<f64>() {
+                            state.update(|s| s.paint_diameter = value.clamp(2.0, 512.0));
+                        } }/>
+                </label>
+                <label title="Keep painting the selected mask when a stroke starts elsewhere">
+                    <input type="checkbox" prop:checked=move || state.with(|s| s.paint_lock_target)
+                        on:change=move |ev| state.update(|s| s.paint_lock_target = event_target_checked(&ev))/>
+                    "Lock target"
+                </label>
+                <select aria-label="Paint overlap policy" title="What happens when the brush crosses another mask"
+                    on:change=move |ev| state.update(|s| s.paint_conflict = if event_target_value(&ev) == "preserve" {
+                        LabelPaintConflictPolicy::PreserveExisting
+                    } else { LabelPaintConflictPolicy::Overwrite })>
+                    <option value="overwrite" prop:selected=move || state.with(|s| s.paint_conflict == LabelPaintConflictPolicy::Overwrite)>"Overwrite"</option>
+                    <option value="preserve" prop:selected=move || state.with(|s| s.paint_conflict == LabelPaintConflictPolicy::PreserveExisting)>"Protect objects"</option>
+                </select>
+            </RibbonGroupView>
+        </Show>
         <Show when=move || state.with(|s| s.tool == Some(ProofTool::Split))>
             <RibbonGroupView label="Split">
                 <button class="tool-button proof-seed-a" title="Clicks add part A seeds (A)"

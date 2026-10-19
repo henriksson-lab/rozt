@@ -8,8 +8,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 mod movie;
+mod view;
 
+pub use blockflow_label_edit::ConflictPolicy as LabelPaintConflictPolicy;
 pub use movie::*;
+pub use view::*;
 
 /// Stable browser/server contract for durable background work. Job-specific payloads remain JSON,
 /// but every registered definition deserializes that value into its own strict Rust type before a
@@ -504,6 +507,19 @@ pub struct JobDetail {
     pub stderr: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleanup: Option<JobCleanupStatus>,
+    /// Viewer handoffs emitted by Blockflow or derived from a published output. The URL remains
+    /// opaque to Blockflow; ROZT owns and resolves shared-view snapshots.
+    #[serde(default)]
+    pub viewer_links: Vec<JobViewerLink>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobViewerLink {
+    pub label: String,
+    pub dataset_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_view_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -1332,6 +1348,45 @@ impl PlaneFrame {
 /// Compatibility name for stored SAM contracts. New code should use `OrthogonalPlane`.
 pub type SamPlane = OrthogonalPlane;
 
+/// How the immutable target of a label paint transaction is chosen. A client resolves
+/// `PickAtStart` before showing a preview; the server resolves it again from the exact stored ID.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "kind", deny_unknown_fields)]
+pub enum LabelPaintTarget {
+    PickAtStart,
+    Background,
+    Entity { entity: ngff_label_map::EntityKey },
+}
+
+/// One brush drag. Coordinates and diameter are level-zero voxels in `plane`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LabelPaintRequest {
+    pub expected_revision: u64,
+    pub plane: OrthogonalPlane,
+    pub cut: u32,
+    pub timepoint: u32,
+    pub sample_xyz: [u32; 3],
+    pub target: LabelPaintTarget,
+    pub diameter_level_zero: f64,
+    pub points: Vec<[f64; 2]>,
+    #[serde(default)]
+    pub conflict_policy: LabelPaintConflictPolicy,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LabelPaintResponse {
+    pub revision: u64,
+    /// Zero means the frozen background/erase target.
+    pub target_id: u64,
+    pub changed: u64,
+    pub dirty_min_xyz: [u32; 3],
+    /// Exclusive maximum.
+    pub dirty_max_xyz: [u32; 3],
+    pub dirty_tiles: Vec<[u32; 2]>,
+}
+
 /// A fixed value for each orthogonal plane. This prevents a pane index or an array ordering from
 /// becoming a second, implicit plane contract.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1998,18 +2053,35 @@ pub struct ObjectOverlayRequest {
     pub trails: Option<TrailOverlay>,
 }
 
-/// One selected integer label rendered as a highlighted 3D surface. The server derives the
-/// surface from a bounded label-pyramid level; clients never send filesystem paths or geometry.
+/// One identity within a batched selected-label volume.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SelectedLabel3dSelection {
+    pub id: u64,
+    /// Typed selection. When absent, `id` is in the layer's display domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<serde_json::Value>")]
+    pub entity: Option<ngff_label_map::EntityKey>,
+    /// Explicit colour. `None` uses the label layer's categorical colour for this identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<serde_json::Value>")]
+    pub identity_generation: Option<ngff_label_map::Generation>,
+}
+
+/// Selected integer labels rendered as one categorical 3D mask volume. All selections from one
+/// label layer are deliberately batched: the server scans the label pyramid once and the renderer
+/// traverses one volume per ray, independently of how many identities the batch contains.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SelectedLabel3dRequest {
     pub name: String,
-    pub id: u64,
-    /// Typed selection. Older clients may omit it and use `id` in the display domain.
+    pub selections: Vec<SelectedLabel3dSelection>,
+    /// Identity domain whose label colour should be used when `color` is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<serde_json::Value>")]
-    pub entity: Option<ngff_label_map::EntityKey>,
-    pub color: [u8; 3],
+    #[schemars(with = "Option<String>")]
+    pub color_domain: Option<ngff_label_map::DomainId>,
     /// Apply directional lighting from the label surface normal.
     #[serde(default)]
     pub shaded: bool,
@@ -2024,9 +2096,6 @@ pub struct SelectedLabel3dRequest {
     /// Makes marker caches follow edits to the fragment -> segment map.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub segment_map_revision: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<serde_json::Value>")]
-    pub identity_generation: Option<ngff_label_map::Generation>,
 }
 
 fn default_opacity() -> f32 {
@@ -2428,5 +2497,38 @@ mod tests {
             assert_ne!(vertical, cut_axis);
             assert_eq!(plane.index(), 2 - cut_axis);
         }
+    }
+
+    #[test]
+    fn label_paint_wire_contract_is_strict_and_camel_case() {
+        let request = LabelPaintRequest {
+            expected_revision: 7,
+            plane: OrthogonalPlane::Xz,
+            cut: 11,
+            timepoint: 3,
+            sample_xyz: [2, 11, 5],
+            target: LabelPaintTarget::PickAtStart,
+            diameter_level_zero: 9.5,
+            points: vec![[2.25, 5.75]],
+            conflict_policy: LabelPaintConflictPolicy::PreserveExisting,
+        };
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(value["expectedRevision"], 7);
+        assert_eq!(value["diameterLevelZero"], 9.5);
+        assert_eq!(value["conflictPolicy"], "preserveExisting");
+        assert_eq!(value["target"]["kind"], "pickAtStart");
+        assert_eq!(
+            serde_json::from_value::<LabelPaintRequest>(value).unwrap(),
+            request
+        );
+        assert!(
+            serde_json::from_value::<LabelPaintRequest>(serde_json::json!({
+                "expectedRevision": 7, "plane": "xz", "cut": 11, "timepoint": 3,
+                "sampleXyz": [2,11,5], "target": {"kind":"pickAtStart"},
+                "diameterLevelZero": 9.5, "points": [[2.25,5.75]],
+                "conflictPolicy": "preserveExisting", "toggledOnly": true
+            }))
+            .is_err()
+        );
     }
 }

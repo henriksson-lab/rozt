@@ -6,7 +6,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-pub const MOVIE_SCHEMA_VERSION: u32 = 1;
+pub const MOVIE_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -105,6 +105,8 @@ pub struct SceneSnapshot {
     pub channels: Vec<MovieChannelState>,
     #[serde(default)]
     pub layers: Vec<MovieLayerState>,
+    #[serde(default)]
+    pub label_styles: Vec<MovieLabelState>,
     /// Fully resolved marker, filter, gate and tracking requests for object table overlays.
     #[serde(default)]
     pub object_overlays: Vec<crate::ObjectOverlayRequest>,
@@ -114,6 +116,36 @@ pub struct SceneSnapshot {
     pub depth_scale: f32,
     #[serde(default)]
     pub overlays: MovieOverlayState,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MovieLabelState {
+    pub stable_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_domain: Option<String>,
+    pub outline: bool,
+    pub hover_outline: bool,
+    pub show_fragments: bool,
+    pub isolate: bool,
+    pub toggled_only: bool,
+    #[serde(default)]
+    pub selected_ids: Vec<u64>,
+    #[serde(default)]
+    pub selected_3d_mode: MovieSelectedLabel3dMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_3d_color: Option<[u8; 3]>,
+    pub shade_selected_3d: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MovieSelectedLabel3dMode {
+    #[default]
+    None,
+    Filled,
+    SurfaceEdge,
+    SurfaceInner,
 }
 
 fn default_depth_scale() -> f32 {
@@ -143,8 +175,14 @@ pub enum MovieProjection {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MovieChannelState {
-    /// Stable layer-local channel ID, rather than its current display index.
-    pub id: String,
+    pub dataset_id: String,
+    /// Stable source layer key. The primary image uses `image`.
+    pub layer_key: String,
+    /// The NGFF channel name is the preferred identity across channel reordering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_name: Option<String>,
+    /// Used only when the source has no unique channel name.
+    pub source_index_fallback: usize,
     pub enabled: bool,
     pub color: [f32; 3],
     pub window: [f32; 2],
@@ -155,10 +193,34 @@ pub struct MovieChannelState {
     pub rendering_mode: String,
 }
 
+impl MovieChannelState {
+    /// Stable string used by property tracks. Names survive channel reordering; the numeric
+    /// fallback keeps unnamed acquisition channels addressable.
+    pub fn stable_key(&self) -> String {
+        format!(
+            "{}\u{1f}{}\u{1f}{}\u{1f}{}",
+            self.dataset_id,
+            self.layer_key,
+            self.channel_name.as_deref().unwrap_or(""),
+            self.source_index_fallback
+        )
+    }
+
+    pub fn same_source(&self, other: &Self) -> bool {
+        self.dataset_id == other.dataset_id
+            && self.layer_key == other.layer_key
+            && match (&self.channel_name, &other.channel_name) {
+                (Some(left), Some(right)) => left == right,
+                _ => self.source_index_fallback == other.source_index_fallback,
+            }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MovieLayerState {
-    pub id: String,
+    /// Stable NGFF path, table name, annotation ID, or configured image-layer key.
+    pub stable_key: String,
     pub kind: MovieLayerKind,
     /// Configured dataset name for image layers. Paths never enter the movie contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,31 +284,31 @@ pub enum MovieTrack {
         keyframes: Vec<ScalarKeyframe>,
     },
     ChannelEnabled {
-        channel_id: String,
+        channel_key: String,
         keyframes: Vec<BoolKeyframe>,
     },
     ChannelColor {
-        channel_id: String,
+        channel_key: String,
         keyframes: Vec<Vec3fKeyframe>,
     },
     ChannelWindow {
-        channel_id: String,
+        channel_key: String,
         keyframes: Vec<Vec2Keyframe>,
     },
     ChannelOpacity {
-        channel_id: String,
+        channel_key: String,
         keyframes: Vec<ScalarKeyframe>,
     },
     ChannelInverted {
-        channel_id: String,
+        channel_key: String,
         keyframes: Vec<BoolKeyframe>,
     },
     LayerOpacity {
-        layer_id: String,
+        layer_key: String,
         keyframes: Vec<ScalarKeyframe>,
     },
     LayerVisibility {
-        layer_id: String,
+        layer_key: String,
         keyframes: Vec<BoolKeyframe>,
     },
 }
@@ -507,7 +569,7 @@ impl MovieProject {
             if let Some(layer) = scene
                 .layers
                 .iter()
-                .find(|layer| layer.id == format!("object:{}", overlay.name))
+                .find(|layer| layer.stable_key == format!("object:{}", overlay.name))
             {
                 overlay.opacity = layer.opacity;
             }
@@ -554,8 +616,9 @@ fn valid_scene(scene: &SceneSnapshot) -> bool {
     use std::collections::HashSet;
     let mut channel_ids = HashSet::new();
     let channels_valid = scene.channels.iter().all(|channel| {
-        !channel.id.is_empty()
-            && channel_ids.insert(channel.id.as_str())
+        !channel.dataset_id.is_empty()
+            && !channel.layer_key.is_empty()
+            && channel_ids.insert(channel.stable_key())
             && channel.color.iter().all(|value| value.is_finite())
             && channel.window.iter().all(|value| value.is_finite())
             && channel.window[0] <= channel.window[1]
@@ -565,8 +628,8 @@ fn valid_scene(scene: &SceneSnapshot) -> bool {
     let mut layer_ids = HashSet::new();
     channels_valid
         && scene.layers.iter().all(|layer| {
-            !layer.id.is_empty()
-                && layer_ids.insert(layer.id.as_str())
+            !layer.stable_key.is_empty()
+                && layer_ids.insert(layer.stable_key.as_str())
                 && layer.opacity.is_finite()
                 && (0.0..=1.0).contains(&layer.opacity)
         })
@@ -681,14 +744,22 @@ fn interpolate_scene(from: &SceneSnapshot, to: &SceneSnapshot, amount: f64) -> S
     scene.slices_xyz = mix_f64_3(from.slices_xyz, to.slices_xyz, amount);
     scene.depth_scale = mix_f32(from.depth_scale, to.depth_scale, amount as f32);
     for channel in &mut scene.channels {
-        if let Some(target) = to.channels.iter().find(|target| target.id == channel.id) {
+        if let Some(target) = to
+            .channels
+            .iter()
+            .find(|target| target.same_source(channel))
+        {
             channel.window = mix_f32_2(channel.window, target.window, amount as f32);
             channel.opacity = mix_f32(channel.opacity, target.opacity, amount as f32);
             channel.color = mix_color(channel.color, target.color, amount as f32);
         }
     }
     for layer in &mut scene.layers {
-        if let Some(target) = to.layers.iter().find(|target| target.id == layer.id) {
+        if let Some(target) = to
+            .layers
+            .iter()
+            .find(|target| target.stable_key == layer.stable_key)
+        {
             layer.opacity = mix_f32(layer.opacity, target.opacity, amount as f32);
         }
     }
@@ -741,92 +812,98 @@ fn apply_track(track: &MovieTrack, time: f64, scene: &mut SceneSnapshot) {
             }
         }
         MovieTrack::ChannelEnabled {
-            channel_id,
+            channel_key,
             keyframes,
         } => {
             if let (Some(channel), Some(value)) = (
                 scene
                     .channels
                     .iter_mut()
-                    .find(|value| &value.id == channel_id),
+                    .find(|value| value.stable_key() == *channel_key),
                 evaluate_bool_track(keyframes, time),
             ) {
                 channel.enabled = value;
             }
         }
         MovieTrack::ChannelColor {
-            channel_id,
+            channel_key,
             keyframes,
         } => {
             if let (Some(channel), Some(value)) = (
                 scene
                     .channels
                     .iter_mut()
-                    .find(|value| &value.id == channel_id),
+                    .find(|value| value.stable_key() == *channel_key),
                 evaluate_vec3f_track(keyframes, time, true),
             ) {
                 channel.color = value;
             }
         }
         MovieTrack::ChannelWindow {
-            channel_id,
+            channel_key,
             keyframes,
         } => {
             if let (Some(channel), Some(value)) = (
                 scene
                     .channels
                     .iter_mut()
-                    .find(|value| &value.id == channel_id),
+                    .find(|value| value.stable_key() == *channel_key),
                 evaluate_vec2_track(keyframes, time),
             ) {
                 channel.window = value;
             }
         }
         MovieTrack::ChannelOpacity {
-            channel_id,
+            channel_key,
             keyframes,
         } => {
             if let (Some(channel), Some(value)) = (
                 scene
                     .channels
                     .iter_mut()
-                    .find(|value| &value.id == channel_id),
+                    .find(|value| value.stable_key() == *channel_key),
                 evaluate_scalar_track(keyframes, time, false),
             ) {
                 channel.opacity = value;
             }
         }
         MovieTrack::ChannelInverted {
-            channel_id,
+            channel_key,
             keyframes,
         } => {
             if let (Some(channel), Some(value)) = (
                 scene
                     .channels
                     .iter_mut()
-                    .find(|value| &value.id == channel_id),
+                    .find(|value| value.stable_key() == *channel_key),
                 evaluate_bool_track(keyframes, time),
             ) {
                 channel.inverted = value;
             }
         }
         MovieTrack::LayerOpacity {
-            layer_id,
+            layer_key,
             keyframes,
         } => {
             if let (Some(layer), Some(value)) = (
-                scene.layers.iter_mut().find(|value| &value.id == layer_id),
+                scene
+                    .layers
+                    .iter_mut()
+                    .find(|value| &value.stable_key == layer_key),
                 evaluate_scalar_track(keyframes, time, false),
             ) {
                 layer.opacity = value;
             }
         }
         MovieTrack::LayerVisibility {
-            layer_id,
+            layer_key,
             keyframes,
         } => {
             if let (Some(layer), Some(value)) = (
-                scene.layers.iter_mut().find(|value| &value.id == layer_id),
+                scene
+                    .layers
+                    .iter_mut()
+                    .find(|value| &value.stable_key == layer_key),
                 evaluate_bool_track(keyframes, time),
             ) {
                 layer.visible = value;
@@ -1065,6 +1142,7 @@ mod tests {
             timepoint,
             channels: Vec::new(),
             layers: Vec::new(),
+            label_styles: Vec::new(),
             object_overlays: Vec::new(),
             slices_xyz: [0.0; 3],
             depth_scale: 1.0,
@@ -1136,6 +1214,25 @@ mod tests {
             ],
         });
         assert!((movie.evaluate(1.0).unwrap().camera.zoom - 4.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn named_channel_identity_survives_reordering() {
+        let channel = |name: Option<&str>, index| MovieChannelState {
+            dataset_id: "cells".into(),
+            layer_key: "image:cells".into(),
+            channel_name: name.map(str::to_owned),
+            source_index_fallback: index,
+            enabled: true,
+            color: [1.0; 3],
+            window: [0.0, 1.0],
+            opacity: 1.0,
+            inverted: false,
+            rendering_mode: "composite".into(),
+        };
+        assert!(channel(Some("DAPI"), 0).same_source(&channel(Some("DAPI"), 3)));
+        assert!(!channel(Some("DAPI"), 0).same_source(&channel(Some("GFP"), 0)));
+        assert!(channel(None, 2).same_source(&channel(None, 2)));
     }
 
     #[test]

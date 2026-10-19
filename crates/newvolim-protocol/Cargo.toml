@@ -10,6 +10,7 @@ schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ngff-label-map = { path = "../../../blockflow/crates/ngff-label-map", default-features = false }
+blockflow-label-edit = { path = "../../../blockflow/crates/blockflow-label-edit", features = ["serde"] }
 
 [dev-dependencies]
 serde_json = "1"

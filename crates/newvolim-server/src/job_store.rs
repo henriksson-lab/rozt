@@ -16,8 +16,8 @@ use newvolim_protocol::{
     JobArtifactKind, JobCleanupStatus, JobDefinitionSummary, JobDetail, JobEventPage,
     JobLifecycleState, JobLogSlice, JobManifest, JobOutputConflictPolicy, JobOutputRootSummary,
     JobOutputTarget, JobPhaseProgress, JobProgress, JobProgressTile, JobResources, JobRunProgress,
-    JobSubmission, JobSummary, JobTileState, MeasureLabelsJobPayload, MovieRenderJobPayload,
-    RegisterMergeJobPayload, SamWholeImageJobPayload, StardistJobPayload,
+    JobSubmission, JobSummary, JobTileState, JobViewerLink, MeasureLabelsJobPayload,
+    MovieRenderJobPayload, RegisterMergeJobPayload, SamWholeImageJobPayload, StardistJobPayload,
     TrainSamDecoderJobPayload,
 };
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,33 @@ fn is_sam_training_definition(definition: &str) -> bool {
         definition,
         TRAIN_SAM_DECODER_DEFINITION | LEGACY_TRAIN_SAM2_DECODER_DEFINITION
     )
+}
+
+fn viewer_links(summary: &JobSummary, result: Option<&Value>) -> Vec<JobViewerLink> {
+    let emitted = result
+        .and_then(|value| value.get("viewerLinks"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|value| serde_json::from_value::<JobViewerLink>(value.clone()).ok())
+        .filter(|link| !link.dataset_id.trim().is_empty())
+        .collect::<Vec<_>>();
+    if !emitted.is_empty() {
+        return emitted;
+    }
+    if summary.state != JobLifecycleState::Succeeded || summary.definition_id == "movie.render" {
+        return Vec::new();
+    }
+    let dataset_id = result
+        .and_then(|value| value.get("outputDataset"))
+        .and_then(Value::as_str)
+        .unwrap_or(&summary.input_dataset)
+        .to_owned();
+    vec![JobViewerLink {
+        label: "Open output in ROZT".into(),
+        dataset_id,
+        shared_view_url: None,
+    }]
 }
 
 #[derive(Clone)]
@@ -670,13 +697,15 @@ impl JobStore {
             .ok_or_else(|| "job does not exist".to_owned())?;
         let directory = self.root.join(id);
         let result_path = directory.join("result.json");
+        let result = result_path
+            .is_file()
+            .then(|| read_json(&result_path))
+            .transpose()?;
+        let viewer_links = viewer_links(&job.summary, result.as_ref());
         Ok(JobDetail {
             summary: job.summary,
             manifest: job.manifest,
-            result: result_path
-                .is_file()
-                .then(|| read_json(&result_path))
-                .transpose()?,
+            result,
             lifecycle: read_bounded_jsonl(&directory.join("lifecycle.jsonl"), 256 * 1024, 200)?,
             stdout: read_bounded_text(&directory.join("stdout.log"), 256 * 1024)?,
             stderr: read_bounded_text(&directory.join("stderr.log"), 256 * 1024)?,
@@ -685,6 +714,7 @@ impl JobStore {
                 .is_file()
                 .then(|| read_json(&directory.join("cleanup/status.json")))
                 .transpose()?,
+            viewer_links,
         })
     }
 

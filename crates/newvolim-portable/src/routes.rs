@@ -1884,10 +1884,11 @@ pub fn composite_palace_scene_annotations(
     })
 }
 
-/// Composite the 3D overlays over a finished frame of any route. Detection markers are ordered
-/// against each other in a private depth buffer and drawn over the intensity result, so objects
-/// inside an opaque volume remain visible. The returned first-opacity attachment is still the
-/// volume's own and remains available to the separate vector-annotation picker.
+/// Composite the 3D overlays over a finished frame of any route. Detection markers and trails are
+/// ordered in a private depth buffer and remain deliberately visible. Selected masks use the
+/// volume's paired depth and accumulated alpha: masks in front composite over it, while embedded
+/// masks are attenuated by its remaining transparency. The returned first-opacity attachment
+/// remains the volume's own and is available to the separate vector-annotation picker.
 pub fn composite_scene_overlays(
     session: &LocalSession,
     request: NativePortableDrawRequest,
@@ -1911,8 +1912,9 @@ pub fn composite_scene_overlays(
     .validate()
     .map_err(|error| error.to_string())?;
     let camera = session_marker_camera(session, controls)?;
-    newvolim_residency::points::overlay_marker_set(
+    newvolim_residency::points::overlay_marker_set_with_volume_depth(
         &mut frame.rgba,
+        &frame.first_opacity_distance,
         frame.width,
         frame.height,
         &camera,

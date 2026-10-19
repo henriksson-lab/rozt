@@ -24,8 +24,14 @@ use std::time::SystemTime;
 use blockflow::ops::rag::Rag;
 use blockflow::ops::segment_split::{split_segment, RagIndex, SplitOptions};
 
+use blockflow_label_edit::{
+    dirty_tiles, pixel_bounds, rasterize_brush, BrushStroke, ConflictPolicy, Plane,
+};
+use newvolim_protocol::{LabelPaintRequest, LabelPaintResponse, LabelPaintTarget, OrthogonalPlane};
 use ngff_label_map::store::{self, SegmentMapStore};
-use ngff_label_map::{EditMeta, EditRecord, LoadedSegmentMap, SegmentMap, SegmentMapState};
+use ngff_label_map::{
+    EditMeta, EditRecord, IdentityResolver, LoadedSegmentMap, SegmentMap, SegmentMapState,
+};
 use serde::{Deserialize, Serialize};
 
 use super::{FeatureStore, LabelLayer};
@@ -296,6 +302,366 @@ fn invalid(message: impl Into<String>) -> ngff_label_map::Error {
 }
 
 impl FeatureStore {
+    /// Paint a fragment partition by collecting the exact stored fragments under one continuous
+    /// brush path and assigning them in one append-only map transaction.
+    pub fn paint_fragments(
+        &self,
+        root: &Path,
+        name: &str,
+        request: LabelPaintRequest,
+        author: Option<String>,
+    ) -> Result<LabelPaintResponse, String> {
+        if request.points.is_empty() || request.points.len() > 100_000 {
+            return Err("a label paint stroke needs 1 to 100000 points".into());
+        }
+        if !request.diameter_level_zero.is_finite()
+            || !(0.25..=4096.0).contains(&request.diameter_level_zero)
+        {
+            return Err(
+                "label paint diameter must be between 0.25 and 4096 level-zero voxels".into(),
+            );
+        }
+        let label = self.label_layer(root, name)?;
+        if label.segment_map.is_none() && label.region_graph.is_none() {
+            return self.paint_dense_label(root, &label, request);
+        }
+        if request.timepoint >= label.timepoints {
+            return Err(format!(
+                "timepoint {} lies outside the label",
+                request.timepoint
+            ));
+        }
+        let shape = label.levels[0];
+        let (plane, plane_shape) = match request.plane {
+            OrthogonalPlane::Xy => (Plane::Xy, [shape[0], shape[1]]),
+            OrthogonalPlane::Xz => (Plane::Xz, [shape[0], shape[2]]),
+            OrthogonalPlane::Yz => (Plane::Yz, [shape[1], shape[2]]),
+        };
+        let cut_axis = plane.axes()[2];
+        if request.cut >= shape[cut_axis] {
+            return Err(format!("cut {} lies outside the label", request.cut));
+        }
+        let sample_fragment = Self::fragment_at(
+            &label,
+            [
+                request.sample_xyz[2],
+                request.sample_xyz[1],
+                request.sample_xyz[0],
+            ],
+            request.timepoint,
+        )?;
+        let current = self.with_segment_map(root, &label, |loaded| {
+            (loaded.revision(), loaded.map().get(sample_fragment))
+        })?;
+        let (current_revision, sampled_target) = current.unwrap_or((0, sample_fragment));
+        if current_revision != request.expected_revision {
+            return Err(format!(
+                "revision conflict: expected {}, current {}",
+                request.expected_revision, current_revision
+            ));
+        }
+        let target = match &request.target {
+            LabelPaintTarget::PickAtStart => sampled_target,
+            LabelPaintTarget::Background => 0,
+            LabelPaintTarget::Entity { entity } => {
+                let metadata = label
+                    .identity_graph
+                    .as_ref()
+                    .expect("discovered labels have identity graphs")
+                    .metadata();
+                let target_domain = metadata
+                    .relations
+                    .iter()
+                    .find(|relation| relation.kind == ngff_label_map::RelationKind::Partition)
+                    .map_or(&metadata.default_display_domain, |relation| &relation.to);
+                self.resolve_paint_entity(root, &label, entity, target_domain, request.timepoint)?
+            }
+        };
+        if matches!(request.target, LabelPaintTarget::PickAtStart)
+            && request.sample_xyz
+                != plane.point_to_xyz(
+                    [
+                        request.points[0][0].floor().max(0.0) as u32,
+                        request.points[0][1].floor().max(0.0) as u32,
+                    ],
+                    request.cut,
+                )
+        {
+            return Err("sample voxel does not match the first brush point".into());
+        }
+
+        let pixels = rasterize_brush(
+            plane_shape,
+            &BrushStroke {
+                points: request.points,
+                diameter: request.diameter_level_zero,
+            },
+        );
+        let bounds = pixel_bounds(&pixels).ok_or("the brush lies outside the label")?;
+        let width = bounds.max[0] - bounds.min[0];
+        let height = bounds.max[1] - bounds.min[1];
+        let (stored, stored_width, _) = super::read_label_plane_region(
+            &label,
+            0,
+            request.plane,
+            bounds.min[0],
+            bounds.min[1],
+            width,
+            height,
+            request.cut,
+            request.timepoint,
+        )?;
+        let mut fragments = pixels
+            .iter()
+            .filter_map(|point| {
+                let x = point[0].checked_sub(bounds.min[0])? as usize;
+                let y = point[1].checked_sub(bounds.min[1])? as usize;
+                stored.get(y * stored_width as usize + x).copied()
+            })
+            .filter(|fragment| *fragment != 0)
+            .collect::<Vec<_>>();
+        fragments.sort_unstable();
+        fragments.dedup();
+
+        if fragments.is_empty() {
+            let min = plane.point_to_xyz(bounds.min, request.cut);
+            let max_inclusive =
+                plane.point_to_xyz([bounds.max[0] - 1, bounds.max[1] - 1], request.cut);
+            return Ok(LabelPaintResponse {
+                revision: current_revision,
+                target_id: target,
+                changed: 0,
+                dirty_min_xyz: min,
+                dirty_max_xyz: max_inclusive.map(|v| v + 1),
+                dirty_tiles: dirty_tiles(&pixels, 256),
+            });
+        }
+        let mut moved = 0usize;
+        let response =
+            self.edit_segment_map(root, name, request.expected_revision, author, |state| {
+                if request.conflict_policy == ConflictPolicy::PreserveExisting {
+                    fragments.retain(|fragment| {
+                        let owner = state.map().get(*fragment);
+                        owner == 0 || owner == target
+                    });
+                }
+                fragments.retain(|fragment| state.map().get(*fragment) != target);
+                if fragments.is_empty() {
+                    return Err(invalid("the stroke does not change any fragments"));
+                }
+                moved = fragments.len();
+                state.plan_assign(&fragments, target)
+            })?;
+        let min = plane.point_to_xyz(bounds.min, request.cut);
+        let max_inclusive = plane.point_to_xyz([bounds.max[0] - 1, bounds.max[1] - 1], request.cut);
+        Ok(LabelPaintResponse {
+            revision: response.status.revision,
+            target_id: target,
+            changed: moved as u64,
+            dirty_min_xyz: min,
+            dirty_max_xyz: max_inclusive.map(|v| v + 1),
+            dirty_tiles: dirty_tiles(&pixels, 256),
+        })
+    }
+
+    fn paint_dense_label(
+        &self,
+        root: &Path,
+        label: &LabelLayer,
+        request: LabelPaintRequest,
+    ) -> Result<LabelPaintResponse, String> {
+        if request.timepoint >= label.timepoints {
+            return Err(format!(
+                "timepoint {} lies outside the label",
+                request.timepoint
+            ));
+        }
+        let shape = label.levels[0];
+        let (plane, plane_shape) = match request.plane {
+            OrthogonalPlane::Xy => (Plane::Xy, [shape[0], shape[1]]),
+            OrthogonalPlane::Xz => (Plane::Xz, [shape[0], shape[2]]),
+            OrthogonalPlane::Yz => (Plane::Yz, [shape[1], shape[2]]),
+        };
+        let cut_axis = plane.axes()[2];
+        if request.cut >= shape[cut_axis] {
+            return Err(format!("cut {} lies outside the label", request.cut));
+        }
+        let first_xyz = plane.point_to_xyz(
+            [
+                request.points[0][0].floor().max(0.0) as u32,
+                request.points[0][1].floor().max(0.0) as u32,
+            ],
+            request.cut,
+        );
+        if matches!(request.target, LabelPaintTarget::PickAtStart)
+            && request.sample_xyz != first_xyz
+        {
+            return Err("sample voxel does not match the first brush point".into());
+        }
+        let sample_base = Self::fragment_at(
+            label,
+            [
+                request.sample_xyz[2],
+                request.sample_xyz[1],
+                request.sample_xyz[0],
+            ],
+            request.timepoint,
+        )?;
+        let sampled = self.dense_label_edits.value(
+            self,
+            root,
+            label,
+            request.timepoint,
+            request.sample_xyz,
+            sample_base,
+        )?;
+        let current_revision = self.dense_label_edits.revision(self, root, label)?;
+        if current_revision != request.expected_revision {
+            return Err(format!(
+                "revision conflict: expected {}, current {current_revision}",
+                request.expected_revision
+            ));
+        }
+        let target = match &request.target {
+            LabelPaintTarget::PickAtStart => sampled,
+            LabelPaintTarget::Background => 0,
+            LabelPaintTarget::Entity { entity } => {
+                let metadata = label
+                    .identity_graph
+                    .as_ref()
+                    .expect("discovered labels have identity graphs")
+                    .metadata();
+                self.resolve_paint_entity(
+                    root,
+                    label,
+                    entity,
+                    &metadata.stored_domain,
+                    request.timepoint,
+                )?
+            }
+        };
+        let pixels = rasterize_brush(
+            plane_shape,
+            &BrushStroke {
+                points: request.points,
+                diameter: request.diameter_level_zero,
+            },
+        );
+        let bounds = pixel_bounds(&pixels).ok_or("the brush lies outside the label")?;
+        let size = [bounds.max[0] - bounds.min[0], bounds.max[1] - bounds.min[1]];
+        let (base, width, _) = super::read_label_plane_region(
+            label,
+            0,
+            request.plane,
+            bounds.min[0],
+            bounds.min[1],
+            size[0],
+            size[1],
+            request.cut,
+            request.timepoint,
+        )?;
+        let mut current = base.clone();
+        self.dense_label_edits.apply_plane(
+            self,
+            root,
+            label,
+            request.plane,
+            0,
+            bounds.min,
+            size,
+            request.cut,
+            request.timepoint,
+            &mut current,
+        )?;
+        let mut edits = Vec::new();
+        for point in &pixels {
+            let local = [point[0] - bounds.min[0], point[1] - bounds.min[1]];
+            let index = local[1] as usize * width as usize + local[0] as usize;
+            let Some((&source, &old)) = base.get(index).zip(current.get(index)) else {
+                continue;
+            };
+            if old == target {
+                continue;
+            }
+            if request.conflict_policy == ConflictPolicy::PreserveExisting
+                && target != 0
+                && old != 0
+                && old != target
+            {
+                continue;
+            }
+            edits.push((
+                request.timepoint,
+                plane.point_to_xyz(*point, request.cut),
+                source,
+                target,
+            ));
+        }
+        let (revision, changed) =
+            self.dense_label_edits
+                .commit(self, root, label, request.expected_revision, &edits)?;
+        let min = plane.point_to_xyz(bounds.min, request.cut);
+        let max = plane
+            .point_to_xyz([bounds.max[0] - 1, bounds.max[1] - 1], request.cut)
+            .map(|value| value + 1);
+        Ok(LabelPaintResponse {
+            revision,
+            target_id: target,
+            changed: changed as u64,
+            dirty_min_xyz: min,
+            dirty_max_xyz: max,
+            dirty_tiles: dirty_tiles(&pixels, 256),
+        })
+    }
+
+    /// Resolve a locked detection, track, or lineage to exactly one writable identity at the
+    /// current frame. A population that is absent or ambiguous is refused.
+    fn resolve_paint_entity(
+        &self,
+        root: &Path,
+        label: &LabelLayer,
+        entity: &ngff_label_map::EntityKey,
+        target_domain: &ngff_label_map::DomainId,
+        timepoint: u32,
+    ) -> Result<u64, String> {
+        if entity.id.timepoint.is_some_and(|time| time != timepoint) {
+            return Err("the locked target belongs to another timepoint".into());
+        }
+        let data = self.dataset(root)?;
+        let authoritative = data
+            .labels
+            .iter()
+            .find(|item| item.name == label.name)
+            .ok_or("unknown label layer")?;
+        let resolver = super::LabelIdentityResolver {
+            store: self,
+            root,
+            data: &data,
+            label: authoritative,
+        };
+        let mut ids = resolver
+            .members(entity.clone(), target_domain)
+            .map_err(|error| error.to_string())?
+            .members
+            .into_iter()
+            .filter(|member| member.id.timepoint.is_none_or(|time| time == timepoint))
+            .map(|member| member.id.local_id)
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids.dedup();
+        match ids.as_slice() {
+            [id] => Ok(*id),
+            [] => Err(format!(
+                "the locked target has no member in {} at timepoint {timepoint}",
+                target_domain.as_str()
+            )),
+            _ => Err(format!(
+                "the locked target resolves to {} writable objects at timepoint {timepoint}; select one detection",
+                ids.len()
+            )),
+        }
+    }
+
     /// The writable location in the state root (when configured).
     fn state_segment_map(&self, root: &Path, label: &LabelLayer) -> Option<SegmentMapStore> {
         self.state_dataset_dir(root).map(|dir| {
@@ -375,16 +741,21 @@ impl FeatureStore {
         let status = self.with_segment_map(root, &label, |loaded| {
             Self::status_of(loaded.state(), storage.unwrap_or("none"), region_graph)
         })?;
+        let dense_status = if status.is_none() {
+            self.dense_label_edits.status(self, root, &label)?
+        } else {
+            (0, false, false)
+        };
         Ok(status.unwrap_or(SegmentMapStatus {
             present: false,
-            revision: 0,
-            can_undo: false,
-            undo_revision: None,
-            can_redo: false,
-            redo_revision: None,
+            revision: dense_status.0,
+            can_undo: dense_status.1,
+            undo_revision: dense_status.1.then_some(dense_status.0),
+            can_redo: dense_status.2,
+            redo_revision: dense_status.2.then_some(dense_status.0),
             region_graph,
             fragments: 0,
-            storage: "none",
+            storage: if dense_status.0 == 0 { "none" } else { "dense" },
             last_edit: None,
         }))
     }
@@ -429,6 +800,10 @@ impl FeatureStore {
         request: SegmentUndoRequest,
         author: Option<String>,
     ) -> Result<SegmentMapEditResponse, String> {
+        let label = self.label_layer(root, name)?;
+        if label.segment_map.is_none() && label.region_graph.is_none() {
+            return self.dense_history(root, &label, request.expected_revision, false);
+        }
         self.edit_segment_map(
             root,
             name,
@@ -478,6 +853,10 @@ impl FeatureStore {
         request: SegmentUndoRequest,
         author: Option<String>,
     ) -> Result<SegmentMapEditResponse, String> {
+        let label = self.label_layer(root, name)?;
+        if label.segment_map.is_none() && label.region_graph.is_none() {
+            return self.dense_history(root, &label, request.expected_revision, true);
+        }
         self.edit_segment_map(
             root,
             name,
@@ -485,6 +864,34 @@ impl FeatureStore {
             author,
             SegmentMapState::plan_redo,
         )
+    }
+
+    fn dense_history(
+        &self,
+        root: &Path,
+        label: &LabelLayer,
+        expected: u64,
+        redo: bool,
+    ) -> Result<SegmentMapEditResponse, String> {
+        let (revision, changed) = self
+            .dense_label_edits
+            .history(self, root, label, expected, redo)?;
+        let status = self.segment_map_status(root, &label.name)?;
+        Ok(SegmentMapEditResponse {
+            edit: SegmentMapEdit {
+                revision,
+                op: if redo {
+                    ngff_label_map::EditOp::Redo
+                } else {
+                    ngff_label_map::EditOp::Undo
+                },
+                segments: Vec::new(),
+                moved_fragments: changed,
+                undoes: (!redo).then_some(expected),
+                redoes: redo.then_some(expected),
+            },
+            status,
+        })
     }
 
     /// The fragment stored at level-0 voxel `[z, y, x]`.

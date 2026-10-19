@@ -183,8 +183,17 @@ button { cursor: pointer; }
 .pane .annotation-overlay .profile-measurement { vector-effect: non-scaling-stroke; }
 .pane .annotation-overlay .profile-measurement-label { fill: #ffd848; stroke: #000; stroke-width: 3px; paint-order: stroke; stroke-linejoin: round; font-weight: 600; }
 .pane .pane-zoom { position: absolute; right: 8px; bottom: 6px; font-size: 11px; color: var(--muted); pointer-events: none; text-shadow: 0 0 3px #000; }
-.pane .scale-bar { position: absolute; left: 8px; bottom: 25px; height: 7px; min-width: 1px; border-left: 1px solid #fff; border-right: 1px solid #fff; border-bottom: 2px solid #fff; color: #fff; pointer-events: none; filter: drop-shadow(0 1px 2px #000); }
+.pane .scale-bar-row { position: absolute; left: 8px; bottom: 25px; display: flex; align-items: flex-end; gap: 9px; color: #fff; pointer-events: none; filter: drop-shadow(0 1px 2px #000); }
+.pane .scale-bar { position: relative; flex: none; height: 7px; min-width: 1px; border-left: 1px solid #fff; border-right: 1px solid #fff; border-bottom: 2px solid #fff; color: #fff; }
 .pane .scale-bar span { position: absolute; left: 50%; bottom: 7px; transform: translateX(-50%); white-space: nowrap; font-size: 10px; font-weight: 600; }
+.pane .plane-position { padding-bottom: 0; color: #fff; font-size: 10px; font-weight: 600; white-space: nowrap; }
+.pane-menu { position: absolute; z-index: 32; top: 6px; right: 7px; }
+.pane-menu > summary { display: grid; width: 25px; height: 22px; padding: 0; place-items: center; border: 1px solid #ffffff30; border-radius: 4px; background: #090b12b8; color: var(--text); cursor: pointer; list-style: none; font-size: 16px; line-height: 1; }
+.pane-menu > summary::-webkit-details-marker { display: none; }
+.pane-menu[open] > summary { border-color: var(--accent); background: var(--panel); }
+.pane-menu-popover { position: absolute; top: 26px; right: 0; display: flex; min-width: 190px; flex-direction: column; gap: 7px; padding: 8px; border: 1px solid var(--border); border-radius: 5px; background: var(--panel); box-shadow: 0 5px 18px #0009; color: var(--text); font-size: 11px; }
+.pane-menu-popover label { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+.pane-menu-popover > span { color: var(--muted-light); white-space: nowrap; }
 .pane.volume { cursor: grab; }
 .pane.volume:active { cursor: grabbing; }
 .pane.volume.movie-framing .pane-image { object-fit: contain; background: #000; }

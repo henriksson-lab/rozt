@@ -4,7 +4,7 @@
 //! an id above 2^24 is never rounded on its way to picking, outlining, or an atlas lookup.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
@@ -29,6 +29,7 @@ use ngff_label_map::{
 use ngff_object_table::{DType as NativeDType, TableReader as NativeTableReader};
 use serde::{Deserialize, Serialize};
 
+mod dense_label_edits;
 mod segment_map;
 #[cfg(test)]
 pub(crate) use segment_map::fixture as segment_map_fixture;
@@ -897,6 +898,8 @@ pub struct FeatureStore {
     segment_maps: segment_map::SegmentMapCache,
     /// Region graphs of label layers, loaded once (they can be gigabytes) and kept.
     region_graphs: segment_map::RegionGraphCache,
+    /// Sparse level-zero corrections for ordinary dense label images.
+    dense_label_edits: dense_label_edits::DenseLabelEdits,
 }
 
 impl FeatureStore {
@@ -997,8 +1000,15 @@ impl FeatureStore {
         set: &mut MarkerSet,
     ) -> Result<(), String> {
         const MAX_SCAN_VOXELS: u64 = 16 * 1024 * 1024;
-        if request.id == 0 && request.entity.is_none() {
+        if request.selections.is_empty() {
             return Ok(());
+        }
+        if request.selections.len() > u16::MAX as usize {
+            return Err(format!(
+                "selected label batch has {} identities; the limit is {}",
+                request.selections.len(),
+                u16::MAX
+            ));
         }
         Self::validate_feature_name(&request.name)?;
         let label = data
@@ -1013,24 +1023,79 @@ impl FeatureStore {
             label,
         };
         let metadata = resolver.graph().metadata();
-        let target = request.entity.clone().unwrap_or_else(|| EntityKey {
-            domain: metadata.default_display_domain.clone(),
-            id: match metadata.domains[&metadata.default_display_domain].scope {
-                IdScope::Dataset => ScopedId::dataset(request.id),
-                IdScope::Timepoint => ScopedId::at_time(request.t, request.id),
-            },
-        });
-        let members = resolver
-            .members(target, &metadata.stored_domain)
-            .map_err(|error| error.to_string())?;
-        if let Some(expected) = &request.identity_generation {
-            if expected != &members.generation {
-                return Err(format!(
-                    "selected label identity generation changed: supplied {}, current {}",
-                    serde_json::to_string(expected).unwrap_or_default(),
-                    serde_json::to_string(&members.generation).unwrap_or_default()
-                ));
+        let mut stored_to_palette = HashMap::<u64, u16>::new();
+        let mut palette = Vec::<[u8; 4]>::with_capacity(request.selections.len());
+        for selection in &request.selections {
+            if selection.id == 0 && selection.entity.is_none() {
+                continue;
             }
+            let target = selection.entity.clone().unwrap_or_else(|| EntityKey {
+                domain: metadata.default_display_domain.clone(),
+                id: match metadata.domains[&metadata.default_display_domain].scope {
+                    IdScope::Dataset => ScopedId::dataset(selection.id),
+                    IdScope::Timepoint => ScopedId::at_time(request.t, selection.id),
+                },
+            });
+            let surface_color = if let Some(color) = selection.color {
+                color
+            } else {
+                let display_domain = &metadata.default_display_domain;
+                let color_domain = request.color_domain.as_ref().unwrap_or(display_domain);
+                resolver
+                    .graph()
+                    .path(display_domain, color_domain)
+                    .map_err(|error| error.to_string())?;
+                let display = if &target.domain == display_domain {
+                    Some(target.clone())
+                } else {
+                    resolver
+                        .resolve(target.clone(), display_domain)
+                        .map_err(|error| error.to_string())?
+                };
+                display
+                    .and_then(|display| {
+                        let display_id = display.id.local_id;
+                        if color_domain == display_domain {
+                            return Some(label.colors.get(&display_id).copied().unwrap_or_else(
+                                || hashed_domain_color(display_domain, display_id),
+                            ));
+                        }
+                        resolver
+                            .resolve(display, color_domain)
+                            .ok()
+                            .flatten()
+                            .map(|colored| hashed_domain_color(color_domain, colored.id.local_id))
+                    })
+                    .unwrap_or_else(|| hashed_domain_color(display_domain, selection.id))[..3]
+                    .try_into()
+                    .expect("an RGBA label colour has three RGB components")
+            };
+            let members = resolver
+                .members(target, &metadata.stored_domain)
+                .map_err(|error| error.to_string())?;
+            if let Some(expected) = &selection.identity_generation {
+                if expected != &members.generation {
+                    return Err(format!(
+                        "selected label identity generation changed: supplied {}, current {}",
+                        serde_json::to_string(expected).unwrap_or_default(),
+                        serde_json::to_string(&members.generation).unwrap_or_default()
+                    ));
+                }
+            }
+            let palette_index = u16::try_from(palette.len() + 1)
+                .map_err(|_| "selected label palette exceeds u16")?;
+            palette.push([surface_color[0], surface_color[1], surface_color[2], 220]);
+            for member in members.members {
+                if member.id.timepoint.is_none_or(|time| time == request.t) {
+                    // Overlapping typed identities use the first selected identity's colour.
+                    stored_to_palette
+                        .entry(member.id.local_id)
+                        .or_insert(palette_index);
+                }
+            }
+        }
+        if stored_to_palette.is_empty() {
+            return Ok(());
         }
         let level = label
             .levels
@@ -1043,33 +1108,37 @@ impl FeatureStore {
             })
             .unwrap_or_else(|| label.levels.len().saturating_sub(1));
         let shape = label.levels[level];
-        let wanted = members
-            .members
-            .into_iter()
-            .filter(|member| member.id.timepoint.is_none_or(|time| time == request.t))
-            .map(|member| member.id.local_id)
-            .collect::<HashSet<_>>();
-        if wanted.is_empty() {
-            return Ok(());
-        }
         let plane_len = (shape[0] as usize)
             .checked_mul(shape[1] as usize)
             .ok_or("selected label plane is too large")?;
         let volume_len = plane_len
             .checked_mul(shape[2] as usize)
             .ok_or("selected label volume is too large")?;
-        let mut occupancy = vec![0_u8; volume_len.div_ceil(8)];
+        let mut palette_indices = vec![0_u16; volume_len];
         for z in 0..shape[2] {
-            let (ids, width, height) =
+            let (mut ids, width, height) =
                 read_label_region(label, level, 0, 0, shape[0], shape[1], z, request.t)?;
             if width != shape[0] || height != shape[1] || ids.len() != plane_len {
                 return Err("selected label plane has an unexpected shape".into());
             }
+            if label.segment_map.is_none() && label.region_graph.is_none() {
+                self.dense_label_edits.apply_plane(
+                    self,
+                    root,
+                    label,
+                    OrthogonalPlane::Xy,
+                    level,
+                    [0, 0],
+                    [shape[0], shape[1]],
+                    z,
+                    request.t,
+                    &mut ids,
+                )?;
+            }
             let start = z as usize * plane_len;
             for (offset, id) in ids.into_iter().enumerate() {
-                if wanted.contains(&id) {
-                    let index = start + offset;
-                    occupancy[index / 8] |= 1 << (index % 8);
+                if let Some(palette_index) = stored_to_palette.get(&id) {
+                    palette_indices[start + offset] = *palette_index;
                 }
             }
         }
@@ -1083,8 +1152,10 @@ impl FeatureStore {
             voxel_size_xyz: std::array::from_fn(|axis| {
                 (scale_xyz[axis] * spacing_xyz[axis]) as f32
             }),
-            occupancy,
-            rgba: [request.color[0], request.color[1], request.color[2], 220],
+            occupancy: Vec::new(),
+            palette_indices,
+            rgba: palette.first().copied().unwrap_or([255, 255, 255, 220]),
+            palette,
             shaded: request.shaded,
             surface_only: request.surface_only,
             exclude_volume_boundary: request.exclude_volume_boundary,
@@ -3189,6 +3260,20 @@ impl FeatureStore {
             scaled_cut,
             t,
         )?;
+        if label.segment_map.is_none() && label.region_graph.is_none() {
+            self.dense_label_edits.apply_plane(
+                self,
+                root,
+                label,
+                plane,
+                level,
+                [halo_x0, halo_y0],
+                [halo_x1 - halo_x0, halo_y1 - halo_y0],
+                scaled_cut,
+                t,
+                &mut ids,
+            )?;
+        }
         // With `fragments`, the stored ids are kept so the boundaries between fragments of one
         // segment can be drawn as well (proofreading's "show fragments").
         let fragment_ids = fragments.then(|| ids.clone());
@@ -3499,7 +3584,12 @@ impl FeatureStore {
             .find(|item| item.name == name)
             .ok_or("unknown label layer")?;
         let (values, _, _) = read_label_region(label, 0, x, y, 1, 1, z, t)?;
-        let fragment = values[0];
+        let fragment = if label.segment_map.is_none() && label.region_graph.is_none() {
+            self.dense_label_edits
+                .value(self, root, label, t, [x, y, z], values[0])?
+        } else {
+            values[0]
+        };
         let resolver = LabelIdentityResolver {
             store: self,
             root,
@@ -6829,18 +6919,21 @@ mod tests {
                 &[],
                 &[SelectedLabel3dRequest {
                     name: "cells".into(),
-                    id: 2,
-                    entity: Some(EntityKey {
-                        domain: domain("track").clone(),
-                        id: ScopedId::dataset(1),
-                    }),
-                    color: [0, 229, 255],
+                    selections: vec![newvolim_protocol::SelectedLabel3dSelection {
+                        id: 2,
+                        entity: Some(EntityKey {
+                            domain: domain("track").clone(),
+                            id: ScopedId::dataset(1),
+                        }),
+                        color: Some([0, 229, 255]),
+                        identity_generation: Some(track_generation),
+                    }],
+                    color_domain: None,
                     shaded: true,
                     surface_only: true,
                     exclude_volume_boundary: false,
                     t: 1,
                     segment_map_revision: None,
-                    identity_generation: Some(track_generation),
                 }],
                 [1.0; 3],
                 50_000,
@@ -6848,9 +6941,9 @@ mod tests {
             .unwrap();
         assert_eq!(selected_track.masks.len(), 1);
         assert!(selected_track.masks[0]
-            .occupancy
+            .palette_indices
             .iter()
-            .any(|byte| *byte != 0));
+            .any(|index| *index != 0));
     }
 
     #[test]
@@ -7967,35 +8060,54 @@ mod tests {
                 &[],
                 &[SelectedLabel3dRequest {
                     name: "frag".into(),
-                    id: 10,
-                    entity: None,
-                    color: [0, 229, 255],
+                    selections: vec![
+                        newvolim_protocol::SelectedLabel3dSelection {
+                            id: 10,
+                            entity: None,
+                            color: None,
+                            identity_generation: None,
+                        },
+                        newvolim_protocol::SelectedLabel3dSelection {
+                            id: 20,
+                            entity: None,
+                            color: Some([1, 2, 3]),
+                            identity_generation: None,
+                        },
+                    ],
+                    color_domain: None,
                     shaded: false,
                     surface_only: true,
                     exclude_volume_boundary: false,
                     t: 0,
                     segment_map_revision: Some(0),
-                    identity_generation: None,
                 }],
                 [2.0, 3.0, 5.0],
                 50_000,
             )
             .unwrap();
-        // Segment 10 is the union of fragments 1 and 2: the top three complete rows. It stays
-        // one coherent bit volume rather than becoming eighteen sphere markers.
+        // Segments 10 and 20 share one categorical volume, rather than scanning and ray casting
+        // the label volume once per selected identity. Segment 10 is fragments 1+2 (18 voxels)
+        // and segment 20 is fragment 3 (3 voxels).
         assert!(selected.points.is_empty());
         assert_eq!(selected.masks.len(), 1);
         let mask = &selected.masks[0];
+        assert_eq!(
+            &mask.rgba[..3],
+            &hashed_domain_color(&identities.default_display_domain, 10)[..3],
+            "the default 3D mask colour matches the label identity colour"
+        );
         assert_eq!(mask.dimensions_xyz, [6, 4, 1]);
         assert_eq!(mask.voxel_size_xyz, [2.0, 3.0, 5.0]);
         assert_eq!(
-            mask.occupancy
+            mask.palette_indices
                 .iter()
-                .map(|byte| byte.count_ones())
-                .sum::<u32>(),
-            18
+                .filter(|index| **index != 0)
+                .count(),
+            21
         );
-        assert_eq!(mask.rgba, [0, 229, 255, 220]);
+        assert_eq!(mask.palette.len(), 2);
+        assert_eq!(mask.palette[1], [1, 2, 3, 220]);
+        assert_eq!(mask.rgba[3], 220);
         assert!(mask.surface_only);
         assert!(!mask.shaded);
 
@@ -8005,21 +8117,32 @@ mod tests {
                 &[],
                 &[SelectedLabel3dRequest {
                     name: "frag".into(),
-                    id: 10,
-                    entity: None,
-                    color: [0, 229, 255],
+                    selections: vec![
+                        newvolim_protocol::SelectedLabel3dSelection {
+                            id: 10,
+                            entity: None,
+                            color: Some([0, 229, 255]),
+                            identity_generation: None,
+                        },
+                        newvolim_protocol::SelectedLabel3dSelection {
+                            id: 20,
+                            entity: None,
+                            color: Some([1, 2, 3]),
+                            identity_generation: None,
+                        },
+                    ],
+                    color_domain: None,
                     shaded: true,
                     surface_only: true,
                     exclude_volume_boundary: false,
                     t: 0,
                     segment_map_revision: Some(0),
-                    identity_generation: None,
                 }],
                 [2.0, 3.0, 5.0],
                 50_000,
             )
             .unwrap();
-        assert_eq!(shaded.masks[0].occupancy, mask.occupancy);
+        assert_eq!(shaded.masks[0].palette_indices, mask.palette_indices);
         assert!(shaded.masks[0].shaded);
     }
 

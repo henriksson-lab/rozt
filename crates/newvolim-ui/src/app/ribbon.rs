@@ -164,6 +164,13 @@ fn ViewTab(is_2d: Signal<bool>) -> impl IntoView {
                     session.annotation_draft.set(Vec::new());
                 }>{annotation_tool_icon(AnnotationTool::Profile)}</button>
         </RibbonGroup>
+        <RibbonGroup label="Navigation">
+            <label class="ribbon-check" title="Keep the shared crosshair fixed while wheel zooming linked orthogonal panes">
+                <input type="checkbox" prop:checked=move || session.centered_2d_zoom.get()
+                    on:change=move |ev| session.centered_2d_zoom.set(event_target_checked(&ev))/>
+                "Centre zoom"
+            </label>
+        </RibbonGroup>
         <Show when=move || !is_2d.get()>
             <RibbonGroup label="3D renderer">
                 {renderer_button(Renderer::Server, "Server", "Volume frames rendered by the server")}
@@ -272,7 +279,7 @@ fn SamTab() -> impl IntoView {
                 <button class="tool-button" title="Clear SAM prompts" on:click=move |_| session.clear_sam_prompts()>"Clear"</button>
             </RibbonGroup>
             <RibbonGroup label="Edit mask">
-                {[AnnotationTool::SamCorrectionAdd, AnnotationTool::SamCorrectionRemove]
+                {[AnnotationTool::SamCorrectionPick, AnnotationTool::SamCorrectionAdd, AnnotationTool::SamCorrectionRemove]
                     .into_iter().map(|tool| view! {
                         <button class="tool-button" title=tool.label() aria-label=tool.label()
                             disabled=move || session.sam_preview.get().is_none()
@@ -280,8 +287,22 @@ fn SamTab() -> impl IntoView {
                             on:click=move |_| { session.annotation_tool.set(tool); session.annotation_draft.set(Vec::new()); }>{annotation_tool_icon(tool)}</button>
                     }).collect_view()}
                 <button class="tool-button" disabled=move || session.sam_corrections.get().is_empty()
+                    title="Undo the last direct mask correction"
+                    on:click=move |_| {
+                        if let Some(stroke) = session.sam_corrections.write().pop() {
+                            session.sam_correction_redo.write().push(stroke);
+                        }
+                    }>"↶"</button>
+                <button class="tool-button" disabled=move || session.sam_correction_redo.get().is_empty()
+                    title="Redo the last direct mask correction"
+                    on:click=move |_| {
+                        if let Some(stroke) = session.sam_correction_redo.write().pop() {
+                            session.sam_corrections.write().push(stroke);
+                        }
+                    }>"↷"</button>
+                <button class="tool-button" disabled=move || session.sam_corrections.get().is_empty()
                     title="Remove every direct correction and reveal the model proposal"
-                    on:click=move |_| session.sam_corrections.set(Vec::new())>"Clear"</button>
+                    on:click=move |_| { session.sam_corrections.set(Vec::new()); session.sam_correction_redo.set(Vec::new()); }>"Clear"</button>
             </RibbonGroup>
             <RibbonGroup label="Preview · Save mask">
                 <button class="tool-button primary" disabled=move || session.sam_inference.get()

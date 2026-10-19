@@ -22,6 +22,7 @@ blockflow = { path = "../../../blockflow", features = ["sam", "zarr"] }
 blockflow-progress = { path = "../../../blockflow/crates/blockflow-progress" }
 zarrs = { version = "0.18", features = ["filesystem"] }
 newvolim-io = { path = "../newvolim-io" }
+blockflow-label-edit = { path = "../../../blockflow/crates/blockflow-label-edit" }
 newvolim-portable = { path = "../newvolim-portable" }
 newvolim-protocol = { path = "../newvolim-protocol" }
 newvolim-residency = { path = "../newvolim-residency" }

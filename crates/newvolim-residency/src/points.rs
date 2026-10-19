@@ -131,6 +131,11 @@ pub struct MaskVolume {
     pub voxel_size_xyz: [f32; 3],
     /// X-fastest occupancy, packed eight voxels per byte.
     pub occupancy: Vec<u8>,
+    /// Optional X-fastest categorical indices. Zero is empty and values 1.. index `palette`.
+    /// A categorical volume replaces `occupancy` and lets many selected objects share one ray
+    /// traversal while retaining their individual colours.
+    pub palette_indices: Vec<u16>,
+    pub palette: Vec<[u8; 4]>,
     pub rgba: [u8; 4],
     pub shaded: bool,
     pub surface_only: bool,
@@ -138,22 +143,35 @@ pub struct MaskVolume {
 }
 
 impl MaskVolume {
-    fn occupied(&self, x: i32, y: i32, z: i32) -> bool {
-        if x < 0
-            || y < 0
-            || z < 0
-            || x >= self.dimensions_xyz[0] as i32
-            || y >= self.dimensions_xyz[1] as i32
-            || z >= self.dimensions_xyz[2] as i32
-        {
-            return false;
+    fn linear_index(&self, x: i32, y: i32, z: i32) -> Option<usize> {
+        self.in_bounds(x, y, z).then(|| {
+            z as usize * self.dimensions_xyz[0] as usize * self.dimensions_xyz[1] as usize
+                + y as usize * self.dimensions_xyz[0] as usize
+                + x as usize
+        })
+    }
+
+    fn class_at(&self, x: i32, y: i32, z: i32) -> u16 {
+        let Some(index) = self.linear_index(x, y, z) else {
+            return 0;
+        };
+        if !self.palette_indices.is_empty() {
+            return self.palette_indices.get(index).copied().unwrap_or(0);
         }
-        let index = z as usize * self.dimensions_xyz[0] as usize * self.dimensions_xyz[1] as usize
-            + y as usize * self.dimensions_xyz[0] as usize
-            + x as usize;
-        self.occupancy
-            .get(index / 8)
-            .is_some_and(|byte| byte & (1 << (index % 8)) != 0)
+        u16::from(
+            self.occupancy
+                .get(index / 8)
+                .is_some_and(|byte| byte & (1 << (index % 8)) != 0),
+        )
+    }
+
+    fn color_at(&self, voxel: [i32; 3]) -> [u8; 4] {
+        self.linear_index(voxel[0], voxel[1], voxel[2])
+            .and_then(|index| self.palette_indices.get(index))
+            .and_then(|index| index.checked_sub(1))
+            .and_then(|index| self.palette.get(index as usize))
+            .copied()
+            .unwrap_or(self.rgba)
     }
 
     fn in_bounds(&self, x: i32, y: i32, z: i32) -> bool {
@@ -166,7 +184,8 @@ impl MaskVolume {
     }
 
     fn included(&self, x: i32, y: i32, z: i32) -> bool {
-        if !self.occupied(x, y, z) {
+        let class = self.class_at(x, y, z);
+        if class == 0 {
             return false;
         }
         !self.surface_only
@@ -181,7 +200,7 @@ impl MaskVolume {
             .into_iter()
             .any(|(nx, ny, nz)| {
                 if self.in_bounds(nx, ny, nz) {
-                    !self.occupied(nx, ny, nz)
+                    self.class_at(nx, ny, nz) != class
                 } else {
                     !self.exclude_volume_boundary
                 }
@@ -202,10 +221,12 @@ pub struct MarkerSet {
 /// Version 1 has no segment count and no segments; it is still decoded.
 const MARKER_MAGIC_V1: &[u8; 8] = b"RZMARK01";
 const MARKER_MAGIC_V2: &[u8; 8] = b"RZMARK02";
-const MARKER_MAGIC: &[u8; 8] = b"RZMARK03";
+const MARKER_MAGIC_V3: &[u8; 8] = b"RZMARK03";
+const MARKER_MAGIC: &[u8; 8] = b"RZMARK04";
 const MARKER_BYTES: usize = 24;
 const SEGMENT_BYTES: usize = 32;
-const MASK_HEADER_BYTES: usize = 36;
+const MASK_HEADER_BYTES_V3: usize = 36;
+const MASK_HEADER_BYTES: usize = 40;
 /// The splat never draws a disc larger than this, whatever the camera distance.
 pub const MAX_MARKER_RADIUS_PIXELS: f32 = 48.0;
 /// Nor smaller: a sub-pixel cell still lights one pixel.
@@ -261,14 +282,46 @@ impl MarkerSet {
                 out.extend_from_slice(&value.to_le_bytes());
             }
             out.extend_from_slice(&mask.rgba);
+            let (encoding, payload) = if mask.palette_indices.is_empty() {
+                (0_u8, mask.occupancy.clone())
+            } else {
+                let mut raw = Vec::with_capacity(mask.palette_indices.len() * 2);
+                for value in &mask.palette_indices {
+                    raw.extend_from_slice(&value.to_le_bytes());
+                }
+                let mut rle = Vec::new();
+                let mut at = 0;
+                while at < mask.palette_indices.len() {
+                    let value = mask.palette_indices[at];
+                    let mut end = at + 1;
+                    while end < mask.palette_indices.len()
+                        && mask.palette_indices[end] == value
+                        && end - at < u32::MAX as usize
+                    {
+                        end += 1;
+                    }
+                    rle.extend_from_slice(&((end - at) as u32).to_le_bytes());
+                    rle.extend_from_slice(&value.to_le_bytes());
+                    at = end;
+                }
+                if rle.len() < raw.len() {
+                    (2_u8, rle)
+                } else {
+                    (1_u8, raw)
+                }
+            };
             out.extend_from_slice(&[
                 mask.shaded as u8,
                 mask.surface_only as u8,
                 mask.exclude_volume_boundary as u8,
-                0,
+                encoding,
             ]);
-            out.extend_from_slice(&(mask.occupancy.len() as u32).to_le_bytes());
-            out.extend_from_slice(&mask.occupancy);
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(mask.palette.len() as u32).to_le_bytes());
+            for color in &mask.palette {
+                out.extend_from_slice(color);
+            }
+            out.extend_from_slice(&payload);
         }
         out
     }
@@ -280,7 +333,8 @@ impl MarkerSet {
                 .ok_or_else(|| "marker set is truncated".to_owned())
         };
         let version = match take(0, 8)? {
-            magic if magic == MARKER_MAGIC => 3,
+            magic if magic == MARKER_MAGIC => 4,
+            magic if magic == MARKER_MAGIC_V3 => 3,
             magic if magic == MARKER_MAGIC_V2 => 2,
             magic if magic == MARKER_MAGIC_V1 => 1,
             _ => return Err("not a marker set".into()),
@@ -355,13 +409,73 @@ impl MarkerSet {
         let mut masks = Vec::with_capacity(mask_count);
         let mut at = masks_at;
         for _ in 0..mask_count {
-            let header = take(at, MASK_HEADER_BYTES)?;
+            let mask_header_bytes = if version >= 4 {
+                MASK_HEADER_BYTES
+            } else {
+                MASK_HEADER_BYTES_V3
+            };
+            let header = take(at, mask_header_bytes)?;
             let u32_from = |offset: usize| {
                 u32::from_le_bytes(header[offset..offset + 4].try_into().expect("four bytes"))
             };
             let f32_from = |offset: usize| f32::from_bits(u32_from(offset));
             let len = u32_from(32) as usize;
-            let occupancy = take(at + MASK_HEADER_BYTES, len)?.to_vec();
+            let palette_len = if version >= 4 {
+                u32_from(36) as usize
+            } else {
+                0
+            };
+            let palette_bytes = palette_len
+                .checked_mul(4)
+                .ok_or("mask palette is too large")?;
+            let palette_at = at + mask_header_bytes;
+            let palette = take(palette_at, palette_bytes)?
+                .chunks_exact(4)
+                .map(|rgba| [rgba[0], rgba[1], rgba[2], rgba[3]])
+                .collect::<Vec<_>>();
+            let payload = take(palette_at + palette_bytes, len)?;
+            let encoding = if version >= 4 { header[31] } else { 0 };
+            let voxel_count = [u32_from(0), u32_from(4), u32_from(8)]
+                .into_iter()
+                .try_fold(1_usize, |total, extent| total.checked_mul(extent as usize))
+                .ok_or("mask volume is too large")?;
+            let (occupancy, palette_indices) = match encoding {
+                0 => (payload.to_vec(), Vec::new()),
+                1 => {
+                    if payload.len() != voxel_count.saturating_mul(2) {
+                        return Err("categorical mask has an unexpected length".into());
+                    }
+                    let indices = payload
+                        .chunks_exact(2)
+                        .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+                        .collect();
+                    (Vec::new(), indices)
+                }
+                2 => {
+                    if payload.len() % 6 != 0 {
+                        return Err("categorical mask RLE is truncated".into());
+                    }
+                    let mut indices = Vec::with_capacity(voxel_count);
+                    for run in payload.chunks_exact(6) {
+                        let count =
+                            u32::from_le_bytes(run[..4].try_into().expect("four bytes")) as usize;
+                        let value = u16::from_le_bytes([run[4], run[5]]);
+                        let end = indices
+                            .len()
+                            .checked_add(count)
+                            .ok_or("mask RLE overflows")?;
+                        if end > voxel_count || count == 0 {
+                            return Err("categorical mask RLE has an invalid run".into());
+                        }
+                        indices.resize(end, value);
+                    }
+                    if indices.len() != voxel_count {
+                        return Err("categorical mask RLE has an unexpected length".into());
+                    }
+                    (Vec::new(), indices)
+                }
+                _ => return Err(format!("unknown categorical mask encoding {encoding}")),
+            };
             masks.push(MaskVolume {
                 dimensions_xyz: [u32_from(0), u32_from(4), u32_from(8)],
                 voxel_size_xyz: [f32_from(12), f32_from(16), f32_from(20)],
@@ -370,9 +484,11 @@ impl MarkerSet {
                 surface_only: header[29] != 0,
                 exclude_volume_boundary: header[30] != 0,
                 occupancy,
+                palette_indices,
+                palette,
             });
             at = at
-                .checked_add(MASK_HEADER_BYTES + len)
+                .checked_add(mask_header_bytes + palette_bytes + len)
                 .ok_or("mask packet offset overflows")?;
         }
         if at != bytes.len() {
@@ -424,28 +540,24 @@ fn camera_ray(camera: &ProjectionCamera, x: u32, y: u32, width: u32, height: u32
 fn mask_normal(mask: &MaskVolume, x: i32, y: i32, z: i32) -> [f32; 3] {
     let weights = [1.0_f32, 2.0, 1.0];
     let mut xyz = [0.0_f32; 3];
+    let class = mask.class_at(x, y, z);
+    let same = |x, y, z| (mask.class_at(x, y, z) == class) as u8 as f32;
     for oz in -1..=1 {
         for oy in -1..=1 {
             let weight = weights[(oz + 1) as usize] * weights[(oy + 1) as usize];
-            xyz[0] += weight
-                * (mask.occupied(x - 1, y + oy, z + oz) as u8 as f32
-                    - mask.occupied(x + 1, y + oy, z + oz) as u8 as f32);
+            xyz[0] += weight * (same(x - 1, y + oy, z + oz) - same(x + 1, y + oy, z + oz));
         }
     }
     for oz in -1..=1 {
         for ox in -1..=1 {
             let weight = weights[(oz + 1) as usize] * weights[(ox + 1) as usize];
-            xyz[1] += weight
-                * (mask.occupied(x + ox, y - 1, z + oz) as u8 as f32
-                    - mask.occupied(x + ox, y + 1, z + oz) as u8 as f32);
+            xyz[1] += weight * (same(x + ox, y - 1, z + oz) - same(x + ox, y + 1, z + oz));
         }
     }
     for oy in -1..=1 {
         for ox in -1..=1 {
             let weight = weights[(oy + 1) as usize] * weights[(ox + 1) as usize];
-            xyz[2] += weight
-                * (mask.occupied(x + ox, y + oy, z - 1) as u8 as f32
-                    - mask.occupied(x + ox, y + oy, z + 1) as u8 as f32);
+            xyz[2] += weight * (same(x + ox, y + oy, z - 1) - same(x + ox, y + oy, z + 1));
         }
     }
     for axis in 0..3 {
@@ -555,16 +667,43 @@ fn mask_ray_hit(
 /// Ray cast selected masks as coherent voxel volumes. This shared CPU implementation keeps
 /// server and browser frames identical; it can later become a compute pass without changing the
 /// wire representation or selection contract.
-pub fn raycast_masks(
+fn composite_mask_pixel(out: &mut [u8], rgb: [f32; 3], alpha: f32, in_front: bool) {
+    let destination_alpha = f32::from(out[3]) / 255.0;
+    let output_alpha = if in_front {
+        alpha + destination_alpha * (1.0 - alpha)
+    } else {
+        destination_alpha + alpha * (1.0 - destination_alpha)
+    };
+    for channel in 0..3 {
+        let destination = f32::from(out[channel]);
+        let premultiplied = if in_front {
+            rgb[channel] * alpha + destination * destination_alpha * (1.0 - alpha)
+        } else {
+            destination * destination_alpha + rgb[channel] * alpha * (1.0 - destination_alpha)
+        };
+        out[channel] = if output_alpha <= f32::EPSILON {
+            0
+        } else {
+            (premultiplied / output_alpha).round() as u8
+        };
+    }
+    out[3] = (output_alpha * 255.0).round() as u8;
+}
+
+fn raycast_masks_with_volume_depth(
     rgba: &mut [u8],
     depth: &mut [f32],
+    volume_depth: Option<&[f32]>,
     width: u32,
     height: u32,
     camera: &ProjectionCamera,
     masks: &[MaskVolume],
 ) -> Result<usize, String> {
     let pixels = width as usize * height as usize;
-    if rgba.len() != pixels * 4 || depth.len() != pixels {
+    if rgba.len() != pixels * 4
+        || depth.len() != pixels
+        || volume_depth.is_some_and(|depth| depth.len() != pixels)
+    {
         return Err("mask ray cast needs matching colour and depth attachments".into());
     }
     let mut covered = 0usize;
@@ -585,20 +724,39 @@ pub fn raycast_masks(
                 } else {
                     1.0
                 };
-                let alpha = f32::from(mask.rgba[3]) / 255.0;
+                let color = mask.color_at(voxel);
+                let alpha = f32::from(color[3]) / 255.0;
                 let out = &mut rgba[index * 4..index * 4 + 4];
-                for channel in 0..3 {
-                    out[channel] = (f32::from(mask.rgba[channel]) * shade * alpha
-                        + f32::from(out[channel]) * (1.0 - alpha))
-                        .round() as u8;
-                }
-                out[3] = 255;
+                let in_front = volume_depth.is_none_or(|depth| distance <= depth[index]);
+                composite_mask_pixel(
+                    out,
+                    [
+                        f32::from(color[0]) * shade,
+                        f32::from(color[1]) * shade,
+                        f32::from(color[2]) * shade,
+                    ],
+                    alpha,
+                    in_front,
+                );
                 depth[index] = distance;
                 covered += 1;
             }
         }
     }
     Ok(covered)
+}
+
+/// Ray cast masks into an empty/private depth attachment. This is retained for callers that do
+/// not have a paired image-volume depth attachment.
+pub fn raycast_masks(
+    rgba: &mut [u8],
+    depth: &mut [f32],
+    width: u32,
+    height: u32,
+    camera: &ProjectionCamera,
+    masks: &[MaskVolume],
+) -> Result<usize, String> {
+    raycast_masks_with_volume_depth(rgba, depth, None, width, height, camera, masks)
 }
 
 /// Draw a marker set over a finished scene without letting the intensity volume hide objects.
@@ -621,6 +779,47 @@ pub fn overlay_marker_set(
     }
     let mut marker_depth = vec![f32::INFINITY; pixels];
     splat_marker_set(rgba, &mut marker_depth, width, height, camera, set)
+}
+
+/// Composite selected masks relative to the image volume while keeping point and trail overlays
+/// deliberately visible. A mask before the volume's first-opacity depth is placed in front. A
+/// mask inside or behind it is placed behind the already accumulated volume colour and therefore
+/// remains visible only through the volume's remaining transparency.
+pub fn overlay_marker_set_with_volume_depth(
+    rgba: &mut [u8],
+    volume_depth: &[f32],
+    width: u32,
+    height: u32,
+    camera: &ProjectionCamera,
+    set: &MarkerSet,
+) -> Result<usize, String> {
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "marker overlay dimensions overflow usize".to_owned())?;
+    if rgba.len() != pixels.saturating_mul(4) || volume_depth.len() != pixels {
+        return Err("marker overlay needs matching colour and volume-depth attachments".into());
+    }
+    let mut mask_depth = vec![f32::INFINITY; pixels];
+    let mut covered = raycast_masks_with_volume_depth(
+        rgba,
+        &mut mask_depth,
+        Some(volume_depth),
+        width,
+        height,
+        camera,
+        &set.masks,
+    )?;
+    let mut marker_depth = vec![f32::INFINITY; pixels];
+    covered += splat_segments(
+        rgba,
+        &mut marker_depth,
+        width,
+        height,
+        camera,
+        &set.segments,
+    )?;
+    covered += splat_markers(rgba, &mut marker_depth, width, height, camera, &set.points)?;
+    Ok(covered)
 }
 
 /// The most stamps one segment may take, so a segment crossing the camera plane cannot stall
@@ -863,6 +1062,8 @@ mod tests {
             dimensions_xyz: [4, 4, 2],
             voxel_size_xyz: [1.0; 3],
             occupancy: vec![0xff; 4],
+            palette_indices: Vec::new(),
+            palette: Vec::new(),
             rgba: [200, 20, 10, 255],
             shaded: false,
             surface_only: false,
@@ -902,6 +1103,71 @@ mod tests {
         );
         assert_eq!(mask_shade(toward_camera, ray), 1.0);
         assert_eq!(mask_shade([0.0, 1.0, 0.0], ray), 0.28);
+    }
+
+    #[test]
+    fn selected_mask_composites_in_front_of_or_through_the_image_volume() {
+        let camera = ProjectionCamera {
+            origin: [-10.0, 2.0, 2.0],
+            ..camera()
+        };
+        let mask = MaskVolume {
+            dimensions_xyz: [4, 4, 2],
+            voxel_size_xyz: [1.0; 3],
+            occupancy: vec![0xff; 4],
+            palette_indices: Vec::new(),
+            palette: Vec::new(),
+            rgba: [200, 20, 10, 255],
+            shaded: false,
+            surface_only: false,
+            exclude_volume_boundary: false,
+        };
+        let set = MarkerSet {
+            masks: vec![mask],
+            ..Default::default()
+        };
+        let pixels = 32 * 32;
+        let centre = (16 * 32 + 16) * 4;
+
+        let mut opaque = vec![20_u8, 40, 60, 255].repeat(pixels);
+        overlay_marker_set_with_volume_depth(
+            &mut opaque,
+            &vec![5.0; pixels],
+            32,
+            32,
+            &camera,
+            &set,
+        )
+        .unwrap();
+        assert_eq!(
+            &opaque[centre..centre + 4],
+            &[20, 40, 60, 255],
+            "an opaque image volume in front occludes the selected mask"
+        );
+
+        let mut transparent = vec![20_u8, 40, 60, 128].repeat(pixels);
+        overlay_marker_set_with_volume_depth(
+            &mut transparent,
+            &vec![5.0; pixels],
+            32,
+            32,
+            &camera,
+            &set,
+        )
+        .unwrap();
+        assert!(transparent[centre] > 20 && transparent[centre] < 200);
+
+        let mut behind = vec![20_u8, 40, 60, 255].repeat(pixels);
+        overlay_marker_set_with_volume_depth(
+            &mut behind,
+            &vec![20.0; pixels],
+            32,
+            32,
+            &camera,
+            &set,
+        )
+        .unwrap();
+        assert_eq!(&behind[centre..centre + 4], &[200, 20, 10, 255]);
     }
 
     #[test]
@@ -1052,15 +1318,30 @@ mod tests {
                 width_pixels: 2.0,
                 rgba: [9, 8, 7, 200],
             }],
-            masks: vec![MaskVolume {
-                dimensions_xyz: [2, 2, 1],
-                voxel_size_xyz: [1.0, 2.0, 3.0],
-                occupancy: vec![0b0000_1001],
-                rgba: [10, 20, 30, 200],
-                shaded: true,
-                surface_only: true,
-                exclude_volume_boundary: false,
-            }],
+            masks: vec![
+                MaskVolume {
+                    dimensions_xyz: [2, 2, 1],
+                    voxel_size_xyz: [1.0, 2.0, 3.0],
+                    occupancy: vec![0b0000_1001],
+                    palette_indices: Vec::new(),
+                    palette: Vec::new(),
+                    rgba: [10, 20, 30, 200],
+                    shaded: true,
+                    surface_only: true,
+                    exclude_volume_boundary: false,
+                },
+                MaskVolume {
+                    dimensions_xyz: [8, 1, 1],
+                    voxel_size_xyz: [1.0; 3],
+                    occupancy: Vec::new(),
+                    palette_indices: vec![0, 0, 1, 1, 1, 1, 2, 2],
+                    palette: vec![[255, 0, 0, 220], [0, 255, 0, 220]],
+                    rgba: [255, 255, 255, 220],
+                    shaded: false,
+                    surface_only: false,
+                    exclude_volume_boundary: false,
+                },
+            ],
         };
         let bytes = set.encode();
         assert_eq!(MarkerSet::decode(&bytes).unwrap(), set);
