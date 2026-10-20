@@ -794,7 +794,7 @@ pub fn TrackingControls() -> impl IntoView {
                                 session.object_layers.update(|layers| if let Some(v) = layers.iter_mut().find(|v| v.summary.name == toggle_name) { v.visible = checked });
                                 session.feature_generation.update(|v| *v = v.wrapping_add(1));
                             }/>" Show detections (coloured by track)"</label>
-                            {set.track_label.clone().map(|label| view! { <div class="hint">{format!("Track-coloured masks: label layer {label}")}</div> })}
+                            {set.track_label.clone().map(|label| view! { <div class="hint">{format!("Track-coloured labels: {label}")}</div> })}
                         </div>
                     </div>
                 }

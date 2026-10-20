@@ -758,8 +758,11 @@ bounded coarse-level percentile sample above. For the uint8 Teresa channels the 
 `0–255`.
 The socket response reports `pyramidLevels` and every pyramid shape; the UI status
 displays the selected levels. The 2D zoom has a 0.25× lower bound and no upper bound.
-After the first viewport frame, a true 2D XY view switches to progressive 512×512
-source-aligned PNG tiles. The page chooses the coarsest level that supplies one source
+After the first viewport frame, a 2D view switches to progressive source-aligned PNG tiles.
+They are normally 512×512 source pixels; after level zero becomes magnified, the shared
+XY/XZ/YZ and Analysis pane path selects 256, 128, or 64 pixel tiles so a request does not decode
+and encode a large off-screen area. The tile edge is part of the immutable URL and the server
+accepts only those four cache-stable sizes. The page chooses the coarsest level that supplies one source
 pixel per physical display pixel, requests only tiles intersecting the viewport, and
 lets the browser's immutable HTTP cache retain visited tiles. While missing tiles load,
 the last complete viewport is translated and scaled into its current position. Pan and
@@ -767,6 +770,9 @@ zoom no longer enqueue whole viewport frames once this tile path is active. Chan
 edits use a new tile URL generation after the final accepted edit. The server's decoded
 chunk cache backs both frame and tile routes. At 1000×, R1 selects level zero. A live
 512×512 level-3 R1 tile was 42 KB and took about 60 ms to render from the warm session.
+Dataset image revisions now stop metadata discovery at Zarr array nodes. This avoids descending
+through v3 `c/...` chunk keys: on a cold Nedal Analysis source, descriptor latency fell from
+3.7–4.6 seconds to 158 ms while preserving the prior revision digest.
 Tiles use fixed source-level coordinates inside one transformed parent and are keyed by
 their immutable URL. An in-level pan changes only the parent matrix; a pyramid transition
 removes the old image nodes before inserting the new level. This prevents the browser from

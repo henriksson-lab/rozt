@@ -7,9 +7,11 @@ use std::{
 };
 
 use newvolim_protocol::{
-    CollectionEmbeddingQuery, CollectionHistogram, CollectionHistogramRequest, CollectionId,
-    CollectionManifest, CollectionRangePredicate, CollectionSource, CollectionSummary, EmbeddingId,
-    EmbeddingPoint, EmbeddingSample, LocatedObject, ObjectLocator, ObjectRef,
+    CollectionCategory, CollectionColorEncoding, CollectionColumn, CollectionColumnRole,
+    CollectionColumnScope, CollectionColumnType, CollectionEmbeddingQuery, CollectionHistogram,
+    CollectionHistogramGroup, CollectionHistogramRequest, CollectionId, CollectionManifest,
+    CollectionRangePredicate, CollectionSource, CollectionSummary, EmbeddingId, EmbeddingPoint,
+    EmbeddingSample, ImageMetadataProperty, LocatedObject, ObjectLocator, ObjectRef,
 };
 use parquet::{
     file::reader::{FileReader, SerializedFileReader},
@@ -262,6 +264,117 @@ impl CollectionCatalog {
             .map(|record| record.manifest_path.clone()))
     }
 
+    pub fn refresh_image_metadata<F>(
+        &self,
+        id: &CollectionId,
+        mut resolve: F,
+    ) -> Result<Option<CollectionManifest>, String>
+    where
+        F: FnMut(
+            &str,
+        ) -> Result<
+            (
+                String,
+                std::collections::BTreeMap<String, ImageMetadataProperty>,
+            ),
+            String,
+        >,
+    {
+        let record = self
+            .records
+            .read()
+            .map_err(|_| "collection catalog lock was poisoned".to_owned())?
+            .get(id)
+            .cloned();
+        let Some(mut record) = record else {
+            return Ok(None);
+        };
+        record
+            .manifest
+            .columns
+            .retain(|column| column.scope != CollectionColumnScope::Dataset);
+        for source in &mut record.manifest.sources {
+            let (revision, properties) = resolve(&source.dataset_id.0)?;
+            source.image_metadata_revision = Some(revision);
+            source.image_metadata = properties;
+        }
+        record.manifest.schema_version = newvolim_protocol::COLLECTION_MANIFEST_VERSION;
+        let mut declarations = std::collections::BTreeMap::<
+            String,
+            (
+                CollectionColumnType,
+                Option<String>,
+                Option<String>,
+                std::collections::BTreeSet<String>,
+            ),
+        >::new();
+        for source in &record.manifest.sources {
+            for (name, property) in &source.image_metadata {
+                let (data_type, display_name, unit, category) = metadata_declaration(property);
+                let entry = declarations.entry(name.clone()).or_insert_with(|| {
+                    (
+                        data_type,
+                        display_name.clone(),
+                        unit.clone(),
+                        Default::default(),
+                    )
+                });
+                if entry.0 != data_type {
+                    return Err(format!("image metadata {name:?} has inconsistent types"));
+                }
+                if entry.2.is_some() && unit.is_some() && entry.2 != unit {
+                    return Err(format!("image metadata {name:?} has inconsistent units"));
+                }
+                if let Some(category) = category {
+                    entry.3.insert(category);
+                }
+            }
+        }
+        for (name, (data_type, display_name, unit, categories)) in declarations {
+            if record
+                .manifest
+                .columns
+                .iter()
+                .any(|column| column.name == name)
+            {
+                return Err(format!(
+                    "image metadata column {name:?} collides with an observation column"
+                ));
+            }
+            let nullable = record
+                .manifest
+                .sources
+                .iter()
+                .any(|source| !source.image_metadata.contains_key(&name));
+            record.manifest.columns.push(CollectionColumn {
+                name,
+                data_type,
+                role: CollectionColumnRole::ImageMetadata,
+                scope: CollectionColumnScope::Dataset,
+                display_name,
+                unit,
+                nullable,
+                categories: categories.into_iter().collect(),
+            });
+        }
+        record.manifest.validate()?;
+        let temporary = record.manifest_path.with_extension("json.metadata.tmp");
+        std::fs::write(
+            &temporary,
+            serde_json::to_vec_pretty(&record.manifest).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        std::fs::rename(&temporary, &record.manifest_path).map_err(|error| error.to_string())?;
+        let manifest = record.manifest.clone();
+        let mut records = self
+            .records
+            .write()
+            .map_err(|_| "collection catalog lock was poisoned".to_owned())?;
+        records.insert(id.clone(), record);
+        self.persist_records(&records)?;
+        Ok(Some(manifest))
+    }
+
     pub fn embedding_sample(
         &self,
         id: &CollectionId,
@@ -354,13 +467,16 @@ impl CollectionCatalog {
                     locator,
                     coordinates,
                     color_value: None,
+                    color_category: None,
                 });
             }
         }
         Ok(Some(EmbeddingSample {
             embedding_id: embedding_id.clone(),
+            coordinate_columns: embedding.coordinate_columns.clone(),
             total_count: record.manifest.observation_count,
             points,
+            color_encoding: None,
         }))
     }
 
@@ -454,19 +570,69 @@ impl CollectionQueryEngine for CollectionCatalog {
         request: &CollectionHistogramRequest,
     ) -> Result<Option<CollectionHistogram>, String> {
         validate_query_request(self, collection, &request.column, &request.predicates)?;
+        let manifest = self
+            .manifest(collection)?
+            .ok_or_else(|| "collection not found".to_owned())?;
+        let group_column = request
+            .group_by
+            .as_ref()
+            .map(|name| {
+                let column = manifest
+                    .columns
+                    .iter()
+                    .find(|column| column.name == *name)
+                    .ok_or_else(|| format!("collection has no column {name}"))?;
+                if !matches!(
+                    column.data_type,
+                    CollectionColumnType::Categorical | CollectionColumnType::Boolean
+                ) {
+                    return Err(format!("collection column {name} is not categorical"));
+                }
+                if !(2..=12).contains(&column.categories.len()) {
+                    return Err(format!(
+                        "collection column {name} has {} categories; grouped histograms require 2 to 12",
+                        column.categories.len()
+                    ));
+                }
+                Ok(column)
+            })
+            .transpose()?;
+        let categories = group_column
+            .map(|column| column.categories.clone())
+            .unwrap_or_default();
+        let category_index = categories
+            .iter()
+            .enumerate()
+            .map(|(index, value)| (value.clone(), index))
+            .collect::<HashMap<_, _>>();
         let bins = usize::from(request.bins.clamp(2, 512));
         let mut values = Vec::new();
+        let mut grouped_values = vec![Vec::new(); categories.len()];
+        let mut grouped_missing = vec![0_u64; categories.len()];
         let mut missing_count = 0_u64;
         let mut total_count = 0_u64;
-        let visited = self.visit_rows(collection, |_, row| {
+        let visited = self.visit_rows(collection, |source, row| {
             total_count += 1;
             let fields = row_fields(row);
             if !matches_predicates(&fields, &request.predicates)? {
                 return Ok(());
             }
+            let group = group_column
+                .and_then(|column| categorical_value(source, column.scope, &column.name))
+                .and_then(|value| category_index.get(&value).copied());
             match optional_numeric_field(&fields, &request.column)? {
-                Some(value) => values.push(value),
-                None => missing_count += 1,
+                Some(value) => {
+                    values.push(value);
+                    if let Some(group) = group {
+                        grouped_values[group].push(value);
+                    }
+                }
+                None => {
+                    missing_count += 1;
+                    if let Some(group) = group {
+                        grouped_missing[group] += 1;
+                    }
+                }
             }
             Ok(())
         })?;
@@ -488,6 +654,25 @@ impl CollectionQueryEngine for CollectionCatalog {
             let index = (((*value - range[0]) / span) * bins as f64).floor() as usize;
             counts[index.min(bins - 1)] += 1;
         }
+        let groups = categories
+            .into_iter()
+            .enumerate()
+            .map(|(group, value)| {
+                let mut group_counts = vec![0_u64; bins];
+                for item in &grouped_values[group] {
+                    let index = (((*item - range[0]) / span) * bins as f64).floor() as usize;
+                    group_counts[index.min(bins - 1)] += 1;
+                }
+                CollectionHistogramGroup {
+                    display_name: value.clone(),
+                    value,
+                    color_srgb: categorical_color(group),
+                    counts: group_counts,
+                    matching_count: grouped_values[group].len() as u64,
+                    missing_count: grouped_missing[group],
+                }
+            })
+            .collect();
         Ok(Some(CollectionHistogram {
             column: request.column.clone(),
             range,
@@ -495,6 +680,7 @@ impl CollectionQueryEngine for CollectionCatalog {
             matching_count: values.len() as u64,
             missing_count,
             total_count,
+            groups,
         }))
     }
 
@@ -512,6 +698,26 @@ impl CollectionQueryEngine for CollectionCatalog {
             .iter()
             .find(|embedding| embedding.id == request.embedding_id)
             .ok_or_else(|| "embedding not found".to_owned())?;
+        let axes = if request.axes.is_empty() {
+            embedding
+                .coordinate_columns
+                .iter()
+                .take(2)
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            request.axes.clone()
+        };
+        if !(2..=3).contains(&axes.len())
+            || axes.iter().collect::<std::collections::HashSet<_>>().len() != axes.len()
+            || axes
+                .iter()
+                .any(|axis| !embedding.coordinate_columns.contains(axis))
+        {
+            return Err(
+                "embedding query axes must be two or three distinct stored coordinates".into(),
+            );
+        }
         validate_query_request(
             self,
             collection,
@@ -524,10 +730,37 @@ impl CollectionQueryEngine for CollectionCatalog {
         if let Some(column) = &request.color_column {
             validate_query_request(self, collection, column, &[])?;
         }
+        let color_column = request
+            .color_column
+            .as_ref()
+            .and_then(|name| manifest.columns.iter().find(|column| &column.name == name));
+        let category_values = color_column
+            .filter(|column| {
+                matches!(
+                    column.data_type,
+                    newvolim_protocol::CollectionColumnType::Categorical
+                        | newvolim_protocol::CollectionColumnType::Boolean
+                )
+            })
+            .map(|column| column.categories.clone())
+            .unwrap_or_default();
+        let category_index = category_values
+            .iter()
+            .enumerate()
+            .map(|(index, value)| (value.as_str(), index as u32))
+            .collect::<HashMap<_, _>>();
+        let mut category_counts = vec![0_u64; category_values.len()];
         let mut matching = 0_u64;
-        self.visit_rows(collection, |_, row| {
+        self.visit_rows(collection, |source, row| {
             if matches_predicates(&row_fields(row), &request.predicates)? {
                 matching += 1;
+                if let Some(column) = color_column {
+                    if let Some(value) = categorical_value(source, column.scope, &column.name) {
+                        if let Some(index) = category_index.get(value.as_str()) {
+                            category_counts[*index as usize] += 1;
+                        }
+                    }
+                }
             }
             Ok(())
         })?;
@@ -561,17 +794,24 @@ impl CollectionQueryEngine for CollectionCatalog {
                 object: object.clone(),
                 source_revision: source.revision.clone(),
                 locator: locator.clone(),
-                coordinates: embedding
-                    .coordinate_columns
+                coordinates: axes
                     .iter()
                     .map(|column| numeric_field(&fields, column).map(|value| value as f32))
                     .collect::<Result<Vec<_>, _>>()?,
                 color_value: request
                     .color_column
                     .as_ref()
+                    .filter(|_| {
+                        color_column.is_some_and(|column| {
+                            column.scope == CollectionColumnScope::Observation
+                        })
+                    })
                     .map(|column| optional_numeric_field(&fields, column))
                     .transpose()?
                     .flatten(),
+                color_category: color_column
+                    .and_then(|column| categorical_value(source, column.scope, &column.name))
+                    .and_then(|value| category_index.get(value.as_str()).copied()),
             };
             self.locators
                 .write()
@@ -590,8 +830,23 @@ impl CollectionQueryEngine for CollectionCatalog {
         })?;
         Ok(Some(EmbeddingSample {
             embedding_id: request.embedding_id.clone(),
+            coordinate_columns: axes,
             total_count: matching,
             points,
+            color_encoding: (!category_values.is_empty()).then(|| {
+                CollectionColorEncoding::Categorical {
+                    categories: category_values
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, value)| CollectionCategory {
+                            display_name: value.clone(),
+                            value,
+                            color_srgb: categorical_color(index),
+                            count: category_counts[index],
+                        })
+                        .collect(),
+                }
+            }),
         }))
     }
 
@@ -602,6 +857,94 @@ impl CollectionQueryEngine for CollectionCatalog {
     ) -> Result<Option<LocatedObject>, String> {
         self.locate(collection, object)
     }
+}
+
+fn categorical_value(
+    source: &CollectionSource,
+    scope: CollectionColumnScope,
+    name: &str,
+) -> Option<String> {
+    if scope != CollectionColumnScope::Dataset {
+        return None;
+    }
+    match source.image_metadata.get(name)? {
+        ImageMetadataProperty::Categorical { value, .. }
+        | ImageMetadataProperty::String { value, .. } => Some(value.clone()),
+        ImageMetadataProperty::Boolean { value, .. } => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+fn metadata_declaration(
+    property: &ImageMetadataProperty,
+) -> (
+    CollectionColumnType,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    match property {
+        ImageMetadataProperty::Categorical {
+            value,
+            display_name,
+            unit,
+            ..
+        } => (
+            CollectionColumnType::Categorical,
+            display_name.clone(),
+            unit.clone(),
+            Some(value.clone()),
+        ),
+        ImageMetadataProperty::String {
+            display_name, unit, ..
+        } => (
+            CollectionColumnType::String,
+            display_name.clone(),
+            unit.clone(),
+            None,
+        ),
+        ImageMetadataProperty::Boolean {
+            value,
+            display_name,
+            unit,
+            ..
+        } => (
+            CollectionColumnType::Boolean,
+            display_name.clone(),
+            unit.clone(),
+            Some(value.to_string()),
+        ),
+        ImageMetadataProperty::Integer {
+            display_name, unit, ..
+        } => (
+            CollectionColumnType::SignedInteger,
+            display_name.clone(),
+            unit.clone(),
+            None,
+        ),
+        ImageMetadataProperty::Float {
+            display_name, unit, ..
+        } => (
+            CollectionColumnType::Float,
+            display_name.clone(),
+            unit.clone(),
+            None,
+        ),
+    }
+}
+
+fn categorical_color(index: usize) -> [u8; 3] {
+    const OKABE_ITO: [[u8; 3]; 8] = [
+        [0, 114, 178],
+        [230, 159, 0],
+        [0, 158, 115],
+        [204, 121, 167],
+        [86, 180, 233],
+        [213, 94, 0],
+        [240, 228, 66],
+        [0, 0, 0],
+    ];
+    OKABE_ITO[index % OKABE_ITO.len()]
 }
 
 fn validate_query_request(
@@ -769,9 +1112,9 @@ fn discover_manifests(root: &Path) -> Result<Vec<PathBuf>, String> {
 mod tests {
     use super::*;
     use newvolim_protocol::{
-        COLLECTION_MANIFEST_VERSION, CollectionColumn, CollectionColumnRole, CollectionColumnType,
-        CollectionEmbedding, CollectionProvenance, CollectionSource, DatasetId, EmbeddingId,
-        IdentityDomain, ObjectTableId,
+        CollectionColumn, CollectionColumnRole, CollectionColumnType, CollectionEmbedding,
+        CollectionProvenance, CollectionSource, DatasetId, EmbeddingId, IdentityDomain,
+        ObjectTableId, COLLECTION_MANIFEST_VERSION,
     };
 
     #[test]
@@ -792,13 +1135,17 @@ mod tests {
                 locator_space: newvolim_protocol::LocatorCoordinateSpace::Voxel,
                 uri: None,
                 observation_path: "observations/dataset_id=image-a/part.parquet".into(),
+                image_metadata_revision: None,
+                image_metadata: Default::default(),
             }],
-            columns: ["umap_x", "umap_y"]
+            columns: ["umap_x", "umap_y", "umap_z"]
                 .into_iter()
                 .map(|name| CollectionColumn {
                     name: name.into(),
                     data_type: CollectionColumnType::Float,
                     role: CollectionColumnRole::EmbeddingCoordinate,
+                    scope: CollectionColumnScope::Observation,
+                    display_name: None,
                     unit: None,
                     nullable: false,
                     categories: Vec::new(),
@@ -807,10 +1154,11 @@ mod tests {
             embeddings: vec![CollectionEmbedding {
                 id: EmbeddingId::from("umap"),
                 display_name: "UMAP".into(),
-                coordinate_columns: vec!["umap_x".into(), "umap_y".into()],
+                coordinate_columns: vec!["umap_x".into(), "umap_y".into(), "umap_z".into()],
                 algorithm: None,
                 parameters: None,
                 random_seed: None,
+                diagnostics: None,
             }],
             display_recipes: Vec::new(),
             dataset_display_recipes: Vec::new(),
@@ -849,7 +1197,7 @@ mod tests {
             .unwrap();
         assert_eq!(sample.points.len(), 2);
         assert_eq!(sample.points[1].object.object_id, 22);
-        assert_eq!(sample.points[1].coordinates, [3.0, 4.0]);
+        assert_eq!(sample.points[1].coordinates, [3.0, 4.0, 6.0]);
         let located = catalog
             .locate(&CollectionId::from("cells"), &sample.points[1].object)
             .unwrap()
@@ -862,6 +1210,7 @@ mod tests {
                     column: "umap_x".into(),
                     bins: 4,
                     predicates: Vec::new(),
+                    group_by: None,
                 },
             )
             .unwrap()
@@ -879,12 +1228,15 @@ mod tests {
                         maximum: 4.0,
                     }],
                     color_column: Some("umap_y".into()),
+                    axes: vec!["umap_y".into(), "umap_z".into(), "umap_x".into()],
                 },
             )
             .unwrap()
             .unwrap();
         assert_eq!(gated.total_count, 1);
         assert_eq!(gated.points[0].object.object_id, 22);
+        assert_eq!(gated.coordinate_columns, ["umap_y", "umap_z", "umap_x"]);
+        assert_eq!(gated.points[0].coordinates, [4.0, 6.0, 3.0]);
         assert_eq!(gated.points[0].color_value, Some(4.0));
         let indexed: i64 =
             rusqlite::Connection::open(root.path().join("state/collections.sqlite3"))
@@ -913,6 +1265,7 @@ mod tests {
             ("bounds_max_z", DataType::Float64, false),
             ("umap_x", DataType::Float64, false),
             ("umap_y", DataType::Float64, false),
+            ("umap_z", DataType::Float64, false),
         ];
         let schema = Arc::new(Schema::new(
             names
@@ -935,6 +1288,7 @@ mod tests {
             float([2.0, 3.0]),
             float([1.0, 3.0]),
             float([2.0, 4.0]),
+            float([5.0, 6.0]),
         ];
         let batch = RecordBatch::try_new(schema.clone(), arrays).unwrap();
         let mut writer =

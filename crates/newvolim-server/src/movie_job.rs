@@ -423,7 +423,7 @@ pub(crate) fn apply_scene(
                     LayerId(layer.layer_id),
                     channel.source_index,
                     ChannelState {
-                        enabled: captured.enabled,
+                        enabled: captured.enabled && captured.volume_enabled,
                         color_srgb: captured
                             .color
                             .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8),

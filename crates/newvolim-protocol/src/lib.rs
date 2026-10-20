@@ -8,11 +8,13 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 mod collection;
+mod image_metadata;
 mod movie;
 mod view;
 
 pub use blockflow_label_edit::ConflictPolicy as LabelPaintConflictPolicy;
 pub use collection::*;
+pub use image_metadata::*;
 pub use movie::*;
 pub use view::*;
 
@@ -2082,6 +2084,10 @@ pub struct SelectedLabel3dSelection {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SelectedLabel3dRequest {
     pub name: String,
+    /// Render every nonzero identity in the layer. `selections` may additionally carry a
+    /// highlighted subset as a second request for the same layer.
+    #[serde(default)]
+    pub all: bool,
     pub selections: Vec<SelectedLabel3dSelection>,
     /// Identity domain whose label colour should be used when `color` is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2090,6 +2096,9 @@ pub struct SelectedLabel3dRequest {
     /// Apply directional lighting from the label surface normal.
     #[serde(default)]
     pub shaded: bool,
+    /// Alpha applied to this mask volume after categorical colours have been resolved.
+    #[serde(default = "default_opacity")]
+    pub opacity: f32,
     /// Keep only boundary voxels from the selected mask. The image volume remains visible.
     #[serde(default)]
     pub surface_only: bool,

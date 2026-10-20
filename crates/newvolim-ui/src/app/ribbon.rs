@@ -22,7 +22,7 @@ impl RibbonTab {
             Self::Annotate => "Annotate",
             Self::Sam => "SAM",
             Self::Tracking => "Tracking",
-            Self::Proofread => "Mask",
+            Self::Proofread => "Labels",
         }
     }
 }
@@ -236,7 +236,7 @@ fn SamTab() -> impl IntoView {
                 on:click=move |_| { session.annotation_tool.set(AnnotationTool::SamArea); session.annotation_draft.set(Vec::new()); }>{annotation_tool_icon(AnnotationTool::SamArea)}</button>
         </RibbonGroup>
             <RibbonGroup label="Annotation type">
-                <select class="sam-type-select" aria-label="Current SAM annotation type" title="Type assigned when the displayed mask is saved"
+                <select class="sam-type-select" aria-label="Current SAM annotation type" title="Type assigned when the displayed label is saved"
                     on:change=move |ev| {
                         if let Ok(class_id) = event_target_value(&ev).parse::<u32>() {
                             session.set_sam_annotation_type(class_id);
@@ -278,7 +278,7 @@ fn SamTab() -> impl IntoView {
                 <button class="tool-button" title="Redo SAM prompt" on:click=move |_| session.redo_sam_prompt()>"↷"</button>
                 <button class="tool-button" title="Clear SAM prompts" on:click=move |_| session.clear_sam_prompts()>"Clear"</button>
             </RibbonGroup>
-            <RibbonGroup label="Edit mask">
+            <RibbonGroup label="Edit label">
                 {[AnnotationTool::SamCorrectionPick, AnnotationTool::SamCorrectionAdd, AnnotationTool::SamCorrectionRemove]
                     .into_iter().map(|tool| view! {
                         <button class="tool-button" title=tool.label() aria-label=tool.label()
@@ -287,14 +287,14 @@ fn SamTab() -> impl IntoView {
                             on:click=move |_| { session.annotation_tool.set(tool); session.annotation_draft.set(Vec::new()); }>{annotation_tool_icon(tool)}</button>
                     }).collect_view()}
                 <button class="tool-button" disabled=move || session.sam_corrections.get().is_empty()
-                    title="Undo the last direct mask correction"
+                    title="Undo the last direct label correction"
                     on:click=move |_| {
                         if let Some(stroke) = session.sam_corrections.write().pop() {
                             session.sam_correction_redo.write().push(stroke);
                         }
                     }>"↶"</button>
                 <button class="tool-button" disabled=move || session.sam_correction_redo.get().is_empty()
-                    title="Redo the last direct mask correction"
+                    title="Redo the last direct label correction"
                     on:click=move |_| {
                         if let Some(stroke) = session.sam_correction_redo.write().pop() {
                             session.sam_corrections.write().push(stroke);
@@ -304,13 +304,13 @@ fn SamTab() -> impl IntoView {
                     title="Remove every direct correction and reveal the model proposal"
                     on:click=move |_| { session.sam_corrections.set(Vec::new()); session.sam_correction_redo.set(Vec::new()); }>"Clear"</button>
             </RibbonGroup>
-            <RibbonGroup label="Preview · Save mask">
+            <RibbonGroup label="Preview · Save label">
                 <button class="tool-button primary" disabled=move || session.sam_inference.get()
                     || session.sam_work_area.get().is_none() || !can_preview()
                     title="Run SAM for the current prompts" on:click=move |_| session.request_sam_preview()>"Preview"</button>
                 <Show when=move || session.sam_inference.get()><span class="busy">"●"</span></Show>
                 <Show when=move || !can_preview()>
-                    <span class="ribbon-note">"Place a positive point, box, or mask first"</span>
+                    <span class="ribbon-note">"Place a positive point, box, or label first"</span>
                 </Show>
                 {move || session.sam_preview.get().map(|preview| view! {
                     <span class="sam-candidates">
@@ -369,12 +369,12 @@ fn SamTab() -> impl IntoView {
                             on:input=move |ev| session.sam_result_name.set(event_target_value(&ev))/>
                     </Show>
                     <button class="tool-button primary" disabled=move || session.sam_inference.get() || session.sam_result_name.get().trim().is_empty()
-                        title="Write the displayed mask to the chosen label layer"
+                        title="Write the displayed label to the chosen label layer"
                         on:click=move |_| session.accept_sam_preview()>{move || match session.sam_accept_mode.get() {
-                            SamAcceptMode::NewResult => "Save new mask",
-                            SamAcceptMode::Add => "Add mask",
-                            SamAcceptMode::Replace => "Replace mask",
-                            SamAcceptMode::Subtract => "Erase mask",
+                            SamAcceptMode::NewResult => "Save new label",
+                            SamAcceptMode::Add => "Add label",
+                            SamAcceptMode::Replace => "Replace label",
+                            SamAcceptMode::Subtract => "Erase label",
                         }}</button>
                 </Show>
             </RibbonGroup>
@@ -400,7 +400,7 @@ fn SamTab() -> impl IntoView {
                 </select>
                 <button class="tool-button primary" disabled=move || { session.sam_inference.get() || session.sam_z_start.get() > session.sam_z_end.get()
                         || session.sam_work_area.get().is_some_and(|area| area.plane != OrthogonalPlane::Xy) }
-                    title="Propagate an XY mask through the z stack" on:click=move |_| session.start_sam_propagation()>"Propagate z"</button>
+                    title="Propagate an XY label through the z stack" on:click=move |_| session.start_sam_propagation()>"Propagate z"</button>
                 <Show when=move || session.sam_propagation.get().is_some_and(|status| status.state == SamPropagationState::Ready)>
                     <input class="sam-result-name" aria-label="Propagated SAM result name"
                         title="New 3D label result name" prop:value=move || session.sam_result_name.get()
@@ -415,7 +415,7 @@ fn SamTab() -> impl IntoView {
                     <button class="tool-button primary"
                         disabled=move || session.sam_inference.get() || session.sam_result_name.get().trim().is_empty()
                         title="Publish all propagated slices as one 3D label object and measurement row"
-                        on:click=move |_| session.commit_sam_propagation()>"Save 3D mask"</button>
+                        on:click=move |_| session.commit_sam_propagation()>"Save 3D label"</button>
                 </Show>
                 <Show when=move || session.sam_propagation.get().is_some_and(|status| !status.state.terminal())>
                     <button class="tool-button" title="Cancel z propagation"

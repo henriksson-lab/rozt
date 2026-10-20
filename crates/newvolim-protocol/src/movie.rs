@@ -133,9 +133,13 @@ pub struct MovieLabelState {
     pub selected_ids: Vec<u64>,
     #[serde(default)]
     pub selected_3d_mode: MovieSelectedLabel3dMode,
+    #[serde(default)]
+    pub all_3d_mode: MovieSelectedLabel3dMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_3d_color: Option<[u8; 3]>,
     pub shade_selected_3d: bool,
+    #[serde(default)]
+    pub shade_all_3d: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -184,6 +188,10 @@ pub struct MovieChannelState {
     /// Used only when the source has no unique channel name.
     pub source_index_fallback: usize,
     pub enabled: bool,
+    /// Whether this selected channel participates in volume rendering. Slice views use
+    /// `enabled`; keeping this separate lets users simplify 3D without hiding the channel in 2D.
+    #[serde(default = "default_true")]
+    pub volume_enabled: bool,
     pub color: [f32; 3],
     pub window: [f32; 2],
     pub opacity: f32,
@@ -191,6 +199,10 @@ pub struct MovieChannelState {
     pub inverted: bool,
     #[serde(default)]
     pub rendering_mode: String,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl MovieChannelState {
@@ -1224,6 +1236,7 @@ mod tests {
             channel_name: name.map(str::to_owned),
             source_index_fallback: index,
             enabled: true,
+            volume_enabled: true,
             color: [1.0; 3],
             window: [0.0, 1.0],
             opacity: 1.0,

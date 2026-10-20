@@ -11,23 +11,23 @@ use arrow_array::{ArrayRef, Float64Array, RecordBatch, UInt32Array, UInt64Array}
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
 
 use blockflow::model_registry::{
-    AnnotationClass, ClassRole, Dimensionality, LabelSchema, MODEL_BUNDLE_SCHEMA_VERSION,
-    ModelArtifact, ModelBundleManifest, ModelCapabilities, ModelRegistry, PromptCapability,
-    TaskKind, TrainingLineage, TrainingScope,
+    AnnotationClass, ClassRole, Dimensionality, LabelSchema, ModelArtifact, ModelBundleManifest,
+    ModelCapabilities, ModelRegistry, PromptCapability, TaskKind, TrainingLineage, TrainingScope,
+    MODEL_BUNDLE_SCHEMA_VERSION,
 };
 use blockflow::model_training::{
-    ANNOTATION_SNAPSHOT_SCHEMA_VERSION, AnnotationSample, AnnotationSnapshotManifest,
-    ClassEvaluationMetrics, DataSplit, EVALUATION_REPORT_SCHEMA_VERSION, EvaluationReport,
-    ImageSourceRevision, NativeTrainerOptions, TRAINING_RECIPE_SCHEMA_VERSION, TrainingDevice,
-    TrainingRecipe,
+    AnnotationSample, AnnotationSnapshotManifest, ClassEvaluationMetrics, DataSplit,
+    EvaluationReport, ImageSourceRevision, NativeTrainerOptions, TrainingDevice, TrainingRecipe,
+    ANNOTATION_SNAPSHOT_SCHEMA_VERSION, EVALUATION_REPORT_SCHEMA_VERSION,
+    TRAINING_RECIPE_SCHEMA_VERSION,
 };
 use blockflow::sam::{
     AutomaticGenerator, AutomaticInstance, BoxPrompt, PointPrompt, PromptSet, Sam2Variant,
 };
 use blockflow::sam_training::{
-    NativeSamDecoderExample, NativeSamDecoderTrainingSession, NativeSamEncodedImage,
-    Sam1DecoderTrainingSession, Sam2DecoderLossConfig, Sam2DecoderTrainingSession,
-    Sam2TrainingCheckpointMetadata, Sam2TrainingDevice, simulate_point_prompts,
+    simulate_point_prompts, NativeSamDecoderExample, NativeSamDecoderTrainingSession,
+    NativeSamEncodedImage, Sam1DecoderTrainingSession, Sam2DecoderLossConfig,
+    Sam2DecoderTrainingSession, Sam2TrainingCheckpointMetadata, Sam2TrainingDevice,
 };
 use blockflow_embedding::{DenseFeatures, EmbeddingResult, UmapOptions};
 use newvolim_portable::{
@@ -37,10 +37,10 @@ use newvolim_portable::{
 use newvolim_protocol::{
     AnnotationDataSplit, AnnotationSnapshot, BuildCollectionJobPayload, BuildPyramidJobPayload,
     CellposeJobPayload, CollectionColumn, CollectionColumnRole, CollectionColumnType,
-    CollectionEmbedding, CollectionEmbeddingComputation, CollectionManifest, CollectionProvenance,
-    CollectionSource, InspectDatasetJobPayload, JobArtifactKind, JobManifest,
-    MeasureLabelsJobPayload, RegisterMergeJobPayload, SamWholeImageJobPayload,
-    SamWorkAreaImageRecipe, StardistJobPayload, TrainSamDecoderJobPayload,
+    CollectionEmbedding, CollectionEmbeddingComputation, CollectionEmbeddingDiagnostics,
+    CollectionManifest, CollectionProvenance, CollectionSource, InspectDatasetJobPayload,
+    JobArtifactKind, JobManifest, MeasureLabelsJobPayload, RegisterMergeJobPayload,
+    SamWholeImageJobPayload, SamWorkAreaImageRecipe, StardistJobPayload, TrainSamDecoderJobPayload,
 };
 use newvolim_scene::ChannelState;
 use ngff_object_table::{
@@ -229,7 +229,9 @@ fn compute_collection_embedding(
     if feature_columns.is_empty() {
         return Ok(None);
     }
-    let dimensions = 2 + usize::from(payload.embedding.z_column.is_some());
+    let dimensions = 2
+        + usize::from(payload.embedding.z_column.is_some())
+        + payload.embedding.additional_columns.len();
     let mut row_count = 0_usize;
     for (source, root) in payload.sources.iter().zip(source_roots) {
         let reader =
@@ -383,6 +385,7 @@ fn run_build_collection(
     ]
     .into_iter()
     .flatten()
+    .chain(payload.embedding.additional_columns.iter().cloned())
     {
         if !value_columns.contains(&column) {
             value_columns.push(column);
@@ -460,6 +463,13 @@ fn run_build_collection(
     ]
     .into_iter()
     .flatten()
+    .chain(
+        payload
+            .embedding
+            .additional_columns
+            .iter()
+            .map(String::as_str),
+    )
     .collect::<Vec<_>>();
     for (source_index, (source, source_root)) in
         payload.sources.iter().zip(&source_roots).enumerate()
@@ -623,6 +633,8 @@ fn run_build_collection(
             locator_space: source.locator_space,
             uri: None,
             observation_path: relative,
+            image_metadata_revision: source.resolved_image_metadata_revision.clone(),
+            image_metadata: source.resolved_image_metadata.clone(),
         });
         sequence += 1;
         progress
@@ -632,44 +644,153 @@ fn run_build_collection(
             )
             .map_err(|error| error.to_string())?;
     }
-    let columns = value_columns
+    let mut columns = value_columns
         .iter()
         .map(|name| CollectionColumn {
             name: name.clone(),
             data_type: CollectionColumnType::Float,
-            role: if name == &payload.embedding.x_column
-                || name == &payload.embedding.y_column
-                || payload.embedding.z_column.as_ref() == Some(name)
-            {
+            role: if coordinate_columns.contains(&name.as_str()) {
                 CollectionColumnRole::EmbeddingCoordinate
             } else {
                 CollectionColumnRole::Measurement
             },
+            scope: newvolim_protocol::CollectionColumnScope::Observation,
+            display_name: None,
             unit: None,
             nullable: false,
             categories: Vec::new(),
         })
-        .collect();
-    let (embedding_algorithm, embedding_parameters, embedding_seed, normalization) =
-        match &computed_embedding {
-            Some(computed) => (
-                Some(computed.algorithm.clone()),
-                Some(computed.parameters.clone()),
-                computed.random_seed,
-                Some(json!({
-                    "method": "zScoreSampleVariance",
-                    "means": &computed.result.preprocessing.means,
-                    "scales": &computed.result.preprocessing.scales,
-                    "constantColumns": &computed.result.preprocessing.constant_columns,
-                })),
-            ),
-            None => (
-                payload.embedding.algorithm.clone(),
-                payload.embedding.parameters.clone(),
-                payload.embedding.random_seed,
-                None,
-            ),
-        };
+        .collect::<Vec<_>>();
+    let mut metadata_columns = std::collections::BTreeMap::<
+        String,
+        (
+            CollectionColumnType,
+            Option<String>,
+            Option<String>,
+            std::collections::BTreeSet<String>,
+            bool,
+        ),
+    >::new();
+    for source in &source_manifests {
+        for (name, property) in &source.image_metadata {
+            let (data_type, display_name, unit, category) = match property {
+                newvolim_protocol::ImageMetadataProperty::Categorical {
+                    value,
+                    display_name,
+                    unit,
+                    ..
+                } => (
+                    CollectionColumnType::Categorical,
+                    display_name.clone(),
+                    unit.clone(),
+                    Some(value.clone()),
+                ),
+                newvolim_protocol::ImageMetadataProperty::String {
+                    display_name, unit, ..
+                } => (
+                    CollectionColumnType::String,
+                    display_name.clone(),
+                    unit.clone(),
+                    None,
+                ),
+                newvolim_protocol::ImageMetadataProperty::Boolean {
+                    value,
+                    display_name,
+                    unit,
+                    ..
+                } => (
+                    CollectionColumnType::Boolean,
+                    display_name.clone(),
+                    unit.clone(),
+                    Some(value.to_string()),
+                ),
+                newvolim_protocol::ImageMetadataProperty::Integer {
+                    display_name, unit, ..
+                } => (
+                    CollectionColumnType::SignedInteger,
+                    display_name.clone(),
+                    unit.clone(),
+                    None,
+                ),
+                newvolim_protocol::ImageMetadataProperty::Float {
+                    display_name, unit, ..
+                } => (
+                    CollectionColumnType::Float,
+                    display_name.clone(),
+                    unit.clone(),
+                    None,
+                ),
+            };
+            let entry = metadata_columns.entry(name.clone()).or_insert_with(|| {
+                (
+                    data_type,
+                    display_name.clone(),
+                    unit.clone(),
+                    Default::default(),
+                    false,
+                )
+            });
+            if entry.0 != data_type {
+                return Err(format!("image metadata {name:?} has inconsistent types"));
+            }
+            if entry.2.is_some() && unit.is_some() && entry.2 != unit {
+                return Err(format!("image metadata {name:?} has inconsistent units"));
+            }
+            if let Some(category) = category {
+                entry.3.insert(category);
+            }
+        }
+    }
+    for (name, (data_type, display_name, unit, categories, _)) in metadata_columns {
+        if columns.iter().any(|column| column.name == name) {
+            return Err(format!(
+                "image metadata column {name:?} collides with an observation column"
+            ));
+        }
+        let nullable = source_manifests
+            .iter()
+            .any(|source| !source.image_metadata.contains_key(&name));
+        columns.push(CollectionColumn {
+            name,
+            data_type,
+            role: CollectionColumnRole::ImageMetadata,
+            scope: newvolim_protocol::CollectionColumnScope::Dataset,
+            display_name,
+            unit,
+            nullable,
+            categories: categories.into_iter().collect(),
+        });
+    }
+    let (
+        embedding_algorithm,
+        embedding_parameters,
+        embedding_seed,
+        embedding_diagnostics,
+        normalization,
+    ) = match &computed_embedding {
+        Some(computed) => (
+            Some(computed.algorithm.clone()),
+            Some(computed.parameters.clone()),
+            computed.random_seed,
+            Some(CollectionEmbeddingDiagnostics {
+                explained_variance_ratio: computed.result.explained_variance_ratio.clone(),
+                preprocessing_only: computed.algorithm == "umap",
+            }),
+            Some(json!({
+                "method": "zScoreSampleVariance",
+                "means": &computed.result.preprocessing.means,
+                "scales": &computed.result.preprocessing.scales,
+                "constantColumns": &computed.result.preprocessing.constant_columns,
+            })),
+        ),
+        None => (
+            payload.embedding.algorithm.clone(),
+            payload.embedding.parameters.clone(),
+            payload.embedding.random_seed,
+            None,
+            None,
+        ),
+    };
     let collection = CollectionManifest {
         schema_version: newvolim_protocol::COLLECTION_MANIFEST_VERSION,
         id: payload.collection_id.clone(),
@@ -687,10 +808,12 @@ fn run_build_collection(
             ]
             .into_iter()
             .flatten()
+            .chain(payload.embedding.additional_columns)
             .collect(),
             algorithm: embedding_algorithm,
             parameters: embedding_parameters,
             random_seed: embedding_seed,
+            diagnostics: embedding_diagnostics,
         }],
         display_recipes: payload.display_recipes,
         dataset_display_recipes: payload.dataset_display_recipes,

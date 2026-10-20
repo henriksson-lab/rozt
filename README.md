@@ -34,6 +34,7 @@ remain internal implementation identifiers.
 - Durable inclusion and deletion review for object tables and labels-only masks, with direct
   context-menu editing, undo, read-only dataset sidecars, and multi-client revision refresh
 - Exact 1D histogram and 2D scatter gating with rectangle or polygon gates and click-to-centre
+- Typed image metadata with an in-view editor and categorical coloring of cross-dataset PCA/UMAP
 - All, included-only, and gated-only display modes shared by object markers and label masks
 - Population exports with gate and review provenance, plus segmentation trash and restore
 - Volume-review, volume-gate, 2D-review, 2D-gate, and 2D-profile pane layouts with draggable splits

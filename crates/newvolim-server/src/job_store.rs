@@ -5,8 +5,8 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -21,16 +21,16 @@ use newvolim_protocol::{
     SamWholeImageJobPayload, StardistJobPayload, TrainSamDecoderJobPayload,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
+use tokio::sync::{broadcast, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use crate::batch_backend::{
-    BackendHandle, BackendLaunch, BackendState, BatchBackend, LocalProcessBackend, SlurmBackend,
-    SlurmBackendConfig, executable_artifact, read_backend_handle,
+    executable_artifact, read_backend_handle, BackendHandle, BackendLaunch, BackendState,
+    BatchBackend, LocalProcessBackend, SlurmBackend, SlurmBackendConfig,
 };
-use crate::job_review::{SAM_REVIEW_SCHEMA_VERSION, SamJobReview};
+use crate::job_review::{SamJobReview, SAM_REVIEW_SCHEMA_VERSION};
 
 const MANIFEST_SCHEMA_VERSION: u32 = 1;
 const INSPECT_DEFINITION: &str = "dataset.inspect";
@@ -3439,6 +3439,13 @@ fn validate_payload(definition: &str, value: Value) -> Result<Value, String> {
             ]
             .into_iter()
             .flatten()
+            .chain(
+                payload
+                    .embedding
+                    .additional_columns
+                    .iter()
+                    .map(String::as_str),
+            )
             .collect::<Vec<_>>();
             let embedding_valid = match &payload.embedding.computation {
                 newvolim_protocol::CollectionEmbeddingComputation::ExistingColumns => true,
@@ -3470,6 +3477,13 @@ fn validate_payload(definition: &str, value: Value) -> Result<Value, String> {
             if !safe(&payload.collection_id.0)
                 || payload.display_name.trim().is_empty()
                 || payload.sources.is_empty()
+                || !(2..=64).contains(&coordinate_names.len())
+                || coordinate_names
+                    .iter()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    != coordinate_names.len()
+                || coordinate_names.iter().any(|name| !safe(name))
                 || payload.sources.iter().any(|source| {
                     !safe(&source.dataset_id.0)
                         || !safe(&source.table_id.0)

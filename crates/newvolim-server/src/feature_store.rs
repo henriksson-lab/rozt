@@ -823,6 +823,8 @@ pub struct GatePlotRequest {
     pub x: String,
     pub y: Option<String>,
     #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
     pub x_range: Option<[f64; 2]>,
     #[serde(default = "default_gate_bins")]
     pub bins: usize,
@@ -859,6 +861,8 @@ pub struct ScatterPoint {
     pub centroid: [f64; 3],
     pub toggled: bool,
     pub gated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color_value: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -870,6 +874,8 @@ pub struct GatePlotResponse {
     pub mean: Option<f64>,
     pub x_range: [f64; 2],
     pub y_range: Option<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color_range: Option<[f64; 2]>,
     pub histogram: Vec<HistogramBin>,
     pub points: Vec<ScatterPoint>,
     pub density_size: Option<[usize; 2]>,
@@ -1000,15 +1006,8 @@ impl FeatureStore {
         set: &mut MarkerSet,
     ) -> Result<(), String> {
         const MAX_SCAN_VOXELS: u64 = 16 * 1024 * 1024;
-        if request.selections.is_empty() {
+        if !request.all && request.selections.is_empty() {
             return Ok(());
-        }
-        if request.selections.len() > u16::MAX as usize {
-            return Err(format!(
-                "selected label batch has {} identities; the limit is {}",
-                request.selections.len(),
-                u16::MAX
-            ));
         }
         Self::validate_feature_name(&request.name)?;
         let label = data
@@ -1023,7 +1022,15 @@ impl FeatureStore {
             label,
         };
         let metadata = resolver.graph().metadata();
-        let mut stored_to_palette = HashMap::<u64, u16>::new();
+        let display_domain = &metadata.default_display_domain;
+        let color_domain = request.color_domain.as_ref().unwrap_or(display_domain);
+        resolver
+            .graph()
+            .path(display_domain, color_domain)
+            .map_err(|error| error.to_string())?;
+        let alpha = (request.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let mut stored_to_palette = HashMap::<u64, u32>::new();
+        let mut display_to_palette = HashMap::<u64, u32>::new();
         let mut palette = Vec::<[u8; 4]>::with_capacity(request.selections.len());
         for selection in &request.selections {
             if selection.id == 0 && selection.entity.is_none() {
@@ -1039,12 +1046,6 @@ impl FeatureStore {
             let surface_color = if let Some(color) = selection.color {
                 color
             } else {
-                let display_domain = &metadata.default_display_domain;
-                let color_domain = request.color_domain.as_ref().unwrap_or(display_domain);
-                resolver
-                    .graph()
-                    .path(display_domain, color_domain)
-                    .map_err(|error| error.to_string())?;
                 let display = if &target.domain == display_domain {
                     Some(target.clone())
                 } else {
@@ -1082,9 +1083,9 @@ impl FeatureStore {
                     ));
                 }
             }
-            let palette_index = u16::try_from(palette.len() + 1)
-                .map_err(|_| "selected label palette exceeds u16")?;
-            palette.push([surface_color[0], surface_color[1], surface_color[2], 220]);
+            let palette_index =
+                u32::try_from(palette.len() + 1).map_err(|_| "label palette exceeds u32")?;
+            palette.push([surface_color[0], surface_color[1], surface_color[2], alpha]);
             for member in members.members {
                 if member.id.timepoint.is_none_or(|time| time == request.t) {
                     // Overlapping typed identities use the first selected identity's colour.
@@ -1094,7 +1095,7 @@ impl FeatureStore {
                 }
             }
         }
-        if stored_to_palette.is_empty() {
+        if !request.all && stored_to_palette.is_empty() {
             return Ok(());
         }
         let level = label
@@ -1114,7 +1115,9 @@ impl FeatureStore {
         let volume_len = plane_len
             .checked_mul(shape[2] as usize)
             .ok_or("selected label volume is too large")?;
-        let mut palette_indices = vec![0_u16; volume_len];
+        let mut palette_indices = vec![0_u32; volume_len];
+        let mut occupied_min_xyz = shape;
+        let mut occupied_max_xyz = [0_u32; 3];
         for z in 0..shape[2] {
             let (mut ids, width, height) =
                 read_label_region(label, level, 0, 0, shape[0], shape[1], z, request.t)?;
@@ -1137,8 +1140,69 @@ impl FeatureStore {
             }
             let start = z as usize * plane_len;
             for (offset, id) in ids.into_iter().enumerate() {
-                if let Some(palette_index) = stored_to_palette.get(&id) {
-                    palette_indices[start + offset] = *palette_index;
+                let palette_index = if request.all && id != 0 {
+                    if let Some(index) = stored_to_palette.get(&id) {
+                        *index
+                    } else {
+                        let stored = EntityKey {
+                            domain: metadata.stored_domain.clone(),
+                            id: match metadata.domains[&metadata.stored_domain].scope {
+                                IdScope::Dataset => ScopedId::dataset(id),
+                                IdScope::Timepoint => ScopedId::at_time(request.t, id),
+                            },
+                        };
+                        let display = if stored.domain == *display_domain {
+                            Some(stored)
+                        } else {
+                            resolver
+                                .resolve(stored, display_domain)
+                                .map_err(|error| error.to_string())?
+                        };
+                        let index = if let Some(display) = display {
+                            if let Some(index) = display_to_palette.get(&display.id.local_id) {
+                                *index
+                            } else {
+                                let color = if color_domain == display_domain {
+                                    label
+                                        .colors
+                                        .get(&display.id.local_id)
+                                        .copied()
+                                        .unwrap_or_else(|| {
+                                            hashed_domain_color(display_domain, display.id.local_id)
+                                        })
+                                } else {
+                                    resolver
+                                        .resolve(display.clone(), color_domain)
+                                        .map_err(|error| error.to_string())?
+                                        .map(|colored| {
+                                            hashed_domain_color(color_domain, colored.id.local_id)
+                                        })
+                                        .unwrap_or_else(|| {
+                                            hashed_domain_color(display_domain, display.id.local_id)
+                                        })
+                                };
+                                let index = u32::try_from(palette.len() + 1)
+                                    .map_err(|_| "label palette exceeds u32")?;
+                                palette.push([color[0], color[1], color[2], alpha]);
+                                display_to_palette.insert(display.id.local_id, index);
+                                index
+                            }
+                        } else {
+                            0
+                        };
+                        stored_to_palette.insert(id, index);
+                        index
+                    }
+                } else {
+                    stored_to_palette.get(&id).copied().unwrap_or(0)
+                };
+                if palette_index != 0 {
+                    palette_indices[start + offset] = palette_index;
+                    let xyz = [offset as u32 % shape[0], offset as u32 / shape[0], z];
+                    for axis in 0..3 {
+                        occupied_min_xyz[axis] = occupied_min_xyz[axis].min(xyz[axis]);
+                        occupied_max_xyz[axis] = occupied_max_xyz[axis].max(xyz[axis] + 1);
+                    }
                 }
             }
         }
@@ -1149,6 +1213,8 @@ impl FeatureStore {
         ];
         set.masks.push(MaskVolume {
             dimensions_xyz: shape,
+            occupied_min_xyz,
+            occupied_max_xyz,
             voxel_size_xyz: std::array::from_fn(|axis| {
                 (scale_xyz[axis] * spacing_xyz[axis]) as f32
             }),
@@ -2692,6 +2758,11 @@ impl FeatureStore {
             .as_deref()
             .map(|name| Self::numeric_column(table, name))
             .transpose()?;
+        let colors = request
+            .color
+            .as_deref()
+            .map(|name| Self::numeric_column(table, name))
+            .transpose()?;
         let finite_range = |values: &[f64]| {
             values
                 .iter()
@@ -2713,6 +2784,15 @@ impl FeatureStore {
         }
         let mut y_range = ys.map(finite_range);
         if let Some(range) = &mut y_range {
+            if !range[0].is_finite() {
+                *range = [0.0, 1.0];
+            }
+            if range[0] == range[1] {
+                range[1] = range[0] + 1.0;
+            }
+        }
+        let mut color_range = colors.map(finite_range);
+        if let Some(range) = &mut color_range {
             if !range[0].is_finite() {
                 *range = [0.0, 1.0];
             }
@@ -2786,6 +2866,10 @@ impl FeatureStore {
                     ],
                     toggled: logical_review_flags(table, &review, row).0,
                     gated: gate[row],
+                    color_value: colors
+                        .and_then(|values| values.get(row))
+                        .copied()
+                        .filter(|value| value.is_finite()),
                 });
             }
         }
@@ -2796,6 +2880,7 @@ impl FeatureStore {
             mean: (finite_count > 0).then(|| sum / finite_count as f64),
             x_range,
             y_range,
+            color_range,
             histogram,
             points,
             density_size,
@@ -6919,6 +7004,7 @@ mod tests {
                 &[],
                 &[SelectedLabel3dRequest {
                     name: "cells".into(),
+                    all: false,
                     selections: vec![newvolim_protocol::SelectedLabel3dSelection {
                         id: 2,
                         entity: Some(EntityKey {
@@ -6930,6 +7016,7 @@ mod tests {
                     }],
                     color_domain: None,
                     shaded: true,
+                    opacity: 220.0 / 255.0,
                     surface_only: true,
                     exclude_volume_boundary: false,
                     t: 1,
@@ -7555,6 +7642,7 @@ mod tests {
                     kind: GatePlotKind::Histogram,
                     x: "score".into(),
                     y: None,
+                    color: None,
                     x_range: None,
                     bins: 8,
                     gate: gate.clone(),
@@ -7593,6 +7681,7 @@ mod tests {
                     kind: GatePlotKind::Scatter,
                     x: "id".into(),
                     y: Some("score".into()),
+                    color: None,
                     x_range: None,
                     bins: 8,
                     gate: polygon,
@@ -7700,6 +7789,34 @@ mod tests {
             )
             .unwrap_err()
             .contains("revision conflict"));
+    }
+
+    #[test]
+    fn scatter_plot_can_return_a_numeric_color_variable() {
+        let root = fixture();
+        let plot = FeatureStore::default()
+            .gate_plot(
+                root.path(),
+                "cells",
+                GatePlotRequest {
+                    kind: GatePlotKind::Scatter,
+                    x: "id".into(),
+                    y: Some("score".into()),
+                    color: Some("score".into()),
+                    x_range: None,
+                    bins: 8,
+                    gate: GateDefinition::default(),
+                },
+            )
+            .unwrap();
+        assert_eq!(plot.color_range, Some([0.25, 0.9]));
+        let mut colors = plot
+            .points
+            .iter()
+            .filter_map(|point| point.color_value)
+            .collect::<Vec<_>>();
+        colors.sort_by(f64::total_cmp);
+        assert_eq!(colors, vec![0.25, 0.5, 0.9]);
     }
 
     #[test]
@@ -8060,6 +8177,7 @@ mod tests {
                 &[],
                 &[SelectedLabel3dRequest {
                     name: "frag".into(),
+                    all: false,
                     selections: vec![
                         newvolim_protocol::SelectedLabel3dSelection {
                             id: 10,
@@ -8076,6 +8194,7 @@ mod tests {
                     ],
                     color_domain: None,
                     shaded: false,
+                    opacity: 220.0 / 255.0,
                     surface_only: true,
                     exclude_volume_boundary: false,
                     t: 0,
@@ -8111,12 +8230,38 @@ mod tests {
         assert!(mask.surface_only);
         assert!(!mask.shaded);
 
+        let all = store
+            .scene_markers(
+                root.path(),
+                &[],
+                &[SelectedLabel3dRequest {
+                    name: "frag".into(),
+                    all: true,
+                    selections: Vec::new(),
+                    color_domain: None,
+                    shaded: true,
+                    opacity: 0.65,
+                    surface_only: false,
+                    exclude_volume_boundary: false,
+                    t: 0,
+                    segment_map_revision: Some(0),
+                }],
+                [2.0, 3.0, 5.0],
+                50_000,
+            )
+            .unwrap();
+        assert_eq!(all.masks.len(), 1);
+        assert!(!all.masks[0].palette.is_empty());
+        assert!(all.masks[0].palette_indices.iter().any(|index| *index != 0));
+        assert_eq!(all.masks[0].palette[0][3], 166);
+
         let shaded = store
             .scene_markers(
                 root.path(),
                 &[],
                 &[SelectedLabel3dRequest {
                     name: "frag".into(),
+                    all: false,
                     selections: vec![
                         newvolim_protocol::SelectedLabel3dSelection {
                             id: 10,
@@ -8133,6 +8278,7 @@ mod tests {
                     ],
                     color_domain: None,
                     shaded: true,
+                    opacity: 220.0 / 255.0,
                     surface_only: true,
                     exclude_volume_boundary: false,
                     t: 0,

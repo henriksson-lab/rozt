@@ -1,11 +1,13 @@
 //! Stable contracts for cross-dataset observation collections.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+
+use crate::ImageMetadataProperty;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-pub const COLLECTION_MANIFEST_VERSION: u32 = 1;
+pub const COLLECTION_MANIFEST_VERSION: u32 = 2;
 
 macro_rules! string_id {
     ($name:ident) => {
@@ -93,7 +95,16 @@ pub enum CollectionColumnRole {
     EmbeddingCoordinate,
     Feature,
     Locator,
+    ImageMetadata,
     Other,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CollectionColumnScope {
+    #[default]
+    Observation,
+    Dataset,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -102,6 +113,10 @@ pub struct CollectionColumn {
     pub name: String,
     pub data_type: CollectionColumnType,
     pub role: CollectionColumnRole,
+    #[serde(default)]
+    pub scope: CollectionColumnScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
     #[serde(default)]
@@ -123,6 +138,10 @@ pub struct CollectionSource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uri: Option<String>,
     pub observation_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_metadata_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub image_metadata: BTreeMap<String, ImageMetadataProperty>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -145,6 +164,19 @@ pub struct CollectionEmbedding {
     pub parameters: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub random_seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<CollectionEmbeddingDiagnostics>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CollectionEmbeddingDiagnostics {
+    /// Variance explained by each stored PCA component. For UMAP this may describe only its PCA
+    /// preprocessing basis and is labelled accordingly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub explained_variance_ratio: Vec<f64>,
+    #[serde(default)]
+    pub preprocessing_only: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -237,7 +269,7 @@ pub struct CollectionManifest {
 
 impl CollectionManifest {
     pub fn validate(&self) -> Result<(), String> {
-        if self.schema_version != COLLECTION_MANIFEST_VERSION {
+        if !(1..=COLLECTION_MANIFEST_VERSION).contains(&self.schema_version) {
             return Err(format!(
                 "unsupported collection manifest schema {}",
                 self.schema_version
@@ -280,7 +312,7 @@ impl CollectionManifest {
         for embedding in &self.embeddings {
             validate_component("embedding ID", &embedding.id.0)?;
             if !embeddings.insert(embedding.id.clone())
-                || !(2..=3).contains(&embedding.coordinate_columns.len())
+                || !(2..=64).contains(&embedding.coordinate_columns.len())
                 || embedding
                     .coordinate_columns
                     .iter()
@@ -368,14 +400,37 @@ pub struct EmbeddingPoint {
     pub coordinates: Vec<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_value: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_category: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CollectionCategory {
+    pub value: String,
+    pub display_name: String,
+    pub color_srgb: [u8; 3],
+    pub count: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum CollectionColorEncoding {
+    Numeric { minimum: f64, maximum: f64 },
+    Categorical { categories: Vec<CollectionCategory> },
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EmbeddingSample {
     pub embedding_id: EmbeddingId,
+    /// Coordinates present in each point, in order. Queries return only the selected 2D or 3D
+    /// projection even when the stored reduction contains many components.
+    pub coordinate_columns: Vec<String>,
     pub total_count: u64,
     pub points: Vec<EmbeddingPoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_encoding: Option<CollectionColorEncoding>,
 }
 
 /// One numeric clause in a collection query. Clauses are combined with logical AND. Keeping the
@@ -396,6 +451,21 @@ pub struct CollectionHistogramRequest {
     pub bins: u16,
     #[serde(default)]
     pub predicates: Vec<CollectionRangePredicate>,
+    /// Optional categorical dataset column used to split the histogram. Every group uses the
+    /// same numeric range and bins, so clients can compare them directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_by: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CollectionHistogramGroup {
+    pub value: String,
+    pub display_name: String,
+    pub color_srgb: [u8; 3],
+    pub counts: Vec<u64>,
+    pub matching_count: u64,
+    pub missing_count: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -407,6 +477,8 @@ pub struct CollectionHistogram {
     pub matching_count: u64,
     pub missing_count: u64,
     pub total_count: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<CollectionHistogramGroup>,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -419,6 +491,8 @@ pub struct CollectionEmbeddingQuery {
     pub predicates: Vec<CollectionRangePredicate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_column: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub axes: Vec<String>,
 }
 
 /// Typed payload for the compiled `analysis.build-collection` Blockflow job. Paths are resolved
@@ -467,6 +541,13 @@ pub struct CollectionJobSource {
     /// Server-hydrated source revision. Clients cannot use it to select a filesystem resource.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_revision: Option<String>,
+    /// Server-hydrated image metadata snapshot. Clients cannot select its contents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub resolved_image_metadata_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(skip)]
+    pub resolved_image_metadata: BTreeMap<String, ImageMetadataProperty>,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -489,6 +570,10 @@ pub struct CollectionJobEmbedding {
     pub y_column: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub z_column: Option<String>,
+    /// Further stored reduction components. They can later be selected as display axes without
+    /// recomputing the reduction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_columns: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub algorithm: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -628,15 +713,13 @@ mod tests {
         });
         let object: ObjectRef = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(serde_json::to_value(object).unwrap(), value);
-        assert!(
-            serde_json::from_value::<ObjectRef>(serde_json::json!({
-                "dataset_id": "image-a",
-                "tableId": "cells",
-                "identityDomain": "label/cells",
-                "objectId": 42
-            }))
-            .is_err()
-        );
+        assert!(serde_json::from_value::<ObjectRef>(serde_json::json!({
+            "dataset_id": "image-a",
+            "tableId": "cells",
+            "identityDomain": "label/cells",
+            "objectId": 42
+        }))
+        .is_err());
     }
 
     #[test]

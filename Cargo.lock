@@ -712,6 +712,7 @@ dependencies = [
  "candle-nn",
  "candle-transformers",
  "flate2",
+ "fs2",
  "ndarray 0.17.2",
  "ngff-object-table",
  "rayon",

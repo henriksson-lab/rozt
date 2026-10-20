@@ -96,6 +96,12 @@ pub const OPERATIONS: &[Operation] = &[
     ),
     op("GET", "/v1/collections/{id}", "collections.get", Read),
     op(
+        "POST",
+        "/v1/collections/{id}/refresh-metadata",
+        "collections.refresh_metadata",
+        Write,
+    ),
+    op(
         "GET",
         "/v1/collections/{id}/embeddings/{embedding_id}",
         "collections.embedding",
@@ -132,6 +138,24 @@ pub const OPERATIONS: &[Operation] = &[
         "/v1/datasets/{dataset}/thumbnail",
         "datasets.thumbnail",
         Read,
+    ),
+    op(
+        "GET",
+        "/v1/datasets/{dataset}/image",
+        "dataset.image_descriptor",
+        Read,
+    ),
+    op(
+        "GET",
+        "/v1/datasets/{dataset}/metadata",
+        "dataset.metadata.get",
+        Read,
+    ),
+    op(
+        "PUT",
+        "/v1/datasets/{dataset}/metadata",
+        "dataset.metadata.replace",
+        Write,
     ),
     // Jobs.
     op("GET", "/v1/job-definitions", "jobs.definitions", Read),

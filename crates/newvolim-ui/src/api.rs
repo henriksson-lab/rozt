@@ -12,13 +12,15 @@ pub use newvolim_protocol::{
     AnnotationClassSchema, AnnotationDataSplit, AnnotationSnapshotCreate,
     AnnotationSnapshotSelection, AnnotationSnapshotSummary, AuthSession, Axis3, Bookmark,
     BookmarkCreate, BookmarkSummary, BookmarkUpdate, BoundsColumnNames, BuildCollectionJobPayload,
-    CellposeJobPayload, CollectionColumnRole, CollectionColumnType, CollectionEmbeddingComputation,
-    CollectionEmbeddingQuery, CollectionHistogram, CollectionHistogramRequest, CollectionId,
-    CollectionJobEmbedding, CollectionJobSource, CollectionManifest, CollectionRangePredicate,
-    CollectionSummary, DatasetId, EmbeddingId, EmbeddingPoint, EmbeddingSample,
-    JobDefinitionSummary, JobDetail, JobEventPage, JobLabelPreviewSummary, JobLifecycleState,
-    JobLogSlice, JobNotification, JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget,
-    JobPhaseProgress, JobRunProgress, JobSubmission, JobSummary, JobTileState, JobViewerLink,
+    CellposeJobPayload, CollectionColorEncoding, CollectionColumnRole, CollectionColumnScope,
+    CollectionColumnType, CollectionEmbeddingComputation, CollectionEmbeddingQuery,
+    CollectionHistogram, CollectionHistogramRequest, CollectionId, CollectionJobEmbedding,
+    CollectionJobSource, CollectionManifest, CollectionRangePredicate, CollectionSummary,
+    DatasetId, DatasetImageMetadata, EmbeddingId, EmbeddingPoint, EmbeddingSample,
+    ImageMetadataDocument, ImageMetadataProperty, JobDefinitionSummary, JobDetail, JobEventPage,
+    JobLabelPreviewSummary, JobLifecycleState, JobLogSlice, JobNotification,
+    JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget, JobPhaseProgress,
+    JobRunProgress, JobSubmission, JobSummary, JobTileState, JobViewerLink,
     LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintResponse, LabelPaintTarget,
     LocatedObject, LocatorCoordinateSpace, LoginRequest, MeasureLabelsJobPayload,
     ModelAliasRequest, ModelArchiveRequest, ModelTrainingScope, MovieCamera, MovieChannelState,
@@ -27,13 +29,14 @@ pub use newvolim_protocol::{
     MovieProjection, MovieRenderJobPayload, MovieRenderQuality, MovieRenderSettings,
     MovieSceneKeyframe, MovieSelectedLabel3dMode, MovieTrack, ObjectLocator, ObjectOverlayRequest,
     ObjectRef, ObservationLookupRequest, OrthogonalPlane, PerPlane, PlaneFrame, QuaternionKeyframe,
-    RegisterMergeJobPayload, ReviewMutation, ReviewOperation, SamAcceptMode, SamAcceptRequest,
-    SamAcceptResponse, SamBoxPrompt, SamMaskCandidate, SamMaskMode, SamMaskPatch,
-    SamMaskPatchHeader, SamMaskSessionCreate, SamMaskSessionRef, SamMaskSessionState, SamMaskShape,
-    SamMaskStroke, SamMaskTileDescriptor, SamMaskTilePlanes, SamPointPrompt, SamPreviewRequest,
-    SamPreviewResponse, SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection,
-    SamPropagationDirection, SamPropagationRequest, SamPropagationState, SamPropagationStatus,
-    SamRleMask, SamWholeImageJobPayload, SamWorkArea, SamWorkAreaChannel, SamWorkAreaCreate,
+    RegisterMergeJobPayload, ReplaceImageMetadataRequest, ReviewMutation, ReviewOperation,
+    SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamBoxPrompt, SamMaskCandidate,
+    SamMaskMode, SamMaskPatch, SamMaskPatchHeader, SamMaskSessionCreate, SamMaskSessionRef,
+    SamMaskSessionState, SamMaskShape, SamMaskStroke, SamMaskTileDescriptor, SamMaskTilePlanes,
+    SamPointPrompt, SamPreviewRequest, SamPreviewResponse, SamPromptSet,
+    SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationDirection,
+    SamPropagationRequest, SamPropagationState, SamPropagationStatus, SamRleMask,
+    SamWholeImageJobPayload, SamWorkArea, SamWorkAreaChannel, SamWorkAreaCreate,
     SamWorkAreaImageRecipe, SamWorkAreaUpdate, SavedChannelWindow, SavedGateClause,
     SavedGateDefinition, SavedGatePlot, SavedPanePreset, ScalarKeyframe, SceneSnapshot,
     SegmentationModelRevision, SegmentationPromptCapability, SelectedLabel3dRequest,
@@ -45,6 +48,7 @@ pub use newvolim_protocol::{
 use newvolim_protocol::{LabelTileQuery, ObjectsQuery};
 use newvolim_scene::qupath::Annotation;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 pub fn jobs_url(origin: &str) -> String {
     format!("{origin}/v1/jobs")
@@ -56,6 +60,14 @@ pub fn collections_url(origin: &str) -> String {
 
 pub fn collection_url(origin: &str, id: &str) -> String {
     format!("{}/{}", collections_url(origin), encode_path(id))
+}
+
+pub fn collection_refresh_metadata_url(origin: &str, id: &str) -> String {
+    format!(
+        "{}/{}/refresh-metadata",
+        collections_url(origin),
+        encode_path(id)
+    )
 }
 
 pub fn collection_embedding_url(origin: &str, id: &str, embedding_id: &str, limit: u32) -> String {
@@ -581,6 +593,74 @@ pub struct ChannelStateInput {
     pub inverted: bool,
 }
 
+/// Immutable metadata shared by every image pane bound to one source revision.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatasetImageDescriptor {
+    pub dataset_id: String,
+    pub source_revision: String,
+    pub voxel_shape_xyz: [u32; 3],
+    pub pyramid_shapes_xyz: Vec<[u32; 3]>,
+    pub voxel_spacing_xyz: [f64; 3],
+    pub spatial_units_xyz: [Option<String>; 3],
+    pub timepoint_count: u32,
+    pub layers: Vec<LayerChannelSummary>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TileDisplayRecipe {
+    pub layers: Vec<TileLayerRecipe>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TileLayerRecipe {
+    pub layer_id: u64,
+    pub visible: bool,
+    pub channels: Vec<TileChannelRecipe>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TileChannelRecipe {
+    pub source_index: usize,
+    pub state: ChannelStateInput,
+}
+
+impl TileDisplayRecipe {
+    pub fn from_layers(
+        layers: &[LayerChannelSummary],
+        windows: &HashMap<(u64, usize), [f64; 2]>,
+    ) -> Self {
+        Self {
+            layers: layers
+                .iter()
+                .map(|layer| TileLayerRecipe {
+                    layer_id: layer.layer_id,
+                    visible: layer.visible,
+                    channels: layer
+                        .channels
+                        .iter()
+                        .map(|channel| {
+                            let mut state = channel.to_input();
+                            if let Some(window) =
+                                windows.get(&(layer.layer_id, channel.source_index))
+                            {
+                                [state.window_start, state.window_end] = *window;
+                            }
+                            TileChannelRecipe {
+                                source_index: channel.source_index,
+                                state,
+                            }
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelEdit {
@@ -1085,6 +1165,8 @@ pub struct GatePlotRequest {
     pub x: String,
     pub y: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub x_range: Option<[f64; 2]>,
     pub bins: usize,
     pub gate: GateDefinition,
@@ -1169,6 +1251,8 @@ pub struct ScatterPoint {
     pub centroid: [f64; 3],
     pub toggled: bool,
     pub gated: bool,
+    #[serde(default)]
+    pub color_value: Option<f64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -1181,6 +1265,8 @@ pub struct GatePlotResponse {
     pub mean: Option<f64>,
     pub x_range: [f64; 2],
     pub y_range: Option<[f64; 2]>,
+    #[serde(default)]
+    pub color_range: Option<[f64; 2]>,
     pub histogram: Vec<HistogramBin>,
     pub points: Vec<ScatterPoint>,
     pub density_size: Option<[usize; 2]>,
@@ -1683,6 +1769,14 @@ pub fn channels_url(origin: &str, dataset: &str) -> String {
     format!("{origin}/v1/datasets/{}/channels", encode_path(dataset))
 }
 
+pub fn dataset_image_url(origin: &str, dataset: &str) -> String {
+    format!("{origin}/v1/datasets/{}/image", encode_path(dataset))
+}
+
+pub fn dataset_metadata_url(origin: &str, dataset: &str) -> String {
+    format!("{origin}/v1/datasets/{}/metadata", encode_path(dataset))
+}
+
 pub fn xy_tile_url(
     origin: &str,
     dataset: &str,
@@ -1712,19 +1806,39 @@ pub fn plane_tile_url(
     cut: u32,
     tile_u: u32,
     tile_v: u32,
+    tile_edge: u32,
     timepoint: u32,
-    generation: u64,
-    windows: &[(usize, [f64; 2])],
+    source_revision: &str,
+    recipe: &TileDisplayRecipe,
 ) -> String {
-    let windows = windows
-        .iter()
-        .map(|(channel, [start, end])| format!("{channel}:{start}:{end}"))
-        .collect::<Vec<_>>()
-        .join(",");
+    let query = serde_urlencoded::to_string([
+        ("t", timepoint.to_string()),
+        ("edge", tile_edge.to_string()),
+        ("revision", source_revision.to_owned()),
+        (
+            "recipe",
+            serde_json::to_string(recipe).expect("tile display recipe serializes"),
+        ),
+    ])
+    .expect("tile query serializes");
     format!(
-        "{origin}/v1/datasets/{}/tiles/{}/{level}/{cut}/{tile_u}/{tile_v}?t={timepoint}&v={generation}&windows={windows}",
-        encode_path(dataset), plane.route_token()
+        "{origin}/v1/datasets/{}/tiles/{}/{level}/{cut}/{tile_u}/{tile_v}?{query}",
+        encode_path(dataset),
+        plane.route_token()
     )
+}
+
+/// Keep a source-aligned tile near one physical screen tile across zoom levels. At ordinary
+/// pyramid scales 512px tiles minimize requests; once level zero is magnified, smaller tiles
+/// prevent one request from reading and encoding a large off-screen area.
+pub fn adaptive_plane_tile_edge(source_to_physical_scale: [f64; 2]) -> u32 {
+    let scale = source_to_physical_scale
+        .into_iter()
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .fold(1.0_f64, f64::max);
+    ((512.0 / scale).ceil().clamp(64.0, 512.0) as u32)
+        .next_power_of_two()
+        .min(512)
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -1924,6 +2038,7 @@ pub fn scene_plan_url(
     zoom: f32,
     orientation: Option<[f32; 4]>,
     focus_xyz: Option<[f32; 3]>,
+    excluded_channels: &[(u64, usize)],
     levels: Option<&[u32]>,
 ) -> String {
     let mut url = format!(
@@ -1936,6 +2051,16 @@ pub fn scene_plan_url(
             &levels
                 .iter()
                 .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    if !excluded_channels.is_empty() {
+        url.push_str("&excludedChannels=");
+        url.push_str(
+            &excluded_channels
+                .iter()
+                .map(|(layer, channel)| format!("{layer}:{channel}"))
                 .collect::<Vec<_>>()
                 .join(","),
         );
@@ -2399,13 +2524,23 @@ mod tests {
     #[test]
     fn residency_routes_and_binary_replies_follow_the_server() {
         assert_eq!(
-            scene_plan_url("http://h", "d", 4, 3, 1, -2, 1.5, None, None, None),
+            scene_plan_url("http://h", "d", 4, 3, 1, -2, 1.5, None, None, &[], None),
             "http://h/v1/datasets/d/portable/plan?width=4&height=3&orbitX=1&orbitY=-2&zoom=1.5"
         );
-        assert!(
-            scene_plan_url("http://h", "d", 4, 3, 0, 0, 1.0, None, None, Some(&[2, 1]))
-                .ends_with("&levels=2,1")
-        );
+        assert!(scene_plan_url(
+            "http://h",
+            "d",
+            4,
+            3,
+            0,
+            0,
+            1.0,
+            None,
+            None,
+            &[],
+            Some(&[2, 1])
+        )
+        .ends_with("&levels=2,1"));
         assert!(scene_plan_url(
             "http://h",
             "d",
@@ -2416,6 +2551,7 @@ mod tests {
             1.0,
             Some([0.0, 0.0, 0.0, 1.0]),
             None,
+            &[],
             None
         )
         .ends_with("&orientation=0,0,0,1"));
@@ -2429,9 +2565,24 @@ mod tests {
             1.0,
             None,
             Some([0.25, 0.5, 0.75]),
+            &[],
             None
         )
         .ends_with("&focusXyz=0.25,0.5,0.75"));
+        assert!(scene_plan_url(
+            "http://h",
+            "d",
+            4,
+            3,
+            0,
+            0,
+            1.0,
+            None,
+            None,
+            &[(7, 2), (9, 0)],
+            None
+        )
+        .ends_with("&excludedChannels=7:2,9:0"));
         assert_eq!(
             normalized_focus_xyz([50.5, 25.5, 7.5], [100, 100, 30]),
             [0.505, 0.255, 0.25]
@@ -2462,12 +2613,18 @@ mod tests {
                 7,
                 3,
                 4,
+                128,
                 0,
-                9,
-                &[(0, [1.0, 8.0])],
+                "rev 9",
+                &TileDisplayRecipe { layers: Vec::new() },
             ),
-            "http://h/v1/datasets/a%20b/tiles/xz/2/7/3/4?t=0&v=9&windows=0:1:8"
+            "http://h/v1/datasets/a%20b/tiles/xz/2/7/3/4?t=0&edge=128&revision=rev+9&recipe=%7B%22layers%22%3A%5B%5D%7D"
         );
+        assert_eq!(adaptive_plane_tile_edge([0.5, 1.0]), 512);
+        assert_eq!(adaptive_plane_tile_edge([1.1, 1.0]), 512);
+        assert_eq!(adaptive_plane_tile_edge([2.0, 1.0]), 256);
+        assert_eq!(adaptive_plane_tile_edge([4.25, 3.0]), 128);
+        assert_eq!(adaptive_plane_tile_edge([20.0, 10.0]), 64);
         let body = serde_json::to_value(SceneChunksRequest {
             layer_id: 1,
             level: 2,

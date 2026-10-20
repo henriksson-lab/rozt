@@ -3370,10 +3370,14 @@ fn image_layer_for_dataset(
                 wanted
             };
             used_colors.push(color_srgb);
+            // A declared window spanning the whole integer dtype is what converters write when
+            // they know nothing about the data; for camera data in a uint16 container it shows
+            // an all-black image. Treat it like a missing window and sample instead.
             let window = display
                 .and_then(|channel| channel.window)
                 .map(|window| [window.start, window.end])
-                .or_else(|| sampled_float_window(root, metadata, index))
+                .filter(|window| !(dtype_max > 1.0 && *window == [0.0, dtype_max]))
+                .or_else(|| sampled_window(root, metadata, index))
                 .unwrap_or([0.0, dtype_max]);
             let selected_window = ChannelWindow::new(window[0], window[1]).map_err(|error| {
                 SessionError::LayerSource(format!("invalid OME display window: {error}"))
@@ -3385,18 +3389,12 @@ fn image_layer_for_dataset(
     Ok((Layer::image(layer_id, name, transform, channels), source))
 }
 
-/// Choose a useful initial window for scalar types without a finite dtype range. Read one bounded
-/// coarse level and use its 1st/99th percentiles, so float microscopy and tomography data do not
-/// start as an all-black or all-white image merely because OMERO display metadata is absent.
-fn sampled_float_window(
-    root: &Path,
-    metadata: &DatasetMetadata,
-    channel: usize,
-) -> Option<[f64; 2]> {
+/// Choose a useful initial window when OMERO display metadata is absent or uninformative. Read
+/// one bounded coarse level and use its 1st/99th percentiles, so float microscopy and tomography
+/// data, and integer camera data far below its dtype maximum, do not start all black or white.
+fn sampled_window(root: &Path, metadata: &DatasetMetadata, channel: usize) -> Option<[f64; 2]> {
     let finest = LocalOmeZarrSource::for_level(root, metadata, 0).ok()?;
-    if portable_scalar_type(&finest.dtype).ok()? != PortableScalarType::Float32 {
-        return None;
-    }
+    let float = portable_scalar_type(&finest.dtype).ok()? == PortableScalarType::Float32;
     let levels = metadata.multiscales.first()?.datasets.len();
     let source = (0..levels)
         .rev()
@@ -3424,7 +3422,13 @@ fn sampled_float_window(
     let mut samples = portable_words(&bytes, &source.dtype)
         .ok()?
         .into_iter()
-        .map(f32::from_bits)
+        .map(|word| {
+            if float {
+                f32::from_bits(word)
+            } else {
+                word as f32
+            }
+        })
         .filter(|value| value.is_finite())
         .collect::<Vec<_>>();
     if samples.is_empty() {
@@ -3875,6 +3879,38 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn declared_dtype_range_window_is_replaced_by_sampled_percentiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("camera.zarr");
+        fs::create_dir_all(root.join("0")).unwrap();
+        fs::write(root.join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
+        fs::write(
+            root.join(".zattrs"),
+            r#"{"multiscales":[{"axes":[{"name":"y","type":"space"},{"name":"x","type":"space"}],"datasets":[{"path":"0"}]}],"omero":{"channels":[{"active":true,"window":{"start":0,"end":65535,"min":0,"max":65535}}]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("0/.zarray"),
+            r#"{"zarr_format":2,"shape":[64,64],"chunks":[64,64],"dtype":"<u2","compressor":null,"fill_value":0,"order":"C","filters":null}"#,
+        )
+        .unwrap();
+        // camera data far below the uint16 maximum: 100..=499
+        let values = (0..64 * 64).map(|i| 100 + (i % 400) as u16);
+        fs::write(
+            root.join("0/0.0"),
+            values.flat_map(u16::to_le_bytes).collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+        let mut session = LocalSession::default();
+        session.open_local_omezarr(&root).unwrap();
+        session.prepare_default_portable_image_layer().unwrap();
+        let channel = &session.layer_channels()[0].channels[0];
+        assert!(channel.window_start >= 100.0 && channel.window_start < 120.0);
+        assert!(channel.window_end > 480.0 && channel.window_end <= 499.0);
+    }
 
     #[test]
     fn timepoints_have_distinct_cache_entries_and_missing_windows_use_dtype_range() {

@@ -227,11 +227,11 @@ impl Session {
             state.selected = (id != 0).then_some(id);
             state.selected_fragments = None;
             state.message = Some(if id == 0 {
-                "No mask at this position".into()
+                "No label at this position".into()
             } else if has_map {
                 format!("Selected segment {id}")
             } else {
-                format!("Selected mask ID {id}")
+                format!("Selected label ID {id}")
             });
         });
         self.label_layers.update(|layers| {
@@ -272,7 +272,7 @@ impl Session {
             self.request_volume();
         }
         if id == 0 {
-            self.status.set("No mask at this position".into());
+            self.status.set("No label at this position".into());
             return;
         }
         self.status.set(if has_map {
@@ -315,13 +315,13 @@ impl Session {
             state.selected = id;
             state.selected_fragments = None;
             state.message = Some(match id {
-                None => "No mask selected".into(),
+                None => "No label selected".into(),
                 Some(id) if has_map => format!("Selected segment {id}"),
-                Some(id) => format!("Selected mask ID {id}"),
+                Some(id) => format!("Selected label ID {id}"),
             });
         });
         self.status.set(match id {
-            None => "No mask selected".into(),
+            None => "No label selected".into(),
             Some(id) if has_map => format!("Selected {name} · segment {id}"),
             Some(id) => format!("Selected {name} · ID {id}"),
         });
@@ -599,7 +599,7 @@ impl Session {
         sample_xyz: [u32; 3],
     ) {
         let Some(layer) = self.proof_layer() else {
-            self.proof_message("Choose a mask layer first");
+            self.proof_message("Choose a label layer first");
             return;
         };
         let name = layer.summary.name.clone();
@@ -612,7 +612,7 @@ impl Session {
         });
         let target = if locked {
             let Some(id) = selected else {
-                self.proof_message("Select a mask before locking the paint target");
+                self.proof_message("Select a label before locking the paint target");
                 return;
             };
             let Some(entity) =
@@ -642,7 +642,7 @@ impl Session {
         let url = label_paint_url(&self.origin.get_untracked(), &dataset, &name);
         self.proofread.update(|state| {
             state.busy = true;
-            state.message = Some("Painting mask…".into());
+            state.message = Some("Painting label…".into());
         });
         spawn_local(async move {
             match post_json::<LabelPaintResponse, _>(&url, &request).await {
@@ -886,7 +886,7 @@ pub fn ProofreadTab() -> impl IntoView {
     view! {
         <Show when=move || { layers().len() > 1 }>
             <RibbonGroupView label="Layer">
-                <select aria-label="Mask layer" on:change=move |ev| {
+                <select aria-label="Label layer" on:change=move |ev| {
                     let name = event_target_value(&ev);
                     let selected = session.label_layers.with_untracked(|layers| {
                         layers.iter().find(|layer| layer.summary.name == name)
@@ -934,12 +934,12 @@ pub fn ProofreadTab() -> impl IntoView {
                             state.update(|s| s.paint_diameter = value.clamp(2.0, 512.0));
                         } }/>
                 </label>
-                <label title="Keep painting the selected mask when a stroke starts elsewhere">
+                <label title="Keep painting the selected label when a stroke starts elsewhere">
                     <input type="checkbox" prop:checked=move || state.with(|s| s.paint_lock_target)
                         on:change=move |ev| state.update(|s| s.paint_lock_target = event_target_checked(&ev))/>
                     "Lock target"
                 </label>
-                <select aria-label="Paint overlap policy" title="What happens when the brush crosses another mask"
+                <select aria-label="Paint overlap policy" title="What happens when the brush crosses another label"
                     on:change=move |ev| state.update(|s| s.paint_conflict = if event_target_value(&ev) == "preserve" {
                         LabelPaintConflictPolicy::PreserveExisting
                     } else { LabelPaintConflictPolicy::Overwrite })>
@@ -966,7 +966,7 @@ pub fn ProofreadTab() -> impl IntoView {
             </RibbonGroupView>
         </Show>
         <RibbonGroupView label="History">
-            <button class="tool-button" title="Undo the latest map edit (Ctrl+Z while a mask editing tool is active)"
+            <button class="tool-button" title="Undo the latest map edit (Ctrl+Z while a label editing tool is active)"
                 aria-label="Undo map edit"
                 disabled=move || session.readonly() || !current().and_then(|l| l.segment_map).is_some_and(|m| m.can_undo)
                 on:click=move |_| session.proof_history(false)>"↶ Undo"</button>
@@ -975,7 +975,7 @@ pub fn ProofreadTab() -> impl IntoView {
                 disabled=move || session.readonly() || !current().and_then(|l| l.segment_map).is_some_and(|m| m.can_redo)
                 on:click=move |_| session.proof_history(true)>"↷ Redo"</button>
         </RibbonGroupView>
-        <RibbonGroupView label="Selected mask">
+        <RibbonGroupView label="Selected label">
             <div class="proof-selection" aria-live="polite">
                 {move || {
                     match active_selection() {

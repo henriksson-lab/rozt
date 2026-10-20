@@ -176,6 +176,8 @@ pub enum AnalysisView {
         x: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         y: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<String>,
         #[serde(default)]
         gate: SavedGateDefinition,
     },

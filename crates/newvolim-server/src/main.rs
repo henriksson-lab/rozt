@@ -10,8 +10,8 @@ use std::{
     net::SocketAddr,
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock, RwLock,
     },
     time::Instant,
 };
@@ -50,59 +50,59 @@ use sam_worker::{SamImage, SamWorker};
 use view_store::ViewStore;
 
 use axum::{
-    Json, Router,
     body::Body,
     extract::{
-        DefaultBodyLimit, Extension, MatchedPath, Path as AxumPath, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
+        DefaultBodyLimit, Extension, MatchedPath, Path as AxumPath, Query, State,
     },
-    http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post, put},
+    Json, Router,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
-use blockflow::sam::{MaskRasterShape, Sam2Variant, apply_binary_mask_strokes};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use blockflow::sam::{apply_binary_mask_strokes, MaskRasterShape, Sam2Variant};
 use bytes::Bytes;
 use clap::{Parser, Subcommand, ValueEnum};
-use newvolim_io::{LocalSourcePolicy, read_array_info, read_dataset_metadata};
+use newvolim_io::{read_array_info, read_dataset_metadata, LocalSourcePolicy};
 #[cfg(test)]
 use newvolim_portable::routes::scene_route_frame;
 use newvolim_portable::{
     render_budget::is_unrenderable,
     routes::{
-        ChannelStateInput, NativePortableDrawRequest, RouteRenderer, composite_scene_overlays,
-        demand_scene_plan, demand_scene_plan_only, empty_scene_frame,
+        composite_scene_overlays, demand_scene_plan, demand_scene_plan_only, empty_scene_frame,
         full_level_scene_inputs_fitting, layer_chunk_words,
         portable_orthogonal_slice_pngs_for_view, portable_plane_crop_rgba,
-        portable_plane_line_profile, portable_plane_tile_png, portable_xy_crop_rgba,
-        portable_xy_tile_png, rgba_over_black_rgb, scene_route_frame_for_display,
+        portable_plane_line_profile, portable_plane_tile_png, portable_pyramid_shapes_xyz,
+        portable_xy_crop_rgba, portable_xy_tile_png, rgba_over_black_rgb,
+        scene_route_frame_for_display, ChannelStateInput, NativePortableDrawRequest, RouteRenderer,
     },
     session::{DatasetPixels, LayerChannelSummary, LocalSession},
 };
 use newvolim_protocol::{
-    AccessClass, AnnotationSnapshot, AnnotationSnapshotCreate, AnnotationSnapshotSummary,
-    AuthSession, JobDetail, JobEventPage, JobLabelPreviewSummary, JobLogSlice, JobNotification,
-    JobNotificationReason, JobOutputRootSummary, JobOutputTarget, JobRunProgress, JobSubmission,
-    JobSummary, LabelTileQuery, LoginRequest, MAX_SAM_MASK_PATCH_BYTES, ModelAliasRequest,
-    ModelArchiveRequest, ModelTrainingScope, MovieProject, MovieProjectCreate, MovieProjectSummary,
-    MovieProjectUpdate, MovieRenderJobPayload, ObjectOverlayRequest, ObjectsQuery, OperationPolicy,
-    OrthogonalPlane, SAM_MASK_PATCH_CONTENT_TYPE, SAM_PREVIEW_BINARY_CONTENT_TYPE, SamAcceptMode,
-    SamAcceptRequest, SamAcceptResponse, SamMaskCandidate, SamMaskMode, SamMaskSessionCreate,
-    SamMaskSessionState, SamMaskShape, SamMaskStroke, SamPreviewRequest, SamPreviewResponse,
-    SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationRequest,
-    SamPropagationStatus, SamRleMask, SamWorkArea, SamWorkAreaCreate, SamWorkAreaImageRecipe,
-    SamWorkAreaPublishedResult, SamWorkAreaUpdate, SegmentationDimensionality,
-    SegmentationModelRevision, SegmentationPromptCapability, SegmentationTaskKind,
-    SelectedLabel3dRequest, TrainSamDecoderJobPayload, decode_sam_mask_patch,
-    encode_sam_preview_binary,
+    decode_sam_mask_patch, encode_sam_preview_binary, AccessClass, AnnotationSnapshot,
+    AnnotationSnapshotCreate, AnnotationSnapshotSummary, AuthSession, JobDetail, JobEventPage,
+    JobLabelPreviewSummary, JobLogSlice, JobNotification, JobNotificationReason,
+    JobOutputRootSummary, JobOutputTarget, JobRunProgress, JobSubmission, JobSummary,
+    LabelTileQuery, LoginRequest, ModelAliasRequest, ModelArchiveRequest, ModelTrainingScope,
+    MovieProject, MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate,
+    MovieRenderJobPayload, ObjectOverlayRequest, ObjectsQuery, OperationPolicy, OrthogonalPlane,
+    SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamMaskCandidate, SamMaskMode,
+    SamMaskSessionCreate, SamMaskSessionState, SamMaskShape, SamMaskStroke, SamPreviewRequest,
+    SamPreviewResponse, SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection,
+    SamPropagationRequest, SamPropagationStatus, SamRleMask, SamWorkArea, SamWorkAreaCreate,
+    SamWorkAreaImageRecipe, SamWorkAreaPublishedResult, SamWorkAreaUpdate,
+    SegmentationDimensionality, SegmentationModelRevision, SegmentationPromptCapability,
+    SegmentationTaskKind, SelectedLabel3dRequest, TrainSamDecoderJobPayload,
+    MAX_SAM_MASK_PATCH_BYTES, SAM_MASK_PATCH_CONTENT_TYPE, SAM_PREVIEW_BINARY_CONTENT_TYPE,
 };
 use newvolim_render::{ColorEncoding, ColorFormat, DepthAttachment, PhysicalExtent, RenderTarget};
 use newvolim_residency::points::MarkerSet;
 use newvolim_scene::{qupath::Annotation as QuPathAnnotation, qupath_geojson};
 use palace_frame::{
-    CameraControls, FrameSize, render_local_zarr_orthogonal_at_png,
-    render_local_zarr_with_camera_attachments,
+    render_local_zarr_orthogonal_at_png, render_local_zarr_with_camera_attachments, CameraControls,
+    FrameSize,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -665,6 +665,7 @@ struct SessionId(u64);
 #[derive(Clone)]
 struct SessionStore {
     sessions: Arc<Mutex<HashMap<String, LocalSession>>>,
+    revisions: Arc<Mutex<HashMap<String, String>>>,
     pixels: DatasetPixels,
 }
 
@@ -672,6 +673,7 @@ impl Default for SessionStore {
     fn default() -> Self {
         Self {
             sessions: Default::default(),
+            revisions: Default::default(),
             pixels: Default::default(),
         }
     }
@@ -681,6 +683,7 @@ impl SessionStore {
     fn with_pixels(pixels: DatasetPixels) -> Self {
         Self {
             sessions: Default::default(),
+            revisions: Default::default(),
             pixels,
         }
     }
@@ -708,6 +711,21 @@ impl SessionStore {
         Ok(session)
     }
 
+    /// Stable identity for immutable image tile URLs. Metadata is hashed only once per opened
+    /// dataset; explicit dataset eviction invalidates both the session and this revision.
+    fn revision_for(&self, dataset: &str, root: &Path) -> Result<String, String> {
+        let mut revisions = self
+            .revisions
+            .lock()
+            .map_err(|_| "dataset revision cache lock was poisoned".to_owned())?;
+        if let Some(revision) = revisions.get(dataset) {
+            return Ok(revision.clone());
+        }
+        let revision = zarr_metadata_revision(root)?;
+        revisions.insert(dataset.to_owned(), revision.clone());
+        Ok(revision)
+    }
+
     /// Forget every cached session that reads `root` (as its dataset or as an added layer) or is
     /// keyed by `dataset`, so the next request reopens the store and sees changed metadata — a
     /// pyramid level added in place. Channel edits held by those sessions are dropped with them.
@@ -724,7 +742,12 @@ impl SessionStore {
                     .iter()
                     .any(|reads| reads.starts_with(&root) || root.starts_with(reads))
         });
-        before - sessions.len()
+        let removed = before - sessions.len();
+        drop(sessions);
+        if let Ok(mut revisions) = self.revisions.lock() {
+            revisions.remove(dataset);
+        }
+        removed
     }
 
     /// Add a configured dataset as a further image layer of another dataset's session. Only
@@ -1514,6 +1537,10 @@ fn app_router(
         .route("/v1/collections/rescan", post(rescan_collections))
         .route("/v1/collections/{id}", get(get_collection))
         .route(
+            "/v1/collections/{id}/refresh-metadata",
+            post(refresh_collection_metadata),
+        )
+        .route(
             "/v1/collections/{id}/embeddings/{embedding_id}",
             get(get_collection_embedding),
         )
@@ -1567,6 +1594,14 @@ fn app_router(
             get(dataset_xy_tile),
         )
         .route("/v1/datasets/{dataset}/thumbnail", get(dataset_thumbnail))
+        .route(
+            "/v1/datasets/{dataset}/image",
+            get(dataset_image_descriptor),
+        )
+        .route(
+            "/v1/datasets/{dataset}/metadata",
+            get(dataset_image_metadata).put(replace_dataset_image_metadata),
+        )
         .route(
             "/v1/datasets/{dataset}/tiles/{plane}/{level}/{cut}/{tile_u}/{tile_v}",
             get(dataset_plane_tile),
@@ -2295,6 +2330,230 @@ async fn dataset_channels(
     Ok(Json(session.layer_channels()))
 }
 
+/// Immutable image metadata needed by any intensity pane. This endpoint deliberately avoids the
+/// frame socket and mutable viewport state, so Analysis and future duplicate panes can bind the
+/// same dataset resource independently.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DatasetImageDescriptor {
+    dataset_id: String,
+    source_revision: String,
+    voxel_shape_xyz: [u32; 3],
+    pyramid_shapes_xyz: Vec<[u32; 3]>,
+    voxel_spacing_xyz: [f64; 3],
+    spatial_units_xyz: [Option<String>; 3],
+    timepoint_count: u32,
+    layers: Vec<LayerChannelSummary>,
+}
+
+async fn dataset_image_descriptor(
+    State(state): State<AppState>,
+    AxumPath(dataset): AxumPath<String>,
+) -> Result<Json<DatasetImageDescriptor>, (StatusCode, String)> {
+    let root = state.resolve_dataset(&dataset)?;
+    let sessions = state.sessions.clone();
+    tokio::task::spawn_blocking(move || {
+        let session = sessions.session_for(&dataset, &root)?;
+        let source_revision = sessions.revision_for(&dataset, &root)?;
+        let shape = session
+            .summary()
+            .voxel_shape_xyz
+            .ok_or_else(|| "dataset has no spatial shape".to_owned())?;
+        let voxel_shape_xyz = shape.map(|value| {
+            u32::try_from(value).map_err(|_| "dataset spatial shape exceeds u32".to_owned())
+        });
+        let voxel_shape_xyz = [
+            voxel_shape_xyz[0].clone()?,
+            voxel_shape_xyz[1].clone()?,
+            voxel_shape_xyz[2].clone()?,
+        ];
+        let (voxel_spacing_xyz, spatial_units_xyz) = session
+            .spatial_calibration()
+            .map_err(|error| error.to_string())?;
+        Ok(DatasetImageDescriptor {
+            dataset_id: dataset,
+            source_revision,
+            voxel_shape_xyz,
+            pyramid_shapes_xyz: portable_pyramid_shapes_xyz(&session)?,
+            voxel_spacing_xyz,
+            spatial_units_xyz,
+            timepoint_count: session.timepoint_count(),
+            layers: session.layer_channels(),
+        })
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "image descriptor task failed".to_owned(),
+        )
+    })?
+    .map(Json)
+    .map_err(|message| (StatusCode::BAD_REQUEST, message))
+}
+
+fn protocol_metadata_property(
+    value: blockflow::image_metadata::ImageMetadataProperty,
+) -> newvolim_protocol::ImageMetadataProperty {
+    use blockflow::image_metadata::ImageMetadataProperty as B;
+    use newvolim_protocol::ImageMetadataProperty as P;
+    match value {
+        B::Categorical {
+            value,
+            display_name,
+            unit,
+            description,
+        } => P::Categorical {
+            value,
+            display_name,
+            unit,
+            description,
+        },
+        B::String {
+            value,
+            display_name,
+            unit,
+            description,
+        } => P::String {
+            value,
+            display_name,
+            unit,
+            description,
+        },
+        B::Boolean {
+            value,
+            display_name,
+            unit,
+            description,
+        } => P::Boolean {
+            value,
+            display_name,
+            unit,
+            description,
+        },
+        B::Integer {
+            value,
+            display_name,
+            unit,
+            description,
+        } => P::Integer {
+            value,
+            display_name,
+            unit,
+            description,
+        },
+        B::Float {
+            value,
+            display_name,
+            unit,
+            description,
+        } => P::Float {
+            value,
+            display_name,
+            unit,
+            description,
+        },
+    }
+}
+
+fn blockflow_metadata_document(
+    value: newvolim_protocol::ImageMetadataDocument,
+) -> Result<blockflow::image_metadata::ImageMetadataDocument, String> {
+    serde_json::from_value(serde_json::to_value(value).map_err(|error| error.to_string())?)
+        .map_err(|error| error.to_string())
+}
+
+fn protocol_metadata_document(
+    value: blockflow::image_metadata::ImageMetadataDocument,
+) -> newvolim_protocol::ImageMetadataDocument {
+    newvolim_protocol::ImageMetadataDocument {
+        schema_version: value.schema_version,
+        properties: value
+            .properties
+            .into_iter()
+            .map(|(key, value)| (key, protocol_metadata_property(value)))
+            .collect(),
+        provenance: value
+            .provenance
+            .map(|value| newvolim_protocol::ImageMetadataProvenance {
+                writer: value.writer,
+                updated_at_ms: value.updated_at_ms,
+            }),
+    }
+}
+
+fn resolved_image_group(root: &Path) -> Result<PathBuf, String> {
+    blockflow::ome_zarr::OmeVolumePyramid::open(root, 0, 0)
+        .map(|pyramid| pyramid.image_root().to_owned())
+        .map_err(|error| error.to_string())
+}
+
+async fn dataset_image_metadata(
+    State(state): State<AppState>,
+    AxumPath(dataset): AxumPath<String>,
+) -> Result<Json<newvolim_protocol::DatasetImageMetadata>, ApiError> {
+    let root = state.resolve_dataset(&dataset)?;
+    tokio::task::spawn_blocking(move || {
+        let image_group = resolved_image_group(&root)?;
+        let snapshot = blockflow::image_metadata::read_image_metadata(&image_group)
+            .map_err(|error| error.to_string())?;
+        let writable = std::fs::metadata(if image_group.join("zarr.json").is_file() {
+            image_group.join("zarr.json")
+        } else {
+            image_group.join(".zattrs")
+        })
+        .map(|metadata| !metadata.permissions().readonly())
+        .unwrap_or(false);
+        Ok(newvolim_protocol::DatasetImageMetadata {
+            dataset_id: dataset,
+            revision: snapshot.revision,
+            writable,
+            document: protocol_metadata_document(snapshot.document),
+            standard_fields: Default::default(),
+        })
+    })
+    .await
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    .map(Json)
+    .map_err(|message| (StatusCode::BAD_REQUEST, message))
+}
+
+async fn replace_dataset_image_metadata(
+    State(state): State<AppState>,
+    AxumPath(dataset): AxumPath<String>,
+    Json(request): Json<newvolim_protocol::ReplaceImageMetadataRequest>,
+) -> Result<Json<newvolim_protocol::DatasetImageMetadata>, ApiError> {
+    let root = state.resolve_dataset(&dataset)?;
+    tokio::task::spawn_blocking(move || {
+        let image_group = resolved_image_group(&root)?;
+        let replacement = blockflow_metadata_document(request.document)?;
+        let snapshot = blockflow::image_metadata::replace_image_metadata(
+            &image_group,
+            Some(&request.expected_revision),
+            &replacement,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(newvolim_protocol::DatasetImageMetadata {
+            dataset_id: dataset,
+            revision: snapshot.revision,
+            writable: true,
+            document: protocol_metadata_document(snapshot.document),
+            standard_fields: Default::default(),
+        })
+    })
+    .await
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    .map(Json)
+    .map_err(|message: String| {
+        let status = if message.contains("revision conflict") {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        (status, message)
+    })
+}
+
 /// Scene-wide render settings of a dataset's session.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2444,11 +2703,12 @@ async fn browser_scene_plan(
     AxumPath(dataset): AxumPath<String>,
     Query(query): Query<ScenePlanQuery>,
 ) -> Result<Json<newvolim_residency::ScenePlan>, (StatusCode, String)> {
-    let (request, levels) = scene_plan_request(&query)?;
+    let (request, levels, excluded_channels) = scene_plan_request(&query)?;
     let root = state.resolve_dataset(&dataset)?;
     let sessions = state.sessions.clone();
     tokio::task::spawn_blocking(move || {
-        let session = sessions.session_for(&dataset, &root)?;
+        let mut session = sessions.session_for(&dataset, &root)?;
+        exclude_volume_channels(&mut session, &excluded_channels)?;
         demand_scene_plan_only(&session, request, levels.as_deref())
     })
     .await
@@ -2469,11 +2729,12 @@ async fn browser_scene_rays(
     AxumPath(dataset): AxumPath<String>,
     Query(query): Query<ScenePlanQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let (request, levels) = scene_plan_request(&query)?;
+    let (request, levels, excluded_channels) = scene_plan_request(&query)?;
     let root = state.resolve_dataset(&dataset)?;
     let sessions = state.sessions.clone();
     let words = tokio::task::spawn_blocking(move || {
-        let session = sessions.session_for(&dataset, &root)?;
+        let mut session = sessions.session_for(&dataset, &root)?;
+        exclude_volume_channels(&mut session, &excluded_channels)?;
         demand_scene_plan(&session, request, levels.as_deref())
             .map(|(_, rays)| newvolim_residency::ray_words(&rays))
     })
@@ -2563,6 +2824,9 @@ struct ScenePlanQuery {
     /// Comma-separated pyramid levels per visible layer; omitted, the camera chooses.
     #[serde(default)]
     levels: Option<String>,
+    /// `layer_id:source_index` pairs disabled only in this volume request.
+    #[serde(default)]
+    excluded_channels: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2585,7 +2849,14 @@ fn scene_error_status(message: &str) -> StatusCode {
 
 fn scene_plan_request(
     query: &ScenePlanQuery,
-) -> Result<(NativePortableDrawRequest, Option<Vec<u32>>), (StatusCode, String)> {
+) -> Result<
+    (
+        NativePortableDrawRequest,
+        Option<Vec<u32>>,
+        Vec<(u64, usize)>,
+    ),
+    (StatusCode, String),
+> {
     validate_render_extent(query.width, query.height, RenderView::Volume)
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     let levels = match &query.levels {
@@ -2603,6 +2874,46 @@ fn scene_plan_request(
                 .collect::<Result<Vec<_>, _>>()?,
         ),
     };
+    let excluded_channels = query
+        .excluded_channels
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .map(|text| {
+            let entries = text.split(',').collect::<Vec<_>>();
+            if entries.len() > 1_024 {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "excludedChannels has more than 1024 entries".to_owned(),
+                ));
+            }
+            entries
+                .into_iter()
+                .map(|entry| {
+                    let (layer, channel) = entry.split_once(':').ok_or_else(|| {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            format!("excluded channel {entry:?} is not layer:channel"),
+                        )
+                    })?;
+                    Ok((
+                        layer.parse::<u64>().map_err(|_| {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                format!("excluded channel layer {layer:?} is not an integer"),
+                            )
+                        })?,
+                        channel.parse::<usize>().map_err(|_| {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                format!("excluded channel index {channel:?} is not an integer"),
+                            )
+                        })?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
     Ok((
         NativePortableDrawRequest {
             origin_xyz: [0; 3],
@@ -2616,7 +2927,51 @@ fn scene_plan_request(
             focus_xyz: parse_focus_query(query.focus_xyz.as_deref())?,
         },
         levels,
+        excluded_channels,
     ))
+}
+
+/// Apply a volume-only channel mask to a per-request session clone. Its scene is independent;
+/// decoded chunks and packed pages remain shared with the dataset session.
+fn exclude_volume_channels(
+    session: &mut LocalSession,
+    excluded: &[(u64, usize)],
+) -> Result<(), String> {
+    for &(layer_id, source_index) in excluded {
+        let layers = session.layer_channels();
+        let layer = layers
+            .iter()
+            .find(|layer| layer.layer_id == layer_id)
+            .ok_or_else(|| format!("volume exclusion refers to absent layer {layer_id}"))?;
+        let (channel_index, channel) = layer
+            .channels
+            .iter()
+            .enumerate()
+            .find(|(_, channel)| channel.source_index == source_index)
+            .ok_or_else(|| {
+                format!(
+                    "volume exclusion refers to absent channel {source_index} in layer {layer_id}"
+                )
+            })?;
+        session
+            .set_channel_state(
+                newvolim_scene::LayerId(layer_id),
+                channel_index,
+                newvolim_scene::ChannelState {
+                    enabled: false,
+                    color_srgb: channel.color_srgb,
+                    window: newvolim_scene::ChannelWindow::new(
+                        channel.window_start,
+                        channel.window_end,
+                    )
+                    .map_err(|error| format!("excluded channel window: {error:?}"))?,
+                    opacity: channel.opacity,
+                    inverted: channel.inverted,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 fn parse_orientation_query(value: Option<&str>) -> Result<Option<[f32; 4]>, (StatusCode, String)> {
@@ -3638,6 +3993,35 @@ fn snapshot_image_digest(
 
 fn zarr_metadata_revision(root: &Path) -> Result<String, String> {
     fn collect(root: &Path, directory: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
+        // A Zarr array is a leaf in the node hierarchy. Its subdirectories are chunk keys
+        // (for example `c/0/1/2` in Zarr v3), so descending into them can turn a metadata
+        // revision into a walk over every chunk in a large image.
+        let v3_metadata = directory.join("zarr.json");
+        if v3_metadata.is_file() {
+            let bytes = std::fs::read(&v3_metadata).map_err(|error| error.to_string())?;
+            let is_array = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|json| {
+                    json.get("node_type")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .as_deref()
+                == Some("array");
+            files.push(v3_metadata.clone());
+            if is_array {
+                return Ok(());
+            }
+        }
+        let v2_array = directory.join(".zarray");
+        if v2_array.is_file() {
+            files.push(v2_array);
+            let attributes = directory.join(".zattrs");
+            if attributes.is_file() {
+                files.push(attributes);
+            }
+            return Ok(());
+        }
         for entry in std::fs::read_dir(directory).map_err(|error| error.to_string())? {
             let entry = entry.map_err(|error| error.to_string())?;
             let path = entry.path();
@@ -3653,10 +4037,13 @@ fn zarr_metadata_revision(root: &Path) -> Result<String, String> {
                     continue;
                 }
                 collect(root, &path, files)?;
-            } else if matches!(
-                path.file_name().and_then(|name| name.to_str()),
-                Some("zarr.json" | ".zarray" | ".zattrs" | ".zgroup")
-            ) {
+            } else if path != v3_metadata
+                && path != v2_array
+                && matches!(
+                    path.file_name().and_then(|name| name.to_str()),
+                    Some("zarr.json" | ".zarray" | ".zattrs" | ".zgroup")
+                )
+            {
                 files.push(path);
             }
         }
@@ -3672,7 +4059,24 @@ fn zarr_metadata_revision(root: &Path) -> Result<String, String> {
     digest.update(b"rozt.zarr-metadata-revision/v1\0");
     for path in files {
         let relative = path.strip_prefix(root).map_err(|error| error.to_string())?;
-        let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+        let mut bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+        if matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("zarr.json" | ".zattrs")
+        ) {
+            if let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                let attributes =
+                    if path.file_name().and_then(|name| name.to_str()) == Some("zarr.json") {
+                        json.get_mut("attributes")
+                    } else {
+                        Some(&mut json)
+                    };
+                if let Some(attributes) = attributes.and_then(serde_json::Value::as_object_mut) {
+                    attributes.remove(blockflow::image_metadata::ATTRIBUTE_KEY);
+                    bytes = serde_json::to_vec(&json).map_err(|error| error.to_string())?;
+                }
+            }
+        }
         digest.update((relative.as_os_str().len() as u64).to_le_bytes());
         digest.update(relative.as_os_str().as_encoded_bytes());
         digest.update((bytes.len() as u64).to_le_bytes());
@@ -3976,6 +4380,13 @@ async fn submit_job(
                     required.push(payload.embedding.x_column.as_str());
                     required.push(payload.embedding.y_column.as_str());
                     required.extend(payload.embedding.z_column.as_deref());
+                    required.extend(
+                        payload
+                            .embedding
+                            .additional_columns
+                            .iter()
+                            .map(String::as_str),
+                    );
                 }
                 computation => {
                     required.extend(computation.feature_columns().iter().map(String::as_str))
@@ -4026,6 +4437,14 @@ async fn submit_job(
                 object_table_revision(&feature_root, &source.table_id.0)
                     .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
             );
+            let image_root = state.resolve_dataset(&source.dataset_id.0)?;
+            let image_group = resolved_image_group(&image_root)
+                .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+            let metadata = blockflow::image_metadata::read_image_metadata(&image_group)
+                .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+            source.resolved_image_metadata_revision = Some(metadata.revision);
+            source.resolved_image_metadata =
+                protocol_metadata_document(metadata.document).properties;
         }
         // Capture one named recipe per source while the registry and image metadata are available.
         // This keeps channel meaning stable when a selected point switches between datasets with
@@ -6689,6 +7108,32 @@ async fn get_collection(
         .ok_or((StatusCode::NOT_FOUND, "collection not found".into()))
 }
 
+async fn refresh_collection_metadata(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<newvolim_protocol::CollectionManifest>, ApiError> {
+    let catalog = state.registry_config.collections.clone();
+    tokio::task::spawn_blocking(move || {
+        catalog.refresh_image_metadata(&newvolim_protocol::CollectionId(id), |dataset| {
+            let root = state
+                .resolve_dataset(dataset)
+                .map_err(|(_, message)| message)?;
+            let image_group = resolved_image_group(&root)?;
+            let snapshot = blockflow::image_metadata::read_image_metadata(&image_group)
+                .map_err(|error| error.to_string())?;
+            Ok((
+                snapshot.revision,
+                protocol_metadata_document(snapshot.document).properties,
+            ))
+        })
+    })
+    .await
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    .map_err(|message| (StatusCode::BAD_REQUEST, message))?
+    .map(Json)
+    .ok_or((StatusCode::NOT_FOUND, "collection not found".into()))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EmbeddingLimitQuery {
@@ -6977,6 +7422,9 @@ async fn get_collection_object_crop(
 /// Estimate each visible channel's local intensity range from an isolated probe render, then
 /// render the crop again from source data. The probe is only a range estimate: the final pass
 /// retains the source precision instead of stretching an already quantized PNG in the browser.
+/// A probe through a window much wider than the data (e.g. a uint16 dtype-range window over
+/// values in the hundreds) has only a few 8-bit levels, so the probe repeats through the
+/// narrowed window until the estimate spans most of its levels.
 fn auto_contrast_collection_crop(
     session: &mut LocalSession,
     z: u32,
@@ -7007,12 +7455,46 @@ fn auto_contrast_collection_crop(
                 )
                 .map_err(|error| error.to_string())?;
         }
-        let probe_crop = portable_xy_crop_rgba(&probe, z, bounds, side)?;
-        let window = auto_contrast_window(
-            &probe_crop.rgba,
-            [channel.window_start, channel.window_end],
-            contrast,
-        );
+        let mut probe_window = [channel.window_start, channel.window_end];
+        let mut estimate = probe_window;
+        for _ in 0..4 {
+            let probe_crop = portable_xy_crop_rgba(&probe, z, bounds, side)?;
+            let Some(fractions) = probe_fractions(&probe_crop.rgba) else {
+                break;
+            };
+            let span = probe_window[1] - probe_window[0];
+            estimate = [
+                probe_window[0] + fractions[0] * span,
+                probe_window[0] + fractions[1] * span,
+            ];
+            if fractions[1] - fractions[0] >= 0.5 || estimate[1] <= estimate[0] {
+                break;
+            }
+            // widen the narrowed window by one probe level each side so the next
+            // percentiles are not clipped at its ends
+            let level = span / 255.0;
+            probe_window = [estimate[0] - level, estimate[1] + level];
+            probe
+                .set_channel_state(
+                    newvolim_scene::LayerId(layer.layer_id),
+                    channel.source_index,
+                    ChannelStateInput {
+                        enabled: true,
+                        color_srgb: [255, 255, 255],
+                        window_start: probe_window[0],
+                        window_end: probe_window[1],
+                        opacity: 1.0,
+                        inverted: false,
+                    }
+                    .into_state()?,
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        let estimate_span = estimate[1] - estimate[0];
+        let window = [
+            estimate[0] + contrast[0] * estimate_span,
+            estimate[0] + contrast[1] * estimate_span,
+        ];
         session
             .set_channel_state(
                 newvolim_scene::LayerId(layer.layer_id),
@@ -7032,13 +7514,15 @@ fn auto_contrast_collection_crop(
     portable_xy_crop_rgba(session, z, bounds, side)
 }
 
-fn auto_contrast_window(rgba: &[u8], source_window: [f64; 2], contrast: [f64; 2]) -> [f64; 2] {
+/// The 1st and 99th percentile of a probe render's intensity (its alpha), as fractions of the
+/// probe window; the full range when those are within one level. `None` for a flat probe.
+fn probe_fractions(rgba: &[u8]) -> Option<[f64; 2]> {
     let mut alpha = rgba
         .chunks_exact(4)
         .map(|pixel| pixel[3])
         .collect::<Vec<_>>();
-    if alpha.len() < 2 || source_window[0] >= source_window[1] {
-        return source_window;
+    if alpha.len() < 2 {
+        return None;
     }
     alpha.sort_unstable();
     let percentile = |numerator: usize| {
@@ -7051,19 +7535,7 @@ fn auto_contrast_window(rgba: &[u8], source_window: [f64; 2], contrast: [f64; 2]
             f64::from(*alpha.last().unwrap_or(&alpha[0])) / 255.0,
         ];
     }
-    if fractions[1] <= fractions[0] {
-        return source_window;
-    }
-    let source_span = source_window[1] - source_window[0];
-    let automatic = [
-        source_window[0] + fractions[0] * source_span,
-        source_window[0] + fractions[1] * source_span,
-    ];
-    let automatic_span = automatic[1] - automatic[0];
-    [
-        automatic[0] + contrast[0] * automatic_span,
-        automatic[0] + contrast[1] * automatic_span,
-    ]
+    (fractions[1] > fractions[0]).then_some(fractions)
 }
 
 fn collection_display_recipe<'a>(
@@ -8243,11 +8715,98 @@ async fn dataset_region_counts(
 #[derive(Default, Deserialize)]
 struct XyTileQuery {
     windows: Option<String>,
+    /// Source pixels along one side of a square tile. Smaller source tiles avoid decoding and
+    /// encoding mostly off-screen pixels after level zero has been magnified substantially.
+    /// Restricting this to a small stable set keeps cache identities predictable.
+    #[serde(default)]
+    edge: Option<u32>,
+    /// Metadata revision and complete display recipe make a tile URL immutable. Both are
+    /// optional only for compatibility with older clients during the protocol transition.
+    revision: Option<String>,
+    recipe: Option<String>,
     /// The source timepoint is part of the immutable tile address. It must not be inferred from
     /// mutable dataset session settings because another tab or a delayed settings request can
     /// otherwise make the same URL return different pixels.
     #[serde(default)]
     t: Option<u32>,
+}
+
+fn requested_tile_edge(query: &XyTileQuery) -> Result<u32, (StatusCode, String)> {
+    let edge = query.edge.unwrap_or(XY_TILE_EDGE);
+    if matches!(edge, 64 | 128 | 256 | 512) {
+        Ok(edge)
+    } else {
+        Err((
+            StatusCode::BAD_REQUEST,
+            "tile edge must be one of 64, 128, 256, or 512".to_owned(),
+        ))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TileDisplayRecipe {
+    layers: Vec<TileLayerRecipe>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TileLayerRecipe {
+    layer_id: u64,
+    visible: bool,
+    channels: Vec<TileChannelRecipe>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TileChannelRecipe {
+    source_index: usize,
+    state: ChannelStateInput,
+}
+
+fn apply_tile_recipe(session: &mut LocalSession, encoded: Option<&str>) -> Result<(), String> {
+    let Some(encoded) = encoded.filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    let recipe: TileDisplayRecipe = serde_json::from_str(encoded)
+        .map_err(|error| format!("invalid tile display recipe: {error}"))?;
+    for layer in recipe.layers {
+        session
+            .set_layer_visible(newvolim_scene::LayerId(layer.layer_id), layer.visible)
+            .map_err(|error| error.to_string())?;
+        for channel in layer.channels {
+            session
+                .set_channel_state(
+                    newvolim_scene::LayerId(layer.layer_id),
+                    channel.source_index,
+                    channel.state.into_state()?,
+                )
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_tile_revision(
+    sessions: &SessionStore,
+    dataset: &str,
+    root: &Path,
+    requested: Option<&str>,
+) -> Result<(), (StatusCode, String)> {
+    let Some(requested) = requested else {
+        return Ok(());
+    };
+    let current = sessions
+        .revision_for(dataset, root)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    if requested == current {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::CONFLICT,
+            "dataset image revision changed; refresh its descriptor".to_owned(),
+        ))
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -8336,18 +8895,23 @@ async fn dataset_xy_tile(
     AxumPath((dataset, level, tile_x, tile_y)): AxumPath<(String, u32, u32, u32)>,
     Query(query): Query<XyTileQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let tile_edge = requested_tile_edge(&query)?;
     let root = state.resolve_dataset(&dataset)?;
     let windows = parse_xy_tile_windows(query.windows.as_deref())
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     let sessions = state.sessions.clone();
+    validate_tile_revision(&sessions, &dataset, &root, query.revision.as_deref())?;
+    let recipe = query.recipe;
+    let timepoint = query.t;
     let png = tokio::task::spawn_blocking(move || {
         let mut session = sessions.session_for(&dataset, &root)?;
-        if let Some(timepoint) = query.t {
+        apply_tile_recipe(&mut session, recipe.as_deref())?;
+        if let Some(timepoint) = timepoint {
             session
                 .set_timepoint(timepoint)
                 .map_err(|error| error.to_string())?;
         }
-        portable_xy_tile_png(&session, level, tile_x, tile_y, XY_TILE_EDGE, &windows)
+        portable_xy_tile_png(&session, level, tile_x, tile_y, tile_edge, &windows)
             .map(|(png, _)| png)
     })
     .await
@@ -8382,6 +8946,7 @@ async fn dataset_plane_tile(
     )>,
     Query(query): Query<XyTileQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let tile_edge = requested_tile_edge(&query)?;
     let plane = OrthogonalPlane::from_route_token(&plane).ok_or_else(|| {
         (
             StatusCode::BAD_REQUEST,
@@ -8392,22 +8957,19 @@ async fn dataset_plane_tile(
     let windows = parse_xy_tile_windows(query.windows.as_deref())
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     let sessions = state.sessions.clone();
+    validate_tile_revision(&sessions, &dataset, &root, query.revision.as_deref())?;
+    let recipe = query.recipe;
+    let timepoint = query.t;
     let png = tokio::task::spawn_blocking(move || {
         let mut session = sessions.session_for(&dataset, &root)?;
-        if let Some(timepoint) = query.t {
+        apply_tile_recipe(&mut session, recipe.as_deref())?;
+        if let Some(timepoint) = timepoint {
             session
                 .set_timepoint(timepoint)
                 .map_err(|error| error.to_string())?;
         }
         portable_plane_tile_png(
-            &session,
-            plane,
-            level,
-            cut,
-            tile_u,
-            tile_v,
-            XY_TILE_EDGE,
-            &windows,
+            &session, plane, level, cut, tile_u, tile_v, tile_edge, &windows,
         )
         .map(|(png, _)| png)
     })
@@ -9745,7 +10307,7 @@ fn validate_render_extent(width: u32, height: u32, view: RenderView) -> Result<(
 mod tests {
     use super::*;
     use axum::{
-        body::{Body, to_bytes},
+        body::{to_bytes, Body},
         http::Request,
     };
     use tower::ServiceExt;
@@ -9812,6 +10374,28 @@ mod tests {
             u32::from_be_bytes(png[16..20].try_into().unwrap()),
             u32::from_be_bytes(png[20..24].try_into().unwrap()),
         ]
+    }
+
+    #[test]
+    fn zarr_revision_stops_at_array_metadata_instead_of_walking_chunks() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("zarr.json"),
+            r#"{"zarr_format":3,"node_type":"group","attributes":{}}"#,
+        )
+        .unwrap();
+        let array = root.path().join("0");
+        std::fs::create_dir_all(array.join("c/0/0")).unwrap();
+        std::fs::write(
+            array.join("zarr.json"),
+            r#"{"zarr_format":3,"node_type":"array","shape":[1],"attributes":{}}"#,
+        )
+        .unwrap();
+        let chunk_metadata_lookalike = array.join("c/0/0/zarr.json");
+        std::fs::write(&chunk_metadata_lookalike, b"first chunk payload").unwrap();
+        let before = zarr_metadata_revision(root.path()).unwrap();
+        std::fs::write(&chunk_metadata_lookalike, b"changed chunk payload").unwrap();
+        assert_eq!(before, zarr_metadata_revision(root.path()).unwrap());
     }
 
     #[test]
@@ -10142,24 +10726,22 @@ mod tests {
         let again = store.session_for("cells3d", &root).unwrap();
         assert_eq!(again.layer_channels()[0].channels[0].opacity, 0.25);
         assert_eq!(store.sessions.lock().unwrap().len(), 1);
-        assert!(
-            store
-                .set_channel_state(
-                    "cells3d",
-                    &root,
-                    layers[0].layer_id,
-                    5,
-                    ChannelStateInput {
-                        enabled: true,
-                        color_srgb: [0; 3],
-                        window_start: 0.0,
-                        window_end: 1.0,
-                        opacity: 1.0,
-                        inverted: false,
-                    }
-                )
-                .is_err()
-        );
+        assert!(store
+            .set_channel_state(
+                "cells3d",
+                &root,
+                layers[0].layer_id,
+                5,
+                ChannelStateInput {
+                    enabled: true,
+                    color_srgb: [0; 3],
+                    window_start: 0.0,
+                    window_end: 1.0,
+                    opacity: 1.0,
+                    inverted: false,
+                }
+            )
+            .is_err());
     }
 
     #[test]
@@ -10535,12 +11117,10 @@ mod tests {
             finite > 0,
             "the fixture paints volume, so its first-opacity surface must have finite distances"
         );
-        assert!(
-            depth
-                .distances()
-                .iter()
-                .all(|d| (d.is_finite() && *d >= 0.0) || *d == f32::INFINITY)
-        );
+        assert!(depth
+            .distances()
+            .iter()
+            .all(|d| (d.is_finite() && *d >= 0.0) || *d == f32::INFINITY));
         let (png, ray_distance_pfm) = palace_png::encode_attachments(&attachments).into_parts();
         let ray_distance_pfm = ray_distance_pfm.expect("Palace volume response must carry PFM");
         assert_eq!(png_dimensions(&png), [32, 24]);
@@ -10562,12 +11142,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(envelope["target"]["depth"], "rayDistanceF32");
-        assert!(
-            envelope["rayDistancePfmBase64"]
-                .as_str()
-                .unwrap()
-                .starts_with("UGY")
-        );
+        assert!(envelope["rayDistancePfmBase64"]
+            .as_str()
+            .unwrap()
+            .starts_with("UGY"));
     }
 
     #[test]
@@ -10591,16 +11169,14 @@ mod tests {
             r#"{"dataset":"cells3d","width":32,"height":24,"orientation":[0,-0.47942555,0,0.87758255]}"#,
         ).unwrap();
         assert!(quaternion.orientation.is_some());
-        assert!(
-            CameraControls {
-                focus_xyz: None,
-                orientation: quaternion.orientation,
-                orbit_delta: [0, 0],
-                zoom: 1.0,
-            }
-            .validate()
-            .is_ok()
-        );
+        assert!(CameraControls {
+            focus_xyz: None,
+            orientation: quaternion.orientation,
+            orbit_delta: [0, 0],
+            zoom: 1.0,
+        }
+        .validate()
+        .is_ok());
         assert!(parse_orientation_query(Some("0,-0.47942555,0,0.87758255")).is_ok());
         assert!(parse_orientation_query(Some("0,0,0")).is_err());
         let focused: FrameRequest = serde_json::from_str(
@@ -10613,16 +11189,14 @@ mod tests {
             focused.focus_xyz
         );
         assert!(parse_focus_query(Some("1.01,0.5,0.5")).is_err());
-        assert!(
-            CameraControls {
-                focus_xyz: None,
-                orientation: Some([0.0; 4]),
-                orbit_delta: [0, 0],
-                zoom: 1.0,
-            }
-            .validate()
-            .is_err()
-        );
+        assert!(CameraControls {
+            focus_xyz: None,
+            orientation: Some([0.0; 4]),
+            orbit_delta: [0, 0],
+            zoom: 1.0,
+        }
+        .validate()
+        .is_err());
 
         let socket_request: FrameRequest =
             serde_json::from_str(r#"{"dataset":"cells3d","width":32,"height":24,"requestId":73}"#)
@@ -10637,56 +11211,46 @@ mod tests {
             orthogonal.x.zip(orthogonal.y).zip(orthogonal.z),
             Some(((5, 6), 7))
         );
-        assert!(
-            serde_json::from_str::<FrameRequest>(
-                r#"{"datasetPath":"/tmp/a.ome.zarr","width":32,"height":24}"#
-            )
-            .is_err()
-        );
+        assert!(serde_json::from_str::<FrameRequest>(
+            r#"{"datasetPath":"/tmp/a.ome.zarr","width":32,"height":24}"#
+        )
+        .is_err());
     }
 
     #[test]
     fn frame_controls_are_rejected_before_renderer_admission() {
-        assert!(
-            CameraControls {
-                focus_xyz: None,
-                orientation: None,
-                orbit_delta: [10_000, -10_000],
-                zoom: 0.25,
-            }
-            .validate()
-            .is_ok()
-        );
-        assert!(
-            CameraControls {
-                focus_xyz: None,
-                orientation: None,
-                orbit_delta: [10_001, 0],
-                zoom: 1.0,
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            CameraControls {
-                focus_xyz: None,
-                orientation: None,
-                orbit_delta: [0, 0],
-                zoom: f32::NAN,
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            CameraControls {
-                focus_xyz: None,
-                orientation: None,
-                orbit_delta: [0, 0],
-                zoom: 4.01,
-            }
-            .validate()
-            .is_err()
-        );
+        assert!(CameraControls {
+            focus_xyz: None,
+            orientation: None,
+            orbit_delta: [10_000, -10_000],
+            zoom: 0.25,
+        }
+        .validate()
+        .is_ok());
+        assert!(CameraControls {
+            focus_xyz: None,
+            orientation: None,
+            orbit_delta: [10_001, 0],
+            zoom: 1.0,
+        }
+        .validate()
+        .is_err());
+        assert!(CameraControls {
+            focus_xyz: None,
+            orientation: None,
+            orbit_delta: [0, 0],
+            zoom: f32::NAN,
+        }
+        .validate()
+        .is_err());
+        assert!(CameraControls {
+            focus_xyz: None,
+            orientation: None,
+            orbit_delta: [0, 0],
+            zoom: 4.01,
+        }
+        .validate()
+        .is_err());
     }
 
     #[test]
@@ -11445,12 +12009,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(denied.status(), StatusCode::OK);
-        assert!(
-            denied
-                .headers()
-                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                .is_none()
-        );
+        assert!(denied
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
     }
 
     #[tokio::test]
@@ -11517,11 +12079,9 @@ mod tests {
         let metadata = to_bytes(metadata.into_body(), MAX_ZARR_ASSET_BYTES as usize)
             .await
             .unwrap();
-        assert!(
-            std::str::from_utf8(&metadata)
-                .unwrap()
-                .contains("multiscales")
-        );
+        assert!(std::str::from_utf8(&metadata)
+            .unwrap()
+            .contains("multiscales"));
 
         for route in [
             "/v1/datasets/missing/zarr/zarr.json",
@@ -11923,11 +12483,9 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert!(
-            serde_json::from_slice::<Vec<u32>>(&projection)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(serde_json::from_slice::<Vec<u32>>(&projection)
+            .unwrap()
+            .is_empty());
         let (status, _) = call(
             app.clone(),
             "PUT",
@@ -11946,20 +12504,16 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert!(
-            serde_json::from_slice::<Vec<u32>>(&projection)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(serde_json::from_slice::<Vec<u32>>(&projection)
+            .unwrap()
+            .is_empty());
         let (status, _) = call(app.clone(), "DELETE", uri.clone(), None).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         let (status, layers) = call(app, "GET", prefix.into(), None).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(
-            serde_json::from_slice::<Vec<AnnotationLayer>>(&layers)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(serde_json::from_slice::<Vec<AnnotationLayer>>(&layers)
+            .unwrap()
+            .is_empty());
     }
 
     /// A socket frame request carries the ray-distance PFM only when it asks (`depth: true`);
@@ -12156,12 +12710,10 @@ mod tests {
         assert_eq!(orthogonal.voxel_shape_xyz, [128, 128, 32]);
         assert_eq!(orthogonal.crosshair_xyz, [127, 127, 31]);
         assert!(orthogonal.render_ms.is_finite() && orthogonal.render_ms >= 0.0);
-        assert!(
-            orthogonal
-                .png
-                .iter()
-                .all(|png| png.starts_with(b"\x89PNG\r\n\x1a\n"))
-        );
+        assert!(orthogonal
+            .png
+            .iter()
+            .all(|png| png.starts_with(b"\x89PNG\r\n\x1a\n")));
         // Interactive orthogonal responses are pane-sized viewports for every plane. Their
         // capture metadata registers them back into voxel space while the next viewport loads.
         assert!(orthogonal.viewport);
