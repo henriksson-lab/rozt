@@ -227,6 +227,13 @@ button { cursor: pointer; }
 .gate-plot .gate-scatter-overlay { min-height: 0; border: 0; background: transparent; }
 .gate-histogram-bar { fill: var(--accent); opacity: .72; }
 .gate-histogram { cursor: ew-resize; touch-action: none; }
+.gate-axis { position: relative; height: 20px; margin: -6px 1.67% 0; border-top: 1px solid var(--muted); color: var(--muted-light); font-size: 9px; }
+.gate-axis-tick { position: absolute; top: 4px; transform: translateX(-50%); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.gate-axis-tick::before { content: ""; position: absolute; left: 50%; top: -5px; width: 1px; height: 4px; background: var(--muted); }
+.gate-axis-tick:first-child { transform: none; }
+.gate-axis-tick:first-child::before { left: 0; }
+.gate-axis-tick:last-child { transform: translateX(-100%); }
+.gate-axis-tick:last-child::before { left: 100%; }
 .gate-range-selection { fill: #ffcf4a24; pointer-events: none; }
 .gate-range-handle { stroke: #ffcf4a; stroke-width: 3; vector-effect: non-scaling-stroke; pointer-events: none; }
 .gate-boundary { fill: #ffcf4a18; stroke: #ffcf4a; stroke-width: 2; vector-effect: non-scaling-stroke; }
@@ -804,26 +811,48 @@ button { cursor: pointer; }
 .proof-seed.seed-b circle { fill: #ffb74d; stroke: #ffb74d; }
 .proof-seed text { fill: #fff; font-weight: 700; }
 /* Cross-dataset analysis controls and bounded crop gallery. */
-.analysis-controls { display:grid; grid-template-columns:minmax(8rem,1fr) minmax(8rem,1fr); gap:.3rem .45rem; margin:0 0 .4rem; }
-.analysis-projection-controls { display:flex; align-items:end; flex-wrap:wrap; gap:.3rem; margin-bottom:.35rem; }
+.analysis-controls { display:flex; flex-wrap:wrap; align-items:center; gap:.35rem .75rem; margin:0 0 .4rem; }
+.analysis-projection-controls { display:flex; align-items:center; flex-wrap:wrap; gap:.35rem .75rem; margin-bottom:.4rem; }
 .analysis-projection-stack { min-width:0; }
-.analysis-projection-controls label { display:grid; gap:.1rem; min-width:5.5rem; font-size:.7rem; }
+/* Shared look for the analysis toolbars: one height, one border, labels to the left. */
+.analysis-projection-controls label, .analysis-controls label { display:flex; align-items:center; gap:.35rem; font-size:12px; color:var(--muted-light); white-space:nowrap; }
+.analysis-projection-controls select, .analysis-controls select, .analysis-range input,
+.analysis-projection-controls button, .analysis-range button {
+  height:26px; box-sizing:border-box; padding:0 8px; font-size:12px;
+  background:var(--bg-deep); color:var(--text); border:1px solid var(--border); border-radius:4px;
+}
+.analysis-projection-controls select { min-width:6.5rem; }
+.analysis-controls select { min-width:10rem; max-width:18rem; }
+.analysis-projection-controls button:hover:not(:disabled), .analysis-range button:hover { border-color:var(--muted); }
+.analysis-projection-controls button:disabled { opacity:.45; cursor:default; }
 .analysis-view-buttons { display:flex; }
-.analysis-view-buttons button { border-radius:0; }
-.analysis-view-buttons button:first-child { border-radius:.25rem 0 0 .25rem; }
-.analysis-view-buttons button:last-child { border-radius:0 .25rem .25rem 0; }
-.analysis-projection-controls button.active { background:var(--accent); color:#07111c; }
-.analysis-scree { margin:0 0 .4rem; padding:.35rem; border:1px solid var(--border); border-radius:.25rem; background:#10131a; }
-.analysis-scree header { font-size:.75rem; }
-.analysis-scree svg { display:block; width:100%; height:5rem; }
-.analysis-scree rect { fill:#5fbfff; }
-.analysis-scree polyline { fill:none; stroke:#ffcf4a; stroke-width:1.6; vector-effect:non-scaling-stroke; }
-.analysis-scree-labels { display:flex; justify-content:space-between; color:var(--muted-light); font-size:.65rem; }
-.analysis-controls label { display:grid; gap:.2rem; font-size:.75rem; }
-.analysis-histogram { grid-column:1 / -1; }
+.analysis-view-buttons button { border-radius:0; margin-left:-1px; min-width:2.6rem; }
+.analysis-view-buttons button:first-child { border-radius:4px 0 0 4px; margin-left:0; }
+.analysis-view-buttons button:last-child { border-radius:0 4px 4px 0; }
+.analysis-projection-controls button.active { position:relative; border-color:var(--accent); background:rgba(233,69,96,.18); color:var(--text); }
+.analysis-split-toggle { cursor:pointer; color:var(--text) !important; }
+.analysis-split-toggle input { margin:0; accent-color:var(--accent); }
+.analysis-split-toggle.disabled { opacity:.45; cursor:default; }
+.analysis-scree { padding:.55rem; border:1px solid var(--border); border-radius:.25rem; background:#10131a; }
+.analysis-scree-main { width:100%; height:100%; min-height:18rem; box-sizing:border-box; display:flex; flex-direction:column; }
+.analysis-scree header { display:flex; align-items:center; justify-content:space-between; gap:1rem; font-size:.8rem; }
+.analysis-scree header span { display:flex; align-items:center; gap:.35rem; color:var(--muted-light); font-size:.68rem; }
+.analysis-scree header i { display:inline-block; width:1rem; height:.3rem; }
+.analysis-scree .scree-bar-key { background:#5fbfff; }
+.analysis-scree .scree-line-key { height:2px; background:#ffcf4a; }
+.analysis-scree .scree-cumulative-toggle { display:flex; align-items:center; gap:.35rem; cursor:pointer; }
+.analysis-scree .scree-cumulative-toggle input { margin:0; }
+.analysis-scree svg { display:block; flex:1; width:100%; min-height:0; }
+.analysis-scree .scree-bar { fill:#5fbfff; }
+.analysis-scree .scree-cumulative { fill:none; stroke:#ffcf4a; stroke-width:2; vector-effect:non-scaling-stroke; }
+.analysis-scree .scree-axis { stroke:#9aa3b8; stroke-width:1; vector-effect:non-scaling-stroke; }
+.analysis-scree .scree-axis-tick line { stroke:#4d5568; stroke-width:1; vector-effect:non-scaling-stroke; }
+.analysis-scree .scree-axis-tick text, .analysis-scree .scree-axis-title { fill:#b8c0d0; font-size:11px; }
+.analysis-scree .scree-axis-title { font-size:12px; }
+.analysis-histogram { flex:1 1 100%; min-width:0; }
+.analysis-controls > div { flex:1 1 100%; min-width:0; }
 .analysis-histogram svg { display:block; width:100%; height:44px; background:#10131a; }
 .analysis-histogram rect { fill:#5fbfff; }
-.analysis-group-histogram-button { align-self:end; min-height:2rem; }
 .analysis-grouped-histograms { grid-column:1 / -1; display:grid; grid-template-columns:repeat(auto-fit,minmax(9rem,1fr)); gap:.35rem; }
 .analysis-grouped-histogram { min-width:0; padding:.3rem; border:1px solid var(--border); border-radius:.25rem; background:#10131a; }
 .analysis-grouped-histogram header { display:flex; align-items:center; gap:.3rem; min-width:0; }
@@ -833,7 +862,7 @@ button { cursor: pointer; }
 .analysis-grouped-histogram svg { display:block; width:100%; height:36px; margin-top:.2rem; }
 .analysis-grouped-histogram rect { fill:currentColor; }
 .analysis-range { display:flex; gap:.25rem; align-items:center; margin-top:.25rem; }
-.analysis-range input { min-width:0; width:6.5rem; }
+.analysis-range input { min-width:0; width:8rem; }
 .analysis-active-gates { grid-column:1 / -1; display:flex; flex-wrap:wrap; gap:.3rem; align-items:center; }
 .analysis-active-gates code { padding:.18rem .3rem; border-radius:.2rem; background:#181d27; font-size:.68rem; }
 .analysis-crop-gallery { margin-top:.7rem; }

@@ -514,10 +514,33 @@ pub struct GateEditorState {
     pub x: String,
     pub y: Option<String>,
     pub color: Option<String>,
+    pub lut: MeasurementLut,
     pub gate: GateDefinition,
     pub response: Option<GatePlotResponse>,
     pub loading: bool,
     pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MeasurementLut {
+    #[default]
+    Viridis,
+    Cividis,
+    Magma,
+    BlueOrange,
+    Grayscale,
+}
+
+impl MeasurementLut {
+    fn from_id(value: &str) -> Self {
+        match value {
+            "cividis" => Self::Cividis,
+            "magma" => Self::Magma,
+            "blue-orange" => Self::BlueOrange,
+            "grayscale" => Self::Grayscale,
+            _ => Self::Viridis,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1078,6 +1101,9 @@ pub struct Session {
     pub analysis_histogram: RwSignal<Option<CollectionHistogram>>,
     pub analysis_grouped_histogram: RwSignal<Option<CollectionHistogram>>,
     pub analysis_grouped_histogram_loading: RwSignal<bool>,
+    /// The user's "Split histograms by color" choice. It survives measure and color changes; the
+    /// split is only drawn while the color column has a few categories.
+    pub analysis_split_histograms: RwSignal<bool>,
     pub analysis_histogram_column: RwSignal<Option<String>>,
     pub analysis_color_column: RwSignal<Option<String>>,
     analysis_pending_selection: StoredValue<Vec<ObjectRef>>,
@@ -1435,6 +1461,7 @@ impl Session {
             analysis_histogram: RwSignal::new(None),
             analysis_grouped_histogram: RwSignal::new(None),
             analysis_grouped_histogram_loading: RwSignal::new(false),
+            analysis_split_histograms: RwSignal::new(false),
             analysis_histogram_column: RwSignal::new(None),
             analysis_color_column: RwSignal::new(None),
             analysis_pending_selection: StoredValue::new(Vec::new()),
@@ -2399,7 +2426,7 @@ impl Session {
             return;
         };
         self.analysis_histogram_column.set(Some(column.clone()));
-        self.analysis_grouped_histogram.set(None);
+        self.refresh_analysis_split_histograms();
         let histogram_column = column.clone();
         let request = CollectionHistogramRequest {
             column,
@@ -2419,6 +2446,28 @@ impl Session {
                 Err(message) => self.fail(message),
             }
         });
+    }
+
+    /// The color column, when it is categorical with few enough categories to split by.
+    fn analysis_split_color_column(self) -> Option<newvolim_protocol::CollectionColumn> {
+        let selected = self.analysis_color_column.get();
+        self.selected_collection.get()?.columns.into_iter().find(|column| {
+            Some(column.name.as_str()) == selected.as_deref()
+                && matches!(column.data_type, CollectionColumnType::Categorical | CollectionColumnType::Boolean)
+                && (2..=12).contains(&column.categories.len())
+        })
+    }
+
+    /// Reload the split histograms after the measure, color or gates change, or drop them while
+    /// splitting is off or the color cannot be split by.
+    fn refresh_analysis_split_histograms(self) {
+        if self.analysis_split_histograms.get_untracked()
+            && untrack(|| self.analysis_split_color_column()).is_some()
+        {
+            self.load_analysis_grouped_histogram();
+        } else {
+            self.analysis_grouped_histogram.set(None);
+        }
     }
 
     fn load_analysis_grouped_histogram(self) {
@@ -4770,6 +4819,7 @@ impl Session {
                         x,
                         y,
                         color,
+                        lut: MeasurementLut::default(),
                         gate: load_gate(gate),
                         response: None,
                         loading: true,
@@ -6286,23 +6336,30 @@ impl Session {
             spawn_local(async move {
                 match get_json::<ReviewSummary>(&url).await {
                     Ok(review) => {
-                        let mut changed = false;
+                        let changed = self
+                            .object_layers
+                            .get_untracked()
+                            .iter()
+                            .find(|layer| layer.summary.name == name)
+                            .is_some_and(|layer| {
+                                layer
+                                    .review
+                                    .as_ref()
+                                    .is_none_or(|old| old.revision != review.revision)
+                            });
+                        if !changed {
+                            return;
+                        }
                         self.object_layers.update(|layers| {
                             if let Some(layer) =
                                 layers.iter_mut().find(|layer| layer.summary.name == name)
                             {
-                                changed = layer
-                                    .review
-                                    .as_ref()
-                                    .is_some_and(|old| old.revision != review.revision);
                                 layer.review = Some(review);
                             }
                         });
-                        if changed {
-                            self.reload_object_layer(name.clone());
-                            self.tile_generation
-                                .update(|value| *value = value.wrapping_add(1));
-                        }
+                        self.reload_object_layer(name.clone());
+                        self.tile_generation
+                            .update(|value| *value = value.wrapping_add(1));
                     }
                     Err(message) => self.fail(format!("object review: {message}")),
                 }
@@ -6755,6 +6812,7 @@ impl Session {
             x,
             y,
             color: None,
+            lut: MeasurementLut::default(),
             gate: GateDefinition::default(),
             response: None,
             loading: true,
@@ -7016,6 +7074,14 @@ impl Session {
             }
         });
         self.request_gate_plot();
+    }
+
+    fn set_gate_lut(self, lut: MeasurementLut) {
+        self.gate_editor.update(|editor| {
+            if let Some(editor) = editor {
+                editor.lut = lut;
+            }
+        });
     }
 
     fn set_range_gate(self, endpoint: usize, value: f64, additive: bool) {
@@ -10681,8 +10747,12 @@ fn AnalysisPage() -> impl IntoView {
                                     <AnalysisProjectionControls/>
                                     <AnalysisControls/>
                                     <div class="analysis-plot-area">
-                                        <Show when=move || !session.analysis_embedding_loading.get() fallback=|| view! { <div class="analysis-loading"><span class="busy">"●"</span>" Loading embedding…"</div> }>
-                                            <EmbeddingCanvas/>
+                                        <Show when=move || session.analysis_scree_open.get() fallback=move || view! {
+                                            <Show when=move || !session.analysis_embedding_loading.get() fallback=|| view! { <div class="analysis-loading"><span class="busy">"●"</span>" Loading embedding…"</div> }>
+                                                <EmbeddingCanvas/>
+                                            </Show>
+                                        }>
+                                            <AnalysisScreePlot/>
                                         </Show>
                                     </div>
                                 </Show>
@@ -10719,52 +10789,158 @@ fn AnalysisProjectionControls() -> impl IntoView {
             view! {
                 <div class="analysis-projection-controls">
                     <div class="analysis-view-buttons">
-                        <button class:active=move || !session.analysis_embedding_3d.get() on:click=move |_| session.set_analysis_projection(false, None, None)>"2D"</button>
-                        <button disabled=!can_3d class:active=move || session.analysis_embedding_3d.get() on:click=move |_| session.set_analysis_projection(true, None, None)>"3D"</button>
+                        <button class:active=move || !session.analysis_embedding_3d.get() && !session.analysis_scree_open.get() on:click=move |_| { session.analysis_scree_open.set(false); session.set_analysis_projection(false, None, None); }>"2D"</button>
+                        <button disabled=!can_3d class:active=move || session.analysis_embedding_3d.get() && !session.analysis_scree_open.get() on:click=move |_| { session.analysis_scree_open.set(false); session.set_analysis_projection(true, None, None); }>"3D"</button>
+                        <Show when=move || has_diagnostics>
+                            <button class:active=move || session.analysis_scree_open.get() on:click=move |_|session.analysis_scree_open.set(true)>"Scree"</button>
+                        </Show>
                     </div>
                     <For each=move || {
-                        let count=if session.analysis_embedding_3d.get(){3}else{2};
+                        let count=if session.analysis_scree_open.get(){0}else if session.analysis_embedding_3d.get(){3}else{2};
                         (0..count).collect::<Vec<_>>()
                     } key=|index|*index children={let columns=columns.clone(); move |index| {
-                        let axis_name=match index {0=>"X",1=>"Y",_=>"Z"};
+                        let axis_name=match index {0=>"X:",1=>"Y:",_=>"Z:"};
                         let options=columns.clone();
                         view! { <label>{axis_name}<select on:change=move |ev|session.set_analysis_projection(session.analysis_embedding_3d.get_untracked(),Some(index),Some(event_target_value(&ev)))>
                             {options.into_iter().map(|column|{let selected_column=column.clone();let label=column.clone();view!{<option value=column prop:selected=move||session.analysis_embedding_axes.get().get(index)==Some(&selected_column)>{label}</option>}}).collect_view()}
                         </select></label> }
                     }}/>
-                    <Show when=move || session.analysis_embedding_3d.get()>
+                    <Show when=move || session.analysis_embedding_3d.get() && !session.analysis_scree_open.get()>
                         <button class="plain-button" on:click=move |_|session.analysis_embedding_camera.set([0.65,-0.45,1.0])>"Reset view"</button>
                     </Show>
-                    <Show when=move || has_diagnostics>
-                        <button class="plain-button" class:active=move || session.analysis_scree_open.get() on:click=move |_|session.analysis_scree_open.update(|open|*open=!*open)>"Scree"</button>
-                    </Show>
                 </div>
-                {diagnostics.map(|diagnostics| view! {
-                    <Show when=move || session.analysis_scree_open.get()>
-                        <div class="analysis-scree">
-                            <header><strong>{if diagnostics.preprocessing_only { "PCA preprocessing variance" } else { "Explained variance" }}</strong></header>
-                            <svg viewBox="0 0 320 100" preserveAspectRatio="none">
-                                {diagnostics.explained_variance_ratio.iter().enumerate().map(|(index,value)|{
-                                    let width=300.0/diagnostics.explained_variance_ratio.len().max(1) as f64;
-                                    let height=(value*100.0).clamp(0.0,100.0);
-                                    view!{<rect x=10.0+index as f64*width y=90.0-height width=(width-1.0).max(1.0) height=height><title>{format!("Component {} · {:.2}%",index+1,value*100.0)}</title></rect>}
-                                }).collect_view()}
-                                <polyline points={
-                                    let mut cumulative=0.0;
-                                    let count=diagnostics.explained_variance_ratio.len().max(1) as f64;
-                                    diagnostics.explained_variance_ratio.iter().enumerate().map(|(index,value)|{
-                                        cumulative=(cumulative+value).min(1.0);
-                                        format!("{:.2},{:.2}",10.0+(index as f64+0.5)*300.0/count,90.0-cumulative*80.0)
-                                    }).collect::<Vec<_>>().join(" ")
-                                }/>
-                            </svg>
-                            <div class="analysis-scree-labels"><span>"PC1"</span><span>{format!("{} components",diagnostics.explained_variance_ratio.len())}</span></div>
-                        </div>
-                    </Show>
-                })}
             }
         })}
         </div>
+    }
+}
+
+/// One histogram per color category, shown in place of the total histogram while splitting.
+#[component]
+fn AnalysisGroupedHistograms() -> impl IntoView {
+    let session = expect_context::<Session>();
+    move || session.analysis_grouped_histogram.get().map(|histogram| {
+        let maximum_count = histogram.groups.iter().flat_map(|group| group.counts.iter()).copied().max().unwrap_or(1).max(1) as f64;
+        view! {
+            <div class="analysis-grouped-histograms">
+                {histogram.groups.into_iter().map(|group| {
+                    let width = 240.0 / group.counts.len().max(1) as f64;
+                    let bars = group.counts.iter().enumerate().map(|(index, count)| {
+                        let height = *count as f64 / maximum_count * 38.0;
+                        view! { <rect x=index as f64 * width y=40.0-height width=width.max(0.5) height=height/> }
+                    }).collect_view();
+                    let color = group.color_srgb;
+                    view! {
+                        <div class="analysis-grouped-histogram">
+                            <header><i style=format!("background:rgb({},{},{})", color[0], color[1], color[2])></i><strong>{group.display_name}</strong><small>{group.matching_count}</small></header>
+                            <svg viewBox="0 0 240 42" preserveAspectRatio="none" style=format!("color:rgb({},{},{})", color[0], color[1], color[2])>{bars}</svg>
+                        </div>
+                    }
+                }).collect_view()}
+            </div>
+        }
+    })
+}
+
+#[component]
+fn AnalysisScreePlot() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let show_cumulative = RwSignal::new(false);
+    move || {
+        let diagnostics = session
+            .selected_collection
+            .get()
+            .and_then(|collection| collection.embeddings.first().cloned())
+            .and_then(|embedding| {
+                embedding.diagnostics.or_else(|| {
+                    let values = embedding
+                        .parameters?
+                        .get("explainedVarianceRatio")?
+                        .as_array()?
+                        .iter()
+                        .filter_map(serde_json::Value::as_f64)
+                        .collect::<Vec<_>>();
+                    (!values.is_empty()).then_some(
+                        newvolim_protocol::CollectionEmbeddingDiagnostics {
+                            explained_variance_ratio: values,
+                            preprocessing_only: false,
+                        },
+                    )
+                })
+            });
+        let Some(diagnostics) = diagnostics else {
+            return view! { <div class="analysis-loading">"No explained-variance data are available for this embedding."</div> }.into_any();
+        };
+        let values = diagnostics.explained_variance_ratio;
+        let count = values.len().max(1);
+        let chart_left = 58.0;
+        let chart_right = 682.0;
+        let chart_top = 24.0;
+        let chart_bottom = 356.0;
+        let chart_width = chart_right - chart_left;
+        let chart_height = chart_bottom - chart_top;
+        let bar_width = chart_width / count as f64;
+        let cumulative_shown = show_cumulative.get();
+        // Without the cumulative line the axis only needs to reach the largest component, rounded
+        // up to a 5% step so the ticks stay readable.
+        let y_max = if cumulative_shown {
+            1.0
+        } else {
+            let largest = values.iter().copied().fold(0.0_f64, f64::max).clamp(0.0, 1.0);
+            ((largest * 20.0).ceil() / 20.0).max(0.05)
+        };
+        let bars = values.iter().enumerate().map(|(index, value)| {
+            let height = value.clamp(0.0, 1.0) / y_max * chart_height;
+            view! {
+                <rect class="scree-bar" x=chart_left + index as f64 * bar_width + 0.5 y=chart_bottom-height width=(bar_width-1.0).max(1.0) height=height>
+                    <title>{format!("Component {} · {:.3}%", index + 1, value * 100.0)}</title>
+                </rect>
+            }
+        }).collect_view();
+        let mut cumulative = 0.0;
+        let cumulative_points = values
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                cumulative = (cumulative + value).clamp(0.0, 1.0);
+                format!(
+                    "{:.2},{:.2}",
+                    chart_left + (index as f64 + 0.5) * bar_width,
+                    chart_bottom - cumulative * chart_height
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let y_ticks = (0..=4).map(|index| {
+            let fraction = index as f64 / 4.0;
+            let y = chart_bottom - fraction * chart_height;
+            let percent = fraction * y_max * 100.0;
+            let label = if percent.fract().abs() < 1e-6 { format!("{percent:.0}%") } else { format!("{percent:.2}%") };
+            view! {
+                <g class="scree-axis-tick"><line x1=chart_left x2=chart_right y1=y y2=y/><text x=chart_left-8.0 y=y+4.0 text-anchor="end">{label}</text></g>
+            }
+        }).collect_view();
+        let label_step = ((count as f64) / 10.0).ceil().max(1.0) as usize;
+        let x_ticks = (0..count).filter(|index| index % label_step == 0 || index + 1 == count).map(|index| {
+            let x = chart_left + (index as f64 + 0.5) * bar_width;
+            view! { <g class="scree-axis-tick"><line x1=x x2=x y1=chart_bottom y2=chart_bottom+5.0/><text x=x y=chart_bottom+20.0 text-anchor="middle">{index+1}</text></g> }
+        }).collect_view();
+        view! {
+            <div class="analysis-scree analysis-scree-main">
+                <header><strong>{if diagnostics.preprocessing_only { "PCA preprocessing variance" } else { "Explained variance" }}</strong><span><i class="scree-bar-key"></i>"Per component"
+                    <label class="scree-cumulative-toggle"><input type="checkbox" prop:checked=cumulative_shown on:change=move |ev| show_cumulative.set(event_target_checked(&ev))/><i class="scree-line-key"></i>"Cumulative"</label></span></header>
+                <svg viewBox="0 0 720 400" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Scree plot of explained variance by component">
+                    {y_ticks}
+                    <line class="scree-axis" x1=chart_left x2=chart_left y1=chart_top y2=chart_bottom/>
+                    <line class="scree-axis" x1=chart_left x2=chart_right y1=chart_bottom y2=chart_bottom/>
+                    {bars}
+                    {cumulative_shown.then(|| view! { <polyline class="scree-cumulative" points=cumulative_points/> })}
+                    {x_ticks}
+                    <text class="scree-axis-title" x=(chart_left+chart_right)/2.0 y="394" text-anchor="middle">"Principal component"</text>
+                    <text class="scree-axis-title" transform="translate(15 190) rotate(-90)" text-anchor="middle">"Explained variance"</text>
+                </svg>
+            </div>
+        }.into_any()
     }
 }
 
@@ -10800,7 +10976,7 @@ fn AnalysisControls() -> impl IntoView {
                         && matches!(column.data_type, CollectionColumnType::Categorical | CollectionColumnType::Boolean | CollectionColumnType::Float | CollectionColumnType::SignedInteger | CollectionColumnType::UnsignedInteger)
                 }).cloned().collect::<Vec<_>>();
                 view! {
-                    <label>"Measure"
+                    <label>"Measure:"
                         <select on:change=move |event| { session.load_analysis_histogram(event_target_value(&event)); session.save_analysis_workspace(); }>
                             {range_columns.into_iter().map(|column| {
                                 let selected = session.analysis_histogram_column.get_untracked().as_deref() == Some(&column.name);
@@ -10808,11 +10984,11 @@ fn AnalysisControls() -> impl IntoView {
                             }).collect_view()}
                         </select>
                     </label>
-                    <label>"Color"
+                    <label>"Color:"
                         <select on:change=move |event| {
                             let value = event_target_value(&event);
                             session.analysis_color_column.set((!value.is_empty()).then_some(value));
-                            session.analysis_grouped_histogram.set(None);
+                            session.refresh_analysis_split_histograms();
                             session.refresh_analysis_query();
                             session.save_analysis_workspace();
                         }>
@@ -10836,21 +11012,22 @@ fn AnalysisControls() -> impl IntoView {
                 }
             })}
             {move || {
-                let selected = session.analysis_color_column.get();
-                let available = session.selected_collection.get().and_then(|collection| {
-                    collection.columns.into_iter().find(|column| {
-                        Some(column.name.as_str()) == selected.as_deref()
-                            && matches!(column.data_type, CollectionColumnType::Categorical | CollectionColumnType::Boolean)
-                            && (2..=12).contains(&column.categories.len())
-                    })
-                });
-                available.map(|column| view! {
-                    <button class="analysis-group-histogram-button" title=format!("Generate one histogram per {} category", column.display_name.unwrap_or(column.name))
-                        disabled=move || session.analysis_grouped_histogram_loading.get()
-                        on:click=move |_| session.load_analysis_grouped_histogram()>
-                        {move || if session.analysis_grouped_histogram_loading.get() { "Generating…" } else { "Histograms by color" }}
-                    </button>
-                })
+                let column = session.analysis_split_color_column();
+                let available = column.is_some();
+                let title = match column {
+                    Some(column) => format!("Show one histogram per {} category; stays on when the measure or color changes", column.display_name.unwrap_or(column.name)),
+                    None => "Choose a color with 2 to 12 categories to split by".to_owned(),
+                };
+                view! {
+                    <label class="analysis-split-toggle" class:disabled=!available title=title>
+                        <input type="checkbox" disabled=!available prop:checked=move || session.analysis_split_histograms.get()
+                            on:change=move |ev| {
+                                session.analysis_split_histograms.set(event_target_checked(&ev));
+                                session.refresh_analysis_split_histograms();
+                            }/>
+                        {move || if session.analysis_grouped_histogram_loading.get() { "Splitting…" } else { "Split histograms by color" }}
+                    </label>
+                }
             }}
             {move || session.analysis_histogram.get().map(|histogram| {
                 let maximum_count = histogram.counts.iter().copied().max().unwrap_or(1).max(1) as f64;
@@ -10863,7 +11040,12 @@ fn AnalysisControls() -> impl IntoView {
                 let apply_column = column.clone();
                 view! {
                     <div class="analysis-histogram">
-                        <svg viewBox="0 0 240 58" preserveAspectRatio="none">{bars}</svg>
+                        // While splitting, the per-category histograms take the place of the total one.
+                        {move || if session.analysis_split_histograms.get() && session.analysis_split_color_column().is_some() {
+                            view! { <AnalysisGroupedHistograms/> }.into_any()
+                        } else {
+                            view! { <svg viewBox="0 0 240 58" preserveAspectRatio="none">{bars.clone()}</svg> }.into_any()
+                        }}
                         <div class="analysis-range">
                             <input type="number" step="any" prop:value=move || minimum.get() on:input=move |event| minimum.set(event_target_value(&event))/>
                             <span>"to"</span>
@@ -10876,27 +11058,6 @@ fn AnalysisControls() -> impl IntoView {
                             <button class="plain-button" on:click=move |_| session.set_analysis_range(column.clone(), None)>"Clear"</button>
                         </div>
                         <small>{format!("{} matching · {} missing · {} total", histogram.matching_count, histogram.missing_count, histogram.total_count)}</small>
-                    </div>
-                }
-            })}
-            {move || session.analysis_grouped_histogram.get().map(|histogram| {
-                let maximum_count = histogram.groups.iter().flat_map(|group| group.counts.iter()).copied().max().unwrap_or(1).max(1) as f64;
-                view! {
-                    <div class="analysis-grouped-histograms">
-                        {histogram.groups.into_iter().map(|group| {
-                            let width = 240.0 / group.counts.len().max(1) as f64;
-                            let bars = group.counts.iter().enumerate().map(|(index, count)| {
-                                let height = *count as f64 / maximum_count * 38.0;
-                                view! { <rect x=index as f64 * width y=40.0-height width=width.max(0.5) height=height/> }
-                            }).collect_view();
-                            let color = group.color_srgb;
-                            view! {
-                                <div class="analysis-grouped-histogram">
-                                    <header><i style=format!("background:rgb({},{},{})", color[0], color[1], color[2])></i><strong>{group.display_name}</strong><small>{group.matching_count}</small></header>
-                                    <svg viewBox="0 0 240 42" preserveAspectRatio="none" style=format!("color:rgb({},{},{})", color[0], color[1], color[2])>{bars}</svg>
-                                </div>
-                            }
-                        }).collect_view()}
                     </div>
                 }
             })}
@@ -11071,6 +11232,82 @@ fn embedding_projector(
     }
 }
 
+fn draw_embedding_3d_axes(
+    context: &web_sys::CanvasRenderingContext2d,
+    sample: &EmbeddingSample,
+    transform: Embedding3dTransform,
+) {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for point in &sample.points {
+        let Some(values) = point.coordinates.first_chunk::<3>() else {
+            continue;
+        };
+        for axis in 0..3 {
+            if values[axis].is_finite() {
+                min[axis] = min[axis].min(values[axis]);
+                max[axis] = max[axis].max(values[axis]);
+            }
+        }
+    }
+    if min.iter().any(|value| !value.is_finite()) {
+        return;
+    }
+    let Some(origin) = transform.point(&min) else {
+        return;
+    };
+    let colors = ["#ef6a6a", "#72d38b", "#62a9ff"];
+    context.set_font("11px system-ui, sans-serif");
+    context.set_text_baseline("middle");
+    for axis in 0..3 {
+        let mut endpoint_values = min;
+        endpoint_values[axis] = max[axis];
+        let Some(endpoint) = transform.point(&endpoint_values) else {
+            continue;
+        };
+        context.begin_path();
+        context.move_to(origin[0], origin[1]);
+        context.line_to(endpoint[0], endpoint[1]);
+        context.set_stroke_style_str(colors[axis]);
+        context.set_line_width(1.4);
+        context.stroke();
+        let dx = endpoint[0] - origin[0];
+        let dy = endpoint[1] - origin[1];
+        let length = dx.hypot(dy).max(1.0);
+        let normal = [-dy / length, dx / length];
+        for tick in 0..=4 {
+            let fraction = tick as f64 / 4.0;
+            let at = [origin[0] + dx * fraction, origin[1] + dy * fraction];
+            context.begin_path();
+            context.move_to(at[0] - normal[0] * 3.0, at[1] - normal[1] * 3.0);
+            context.line_to(at[0] + normal[0] * 3.0, at[1] + normal[1] * 3.0);
+            context.stroke();
+            if tick == 0 || tick == 2 || tick == 4 {
+                let value = f64::from(min[axis]) + fraction * f64::from(max[axis] - min[axis]);
+                context.set_fill_style_str("#c4cad8");
+                let _ = context.fill_text(
+                    &format_gate_axis_value(value, f64::from(max[axis] - min[axis])),
+                    at[0] + normal[0] * 10.0,
+                    at[1] + normal[1] * 10.0,
+                );
+            }
+        }
+        context.set_fill_style_str(colors[axis]);
+        context.set_font("bold 12px system-ui, sans-serif");
+        let label = sample
+            .coordinate_columns
+            .get(axis)
+            .map(String::as_str)
+            .unwrap_or(["X", "Y", "Z"][axis]);
+        let _ = context.fill_text(
+            label,
+            endpoint[0] + normal[0] * 14.0,
+            endpoint[1] + normal[1] * 14.0,
+        );
+        context.set_font("11px system-ui, sans-serif");
+    }
+}
+
 fn nearest_embedding_point(
     sample: &EmbeddingSample,
     transform: EmbeddingProjector,
@@ -11148,7 +11385,16 @@ fn EmbeddingCanvas() -> impl IntoView {
             ),
             _ => None,
         };
-        for point in &sample.points {
+        // A stable permutation prevents a source that happens to occur later in storage order
+        // from systematically painting over every other source. A power-of-two affine
+        // permutation is O(n), allocation-free, and remains unchanged while the camera moves.
+        let permutation_size = sample.points.len().max(1).next_power_of_two();
+        let permutation_mask = permutation_size - 1;
+        for slot in 0..permutation_size {
+            let index = slot.wrapping_mul(1_664_525).wrapping_add(1_013_904_223) & permutation_mask;
+            let Some(point) = sample.points.get(index) else {
+                continue;
+            };
             let Some(at) = transform.point(&point.coordinates) else {
                 continue;
             };
@@ -11173,6 +11419,9 @@ fn EmbeddingCanvas() -> impl IntoView {
                 context.set_fill_style_str("rgba(95, 190, 255, 0.68)");
             }
             context.fill_rect(at[0] - 1.5, at[1] - 1.5, 3.0, 3.0);
+        }
+        if let EmbeddingProjector::ThreeD(transform_3d) = transform {
+            draw_embedding_3d_axes(&context, &sample, transform_3d);
         }
         for (index, selected) in selected_points.iter().enumerate() {
             if let Some(at) = transform.point(&selected.coordinates) {
@@ -14474,18 +14723,80 @@ fn profile_polyline(
 }
 
 fn measurement_color(value: f64) -> [u8; 3] {
-    let t = value.clamp(0.0, 1.0);
-    let stops = [
-        [68.0, 1.0, 84.0],
-        [59.0, 82.0, 139.0],
-        [33.0, 145.0, 140.0],
-        [94.0, 201.0, 98.0],
-        [253.0, 231.0, 37.0],
-    ];
-    let scaled = t * 4.0;
-    let i = (scaled.floor() as usize).min(3);
-    let f = scaled - i as f64;
-    [0, 1, 2].map(|axis| (stops[i][axis] * (1.0 - f) + stops[i + 1][axis] * f).round() as u8)
+    measurement_lut_color(MeasurementLut::Viridis, value)
+}
+
+fn measurement_lut_stops(lut: MeasurementLut) -> &'static [[u8; 3]] {
+    match lut {
+        MeasurementLut::Viridis => &[
+            [68, 1, 84],
+            [59, 82, 139],
+            [33, 145, 140],
+            [94, 201, 98],
+            [253, 231, 37],
+        ],
+        MeasurementLut::Cividis => &[
+            [0, 34, 78],
+            [78, 87, 108],
+            [126, 124, 117],
+            [180, 165, 100],
+            [255, 233, 69],
+        ],
+        MeasurementLut::Magma => &[
+            [0, 0, 4],
+            [81, 18, 124],
+            [183, 55, 121],
+            [252, 137, 97],
+            [252, 253, 191],
+        ],
+        MeasurementLut::BlueOrange => &[
+            [0, 114, 178],
+            [86, 180, 233],
+            [238, 238, 238],
+            [230, 159, 0],
+            [213, 94, 0],
+        ],
+        MeasurementLut::Grayscale => &[[0, 0, 0], [255, 255, 255]],
+    }
+}
+
+fn measurement_lut_color(lut: MeasurementLut, value: f64) -> [u8; 3] {
+    let stops = measurement_lut_stops(lut);
+    let scaled = value.clamp(0.0, 1.0) * (stops.len() - 1) as f64;
+    let index = (scaled.floor() as usize).min(stops.len() - 2);
+    let fraction = scaled - index as f64;
+    std::array::from_fn(|axis| {
+        (f64::from(stops[index][axis]) * (1.0 - fraction)
+            + f64::from(stops[index + 1][axis]) * fraction)
+            .round() as u8
+    })
+}
+
+fn measurement_lut_gradient(lut: MeasurementLut) -> String {
+    let stops = measurement_lut_stops(lut);
+    let colors = stops
+        .iter()
+        .enumerate()
+        .map(|(index, [r, g, b])| {
+            let position = index as f64 * 100.0 / (stops.len() - 1) as f64;
+            format!("rgb({r},{g},{b}) {position:.1}%")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("linear-gradient(90deg,{colors})")
+}
+
+fn format_gate_axis_value(value: f64, span: f64) -> String {
+    let magnitude = value.abs().max(span.abs());
+    if magnitude != 0.0 && !(1.0e-3..1.0e5).contains(&magnitude) {
+        format!("{value:.2e}")
+    } else if span.abs() < 0.01 {
+        format!("{value:.4}")
+    } else if span.abs() < 10.0 {
+        format!("{value:.2}")
+    } else {
+        format!("{value:.0}")
+    }
 }
 
 fn profile_length_label(response: &LineProfileResponse) -> String {
@@ -17944,6 +18255,7 @@ fn GateScatterCanvas(
     x_range: [f64; 2],
     y_range: [f64; 2],
     object_name: String,
+    lut: MeasurementLut,
 ) -> impl IntoView {
     let session = expect_context::<Session>();
     let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
@@ -18019,7 +18331,7 @@ fn GateScatterCanvas(
             let color = response
                 .color_range
                 .zip(point.color_value)
-                .map(|([lo, hi], value)| measurement_color((value - lo) / (hi - lo)));
+                .map(|([lo, hi], value)| measurement_lut_color(lut, (value - lo) / (hi - lo)));
             let paint = color
                 .map(|[r, g, b]| format!("rgb({r},{g},{b})"))
                 .unwrap_or_else(|| {
@@ -18125,6 +18437,16 @@ fn GatePanel() -> impl IntoView {
                         view! { <rect x=x y=290.0-height width=width.max(1.0) height=height class="gate-histogram-bar"/> }
                     }).collect_view()).unwrap_or_default();
                     let range_x = |value: f64| 10.0 + (value - x_range[0]) / (x_range[1] - x_range[0]) * 580.0;
+                    let axis_span = x_range[1] - x_range[0];
+                    let axis_ticks = (0..=4).map(|index| {
+                        let fraction = index as f64 / 4.0;
+                        let value = x_range[0] + fraction * axis_span;
+                        view! {
+                            <span class="gate-axis-tick" style=format!("left:{}%", fraction * 100.0)>
+                                {format_gate_axis_value(value, axis_span)}
+                            </span>
+                        }
+                    }).collect_view();
                     view! { <div class="gate-plot"><svg class="gate-histogram" viewBox="0 0 600 300" preserveAspectRatio="none"
                         on:pointerdown=move|ev|{if let Some([value,_])=gate_pointer_value(&ev,x_range,[0.0,1.0]){gate_additive.set_value(ev.shift_key());let end=if(value-current_range[0]).abs()<=(value-current_range[1]).abs(){0}else{1};range_drag.set_value(Some(end));session.set_range_gate(end,value,gate_additive.get_value());if let Some(target)=ev.current_target().and_then(|value|value.dyn_into::<web_sys::Element>().ok()){let _=target.set_pointer_capture(ev.pointer_id());}}}
                         on:pointermove=move|ev|{if let(Some(end),Some([value,_]))=(range_drag.get_value(),gate_pointer_value(&ev,x_range,[0.0,1.0])){session.set_range_gate(end,value,gate_additive.get_value())}}
@@ -18135,6 +18457,9 @@ fn GatePanel() -> impl IntoView {
                         <line x1=range_x(current_range[0]) x2=range_x(current_range[0]) y1="0" y2="300" class="gate-range-handle"/>
                         <line x1=range_x(current_range[1]) x2=range_x(current_range[1]) y1="0" y2="300" class="gate-range-handle"/>
                         </svg>
+                        <div class="gate-axis" aria-label=format!("{} axis from {} to {}", editor.x, x_range[0], x_range[1])>
+                            {axis_ticks}
+                        </div>
                         <div class="gate-range-inputs"><input type="number" step="any" prop:value=current_range[0].to_string() on:change=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.set_range_gate(0,value,true)}/><span>"to"</span><input type="number" step="any" prop:value=current_range[1].to_string() on:change=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.set_range_gate(1,value,true)}/></div>
                     </div> }.into_any()
                 } else {
@@ -18163,7 +18488,7 @@ fn GatePanel() -> impl IntoView {
                             on:pointermove=move|ev|if let(Some(index),Some(point))=(vertex_drag.get_value(),gate_pointer_value(&ev,x_range,y_range)){let mut vertices=session.gate_editor.get_untracked().map(|editor|current_polygon_vertices(&editor)).unwrap_or_default();if let Some(vertex)=vertices.get_mut(index){*vertex=point;session.set_polygon_gate(vertices,true)}}else if let(Some(start),Some(point))=(drag_start.get_value(),gate_pointer_value(&ev,x_range,y_range)){if start!=point{drag_moved.set_value(true)}}
                             on:pointerup=move|ev|if vertex_drag.get_value().is_some(){vertex_drag.set_value(None)}else if tool.get_untracked()=="rectangle"{if let(Some(start),Some(end))=(drag_start.get_value(),gate_pointer_value(&ev,x_range,y_range)){if drag_moved.get_value(){session.set_polygon_gate(vec![[start[0],start[1]],[end[0],start[1]],[end[0],end[1]],[start[0],end[1]]],gate_additive.get_value())}}drag_start.set_value(None)}
                             on:pointercancel=move|_|{vertex_drag.set_value(None);drag_start.set_value(None)}>
-                        <GateScatterCanvas response=canvas_response x_range=x_range y_range=y_range object_name=editor.object_name.clone()/>
+                        <GateScatterCanvas response=canvas_response x_range=x_range y_range=y_range object_name=editor.object_name.clone() lut=editor.lut/>
                         <svg class="gate-scatter-overlay" viewBox="0 0 600 300" preserveAspectRatio="none">
                             {gate_path.map(|points|view!{<polygon points=points class="gate-boundary"/>})}
                             {move||{let points=polygon_draft.get().iter().map(|point|format!("{},{}",10.0+(point[0]-x_range[0])/(x_range[1]-x_range[0])*580.0,290.0-(point[1]-y_range[0])/(y_range[1]-y_range[0])*280.0)).collect::<Vec<_>>().join(" ");view!{<polyline points=points class="gate-boundary draft"/>}}}
@@ -18173,7 +18498,7 @@ fn GatePanel() -> impl IntoView {
                         {response.as_ref().and_then(|response| response.color_range).map(|[lo, hi]| view! {
                             <div class="gate-color-scale" title="Point color range for the selected measurement">
                                 <span>{format!("{lo:.3}")}</span>
-                                <i></i>
+                                <i style:background=measurement_lut_gradient(editor.lut)></i>
                                 <span>{format!("{hi:.3}")}</span>
                             </div>
                         })}
@@ -18181,7 +18506,7 @@ fn GatePanel() -> impl IntoView {
                 };
                 view! { <div class="gate-editor">
                     <header><div><h3>{format!("Gate · {}",editor.object_name)}</h3>{response.as_ref().map(|response|view!{<span>{format!("{} of {} gated · {} missing · Show {display_mode}",response.matching,response.total,response.missing)}</span>})}</div><button title="Close gate editor" on:click=move|_|session.close_gate_editor()>"×"</button></header>
-                    <div class="gate-controls"><label>"Objects"<select on:change=move|ev|session.open_gate_editor(event_target_value(&ev))>{gateable.iter().map(|name|view!{<option value=name.clone() prop:selected=*name==editor.object_name>{name.clone()}</option>}).collect_view()}</select></label><label>"Plot"<select on:change=move|ev|session.set_gate_kind(if event_target_value(&ev)=="scatter"{GatePlotKind::Scatter}else{GatePlotKind::Histogram})><option value="histogram" prop:selected=editor.kind==GatePlotKind::Histogram>"1D histogram"</option><option value="scatter" prop:selected=editor.kind==GatePlotKind::Scatter>"2D scatter"</option></select></label><label>"X"<select on:change=move|ev|session.set_gate_axis(0,event_target_value(&ev))>{columns.iter().map(|column|view!{<option value=column.clone() prop:selected=*column==editor.x>{column.clone()}</option>}).collect_view()}</select></label><Show when=move||editor.kind==GatePlotKind::Scatter><label>"Y"<select on:change=move|ev|session.set_gate_axis(1,event_target_value(&ev))>{columns.iter().map(|column|view!{<option value=column.clone() prop:selected=editor.y.as_ref()==Some(column)>{column.clone()}</option>}).collect_view()}</select></label><label>"Color"<select on:change=move|ev|session.set_gate_color(event_target_value(&ev))><option value="" prop:selected=editor.color.is_none()>"fixed"</option>{columns.iter().map(|column|view!{<option value=column.clone() prop:selected=editor.color.as_ref()==Some(column)>{column.clone()}</option>}).collect_view()}</select></label></Show></div>
+                    <div class="gate-controls"><label>"Objects"<select on:change=move|ev|session.open_gate_editor(event_target_value(&ev))>{gateable.iter().map(|name|view!{<option value=name.clone() prop:selected=*name==editor.object_name>{name.clone()}</option>}).collect_view()}</select></label><label>"Plot"<select on:change=move|ev|session.set_gate_kind(if event_target_value(&ev)=="scatter"{GatePlotKind::Scatter}else{GatePlotKind::Histogram})><option value="histogram" prop:selected=editor.kind==GatePlotKind::Histogram>"1D histogram"</option><option value="scatter" prop:selected=editor.kind==GatePlotKind::Scatter>"2D scatter"</option></select></label><label>"X"<select on:change=move|ev|session.set_gate_axis(0,event_target_value(&ev))>{columns.iter().map(|column|view!{<option value=column.clone() prop:selected=*column==editor.x>{column.clone()}</option>}).collect_view()}</select></label><Show when=move||editor.kind==GatePlotKind::Scatter><label>"Y"<select on:change=move|ev|session.set_gate_axis(1,event_target_value(&ev))>{columns.iter().map(|column|view!{<option value=column.clone() prop:selected=editor.y.as_ref()==Some(column)>{column.clone()}</option>}).collect_view()}</select></label><label>"Color"<select on:change=move|ev|session.set_gate_color(event_target_value(&ev))><option value="" prop:selected=editor.color.is_none()>"fixed"</option>{columns.iter().map(|column|view!{<option value=column.clone() prop:selected=editor.color.as_ref()==Some(column)>{column.clone()}</option>}).collect_view()}</select></label><label>"LUT"<select disabled=editor.color.is_none() on:change=move|ev|session.set_gate_lut(MeasurementLut::from_id(&event_target_value(&ev)))><option value="viridis" prop:selected=editor.lut==MeasurementLut::Viridis>"Viridis · CVD"</option><option value="cividis" prop:selected=editor.lut==MeasurementLut::Cividis>"Cividis · CVD"</option><option value="magma" prop:selected=editor.lut==MeasurementLut::Magma>"Magma"</option><option value="blue-orange" prop:selected=editor.lut==MeasurementLut::BlueOrange>"Blue–orange · CVD"</option><option value="grayscale" prop:selected=editor.lut==MeasurementLut::Grayscale>"Black–white"</option></select></label></Show></div>
                     <div class="gate-mode-hint">"Drawing replaces the current gate. Hold Shift while starting to add a clause; all clauses must match."</div>
                     <div class="gate-clauses">{clauses}</div>
                     <GateScopeControls object_name=editor.object_name.clone()/>
