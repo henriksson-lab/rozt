@@ -631,6 +631,21 @@ fn import_annotations(
     Ok(annotation_placements(&session))
 }
 
+/// Append a physical annotation document without replacing existing review annotations.
+#[tauri::command]
+fn merge_annotations(
+    path: String,
+    session: tauri::State<'_, Mutex<LocalSession>>,
+) -> Result<Vec<AnnotationPlacement>, String> {
+    let mut session = session
+        .lock()
+        .map_err(|_| "desktop session lock was poisoned".to_owned())?;
+    session
+        .merge_annotations(path)
+        .map_err(|error| error.to_string())?;
+    Ok(annotation_placements(&session))
+}
+
 /// A transport proof that the CSR canvas can request a real native Palace frame. It is kept
 /// separate from `render_open_dataset` so source authorization can never be confused with the
 /// deterministic smoke volume.
@@ -999,6 +1014,7 @@ fn main() {
             delete_annotation,
             export_annotations,
             import_annotations,
+            merge_annotations,
             render_open_dataset,
             render_open_dataset_camera,
             project_open_dataset_annotations,

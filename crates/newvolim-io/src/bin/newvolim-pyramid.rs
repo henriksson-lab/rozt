@@ -1,4 +1,4 @@
-//! Build a bounded local raw-v3 OME-NGFF pyramid.
+//! Build a bounded local raw-v3 OME-NGFF 0.5 pyramid.
 //!
 //! This command intentionally accepts only an authorized local source and the raw `uint16`
 //! subset understood by `newvolim-io`. It is a reproducible pyramid-generation boundary, not a
@@ -7,7 +7,7 @@
 use std::{env, path::PathBuf};
 
 use newvolim_io::{
-    level_transform, read_v3_raw_u16_volume, write_v3_raw_u16_pyramid, DatasetSource,
+    level_transform, read_v3_raw_u16_volume, write_v3_raw_u16_pyramid_with_origin, DatasetSource,
     LocalSourcePolicy, RemoteSourcePolicy, SourceRegistry, MAX_REMOTE_ASSET_BYTES,
 };
 
@@ -19,6 +19,10 @@ struct Arguments {
 
 fn main() -> Result<(), String> {
     let arguments = parse_arguments(env::args().skip(1))?;
+    run(arguments)
+}
+
+fn run(arguments: Arguments) -> Result<(), String> {
     let source = open_local_source(&arguments.input)?;
     let metadata = source
         .read_dataset_metadata()
@@ -76,14 +80,35 @@ fn main() -> Result<(), String> {
         })?;
     let volume = read_v3_raw_u16_volume(&source, "0", MAX_REMOTE_ASSET_BYTES)
         .map_err(|error| format!("could not read level-zero raw uint16 volume: {error}"))?;
-    let levels = write_v3_raw_u16_pyramid(
+    let levels = write_v3_raw_u16_pyramid_with_origin(
         &arguments.output,
         &volume,
         spacing,
+        [origin[0], origin[1], origin[2]],
         chunks,
         arguments.max_size,
     )
     .map_err(|error| format!("could not write pyramid: {error}"))?;
+    // The dense fixture writer has no source axis metadata. Preserve the input units
+    // here so the copied physical spacing and origin keep their original meaning.
+    let root_metadata_path = arguments.output.join("zarr.json");
+    let mut root_metadata: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&root_metadata_path)
+            .map_err(|error| format!("could not read generated metadata: {error}"))?,
+    )
+    .map_err(|error| format!("could not parse generated metadata: {error}"))?;
+    for (axis_index, axis) in multiscale.axes.iter().enumerate() {
+        if let Some(unit) = &axis.unit {
+            root_metadata["attributes"]["ome"]["multiscales"][0]["axes"][axis_index]["unit"] =
+                serde_json::json!(unit);
+        }
+    }
+    std::fs::write(
+        &root_metadata_path,
+        serde_json::to_vec_pretty(&root_metadata)
+            .map_err(|error| format!("could not serialize generated metadata: {error}"))?,
+    )
+    .map_err(|error| format!("could not preserve input axis metadata: {error}"))?;
     println!(
         "wrote {} raw-v3 OME-NGFF levels from {} to {}",
         levels.len(),
@@ -167,5 +192,72 @@ mod tests {
         )
         .is_err());
         assert!(parse_arguments(["--input", "in.zarr"].map(str::to_owned)).is_err());
+    }
+
+    #[test]
+    fn command_preserves_source_origin_and_mean_sample_centres() {
+        let temporary = tempfile::tempdir().unwrap();
+        let input = temporary.path().join("input");
+        let output = temporary.path().join("output");
+        let volume = newvolim_io::RawV3U16Volume {
+            dimensions_zyx: [1, 3, 5],
+            voxels: (0..15).collect(),
+        };
+        write_v3_raw_u16_pyramid_with_origin(
+            &input,
+            &volume,
+            [10.0, 1.0, 0.5],
+            [-13.0, 4.0, -2.5],
+            [1, 2, 2],
+            5,
+        )
+        .unwrap();
+        let input_metadata_path = input.join("zarr.json");
+        let mut input_metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&input_metadata_path).unwrap()).unwrap();
+        for axis in input_metadata["attributes"]["ome"]["multiscales"][0]["axes"]
+            .as_array_mut()
+            .unwrap()
+        {
+            axis["unit"] = serde_json::json!("micrometer");
+        }
+        std::fs::write(
+            &input_metadata_path,
+            serde_json::to_vec(&input_metadata).unwrap(),
+        )
+        .unwrap();
+        run(Arguments {
+            input,
+            output: output.clone(),
+            max_size: 2,
+        })
+        .unwrap();
+        let metadata = newvolim_io::read_dataset_metadata(&output).unwrap();
+        let multiscale = &metadata.multiscales[0];
+        assert!(multiscale
+            .axes
+            .iter()
+            .all(|axis| axis.unit.as_deref() == Some("micrometer")));
+        assert_eq!(
+            level_transform(multiscale, 0)
+                .unwrap()
+                .apply(&[0.0; 3])
+                .unwrap(),
+            vec![-13.0, 4.0, -2.5]
+        );
+        assert_eq!(
+            level_transform(multiscale, 1)
+                .unwrap()
+                .apply(&[0.0; 3])
+                .unwrap(),
+            vec![-13.0, 4.5, -2.25]
+        );
+        assert_eq!(
+            level_transform(multiscale, 2)
+                .unwrap()
+                .apply(&[0.0; 3])
+                .unwrap(),
+            vec![-13.0, 5.5, -1.75]
+        );
     }
 }

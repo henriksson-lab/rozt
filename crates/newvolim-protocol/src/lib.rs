@@ -43,6 +43,83 @@ pub struct InspectDatasetJobPayload {
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConvertOmeZarrJobPayload {
+    pub upload_id: String,
+    pub input_file: String,
+    #[serde(default)]
+    pub series: Vec<usize>,
+    #[serde(default = "default_conversion_chunk")]
+    pub chunk_zyx: [usize; 3],
+    #[serde(default = "default_conversion_target_size")]
+    pub target_min_size: u32,
+    #[serde(default)]
+    pub compression: ConversionCompression,
+    #[serde(default = "default_conversion_compression_level")]
+    pub compression_level: i32,
+    #[serde(default)]
+    pub downsampling: ConversionDownsampling,
+}
+
+fn default_conversion_chunk() -> [usize; 3] {
+    [32, 64, 64]
+}
+fn default_conversion_target_size() -> u32 {
+    256
+}
+fn default_conversion_compression_level() -> i32 {
+    3
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConversionCompression {
+    #[default]
+    Zstd,
+    Blosc,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConversionDownsampling {
+    Nearest,
+    #[default]
+    Average,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UploadCreateRequest {
+    pub files: Vec<UploadFileSpec>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UploadFileSpec {
+    pub name: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UploadFileStatus {
+    pub index: usize,
+    pub name: String,
+    pub size: u64,
+    pub received: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UploadSessionSummary {
+    pub id: String,
+    pub files: Vec<UploadFileStatus>,
+    pub complete: bool,
+    pub chunk_size: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MeasureLabelsJobPayload {
     pub label_name: String,
     pub result_name: String,
@@ -1217,6 +1294,119 @@ pub enum Axis3 {
     Z,
 }
 
+/// An explicitly named coordinate system for a stored landmark.  The first landmark delivery
+/// writes level-zero voxel-centre coordinates; the tagged space prevents a future physical or
+/// workspace coordinate from being mistaken for the same numbers.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LandmarkCoordinateSystem {
+    pub id: String,
+    pub dataset_id: String,
+    pub source_revision: String,
+    pub axes: Vec<Axis3>,
+    pub units: Vec<Option<String>>,
+    pub space: LandmarkCoordinateSpace,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LandmarkCoordinateSpace {
+    LevelZeroVoxelCenter,
+    Physical,
+}
+
+/// Exact landmark coordinates.  Dimensionality is part of the wire contract rather than being
+/// inferred from a missing Z value.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "dimensions", rename_all = "camelCase", deny_unknown_fields)]
+pub enum LandmarkPosition {
+    D2 { coordinates: [f64; 2] },
+    D3 { coordinates: [f64; 3] },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LandmarkData {
+    /// Stable inside its dataset/layer.  Cross-image references also carry both container IDs.
+    pub landmark_id: String,
+    pub coordinate_system: LandmarkCoordinateSystem,
+    pub position: LandmarkPosition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landmark_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+    #[serde(default = "landmark_enabled")]
+    pub enabled: bool,
+}
+
+const fn landmark_enabled() -> bool {
+    true
+}
+
+/// Typed semantic extension on a compatibility annotation geometry.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(
+    tag = "kind",
+    content = "data",
+    rename_all = "camelCase",
+    deny_unknown_fields
+)]
+pub enum AnnotationSemantic {
+    Landmark(LandmarkData),
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AnnotationLayerKind {
+    #[default]
+    Annotation,
+    Landmark,
+}
+
+/// Create either an ordinary annotation layer or a typed landmark layer.  This request lives in
+/// the shared protocol crate so the browser and server cannot independently choose different
+/// serde field spellings for the landmark coordinate system.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AnnotationLayerCreateRequest {
+    pub name: String,
+    #[serde(default)]
+    pub kind: AnnotationLayerKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinate_system: Option<LandmarkCoordinateSystem>,
+}
+
+/// One exact isosurface pick.  Camera, extent and pixel form one immutable request so a reply
+/// cannot be applied to a newer pointer/camera interaction accidentally.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LandmarkSurfacePickRequest {
+    pub request_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub pixel: [u32; 2],
+    pub orientation: [f32; 4],
+    pub zoom: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_xyz: Option<[f32; 3]>,
+    pub layer_id: u64,
+    pub channel: usize,
+    pub isosurface_value: f32,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LandmarkSurfacePickResponse {
+    pub request_id: String,
+    pub physical_xyz: [f64; 3],
+    pub voxel_xyz: [f64; 3],
+    pub layer_id: u64,
+    pub channel: usize,
+    pub isosurface_value: f32,
+}
+
 impl Axis3 {
     pub const fn index(self) -> usize {
         match self {
@@ -2146,6 +2336,87 @@ pub const DEFAULT_3D_OBJECT_BUDGET: usize = 250_000;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn landmark_contract_is_typed_strict_and_camel_case() {
+        let coordinate_system = LandmarkCoordinateSystem {
+            id: "dataset:cells:level-zero-voxel-centres".into(),
+            dataset_id: "cells".into(),
+            source_revision: "rev-7".into(),
+            axes: vec![Axis3::X, Axis3::Y, Axis3::Z],
+            units: vec![None, None, None],
+            space: LandmarkCoordinateSpace::LevelZeroVoxelCenter,
+        };
+        let semantic = AnnotationSemantic::Landmark(LandmarkData {
+            landmark_id: "landmark-23".into(),
+            coordinate_system,
+            position: LandmarkPosition::D3 {
+                coordinates: [1.25, 2.5, 3.75],
+            },
+            landmark_type: Some("bifurcation".into()),
+            description: None,
+            confidence: Some(0.8),
+            enabled: true,
+        });
+        let wire = serde_json::to_value(&semantic).unwrap();
+        assert_eq!(wire["kind"], "landmark");
+        assert_eq!(wire["data"]["landmarkId"], "landmark-23");
+        assert_eq!(wire["data"]["position"]["dimensions"], "d3");
+        assert_eq!(
+            serde_json::from_value::<AnnotationSemantic>(wire).unwrap(),
+            semantic
+        );
+
+        let create = AnnotationLayerCreateRequest {
+            name: "vessels".into(),
+            kind: AnnotationLayerKind::Landmark,
+            coordinate_system: match &semantic {
+                AnnotationSemantic::Landmark(landmark) => Some(landmark.coordinate_system.clone()),
+            },
+        };
+        let create_wire = serde_json::to_value(&create).unwrap();
+        assert!(create_wire.get("coordinateSystem").is_some());
+        assert!(create_wire.get("coordinate_system").is_none());
+        assert_eq!(
+            serde_json::from_value::<AnnotationLayerCreateRequest>(create_wire).unwrap(),
+            create
+        );
+
+        let pick = LandmarkSurfacePickRequest {
+            request_id: "pick-1".into(),
+            width: 640,
+            height: 480,
+            pixel: [123, 234],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            zoom: 2.0,
+            focus_xyz: Some([1.0, 2.0, 3.0]),
+            layer_id: 4,
+            channel: 2,
+            isosurface_value: 127.5,
+        };
+        let pick_wire = serde_json::to_value(&pick).unwrap();
+        assert_eq!(pick_wire["requestId"], "pick-1");
+        assert_eq!(pick_wire["isosurfaceValue"], 127.5);
+        assert_eq!(
+            serde_json::from_value::<LandmarkSurfacePickRequest>(pick_wire).unwrap(),
+            pick
+        );
+        assert!(
+            serde_json::from_value::<LandmarkSurfacePickRequest>(serde_json::json!({
+                "requestId": "pick-1",
+                "width": 640,
+                "height": 480,
+                "pixel": [123, 234],
+                "orientation": [0, 0, 0, 1],
+                "zoom": 2,
+                "layerId": 4,
+                "channel": 2,
+                "isosurfaceValue": 127.5,
+                "unknown": true
+            }))
+            .is_err()
+        );
+    }
 
     #[test]
     fn object_query_has_one_strict_camel_case_wire_contract() {

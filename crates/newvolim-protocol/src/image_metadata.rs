@@ -126,3 +126,74 @@ pub struct ReplaceImageMetadataRequest {
     pub expected_revision: String,
     pub document: ImageMetadataDocument,
 }
+
+/// Cached, browser-safe image metadata carried by a dataset catalog row.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DatasetCatalogMetadata {
+    pub revision: String,
+    pub writable: bool,
+    #[serde(default)]
+    pub properties: BTreeMap<String, ImageMetadataProperty>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImageMetadataKeySummary {
+    pub key: String,
+    pub property_type: String,
+    pub present: usize,
+    #[serde(default)]
+    pub values: Vec<String>,
+    #[serde(default)]
+    pub inconsistent_type: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(tag = "operation", rename_all = "camelCase", deny_unknown_fields)]
+pub enum ImageMetadataPatchOperation {
+    Set {
+        key: String,
+        property: ImageMetadataProperty,
+    },
+    Remove {
+        key: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BulkImageMetadataPatchRequest {
+    pub dataset_ids: Vec<String>,
+    pub operation: ImageMetadataPatchOperation,
+    pub expected_revisions: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ImageMetadataPatchStatus {
+    Updated,
+    Unchanged,
+    Conflict,
+    ReadOnly,
+    Error,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImageMetadataPatchResult {
+    pub dataset_id: String,
+    pub status: ImageMetadataPatchStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<DatasetCatalogMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BulkImageMetadataPatchResponse {
+    pub results: Vec<ImageMetadataPatchResult>,
+}

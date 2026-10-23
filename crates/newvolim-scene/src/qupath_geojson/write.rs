@@ -9,7 +9,9 @@ use crate::qupath::Annotation;
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
 
-use super::{DENSE_REGION, ORTHOGONAL_PLANE, ROZT_SCHEMA, STROKE_WIDTH, T_EXTENT, Z_EXTENT};
+use super::{
+    DENSE_REGION, ORTHOGONAL_PLANE, ROZT_SCHEMA, SEMANTIC, STROKE_WIDTH, T_EXTENT, Z_EXTENT,
+};
 
 /// Serialise as a `FeatureCollection`, nesting children under their parents.
 pub fn write(annotations: &[Annotation]) -> Result<Vec<u8>> {
@@ -130,6 +132,9 @@ fn write_feature(annotation: &Annotation, all: &[Annotation]) -> Result<Value> {
             ORTHOGONAL_PLANE.into(),
             json!(annotation.orthogonal_plane.route_token()),
         );
+    }
+    if let Some(semantic) = &annotation.semantic {
+        properties.insert(SEMANTIC.into(), json!(semantic));
     }
 
     let children: Vec<Value> = all

@@ -2783,6 +2783,9 @@ fn apply_training_image_recipe(
                             .map_err(|error| error.to_string())?,
                             opacity: channel.opacity,
                             inverted: channel.inverted,
+                            volume_mode: newvolim_scene::ChannelVolumeMode::Volume,
+                            isosurface_value: ((channel.window[0] + channel.window[1]) * 0.5)
+                                as f32,
                         },
                     )
                     .map_err(|error| error.to_string())?;
@@ -2890,6 +2893,8 @@ fn select_single_channel(session: &mut LocalSession, selected: usize) -> Result<
                     .map_err(|e| e.to_string())?,
                 opacity: 1.0,
                 inverted: chosen.inverted,
+                volume_mode: newvolim_scene::ChannelVolumeMode::Volume,
+                isosurface_value: ((chosen.window_start + chosen.window_end) * 0.5) as f32,
             },
         )
         .map_err(|error| error.to_string())?;
@@ -2912,6 +2917,8 @@ fn select_single_channel(session: &mut LocalSession, selected: usize) -> Result<
                     .map_err(|e| e.to_string())?,
                     opacity: channel.opacity,
                     inverted: channel.inverted,
+                    volume_mode: newvolim_scene::ChannelVolumeMode::Volume,
+                    isosurface_value: ((channel.window_start + channel.window_end) * 0.5) as f32,
                 },
             )
             .map_err(|error| error.to_string())?;

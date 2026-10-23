@@ -10,6 +10,7 @@ pub enum RibbonTab {
     #[default]
     View,
     Annotate,
+    Landmarks,
     Sam,
     Tracking,
     Proofread,
@@ -20,6 +21,7 @@ impl RibbonTab {
         match self {
             Self::View => "View",
             Self::Annotate => "Annotate",
+            Self::Landmarks => "Landmarks",
             Self::Sam => "SAM",
             Self::Tracking => "Tracking",
             Self::Proofread => "Labels",
@@ -95,6 +97,7 @@ pub fn Ribbon() -> impl IntoView {
                 </span>
                 {tab_button(RibbonTab::View)}
                 {tab_button(RibbonTab::Annotate)}
+                {tab_button(RibbonTab::Landmarks)}
                 {tab_button(RibbonTab::Sam)}
                 <Show when=has_tracking>{tab_button(RibbonTab::Tracking)}</Show>
                 <Show when=has_labels>{tab_button(RibbonTab::Proofread)}</Show>
@@ -107,6 +110,7 @@ pub fn Ribbon() -> impl IntoView {
                     {move || match tab.get() {
                         RibbonTab::View => view! { <ViewTab is_2d=Signal::derive(is_2d)/> }.into_any(),
                         RibbonTab::Annotate => view! { <AnnotateTab/> }.into_any(),
+                        RibbonTab::Landmarks => view! { <LandmarksTab/> }.into_any(),
                         RibbonTab::Sam => view! { <SamTab/> }.into_any(),
                         RibbonTab::Tracking => view! { <TrackingTab/> }.into_any(),
                         RibbonTab::Proofread => view! { <super::proofread::ProofreadTab/> }.into_any(),
@@ -114,6 +118,106 @@ pub fn Ribbon() -> impl IntoView {
                 </div>
             </Show>
         </div>
+    }
+}
+
+#[component]
+fn LandmarksTab() -> impl IntoView {
+    let session = expect_context::<Session>();
+    let has_layer = move || {
+        session.annotation_layers.get().into_iter().any(|layer| {
+            Some(layer.id) == session.annotation_layer.get()
+                && layer.kind == AnnotationLayerKind::Landmark
+        })
+    };
+    view! {
+        <RibbonGroup label="Layer">
+            <select aria-label="Active landmark layer" on:change=move |ev| {
+                session.select_annotation_layer(event_target_value(&ev).parse().ok());
+                session.annotation_tool.set(AnnotationTool::LandmarkSelect);
+            }>
+                <option value="" prop:selected=move || !has_layer()>"Select layer…"</option>
+                {move || session.annotation_layers.get().into_iter()
+                    .filter(|layer| layer.kind == AnnotationLayerKind::Landmark)
+                    .map(|layer| view! {
+                        <option value=layer.id.to_string()
+                            prop:selected=move || session.annotation_layer.get() == Some(layer.id)>{layer.name}</option>
+                    }).collect_view()}
+            </select>
+            <button class="tool-button" disabled=move || session.readonly()
+                title="Create a named landmark layer" on:click=move |_| {
+                    if let Ok(Some(name)) = window().prompt_with_message_and_default(
+                        "Name for the new landmark layer", "landmarks"
+                    ) {
+                        let name = name.trim();
+                        if !name.is_empty() { session.create_landmark_layer(name.to_owned()); }
+                    }
+                }>"New…"</button>
+        </RibbonGroup>
+        <RibbonGroup label="Tools">
+            {[AnnotationTool::LandmarkPlace, AnnotationTool::LandmarkSelect, AnnotationTool::LandmarkRelocate]
+                .into_iter().map(|tool| view! {
+                    <button class="tool-button" title=tool.label() aria-label=tool.label()
+                        disabled=move || !has_layer()
+                            || (tool != AnnotationTool::LandmarkSelect && session.readonly())
+                            || (tool == AnnotationTool::LandmarkRelocate && session.selected_annotation.get().is_none())
+                        class:active=move || session.annotation_tool.get() == tool
+                        on:click=move |_| {
+                            session.annotation_tool.set(tool);
+                            session.annotation_draft.set(Vec::new());
+                        }>{annotation_tool_icon(tool)}</button>
+                }).collect_view()}
+            <button class="tool-button" title="Delete selected landmark"
+                disabled=move || session.readonly() || session.selected_annotation.get().is_none()
+                on:click=move |_| if let Some(id) = session.selected_annotation.get_untracked() {
+                    session.delete_annotation(id);
+                }>"⌫"</button>
+        </RibbonGroup>
+        <RibbonGroup label="New landmark">
+            <label class="ribbon-number">"Name"
+                <input type="text" aria-label="Name for the next landmark"
+                    prop:value=move || session.landmark_next_name.get()
+                    on:input=move |ev| session.landmark_next_name.set(event_target_value(&ev))/>
+            </label>
+            <label class="ribbon-number">"Type"
+                <input type="text" aria-label="Type for new landmarks"
+                    prop:value=move || session.landmark_type.get()
+                    on:input=move |ev| session.landmark_type.set(event_target_value(&ev))/>
+            </label>
+        </RibbonGroup>
+        <RibbonGroup label="3D surface">
+            <select aria-label="Landmark isosurface target" title="The exact channel isosurface used for a click in the 3D view"
+                on:change=move |ev| {
+                    let value = event_target_value(&ev);
+                    session.landmark_surface_target.set(value.split_once(':').and_then(|(layer, channel)| {
+                        Some((layer.parse().ok()?, channel.parse().ok()?))
+                    }));
+                }>
+                <option value="">"Choose isosurface…"</option>
+                {move || {
+                    let layers = session.layers.get();
+                    session.volume_channel_isosurfaces.get().into_iter().filter_map(|((layer_id, channel), value)| {
+                        let layer = layers.iter().find(|layer| layer.layer_id == layer_id)?;
+                        let channel_view = layer.channels.get(channel)?;
+                        let label = channel_view.label.clone().filter(|name| !name.trim().is_empty())
+                            .unwrap_or_else(|| format!("Channel {}", channel + 1));
+                        let option_value = format!("{layer_id}:{channel}");
+                        Some(view! { <option value=option_value
+                            prop:selected=move || session.landmark_surface_target.get() == Some((layer_id, channel))>
+                            {format!("{} · {} · {:.3}", layer.name, label, value)}
+                        </option> })
+                    }).collect_view()
+                }}
+            </select>
+            <Show when=move || session.landmark_pick_inflight.get()>
+                <span class="ribbon-note busy">"Picking…"</span>
+            </Show>
+        </RibbonGroup>
+        <RibbonGroup label="Selection">
+            <span class="ribbon-note">{move || session.selected_annotation.get()
+                .map(|id| format!("Landmark {id}"))
+                .unwrap_or_else(|| "No landmark selected".into())}</span>
+        </RibbonGroup>
     }
 }
 

@@ -9,26 +9,31 @@
 
 pub use newvolim_protocol::{
     decode_sam_preview_binary, encode_sam_mask_patch, AnalysisView, AnnotationClassDefinition,
-    AnnotationClassSchema, AnnotationDataSplit, AnnotationSnapshotCreate,
-    AnnotationSnapshotSelection, AnnotationSnapshotSummary, AuthSession, Axis3, Bookmark,
-    BookmarkCreate, BookmarkSummary, BookmarkUpdate, BoundsColumnNames, BuildCollectionJobPayload,
+    AnnotationClassSchema, AnnotationDataSplit, AnnotationLayerCreateRequest, AnnotationLayerKind,
+    AnnotationSnapshotCreate, AnnotationSnapshotSelection, AnnotationSnapshotSummary, AuthSession,
+    Axis3, Bookmark, BookmarkCreate, BookmarkSummary, BookmarkUpdate, BoundsColumnNames,
+    BuildCollectionJobPayload, BulkImageMetadataPatchRequest, BulkImageMetadataPatchResponse,
     CellposeJobPayload, CollectionColorEncoding, CollectionColumnRole, CollectionColumnScope,
     CollectionColumnType, CollectionEmbeddingComputation, CollectionEmbeddingQuery,
     CollectionHistogram, CollectionHistogramRequest, CollectionId, CollectionJobEmbedding,
     CollectionJobSource, CollectionManifest, CollectionRangePredicate, CollectionSummary,
-    DatasetId, DatasetImageMetadata, EmbeddingId, EmbeddingPoint, EmbeddingSample,
-    ImageMetadataDocument, ImageMetadataProperty, JobDefinitionSummary, JobDetail, JobEventPage,
+    ConversionCompression, ConversionDownsampling, ConvertOmeZarrJobPayload,
+    DatasetCatalogMetadata, DatasetId, DatasetImageMetadata, EmbeddingId, EmbeddingPoint,
+    EmbeddingSample, ImageMetadataDocument, ImageMetadataKeySummary, ImageMetadataPatchOperation,
+    ImageMetadataPatchStatus, ImageMetadataProperty, JobDefinitionSummary, JobDetail, JobEventPage,
     JobLabelPreviewSummary, JobLifecycleState, JobLogSlice, JobNotification,
     JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget, JobPhaseProgress,
     JobRunProgress, JobSubmission, JobSummary, JobTileState, JobViewerLink,
     LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintResponse, LabelPaintTarget,
-    LocatedObject, LocatorCoordinateSpace, LoginRequest, MeasureLabelsJobPayload,
-    ModelAliasRequest, ModelArchiveRequest, ModelTrainingScope, MovieCamera, MovieChannelState,
-    MovieEasing, MovieLabelState, MovieLayerKind, MovieLayerState, MovieOutputFormat,
-    MovieOverlayState, MovieProject, MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate,
-    MovieProjection, MovieRenderJobPayload, MovieRenderQuality, MovieRenderSettings,
-    MovieSceneKeyframe, MovieSelectedLabel3dMode, MovieTrack, ObjectLocator, ObjectOverlayRequest,
-    ObjectRef, ObservationLookupRequest, OrthogonalPlane, PerPlane, PlaneFrame, QuaternionKeyframe,
+    LandmarkCoordinateSpace, LandmarkCoordinateSystem, LandmarkData, LandmarkPosition,
+    LandmarkSurfacePickRequest, LandmarkSurfacePickResponse, LocatedObject, LocatorCoordinateSpace,
+    LoginRequest, MeasureLabelsJobPayload, ModelAliasRequest, ModelArchiveRequest,
+    ModelTrainingScope, MovieCamera, MovieChannelState, MovieEasing, MovieLabelState,
+    MovieLayerKind, MovieLayerState, MovieOutputFormat, MovieOverlayState, MovieProject,
+    MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate, MovieProjection,
+    MovieRenderJobPayload, MovieRenderQuality, MovieRenderSettings, MovieSceneKeyframe,
+    MovieSelectedLabel3dMode, MovieTrack, ObjectLocator, ObjectOverlayRequest, ObjectRef,
+    ObservationLookupRequest, OrthogonalPlane, PerPlane, PlaneFrame, QuaternionKeyframe,
     RegisterMergeJobPayload, ReplaceImageMetadataRequest, ReviewMutation, ReviewOperation,
     SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamBoxPrompt, SamMaskCandidate,
     SamMaskMode, SamMaskPatch, SamMaskPatchHeader, SamMaskSessionCreate, SamMaskSessionRef,
@@ -42,8 +47,9 @@ pub use newvolim_protocol::{
     SegmentationModelRevision, SegmentationPromptCapability, SelectedLabel3dRequest,
     ShareCurrentView, ShareLink, SharedView, SharedViewSummary, StardistJobPayload,
     TrackingEditRequest, TrackingEditResponse, TrainSamDecoderJobPayload, U32Keyframe,
-    Vec3Keyframe, ViewerSnapshot, WorkspaceView, COLLECTION_MANIFEST_VERSION, MOVIE_SCHEMA_VERSION,
-    SAM_MASK_PATCH_CONTENT_TYPE, SAM_MASK_TILE_SIDE, VIEWER_SNAPSHOT_VERSION,
+    UploadCreateRequest, UploadFileSpec, UploadSessionSummary, Vec3Keyframe, ViewerSnapshot,
+    WorkspaceView, COLLECTION_MANIFEST_VERSION, MOVIE_SCHEMA_VERSION, SAM_MASK_PATCH_CONTENT_TYPE,
+    SAM_MASK_TILE_SIDE, VIEWER_SNAPSHOT_VERSION,
 };
 use newvolim_protocol::{LabelTileQuery, ObjectsQuery};
 use newvolim_scene::qupath::Annotation;
@@ -52,6 +58,10 @@ use std::collections::HashMap;
 
 pub fn jobs_url(origin: &str) -> String {
     format!("{origin}/v1/jobs")
+}
+
+pub fn completed_jobs_url(origin: &str) -> String {
+    format!("{}/completed", jobs_url(origin))
 }
 
 pub fn collections_url(origin: &str) -> String {
@@ -390,6 +400,16 @@ pub struct AnnotationLayer {
     pub annotations: Vec<Annotation>,
     pub dirty: bool,
     pub save_target: String,
+    #[serde(default)]
+    pub kind: AnnotationLayerKind,
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub dataset_id: String,
+    #[serde(default)]
+    pub source_revision: String,
+    #[serde(default)]
+    pub coordinate_system: Option<LandmarkCoordinateSystem>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -416,12 +436,28 @@ pub struct RoiTableSummary {
     pub supported: bool,
 }
 
+pub fn physical_objects_url(origin: &str, dataset: &str) -> String {
+    format!(
+        "{}/v1/datasets/{}/physical-objects",
+        origin.trim_end_matches('/'),
+        encode_path(dataset)
+    )
+}
+
 pub fn annotation_layers_url(origin: &str, dataset: &str) -> String {
     format!("{origin}/v1/datasets/{}/annotations", encode_path(dataset))
 }
 
 pub fn annotation_layer_url(origin: &str, dataset: &str, layer: u64) -> String {
     format!("{}/{layer}", annotation_layers_url(origin, dataset))
+}
+
+pub fn landmark_surface_pick_url(origin: &str, dataset: &str) -> String {
+    format!(
+        "{}/v1/datasets/{}/landmarks/surface-pick",
+        origin.trim_end_matches('/'),
+        encode_path(dataset)
+    )
 }
 
 pub fn annotation_projection_url(
@@ -680,21 +716,61 @@ pub struct LayerRequest {
 pub struct DatasetList {
     pub datasets: Vec<String>,
     #[serde(default)]
+    pub sources: Vec<CatalogSource>,
+    #[serde(default)]
     pub entries: Vec<DatasetListEntry>,
+    #[serde(default, rename = "metadataKeys")]
+    pub metadata_keys: Vec<ImageMetadataKeySummary>,
     #[serde(default)]
     pub plates: Vec<PlateListEntry>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogSource {
+    pub id: String,
+    pub display_name: String,
+    pub kind: CatalogSourceKind,
+    pub capabilities: CatalogSourceCapabilities,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CatalogSourceKind {
+    Local,
+    S3,
+    RemoteCatalog,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogSourceCapabilities {
+    pub refresh: bool,
+    pub write_metadata: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct DatasetListEntry {
     pub name: String,
+    #[serde(default = "default_catalog_source_id", rename = "sourceId")]
+    pub source_id: String,
     pub path: Vec<String>,
+    #[serde(default, rename = "absolutePath")]
+    pub absolute_path: Option<String>,
     /// For an overlay dataset: the image dataset it overlays.
     #[serde(default, rename = "overlayOf")]
     pub overlay_of: Option<String>,
     /// For an image dataset: the overlay datasets that point at it.
     #[serde(default)]
     pub overlays: Vec<String>,
+    #[serde(default)]
+    pub metadata: Option<DatasetCatalogMetadata>,
+}
+
+fn default_catalog_source_id() -> String {
+    "datasets".to_owned()
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -900,6 +976,8 @@ pub struct BandResponse {
 #[serde(rename_all = "camelCase")]
 pub struct PlateListEntry {
     pub id: String,
+    #[serde(default = "default_catalog_source_id", rename = "sourceId")]
+    pub source_id: String,
     pub name: String,
     pub path: Vec<String>,
     pub row_count: usize,
@@ -1777,6 +1855,14 @@ pub fn dataset_metadata_url(origin: &str, dataset: &str) -> String {
     format!("{origin}/v1/datasets/{}/metadata", encode_path(dataset))
 }
 
+pub fn datasets_metadata_url(origin: &str) -> String {
+    format!("{origin}/v1/datasets/metadata")
+}
+
+pub fn datasets_metadata_refresh_url(origin: &str) -> String {
+    format!("{origin}/v1/datasets/metadata/refresh")
+}
+
 pub fn xy_tile_url(
     origin: &str,
     dataset: &str,
@@ -1793,7 +1879,7 @@ pub fn xy_tile_url(
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{origin}/v1/datasets/{}/tiles/xy/{level}/{tile_x}/{tile_y}?t={timepoint}&v={generation}&windows={windows}",
+        "{origin}/v1/datasets/{}/tiles/xy/{level}/{tile_x}/{tile_y}?render=scalar-v2&t={timepoint}&v={generation}&windows={windows}",
         encode_path(dataset)
     )
 }
@@ -1811,7 +1897,10 @@ pub fn plane_tile_url(
     source_revision: &str,
     recipe: &TileDisplayRecipe,
 ) -> String {
+    // Render semantics are part of the immutable HTTP cache key. Older releases
+    // interpreted float/signed words as integers; never reuse their cached white tiles.
     let query = serde_urlencoded::to_string([
+        ("render", "scalar-v2".to_owned()),
         ("t", timepoint.to_string()),
         ("edge", tile_edge.to_string()),
         ("revision", source_revision.to_owned()),
@@ -2039,6 +2128,7 @@ pub fn scene_plan_url(
     orientation: Option<[f32; 4]>,
     focus_xyz: Option<[f32; 3]>,
     excluded_channels: &[(u64, usize)],
+    isosurfaces: &[(u64, usize, f32)],
     levels: Option<&[u32]>,
 ) -> String {
     let mut url = format!(
@@ -2061,6 +2151,16 @@ pub fn scene_plan_url(
             &excluded_channels
                 .iter()
                 .map(|(layer, channel)| format!("{layer}:{channel}"))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    if !isosurfaces.is_empty() {
+        url.push_str("&isosurfaces=");
+        url.push_str(
+            &isosurfaces
+                .iter()
+                .map(|(layer, channel, value)| format!("{layer}:{channel}:{value}"))
                 .collect::<Vec<_>>()
                 .join(","),
         );
@@ -2119,6 +2219,34 @@ pub fn drag_orientation(orientation: [f32; 4], dx: i32, dy: i32) -> [f32; 4] {
             .sum::<f32>()
             .sqrt();
     next.map(|component| component * reciprocal)
+}
+
+/// Roll the camera by `delta_radians` around its own optical axis. Post-multiplication applies
+/// the Z rotation in camera-local coordinates, matching the local screen axes used by pointer
+/// orbiting.
+pub fn roll_orientation(orientation: [f32; 4], delta_radians: f32) -> [f32; 4] {
+    if !delta_radians.is_finite() || delta_radians == 0.0 {
+        return orientation;
+    }
+    let half = delta_radians * 0.5;
+    let [ax, ay, az, aw] = orientation;
+    let (sine, cosine) = half.sin_cos();
+    let next = [
+        ax * cosine + ay * sine,
+        -ax * sine + ay * cosine,
+        aw * sine + az * cosine,
+        aw * cosine - az * sine,
+    ];
+    let norm = next
+        .iter()
+        .map(|component| component * component)
+        .sum::<f32>()
+        .sqrt();
+    if norm > f32::EPSILON {
+        next.map(|component| component / norm)
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
 }
 
 pub fn scene_chunks_url(origin: &str, dataset: &str) -> String {
@@ -2524,7 +2652,20 @@ mod tests {
     #[test]
     fn residency_routes_and_binary_replies_follow_the_server() {
         assert_eq!(
-            scene_plan_url("http://h", "d", 4, 3, 1, -2, 1.5, None, None, &[], None),
+            scene_plan_url(
+                "http://h",
+                "d",
+                4,
+                3,
+                1,
+                -2,
+                1.5,
+                None,
+                None,
+                &[],
+                &[],
+                None
+            ),
             "http://h/v1/datasets/d/portable/plan?width=4&height=3&orbitX=1&orbitY=-2&zoom=1.5"
         );
         assert!(scene_plan_url(
@@ -2537,6 +2678,7 @@ mod tests {
             1.0,
             None,
             None,
+            &[],
             &[],
             Some(&[2, 1])
         )
@@ -2552,6 +2694,7 @@ mod tests {
             Some([0.0, 0.0, 0.0, 1.0]),
             None,
             &[],
+            &[],
             None
         )
         .ends_with("&orientation=0,0,0,1"));
@@ -2565,6 +2708,7 @@ mod tests {
             1.0,
             None,
             Some([0.25, 0.5, 0.75]),
+            &[],
             &[],
             None
         )
@@ -2580,6 +2724,7 @@ mod tests {
             None,
             None,
             &[(7, 2), (9, 0)],
+            &[],
             None
         )
         .ends_with("&excludedChannels=7:2,9:0"));
@@ -2618,7 +2763,7 @@ mod tests {
                 "rev 9",
                 &TileDisplayRecipe { layers: Vec::new() },
             ),
-            "http://h/v1/datasets/a%20b/tiles/xz/2/7/3/4?t=0&edge=128&revision=rev+9&recipe=%7B%22layers%22%3A%5B%5D%7D"
+            "http://h/v1/datasets/a%20b/tiles/xz/2/7/3/4?render=scalar-v2&t=0&edge=128&revision=rev+9&recipe=%7B%22layers%22%3A%5B%5D%7D"
         );
         assert_eq!(adaptive_plane_tile_edge([0.5, 1.0]), 512);
         assert_eq!(adaptive_plane_tile_edge([1.1, 1.0]), 512);
@@ -2670,6 +2815,19 @@ mod tests {
             (norm - 1.0).abs() < 1e-5,
             "drag rotation must stay unit length"
         );
+    }
+
+    #[test]
+    fn camera_roll_composes_around_local_optical_axis_and_stays_normalized() {
+        let identity = [0.0, 0.0, 0.0, 1.0];
+        let quarter = roll_orientation(identity, std::f32::consts::FRAC_PI_2);
+        assert!((quarter[2] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+        assert!((quarter[3] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+        let orbit = drag_orientation(identity, 80, -35);
+        let rolled_orbit = roll_orientation(orbit, 0.7);
+        assert_ne!(rolled_orbit, roll_orientation(identity, 0.7));
+        let norm: f32 = rolled_orbit.iter().map(|value| value * value).sum();
+        assert!((norm - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -2947,5 +3105,12 @@ mod listing_tests {
         let image: DatasetListEntry =
             serde_json::from_str(r#"{"name":"img","path":["img"],"overlays":["o"]}"#).unwrap();
         assert_eq!(image.overlays, ["o"]);
+    }
+    #[test]
+    fn physical_object_urls_encode_nested_dataset_names() {
+        assert_eq!(
+            physical_objects_url("http://localhost:9876/", "ahlgren/pancreas left?#"),
+            "http://localhost:9876/v1/datasets/ahlgren%2Fpancreas%20left%3F%23/physical-objects"
+        );
     }
 }

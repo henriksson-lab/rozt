@@ -7,7 +7,7 @@ cd "$repo_root"
 exec target/release/newvolim-server \
   --bind 0.0.0.0:9876 \
   --allow-root /husky/otherdataset/teresa \
-  --dataset-dir /husky/otherdataset/teresa \
+  --catalog-source teresa=/husky/otherdataset/teresa \
   --page-dir crates/newvolim-ui/dist \
   --state-dir /tmp/rozt-state \
   --job-dir /tmp/rozt-jobs \

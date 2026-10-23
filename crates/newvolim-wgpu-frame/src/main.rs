@@ -1965,8 +1965,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   for (var primitive = 0u; primitive < frame.annotation_count; primitive = primitive + 1u) {
     let hit = annotation_hit(primitive * 13u, vec2f(f32(gid.x), f32(gid.y)));
     if (hit.covered && hit.ray_distance <= ray_distance[output_index]) {
-      colour = hit.colour;
-      opacity = 1.0;
+      let alpha = 1.0 - f32(packet[primitive * 13u + 2u] >> 24u) / 255.0;
+      colour = hit.colour * alpha + colour * (1.0-alpha);
+      opacity = alpha + opacity * (1.0-alpha);
     }
   }
   let packed_index = output_index * 2u;
@@ -2073,7 +2074,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   }
   for (var primitive = 0u; primitive < scene.annotation_count; primitive = primitive + 1u) {
     let hit = annotation_hit(primitive * 13u, vec2f(f32(gid.x), f32(gid.y)));
-    if (hit.covered && hit.ray_distance <= ray_distance[pixel]) { colour = hit.colour; opacity = 1.0; }
+    if (hit.covered && hit.ray_distance <= ray_distance[pixel]) { let alpha = 1.0 - f32(rays[primitive * 13u + 2u] >> 24u) / 255.0; colour = hit.colour * alpha + colour * (1.0-alpha); opacity = alpha + opacity * (1.0-alpha); }
   }
   output[pixel * 2u] = pack2x16float(colour.rg);
   output[pixel * 2u + 1u] = pack2x16float(vec2f(colour.b, opacity));

@@ -22,7 +22,7 @@
 //! poor way to say it. That is a deviation, and the group attributes record it
 //! so a reader is told rather than left to infer.
 
-use newvolim_protocol::OrthogonalPlane;
+use newvolim_protocol::{AnnotationSemantic, LandmarkPosition, OrthogonalPlane};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -550,6 +550,10 @@ pub struct Annotation {
     /// a few exhaustively-labelled crops, and casual scribbles elsewhere.
     #[serde(default)]
     pub dense_region: bool,
+    /// ROZT's typed authority for specialized observations.  `geometry` and `plane` remain a
+    /// compatibility projection for QuPath and older readers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic: Option<AnnotationSemantic>,
 }
 
 impl Default for Annotation {
@@ -576,6 +580,7 @@ impl Default for Annotation {
             uuid: None,
             stroke_width: None,
             dense_region: false,
+            semantic: None,
         }
     }
 }
@@ -640,6 +645,20 @@ impl Annotation {
         t: i32,
         slab: f64,
     ) -> Option<Geometry> {
+        if let Some(AnnotationSemantic::Landmark(landmark)) = &self.semantic {
+            if !landmark.enabled || t != self.plane.t {
+                return None;
+            }
+            return match landmark.position {
+                LandmarkPosition::D2 { coordinates } => {
+                    (target == OrthogonalPlane::Xy).then_some(Geometry::Point(coordinates))
+                }
+                LandmarkPosition::D3 { coordinates } => {
+                    let (uv, landmark_cut) = target.frame().xyz_to_plane(coordinates);
+                    ((landmark_cut - cut).abs() <= slab.max(0.0)).then_some(Geometry::Point(uv))
+                }
+            };
+        }
         if t < self.plane.t || t > self.plane.t + self.t_extent as i32 {
             return None;
         }

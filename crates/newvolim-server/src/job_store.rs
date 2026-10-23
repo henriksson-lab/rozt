@@ -13,12 +13,13 @@ use std::{
 
 use newvolim_protocol::{
     BuildCollectionJobPayload, BuildPyramidJobPayload, CellposeJobPayload,
-    InspectDatasetJobPayload, JobArtifact, JobArtifactKind, JobCleanupStatus, JobDefinitionSummary,
-    JobDetail, JobEventPage, JobLifecycleState, JobLogSlice, JobManifest, JobOutputConflictPolicy,
-    JobOutputRootSummary, JobOutputTarget, JobPhaseProgress, JobProgress, JobProgressTile,
-    JobResources, JobRunProgress, JobSubmission, JobSummary, JobTileState, JobViewerLink,
-    MeasureLabelsJobPayload, MovieRenderJobPayload, RegisterMergeJobPayload,
-    SamWholeImageJobPayload, StardistJobPayload, TrainSamDecoderJobPayload,
+    ConvertOmeZarrJobPayload, InspectDatasetJobPayload, JobArtifact, JobArtifactKind,
+    JobCleanupStatus, JobDefinitionSummary, JobDetail, JobEventPage, JobLifecycleState,
+    JobLogSlice, JobManifest, JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget,
+    JobPhaseProgress, JobProgress, JobProgressTile, JobResources, JobRunProgress, JobSubmission,
+    JobSummary, JobTileState, JobViewerLink, MeasureLabelsJobPayload, MovieRenderJobPayload,
+    RegisterMergeJobPayload, SamWholeImageJobPayload, StardistJobPayload,
+    TrainSamDecoderJobPayload,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -42,6 +43,7 @@ const MEASURE_LABELS_DEFINITION: &str = "labels.measure";
 const CELLPOSE_DEFINITION: &str = "cellpose.segment";
 const STARDIST_DEFINITION: &str = "stardist.segment";
 const BUILD_PYRAMID_DEFINITION: &str = "dataset.build-pyramid";
+pub const CONVERT_OMEZARR_DEFINITION: &str = "image.convert-omezarr";
 const REGISTER_MERGE_DEFINITION: &str = "dataset.register-merge";
 pub const BUILD_COLLECTION_DEFINITION: &str = "analysis.build-collection";
 pub const MOVIE_RENDER_DEFINITION: &str = "movie.render";
@@ -99,6 +101,7 @@ pub struct ModelJobConfig {
 pub struct JobOutputRoot {
     pub id: String,
     pub path: PathBuf,
+    pub allow_symlinks: bool,
 }
 
 /// Called with a dataset's registry name and root after a job changed that dataset's image in
@@ -124,12 +127,78 @@ pub struct JobStore {
     cellpose: Option<Arc<ModelJobConfig>>,
     stardist: Option<Arc<ModelJobConfig>>,
     registration_executable: Option<Arc<PathBuf>>,
-    output_roots: Arc<HashMap<String, PathBuf>>,
+    output_roots: Arc<HashMap<String, JobOutputRoot>>,
     server_artifact: JobArtifact,
     notifications: broadcast::Sender<u64>,
     notification_revision: Arc<AtomicU64>,
     publications: broadcast::Sender<String>,
     dataset_change_hooks: Arc<Mutex<Vec<DatasetChangeHook>>>,
+}
+
+#[derive(Clone)]
+struct ConversionJobProgress {
+    store: JobStore,
+    id: String,
+    cancel: Arc<AtomicBool>,
+    last_persisted_at_ms: Arc<AtomicU64>,
+}
+
+impl img2omezarr::convert::progress::ProgressSink for ConversionJobProgress {
+    fn series_started(&self, series: usize, levels: usize, chunks: usize) {
+        let _ = self.store.update(
+            &self.id,
+            JobLifecycleState::Running,
+            "converting",
+            0,
+            chunks.max(1) as u64,
+            &format!("Converting series {series} across {levels} pyramid levels"),
+        );
+    }
+
+    fn chunk_finished(&self, series: usize, level: usize, done: usize, total: usize) {
+        let now = now_ms();
+        let last = self.last_persisted_at_ms.load(Ordering::Relaxed);
+        if done < total && now.saturating_sub(last) < 250 {
+            return;
+        }
+        if done < total
+            && self
+                .last_persisted_at_ms
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        self.last_persisted_at_ms.store(now, Ordering::Relaxed);
+        let _ = self.store.update_progress(
+            &self.id,
+            "converting",
+            done as u64,
+            total.max(1) as u64,
+            &format!("Series {series}, pyramid level {level}"),
+        );
+    }
+
+    fn message(&self, message: &str) {
+        let current = self
+            .store
+            .lock()
+            .ok()
+            .and_then(|jobs| jobs.get(&self.id).map(|job| job.summary.progress.clone()));
+        if let Some(progress) = current {
+            let _ = self.store.update_progress(
+                &self.id,
+                &progress.phase,
+                progress.completed,
+                progress.total,
+                message,
+            );
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
 }
 
 #[derive(Clone)]
@@ -250,7 +319,7 @@ impl OwnedArtifact {
 
 impl JobStore {
     pub fn open(
-        root: PathBuf,
+        mut root: PathBuf,
         maximum_memory_per_node: u64,
         cpus_per_node: u32,
         gpus_per_node: u32,
@@ -271,8 +340,22 @@ impl JobStore {
         slurm: Option<SlurmBackendConfig>,
         output_roots: Vec<JobOutputRoot>,
     ) -> Result<Self, String> {
+        if fs::symlink_metadata(&root).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            return Err(format!(
+                "job directory must not be a symlink: {}",
+                root.display()
+            ));
+        }
         fs::create_dir_all(&root)
             .map_err(|error| format!("create job directory {}: {error}", root.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
+                .map_err(|error| format!("secure job directory {}: {error}", root.display()))?;
+        }
+        root = fs::canonicalize(&root)
+            .map_err(|error| format!("canonicalize job directory {}: {error}", root.display()))?;
         let model_registry_root = root.join("model-registry");
         blockflow::model_registry::ModelRegistry::open(&model_registry_root)
             .map_err(|error| error.to_string())?;
@@ -338,7 +421,7 @@ impl JobStore {
                 return Err(format!("invalid job output root ID {:?}", configured.id));
             }
             if configured_output_roots
-                .insert(configured.id.clone(), configured.path)
+                .insert(configured.id.clone(), configured.clone())
                 .is_some()
             {
                 return Err(format!("duplicate job output root ID {}", configured.id));
@@ -465,6 +548,17 @@ impl JobStore {
             artifact: self.backend.artifact().ok(),
         }];
         definitions.push(JobDefinitionSummary {
+            id: CONVERT_OMEZARR_DEFINITION.into(),
+            version: 1,
+            name: "Convert uploaded image to OME-Zarr".into(),
+            description: "Convert a completed raw-image upload into a pyramidal OME-Zarr dataset."
+                .into(),
+            payload_schema: payload_schema::<ConvertOmeZarrJobPayload>(),
+            profile: self.resources_for_definition(CONVERT_OMEZARR_DEFINITION),
+            supports_pause: false,
+            artifact: Some(self.server_artifact.clone()),
+        });
+        definitions.push(JobDefinitionSummary {
             id: MEASURE_LABELS_DEFINITION.into(),
             version: 1,
             name: "Measure label objects".into(),
@@ -575,7 +669,10 @@ impl JobStore {
 
     fn resources_for_definition(&self, definition: &str) -> JobResources {
         let mut resources = self.profile.clone();
-        if matches!(definition, INSPECT_DEFINITION | MOVIE_RENDER_DEFINITION) {
+        if matches!(
+            definition,
+            INSPECT_DEFINITION | MOVIE_RENDER_DEFINITION | CONVERT_OMEZARR_DEFINITION
+        ) {
             resources.backend = "embeddedLocal".into();
             resources.profile_id = "embedded-short".into();
             resources.gpus_per_node = 0;
@@ -605,7 +702,10 @@ impl JobStore {
     }
 
     fn artifact_for_definition(&self, definition: &str) -> Result<JobArtifact, String> {
-        if matches!(definition, INSPECT_DEFINITION | MOVIE_RENDER_DEFINITION) {
+        if matches!(
+            definition,
+            INSPECT_DEFINITION | MOVIE_RENDER_DEFINITION | CONVERT_OMEZARR_DEFINITION
+        ) {
             Ok(self.server_artifact.clone())
         } else {
             self.backend.artifact()
@@ -1028,7 +1128,7 @@ impl JobStore {
                 "separate output name must end in .zarr or .ome.zarr".into()
             });
         }
-        let destination_root = configured_root.join(relative);
+        let destination_root = configured_root.path.join(relative);
         if destination_root.starts_with(input_root) || input_root.starts_with(&destination_root) {
             return Err(
                 "separate output must not contain or be contained by its input dataset".into(),
@@ -1044,6 +1144,12 @@ impl JobStore {
             .ok_or("separate output has no parent directory")?;
         let staging_root = parent.join(format!(".{leaf}.rozt-{job_id}.partial"));
         let backup_root = parent.join(format!(".{leaf}.rozt-{job_id}.backup"));
+        validate_output_paths(
+            configured_root,
+            parent,
+            [&destination_root, &staging_root, &backup_root],
+            false,
+        )?;
         if staging_root.exists() || backup_root.exists() {
             return Err("separate output staging for this job already exists".into());
         }
@@ -1052,9 +1158,9 @@ impl JobStore {
             staging_root,
             destination_root,
             backup_root,
-            dataset_name: stable_output_dataset_name(&format!(
-                "{configured_root_id}/{relative_name}"
-            )),
+            // Dataset discovery names datasets relative to each configured root. Keep job links
+            // under that same identity rule so a freshly published output opens immediately.
+            dataset_name: stable_output_dataset_name(relative_name),
             conflict_policy: *conflict_policy,
         }))
     }
@@ -1214,7 +1320,7 @@ impl JobStore {
         }
         publish_sam_review(&review, &working_root, id)?;
         if let Some(output) = &resolved.separate_output {
-            publish_separate_output(output, id)?;
+            publish_separate_output(self.output_root_for(output)?, output, id)?;
             let object = result
                 .as_object_mut()
                 .ok_or("job result must be a JSON object")?;
@@ -1421,6 +1527,44 @@ impl JobStore {
         Ok(())
     }
 
+    /// Clear every terminal job as one logical change. The returned details contain only the
+    /// fields needed for the durable audit tombstone; reading logs and lifecycle history here
+    /// made bulk clearing proportional to all retained diagnostic output.
+    pub fn clear_completed(&self) -> Result<Vec<JobDetail>, String> {
+        let candidates = self
+            .lock()?
+            .values()
+            .filter(|job| job.summary.state.terminal())
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut cleared = Vec::with_capacity(candidates.len());
+        for job in candidates {
+            let id = job.summary.id.clone();
+            let directory = self.root.join(&id);
+            let result_path = directory.join("result.json");
+            let result = result_path
+                .is_file()
+                .then(|| read_json(&result_path))
+                .transpose()?;
+            fs::remove_dir_all(&directory).map_err(|error| format!("clear job {id}: {error}"))?;
+            self.lock()?.remove(&id);
+            cleared.push(JobDetail {
+                summary: job.summary,
+                manifest: job.manifest,
+                result,
+                lifecycle: Vec::new(),
+                stdout: String::new(),
+                stderr: String::new(),
+                cleanup: None,
+                viewer_links: Vec::new(),
+            });
+        }
+        if !cleared.is_empty() {
+            self.notify();
+        }
+        Ok(cleared)
+    }
+
     async fn run_job(&self, id: String, input: ResolvedJobInput) {
         let backend = self
             .lock()
@@ -1437,6 +1581,9 @@ impl JobStore {
                         self.run_embedded_inspection(&id, &input.input_root).await
                     }
                     Some(MOVIE_RENDER_DEFINITION) => self.run_embedded_movie(&id, &input).await,
+                    Some(CONVERT_OMEZARR_DEFINITION) => {
+                        self.run_embedded_conversion(&id, &input).await
+                    }
                     Some(definition) => Err(format!("embedded job {definition} is unavailable")),
                     None => Err("job disappeared".into()),
                 }
@@ -1619,6 +1766,130 @@ impl JobStore {
         .await
         .map_err(|error| format!("movie rendering stopped: {error}"))??;
         self.check_cancelled(id)?;
+        self.finish_succeeded_from_result(id)
+    }
+
+    async fn run_embedded_conversion(
+        &self,
+        id: &str,
+        input: &ResolvedJobInput,
+    ) -> Result<(), String> {
+        self.check_cancelled(id)?;
+        self.update(
+            id,
+            JobLifecycleState::Starting,
+            "admission",
+            0,
+            1,
+            "Waiting for a conversion slot",
+        )?;
+        let _slot = self
+            .local_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "embedded execution admission is closed".to_owned())?;
+        let job = self.lock()?.get(id).cloned().ok_or("job disappeared")?;
+        let _resources = self
+            .acquire_local_resources(&job.manifest.resources)
+            .await?;
+        self.check_cancelled(id)?;
+        let payload: ConvertOmeZarrJobPayload =
+            serde_json::from_value(job.manifest.payload.clone())
+                .map_err(|error| format!("stored conversion payload is invalid: {error}"))?;
+        let staging_root = self.prepare_execution_root(id, input)?;
+        let conversion_root = staging_root.join(".conversion-data");
+        let source = input.input_root.join(&payload.input_file);
+        if !source.is_file() {
+            return Err(format!(
+                "uploaded input file does not exist: {}",
+                source.display()
+            ));
+        }
+        self.update(
+            id,
+            JobLifecycleState::Running,
+            "converting",
+            0,
+            1,
+            "Reading image metadata",
+        )?;
+        let worker_store = self.clone();
+        let worker_id = id.to_owned();
+        let cancel = job.cancel.clone();
+        let maximum_workers =
+            usize::try_from(job.manifest.resources.cpus_per_node.max(1)).unwrap_or(1);
+        let report = tokio::task::spawn_blocking(move || {
+            use img2omezarr::convert::config::{
+                CompressionCodec, CompressionSettings, ConversionSettings, ConvertJob,
+                Downsampling, NgffVersion, OutputTarget, ResolutionPolicy, SeriesSelection,
+            };
+            let compression = match payload.compression {
+                newvolim_protocol::ConversionCompression::Zstd => CompressionCodec::Zstd,
+                newvolim_protocol::ConversionCompression::Blosc => CompressionCodec::Blosc,
+                newvolim_protocol::ConversionCompression::None => CompressionCodec::None,
+            };
+            let downsampling = match payload.downsampling {
+                newvolim_protocol::ConversionDownsampling::Nearest => Downsampling::Nearest,
+                newvolim_protocol::ConversionDownsampling::Average => Downsampling::Average,
+            };
+            let settings = ConversionSettings {
+                ngff_version: NgffVersion::V05,
+                series: if payload.series.is_empty() {
+                    SeriesSelection::All
+                } else {
+                    SeriesSelection::Indices(payload.series.clone())
+                },
+                tile_width: payload.chunk_zyx[2],
+                tile_height: payload.chunk_zyx[1],
+                chunk_depth: payload.chunk_zyx[0],
+                resolution_policy: ResolutionPolicy::TargetMinSize(payload.target_min_size),
+                downsampling,
+                compression: CompressionSettings {
+                    codec: compression,
+                    level: Some(payload.compression_level),
+                },
+                overwrite: false,
+                write_omero_metadata: true,
+                write_ome_xml: true,
+                max_workers: maximum_workers,
+                positions: Default::default(),
+            };
+            let progress = ConversionJobProgress {
+                store: worker_store,
+                id: worker_id,
+                cancel,
+                last_persisted_at_ms: Arc::new(AtomicU64::new(0)),
+            };
+            img2omezarr::convert::convert_many(
+                vec![ConvertJob {
+                    input: source,
+                    output: OutputTarget::Local(conversion_root),
+                }],
+                settings,
+                progress,
+            )
+            .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| format!("image conversion stopped: {error}"))??;
+        self.check_cancelled(id)?;
+        let converted = staging_root.join(".conversion-data");
+        for entry in
+            fs::read_dir(&converted).map_err(|error| format!("read converted output: {error}"))?
+        {
+            let entry = entry.map_err(|error| format!("read converted output entry: {error}"))?;
+            fs::rename(entry.path(), staging_root.join(entry.file_name()))
+                .map_err(|error| format!("finalize converted output: {error}"))?;
+        }
+        fs::remove_dir(&converted).map_err(|error| format!("finalize conversion: {error}"))?;
+        write_json_atomic(
+            &self.root.join(id).join("result.json"),
+            &json!({
+                "seriesWritten": report.first().map(|report| report.series_written.clone()).unwrap_or_default(),
+                "inputFile": payload.input_file,
+            }),
+        )?;
         self.finish_succeeded_from_result(id)
     }
 
@@ -1870,8 +2141,20 @@ impl JobStore {
             .staging_root
             .parent()
             .ok_or("separate output staging has no parent")?;
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("create separate output parent: {error}"))?;
+        let configured_root = self
+            .output_roots
+            .get(&output.configured_root_id)
+            .ok_or("separate output root is no longer configured")?;
+        validate_output_paths(
+            configured_root,
+            parent,
+            [
+                &output.destination_root,
+                &output.staging_root,
+                &output.backup_root,
+            ],
+            true,
+        )?;
         let definition = self
             .lock()?
             .get(id)
@@ -1879,7 +2162,7 @@ impl JobStore {
             .ok_or("job disappeared while preparing output")?;
         if matches!(
             definition.as_str(),
-            REGISTER_MERGE_DEFINITION | BUILD_COLLECTION_DEFINITION
+            REGISTER_MERGE_DEFINITION | BUILD_COLLECTION_DEFINITION | CONVERT_OMEZARR_DEFINITION
         ) {
             fs::create_dir(&output.staging_root)
                 .map_err(|error| format!("create {}: {error}", output.staging_root.display()))?;
@@ -1898,6 +2181,17 @@ impl JobStore {
             return Err(error);
         }
         Ok(output.staging_root.clone())
+    }
+
+    fn output_root_for(&self, output: &ResolvedSeparateOutput) -> Result<&JobOutputRoot, String> {
+        self.output_roots
+            .get(&output.configured_root_id)
+            .ok_or_else(|| {
+                format!(
+                    "separate output root {:?} is no longer configured",
+                    output.configured_root_id
+                )
+            })
     }
 
     fn check_cancelled(&self, id: &str) -> Result<(), String> {
@@ -1994,7 +2288,7 @@ impl JobStore {
             return Ok(());
         }
         if let Some(output) = &resolved.separate_output {
-            publish_separate_output(output, id)?;
+            publish_separate_output(self.output_root_for(output)?, output, id)?;
             let object = result
                 .as_object_mut()
                 .ok_or("job result must be a JSON object")?;
@@ -2007,7 +2301,7 @@ impl JobStore {
                 Value::String(output.configured_root_id.clone()),
             );
             if let Err(error) = write_json_atomic(&result_path, &result) {
-                let _ = cleanup_separate_output(output, id);
+                let _ = cleanup_separate_output(self.output_root_for(output)?, output, id);
                 return Err(error);
             }
         }
@@ -2021,7 +2315,7 @@ impl JobStore {
         };
         if let Err(error) = persist_summary(&self.root, &job.summary) {
             if let Some(output) = &resolved.separate_output {
-                let _ = cleanup_separate_output(output, id);
+                let _ = cleanup_separate_output(self.output_root_for(output)?, output, id);
             }
             return Err(error);
         }
@@ -2218,7 +2512,9 @@ impl JobStore {
                     .ok_or_else(|| {
                         "separate-output cleanup ownership does not match resolved paths".into()
                     })
-                    .and_then(|output| cleanup_separate_output(output, id)),
+                    .and_then(|output| {
+                        cleanup_separate_output(self.output_root_for(output)?, output, id)
+                    }),
                 OwnedArtifact::SamLabelAttempt { result_name } => {
                     cleanup_sam_label_attempt(&manifest, cleanup_root, result_name, id).map(|_| ())
                 }
@@ -2341,6 +2637,33 @@ impl JobStore {
             &self.root.join(id).join("lifecycle.jsonl"),
             &json!({"atMs": now_ms(), "state": state, "phase": phase, "message": message}),
         )?;
+        self.notify();
+        Ok(())
+    }
+
+    /// Persist frequently changing progress without turning each sample into a lifecycle event.
+    /// Lifecycle entries describe state/phase transitions; progress is the latest snapshot.
+    fn update_progress(
+        &self,
+        id: &str,
+        phase: &str,
+        completed: u64,
+        total: u64,
+        message: &str,
+    ) -> Result<(), String> {
+        let mut jobs = self.lock()?;
+        let job = jobs.get_mut(id).ok_or("job disappeared")?;
+        if job.cancel.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
+        job.summary.progress = JobProgress {
+            phase: phase.into(),
+            completed,
+            total,
+            message: message.into(),
+        };
+        persist_summary(&self.root, &job.summary)?;
+        drop(jobs);
         self.notify();
         Ok(())
     }
@@ -3001,6 +3324,78 @@ fn verify_attempt_owner(root: &Path, job_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Resolve a browser-chosen descendant beneath a server-configured output capability. By default
+/// every existing component must be a real directory. Operators may explicitly allow links for
+/// trusted filesystem layouts with `--allow-job-output-symlinks`.
+fn validate_output_paths<'a>(
+    root: &JobOutputRoot,
+    parent: &Path,
+    leaves: impl IntoIterator<Item = &'a PathBuf>,
+    create_parent: bool,
+) -> Result<(), String> {
+    let relative = parent.strip_prefix(&root.path).map_err(|_| {
+        format!(
+            "job output parent {} escapes configured root {}",
+            parent.display(),
+            root.path.display()
+        )
+    })?;
+    if root.allow_symlinks {
+        if create_parent {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("create separate output parent: {error}"))?;
+        }
+        return Ok(());
+    }
+
+    let mut current = root.path.clone();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err("job output path contains a non-normal component".into());
+        };
+        current.push(name);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err(format!(
+                        "job output path traverses symbolic link {}; start with --allow-job-output-symlinks only for a trusted layout",
+                        current.display()
+                    ));
+                }
+                if !metadata.is_dir() {
+                    return Err(format!(
+                        "job output parent component is not a directory: {}",
+                        current.display()
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && create_parent => {
+                fs::create_dir(&current).map_err(|error| {
+                    format!("create output directory {}: {error}", current.display())
+                })?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => {
+                return Err(format!(
+                    "inspect output directory {}: {error}",
+                    current.display()
+                ));
+            }
+        }
+    }
+    for leaf in leaves {
+        if let Ok(metadata) = fs::symlink_metadata(leaf) {
+            if metadata.file_type().is_symlink() {
+                return Err(format!(
+                    "job output path is a symbolic link: {}",
+                    leaf.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn remove_owned_tree(root: &Path, job_id: &str) -> Result<(), String> {
     if !root.exists() {
         return Ok(());
@@ -3009,7 +3404,25 @@ fn remove_owned_tree(root: &Path, job_id: &str) -> Result<(), String> {
     fs::remove_dir_all(root).map_err(|error| format!("remove {}: {error}", root.display()))
 }
 
-fn cleanup_separate_output(output: &ResolvedSeparateOutput, job_id: &str) -> Result<(), String> {
+fn cleanup_separate_output(
+    root: &JobOutputRoot,
+    output: &ResolvedSeparateOutput,
+    job_id: &str,
+) -> Result<(), String> {
+    let parent = output
+        .destination_root
+        .parent()
+        .ok_or("separate output has no parent")?;
+    validate_output_paths(
+        root,
+        parent,
+        [
+            &output.destination_root,
+            &output.staging_root,
+            &output.backup_root,
+        ],
+        false,
+    )?;
     remove_owned_tree(&output.staging_root, job_id)?;
     remove_owned_tree(&output.destination_root, job_id)?;
     if output.backup_root.exists() {
@@ -3028,7 +3441,25 @@ fn cleanup_separate_output(output: &ResolvedSeparateOutput, job_id: &str) -> Res
     Ok(())
 }
 
-fn publish_separate_output(output: &ResolvedSeparateOutput, job_id: &str) -> Result<(), String> {
+fn publish_separate_output(
+    root: &JobOutputRoot,
+    output: &ResolvedSeparateOutput,
+    job_id: &str,
+) -> Result<(), String> {
+    let parent = output
+        .destination_root
+        .parent()
+        .ok_or("separate output has no parent")?;
+    validate_output_paths(
+        root,
+        parent,
+        [
+            &output.destination_root,
+            &output.staging_root,
+            &output.backup_root,
+        ],
+        false,
+    )?;
     if output.destination_root.exists() {
         if verify_attempt_owner(&output.destination_root, job_id).is_ok() {
             return Ok(());
@@ -3324,6 +3755,36 @@ fn validate_payload(definition: &str, value: Value) -> Result<Value, String> {
             let payload: BuildPyramidJobPayload = serde_json::from_value(value)
                 .map_err(|error| format!("invalid {definition} payload: {error}"))?;
             crate::pyramid_job::validate_payload(&payload)?;
+            serde_json::to_value(payload).map_err(|error| error.to_string())
+        }
+        CONVERT_OMEZARR_DEFINITION => {
+            let payload: ConvertOmeZarrJobPayload = serde_json::from_value(value)
+                .map_err(|error| format!("invalid {definition} payload: {error}"))?;
+            let safe_relative = |name: &str| {
+                let path = Path::new(name);
+                !name.is_empty()
+                    && !path.is_absolute()
+                    && path
+                        .components()
+                        .all(|part| matches!(part, Component::Normal(_)))
+            };
+            if payload.upload_id.is_empty()
+                || !payload
+                    .upload_id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                || !safe_relative(&payload.input_file)
+                || payload
+                    .chunk_zyx
+                    .iter()
+                    .any(|side| *side == 0 || *side > 4096)
+                || payload.target_min_size == 0
+                || !(-7..=22).contains(&payload.compression_level)
+            {
+                return Err(format!(
+                    "invalid {definition} upload, input file, or conversion settings"
+                ));
+            }
             serde_json::to_value(payload).map_err(|error| error.to_string())
         }
         MOVIE_RENDER_DEFINITION => {
@@ -3771,13 +4232,59 @@ mod tests {
             dataset_name: "result".into(),
             conflict_policy: JobOutputConflictPolicy::Replace,
         };
-        publish_separate_output(&output, "job-9").unwrap();
+        let capability = JobOutputRoot {
+            id: "derived".into(),
+            path: root.path().to_owned(),
+            allow_symlinks: false,
+        };
+        publish_separate_output(&capability, &output, "job-9").unwrap();
         assert_eq!(fs::read(destination.join("0/c/0/0/0")).unwrap(), b"pixels");
         assert!(backup.join("old").is_file());
 
-        cleanup_separate_output(&output, "job-9").unwrap();
+        cleanup_separate_output(&capability, &output, "job-9").unwrap();
         assert_eq!(fs::read(destination.join("old")).unwrap(), b"previous");
         assert!(!backup.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_descendants_reject_symlinks_unless_operator_opts_in() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        symlink(outside.path(), root.path().join("linked")).unwrap();
+        let parent = root.path().join("linked/results");
+        let destination = parent.join("image.ome.zarr");
+        let staging = parent.join(".image.ome.zarr.partial");
+        let backup = parent.join(".image.ome.zarr.backup");
+        let restricted = JobOutputRoot {
+            id: "derived".into(),
+            path: root.path().to_owned(),
+            allow_symlinks: false,
+        };
+        assert!(validate_output_paths(
+            &restricted,
+            &parent,
+            [&destination, &staging, &backup],
+            true,
+        )
+        .unwrap_err()
+        .contains("symbolic link"));
+        assert!(!outside.path().join("results").exists());
+
+        let permissive = JobOutputRoot {
+            allow_symlinks: true,
+            ..restricted
+        };
+        validate_output_paths(
+            &permissive,
+            &parent,
+            [&destination, &staging, &backup],
+            true,
+        )
+        .unwrap();
+        assert!(outside.path().join("results").is_dir());
     }
 
     #[test]

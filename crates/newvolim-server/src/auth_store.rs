@@ -162,6 +162,62 @@ impl AuthStore {
         Ok(())
     }
 
+    /// Record a bulk clear with one SQLite commit instead of two commits per job.
+    pub fn record_job_tombstones(&self, details: &[JobDetail], actor: &str) -> Result<(), String> {
+        if details.is_empty() {
+            return Ok(());
+        }
+        let mut connection = self.connection()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| format!("begin job tombstone transaction: {error}"))?;
+        {
+            let mut tombstone = transaction
+                .prepare(
+                    "INSERT INTO job_tombstones(
+                        job_id,definition_id,submitter,actor,submitted_at_ms,finished_at_ms,
+                        outcome,output_json,cleared_at_ms
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+                     ON CONFLICT(job_id) DO UPDATE SET
+                        actor=excluded.actor,outcome=excluded.outcome,output_json=excluded.output_json,
+                        cleared_at_ms=excluded.cleared_at_ms",
+                )
+                .map_err(|error| format!("prepare job tombstones: {error}"))?;
+            let mut audit = transaction
+                .prepare(
+                    "INSERT INTO audit_events(at_ms,actor,action,subject) VALUES (?1,?2,?3,?4)",
+                )
+                .map_err(|error| format!("prepare job clear audit: {error}"))?;
+            for detail in details {
+                let output_json = serde_json::to_string(&serde_json::json!({
+                    "target": detail.summary.output,
+                    "result": detail.result,
+                }))
+                .map_err(|error| format!("serialize tombstone output: {error}"))?;
+                let cleared_at = now_ms();
+                tombstone
+                    .execute(params![
+                        detail.summary.id,
+                        detail.summary.definition_id,
+                        detail.summary.submitter,
+                        actor,
+                        detail.summary.submitted_at_ms,
+                        detail.summary.finished_at_ms,
+                        format!("{:?}", detail.summary.state),
+                        output_json,
+                        cleared_at,
+                    ])
+                    .map_err(|error| format!("record job tombstone: {error}"))?;
+                audit
+                    .execute(params![cleared_at, actor, "job.clear", detail.summary.id])
+                    .map_err(|error| format!("record job clear audit: {error}"))?;
+            }
+        }
+        transaction
+            .commit()
+            .map_err(|error| format!("commit job tombstones: {error}"))
+    }
+
     pub fn add_user(&self, username: &str, password: &str, readonly: bool) -> Result<(), String> {
         let username = normalize_username(username)?;
         validate_password(password)?;

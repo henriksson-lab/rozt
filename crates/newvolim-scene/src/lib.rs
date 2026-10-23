@@ -30,6 +30,13 @@ pub enum AnnotationGeometry {
     Point(PhysicalVec3),
     Polyline(Vec<PhysicalVec3>),
     Polygon(Vec<PhysicalVec3>),
+    /// Explicit surface topology in physical XYZ. Omitted faces retain tears and holes.
+    TriangleMesh {
+        vertices: Vec<PhysicalVec3>,
+        triangles: Vec<[u32; 3]>,
+        #[serde(default)]
+        wireframe: bool,
+    },
     /// A planar rectangle specified in physical space by its centre and two half-edge vectors.
     /// The vectors need not be axis-aligned, which keeps oblique ROIs correct for anisotropic
     /// volumes.
@@ -59,6 +66,39 @@ impl AnnotationGeometry {
                     return Err(SceneError::TooFewAnnotationPoints);
                 }
                 points
+            }
+            Self::TriangleMesh {
+                vertices,
+                triangles,
+                ..
+            } => {
+                if vertices.len() < 3
+                    || vertices.len() > 4_096
+                    || triangles.is_empty()
+                    || triangles.len() > 1_024
+                {
+                    return Err(SceneError::InvalidAnnotationMesh);
+                }
+                for face in triangles {
+                    if face.iter().any(|&i| i as usize >= vertices.len())
+                        || face[0] == face[1]
+                        || face[1] == face[2]
+                        || face[0] == face[2]
+                    {
+                        return Err(SceneError::InvalidAnnotationMesh);
+                    }
+                    let a = vertices[face[0] as usize];
+                    let b = vertices[face[1] as usize];
+                    let c = vertices[face[2] as usize];
+                    let ab = std::array::from_fn(|i| b[i] - a[i]);
+                    let ac = std::array::from_fn(|i| c[i] - a[i]);
+                    let normal = cross(ab, ac);
+                    let area = dot(normal, normal);
+                    if !area.is_finite() || area <= 0.0 {
+                        return Err(SceneError::InvalidAnnotationMesh);
+                    }
+                }
+                vertices
             }
             Self::Rectangle { center, half_axes }
             | Self::Ellipse {
@@ -114,6 +154,10 @@ pub struct Annotation {
     pub geometry: AnnotationGeometry,
     pub color_srgb: [u8; 3],
     pub visible: bool,
+    #[serde(default = "opaque_annotation")]
+    pub opacity: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_override_srgb: Option<[u8; 3]>,
 }
 
 impl Annotation {
@@ -130,8 +174,14 @@ impl Annotation {
             geometry,
             color_srgb,
             visible: true,
+            opacity: 1.0,
+            color_override_srgb: None,
         })
     }
+}
+
+fn opaque_annotation() -> f32 {
+    1.0
 }
 
 /// Per-layer mapping from voxel coordinates to physical coordinates.
@@ -199,6 +249,14 @@ impl ChannelWindow {
 }
 
 /// Transfer-function state for one image channel.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChannelVolumeMode {
+    #[default]
+    Volume,
+    Isosurface,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ChannelState {
     pub enabled: bool,
@@ -207,6 +265,11 @@ pub struct ChannelState {
     pub opacity: f32,
     #[serde(default)]
     pub inverted: bool,
+    #[serde(default)]
+    pub volume_mode: ChannelVolumeMode,
+    /// Raw scalar value at which the shaded isosurface is extracted.
+    #[serde(default)]
+    pub isosurface_value: f32,
 }
 
 /// One semantic label's display intent. Label `0` is conventionally background, but the palette
@@ -293,6 +356,8 @@ impl ChannelState {
             window,
             opacity,
             inverted: false,
+            volume_mode: ChannelVolumeMode::Volume,
+            isosurface_value: ((window.start + window.end) * 0.5) as f32,
         })
     }
 }
@@ -426,6 +491,7 @@ pub enum SceneError {
     InvalidWindow { start: f64, end: f64 },
     InvalidAnnotationCoordinate,
     InvalidAnnotationBasis,
+    InvalidAnnotationMesh,
     TooFewAnnotationPoints,
 }
 
@@ -454,6 +520,7 @@ impl fmt::Display for SceneError {
                 formatter,
                 "rectangle and ellipse axes must be finite, non-zero, and non-collinear"
             ),
+            Self::InvalidAnnotationMesh => write!(formatter, "mesh requires finite nondegenerate indexed triangles (at most 4096 vertices and 1024 faces)"),
             Self::TooFewAnnotationPoints => {
                 write!(formatter, "annotation geometry has too few points")
             }
@@ -557,6 +624,50 @@ mod tests {
         .is_err());
     }
 
+    #[test]
+    fn mesh_validates_indices_degeneracy_finiteness_and_bounds() {
+        let valid = AnnotationGeometry::TriangleMesh {
+            vertices: vec![[10., 20., 30.], [12., 20., 30.], [10., 23., 31.]],
+            triangles: vec![[0, 1, 2]],
+            wireframe: false,
+        };
+        assert!(valid.validate().is_ok());
+        let AnnotationGeometry::TriangleMesh { vertices, .. } = valid else {
+            unreachable!()
+        };
+        for face in [[0, 1, 3], [0, 0, 2]] {
+            assert!(AnnotationGeometry::TriangleMesh {
+                vertices: vertices.clone(),
+                triangles: vec![face],
+                wireframe: false
+            }
+            .validate()
+            .is_err());
+        }
+        assert!(AnnotationGeometry::TriangleMesh {
+            vertices: vec![[0., 0., 0.], [1., 0., 0.], [2., 0., 0.]],
+            triangles: vec![[0, 1, 2]],
+            wireframe: false
+        }
+        .validate()
+        .is_err());
+        assert!(AnnotationGeometry::TriangleMesh {
+            vertices: vertices.clone(),
+            triangles: vec![[0, 1, 2]; 1_025],
+            wireframe: false
+        }
+        .validate()
+        .is_err());
+        let mut invalid = vertices;
+        invalid[0][0] = f64::NAN;
+        assert!(AnnotationGeometry::TriangleMesh {
+            vertices: invalid,
+            triangles: vec![[0, 1, 2]],
+            wireframe: false
+        }
+        .validate()
+        .is_err());
+    }
     #[test]
     fn planar_roi_shapes_keep_oblique_physical_axes_and_reject_degenerate_bases() {
         let ellipse = Annotation::new(

@@ -420,7 +420,17 @@ pub fn project_session_annotation_words(
     Ok(
         project_session_annotation_records(session, root, size, controls)?
             .into_iter()
-            .flat_map(|record| record.words())
+            .flat_map(|record| {
+                let mut words = record.words();
+                let opacity = session
+                    .annotations()
+                    .iter()
+                    .find(|a| a.id.0 + 1 == u64::from(record.annotation_id))
+                    .map(|a| a.opacity)
+                    .unwrap_or(1.0);
+                words[2] |= (((1.0 - opacity) * 255.0).round() as u32) << 24;
+                words
+            })
             .collect(),
     )
 }
@@ -470,6 +480,16 @@ pub fn palace_annotation_primitives(
                     )
                 }
             }
+            .and_then(|primitive| {
+                primitive.with_opacity(
+                    session
+                        .annotations()
+                        .iter()
+                        .find(|a| a.id.0 + 1 == id)
+                        .map(|a| a.opacity)
+                        .unwrap_or(1.0),
+                )
+            })
             .ok_or_else(|| "projected annotation record is not admitted by Palace".to_owned())
         })
         .collect()
@@ -709,6 +729,7 @@ pub struct ChannelStateInput {
 
 impl ChannelStateInput {
     pub fn into_state(self) -> Result<ChannelState, String> {
+        let isosurface_value = ((self.window_start + self.window_end) * 0.5) as f32;
         Ok(ChannelState {
             enabled: self.enabled,
             color_srgb: self.color_srgb,
@@ -716,6 +737,8 @@ impl ChannelStateInput {
                 .map_err(|error| format!("channel window: {error:?}"))?,
             opacity: self.opacity,
             inverted: self.inverted,
+            volume_mode: newvolim_scene::ChannelVolumeMode::Volume,
+            isosurface_value,
         })
     }
 }
@@ -1855,6 +1878,15 @@ pub fn composite_palace_scene_annotations(
     request: NativePortableDrawRequest,
     frame: palace_core::gpu::PortableFrameAttachments,
 ) -> Result<palace_core::gpu::PortableFrameAttachments, String> {
+    composite_palace_scene_annotations_inner(session, request, frame, false)
+}
+
+fn composite_palace_scene_annotations_inner(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    frame: palace_core::gpu::PortableFrameAttachments,
+    physical_surfaces_are_integrated: bool,
+) -> Result<palace_core::gpu::PortableFrameAttachments, String> {
     if session.annotations().is_empty() {
         return Ok(frame);
     }
@@ -1870,7 +1902,13 @@ pub fn composite_palace_scene_annotations(
     let root = session
         .dataset_root()
         .ok_or_else(|| "open a local OME-Zarr dataset before compositing annotations".to_owned())?;
-    let primitives = palace_annotation_primitives(session, &root, size, controls)?;
+    let mut primitives = palace_annotation_primitives(session, &root, size, controls)?;
+    if physical_surfaces_are_integrated {
+        primitives.retain(|primitive| {
+            primitive.kind() != palace_core::gpu::ProjectedPrimitiveKind::Triangle
+                || primitive.annotation_id() <= (1_u32 << 31)
+        });
+    }
     let input = palace_core::gpu::PortableAnnotationCompositeInput::new(frame, primitives)
         .ok_or_else(|| "projected annotation packet exceeds the portable bound".to_owned())?;
     if input.primitives().is_empty() {
@@ -1895,10 +1933,16 @@ pub fn composite_scene_overlays(
     mut frame: palace_core::gpu::PortableFrameAttachments,
     markers: &newvolim_residency::points::MarkerSet,
     annotations: bool,
+    physical_surfaces_are_integrated: bool,
 ) -> Result<palace_core::gpu::PortableFrameAttachments, String> {
     if markers.points.is_empty() && markers.segments.is_empty() && markers.masks.is_empty() {
         return if annotations {
-            composite_palace_scene_annotations(session, request, frame)
+            composite_palace_scene_annotations_inner(
+                session,
+                request,
+                frame,
+                physical_surfaces_are_integrated,
+            )
         } else {
             Ok(frame)
         };
@@ -1921,7 +1965,12 @@ pub fn composite_scene_overlays(
         markers,
     )?;
     if annotations {
-        frame = composite_palace_scene_annotations(session, request, frame)?;
+        frame = composite_palace_scene_annotations_inner(
+            session,
+            request,
+            frame,
+            physical_surfaces_are_integrated,
+        )?;
     }
     Ok(frame)
 }
@@ -2135,6 +2184,7 @@ pub struct PreparedDemandScene {
     rays: Vec<palace_core::gpu::PortableRayInterval>,
     step: f32,
     opacity_reference: f32,
+    surface_events: Vec<Option<palace_core::gpu::PortableSurfaceEvent>>,
 }
 
 pub fn prepare_demand_scene(
@@ -2238,10 +2288,37 @@ fn prepare_demand_scene_inner(
     } else {
         Vec::new()
     };
-    let step = layers
+    let surface_events = if include_rays {
+        let root = session
+            .dataset_root()
+            .ok_or_else(|| "open a local OME-Zarr dataset before rendering".to_owned())?;
+        let physical_surfaces = palace_annotation_primitives(session, &root, size, controls)?
+            .into_iter()
+            .filter(|primitive| {
+                primitive.kind() == palace_core::gpu::ProjectedPrimitiveKind::Triangle
+                    && primitive.annotation_id() > (1_u32 << 31)
+            })
+            .collect::<Vec<_>>();
+        palace_core::gpu::projected_triangle_surface_events(
+            size.width,
+            size.height,
+            &physical_surfaces,
+        )
+        .ok_or("physical surface projection exceeds the frame extent")?
+    } else {
+        Vec::new()
+    };
+    let nominal_step = layers
         .iter()
         .map(|layer| demand_scene_step_size(layer.transform))
         .fold(f32::INFINITY, f32::min);
+    // Half a voxel is the preferred sampling rate, but the portable shader deliberately bounds
+    // every ray to MAX_DVR_SAMPLES_PER_RAY.  A long oblique ray through an anisotropic volume can
+    // exceed that bound at a fine pyramid level even though the camera, pages and volume are all
+    // otherwise valid.  Fit only those frames to the bound rather than rejecting the whole
+    // packet.  This is based on the actual clipped camera rays, so ordinary views retain the
+    // nominal half-voxel step and empty pixels do not make sampling coarser.
+    let step = demand_scene_step_fitting_rays(nominal_step, &rays);
     let opacity_reference = scene_opacity_reference(
         session,
         std::array::from_fn(|axis| (scene_maximum[axis] - scene_minimum[axis]).abs()),
@@ -2289,6 +2366,7 @@ fn prepare_demand_scene_inner(
         rays,
         step,
         opacity_reference,
+        surface_events,
     })
 }
 
@@ -2313,7 +2391,7 @@ pub fn assemble_demand_scene(
     let mut loop_index = 0_usize;
     for layer in &scene.layers {
         let mut scene_channels = Vec::with_capacity(layer.channels.len());
-        for _ in &layer.channels {
+        for selected in &layer.channels {
             let (_, source_index, tag, residency) = &scene.loops[loop_index];
             table
                 .insert_plan(residency.plan())
@@ -2340,6 +2418,14 @@ pub fn assemble_demand_scene(
                 pages,
             )
             .ok_or("demand-driven scene volume is invalid")?;
+            let mode = match selected.state.volume_mode {
+                newvolim_scene::ChannelVolumeMode::Volume => {
+                    palace_core::gpu::PortableDvrChannelMode::Volume
+                }
+                newvolim_scene::ChannelVolumeMode::Isosurface => {
+                    palace_core::gpu::PortableDvrChannelMode::Isosurface
+                }
+            };
             scene_channels.push(
                 palace_core::gpu::PortableDvrSceneChannel::with_residency(
                     volume,
@@ -2350,7 +2436,8 @@ pub fn assemble_demand_scene(
                     )
                     .ok_or("residency tag is outside the portable key")?,
                 )
-                .with_scalar_encoding(palace_scalar_encoding(layer.scalar_type)),
+                .with_scalar_encoding(palace_scalar_encoding(layer.scalar_type))
+                .with_render_mode(mode, selected.state.isosurface_value),
             );
             loop_index += 1;
         }
@@ -2367,6 +2454,13 @@ pub fn assemble_demand_scene(
         scene.step,
         scene.opacity_reference,
     )
+    .and_then(|input| {
+        if scene.surface_events.is_empty() {
+            Some(input)
+        } else {
+            input.with_surface_events(scene.surface_events.clone())
+        }
+    })
     .ok_or("demand-driven scene packet is not admitted")?;
     Ok((input, table))
 }
@@ -2829,6 +2923,8 @@ pub fn portable_plane_line_profile(
         .into_iter()
         .next()
         .ok_or_else(|| "no image layer to sample".to_owned())?;
+    let scalar_type =
+        portable_scalar_type(&request.source.dtype).map_err(|error| error.to_string())?;
     let shape: [u64; 3] = std::array::from_fn(|axis| request.source.spatial_shape(axis).max(1));
     let shape0: [u64; 3] = session
         .local_layer_render_requests_at_level(limits, 0)
@@ -2957,7 +3053,7 @@ pub fn portable_plane_line_profile(
                     });
                     let offset =
                         (local[0] + logical[0] * (local[1] + logical[1] * local[2])) as usize;
-                    Ok(words[position][offset] as f32)
+                    Ok(portable_scalar_value(scalar_type, words[position][offset]))
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             Ok(ProfileChannel {
@@ -3046,6 +3142,8 @@ pub fn portable_plane_tile_png(
         .into_iter()
         .next()
         .ok_or_else(|| "no image layer to tile".to_owned())?;
+    let scalar_type =
+        portable_scalar_type(&request.source.dtype).map_err(|error| error.to_string())?;
     let shape: [u64; 3] = std::array::from_fn(|axis| request.source.spatial_shape(axis));
     let shape0: [u64; 3] = session
         .local_layer_render_requests_at_level(limits, 0)
@@ -3134,36 +3232,41 @@ pub fn portable_plane_tile_png(
             Ok(transfer)
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let rgba = (0..usize::try_from(u64::from(extent[0]) * u64::from(extent[1])).unwrap())
-        .flat_map(|pixel| {
-            let coordinate = frame.plane_to_xyz(
-                [
-                    origin[0] + pixel as u64 % u64::from(extent[0]),
-                    origin[1] + pixel as u64 / u64::from(extent[0]),
-                ],
-                source_cut,
-            );
-            let chunk: [u64; 3] = std::array::from_fn(|axis| coordinate[axis] / chunk_shape[axis]);
-            let index = (chunk[0] + counts[0] * (chunk[1] + counts[1] * chunk[2])) as u32;
-            let position = indices
-                .binary_search(&index)
-                .expect("tile planned its pixel chunk");
-            let local: [u64; 3] =
-                std::array::from_fn(|axis| coordinate[axis] - chunk[axis] * chunk_shape[axis]);
-            let logical: [u64; 3] = std::array::from_fn(|axis| {
-                (shape[axis] - chunk[axis] * chunk_shape[axis]).min(chunk_shape[axis])
-            });
-            let offset = (local[0] + logical[0] * (local[1] + logical[1] * local[2])) as usize;
-            let samples = words
-                .iter()
-                .map(|channel| channel[position][offset] as f64)
-                .collect::<Vec<_>>();
-            let linear =
-                newvolim_render::composite_portable_scene_samples(&[(&transfers, &samples)])
-                    .expect("orthogonal tile channel samples match transfers");
-            portable_linear_premultiplied_to_srgb8(linear)
-        })
-        .collect::<Vec<_>>();
+    let pixel_count = usize::try_from(u64::from(extent[0]) * u64::from(extent[1])).unwrap();
+    let mut rgba = Vec::with_capacity(pixel_count * 4);
+    // Reuse one sample array for the complete tile. Allocating a Vec for every pixel made a
+    // 512×512 two-channel tile perform more than 262,000 heap allocations after its chunks were
+    // already cached, which dominated interactive plane changes.
+    let mut samples = vec![0.0; words.len()];
+    for pixel in 0..pixel_count {
+        let coordinate = frame.plane_to_xyz(
+            [
+                origin[0] + pixel as u64 % u64::from(extent[0]),
+                origin[1] + pixel as u64 / u64::from(extent[0]),
+            ],
+            source_cut,
+        );
+        let chunk: [u64; 3] = std::array::from_fn(|axis| coordinate[axis] / chunk_shape[axis]);
+        let index = (chunk[0] + counts[0] * (chunk[1] + counts[1] * chunk[2])) as u32;
+        let position = indices
+            .binary_search(&index)
+            .expect("tile planned its pixel chunk");
+        let local: [u64; 3] =
+            std::array::from_fn(|axis| coordinate[axis] - chunk[axis] * chunk_shape[axis]);
+        let logical: [u64; 3] = std::array::from_fn(|axis| {
+            (shape[axis] - chunk[axis] * chunk_shape[axis]).min(chunk_shape[axis])
+        });
+        let offset = (local[0] + logical[0] * (local[1] + logical[1] * local[2])) as usize;
+        for (sample, channel) in samples.iter_mut().zip(&words) {
+            *sample = f64::from(portable_scalar_value(
+                scalar_type,
+                channel[position][offset],
+            ));
+        }
+        let linear = newvolim_render::composite_portable_scene_samples(&[(&transfers, &samples)])
+            .expect("orthogonal tile channel samples match transfers");
+        rgba.extend_from_slice(&portable_linear_premultiplied_to_srgb8(linear));
+    }
     let frame = palace_png::RgbaFrame::new(extent[0], extent[1], rgba)
         .map_err(|error| error.to_string())?;
     Ok((palace_png::encode_rgba(&frame), extent))
@@ -3932,7 +4035,7 @@ fn demand_scene_plan_inner(
     let mut loop_index = 0_usize;
     for layer in &scene.layers {
         let mut channels = Vec::with_capacity(layer.channels.len());
-        for _ in &layer.channels {
+        for selected in &layer.channels {
             let (_, source_index, tag, _) = &scene.loops[loop_index];
             let transfer = &scene.transfers[loop_index];
             channels.push(newvolim_residency::PlanChannel {
@@ -3943,6 +4046,11 @@ fn demand_scene_plan_inner(
                 transfer_min: transfer.min(),
                 transfer_max: transfer.max(),
                 transfer_entries: transfer.entries().to_vec(),
+                render_mode: match selected.state.volume_mode {
+                    newvolim_scene::ChannelVolumeMode::Volume => 0,
+                    newvolim_scene::ChannelVolumeMode::Isosurface => 1,
+                },
+                isosurface_value: selected.state.isosurface_value,
             });
             loop_index += 1;
         }
@@ -4254,6 +4362,21 @@ pub fn demand_scene_step_size(transform: newvolim_scene::LayerTransform) -> f32 
         .map(|value| value.abs() as f32 * 0.5)
         .filter(|value| value.is_finite() && *value > 0.0)
         .fold(f32::INFINITY, f32::min)
+}
+
+fn demand_scene_step_fitting_rays(
+    nominal_step: f32,
+    rays: &[palace_core::gpu::PortableRayInterval],
+) -> f32 {
+    let longest = rays
+        .iter()
+        .map(|ray| (ray.far() - ray.near()).max(0.0))
+        .fold(0.0_f32, f32::max);
+    let bounded =
+        longest / palace_core::gpu::PortableTransferFunction::MAX_DVR_SAMPLES_PER_RAY as f32;
+    // Leave a few ulps of headroom: `ceil(span / step)` is the admission check and division can
+    // otherwise round just above the integer limit on a boundary case.
+    nominal_step.max(bounded * (1.0 + 4.0 * f32::EPSILON))
 }
 
 pub fn palace_demand_scene_on_adapter(
@@ -4700,6 +4823,32 @@ mod tests {
         assert_eq!(
             rgba_over_black_rgb(&[255, 255, 255, 144, 200, 100, 50, 128, 7, 8, 9, 0]),
             vec![144, 144, 144, 100, 50, 25, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn scene_step_fits_long_oblique_rays_without_coarsening_short_views() {
+        let short = palace_core::gpu::PortableRayInterval::new(
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            0.0,
+            100.0,
+        )
+        .unwrap();
+        assert_eq!(demand_scene_step_fitting_rays(0.25, &[short]), 0.25);
+
+        let long = palace_core::gpu::PortableRayInterval::new(
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            0.0,
+            1_400.0,
+        )
+        .unwrap();
+        let step = demand_scene_step_fitting_rays(0.25, &[long]);
+        assert!(step > 0.25);
+        assert!(
+            (1_400.0_f32 / step).ceil()
+                <= palace_core::gpu::PortableTransferFunction::MAX_DVR_SAMPLES_PER_RAY as f32
         );
     }
 
@@ -6221,6 +6370,194 @@ mod tests {
         root
     }
 
+    #[test]
+    fn orthogonal_tiles_and_profiles_decode_float_and_signed_pyramid_samples() {
+        // Every XYZ coordinate has a distinct fractional or signed value. Test every plane,
+        // border chunks and both native/coarse levels against the original numeric samples.
+        for dtype in ["<f4", "<i2", "<u2"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::write(root.join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
+            std::fs::write(root.join(".zattrs"), r#"{"multiscales":[{"axes":[{"name":"z"},{"name":"y"},{"name":"x"}],"datasets":[{"path":"0"},{"path":"1"}]}]}"#).unwrap();
+            let sample = |xyz: [u64; 3]| {
+                let base = (xyz[0] + 10 * xyz[1] + 100 * xyz[2]) as f32;
+                if dtype == "<f4" {
+                    base + 0.25
+                } else if dtype == "<i2" {
+                    base - 100.
+                } else {
+                    base
+                }
+            };
+            for level in 0..2 {
+                let shape = if level == 0 { [5, 7, 9] } else { [3, 4, 5] };
+                let array = root.join(level.to_string());
+                std::fs::create_dir_all(&array).unwrap();
+                std::fs::write(
+                    array.join(".zarray"),
+                    serde_json::to_vec(&serde_json::json!({
+                        "zarr_format":2,"shape":shape,"chunks":[2,3,4],"dtype":dtype,
+                        "compressor":null,"fill_value":0,"order":"C","filters":null
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+                for cz in 0..(shape[0] + 1) / 2 {
+                    for cy in 0..(shape[1] + 2) / 3 {
+                        for cx in 0..(shape[2] + 3) / 4 {
+                            let mut bytes = Vec::new();
+                            for z in 0..2 {
+                                for y in 0..3 {
+                                    for x in 0..4 {
+                                        let value = sample([cx * 4 + x, cy * 3 + y, cz * 2 + z]);
+                                        match dtype {
+                                            "<f4" => bytes.extend_from_slice(&value.to_le_bytes()),
+                                            "<i2" => bytes
+                                                .extend_from_slice(&(value as i16).to_le_bytes()),
+                                            _ => bytes
+                                                .extend_from_slice(&(value as u16).to_le_bytes()),
+                                        }
+                                    }
+                                }
+                            }
+                            std::fs::write(array.join(format!("{cz}.{cy}.{cx}")), bytes).unwrap();
+                        }
+                    }
+                }
+            }
+            let mut session = LocalSession::default();
+            session.open_local_omezarr(root).unwrap();
+            session.prepare_default_portable_image_layer().unwrap();
+            for level in 0..2 {
+                for plane in [
+                    OrthogonalPlane::Xy,
+                    OrthogonalPlane::Xz,
+                    OrthogonalPlane::Yz,
+                ] {
+                    let (png, extent) = portable_plane_tile_png(
+                        &session,
+                        plane,
+                        level,
+                        0,
+                        0,
+                        0,
+                        64,
+                        &[(0, [-100., 700.])],
+                    )
+                    .unwrap();
+                    let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+                        .read_info()
+                        .unwrap();
+                    let mut rgba = vec![0; reader.output_buffer_size()];
+                    reader.next_frame(&mut rgba).unwrap();
+                    for v in 0..extent[1] {
+                        for u in 0..extent[0] {
+                            let xyz = plane.frame().plane_to_xyz([u as u64, v as u64], 0);
+                            let expected = ((sample(xyz) + 100.) / 800. * 255.).round() as i32;
+                            let offset = ((v * extent[0] + u) * 4) as usize;
+                            assert!((rgba[offset+3] as i32 - expected).abs() <= 1, "{dtype} level {level} {plane:?} {xyz:?}: alpha {} expected {expected}",rgba[offset+3]);
+                        }
+                    }
+                    let end = [(extent[0] - 1) as f64, (extent[1] - 1) as f64];
+                    let shape0 = [9u64, 7, 5];
+                    let shape = if level == 0 { shape0 } else { [5u64, 4, 3] };
+                    let (ha, va, _) = plane.frame().axis_indices();
+                    let end0 = [
+                        end[0] * shape0[ha] as f64 / shape[ha] as f64,
+                        end[1] * shape0[va] as f64 / shape[va] as f64,
+                    ];
+                    let profile = portable_plane_line_profile(
+                        &session,
+                        plane,
+                        level,
+                        [0., 0.],
+                        end0,
+                        0.,
+                        &[0],
+                        64,
+                    )
+                    .unwrap();
+                    let values = &profile.channels[0].values;
+                    assert_eq!(values[0], sample([0, 0, 0]));
+                    assert_eq!(
+                        *values.last().unwrap(),
+                        sample(
+                            plane
+                                .frame()
+                                .plane_to_xyz([end[0] as u64, end[1] as u64], 0)
+                        )
+                    );
+                }
+            }
+        }
+    }
+    fn surface_opacity_test_input(
+        opacity: f32,
+    ) -> palace_core::gpu::PortableAnnotationCompositeInput {
+        use palace_core::gpu::*;
+        let frame = PortableFrameAttachments::new(
+            3,
+            1,
+            vec![20, 40, 60, 255, 40, 80, 120, 128, 0, 0, 0, 0],
+            vec![2.0, 2.0, 0.5],
+        )
+        .unwrap();
+        let primitives = (0..3)
+            .map(|x| {
+                ProjectedAnnotationPrimitive::point(1, [255, 0, 0], 0.1, [x as f32, 0.0, 1.0])
+                    .unwrap()
+                    .with_opacity(opacity)
+                    .unwrap()
+            })
+            .collect();
+        PortableAnnotationCompositeInput::new(frame, primitives).unwrap()
+    }
+    #[test]
+    fn surface_opacity_blends_preserves_depth_and_keeps_legacy_opaque_encoding() {
+        for opacity in [0.0, 0.25, 0.5, 1.0] {
+            let input = surface_opacity_test_input(opacity);
+            let frame = input.composite_cpu().unwrap();
+            let a = input.primitives()[0].opacity();
+            assert_eq!(frame.rgba[0], (255.0 * a + 20.0 * (1.0 - a)).round() as u8);
+            assert_eq!(frame.rgba[1], (40.0 * (1.0 - a)).round() as u8);
+            assert_eq!(frame.rgba[3], 255);
+            let dst_a = 128.0 / 255.0;
+            let out_a = a + dst_a * (1.0 - a);
+            assert_eq!(
+                frame.rgba[4],
+                ((255.0 * a + 40.0 * dst_a * (1.0 - a)) / out_a).round() as u8
+            );
+            assert_eq!(frame.rgba[7], (out_a * 255.0).round() as u8);
+            assert_eq!(
+                &frame.rgba[8..12],
+                &[0, 0, 0, 0],
+                "occluded surface does not paint"
+            );
+            assert_eq!(
+                frame.first_opacity_distance,
+                input.frame().first_opacity_distance
+            );
+        }
+        let opaque =
+            palace_core::gpu::ProjectedAnnotationPrimitive::point(1, [1, 2, 3], 1., [0., 0., 0.])
+                .unwrap();
+        assert_eq!(opaque.words()[2], 0x00010203);
+        assert!(opaque.with_opacity(-1.).is_none());
+        assert!(opaque.with_opacity(f32::NAN).is_none());
+    }
+    #[test]
+    #[ignore = "requires a local WGPU adapter"]
+    fn surface_opacity_gpu_matches_cpu() {
+        let session = LocalSession::default();
+        for opacity in [0.0, 0.25, 0.5, 1.0] {
+            let input = surface_opacity_test_input(opacity);
+            let cpu = input.composite_cpu().unwrap();
+            let gpu = palace_annotation_composite_on_adapter(&session, &input)
+                .expect("WGPU annotation pass");
+            assert_eq!(gpu.rgba, cpu.rgba);
+            assert_eq!(gpu.first_opacity_distance, cpu.first_opacity_distance);
+        }
+    }
     #[test]
     fn line_profiles_permute_plane_coordinates_without_changing_voxel_identity() {
         let dir = tempfile::tempdir().unwrap();
@@ -8481,6 +8818,8 @@ mod tests {
             window: ChannelWindow::new(1000.0, 3000.0).unwrap(),
             opacity: 0.5,
             inverted: false,
+            volume_mode: newvolim_scene::ChannelVolumeMode::Volume,
+            isosurface_value: 2000.0,
         };
         let transfer = palace_transfer_from_channel_state(&state).unwrap();
         assert_eq!((transfer.min(), transfer.max()), (1000.0, 3000.0));
@@ -8536,6 +8875,8 @@ mod tests {
             window: ChannelWindow::new(0.0, 65535.0).unwrap(),
             opacity: 0.0,
             inverted: false,
+            volume_mode: newvolim_scene::ChannelVolumeMode::Volume,
+            isosurface_value: 32767.5,
         };
         session.set_channel_state(layer, 0, state.clone()).unwrap();
         let transparent = render_demand_driven_scene_camera_draw(&session, request).unwrap();
@@ -8938,6 +9279,7 @@ mod tests {
                 ..Default::default()
             },
             true,
+            false,
         )
         .unwrap();
         let at = |x: f32, y: f32| {

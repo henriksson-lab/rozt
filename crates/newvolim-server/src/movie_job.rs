@@ -19,7 +19,7 @@ use newvolim_portable::{
     session::LocalSession,
 };
 use newvolim_protocol::{MovieOutputFormat, MovieRenderJobPayload, DEFAULT_3D_OBJECT_BUDGET};
-use newvolim_scene::{ChannelState, ChannelWindow, LayerId};
+use newvolim_scene::{ChannelState, ChannelVolumeMode, ChannelWindow, LayerId};
 use palace_frame::CameraControls;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -171,6 +171,7 @@ pub fn run(context: MovieJobContext<'_>, payload: MovieRenderJobPayload) -> Resu
                 attachments,
                 &markers,
                 !matches!(route, RouteRenderer::Native),
+                matches!(route, RouteRenderer::Demand),
             )?;
             let mut attachments = attachments;
             draw_export_overlays(
@@ -423,7 +424,9 @@ pub(crate) fn apply_scene(
                     LayerId(layer.layer_id),
                     channel.source_index,
                     ChannelState {
-                        enabled: captured.enabled && captured.volume_enabled,
+                        enabled: captured.enabled
+                            && captured.volume_enabled
+                            && captured.rendering_mode != "hidden",
                         color_srgb: captured
                             .color
                             .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8),
@@ -434,6 +437,14 @@ pub(crate) fn apply_scene(
                         .map_err(|error| format!("movie channel window: {error:?}"))?,
                         opacity: captured.opacity,
                         inverted: captured.inverted,
+                        volume_mode: if captured.rendering_mode == "isosurface" {
+                            ChannelVolumeMode::Isosurface
+                        } else {
+                            ChannelVolumeMode::Volume
+                        },
+                        isosurface_value: captured
+                            .isosurface_value
+                            .unwrap_or((captured.window[0] + captured.window[1]) * 0.5),
                     },
                 )
                 .map_err(|error| error.to_string())?;

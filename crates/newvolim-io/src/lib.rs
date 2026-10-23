@@ -1890,7 +1890,7 @@ pub fn propose_pyramid(
     Ok(levels)
 }
 
-/// Write a locally consumable, raw Zarr v3 OME-NGFF pyramid from a dense level-zero volume.
+/// Write a raw Zarr v3 OME-NGFF 0.5 pyramid from a dense level-zero volume.
 ///
 /// This deliberately writes the same narrow `uint16`/little-endian/regular-chunk subset that
 /// [`read_v3_raw_u16_volume`] accepts. It is a deterministic fixture and small-data builder, not
@@ -1904,6 +1904,35 @@ pub fn write_v3_raw_u16_pyramid(
     chunk_shape_zyx: [usize; 3],
     max_size: u64,
 ) -> Result<Vec<PyramidLevel>, PyramidWriteError> {
+    write_v3_raw_u16_pyramid_with_origin(
+        root,
+        level_zero,
+        voxel_size_zyx,
+        [0.0; 3],
+        chunk_shape_zyx,
+        max_size,
+    )
+}
+
+/// As [`write_v3_raw_u16_pyramid`], preserving the physical centre of native voxel zero.
+///
+/// All geometry uses Z,Y,X order. Integer indices locate voxel centres. Each level is
+/// averaged directly from native blocks, so its origin advances by half the distance
+/// between its native and coarse voxel spacings. Odd trailing blocks retain the mean
+/// of available samples at the nominal regular-grid centre, rather than introducing
+/// an irregular last coordinate. The native origin and every generated coordinate
+/// must be finite; validation happens before creating the destination.
+pub fn write_v3_raw_u16_pyramid_with_origin(
+    root: impl AsRef<Path>,
+    level_zero: &RawV3U16Volume,
+    voxel_size_zyx: [f64; 3],
+    origin_zyx: [f64; 3],
+    chunk_shape_zyx: [usize; 3],
+    max_size: u64,
+) -> Result<Vec<PyramidLevel>, PyramidWriteError> {
+    if origin_zyx.iter().any(|value| !value.is_finite()) {
+        return Err(PyramidWriteError::InvalidOrigin(origin_zyx));
+    }
     if level_zero.dimensions_zyx.contains(&0)
         || level_zero.voxels.len()
             != level_zero.dimensions_zyx[0]
@@ -1937,40 +1966,54 @@ pub fn write_v3_raw_u16_pyramid(
         max_size,
     )
     .map_err(PyramidWriteError::Plan)?;
-    let root = root.as_ref();
-    prepare_empty_pyramid_root(root)?;
     let datasets: Vec<_> = levels
         .iter()
         .enumerate()
         .map(|(index, level)| {
-            serde_json::json!({
+            let factors_zyx = [level.factors[2], level.factors[1], level.factors[0]];
+            let scale: [f64; 3] =
+                std::array::from_fn(|axis| voxel_size_zyx[axis] * factors_zyx[axis] as f64);
+            let translation: [f64; 3] = std::array::from_fn(|axis| {
+                origin_zyx[axis] + (factors_zyx[axis] - 1) as f64 * voxel_size_zyx[axis] / 2.0
+            });
+            if scale
+                .iter()
+                .chain(translation.iter())
+                .any(|value| !value.is_finite())
+            {
+                return Err(PyramidWriteError::NonFiniteLevelGeometry);
+            }
+            Ok(serde_json::json!({
                 "path": index.to_string(),
                 "coordinateTransformations": [{
                     "type": "scale",
-                    "scale": [
-                        voxel_size_zyx[0] * level.factors[2] as f64,
-                        voxel_size_zyx[1] * level.factors[1] as f64,
-                        voxel_size_zyx[2] * level.factors[0] as f64,
-                    ],
+                    "scale": scale,
+                }, {
+                    "type": "translation",
+                    "translation": translation,
                 }],
-            })
+            }))
         })
-        .collect();
+        .collect::<Result<_, PyramidWriteError>>()?;
+    let root = root.as_ref();
+    prepare_empty_pyramid_root(root)?;
     write_json(
         &root.join("zarr.json"),
         &serde_json::json!({
             "zarr_format": 3,
             "node_type": "group",
             "attributes": {
-                "multiscales": [{
-                    "version": "0.4",
-                    "axes": [
-                        {"name": "z", "type": "space"},
-                        {"name": "y", "type": "space"},
-                        {"name": "x", "type": "space"},
-                    ],
-                    "datasets": datasets,
-                }],
+                "ome": {
+                    "version": "0.5",
+                    "multiscales": [{
+                        "axes": [
+                            {"name": "z", "type": "space"},
+                            {"name": "y", "type": "space"},
+                            {"name": "x", "type": "space"},
+                        ],
+                        "datasets": datasets,
+                    }],
+                },
             },
         }),
     )?;
@@ -2056,6 +2099,7 @@ fn write_v3_raw_u16_array(
             "zarr_format": 3,
             "node_type": "array",
             "shape": volume.dimensions_zyx,
+            "dimension_names": ["z", "y", "x"],
             "data_type": "uint16",
             "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": chunk_shape_zyx}},
             "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
@@ -2139,6 +2183,8 @@ pub enum PyramidWriteError {
     FactorTooLarge,
     InvalidChunkShape([usize; 3]),
     InvalidVolume,
+    InvalidOrigin([f64; 3]),
+    NonFiniteLevelGeometry,
     InvalidVoxelSize([f64; 3]),
     Io(std::io::Error),
     Json(serde_json::Error),
@@ -2167,6 +2213,10 @@ impl fmt::Display for PyramidWriteError {
                 formatter,
                 "pyramid level-zero dimensions do not match its voxel data"
             ),
+            Self::InvalidOrigin(origin) => write!(formatter, "invalid pyramid origin {origin:?}"),
+            Self::NonFiniteLevelGeometry => {
+                write!(formatter, "pyramid level geometry is not finite")
+            }
             Self::InvalidVoxelSize(size) => {
                 write!(formatter, "invalid pyramid voxel size {size:?}")
             }
@@ -2191,6 +2241,8 @@ impl std::error::Error for PyramidWriteError {
             | Self::FactorTooLarge
             | Self::InvalidChunkShape(_)
             | Self::InvalidVolume
+            | Self::InvalidOrigin(_)
+            | Self::NonFiniteLevelGeometry
             | Self::InvalidVoxelSize(_)
             | Self::VolumeShapeOverflow => None,
         }
@@ -2974,6 +3026,20 @@ mod tests {
             levels.iter().map(|level| level.factors).collect::<Vec<_>>(),
             vec![[1, 1, 1], [2, 2, 1]]
         );
+        let raw_root: serde_json::Value =
+            serde_json::from_slice(&fs::read(output.join("zarr.json")).unwrap()).unwrap();
+        assert_eq!(raw_root["attributes"]["ome"]["version"], "0.5");
+        assert!(raw_root["attributes"].get("multiscales").is_none());
+        assert!(raw_root["attributes"]["ome"]["multiscales"][0]
+            .get("version")
+            .is_none());
+        for level in 0..levels.len() {
+            let array: serde_json::Value = serde_json::from_slice(
+                &fs::read(output.join(level.to_string()).join("zarr.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(array["dimension_names"], serde_json::json!(["z", "y", "x"]));
+        }
         let metadata = read_dataset_metadata(&output).unwrap();
         assert_eq!(metadata.multiscales[0].datasets.len(), 2);
         assert_eq!(
@@ -2981,7 +3047,7 @@ mod tests {
                 .unwrap()
                 .apply(&[1.0, 1.0, 1.0])
                 .unwrap(),
-            vec![10.0, 2.0, 2.0]
+            vec![10.0, 2.5, 2.5]
         );
         let registry = SourceRegistry::new(
             LocalSourcePolicy::new(vec![temporary.path().to_path_buf()]).unwrap(),
@@ -3017,5 +3083,148 @@ mod tests {
             Err(PyramidWriteError::ChunkShapeOverflow(_))
         ));
         assert!(!overflowing.exists());
+    }
+
+    #[test]
+    fn raw_pyramid_values_and_coordinates_agree_for_native_blocks() {
+        // Unequal spacings and signed origins catch axis reversal and lost translations.
+        // Check every level against native samples, not recursively against the previous level.
+        let temporary = tempfile::tempdir().unwrap();
+        let dimensions = [5_usize, 7, 9];
+        let spacing = [2.0, 1.0, 0.5];
+        let origin = [13.0, -4.0, -2.5];
+        for impulse in [false, true] {
+            let voxels = (0..dimensions[0])
+                .flat_map(|z| {
+                    (0..dimensions[1]).flat_map(move |y| {
+                        (0..dimensions[2]).map(move |x| {
+                            if impulse {
+                                if [z, y, x] == [4, 6, 8] {
+                                    4096
+                                } else {
+                                    0
+                                }
+                            } else {
+                                (100 * z + 10 * y + 2 * x) as u16
+                            }
+                        })
+                    })
+                })
+                .collect();
+            let native = RawV3U16Volume {
+                dimensions_zyx: dimensions,
+                voxels,
+            };
+            let output = temporary
+                .path()
+                .join(if impulse { "impulse" } else { "ramp" });
+            let levels = write_v3_raw_u16_pyramid_with_origin(
+                &output,
+                &native,
+                spacing,
+                origin,
+                [2, 3, 4],
+                2,
+            )
+            .unwrap();
+            assert!(levels.len() >= 3);
+            let metadata = read_dataset_metadata(&output).unwrap();
+            let registry = SourceRegistry::new(
+                LocalSourcePolicy::new(vec![temporary.path().to_path_buf()]).unwrap(),
+                RemoteSourcePolicy::default(),
+                MAX_REMOTE_ASSET_BYTES,
+            )
+            .unwrap();
+            let source = registry.open_local(&output).unwrap();
+            for (index, level) in levels.iter().enumerate() {
+                let factors = [
+                    level.factors[2] as usize,
+                    level.factors[1] as usize,
+                    level.factors[0] as usize,
+                ];
+                let actual =
+                    read_v3_raw_u16_volume(&source, &index.to_string(), 1_000_000).unwrap();
+                assert_eq!(
+                    actual.dimensions_zyx,
+                    std::array::from_fn(|axis| dimensions[axis].div_ceil(factors[axis]))
+                );
+                let transform = level_transform(&metadata.multiscales[0], index).unwrap();
+                for z in 0..actual.dimensions_zyx[0] {
+                    for y in 0..actual.dimensions_zyx[1] {
+                        for x in 0..actual.dimensions_zyx[2] {
+                            let coarse = [z, y, x];
+                            let start: [usize; 3] =
+                                std::array::from_fn(|axis| coarse[axis] * factors[axis]);
+                            let end: [usize; 3] = std::array::from_fn(|axis| {
+                                (start[axis] + factors[axis]).min(dimensions[axis])
+                            });
+                            let mut samples = Vec::new();
+                            for nz in start[0]..end[0] {
+                                for ny in start[1]..end[1] {
+                                    for nx in start[2]..end[2] {
+                                        samples.push(
+                                            native.voxels
+                                                [nx + dimensions[2] * (ny + dimensions[1] * nz)]
+                                                as f64,
+                                        );
+                                    }
+                                }
+                            }
+                            let expected =
+                                (samples.iter().sum::<f64>() / samples.len() as f64).round() as u16;
+                            assert_eq!(
+                                actual.voxels[x + actual.dimensions_zyx[2]
+                                    * (y + actual.dimensions_zyx[1] * z)],
+                                expected
+                            );
+                            let position =
+                                transform.apply(&[z as f64, y as f64, x as f64]).unwrap();
+                            for axis in 0..3 {
+                                // Full blocks are located at their sample centroid. Partial
+                                // edge blocks remain on the nominal uniformly spaced lattice.
+                                let support_end = start[axis] + factors[axis] - 1;
+                                let first = origin[axis] + spacing[axis] * start[axis] as f64;
+                                let last = origin[axis] + spacing[axis] * support_end as f64;
+                                assert_eq!(position[axis], (first + last) / 2.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raw_pyramid_rejects_nonfinite_geometry_before_creating_output() {
+        let temporary = tempfile::tempdir().unwrap();
+        let output = temporary.path().join("invalid");
+        let native = RawV3U16Volume {
+            dimensions_zyx: [1, 1, 2],
+            voxels: vec![0; 2],
+        };
+        assert!(matches!(
+            write_v3_raw_u16_pyramid_with_origin(
+                &output,
+                &native,
+                [1.0; 3],
+                [0.0, f64::NAN, 0.0],
+                [1; 3],
+                1,
+            ),
+            Err(PyramidWriteError::InvalidOrigin(_))
+        ));
+        assert!(!output.exists());
+        assert!(matches!(
+            write_v3_raw_u16_pyramid_with_origin(
+                &output,
+                &native,
+                [f64::MAX / 2.0; 3],
+                [f64::MAX; 3],
+                [1; 3],
+                1,
+            ),
+            Err(PyramidWriteError::NonFiniteLevelGeometry)
+        ));
+        assert!(!output.exists());
     }
 }

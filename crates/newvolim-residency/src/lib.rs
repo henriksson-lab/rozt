@@ -21,8 +21,8 @@ use palace_core::gpu::{
     scene_dvr_dispatch, PortableChunkGrid, PortableDvrPageFrameInput, PortableDvrSceneChannel,
     PortableDvrSceneFrameInput, PortableDvrSceneLayer, PortableDvrSceneResidency,
     PortableDvrVolumeLevel, PortableFeedbackKey, PortablePageTable, PortableRayInterval,
-    PortableResidencyLoop, PortableResidencyStep, PortableResidencyTag, PortableTensorPage,
-    PortableTransferFunction, SceneDvrDispatch,
+    PortableResidencyLoop, PortableResidencyStep, PortableResidencyTag, PortableSurfaceEvent,
+    PortableTensorPage, PortableTransferFunction, SceneDvrDispatch,
 };
 use palace_core::{data::Vector, dim::D3};
 use serde::{Deserialize, Serialize};
@@ -93,6 +93,10 @@ pub struct PlanChannel {
     pub transfer_min: f32,
     pub transfer_max: f32,
     pub transfer_entries: Vec<[u8; 4]>,
+    #[serde(default)]
+    pub render_mode: u32,
+    #[serde(default)]
+    pub isosurface_value: f32,
 }
 
 /// One chunk the client must fetch: enough for the server to read it.
@@ -192,6 +196,7 @@ struct ChannelLoop {
 pub struct ClientResidency {
     plan: ScenePlan,
     rays: Vec<PortableRayInterval>,
+    surface_events: Vec<Option<PortableSurfaceEvent>>,
     loops: Vec<ChannelLoop>,
     cache: ChunkCache,
 }
@@ -199,7 +204,7 @@ pub struct ClientResidency {
 impl ClientResidency {
     /// Start a frame from a plan and its rays (as the wire words), over a cache from earlier
     /// frames. Every loop starts empty, exactly as the server's do.
-    pub fn new(plan: ScenePlan, ray_words: &[u32], cache: ChunkCache) -> Result<Self, String> {
+    pub fn new(mut plan: ScenePlan, ray_words: &[u32], cache: ChunkCache) -> Result<Self, String> {
         let rays = rays_from_words(ray_words)?;
         let pixels = plan.width as usize * plan.height as usize;
         if rays.len() != pixels {
@@ -213,6 +218,16 @@ impl ClientResidency {
         if plan.levels.len() != plan.layers.len() || plan.level_counts.len() != plan.layers.len() {
             return Err("plan levels do not match its layers".into());
         }
+        // The compact browser plan deliberately omits its per-pixel rays; they are regenerated
+        // locally immediately before this constructor. Fit the step here as well as on the
+        // server so an oblique ray through an anisotropic volume cannot make the otherwise valid
+        // scene packet fail admission.
+        let longest = rays
+            .iter()
+            .map(|ray| (ray.far() - ray.near()).max(0.0))
+            .fold(0.0_f32, f32::max);
+        let bounded = longest / PortableTransferFunction::MAX_DVR_SAMPLES_PER_RAY as f32;
+        plan.step = plan.step.max(bounded * (1.0 + 4.0 * f32::EPSILON));
         let mut loops = Vec::new();
         for (layer_index, layer) in plan.layers.iter().enumerate() {
             let grid = PortableChunkGrid::new(layer.dimensions_xyz, layer.chunk_shape_xyz)
@@ -247,6 +262,7 @@ impl ClientResidency {
         Ok(Self {
             plan,
             rays,
+            surface_events: vec![None; pixels],
             loops,
             cache,
         })
@@ -262,6 +278,24 @@ impl ClientResidency {
 
     pub fn into_cache(self) -> ChunkCache {
         self.cache
+    }
+
+    /// Insert screen-projected filled surfaces into the same ordered ray composition as the
+    /// image volume. The projection is independent of pyramid level, so callers may reuse it if
+    /// residency has to coarsen the image.
+    pub fn set_surface_events(
+        &mut self,
+        surface_events: Vec<Option<PortableSurfaceEvent>>,
+    ) -> Result<(), String> {
+        if surface_events.len() != self.rays.len() {
+            return Err(format!(
+                "frame has {} rays but {} surface events were given",
+                self.rays.len(),
+                surface_events.len()
+            ));
+        }
+        self.surface_events = surface_events;
+        Ok(())
     }
 
     fn request_for(&self, channel_loop: &ChannelLoop, chunk_index: u32) -> ChunkRequest {
@@ -406,12 +440,20 @@ impl ClientResidency {
                     channel.transfer_entries.clone(),
                 )
                 .ok_or("transfer function is invalid")?;
-                scene_channels.push(PortableDvrSceneChannel::with_residency(
-                    volume,
-                    transfer,
-                    PortableDvrSceneResidency::new(layer.chunk_shape_xyz, channel.tag)
-                        .ok_or("residency tag is outside the portable key")?,
-                ));
+                let mode = if channel.render_mode == 1 {
+                    palace_core::gpu::PortableDvrChannelMode::Isosurface
+                } else {
+                    palace_core::gpu::PortableDvrChannelMode::Volume
+                };
+                scene_channels.push(
+                    PortableDvrSceneChannel::with_residency(
+                        volume,
+                        transfer,
+                        PortableDvrSceneResidency::new(layer.chunk_shape_xyz, channel.tag)
+                            .ok_or("residency tag is outside the portable key")?,
+                    )
+                    .with_render_mode(mode, channel.isosurface_value),
+                );
                 loop_index += 1;
             }
             scene_layers
@@ -425,7 +467,9 @@ impl ClientResidency {
             self.plan.step,
             self.plan.opacity_reference,
         )
-        .ok_or("scene frame is not admitted")?;
+        .ok_or("scene frame is not admitted")?
+        .with_surface_events(self.surface_events.clone())
+        .ok_or("scene surface events are not admitted")?;
         Ok((input, table))
     }
 
@@ -627,6 +671,8 @@ mod tests {
                     transfer_min: 0.0,
                     transfer_max: 100.0,
                     transfer_entries: vec![[0, 0, 0, 0], [255, 255, 255, 255]],
+                    render_mode: 0,
+                    isosurface_value: 50.0,
                 }],
             }],
         }
@@ -640,6 +686,21 @@ mod tests {
                     .words()
             })
             .collect()
+    }
+
+    #[test]
+    fn client_fits_the_plan_step_to_locally_generated_long_rays() {
+        let long = PortableRayInterval::new([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 0.0, 4_096.0)
+            .unwrap()
+            .words();
+        let mut scene = plan(1, 1);
+        scene.step = 0.5;
+        let client = ClientResidency::new(scene, &long, ChunkCache::default()).unwrap();
+        assert!(client.plan().step > 0.5);
+        assert!(
+            (4_096.0 / client.plan().step).ceil()
+                <= PortableTransferFunction::MAX_DVR_SAMPLES_PER_RAY as f32
+        );
     }
 
     #[test]

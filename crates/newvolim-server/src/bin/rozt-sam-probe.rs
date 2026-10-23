@@ -392,6 +392,8 @@ fn select_single_channel(session: &mut LocalSession, selected: usize) -> Result<
                         channel.opacity
                     },
                     inverted: channel.inverted,
+                    volume_mode: newvolim_scene::ChannelVolumeMode::Volume,
+                    isosurface_value: ((channel.window_start + channel.window_end) * 0.5) as f32,
                 },
             )
             .map_err(|error| error.to_string())?;

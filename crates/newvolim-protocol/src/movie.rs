@@ -199,6 +199,8 @@ pub struct MovieChannelState {
     pub inverted: bool,
     #[serde(default)]
     pub rendering_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isosurface_value: Option<f32>,
 }
 
 const fn default_true() -> bool {
@@ -1242,6 +1244,7 @@ mod tests {
             opacity: 1.0,
             inverted: false,
             rendering_mode: "composite".into(),
+            isosurface_value: None,
         };
         assert!(channel(Some("DAPI"), 0).same_source(&channel(Some("DAPI"), 3)));
         assert!(!channel(Some("DAPI"), 0).same_source(&channel(Some("GFP"), 0)));

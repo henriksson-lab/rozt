@@ -87,6 +87,18 @@ pub const OPERATIONS: &[Operation] = &[
     // Dataset discovery.
     op("GET", "/v1/datasets", "datasets.list", Read),
     op("POST", "/v1/datasets/rescan", "datasets.rescan", Write),
+    op(
+        "POST",
+        "/v1/datasets/metadata/refresh",
+        "datasets.metadata.refresh",
+        Read,
+    ),
+    op(
+        "PATCH",
+        "/v1/datasets/metadata",
+        "datasets.metadata.patch",
+        Write,
+    ),
     op("GET", "/v1/collections", "collections.list", Read),
     op(
         "POST",
@@ -160,9 +172,25 @@ pub const OPERATIONS: &[Operation] = &[
     // Jobs.
     op("GET", "/v1/job-definitions", "jobs.definitions", Read),
     op("GET", "/v1/job-output-roots", "jobs.output_roots", Read),
+    op("POST", "/v1/uploads", "uploads.create", Jobs),
+    op("GET", "/v1/uploads/{id}", "uploads.status", Read),
+    op("DELETE", "/v1/uploads/{id}", "uploads.delete", Jobs),
+    op(
+        "POST",
+        "/v1/uploads/{id}/complete",
+        "uploads.complete",
+        Jobs,
+    ),
+    op(
+        "PUT",
+        "/v1/uploads/{id}/files/{index}",
+        "uploads.append",
+        Jobs,
+    ),
     op("GET", "/v1/jobs", "jobs.list", Read),
     op("POST", "/v1/jobs", "jobs.submit", Jobs),
     op("GET", "/v1/jobs/notifications", "jobs.notifications", Read),
+    op("DELETE", "/v1/jobs/completed", "jobs.clear_completed", Jobs),
     op("GET", "/v1/jobs/{id}", "jobs.detail", Read),
     op("DELETE", "/v1/jobs/{id}", "jobs.clear", Jobs),
     op("GET", "/v1/jobs/{id}/progress", "jobs.progress", Read),
@@ -693,6 +721,37 @@ pub const OPERATIONS: &[Operation] = &[
         "display.settings_edit",
         View,
     ),
+    // Explicitly imported, dataset-bound physical surfaces, separate from QuPath ROIs.
+    op(
+        "GET",
+        "/v1/datasets/{dataset}/physical-objects",
+        "physical_objects.list",
+        Read,
+    ),
+    op(
+        "POST",
+        "/v1/datasets/{dataset}/physical-objects",
+        "physical_objects.import",
+        Write,
+    ),
+    op(
+        "DELETE",
+        "/v1/datasets/{dataset}/physical-objects",
+        "physical_objects.clear",
+        Write,
+    ),
+    op(
+        "PATCH",
+        "/v1/datasets/{dataset}/physical-objects/{id}",
+        "physical_objects.display",
+        Write,
+    ),
+    op(
+        "DELETE",
+        "/v1/datasets/{dataset}/physical-objects/{id}",
+        "physical_objects.delete",
+        Write,
+    ),
     // Annotations.
     op(
         "GET",
@@ -710,6 +769,12 @@ pub const OPERATIONS: &[Operation] = &[
         "GET",
         "/v1/datasets/{dataset}/annotations/projection",
         "annotations.projection",
+        Read,
+    ),
+    op(
+        "POST",
+        "/v1/datasets/{dataset}/landmarks/surface-pick",
+        "landmarks.surface_pick",
         Read,
     ),
     op(

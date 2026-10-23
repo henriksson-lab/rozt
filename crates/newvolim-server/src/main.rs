@@ -5,7 +5,7 @@
 //! separate Stage-3/4 work; they must not be silently inferred from this local service.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     io::{BufReader, Read},
     net::SocketAddr,
     path::{Component, Path, PathBuf},
@@ -29,10 +29,12 @@ mod job_store;
 mod model_catalog;
 mod movie_job;
 mod movie_store;
+mod physical_object_store;
 mod pyramid_job;
 mod sam_mask_store;
 mod sam_worker;
 mod tracking;
+mod upload_store;
 mod view_store;
 use annotation_snapshot_store::AnnotationSnapshotStore;
 use annotation_store::{
@@ -47,6 +49,7 @@ use model_catalog::{BaseModelRuntime, ModelCatalog};
 use movie_store::MovieStore;
 use sam_mask_store::SamMaskStore;
 use sam_worker::{SamImage, SamWorker};
+use upload_store::{UploadStore, UPLOAD_CHUNK_SIZE};
 use view_store::ViewStore;
 
 use axum::{
@@ -66,7 +69,6 @@ use blockflow::sam::{apply_binary_mask_strokes, MaskRasterShape, Sam2Variant};
 use bytes::Bytes;
 use clap::{Parser, Subcommand, ValueEnum};
 use newvolim_io::{read_array_info, read_dataset_metadata, LocalSourcePolicy};
-#[cfg(test)]
 use newvolim_portable::routes::scene_route_frame;
 use newvolim_portable::{
     render_budget::is_unrenderable,
@@ -81,25 +83,28 @@ use newvolim_portable::{
     session::{DatasetPixels, LayerChannelSummary, LocalSession},
 };
 use newvolim_protocol::{
-    decode_sam_mask_patch, encode_sam_preview_binary, AccessClass, AnnotationSnapshot,
-    AnnotationSnapshotCreate, AnnotationSnapshotSummary, AuthSession, JobDetail, JobEventPage,
-    JobLabelPreviewSummary, JobLogSlice, JobNotification, JobNotificationReason,
-    JobOutputRootSummary, JobOutputTarget, JobRunProgress, JobSubmission, JobSummary,
-    LabelTileQuery, LoginRequest, ModelAliasRequest, ModelArchiveRequest, ModelTrainingScope,
-    MovieProject, MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate,
-    MovieRenderJobPayload, ObjectOverlayRequest, ObjectsQuery, OperationPolicy, OrthogonalPlane,
-    SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamMaskCandidate, SamMaskMode,
-    SamMaskSessionCreate, SamMaskSessionState, SamMaskShape, SamMaskStroke, SamPreviewRequest,
-    SamPreviewResponse, SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection,
-    SamPropagationRequest, SamPropagationStatus, SamRleMask, SamWorkArea, SamWorkAreaCreate,
-    SamWorkAreaImageRecipe, SamWorkAreaPublishedResult, SamWorkAreaUpdate,
+    decode_sam_mask_patch, encode_sam_preview_binary, AccessClass, AnnotationLayerCreateRequest,
+    AnnotationSnapshot, AnnotationSnapshotCreate, AnnotationSnapshotSummary, AuthSession,
+    BulkImageMetadataPatchRequest, BulkImageMetadataPatchResponse, DatasetCatalogMetadata,
+    ImageMetadataKeySummary, ImageMetadataPatchOperation, ImageMetadataPatchResult,
+    ImageMetadataPatchStatus, JobDetail, JobEventPage, JobLabelPreviewSummary, JobLogSlice,
+    JobNotification, JobNotificationReason, JobOutputRootSummary, JobOutputTarget, JobRunProgress,
+    JobSubmission, JobSummary, LabelTileQuery, LoginRequest, ModelAliasRequest,
+    ModelArchiveRequest, ModelTrainingScope, MovieProject, MovieProjectCreate, MovieProjectSummary,
+    MovieProjectUpdate, MovieRenderJobPayload, ObjectOverlayRequest, ObjectsQuery, OperationPolicy,
+    OrthogonalPlane, SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamMaskCandidate,
+    SamMaskMode, SamMaskSessionCreate, SamMaskSessionState, SamMaskShape, SamMaskStroke,
+    SamPreviewRequest, SamPreviewResponse, SamPromptSet, SamPropagationCommitRequest,
+    SamPropagationCorrection, SamPropagationRequest, SamPropagationStatus, SamRleMask, SamWorkArea,
+    SamWorkAreaCreate, SamWorkAreaImageRecipe, SamWorkAreaPublishedResult, SamWorkAreaUpdate,
     SegmentationDimensionality, SegmentationModelRevision, SegmentationPromptCapability,
-    SegmentationTaskKind, SelectedLabel3dRequest, TrainSamDecoderJobPayload,
-    MAX_SAM_MASK_PATCH_BYTES, SAM_MASK_PATCH_CONTENT_TYPE, SAM_PREVIEW_BINARY_CONTENT_TYPE,
+    SegmentationTaskKind, SelectedLabel3dRequest, TrainSamDecoderJobPayload, UploadCreateRequest,
+    UploadSessionSummary, MAX_SAM_MASK_PATCH_BYTES, SAM_MASK_PATCH_CONTENT_TYPE,
+    SAM_PREVIEW_BINARY_CONTENT_TYPE,
 };
 use newvolim_render::{ColorEncoding, ColorFormat, DepthAttachment, PhysicalExtent, RenderTarget};
 use newvolim_residency::points::MarkerSet;
-use newvolim_scene::{qupath::Annotation as QuPathAnnotation, qupath_geojson};
+use newvolim_scene::{qupath::Annotation as QuPathAnnotation, qupath_geojson, LayerId};
 use palace_frame::{
     render_local_zarr_orthogonal_at_png, render_local_zarr_with_camera_attachments, CameraControls,
     FrameSize,
@@ -108,7 +113,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::io::ReaderStream;
-use tower_http::{cors::CorsLayer, services::ServeDir};
+use tower_http::{cors::CorsLayer, services::ServeDir, set_header::SetResponseHeaderLayer};
 
 /// Bounds a single unauthenticated loopback frame request before it reaches the renderer.
 const MAX_FRAME_PIXELS: u64 = 16 * 1024 * 1024;
@@ -144,6 +149,11 @@ struct Args {
     #[arg(long, value_name = "DIR")]
     dataset_dir: Vec<PathBuf>,
 
+    /// Named local catalog source. The directory is scanned recursively like `--dataset-dir`,
+    /// while the stable ID and display name identify its tab in the browser. Repeat as needed.
+    #[arg(long, value_name = "ID=DIR")]
+    catalog_source: Vec<String>,
+
     /// Recursively discover `*.rozt-analysis/collection.json` artifacts below this directory.
     /// Repeat for multiple shared or project-specific analysis roots. When omitted, dataset and
     /// job-output roots are scanned for collections as well.
@@ -174,6 +184,11 @@ struct Args {
     /// must be under an --allow-root and is included in dataset discovery.
     #[arg(long, value_name = "ID=DIR")]
     job_output_root: Vec<String>,
+
+    /// Permit configured job-output paths to traverse pre-existing symbolic links. Disabled by
+    /// default so browser-submitted relative paths remain beneath the selected physical root.
+    #[arg(long)]
+    allow_job_output_symlinks: bool,
 
     /// Fixed local compute-profile memory ceiling passed to jobs and cache planners.
     #[arg(long, default_value_t = 8 * 1024 * 1024 * 1024_u64)]
@@ -565,6 +580,7 @@ struct AppState {
     annotations: AnnotationStore,
     features: FeatureStore,
     jobs: JobStore,
+    uploads: UploadStore,
     auth: AuthStore,
     /// Browser-safe immutable model revisions. Checkpoint paths remain private to the server.
     model_catalog: ModelCatalog,
@@ -585,12 +601,21 @@ struct RegistryConfig {
     directories: Vec<PathBuf>,
     output_roots: Vec<JobOutputRoot>,
     listing_roots: Vec<PathBuf>,
+    sources: Vec<CatalogSourceConfig>,
     analysis_roots: Vec<PathBuf>,
     collections: CollectionCatalog,
     policy: LocalSourcePolicy,
     /// Plate roots are indexed by the explicit dataset rescan. Listing plates is then a
     /// metadata-only operation; individual wells are expanded only when a plate is opened.
     plates: Arc<RwLock<PlateCatalog>>,
+}
+
+#[derive(Clone, Debug)]
+struct CatalogSourceConfig {
+    id: String,
+    display_name: String,
+    root: Option<PathBuf>,
+    writable: bool,
 }
 
 impl AppState {
@@ -652,6 +677,22 @@ impl AppState {
             .collect();
         Ok(DatasetList {
             datasets: names,
+            sources: self
+                .registry_config
+                .sources
+                .iter()
+                .map(|source| CatalogSource {
+                    id: source.id.clone(),
+                    display_name: source.display_name.clone(),
+                    kind: CatalogSourceKind::Local,
+                    capabilities: CatalogSourceCapabilities {
+                        refresh: true,
+                        write_metadata: source.writable,
+                    },
+                    error: None,
+                })
+                .collect(),
+            metadata_keys: metadata_key_summaries(&entries),
             entries,
             plates,
         })
@@ -667,6 +708,7 @@ struct SessionStore {
     sessions: Arc<Mutex<HashMap<String, LocalSession>>>,
     revisions: Arc<Mutex<HashMap<String, String>>>,
     pixels: DatasetPixels,
+    physical_objects: physical_object_store::PhysicalObjectStore,
 }
 
 impl Default for SessionStore {
@@ -675,6 +717,7 @@ impl Default for SessionStore {
             sessions: Default::default(),
             revisions: Default::default(),
             pixels: Default::default(),
+            physical_objects: Default::default(),
         }
     }
 }
@@ -685,7 +728,28 @@ impl SessionStore {
             sessions: Default::default(),
             revisions: Default::default(),
             pixels,
+            physical_objects: Default::default(),
         }
+    }
+
+    fn with_physical_state(mut self, root: Option<PathBuf>) -> Self {
+        self.physical_objects = physical_object_store::PhysicalObjectStore::with_root(root);
+        self
+    }
+
+    fn attach_physical_objects(
+        &self,
+        root: &Path,
+        mut session: LocalSession,
+    ) -> Result<LocalSession, String> {
+        // Unitless images remain viewable; they cannot import physical surfaces.
+        if physical_object_store::PhysicalObjectStore::supports_units(&session) {
+            let objects = self.physical_objects.list(root, &session)?;
+            session
+                .set_registered_surfaces(objects.annotations)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(session)
     }
 
     /// A snapshot of the dataset's session, opening it on first use: the dataset is opened and
@@ -698,7 +762,7 @@ impl SessionStore {
             .lock()
             .map_err(|_| "portable session store lock was poisoned".to_owned())?;
         if let Some(session) = sessions.get(dataset) {
-            return Ok(session.clone());
+            return self.attach_physical_objects(root, session.clone());
         }
         let mut session = LocalSession::with_dataset_pixels(self.pixels.clone());
         session
@@ -708,7 +772,7 @@ impl SessionStore {
             .prepare_default_portable_image_layer()
             .map_err(|error| error.to_string())?;
         sessions.insert(dataset.to_owned(), session.clone());
-        Ok(session)
+        self.attach_physical_objects(root, session)
     }
 
     /// Stable identity for immutable image tile URLs. Metadata is hashed only once per opened
@@ -909,6 +973,7 @@ fn render_volume_frame(
                 empty_scene_frame(request)?,
                 markers,
                 true,
+                false,
             )?;
             let (png, pfm) =
                 palace_png::encode_portable_frame_attachments(&attachments).into_parts();
@@ -928,6 +993,7 @@ fn render_volume_frame(
                     attachments,
                     markers,
                     !matches!(route, RouteRenderer::Native),
+                    matches!(route, RouteRenderer::Demand),
                 )?;
                 let (png, pfm) =
                     palace_png::encode_portable_frame_attachments(&attachments).into_parts();
@@ -1064,17 +1130,48 @@ struct Health {
 #[serde(rename_all = "camelCase")]
 struct DatasetList {
     datasets: Vec<String>,
+    sources: Vec<CatalogSource>,
     entries: Vec<DatasetListEntry>,
+    #[serde(default)]
+    metadata_keys: Vec<ImageMetadataKeySummary>,
     /// Small plate records used to decorate the file tree without loading any wells or pixels.
     plates: Vec<PlateListEntry>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct CatalogSource {
+    id: String,
+    display_name: String,
+    kind: CatalogSourceKind,
+    capabilities: CatalogSourceCapabilities,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum CatalogSourceKind {
+    Local,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogSourceCapabilities {
+    refresh: bool,
+    write_metadata: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct DatasetListEntry {
     name: String,
+    source_id: String,
     /// Safe path components relative to a configured discovery directory.
     path: Vec<String>,
+    /// Exact local location for datasets exposed by an authorized catalog source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    absolute_path: Option<String>,
     /// For an overlay dataset: the name of the image dataset it overlays, when that image is
     /// itself registered.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1082,6 +1179,8 @@ struct DatasetListEntry {
     /// For an image dataset: the overlay datasets that point at it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     overlays: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<DatasetCatalogMetadata>,
 }
 
 #[derive(Serialize)]
@@ -1204,10 +1303,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (render_queue, queue_receiver) = mpsc::channel(8);
     tokio::spawn(render_dispatcher(queue_receiver));
     let policy = LocalSourcePolicy::new(args.allow_root)?;
-    let output_roots = parse_job_output_roots(&args.job_output_root, &policy)?;
+    let output_roots = parse_job_output_roots(
+        &args.job_output_root,
+        &policy,
+        args.allow_job_output_symlinks,
+    )?;
     let state_root = args.state_dir.clone().or_else(default_state_dir);
     let collection_catalog = CollectionCatalog::open(state_root.as_deref())?;
-    let dataset_directories = args.dataset_dir.clone();
+    let mut sources = parse_catalog_sources(&args.catalog_source, &args.dataset_dir, &policy)?;
+    let dataset_directories = sources
+        .iter()
+        .filter_map(|source| source.root.clone())
+        .collect::<Vec<_>>();
     let mut listing_roots = dataset_directories
         .iter()
         .map(|directory| policy.authorize(directory))
@@ -1215,7 +1322,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for output in &output_roots {
         if !listing_roots.contains(&output.path) {
             listing_roots.push(output.path.clone());
+            sources.push(CatalogSourceConfig {
+                id: unique_catalog_source_id(&output.id, &sources, &output.path),
+                display_name: output.id.clone(),
+                root: Some(output.path.clone()),
+                writable: true,
+            });
         }
+    }
+    if !args.dataset.is_empty() {
+        sources.push(CatalogSourceConfig {
+            id: unique_catalog_source_id("explicit", &sources, Path::new("explicit")),
+            display_name: "Explicit datasets".to_owned(),
+            root: None,
+            writable: true,
+        });
     }
     let analysis_roots = if args.analysis_root.is_empty() {
         output_roots.iter().map(|root| root.path.clone()).collect()
@@ -1230,6 +1351,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         directories: dataset_directories.clone(),
         output_roots: output_roots.clone(),
         listing_roots: listing_roots.clone(),
+        sources: sources.clone(),
         analysis_roots,
         collections: collection_catalog,
         policy: policy.clone(),
@@ -1244,12 +1366,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         parse_dataset_registry(args.dataset, Vec::new(), &[], &policy)?
     };
     let overlays = HashMap::new();
-    let dataset_entries = with_overlay_entries(
-        dataset_list_entries(&datasets, &listing_roots),
+    let mut dataset_entries = with_overlay_entries(
+        dataset_list_entries(&datasets, &sources),
         &datasets,
         &overlays,
-        &listing_roots,
+        &sources,
     );
+    hydrate_dataset_metadata(&mut dataset_entries, &datasets);
     let maximum_memory = args.job_max_memory_per_node;
     let mut checkpoint_digests = CheckpointDigestCache::open(state_root.as_deref());
     let sam_checkpoint = args.sam_checkpoint.clone();
@@ -1381,6 +1504,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(root) => ViewStore::open(root.join("views"))?,
         None => ViewStore::default(),
     };
+    let uploads = UploadStore::open(
+        state_root
+            .as_ref()
+            .map(|root| root.join("uploads"))
+            .unwrap_or_else(|| PathBuf::from("/tmp/rozt-uploads")),
+    )?;
     let state = AppState {
         datasets: Arc::new(RwLock::new(datasets)),
         overlays: Arc::new(RwLock::new(overlays)),
@@ -1388,10 +1517,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         registry_config,
         render_queue,
         next_session_id: Arc::new(AtomicU64::new(1)),
-        sessions: SessionStore::with_pixels(pixels),
+        sessions: SessionStore::with_pixels(pixels).with_physical_state(
+            state_root
+                .as_ref()
+                .map(|root| root.join("physical-objects")),
+        ),
         annotations: AnnotationStore::default(),
         features: FeatureStore::with_state_root(state_root),
         jobs,
+        uploads,
         auth,
         model_catalog,
         sam: args.sam_checkpoint.map(SamWorker::start),
@@ -1533,6 +1667,11 @@ fn app_router(
         .route("/v1/frames", get(frame_socket))
         .route("/v1/datasets", get(list_datasets))
         .route("/v1/datasets/rescan", post(rescan_datasets))
+        .route(
+            "/v1/datasets/metadata/refresh",
+            post(refresh_dataset_metadata_catalog),
+        )
+        .route("/v1/datasets/metadata", patch(patch_dataset_metadata))
         .route("/v1/collections", get(list_collections))
         .route("/v1/collections/rescan", post(rescan_collections))
         .route("/v1/collections/{id}", get(get_collection))
@@ -1564,8 +1703,16 @@ fn app_router(
         .route("/v1/plates/{id}", get(get_plate))
         .route("/v1/job-definitions", get(job_definitions))
         .route("/v1/job-output-roots", get(job_output_roots))
+        .route("/v1/uploads", post(create_upload))
+        .route("/v1/uploads/{id}", get(get_upload).delete(delete_upload))
+        .route("/v1/uploads/{id}/complete", post(complete_upload))
+        .route(
+            "/v1/uploads/{id}/files/{index}",
+            put(append_upload).layer(DefaultBodyLimit::max(UPLOAD_CHUNK_SIZE)),
+        )
         .route("/v1/jobs", get(list_jobs).post(submit_job))
         .route("/v1/jobs/notifications", get(job_notifications))
+        .route("/v1/jobs/completed", delete(clear_completed_jobs))
         .route("/v1/jobs/{id}", get(job_detail).delete(clear_job))
         .route("/v1/jobs/{id}/progress", get(job_progress))
         .route("/v1/jobs/{id}/events", get(job_events))
@@ -1842,12 +1989,27 @@ fn app_router(
             get(dataset_object_markers),
         )
         .route(
+            "/v1/datasets/{dataset}/physical-objects",
+            get(physical_objects)
+                .post(import_physical_objects)
+                .delete(clear_physical_objects)
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route(
+            "/v1/datasets/{dataset}/physical-objects/{id}",
+            patch(edit_physical_object).delete(remove_physical_object),
+        )
+        .route(
             "/v1/datasets/{dataset}/annotations",
             get(annotation_layers).post(create_annotation_layer),
         )
         .route(
             "/v1/datasets/{dataset}/annotations/projection",
             get(annotation_projection),
+        )
+        .route(
+            "/v1/datasets/{dataset}/landmarks/surface-pick",
+            post(landmark_surface_pick),
         )
         .route(
             "/v1/datasets/{dataset}/annotations/roi-tables",
@@ -1950,7 +2112,15 @@ fn app_router(
         );
     match page_dir {
         // Static files only where no API route matched; `index.html` for directory requests.
-        Some(dir) => router.fallback_service(ServeDir::new(dir)),
+        Some(dir) => router
+            .fallback_service(ServeDir::new(dir))
+            // Trunk fingerprints assets and replaces index.html atomically. Revalidation keeps a
+            // browser from pairing a cached index with assets removed by a later build. Static
+            // files still use conditional requests, so an unchanged 50 MiB Wasm file returns 304.
+            .layer(SetResponseHeaderLayer::overriding(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-cache"),
+            )),
         None => router,
     }
 }
@@ -1959,11 +2129,6 @@ type ApiError = (StatusCode, String);
 
 fn annotation_dataset(state: &AppState, dataset: &str) -> Result<PathBuf, ApiError> {
     state.resolve_dataset(dataset)
-}
-
-#[derive(Deserialize)]
-struct NewAnnotationLayer {
-    name: String,
 }
 
 async fn annotation_layers(
@@ -1981,12 +2146,23 @@ async fn annotation_layers(
 async fn create_annotation_layer(
     State(state): State<AppState>,
     AxumPath(dataset): AxumPath<String>,
-    Json(body): Json<NewAnnotationLayer>,
+    Json(body): Json<AnnotationLayerCreateRequest>,
 ) -> Result<Json<AnnotationLayer>, ApiError> {
     let root = annotation_dataset(&state, &dataset)?;
+    let source_revision = state
+        .sessions
+        .revision_for(&dataset, &root)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     state
         .annotations
-        .create(&dataset, &root, body.name)
+        .create(
+            &dataset,
+            &root,
+            body.name,
+            body.kind,
+            source_revision,
+            body.coordinate_system,
+        )
         .map(Json)
         .map_err(|message| (StatusCode::BAD_REQUEST, message))
 }
@@ -2013,6 +2189,90 @@ async fn delete_annotation_layer(
         .remove_layer(&dataset, &root, layer)
         .map(|()| StatusCode::NO_CONTENT)
         .map_err(|message| (StatusCode::NOT_FOUND, message))
+}
+
+async fn physical_objects(
+    State(state): State<AppState>,
+    AxumPath(dataset): AxumPath<String>,
+) -> Result<Json<physical_object_store::Document>, ApiError> {
+    let root = state.resolve_dataset(&dataset)?;
+    let session = state
+        .sessions
+        .session_for(&dataset, &root)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    state
+        .sessions
+        .physical_objects
+        .list(&root, &session)
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+async fn import_physical_objects(
+    State(state): State<AppState>,
+    AxumPath(dataset): AxumPath<String>,
+    Json(document): Json<physical_object_store::Document>,
+) -> Result<Json<physical_object_store::Document>, ApiError> {
+    let root = state.resolve_dataset(&dataset)?;
+    let session = state
+        .sessions
+        .session_for(&dataset, &root)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    state
+        .sessions
+        .physical_objects
+        .merge(&root, &session, document)
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+async fn clear_physical_objects(
+    State(state): State<AppState>,
+    AxumPath(dataset): AxumPath<String>,
+) -> Result<Json<physical_object_store::Document>, ApiError> {
+    let root = state.resolve_dataset(&dataset)?;
+    let session = state
+        .sessions
+        .session_for(&dataset, &root)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    state
+        .sessions
+        .physical_objects
+        .clear(&root, &session)
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+async fn edit_physical_object(
+    State(state): State<AppState>,
+    AxumPath((dataset, id)): AxumPath<(String, u64)>,
+    Json(edit): Json<physical_object_store::DisplayEdit>,
+) -> Result<Json<physical_object_store::Document>, ApiError> {
+    let root = state.resolve_dataset(&dataset)?;
+    let session = state
+        .sessions
+        .session_for(&dataset, &root)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    state
+        .sessions
+        .physical_objects
+        .edit(&root, &session, id, edit)
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+async fn remove_physical_object(
+    State(state): State<AppState>,
+    AxumPath((dataset, id)): AxumPath<(String, u64)>,
+) -> Result<Json<physical_object_store::Document>, ApiError> {
+    let root = state.resolve_dataset(&dataset)?;
+    let session = state
+        .sessions
+        .session_for(&dataset, &root)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    state
+        .sessions
+        .physical_objects
+        .remove(&root, &session, id)
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
 #[derive(Deserialize)]
@@ -2261,6 +2521,93 @@ async fn annotation_projection(
         .map_err(|message| (StatusCode::BAD_REQUEST, message))
 }
 
+async fn landmark_surface_pick(
+    State(state): State<AppState>,
+    AxumPath(dataset): AxumPath<String>,
+    Json(request): Json<newvolim_protocol::LandmarkSurfacePickRequest>,
+) -> Result<Json<newvolim_protocol::LandmarkSurfacePickResponse>, ApiError> {
+    validate_render_extent(request.width, request.height, RenderView::Volume)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    if request.pixel[0] >= request.width || request.pixel[1] >= request.height {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "pick pixel is outside the frame".into(),
+        ));
+    }
+    let size = FrameSize::new(request.width, request.height)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+    let controls = CameraControls {
+        orbit_delta: [0, 0],
+        zoom: request.zoom,
+        orientation: Some(request.orientation),
+        focus_xyz: request.focus_xyz,
+    }
+    .validate()
+    .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+    let root = annotation_dataset(&state, &dataset)?;
+    let mut session = state
+        .sessions
+        .session_for(&dataset, &root)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    let result = tokio::task::spawn_blocking(move || {
+        session
+            .retain_isosurface_target(
+                LayerId(request.layer_id),
+                request.channel,
+                request.isosurface_value,
+            )
+            .map_err(|error| error.to_string())?;
+        let draw = NativePortableDrawRequest {
+            orientation: controls.orientation,
+            focus_xyz: controls.focus_xyz,
+            origin_xyz: [0; 3],
+            extent_xyz: [1; 3],
+            width: size.width,
+            height: size.height,
+            orbit_x: controls.orbit_delta[0],
+            orbit_y: controls.orbit_delta[1],
+            zoom: controls.zoom,
+        };
+        let frame = scene_route_frame(&session, draw)?;
+        let index = request.pixel[1] as usize * request.width as usize + request.pixel[0] as usize;
+        let distance = *frame
+            .attachments
+            .first_opacity_distance
+            .get(index)
+            .ok_or("renderer omitted the selected pixel depth")?;
+        if !distance.is_finite() {
+            return Err("the selected pixel does not hit the chosen isosurface".into());
+        }
+        let ray = frame
+            .rays
+            .get(index)
+            .ok_or("renderer omitted the selected pixel ray")?;
+        let physical_xyz = std::array::from_fn(|axis| {
+            ray.origin[axis] + ray.direction[axis] * f64::from(distance)
+        });
+        let voxel_xyz = session
+            .physical_point_voxel_xyz_f64(physical_xyz)
+            .map_err(|error| error.to_string())?;
+        Ok(newvolim_protocol::LandmarkSurfacePickResponse {
+            request_id: request.request_id,
+            physical_xyz,
+            voxel_xyz,
+            layer_id: request.layer_id,
+            channel: request.channel,
+            isosurface_value: request.isosurface_value,
+        })
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "landmark surface picker stopped unexpectedly".into(),
+        )
+    })?
+    .map_err(|message| (StatusCode::UNPROCESSABLE_ENTITY, message))?;
+    Ok(Json(result))
+}
+
 /// One channel edit for a dataset's portable session, over HTTP or the frame socket.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2483,9 +2830,98 @@ fn protocol_metadata_document(
 }
 
 fn resolved_image_group(root: &Path) -> Result<PathBuf, String> {
-    blockflow::ome_zarr::OmeVolumePyramid::open(root, 0, 0)
-        .map(|pyramid| pyramid.image_root().to_owned())
-        .map_err(|error| error.to_string())
+    blockflow::ome_zarr::resolve_ome_image_group(root).map_err(|error| error.to_string())
+}
+
+fn catalog_metadata(root: &Path) -> DatasetCatalogMetadata {
+    let loaded = (|| -> Result<DatasetCatalogMetadata, String> {
+        let image_group = resolved_image_group(root)?;
+        let snapshot = blockflow::image_metadata::read_image_metadata(&image_group)
+            .map_err(|error| error.to_string())?;
+        let metadata_path = if image_group.join("zarr.json").is_file() {
+            image_group.join("zarr.json")
+        } else {
+            image_group.join(".zattrs")
+        };
+        let writable = std::fs::metadata(metadata_path)
+            .map(|metadata| !metadata.permissions().readonly())
+            .unwrap_or(false);
+        Ok(DatasetCatalogMetadata {
+            revision: snapshot.revision,
+            writable,
+            properties: protocol_metadata_document(snapshot.document).properties,
+            error: None,
+        })
+    })();
+    loaded.unwrap_or_else(|error| DatasetCatalogMetadata {
+        revision: String::new(),
+        writable: false,
+        properties: BTreeMap::new(),
+        error: Some(error),
+    })
+}
+
+fn refresh_catalog_entry(state: &AppState, dataset: &str, metadata: DatasetCatalogMetadata) {
+    if let Ok(mut entries) = state.dataset_entries.write() {
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.name == dataset) {
+            entry.metadata = Some(metadata);
+        }
+    }
+}
+
+fn metadata_property_kind(property: &newvolim_protocol::ImageMetadataProperty) -> &'static str {
+    use newvolim_protocol::ImageMetadataProperty::*;
+    match property {
+        Categorical { .. } => "categorical",
+        String { .. } => "string",
+        Boolean { .. } => "boolean",
+        Integer { .. } => "integer",
+        Float { .. } => "float",
+    }
+}
+
+fn metadata_property_value(property: &newvolim_protocol::ImageMetadataProperty) -> String {
+    use newvolim_protocol::ImageMetadataProperty::*;
+    match property {
+        Categorical { value, .. } | String { value, .. } => value.clone(),
+        Boolean { value, .. } => value.to_string(),
+        Integer { value, .. } => value.to_string(),
+        Float { value, .. } => value.to_string(),
+    }
+}
+
+fn metadata_key_summaries(entries: &[DatasetListEntry]) -> Vec<ImageMetadataKeySummary> {
+    let mut summaries = BTreeMap::<String, (String, usize, HashSet<String>, bool)>::new();
+    for metadata in entries.iter().filter_map(|entry| entry.metadata.as_ref()) {
+        for (key, property) in &metadata.properties {
+            let kind = metadata_property_kind(property).to_owned();
+            let value = metadata_property_value(property);
+            let summary = summaries
+                .entry(key.clone())
+                .or_insert_with(|| (kind.clone(), 0, HashSet::new(), false));
+            summary.1 += 1;
+            summary.3 |= summary.0 != kind;
+            if summary.2.len() < 128 {
+                summary.2.insert(value);
+            }
+        }
+    }
+    summaries
+        .into_iter()
+        .map(
+            |(key, (property_type, present, values, inconsistent_type))| {
+                let mut values = values.into_iter().collect::<Vec<_>>();
+                values.sort();
+                ImageMetadataKeySummary {
+                    key,
+                    property_type,
+                    present,
+                    values,
+                    inconsistent_type,
+                }
+            },
+        )
+        .collect()
 }
 
 async fn dataset_image_metadata(
@@ -2493,7 +2929,9 @@ async fn dataset_image_metadata(
     AxumPath(dataset): AxumPath<String>,
 ) -> Result<Json<newvolim_protocol::DatasetImageMetadata>, ApiError> {
     let root = state.resolve_dataset(&dataset)?;
-    tokio::task::spawn_blocking(move || {
+    let update_state = state.clone();
+    let update_dataset = dataset.clone();
+    let response = tokio::task::spawn_blocking(move || {
         let image_group = resolved_image_group(&root)?;
         let snapshot = blockflow::image_metadata::read_image_metadata(&image_group)
             .map_err(|error| error.to_string())?;
@@ -2514,8 +2952,18 @@ async fn dataset_image_metadata(
     })
     .await
     .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
-    .map(Json)
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))
+    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    refresh_catalog_entry(
+        &update_state,
+        &update_dataset,
+        DatasetCatalogMetadata {
+            revision: response.revision.clone(),
+            writable: response.writable,
+            properties: response.document.properties.clone(),
+            error: None,
+        },
+    );
+    Ok(Json(response))
 }
 
 async fn replace_dataset_image_metadata(
@@ -2524,7 +2972,9 @@ async fn replace_dataset_image_metadata(
     Json(request): Json<newvolim_protocol::ReplaceImageMetadataRequest>,
 ) -> Result<Json<newvolim_protocol::DatasetImageMetadata>, ApiError> {
     let root = state.resolve_dataset(&dataset)?;
-    tokio::task::spawn_blocking(move || {
+    let update_state = state.clone();
+    let update_dataset = dataset.clone();
+    let response = tokio::task::spawn_blocking(move || {
         let image_group = resolved_image_group(&root)?;
         let replacement = blockflow_metadata_document(request.document)?;
         let snapshot = blockflow::image_metadata::replace_image_metadata(
@@ -2543,7 +2993,6 @@ async fn replace_dataset_image_metadata(
     })
     .await
     .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
-    .map(Json)
     .map_err(|message: String| {
         let status = if message.contains("revision conflict") {
             StatusCode::CONFLICT
@@ -2551,7 +3000,179 @@ async fn replace_dataset_image_metadata(
             StatusCode::BAD_REQUEST
         };
         (status, message)
+    })?;
+    refresh_catalog_entry(
+        &update_state,
+        &update_dataset,
+        DatasetCatalogMetadata {
+            revision: response.revision.clone(),
+            writable: response.writable,
+            properties: response.document.properties.clone(),
+            error: None,
+        },
+    );
+    Ok(Json(response))
+}
+
+async fn patch_dataset_metadata(
+    State(state): State<AppState>,
+    Json(request): Json<BulkImageMetadataPatchRequest>,
+) -> Result<Json<BulkImageMetadataPatchResponse>, ApiError> {
+    if request.dataset_ids.is_empty() || request.dataset_ids.len() > 10_000 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "bulk metadata edit needs 1 to 10000 datasets".into(),
+        ));
+    }
+    let unique = request.dataset_ids.iter().collect::<HashSet<_>>();
+    if unique.len() != request.dataset_ids.len() {
+        return Err((StatusCode::BAD_REQUEST, "duplicate dataset ID".into()));
+    }
+    let operation_key = match &request.operation {
+        ImageMetadataPatchOperation::Set { key, .. }
+        | ImageMetadataPatchOperation::Remove { key } => key,
+    };
+    let valid_key = !operation_key.is_empty()
+        && operation_key.as_bytes()[0].is_ascii_lowercase()
+        && operation_key.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'.' | b'-')
+        });
+    if !valid_key {
+        return Err((StatusCode::BAD_REQUEST, "invalid metadata key".into()));
+    }
+
+    let worker_state = state.clone();
+    let results = tokio::task::spawn_blocking(move || {
+        let dataset_ids = request.dataset_ids;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let collected = Mutex::new(Vec::with_capacity(dataset_ids.len()));
+        let workers = dataset_ids.len().min(8).max(1);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let dataset_ids = &dataset_ids;
+                let next = &next;
+                let collected = &collected;
+                let expected = &request.expected_revisions;
+                let operation = &request.operation;
+                let worker_state = &worker_state;
+                scope.spawn(move || loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(dataset_id) = dataset_ids.get(index) else {
+                        break;
+                    };
+                    let result = patch_one_dataset_metadata(
+                        worker_state,
+                        dataset_id.clone(),
+                        expected.get(dataset_id),
+                        operation,
+                    );
+                    if let Ok(mut collected) = collected.lock() {
+                        collected.push((index, result));
+                    }
+                });
+            }
+        });
+        let mut collected = collected.into_inner().unwrap_or_default();
+        collected.sort_by_key(|(index, _)| *index);
+        collected
+            .into_iter()
+            .map(|(_, result)| result)
+            .collect::<Vec<ImageMetadataPatchResult>>()
     })
+    .await
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    for result in &results {
+        if let Some(metadata) = &result.metadata {
+            refresh_catalog_entry(&state, &result.dataset_id, metadata.clone());
+        }
+    }
+    Ok(Json(BulkImageMetadataPatchResponse { results }))
+}
+
+fn patch_one_dataset_metadata(
+    state: &AppState,
+    dataset_id: String,
+    expected: Option<&String>,
+    operation: &ImageMetadataPatchOperation,
+) -> ImageMetadataPatchResult {
+    let fail = |status, message| ImageMetadataPatchResult {
+        dataset_id: dataset_id.clone(),
+        status,
+        metadata: None,
+        message: Some(message),
+    };
+    let Some(expected) = expected else {
+        return fail(
+            ImageMetadataPatchStatus::Error,
+            "missing expected revision".into(),
+        );
+    };
+    let root = match state.resolve_dataset(&dataset_id) {
+        Ok(root) => root,
+        Err((_, message)) => return fail(ImageMetadataPatchStatus::Error, message),
+    };
+    let image_group = match resolved_image_group(&root) {
+        Ok(root) => root,
+        Err(message) => return fail(ImageMetadataPatchStatus::Error, message),
+    };
+    let current = match blockflow::image_metadata::read_image_metadata(&image_group) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return fail(ImageMetadataPatchStatus::Error, error.to_string()),
+    };
+    if &current.revision != expected {
+        return fail(
+            ImageMetadataPatchStatus::Conflict,
+            format!("revision conflict: current {}", current.revision),
+        );
+    }
+    let mut document = protocol_metadata_document(current.document);
+    match operation {
+        ImageMetadataPatchOperation::Set { key, property } => {
+            document.properties.insert(key.clone(), property.clone());
+        }
+        ImageMetadataPatchOperation::Remove { key } => {
+            document.properties.remove(key);
+        }
+    }
+    let replacement = match blockflow_metadata_document(document) {
+        Ok(document) => document,
+        Err(message) => return fail(ImageMetadataPatchStatus::Error, message),
+    };
+    let next = match blockflow::image_metadata::replace_image_metadata(
+        &image_group,
+        Some(expected),
+        &replacement,
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            let message = error.to_string();
+            let status = if message.contains("revision conflict") {
+                ImageMetadataPatchStatus::Conflict
+            } else if message.contains("Permission denied") || message.contains("read-only") {
+                ImageMetadataPatchStatus::ReadOnly
+            } else {
+                ImageMetadataPatchStatus::Error
+            };
+            return fail(status, message);
+        }
+    };
+    let status = if next.revision == current.revision {
+        ImageMetadataPatchStatus::Unchanged
+    } else {
+        ImageMetadataPatchStatus::Updated
+    };
+    let protocol = protocol_metadata_document(next.document);
+    ImageMetadataPatchResult {
+        dataset_id,
+        status,
+        metadata: Some(DatasetCatalogMetadata {
+            revision: next.revision,
+            writable: true,
+            properties: protocol.properties,
+            error: None,
+        }),
+        message: None,
+    }
 }
 
 /// Scene-wide render settings of a dataset's session.
@@ -2703,12 +3324,13 @@ async fn browser_scene_plan(
     AxumPath(dataset): AxumPath<String>,
     Query(query): Query<ScenePlanQuery>,
 ) -> Result<Json<newvolim_residency::ScenePlan>, (StatusCode, String)> {
-    let (request, levels, excluded_channels) = scene_plan_request(&query)?;
+    let (request, levels, excluded_channels, isosurfaces) = scene_plan_request(&query)?;
     let root = state.resolve_dataset(&dataset)?;
     let sessions = state.sessions.clone();
     tokio::task::spawn_blocking(move || {
         let mut session = sessions.session_for(&dataset, &root)?;
         exclude_volume_channels(&mut session, &excluded_channels)?;
+        set_volume_isosurfaces(&mut session, &isosurfaces)?;
         demand_scene_plan_only(&session, request, levels.as_deref())
     })
     .await
@@ -2729,12 +3351,13 @@ async fn browser_scene_rays(
     AxumPath(dataset): AxumPath<String>,
     Query(query): Query<ScenePlanQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let (request, levels, excluded_channels) = scene_plan_request(&query)?;
+    let (request, levels, excluded_channels, isosurfaces) = scene_plan_request(&query)?;
     let root = state.resolve_dataset(&dataset)?;
     let sessions = state.sessions.clone();
     let words = tokio::task::spawn_blocking(move || {
         let mut session = sessions.session_for(&dataset, &root)?;
         exclude_volume_channels(&mut session, &excluded_channels)?;
+        set_volume_isosurfaces(&mut session, &isosurfaces)?;
         demand_scene_plan(&session, request, levels.as_deref())
             .map(|(_, rays)| newvolim_residency::ray_words(&rays))
     })
@@ -2827,6 +3450,9 @@ struct ScenePlanQuery {
     /// `layer_id:source_index` pairs disabled only in this volume request.
     #[serde(default)]
     excluded_channels: Option<String>,
+    /// `layer_id:source_index:raw_isovalue` entries.
+    #[serde(default)]
+    isosurfaces: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2854,6 +3480,7 @@ fn scene_plan_request(
         NativePortableDrawRequest,
         Option<Vec<u32>>,
         Vec<(u64, usize)>,
+        Vec<(u64, usize, f32)>,
     ),
     (StatusCode, String),
 > {
@@ -2914,6 +3541,61 @@ fn scene_plan_request(
         })
         .transpose()?
         .unwrap_or_default();
+    let isosurfaces = query
+        .isosurfaces
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .map(|text| {
+            let entries = text.split(',').collect::<Vec<_>>();
+            if entries.len() > 1_024 {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "isosurfaces has more than 1024 entries".to_owned(),
+                ));
+            }
+            entries
+                .into_iter()
+                .map(|entry| {
+                    let mut fields = entry.split(':');
+                    let layer = fields.next().unwrap_or_default();
+                    let channel = fields.next().unwrap_or_default();
+                    let value = fields.next().unwrap_or_default();
+                    if fields.next().is_some() {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            format!("isosurface {entry:?} is not layer:channel:value"),
+                        ));
+                    }
+                    let layer = layer.parse::<u64>().map_err(|_| {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            format!("invalid isosurface layer {layer:?}"),
+                        )
+                    })?;
+                    let channel = channel.parse::<usize>().map_err(|_| {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            format!("invalid isosurface channel {channel:?}"),
+                        )
+                    })?;
+                    let value = value.parse::<f32>().map_err(|_| {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            format!("invalid isosurface value {value:?}"),
+                        )
+                    })?;
+                    if !value.is_finite() {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            "isosurface value must be finite".to_owned(),
+                        ));
+                    }
+                    Ok((layer, channel, value))
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
     Ok((
         NativePortableDrawRequest {
             origin_xyz: [0; 3],
@@ -2928,6 +3610,7 @@ fn scene_plan_request(
         },
         levels,
         excluded_channels,
+        isosurfaces,
     ))
 }
 
@@ -2967,6 +3650,49 @@ fn exclude_volume_channels(
                     .map_err(|error| format!("excluded channel window: {error:?}"))?,
                     opacity: channel.opacity,
                     inverted: channel.inverted,
+                    volume_mode: newvolim_scene::ChannelVolumeMode::Volume,
+                    isosurface_value: ((channel.window_start + channel.window_end) * 0.5) as f32,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn set_volume_isosurfaces(
+    session: &mut LocalSession,
+    isosurfaces: &[(u64, usize, f32)],
+) -> Result<(), String> {
+    for &(layer_id, source_index, isovalue) in isosurfaces {
+        let layers = session.layer_channels();
+        let layer = layers
+            .iter()
+            .find(|layer| layer.layer_id == layer_id)
+            .ok_or_else(|| format!("isosurface refers to absent layer {layer_id}"))?;
+        let (channel_index, channel) = layer
+            .channels
+            .iter()
+            .enumerate()
+            .find(|(_, channel)| channel.source_index == source_index)
+            .ok_or_else(|| {
+                format!("isosurface refers to absent channel {source_index} in layer {layer_id}")
+            })?;
+        session
+            .set_channel_state(
+                newvolim_scene::LayerId(layer_id),
+                channel_index,
+                newvolim_scene::ChannelState {
+                    enabled: channel.enabled,
+                    color_srgb: channel.color_srgb,
+                    window: newvolim_scene::ChannelWindow::new(
+                        channel.window_start,
+                        channel.window_end,
+                    )
+                    .map_err(|error| format!("isosurface channel window: {error:?}"))?,
+                    opacity: channel.opacity,
+                    inverted: channel.inverted,
+                    volume_mode: newvolim_scene::ChannelVolumeMode::Isosurface,
+                    isosurface_value: isovalue,
                 },
             )
             .map_err(|error| error.to_string())?;
@@ -3686,6 +4412,7 @@ async fn movie_keyframe_thumbnail(
         .map(|source| state.resolve_dataset(source))
         .collect::<Result<Vec<_>, _>>()?;
     let annotations = state.annotations.clone();
+    let physical_objects = state.sessions.physical_objects.clone();
     let features = state.features.clone();
     let dataset_for_worker = dataset.clone();
     let aspect = project.default_render.width as f64 / project.default_render.height.max(1) as f64;
@@ -3710,6 +4437,12 @@ async fn movie_keyframe_thumbnail(
                 .map_err(|error| error.to_string())?;
         }
         movie_job::apply_scene(&mut session, &scene)?;
+        if physical_object_store::PhysicalObjectStore::supports_units(&session) {
+            let objects = physical_objects.list(primary, &session)?;
+            session
+                .set_registered_surfaces(objects.annotations)
+                .map_err(|e| e.to_string())?;
+        }
         let visible = annotations
             .layers(&dataset_for_worker, &feature_root)?
             .into_iter()
@@ -4195,6 +4928,73 @@ async fn job_output_roots(State(state): State<AppState>) -> Json<Vec<JobOutputRo
     Json(state.jobs.output_roots())
 }
 
+#[derive(Deserialize)]
+struct UploadOffsetQuery {
+    offset: u64,
+}
+
+async fn create_upload(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    Json(request): Json<UploadCreateRequest>,
+) -> Result<(StatusCode, Json<UploadSessionSummary>), ApiError> {
+    state
+        .uploads
+        .create(&identity.0, request)
+        .map(|upload| (StatusCode::CREATED, Json(upload)))
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+}
+
+async fn get_upload(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<UploadSessionSummary>, ApiError> {
+    state
+        .uploads
+        .status(&id, &identity.0)
+        .map(Json)
+        .map_err(|message| (StatusCode::NOT_FOUND, message))
+}
+
+async fn append_upload(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath((id, index)): AxumPath<(String, usize)>,
+    Query(query): Query<UploadOffsetQuery>,
+    bytes: Bytes,
+) -> Result<Json<UploadSessionSummary>, ApiError> {
+    state
+        .uploads
+        .append(&id, &identity.0, index, query.offset, &bytes)
+        .map(Json)
+        .map_err(|message| (StatusCode::CONFLICT, message))
+}
+
+async fn complete_upload(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<UploadSessionSummary>, ApiError> {
+    state
+        .uploads
+        .complete(&id, &identity.0)
+        .map(Json)
+        .map_err(|message| (StatusCode::CONFLICT, message))
+}
+
+async fn delete_upload(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .uploads
+        .remove(&id, &identity.0)
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+}
+
 async fn list_jobs(State(state): State<AppState>) -> Result<Json<Vec<JobSummary>>, ApiError> {
     state
         .jobs
@@ -4505,7 +5305,39 @@ async fn submit_job(
             )
         })?;
     }
-    let root = state.resolve_dataset(&request.input_dataset)?;
+    let conversion_upload = if request.definition_id == job_store::CONVERT_OMEZARR_DEFINITION {
+        if !matches!(request.output, JobOutputTarget::SeparateDataset { .. }) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "image conversion requires a separate OME-Zarr output".into(),
+            ));
+        }
+        let payload: newvolim_protocol::ConvertOmeZarrJobPayload =
+            serde_json::from_value(request.payload.clone()).map_err(|error| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid conversion payload: {error}"),
+                )
+            })?;
+        if request.input_dataset != format!("upload:{}", payload.upload_id) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "conversion input must identify its upload session".into(),
+            ));
+        }
+        Some(
+            state
+                .uploads
+                .completed_root(&payload.upload_id, &identity.0)
+                .map_err(|message| (StatusCode::BAD_REQUEST, message))?,
+        )
+    } else {
+        None
+    };
+    let root = match conversion_upload {
+        Some(root) => root,
+        None => state.resolve_dataset(&request.input_dataset)?,
+    };
     let additional_roots = if request.definition_id == job_store::BUILD_COLLECTION_DEFINITION {
         let payload: newvolim_protocol::BuildCollectionJobPayload =
             serde_json::from_value(request.payload.clone()).map_err(|error| {
@@ -4647,7 +5479,11 @@ async fn submit_job(
     } else {
         Vec::new()
     };
-    let feature_root = state.resolve_features(&request.input_dataset)?;
+    let feature_root = if request.definition_id == job_store::CONVERT_OMEZARR_DEFINITION {
+        root.clone()
+    } else {
+        state.resolve_features(&request.input_dataset)?
+    };
     let movie_annotations = if request.definition_id == job_store::MOVIE_RENDER_DEFINITION {
         Some(
             state
@@ -5030,8 +5866,32 @@ async fn retry_job(
         .jobs
         .retry_request(&id)
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
-    let root = state.resolve_dataset(&request.input_dataset)?;
-    let feature_root = state.resolve_features(&request.input_dataset)?;
+    let conversion_root = if request.definition_id == job_store::CONVERT_OMEZARR_DEFINITION {
+        let payload: newvolim_protocol::ConvertOmeZarrJobPayload =
+            serde_json::from_value(request.payload.clone()).map_err(|error| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid conversion payload: {error}"),
+                )
+            })?;
+        Some(
+            state
+                .uploads
+                .completed_root(&payload.upload_id, &identity.0)
+                .map_err(|message| (StatusCode::BAD_REQUEST, message))?,
+        )
+    } else {
+        None
+    };
+    let root = match conversion_root {
+        Some(root) => root,
+        None => state.resolve_dataset(&request.input_dataset)?,
+    };
+    let feature_root = if request.definition_id == job_store::CONVERT_OMEZARR_DEFINITION {
+        root.clone()
+    } else {
+        state.resolve_features(&request.input_dataset)?
+    };
     let additional_roots = if request.definition_id == "dataset.register-merge" {
         let payload: newvolim_protocol::RegisterMergeJobPayload =
             serde_json::from_value(request.payload.clone()).map_err(|error| {
@@ -5125,8 +5985,66 @@ async fn clear_job(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn clear_completed_jobs(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+) -> Result<Json<Vec<String>>, ApiError> {
+    let cleared = state
+        .jobs
+        .clear_completed()
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    state
+        .auth
+        .record_job_tombstones(&cleared, &identity.0)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    Ok(Json(
+        cleared
+            .into_iter()
+            .map(|detail| detail.summary.id)
+            .collect(),
+    ))
+}
+
 async fn list_datasets(State(state): State<AppState>) -> Result<Json<DatasetList>, ApiError> {
     state.dataset_list().map(Json)
+}
+
+async fn refresh_dataset_metadata_catalog(
+    State(state): State<AppState>,
+) -> Result<Json<DatasetList>, ApiError> {
+    let worker_state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let datasets = worker_state
+            .datasets
+            .read()
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "dataset registry lock failed".into(),
+                )
+            })?
+            .clone();
+        let mut entries = worker_state
+            .dataset_entries
+            .read()
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "dataset listing lock failed".into(),
+                )
+            })?
+            .clone();
+        hydrate_dataset_metadata(&mut entries, &datasets);
+        *worker_state.dataset_entries.write().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "dataset listing lock failed".into(),
+            )
+        })? = entries;
+        worker_state.dataset_list().map(Json)
+    })
+    .await
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
 }
 
 /// Deterministic phase-1 predictor. It exercises the complete prompt transport and stale-revision
@@ -6626,6 +7544,7 @@ fn ellipse_boundary(bounds: [f64; 4], scale: f64) -> Vec<[f64; 2]> {
 #[serde(rename_all = "camelCase")]
 struct PlateListEntry {
     id: String,
+    source_id: String,
     name: String,
     path: Vec<String>,
     row_count: usize,
@@ -6784,9 +7703,12 @@ fn group_attributes(directory: &Path) -> Option<serde_json::Value> {
     None
 }
 
-fn discover_plate_catalog(roots: &[PathBuf]) -> PlateCatalog {
+fn discover_plate_catalog(sources: &[CatalogSourceConfig]) -> PlateCatalog {
     let mut records = Vec::new();
-    for root in roots {
+    for source in sources {
+        let Some(root) = source.root.as_ref() else {
+            continue;
+        };
         let mut pending = vec![root.clone()];
         while let Some(directory) = pending.pop() {
             let attributes = group_attributes(&directory);
@@ -6821,6 +7743,7 @@ fn discover_plate_catalog(roots: &[PathBuf]) -> PlateCatalog {
                 let digest = format!("{:x}", digest.finalize());
                 let summary = PlateListEntry {
                     id: digest[..16].to_owned(),
+                    source_id: source.id.clone(),
                     name: plate
                         .get("name")
                         .and_then(serde_json::Value::as_str)
@@ -7029,17 +7952,18 @@ async fn rescan_datasets(State(state): State<AppState>) -> Result<Json<DatasetLi
         )
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
         let overlays = register_overlays(&mut datasets, &config.listing_roots, &config.policy);
-        let plate_catalog = discover_plate_catalog(&config.listing_roots);
+        let plate_catalog = discover_plate_catalog(&config.sources);
         config
             .collections
             .replace_from_roots(&config.analysis_roots)
             .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
-        let entries = with_overlay_entries(
-            dataset_list_entries(&datasets, &config.listing_roots),
+        let mut entries = with_overlay_entries(
+            dataset_list_entries(&datasets, &config.sources),
             &datasets,
             &overlays,
-            &config.listing_roots,
+            &config.sources,
         );
+        hydrate_dataset_metadata(&mut entries, &datasets);
         *scan_state.datasets.write().map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -9189,9 +10113,109 @@ fn parse_dataset_registry(
     Ok(datasets)
 }
 
+fn catalog_source_display_name(id: &str) -> String {
+    let words = id.replace(['-', '_'], " ");
+    let mut chars = words.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+        .unwrap_or_else(|| "Datasets".to_owned())
+}
+
+fn unique_catalog_source_id(
+    preferred: &str,
+    existing: &[CatalogSourceConfig],
+    root: &Path,
+) -> String {
+    let base = stable_dataset_name(preferred);
+    if !existing.iter().any(|source| source.id == base) {
+        return base;
+    }
+    let mut digest = Sha256::new();
+    digest.update(root.to_string_lossy().as_bytes());
+    let digest = format!("{:x}", digest.finalize());
+    format!("{base}-{}", &digest[..8])
+}
+
+fn parse_catalog_sources(
+    named: &[String],
+    legacy: &[PathBuf],
+    policy: &LocalSourcePolicy,
+) -> Result<Vec<CatalogSourceConfig>, Box<dyn std::error::Error>> {
+    let mut sources = Vec::with_capacity(named.len() + legacy.len());
+    for entry in named {
+        let (id, raw_path) = entry
+            .split_once('=')
+            .ok_or("--catalog-source must use ID=DIR")?;
+        if !is_dataset_name(id) {
+            return Err(format!("invalid catalog source ID: {id}").into());
+        }
+        if sources
+            .iter()
+            .any(|source: &CatalogSourceConfig| source.id == id)
+        {
+            return Err(format!("duplicate catalog source ID: {id}").into());
+        }
+        let root = policy.authorize(raw_path)?;
+        if !root.is_dir() {
+            return Err(format!("catalog source is not a directory: {}", root.display()).into());
+        }
+        sources.push(CatalogSourceConfig {
+            id: id.to_owned(),
+            display_name: catalog_source_display_name(id),
+            root: Some(root),
+            writable: true,
+        });
+    }
+    for raw_path in legacy {
+        let root = policy.authorize(raw_path)?;
+        if sources
+            .iter()
+            .any(|source| source.root.as_ref() == Some(&root))
+        {
+            continue;
+        }
+        let leaf = root
+            .file_name()
+            .and_then(|part| part.to_str())
+            .filter(|part| !part.is_empty())
+            .unwrap_or("datasets");
+        let id = unique_catalog_source_id(leaf, &sources, &root);
+        sources.push(CatalogSourceConfig {
+            display_name: catalog_source_display_name(leaf),
+            id,
+            root: Some(root),
+            writable: true,
+        });
+    }
+    Ok(sources)
+}
+
+fn catalog_source_for_path<'a>(
+    path: &Path,
+    sources: &'a [CatalogSourceConfig],
+) -> Option<&'a CatalogSourceConfig> {
+    sources
+        .iter()
+        .filter(|source| {
+            source
+                .root
+                .as_ref()
+                .is_some_and(|root| path.starts_with(root))
+        })
+        .max_by_key(|source| {
+            source
+                .root
+                .as_ref()
+                .map_or(0, |root| root.components().count())
+        })
+        .or_else(|| sources.iter().find(|source| source.root.is_none()))
+}
+
 fn parse_job_output_roots(
     entries: &[String],
     policy: &LocalSourcePolicy,
+    allow_symlinks: bool,
 ) -> Result<Vec<JobOutputRoot>, Box<dyn std::error::Error>> {
     let mut roots = Vec::with_capacity(entries.len());
     let mut ids = std::collections::HashSet::new();
@@ -9212,6 +10236,7 @@ fn parse_job_output_roots(
         roots.push(JobOutputRoot {
             id: id.to_owned(),
             path,
+            allow_symlinks,
         });
     }
     Ok(roots)
@@ -9339,16 +10364,14 @@ fn discovered_dataset_name(scan_root: &Path, image_root: &Path) -> String {
 
 fn dataset_list_entries(
     datasets: &HashMap<String, PathBuf>,
-    scan_roots: &[PathBuf],
+    sources: &[CatalogSourceConfig],
 ) -> Vec<DatasetListEntry> {
     let mut entries = datasets
         .iter()
         .map(|(name, image_root)| {
             let logical = logical_dataset_path(image_root);
-            let root = scan_roots
-                .iter()
-                .filter(|root| logical.starts_with(root))
-                .max_by_key(|root| root.components().count());
+            let source = catalog_source_for_path(logical, sources);
+            let root = source.and_then(|source| source.root.as_ref());
             let relative = root
                 .and_then(|root| logical.strip_prefix(root).ok())
                 .filter(|relative| !relative.as_os_str().is_empty());
@@ -9372,9 +10395,14 @@ fn dataset_list_entries(
             }
             DatasetListEntry {
                 name: name.clone(),
+                source_id: source
+                    .map(|source| source.id.clone())
+                    .unwrap_or_else(|| "explicit".to_owned()),
                 path,
+                absolute_path: Some(logical.display().to_string()),
                 overlay_of: None,
                 overlays: Vec::new(),
+                metadata: None,
             }
         })
         .collect::<Vec<_>>();
@@ -9474,17 +10502,18 @@ fn with_overlay_entries(
     mut entries: Vec<DatasetListEntry>,
     datasets: &HashMap<String, PathBuf>,
     overlays: &HashMap<String, PathBuf>,
-    scan_roots: &[PathBuf],
+    sources: &[CatalogSourceConfig],
 ) -> Vec<DatasetListEntry> {
     let plain_by_root: HashMap<&PathBuf, &String> = datasets
         .iter()
         .filter(|(name, _)| !overlays.contains_key(*name))
         .map(|(name, root)| (root, name))
         .collect();
-    let overlay_paths = dataset_list_entries(overlays, scan_roots);
+    let overlay_paths = dataset_list_entries(overlays, sources);
     for entry in &mut entries {
         if let Some(overlay_entry) = overlay_paths.iter().find(|item| item.name == entry.name) {
             entry.path = overlay_entry.path.clone();
+            entry.source_id = overlay_entry.source_id.clone();
             entry.overlay_of = datasets
                 .get(&entry.name)
                 .and_then(|root| plain_by_root.get(root))
@@ -9508,6 +10537,41 @@ fn with_overlay_entries(
     }
     entries.sort_by(|left, right| left.path.cmp(&right.path).then(left.name.cmp(&right.name)));
     entries
+}
+
+fn hydrate_dataset_metadata(entries: &mut [DatasetListEntry], datasets: &HashMap<String, PathBuf>) {
+    // This compact record is the search index. It is rebuilt only during discovery and then
+    // updated in memory after metadata writes; searches never walk the filesystem.
+    let tasks = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.overlay_of.is_none())
+        .filter_map(|(index, entry)| datasets.get(&entry.name).cloned().map(|root| (index, root)))
+        .collect::<Vec<_>>();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = Mutex::new(Vec::with_capacity(tasks.len()));
+    let workers = tasks.len().min(8).max(1);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let tasks = &tasks;
+            let next = &next;
+            let results = &results;
+            scope.spawn(move || loop {
+                let task = next.fetch_add(1, Ordering::Relaxed);
+                let Some((index, root)) = tasks.get(task) else {
+                    break;
+                };
+                if let Ok(mut results) = results.lock() {
+                    results.push((*index, catalog_metadata(root)));
+                }
+            });
+        }
+    });
+    if let Ok(results) = results.into_inner() {
+        for (index, metadata) in results {
+            entries[index].metadata = Some(metadata);
+        }
+    }
 }
 
 fn logical_dataset_path(image_root: &Path) -> &Path {
@@ -10346,6 +11410,16 @@ mod tests {
         (jobs, auth)
     }
 
+    fn test_uploads() -> UploadStore {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        UploadStore::open(std::env::temp_dir().join(format!(
+            "rozt-server-test-uploads-{}-{serial}",
+            std::process::id()
+        )))
+        .unwrap()
+    }
+
     fn test_job(session_id: u64, response: oneshot::Sender<RenderResult>) -> FrameJob {
         FrameJob {
             session_id: SessionId(session_id),
@@ -10435,8 +11509,15 @@ mod tests {
         let roots = vec![allowed.path().canonicalize().unwrap()];
         let mut datasets = parse_dataset_registry(Vec::new(), roots.clone(), &[], &policy).unwrap();
         let overlays = register_overlays(&mut datasets, &roots, &policy);
-        let catalog = discover_plate_catalog(&roots);
+        let sources = vec![CatalogSourceConfig {
+            id: "test".into(),
+            display_name: "Test".into(),
+            root: Some(roots[0].clone()),
+            writable: true,
+        }];
+        let catalog = discover_plate_catalog(&sources);
         assert_eq!(catalog.records.len(), 1);
+        assert_eq!(catalog.records[0].summary.source_id, "test");
         assert_eq!(
             (
                 catalog.records[0].summary.name.as_str(),
@@ -10513,11 +11594,17 @@ mod tests {
         let (name, overlay_root) = overlays.iter().next().unwrap();
         assert_eq!(overlay_root, &good.canonicalize().unwrap());
         assert_eq!(datasets[name], image.canonicalize().unwrap());
+        let sources = vec![CatalogSourceConfig {
+            id: "test".into(),
+            display_name: "Test".into(),
+            root: Some(roots[0].clone()),
+            writable: true,
+        }];
         let entries = with_overlay_entries(
-            dataset_list_entries(&datasets, &roots),
+            dataset_list_entries(&datasets, &sources),
             &datasets,
             &overlays,
-            &roots,
+            &sources,
         );
         let overlay_entry = entries.iter().find(|e| &e.name == name).unwrap();
         assert_eq!(overlay_entry.path, ["results", "A-1"]);
@@ -10625,6 +11712,7 @@ mod tests {
         let output_root = JobOutputRoot {
             id: "results".into(),
             path: root.path().canonicalize().unwrap(),
+            allow_symlinks: false,
         };
         let registry = parse_dataset_registry(
             Vec::new(),
@@ -11497,13 +12585,15 @@ mod tests {
         names.sort_unstable();
         let json = serde_json::to_value(DatasetList {
             datasets: names,
+            sources: Vec::new(),
             entries: Vec::new(),
+            metadata_keys: Vec::new(),
             plates: Vec::new(),
         })
         .unwrap();
         assert_eq!(
             json,
-            serde_json::json!({"datasets": ["alpha", "zeta"], "entries": [], "plates": []})
+            serde_json::json!({"datasets": ["alpha", "zeta"], "sources": [], "entries": [], "metadataKeys": [], "plates": []})
         );
         assert!(!json.to_string().contains("private"));
     }
@@ -11515,8 +12605,15 @@ mod tests {
             ("alias".to_owned(), root.join("nested/sample.ome.zarr/0")),
             ("top".to_owned(), root.join("top.zarr")),
         ]);
-        let entries = dataset_list_entries(&datasets, &[root]);
+        let sources = vec![CatalogSourceConfig {
+            id: "data".into(),
+            display_name: "Data".into(),
+            root: Some(root),
+            writable: true,
+        }];
+        let entries = dataset_list_entries(&datasets, &sources);
         assert_eq!(entries[0].name, "alias");
+        assert_eq!(entries[0].source_id, "data");
         assert_eq!(entries[0].path, ["nested", "sample"]);
         assert_eq!(entries[1].name, "top");
         assert_eq!(entries[1].path, ["top"]);
@@ -11540,6 +12637,7 @@ mod tests {
             sessions: SessionStore::default(),
             annotations: AnnotationStore::default(),
             features: FeatureStore::default(),
+            uploads: test_uploads(),
             jobs,
             auth: auth.clone(),
             model_catalog: ModelCatalog::default(),
@@ -11685,6 +12783,7 @@ mod tests {
             sessions: SessionStore::default(),
             annotations: AnnotationStore::default(),
             features: FeatureStore::default(),
+            uploads: test_uploads(),
             jobs,
             auth,
             model_catalog: ModelCatalog::default(),
@@ -11826,6 +12925,7 @@ mod tests {
             sessions: SessionStore::default(),
             annotations: AnnotationStore::default(),
             features: FeatureStore::default(),
+            uploads: test_uploads(),
             jobs,
             auth,
             model_catalog: ModelCatalog::default(),
@@ -11946,6 +13046,7 @@ mod tests {
             sessions: SessionStore::default(),
             annotations: AnnotationStore::default(),
             features: FeatureStore::default(),
+            uploads: test_uploads(),
             jobs,
             auth,
             model_catalog: ModelCatalog::default(),
@@ -12034,6 +13135,7 @@ mod tests {
                 sessions: SessionStore::default(),
                 annotations: AnnotationStore::default(),
                 features: FeatureStore::default(),
+                uploads: test_uploads(),
                 jobs,
                 auth,
                 model_catalog: ModelCatalog::default(),
@@ -12132,6 +13234,7 @@ mod tests {
                 sessions: SessionStore::default(),
                 annotations: AnnotationStore::default(),
                 features: FeatureStore::default(),
+                uploads: test_uploads(),
                 jobs,
                 auth,
                 model_catalog: ModelCatalog::default(),
@@ -12214,6 +13317,7 @@ mod tests {
             sessions: SessionStore::default(),
             annotations: AnnotationStore::default(),
             features: FeatureStore::default(),
+            uploads: test_uploads(),
             jobs,
             auth,
             model_catalog: ModelCatalog::default(),
@@ -12387,6 +13491,7 @@ mod tests {
             sessions: SessionStore::default(),
             annotations: AnnotationStore::default(),
             features: FeatureStore::default(),
+            uploads: test_uploads(),
             jobs,
             auth,
             model_catalog: ModelCatalog::default(),
@@ -12561,6 +13666,7 @@ mod tests {
             sessions: SessionStore::default(),
             annotations: AnnotationStore::default(),
             features: FeatureStore::default(),
+            uploads: test_uploads(),
             jobs,
             auth,
             model_catalog: ModelCatalog::default(),
@@ -12720,5 +13826,160 @@ mod tests {
         assert_eq!(png_dimensions(&orthogonal.png[0]), [32, 24], "XY");
         assert_eq!(png_dimensions(&orthogonal.png[1]), [32, 24], "XZ");
         assert_eq!(png_dimensions(&orthogonal.png[2]), [32, 24], "YZ");
+    }
+    #[tokio::test]
+    async fn physical_surface_http_import_coexists_with_roi_refresh_and_persists() {
+        let data = tempfile::tempdir().unwrap();
+        physical_object_store::test_fixture(data.path());
+        let root = data.path().canonicalize().unwrap();
+        let persistence = tempfile::tempdir().unwrap();
+        let (render_queue, _receiver) = mpsc::channel(1);
+        let (jobs, auth) = test_services();
+        let sessions =
+            SessionStore::default().with_physical_state(Some(persistence.path().to_owned()));
+        let state = AppState {
+            datasets: Arc::new(RwLock::new(HashMap::from([(
+                "surface".into(),
+                root.clone(),
+            )]))),
+            dataset_entries: Arc::new(Vec::new().into()),
+            overlays: Arc::new(RwLock::new(HashMap::new())),
+            registry_config: RegistryConfig::default(),
+            render_queue,
+            next_session_id: Arc::new(AtomicU64::new(1)),
+            sessions: sessions.clone(),
+            annotations: AnnotationStore::default(),
+            features: FeatureStore::default(),
+            uploads: test_uploads(),
+            jobs,
+            auth,
+            model_catalog: ModelCatalog::default(),
+            sam: None,
+            sam_masks: SamMaskStore::default(),
+            annotation_snapshots: AnnotationSnapshotStore::default(),
+            movies: MovieStore::default(),
+            views: ViewStore::default(),
+        };
+        let app = app_router(state, vec![], None);
+        let call = |app: Router, method: &str, uri: String, body: Option<serde_json::Value>| {
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(
+                    body.map(|v| Body::from(v.to_string()))
+                        .unwrap_or_else(Body::empty),
+                )
+                .unwrap();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+                (status, bytes)
+            }
+        };
+        let prefix = "/v1/datasets/surface/physical-objects";
+        let document = serde_json::json!({"formatVersion":2,"datasetRoot":root.display().to_string(),"coordinateUnits":"micrometer","annotations":[{"id":0,"label":"fit","geometry":{"TriangleMesh":{"vertices":[[10.,20.,30.],[11.5,20.,30.],[10.,26.,40.]],"triangles":[[0,1,2]],"wireframe":true}},"color_srgb":[0,255,255],"visible":true}]});
+        let (status, body) = call(app.clone(), "POST", prefix.into(), Some(document.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let saved: physical_object_store::Document = serde_json::from_slice(&body).unwrap();
+        let id = saved.annotations[0].id.0;
+        assert_eq!(id, physical_object_store::ID_BASE);
+        let (status, body) = call(
+            app.clone(),
+            "POST",
+            "/v1/datasets/surface/annotations".into(),
+            Some(serde_json::json!({"name":"keep"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let roi: AnnotationLayer = serde_json::from_slice(&body).unwrap();
+        let point = QuPathAnnotation::point(1., 1., newvolim_scene::qupath::Plane::at(1, 0));
+        let (status, _) = call(
+            app.clone(),
+            "POST",
+            format!("/v1/datasets/surface/annotations/{}", roi.id),
+            Some(serde_json::to_value(point).unwrap()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = call(
+            app.clone(),
+            "GET",
+            "/v1/datasets/surface/annotations/projection?width=64&height=48".into(),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let words: Vec<u32> = serde_json::from_slice(&body).unwrap();
+        assert!(
+            words.contains(&(id as u32 + 1)),
+            "surface ID must survive QuPath refresh and project"
+        );
+        let (status, _) = call(
+            app.clone(),
+            "PATCH",
+            format!("{prefix}/{id}"),
+            Some(serde_json::json!({"visible":false,"wireframe":false,"label":"Renamed fit","color_srgb":[12,34,56],"opacity":0.4,"color_override_srgb":[70,80,90]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let snapshot = sessions.session_for("surface", &root).unwrap();
+        let store = physical_object_store::PhysicalObjectStore::with_root(Some(
+            persistence.path().to_owned(),
+        ));
+        let reloaded = store.list(&root, &snapshot).unwrap();
+        assert!(!reloaded.annotations[0].visible);
+        assert_eq!(reloaded.annotations[0].label, "Renamed fit");
+        assert_eq!(reloaded.annotations[0].color_srgb, [12, 34, 56]);
+        assert_eq!(reloaded.annotations[0].opacity, 0.4);
+        assert_eq!(
+            reloaded.annotations[0].color_override_srgb,
+            Some([70, 80, 90])
+        );
+        let (status, body) = call(app.clone(), "DELETE", format!("{prefix}/{id}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let remaining: physical_object_store::Document = serde_json::from_slice(&body).unwrap();
+        assert!(remaining.annotations.is_empty());
+        let mut invalid = document;
+        invalid["coordinateUnits"] = serde_json::json!("nanometer");
+        let (status, _) = call(app.clone(), "POST", prefix.into(), Some(invalid)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = call(app.clone(), "DELETE", prefix.into(), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) =
+            call(app, "GET", "/v1/datasets/surface/annotations".into(), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let rois: Vec<AnnotationLayer> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rois[0].annotations.len(), 1);
+    }
+    #[test]
+    fn physical_surface_unitless_and_mixed_unit_images_remain_viewable() {
+        for mode in ["unitless", "mixed"] {
+            let data = tempfile::tempdir().unwrap();
+            physical_object_store::test_fixture(data.path());
+            let path = data.path().join(".zattrs");
+            let mut metadata: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let axes = metadata["multiscales"][0]["axes"].as_array_mut().unwrap();
+            if mode == "unitless" {
+                for axis in axes {
+                    axis.as_object_mut().unwrap().remove("unit");
+                }
+            } else {
+                axes[0]["unit"] = serde_json::json!("nanometer");
+            }
+            std::fs::write(path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+            let session = SessionStore::default()
+                .session_for("image", data.path())
+                .unwrap();
+            assert_eq!(session.layer_channels().len(), 1);
+            assert!(!physical_object_store::PhysicalObjectStore::supports_units(
+                &session
+            ));
+            assert!(physical_object_store::PhysicalObjectStore::default()
+                .list(data.path(), &session)
+                .is_err());
+        }
     }
 }

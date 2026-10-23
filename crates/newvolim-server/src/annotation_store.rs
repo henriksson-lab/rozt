@@ -8,6 +8,7 @@ use std::{
 };
 
 use newvolim_portable::session::LocalSession;
+use newvolim_protocol::{AnnotationLayerKind, LandmarkCoordinateSystem};
 use newvolim_scene::{
     qupath::{containing_parent, Annotation},
     qupath_geojson,
@@ -27,8 +28,33 @@ pub struct AnnotationLayer {
     pub annotations: Vec<Annotation>,
     pub dirty: bool,
     pub save_target: String,
+    #[serde(default)]
+    pub kind: AnnotationLayerKind,
+    #[serde(default = "annotation_layer_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub dataset_id: String,
+    #[serde(default)]
+    pub source_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinate_system: Option<LandmarkCoordinateSystem>,
     #[serde(skip)]
     next_id: u64,
+}
+
+const fn annotation_layer_schema_version() -> u32 {
+    1
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AnnotationLayerDescriptor {
+    kind: AnnotationLayerKind,
+    schema_version: u32,
+    dataset_id: String,
+    source_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    coordinate_system: Option<LandmarkCoordinateSystem>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -78,7 +104,22 @@ impl AnnotationLayer {
             annotations,
             dirty: false,
             save_target,
+            kind: AnnotationLayerKind::Annotation,
+            schema_version: annotation_layer_schema_version(),
+            dataset_id: String::new(),
+            source_revision: String::new(),
+            coordinate_system: None,
             next_id: assigned.len() as u64 + 1,
+        }
+    }
+
+    fn descriptor(&self) -> AnnotationLayerDescriptor {
+        AnnotationLayerDescriptor {
+            kind: self.kind,
+            schema_version: self.schema_version,
+            dataset_id: self.dataset_id.clone(),
+            source_revision: self.source_revision.clone(),
+            coordinate_system: self.coordinate_system.clone(),
         }
     }
 
@@ -86,9 +127,16 @@ impl AnnotationLayer {
         if self.annotations.len() >= 100_000 {
             return Err("annotation layer exceeds 100,000 objects".into());
         }
-        validate_annotation(&item)?;
+        self.validate_item(&item)?;
         item.parent = containing_parent(&self.annotations, &item);
         item.id = self.next_id;
+        if let Some(newvolim_protocol::AnnotationSemantic::Landmark(landmark)) =
+            item.semantic.as_mut()
+        {
+            if landmark.landmark_id.trim().is_empty() {
+                landmark.landmark_id = format!("landmark-{}", item.id);
+            }
+        }
         self.next_id = self
             .next_id
             .checked_add(1)
@@ -99,7 +147,7 @@ impl AnnotationLayer {
     }
 
     pub(crate) fn update(&mut self, id: u64, mut item: Annotation) -> Result<Annotation, String> {
-        validate_annotation(&item)?;
+        self.validate_item(&item)?;
         let slot = self
             .annotations
             .iter_mut()
@@ -158,7 +206,7 @@ impl AnnotationLayer {
         }
         let mut ids = std::collections::HashSet::new();
         for item in &items {
-            validate_annotation(item)?;
+            self.validate_item(item)?;
             if item.id == 0 || !ids.insert(item.id) {
                 return Err("annotation IDs must be unique and nonzero".into());
             }
@@ -179,6 +227,23 @@ impl AnnotationLayer {
         self.annotations = items;
         self.dirty = true;
         Ok(())
+    }
+
+    fn validate_item(&self, item: &Annotation) -> Result<(), String> {
+        validate_annotation(item)?;
+        match (self.kind, &item.semantic) {
+            (
+                AnnotationLayerKind::Landmark,
+                Some(newvolim_protocol::AnnotationSemantic::Landmark(landmark)),
+            ) => validate_landmark(landmark, self.coordinate_system.as_ref()),
+            (AnnotationLayerKind::Landmark, _) => {
+                Err("landmark layers accept only typed landmark observations".into())
+            }
+            (AnnotationLayerKind::Annotation, Some(_)) => {
+                Err("typed landmark observations require a landmark layer".into())
+            }
+            (AnnotationLayerKind::Annotation, None) => Ok(()),
+        }
     }
 }
 
@@ -220,6 +285,54 @@ fn validate_annotation(item: &Annotation) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_landmark(
+    landmark: &newvolim_protocol::LandmarkData,
+    layer_coordinate_system: Option<&LandmarkCoordinateSystem>,
+) -> Result<(), String> {
+    let coordinates: &[f64] = match &landmark.position {
+        newvolim_protocol::LandmarkPosition::D2 { coordinates } => coordinates,
+        newvolim_protocol::LandmarkPosition::D3 { coordinates } => coordinates,
+    };
+    if coordinates.iter().any(|value| !value.is_finite()) {
+        return Err("landmark coordinates must be finite".into());
+    }
+    validate_landmark_coordinate_system(&landmark.coordinate_system)?;
+    if landmark.coordinate_system.axes.len() != coordinates.len() {
+        return Err("landmark coordinate axes and units must match its dimensionality".into());
+    }
+    if let Some(expected) = layer_coordinate_system {
+        if expected != &landmark.coordinate_system {
+            return Err("landmark coordinate system differs from its layer".into());
+        }
+    }
+    if landmark.confidence.is_some_and(|value| !value.is_finite()) {
+        return Err("landmark confidence must be finite".into());
+    }
+    Ok(())
+}
+
+fn validate_landmark_coordinate_system(
+    coordinate_system: &LandmarkCoordinateSystem,
+) -> Result<(), String> {
+    use newvolim_protocol::Axis3;
+
+    if coordinate_system.id.trim().is_empty()
+        || coordinate_system.dataset_id.trim().is_empty()
+        || coordinate_system.source_revision.trim().is_empty()
+    {
+        return Err("landmark coordinate-system identity and source revision are required".into());
+    }
+    if coordinate_system.units.len() != coordinate_system.axes.len()
+        || !matches!(
+            coordinate_system.axes.as_slice(),
+            [Axis3::X, Axis3::Y] | [Axis3::X, Axis3::Y, Axis3::Z]
+        )
+    {
+        return Err("landmark coordinate systems must declare canonical XY or XYZ axes and one unit per axis".into());
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct AnnotationDataset {
     layers: Vec<AnnotationLayer>,
@@ -257,15 +370,45 @@ impl AnnotationStore {
         dataset: &str,
         root: &Path,
         name: String,
+        kind: AnnotationLayerKind,
+        source_revision: String,
+        coordinate_system: Option<LandmarkCoordinateSystem>,
     ) -> Result<AnnotationLayer, String> {
         let name = safe_name(&name)?;
+        if let Some(coordinate_system) = coordinate_system.as_ref() {
+            validate_landmark_coordinate_system(coordinate_system)?;
+        }
+        match (kind, coordinate_system.as_ref()) {
+            (AnnotationLayerKind::Landmark, Some(coordinate_system))
+                if coordinate_system.dataset_id == dataset
+                    && coordinate_system.source_revision == source_revision => {}
+            (AnnotationLayerKind::Landmark, Some(_)) => {
+                return Err(
+                    "landmark layer coordinate system does not identify this dataset revision"
+                        .into(),
+                )
+            }
+            (AnnotationLayerKind::Landmark, None) => {
+                return Err("landmark layers require an explicit coordinate system".into())
+            }
+            (AnnotationLayerKind::Annotation, Some(_)) => {
+                return Err(
+                    "ordinary annotation layers cannot declare a landmark coordinate system".into(),
+                )
+            }
+            (AnnotationLayerKind::Annotation, None) => {}
+        }
         self.with_dataset(dataset, root, |state| {
             if state.layers.iter().any(|layer| layer.name == name) {
                 return Err("annotation layer name already exists".into());
             }
             let id = state.next_layer_id;
             state.next_layer_id += 1;
-            let layer = AnnotationLayer::new(id, name, vec![]);
+            let mut layer = AnnotationLayer::new(id, name, vec![]);
+            layer.kind = kind;
+            layer.dataset_id = dataset.to_owned();
+            layer.source_revision = source_revision;
+            layer.coordinate_system = coordinate_system;
             state.layers.push(layer.clone());
             Ok(layer)
         })
@@ -323,6 +466,13 @@ impl AnnotationStore {
             let temporary = path.join("annotations.geojson.tmp");
             fs::write(&temporary, bytes).map_err(|error| error.to_string())?;
             fs::rename(&temporary, &target).map_err(|error| error.to_string())?;
+            let descriptor = serde_json::to_vec_pretty(&layer.descriptor())
+                .map_err(|error| error.to_string())?;
+            let descriptor_target = path.join("rozt-layer.json");
+            let descriptor_temporary = path.join("rozt-layer.json.tmp");
+            fs::write(&descriptor_temporary, descriptor).map_err(|error| error.to_string())?;
+            fs::rename(&descriptor_temporary, &descriptor_target)
+                .map_err(|error| error.to_string())?;
             write_group_metadata(root, &name)?;
             layer.dirty = false;
             Ok(target.display().to_string())
@@ -465,6 +615,11 @@ impl AnnotationStore {
             next.dirty = true;
             next.visible = layer.visible;
             next.save_target = layer.save_target.clone();
+            next.kind = layer.kind;
+            next.schema_version = layer.schema_version;
+            next.dataset_id = layer.dataset_id.clone();
+            next.source_revision = layer.source_revision.clone();
+            next.coordinate_system = layer.coordinate_system.clone();
             *layer = next.clone();
             Ok(next)
         })
@@ -1023,6 +1178,8 @@ fn prepare_child_directory(
         child.join(".zgroup"),
         child.join("zarr.json"),
         child.join("annotations.geojson.tmp"),
+        child.join("rozt-layer.json"),
+        child.join("rozt-layer.json.tmp"),
         child.join("table.csv.tmp"),
     ] {
         if fs::symlink_metadata(&file).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
@@ -1076,7 +1233,30 @@ fn load_dataset(root: &Path) -> Result<AnnotationDataset, String> {
             .map_err(|error| format!("{}: {error}", file.display()))?;
         let id = state.next_layer_id;
         state.next_layer_id += 1;
-        state.layers.push(AnnotationLayer::new(id, name, rows));
+        let mut layer = AnnotationLayer::new(id, name, rows);
+        let descriptor_file = entry.path().join("rozt-layer.json");
+        if descriptor_file.is_file() {
+            if !descriptor_file
+                .canonicalize()
+                .map_err(|error| error.to_string())?
+                .starts_with(root.canonicalize().map_err(|error| error.to_string())?)
+            {
+                return Err(format!(
+                    "{} escapes the configured dataset",
+                    descriptor_file.display()
+                ));
+            }
+            let descriptor: AnnotationLayerDescriptor = serde_json::from_slice(
+                &fs::read(&descriptor_file).map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| format!("{}: {error}", descriptor_file.display()))?;
+            layer.kind = descriptor.kind;
+            layer.schema_version = descriptor.schema_version;
+            layer.dataset_id = descriptor.dataset_id;
+            layer.source_revision = descriptor.source_revision;
+            layer.coordinate_system = descriptor.coordinate_system;
+        }
+        state.layers.push(layer);
     }
     Ok(state)
 }
@@ -1093,7 +1273,16 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), root.path().join("annotations")).unwrap();
         let store = AnnotationStore::default();
-        let layer = store.create("d", root.path(), "cells".into()).unwrap();
+        let layer = store
+            .create(
+                "d",
+                root.path(),
+                "cells".into(),
+                AnnotationLayerKind::Annotation,
+                String::new(),
+                None,
+            )
+            .unwrap();
         assert!(store
             .save("d", root.path(), layer.id)
             .unwrap_err()
@@ -1105,7 +1294,16 @@ mod tests {
     fn layers_nest_edit_save_and_reload_without_reusing_ids() {
         let root = tempfile::tempdir().unwrap();
         let store = AnnotationStore::default();
-        let layer = store.create("d", root.path(), "cells".into()).unwrap();
+        let layer = store
+            .create(
+                "d",
+                root.path(),
+                "cells".into(),
+                AnnotationLayerKind::Annotation,
+                String::new(),
+                None,
+            )
+            .unwrap();
         let parent = store
             .edit("d", root.path(), layer.id, |l| {
                 l.add(Annotation::rect(0.0, 0.0, 10.0, 10.0, Plane::default()))
@@ -1161,7 +1359,14 @@ mod tests {
         .unwrap();
         let store = AnnotationStore::default();
         let layer = store
-            .create("v3", root.path(), "cell regions".into())
+            .create(
+                "v3",
+                root.path(),
+                "cell regions".into(),
+                AnnotationLayerKind::Annotation,
+                String::new(),
+                None,
+            )
             .unwrap();
         store.save("v3", root.path(), layer.id).unwrap();
         let index: serde_json::Value =
@@ -1176,6 +1381,71 @@ mod tests {
         )
         .unwrap();
         assert_eq!(metadata["attributes"]["type"], "geojson_annotations");
+    }
+
+    #[test]
+    fn landmark_layer_persists_typed_coordinates_and_source_contract() {
+        use newvolim_protocol::{
+            AnnotationSemantic, Axis3, LandmarkCoordinateSpace, LandmarkData, LandmarkPosition,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let coordinate_system = LandmarkCoordinateSystem {
+            id: "dataset:sample:level-zero-voxel-centres".into(),
+            dataset_id: "sample".into(),
+            source_revision: "revision-3".into(),
+            axes: vec![Axis3::X, Axis3::Y, Axis3::Z],
+            units: vec![None; 3],
+            space: LandmarkCoordinateSpace::LevelZeroVoxelCenter,
+        };
+        let store = AnnotationStore::default();
+        let layer = store
+            .create(
+                "sample",
+                root.path(),
+                "vessel landmarks".into(),
+                AnnotationLayerKind::Landmark,
+                "revision-3".into(),
+                Some(coordinate_system.clone()),
+            )
+            .unwrap();
+        let stored = store
+            .edit("sample", root.path(), layer.id, |layer| {
+                layer.add(Annotation {
+                    geometry: Geometry::Point([3.25, 4.5]),
+                    semantic: Some(AnnotationSemantic::Landmark(LandmarkData {
+                        landmark_id: String::new(),
+                        coordinate_system: coordinate_system.clone(),
+                        position: LandmarkPosition::D3 {
+                            coordinates: [3.25, 4.5, 7.75],
+                        },
+                        landmark_type: Some("branch".into()),
+                        description: None,
+                        confidence: None,
+                        enabled: true,
+                    })),
+                    ..Annotation::default()
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            stored
+                .semantic
+                .as_ref()
+                .and_then(|semantic| match semantic {
+                    AnnotationSemantic::Landmark(landmark) => Some(landmark.landmark_id.as_str()),
+                }),
+            Some("landmark-1")
+        );
+        store.save("sample", root.path(), layer.id).unwrap();
+        let reopened = AnnotationStore::default()
+            .layers("sample", root.path())
+            .unwrap();
+        assert_eq!(reopened[0].kind, AnnotationLayerKind::Landmark);
+        assert_eq!(reopened[0].dataset_id, "sample");
+        assert_eq!(reopened[0].source_revision, "revision-3");
+        assert_eq!(reopened[0].coordinate_system, Some(coordinate_system));
+        assert_eq!(reopened[0].annotations[0].semantic, stored.semantic);
     }
 
     #[test]
@@ -1195,7 +1465,16 @@ mod tests {
         let mut session = LocalSession::default();
         session.open_local_omezarr(root.path()).unwrap();
         let store = AnnotationStore::default();
-        let layer = store.create("v3", root.path(), "regions".into()).unwrap();
+        let layer = store
+            .create(
+                "v3",
+                root.path(),
+                "regions".into(),
+                AnnotationLayerKind::Annotation,
+                String::new(),
+                None,
+            )
+            .unwrap();
         let annotation = Annotation {
             geometry: Geometry::Polygon(vec![vec![[2.0, 3.0], [6.0, 3.0], [4.0, 7.0], [2.0, 3.0]]]),
             plane: Plane::at(2, 0),

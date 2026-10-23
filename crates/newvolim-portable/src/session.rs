@@ -543,10 +543,12 @@ impl SpatialChunkRegion {
 struct AnnotationDocument {
     format_version: u32,
     dataset_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    coordinate_units: Option<String>,
     annotations: Vec<Annotation>,
 }
 
-const ANNOTATION_DOCUMENT_VERSION: u32 = 1;
+const ANNOTATION_DOCUMENT_VERSION: u32 = 2;
 const MAX_ANNOTATION_VERTICES: usize = 4_096;
 
 #[derive(Debug)]
@@ -1087,6 +1089,52 @@ impl LocalSession {
         Ok(())
     }
 
+    /// Retain exactly one image channel and render it as an isosurface.  This is used by the
+    /// landmark picker so its first-opacity depth means the selected scientific surface rather
+    /// than whichever translucent channel happened to accumulate first in the display recipe.
+    pub fn retain_isosurface_target(
+        &mut self,
+        layer_id: LayerId,
+        channel: usize,
+        value: f32,
+    ) -> Result<(), SessionError> {
+        if !value.is_finite() {
+            return Err(SessionError::LayerSource(
+                "isosurface value must be finite".into(),
+            ));
+        }
+        let mut found = false;
+        let image_layers = self
+            .scene
+            .layers()
+            .iter()
+            .filter(|layer| layer.kind == newvolim_scene::LayerKind::Image)
+            .map(|layer| layer.id)
+            .collect::<Vec<_>>();
+        for id in image_layers {
+            let layer = self.scene.layer_mut(id).expect("image layer still exists");
+            layer.visible = layer.id == layer_id;
+            for (index, state) in layer.channels.iter_mut().enumerate() {
+                let target = layer.id == layer_id && index == channel;
+                state.enabled = target;
+                if target {
+                    state.volume_mode = newvolim_scene::ChannelVolumeMode::Isosurface;
+                    state.isosurface_value = value;
+                    state.opacity = 1.0;
+                    found = true;
+                }
+            }
+        }
+        if found {
+            Ok(())
+        } else {
+            Err(SessionError::LayerSource(format!(
+                "scene has no image layer {} channel {channel}",
+                layer_id.0
+            )))
+        }
+    }
+
     /// Clamp an untrusted UI/IPC crosshair to the opened level-zero array. This keeps the
     /// desktop and remote render paths aligned: pane clicks select a voxel, while direct IPC
     /// callers cannot turn an oversized coordinate into an invalid slice request.
@@ -1146,6 +1194,42 @@ impl LocalSession {
         self.scene.annotations()
     }
 
+    /// Attach server-owned physical meshes in a reserved, JS-exact ID namespace.
+    /// QuPath synchronization preserves these objects independently of its display copy.
+    pub fn set_registered_surfaces(
+        &mut self,
+        annotations: Vec<Annotation>,
+    ) -> Result<(), SessionError> {
+        let mut scene = self.scene.clone();
+        let ids: Vec<_> = scene
+            .annotations()
+            .iter()
+            .filter(|a| a.id.0 >= (1_u64 << 31))
+            .map(|a| a.id)
+            .collect();
+        for id in ids {
+            scene.remove_annotation(id);
+        }
+        for item in annotations {
+            if item.id.0 < (1_u64 << 31)
+                || item.id.0 >= ((1_u64 << 32) - 1)
+                || !matches!(item.geometry, AnnotationGeometry::TriangleMesh { .. })
+            {
+                return Err(SessionError::Annotation(
+                    "invalid registered surface ID/geometry".into(),
+                ));
+            }
+            item.geometry
+                .validate()
+                .map_err(|e| SessionError::Annotation(e.to_string()))?;
+            scene
+                .insert_annotation(item)
+                .map_err(|e| SessionError::Annotation(e.to_string()))?;
+        }
+        self.scene = scene;
+        Ok(())
+    }
+
     /// Project QuPath's level-zero XY annotations into this session's physical scene. The
     /// browser editor keeps QuPath GeoJSON as the authority; the scene is the 3D display copy.
     pub fn set_qupath_annotations(
@@ -1159,10 +1243,44 @@ impl LocalSession {
             .map(|item| item.id)
             .collect::<Vec<_>>();
         for id in existing {
-            self.scene.remove_annotation(id);
+            if id.0 < (1_u64 << 31) {
+                self.scene.remove_annotation(id);
+            }
         }
         let mut next_id = 0_u64;
         for item in items {
+            if let Some(newvolim_protocol::AnnotationSemantic::Landmark(landmark)) = &item.semantic
+            {
+                if !landmark.enabled {
+                    continue;
+                }
+                let xyz = match landmark.position {
+                    newvolim_protocol::LandmarkPosition::D2 { coordinates } => {
+                        [coordinates[0], coordinates[1], 0.0]
+                    }
+                    newvolim_protocol::LandmarkPosition::D3 { coordinates } => coordinates,
+                };
+                let physical = match landmark.coordinate_system.space {
+                    newvolim_protocol::LandmarkCoordinateSpace::LevelZeroVoxelCenter => {
+                        self.voxel_point_physical_f64(xyz)?
+                    }
+                    newvolim_protocol::LandmarkCoordinateSpace::Physical => xyz,
+                };
+                let converted = Annotation::new(
+                    AnnotationId(next_id),
+                    item.display_name(),
+                    AnnotationGeometry::Point(physical),
+                    item.effective_color().unwrap_or([51, 230, 255]),
+                )
+                .map_err(|error| SessionError::Annotation(error.to_string()))?;
+                self.scene
+                    .insert_annotation(converted)
+                    .map_err(|error| SessionError::Annotation(error.to_string()))?;
+                next_id = next_id
+                    .checked_add(1)
+                    .ok_or_else(|| SessionError::Annotation("annotation IDs exhausted".into()))?;
+                continue;
+            }
             let frame = item.orthogonal_plane.frame();
             let cut_axis = frame.cut.index();
             let shape_cut = self
@@ -1182,6 +1300,11 @@ impl LocalSession {
                     display.extend(self.qupath_span_connectors(geometry, frame, cut, end_cut)?);
                 }
                 for geometry in display {
+                    if next_id >= (1_u64 << 31) {
+                        return Err(SessionError::Annotation(
+                            "QuPath display ID namespace exhausted".into(),
+                        ));
+                    }
                     let converted = Annotation::new(
                         AnnotationId(next_id),
                         item.display_name(),
@@ -2841,6 +2964,8 @@ impl LocalSession {
             AnnotationGeometry::Polyline(points) | AnnotationGeometry::Polygon(points) => {
                 points.clone()
             }
+            // A mesh has topology, not a single perimeter: avoid joining vertices into a false 2D polygon.
+            AnnotationGeometry::TriangleMesh { .. } => return Ok(Vec::new()),
             AnnotationGeometry::Rectangle { center, half_axes } => {
                 let [first, second] = *half_axes;
                 vec![
@@ -2884,8 +3009,17 @@ impl LocalSession {
             )
         })?;
         let document = AnnotationDocument {
-            format_version: ANNOTATION_DOCUMENT_VERSION,
+            format_version: if self
+                .annotations()
+                .iter()
+                .any(|a| matches!(a.geometry, AnnotationGeometry::TriangleMesh { .. }))
+            {
+                ANNOTATION_DOCUMENT_VERSION
+            } else {
+                1
+            },
             dataset_root: dataset_root.display().to_string(),
+            coordinate_units: self.annotation_coordinate_units(),
             annotations: self.annotations().to_vec(),
         };
         let encoded = serde_json::to_vec_pretty(&document)
@@ -2897,11 +3031,29 @@ impl LocalSession {
     /// Validate the entire document before changing session state. Importing annotations for a
     /// different canonical root is rejected rather than relying on coincidental voxel geometry.
     pub fn import_annotations(&mut self, path: impl AsRef<Path>) -> Result<(), SessionError> {
+        self.import_annotation_document(path.as_ref(), false)
+    }
+
+    /// Merge a dataset-bound document atomically, assigning fresh IDs while retaining existing annotations.
+    pub fn merge_annotations(&mut self, path: impl AsRef<Path>) -> Result<(), SessionError> {
+        self.import_annotation_document(path.as_ref(), true)
+    }
+
+    fn annotation_coordinate_units(&self) -> Option<String> {
+        let (_, units) = self.spatial_calibration().ok()?;
+        let first = units[0].clone()?;
+        units
+            .iter()
+            .all(|u| u.as_deref() == Some(first.as_str()))
+            .then_some(first)
+    }
+
+    fn import_annotation_document(&mut self, path: &Path, merge: bool) -> Result<(), SessionError> {
         let bytes =
             fs::read(path).map_err(|error| SessionError::AnnotationDocument(error.to_string()))?;
         let document: AnnotationDocument = serde_json::from_slice(&bytes)
             .map_err(|error| SessionError::AnnotationDocument(error.to_string()))?;
-        if document.format_version != ANNOTATION_DOCUMENT_VERSION {
+        if !(1..=ANNOTATION_DOCUMENT_VERSION).contains(&document.format_version) {
             return Err(SessionError::AnnotationDocument(format!(
                 "unsupported annotation document version {}",
                 document.format_version
@@ -2917,9 +3069,34 @@ impl LocalSession {
                 "annotation document belongs to a different dataset root".into(),
             ));
         }
-        let mut scene = Scene::default();
-        let mut next_annotation_id = 0_u64;
-        for annotation in document.annotations {
+        let has_mesh = document
+            .annotations
+            .iter()
+            .any(|a| matches!(a.geometry, AnnotationGeometry::TriangleMesh { .. }));
+        if has_mesh
+            && (document.format_version < 2
+                || document.coordinate_units.is_none()
+                || document.coordinate_units != self.annotation_coordinate_units())
+        {
+            return Err(SessionError::AnnotationDocument(
+                "mesh document requires version 2 and matching explicit physical coordinate units"
+                    .into(),
+            ));
+        }
+        let mut scene = if merge {
+            self.scene.clone()
+        } else {
+            Scene::default()
+        };
+        let mut next_annotation_id = if merge {
+            self.next_annotation_id
+        } else {
+            0_u64
+        };
+        for mut annotation in document.annotations {
+            if merge {
+                annotation.id = AnnotationId(next_annotation_id);
+            }
             annotation
                 .geometry
                 .validate()
@@ -3393,8 +3570,6 @@ fn image_layer_for_dataset(
 /// one bounded coarse level and use its 1st/99th percentiles, so float microscopy and tomography
 /// data, and integer camera data far below its dtype maximum, do not start all black or white.
 fn sampled_window(root: &Path, metadata: &DatasetMetadata, channel: usize) -> Option<[f64; 2]> {
-    let finest = LocalOmeZarrSource::for_level(root, metadata, 0).ok()?;
-    let float = portable_scalar_type(&finest.dtype).ok()? == PortableScalarType::Float32;
     let levels = metadata.multiscales.first()?.datasets.len();
     let source = (0..levels)
         .rev()
@@ -3418,6 +3593,10 @@ fn sampled_window(root: &Path, metadata: &DatasetMetadata, channel: usize) -> Op
     if let Some(axis) = source.time_axis {
         shape[axis as usize] = 1;
     }
+    // Averaged pyramid levels may be floating point even when the native image
+    // is integer. portable_words encodes according to the selected level, so
+    // decode its words using that same scalar representation.
+    let float = portable_scalar_type(&source.dtype).ok()? == PortableScalarType::Float32;
     let bytes = read_array_region(root, &source.array_path, &start, &shape).ok()?;
     let mut samples = portable_words(&bytes, &source.dtype)
         .ok()?
@@ -3912,6 +4091,99 @@ mod tests {
         assert!(channel.window_end > 480.0 && channel.window_end <= 499.0);
     }
 
+    fn mixed_dtype_contrast_fixture(native: &str, coarse: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("0")).unwrap();
+        fs::create_dir(root.join("1")).unwrap();
+        fs::write(root.join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
+        fs::write(root.join(".zattrs"), r#"{"multiscales":[{"axes":[{"name":"y","type":"space"},{"name":"x","type":"space"}],"datasets":[{"path":"0"},{"path":"1"}]}]}"#).unwrap();
+        for (level, dtype, n) in [("0", native, 128), ("1", coarse, 64)] {
+            fs::write(root.join(level).join(".zarray"), serde_json::to_vec(&serde_json::json!({"zarr_format":2,"shape":[n,n],"chunks":[n,n],"dtype":dtype,"compressor":null,"fill_value":0,"order":"C","filters":null})).unwrap()).unwrap();
+        }
+        let bytes: Vec<u8> = (0..4096)
+            .flat_map(|i| {
+                let value = 100 + (i % 400);
+                match coarse {
+                    "<f4" => (value as f32 + 0.25).to_le_bytes().to_vec(),
+                    "<i2" => ((value - 600) as i16).to_le_bytes().to_vec(),
+                    "<u2" => (value as u16).to_le_bytes().to_vec(),
+                    _ => unreachable!(),
+                }
+            })
+            .collect();
+        fs::write(root.join("1/0.0"), bytes).unwrap();
+        dir
+    }
+
+    #[test]
+    fn sampled_contrast_decodes_the_selected_pyramid_dtype() {
+        for (native, coarse, offset) in [
+            ("<u2", "<f4", 0.25),
+            ("<f4", "<u2", 0.0),
+            ("<u2", "<i2", -600.0),
+        ] {
+            let dir = mixed_dtype_contrast_fixture(native, coarse);
+            let mut session = LocalSession::default();
+            session.open_local_omezarr(dir.path()).unwrap();
+            session.prepare_default_portable_image_layer().unwrap();
+            let channels = session.layer_channels();
+            let channel = &channels[0].channels[0];
+            // Independent order-statistic oracle from known numeric intensities.
+            let mut values: Vec<f64> = (0..4096).map(|i| (100 + i % 400) as f64 + offset).collect();
+            values.sort_by(f64::total_cmp);
+            assert_eq!(
+                [channel.window_start, channel.window_end],
+                [values[4095 / 100], values[4095 * 99 / 100]],
+                "native={native}, coarse={coarse}"
+            );
+        }
+    }
+
+    #[test]
+    fn sampled_contrast_preserves_authored_mixed_pyramid_window() {
+        let dir = mixed_dtype_contrast_fixture("<u2", "<f4");
+        let path = dir.path().join(".zattrs");
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        meta["omero"] = serde_json::json!({"channels":[{"active":true,"window":{"min":0,"max":65535,"start":321,"end":654}}]});
+        fs::write(path, serde_json::to_vec(&meta).unwrap()).unwrap();
+        let mut session = LocalSession::default();
+        session.open_local_omezarr(dir.path()).unwrap();
+        session.prepare_default_portable_image_layer().unwrap();
+        let channels = session.layer_channels();
+        assert_eq!(
+            [
+                channels[0].channels[0].window_start,
+                channels[0].channels[0].window_end
+            ],
+            [321.0, 654.0]
+        );
+    }
+
+    #[test]
+    #[ignore = "manual read-only validation against the supplied real dataset"]
+    fn sampled_contrast_real_dataset_matches_expected_windows() {
+        let root = std::env::var("ROZT_CONTRAST_TEST_DATASET").unwrap();
+        let expected: Vec<[f64; 2]> =
+            serde_json::from_str(&std::env::var("ROZT_CONTRAST_EXPECTED_WINDOWS").unwrap())
+                .unwrap();
+        let mut session = LocalSession::default();
+        session
+            .open_local_omezarr(std::path::Path::new(&root))
+            .unwrap();
+        session.prepare_default_portable_image_layer().unwrap();
+        let channels = session.layer_channels();
+        assert_eq!(channels[0].channels.len(), expected.len());
+        for (channel, expected) in channels[0].channels.iter().zip(expected) {
+            assert_eq!([channel.window_start, channel.window_end], expected);
+            println!(
+                "{:?}: {}..{}",
+                channel.label, channel.window_start, channel.window_end
+            );
+        }
+    }
+
     #[test]
     fn timepoints_have_distinct_cache_entries_and_missing_windows_use_dtype_range() {
         let dir = tempfile::tempdir().unwrap();
@@ -4347,6 +4619,8 @@ mod tests {
             window: ChannelWindow::new(1000.0, 4000.0).unwrap(),
             opacity: 0.25,
             inverted: false,
+            volume_mode: newvolim_scene::ChannelVolumeMode::Volume,
+            isosurface_value: 2500.0,
         };
         session.set_channel_state(layer, 0, state.clone()).unwrap();
         let after = session.layer_channels();
@@ -5126,6 +5400,23 @@ mod tests {
         assert_eq!(volume.frame.page_submission.pages[1], vec![2; 4]);
         assert_eq!(volume.channels[0].transfer.color_srgb, [255, 0, 0]);
         assert_eq!(volume.channels[1].transfer.color_srgb, [0, 255, 0]);
+
+        session
+            .retain_isosurface_target(LayerId(0), 1, 0.625)
+            .unwrap();
+        let layer = &session.scene.layers()[0];
+        assert!(layer.visible);
+        assert!(!layer.channels[0].enabled);
+        assert!(layer.channels[1].enabled);
+        assert_eq!(
+            layer.channels[1].volume_mode,
+            newvolim_scene::ChannelVolumeMode::Isosurface
+        );
+        assert_eq!(layer.channels[1].isosurface_value, 0.625);
+        assert_eq!(layer.channels[1].opacity, 1.0);
+        assert!(session
+            .retain_isosurface_target(LayerId(0), 2, 0.5)
+            .is_err());
     }
 
     /// Admitting a level must move the source array *and* its physical transform together. The
@@ -5494,5 +5785,53 @@ mod tests {
         assert!((xy - 1.0).abs() < 1e-12);
         assert!((xz - (128.0 * 0.26 / (32.0 * 0.29))).abs() < 1e-12);
         assert!((yz - (128.0 * 0.26 / (32.0 * 0.29))).abs() < 1e-12);
+    }
+    #[test]
+    fn mesh_document_merge_preserves_existing_scene_and_is_transactional() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join(".zattrs"), r#"{"multiscales":[{"axes":[{"name":"z","unit":"micrometer"},{"name":"y","unit":"micrometer"},{"name":"x","unit":"micrometer"}],"datasets":[{"path":"0","coordinateTransformations":[{"type":"scale","scale":[5,2,0.5]},{"type":"translation","translation":[30,20,10]}]}]}]}"#).unwrap();
+        let mut session = LocalSession::default();
+        session.open_local_omezarr(root.path()).unwrap();
+        let existing = session.add_point_annotation("keep", [0, 0, 0]).unwrap();
+        let path = root.path().join("mesh.json");
+        let mut document = serde_json::json!({
+            "formatVersion":2,"datasetRoot":root.path().canonicalize().unwrap().display().to_string(),"coordinateUnits":"micrometer",
+            "annotations":[{"id":0,"label":"fit","geometry":{"TriangleMesh":{"vertices":[[10.,20.,30.],[11.,20.,30.],[10.,22.,35.]],"triangles":[[0,1,2]],"wireframe":true}},"color_srgb":[0,255,255],"visible":true}]
+        });
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        session.merge_annotations(&path).unwrap();
+        assert_eq!(session.annotations()[0], existing);
+        assert_eq!(session.annotations()[1].id, AnnotationId(1));
+        let AnnotationGeometry::TriangleMesh { vertices, .. } = &session.annotations()[1].geometry
+        else {
+            panic!("mesh")
+        };
+        assert_eq!(vertices[2], [10., 22., 35.]); // physical coordinates receive no second scale/origin
+        assert!(session
+            .annotation_voxel_points(&session.annotations()[1])
+            .unwrap()
+            .is_empty());
+        session.export_annotations(&path).unwrap();
+        let encoded: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(encoded["formatVersion"], 2);
+        assert_eq!(encoded["coordinateUnits"], "micrometer");
+        let mut restored = LocalSession::default();
+        restored.open_local_omezarr(root.path()).unwrap();
+        restored.import_annotations(&path).unwrap();
+        assert_eq!(restored.annotations(), session.annotations());
+        for invalid in ["nanometer", ""] {
+            document["coordinateUnits"] = serde_json::json!(invalid);
+            fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+            let before = session.annotations().to_vec();
+            assert!(session.merge_annotations(&path).is_err());
+            assert_eq!(before, session.annotations());
+        }
+        document["coordinateUnits"] = serde_json::json!("micrometer");
+        document["annotations"][0]["geometry"]["TriangleMesh"]["triangles"] =
+            serde_json::json!([[0, 1, 99]]);
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let before = session.annotations().to_vec();
+        assert!(session.merge_annotations(&path).is_err());
+        assert_eq!(before, session.annotations());
     }
 }

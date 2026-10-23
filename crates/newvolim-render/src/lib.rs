@@ -2006,45 +2006,64 @@ impl OverlayStyle {
 /// filled surface.
 pub fn annotation_overlay(annotation: &Annotation, style: OverlayStyle) -> AnnotationOverlay {
     let mut primitives = Vec::new();
-    if annotation.visible {
+    let color = annotation
+        .color_override_srgb
+        .unwrap_or(annotation.color_srgb);
+    if annotation.visible && annotation.opacity > 0.0 {
         match &annotation.geometry {
             AnnotationGeometry::Point(center) => primitives.push(OverlayPrimitive::Point {
                 center: *center,
                 radius: style.point_radius,
-                color_srgb: annotation.color_srgb,
+                color_srgb: color,
             }),
-            AnnotationGeometry::Polyline(points) => append_segments(
-                &mut primitives,
-                points,
-                false,
-                style.line_radius,
-                annotation.color_srgb,
-            ),
+            AnnotationGeometry::Polyline(points) => {
+                append_segments(&mut primitives, points, false, style.line_radius, color)
+            }
             AnnotationGeometry::Polygon(points) => {
-                append_filled_outline(
-                    &mut primitives,
-                    points,
-                    style.line_radius,
-                    annotation.color_srgb,
-                );
+                append_filled_outline(&mut primitives, points, style.line_radius, color);
+            }
+            AnnotationGeometry::TriangleMesh {
+                vertices,
+                triangles,
+                wireframe,
+            } => {
+                // Public scene values can be constructed directly; malformed geometry must not panic in rendering.
+                if annotation.geometry.validate().is_err() {
+                    return AnnotationOverlay {
+                        annotation_id: annotation.id,
+                        primitives,
+                    };
+                }
+                // No triangulation inference: topology is supplied by the mapped section.
+                let mut edges = std::collections::BTreeSet::new();
+                for face in triangles {
+                    if *wireframe {
+                        for [a, b] in [[face[0], face[1]], [face[1], face[2]], [face[2], face[0]]] {
+                            edges.insert((a.min(b), a.max(b)));
+                        }
+                    } else {
+                        primitives.push(OverlayPrimitive::Triangle {
+                            vertices: face.map(|i| vertices[i as usize]),
+                            color_srgb: color,
+                        });
+                    }
+                }
+                for (a, b) in edges {
+                    primitives.push(OverlayPrimitive::Segment {
+                        start: vertices[a as usize],
+                        end: vertices[b as usize],
+                        radius: style.line_radius,
+                        color_srgb: color,
+                    });
+                }
             }
             AnnotationGeometry::Rectangle { center, half_axes } => {
                 let points = rectangle_points(*center, *half_axes);
-                append_filled_outline(
-                    &mut primitives,
-                    &points,
-                    style.line_radius,
-                    annotation.color_srgb,
-                );
+                append_filled_outline(&mut primitives, &points, style.line_radius, color);
             }
             AnnotationGeometry::Ellipse { center, radii } => {
                 let points = ellipse_points(*center, *radii, 32);
-                append_filled_outline(
-                    &mut primitives,
-                    &points,
-                    style.line_radius,
-                    annotation.color_srgb,
-                );
+                append_filled_outline(&mut primitives, &points, style.line_radius, color);
             }
         }
     }
@@ -3633,5 +3652,65 @@ mod tests {
         assert_eq!(descriptors[0].page_offset, 0);
         assert_eq!(descriptors[1].page_offset, 1);
         assert_eq!(descriptors[1].page_count, 2);
+    }
+    #[test]
+    fn curved_mesh_faces_and_holes_have_two_sided_depth_limited_picking() {
+        let vertices = vec![[0., 0., 2.], [2., 0., 2.], [0., 2., 2.], [2., 2., 3.]];
+        let mesh = Annotation::new(
+            AnnotationId(90),
+            "curved",
+            AnnotationGeometry::TriangleMesh {
+                vertices: vertices.clone(),
+                triangles: vec![[0, 1, 2], [1, 3, 2]],
+                wireframe: false,
+            },
+            [20, 200, 30],
+        )
+        .unwrap();
+        let style = OverlayStyle::new(0.01, 0.01).unwrap();
+        let overlay = annotation_overlay(&mesh, style);
+        assert_eq!(overlay.primitives.len(), 2);
+        for ray in [
+            PickRay::new([0.5, 0.5, 0.], [0., 0., 1.]).unwrap(),
+            PickRay::new([0.5, 0.5, 4.], [0., 0., -1.]).unwrap(),
+        ] {
+            assert!(
+                pick_annotation_overlays(std::slice::from_ref(&overlay), ray, 3.)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                pick_annotation_overlays(std::slice::from_ref(&overlay), ray, 1.)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let hole = Annotation::new(
+            AnnotationId(91),
+            "hole",
+            AnnotationGeometry::TriangleMesh {
+                vertices,
+                triangles: vec![[0, 1, 2]],
+                wireframe: false,
+            },
+            [20, 200, 30],
+        )
+        .unwrap();
+        let ray = PickRay::new([1.5, 1.5, 0.], [0., 0., 1.]).unwrap();
+        assert!(
+            pick_annotation_overlays(&[annotation_overlay(&hole, style)], ray, 10.)
+                .unwrap()
+                .is_none()
+        );
+        let mut wire = mesh.clone();
+        if let AnnotationGeometry::TriangleMesh { wireframe, .. } = &mut wire.geometry {
+            *wireframe = true;
+        }
+        let wire = annotation_overlay(&wire, style);
+        assert_eq!(wire.primitives.len(), 5); // shared edge emitted once
+        assert!(wire
+            .primitives
+            .iter()
+            .all(|p| matches!(p, OverlayPrimitive::Segment { .. })));
     }
 }
