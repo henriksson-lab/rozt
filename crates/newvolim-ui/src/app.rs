@@ -25,11 +25,11 @@ use crate::api::*;
 use crate::cube::CubeView;
 
 mod instance_overlays;
-use instance_overlays::{InstanceOverlaysControl, InstanceOverlayPlane};
+use instance_overlays::{InstanceOverlayPlane, InstanceOverlaysControl};
 mod instance_annotations;
 use instance_annotations::{AnnotationSourceControl, PeerLandmarks};
 mod placement;
-use placement::{PlacementControls, effective_placement};
+use placement::{effective_placement, PlacementControls};
 mod surface_controls;
 use surface_controls::SurfaceControls;
 mod proofread;
@@ -46,6 +46,8 @@ use tracking_view::{
 const MAX_FRAME_SIDE: u32 = 4096;
 const ZOOM_RANGE: (f32, f32) = (0.25, 4.0);
 const INTERACTION_SETTLE_MS: u32 = 180;
+const INTERACTION_TARGET_MS: f64 = 60.0;
+const INTERACTION_SCALE_RANGE: (f64, f64) = (0.20, 0.50);
 
 #[wasm_bindgen]
 extern "C" {
@@ -1213,7 +1215,7 @@ struct DatasetTabCache {
     layers: Vec<LayerChannelSummary>,
     annotation_layers: Vec<AnnotationLayer>,
     annotation_instance: String,
-    annotation_visibility: HashMap<String,bool>,
+    annotation_visibility: HashMap<String, bool>,
     peer_annotations: Vec<instance_annotations::AnnotationDatasetSource>,
     annotation_layer: Option<u64>,
     annotation_styles: HashMap<u64, AnnotationViewStyle>,
@@ -1226,6 +1228,29 @@ struct DatasetTabCache {
     volume_focus: [f64; 3],
     volume_center_locked: bool,
     chunk_cache: Option<newvolim_residency::ChunkCache>,
+}
+
+#[derive(Clone, Debug)]
+struct VolumeRequestStart {
+    request_id: u64,
+    started_ms: f64,
+    interactive: bool,
+    scale: f64,
+    profile_key: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VolumeInteractionTelemetry {
+    wall_ms: f64,
+    server_ms: f64,
+    delivery_ms: f64,
+    scale: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VolumeInteractionProfile {
+    scale: f64,
+    telemetry: Option<VolumeInteractionTelemetry>,
 }
 
 fn default_sam_label_schema() -> AnnotationClassSchema {
@@ -1294,6 +1319,10 @@ pub struct Session {
     pub shared_views: RwSignal<Vec<SharedViewSummary>>,
     pub active_bookmark: RwSignal<Option<Bookmark>>,
     pending_shared_view: StoredValue<Option<SharedView>>,
+    /// A dataset may publish a bookmark named `Default view` as its canonical multi-image
+    /// presentation. Apply it only on a genuinely fresh open; cached tabs and explicit shared
+    /// links always take precedence.
+    pending_default_view: StoredValue<bool>,
     pub movie: RwSignal<Option<MovieProject>>,
     pub movie_time: RwSignal<f64>,
     pub movie_playing: RwSignal<bool>,
@@ -1317,17 +1346,18 @@ pub struct Session {
     jobs_socket_generation: StoredValue<u64>,
     pub layers: RwSignal<Vec<LayerChannelSummary>>,
     placement_undo: StoredValue<HashMap<String, Vec<RigidPlacement>>>,
-    placement_preferences: StoredValue<HashMap<String,(String,bool)>>,
+    placement_preferences: StoredValue<HashMap<String, (String, bool)>>,
     placement_open: RwSignal<HashSet<String>>,
     instance_overlay_states: RwSignal<HashMap<String, instance_overlays::SourceOverlaySelection>>,
-    instance_display_markers: RwSignal<Option<(String, Arc<newvolim_residency::points::MarkerSet>)>>,
+    instance_display_markers:
+        RwSignal<Option<(String, Arc<newvolim_residency::points::MarkerSet>)>>,
     pub source_revision: RwSignal<String>,
     image_resources: StoredValue<DatasetResourcePool>,
     next_pane_id: StoredValue<u8>,
     pending_image_view: StoredValue<Option<PendingImageView>>,
     pub annotation_layers: RwSignal<Vec<AnnotationLayer>>,
     annotation_instance: RwSignal<String>,
-    annotation_visibility: RwSignal<HashMap<String,bool>>,
+    annotation_visibility: RwSignal<HashMap<String, bool>>,
     peer_annotations: RwSignal<Vec<instance_annotations::AnnotationDatasetSource>>,
     pub annotation_loading: RwSignal<bool>,
     pub annotation_loading_count: RwSignal<Option<usize>>,
@@ -1519,7 +1549,18 @@ pub struct Session {
     socket_generation: StoredValue<u64>,
     next_request: StoredValue<u64>,
     volume_inflight: StoredValue<Option<u64>>,
+    /// A settled Palace request has returned its first preview and is refining server-side. A
+    /// newer camera may supersede it immediately even though its final reply is still pending.
+    volume_server_refining: StoredValue<bool>,
+    volume_request_start: StoredValue<Option<VolumeRequestStart>>,
+    volume_interactive_scale: StoredValue<f64>,
+    volume_interaction_telemetry: StoredValue<Option<VolumeInteractionTelemetry>>,
+    volume_interaction_profiles: StoredValue<HashMap<String, VolumeInteractionProfile>>,
     volume_request_key: StoredValue<Option<String>>,
+    /// Camera/scene key of the most recently presented server frame. Palace may produce several
+    /// previews for one key; after the first useful preview, retain it until the final frame
+    /// instead of making refinement visibly flicker through every intermediate result.
+    volume_presented_key: StoredValue<Option<String>>,
     volume_dirty: StoredValue<bool>,
     volume_preview: StoredValue<bool>,
     volume_preview_generation: StoredValue<u64>,
@@ -1622,6 +1663,30 @@ impl Session {
             && !self.pyramid_shapes_xyz.get_untracked().is_empty()
     }
 
+    /// Keep panes compatible with the dataset dimensionality regardless of whether state came
+    /// from a fresh open, a cached tab, or a saved view. A one-slice image cannot satisfy
+    /// XZ/YZ/volume panes, so a restored volume preset otherwise leaves permanent waiting panes.
+    fn constrain_layout_to_shape(self, shape: [u32; 3]) {
+        if shape[2] != 1 {
+            return;
+        }
+        let replacement = match self.pane_preset.get_untracked() {
+            PanePreset::VolumeReview => Some(PanePreset::TwoDReview),
+            PanePreset::VolumeGate => Some(PanePreset::TwoDGate),
+            PanePreset::VolumeMovie => Some(PanePreset::TwoDMovie),
+            _ => None,
+        };
+        if let Some(preset) = replacement {
+            self.pane_preset.set(preset);
+        }
+        if matches!(
+            self.view_mode.get_untracked(),
+            ViewMode::Grid | ViewMode::Xz | ViewMode::Yz | ViewMode::Volume
+        ) {
+            self.view_mode.set(ViewMode::Xy);
+        }
+    }
+
     fn selected_sam_model_supports(self, plane: Plane) -> bool {
         let selected = self.sam_model_revision_id.get_untracked();
         self.segmentation_models
@@ -1672,6 +1737,7 @@ impl Session {
             shared_views: RwSignal::new(Vec::new()),
             active_bookmark: RwSignal::new(None),
             pending_shared_view: StoredValue::new(None),
+            pending_default_view: StoredValue::new(false),
             movie: RwSignal::new(None),
             movie_time: RwSignal::new(0.0),
             movie_playing: RwSignal::new(false),
@@ -1856,7 +1922,13 @@ impl Session {
             socket_generation: StoredValue::new(0),
             next_request: StoredValue::new(1),
             volume_inflight: StoredValue::new(None),
+            volume_server_refining: StoredValue::new(false),
+            volume_request_start: StoredValue::new(None),
+            volume_interactive_scale: StoredValue::new(0.25),
+            volume_interaction_telemetry: StoredValue::new(None),
+            volume_interaction_profiles: StoredValue::new(HashMap::new()),
             volume_request_key: StoredValue::new(None),
+            volume_presented_key: StoredValue::new(None),
             volume_dirty: StoredValue::new(false),
             volume_preview: StoredValue::new(false),
             volume_preview_generation: StoredValue::new(0),
@@ -2268,6 +2340,8 @@ impl Session {
         self.status.set(format!("Opening {name}…"));
         let cached = self.restore_cached_tab(&name);
         let had_cached = cached.is_some();
+        self.pending_default_view
+            .set_value(!had_cached && self.pending_shared_view.get_value().is_none());
         if let Some(snapshot) = cached.as_ref() {
             self.pending_tab_snapshot
                 .set_value(Some((name.clone(), snapshot.clone(), 2)));
@@ -2320,6 +2394,7 @@ impl Session {
             self.cache_active_tab();
         }
         self.pending_tab_snapshot.set_value(None);
+        self.pending_default_view.set_value(false);
         let mask_session = self.sam_mask_session.get_untracked();
         let mask_dataset = self.dataset.get_untracked();
         let mask_origin = self.origin.get_untracked();
@@ -2446,6 +2521,12 @@ impl Session {
         self.volume_focus.set([0.0; 3]);
         self.volume_center_locked.set(true);
         self.volume_inflight.set_value(None);
+        self.volume_server_refining.set_value(false);
+        self.volume_request_start.set_value(None);
+        self.volume_interactive_scale.set_value(0.25);
+        self.volume_interaction_telemetry.set_value(None);
+        self.volume_interaction_profiles.set_value(HashMap::new());
+        self.volume_presented_key.set_value(None);
         self.ortho_pending.set_value(None);
         self.volume_dirty.set_value(false);
         self.ortho_dirty.set_value(false);
@@ -4302,6 +4383,7 @@ impl Session {
                     let layers = descriptor.layers.clone();
                     self.source_revision.set(descriptor.source_revision.clone());
                     self.voxel_shape.set(Some(descriptor.voxel_shape_xyz));
+                    self.constrain_layout_to_shape(descriptor.voxel_shape_xyz);
                     self.voxel_spacing.set(descriptor.voxel_spacing_xyz);
                     self.spatial_units.set(descriptor.spatial_units_xyz.clone());
                     self.pyramid_shapes_xyz
@@ -4568,7 +4650,11 @@ impl Session {
                 .get_untracked()
                 .iter()
                 .map(|layer| MovieLayerState {
-                    stable_key: format!("annotation:{}:{}", self.annotation_instance.get_untracked(), layer.id),
+                    stable_key: format!(
+                        "annotation:{}:{}",
+                        self.annotation_instance.get_untracked(),
+                        layer.id
+                    ),
                     kind: MovieLayerKind::Annotation,
                     source_dataset: None,
                     source_revision: None,
@@ -4578,9 +4664,18 @@ impl Session {
                     filter_revision: None,
                 }),
         );
-        for (key,visible) in self.annotation_visibility.get_untracked() {
-            if !layers.iter().any(|l|l.stable_key==key) {
-                layers.push(MovieLayerState {stable_key:key,kind:MovieLayerKind::Annotation,source_dataset:None,source_revision:None,visible,opacity:1.,style_revision:None,filter_revision:None});
+        for (key, visible) in self.annotation_visibility.get_untracked() {
+            if !layers.iter().any(|l| l.stable_key == key) {
+                layers.push(MovieLayerState {
+                    stable_key: key,
+                    kind: MovieLayerKind::Annotation,
+                    source_dataset: None,
+                    source_revision: None,
+                    visible,
+                    opacity: 1.,
+                    style_revision: None,
+                    filter_revision: None,
+                });
             }
         }
         let camera = self.camera.get_untracked();
@@ -4671,6 +4766,8 @@ impl Session {
             roll_degrees: 0.0,
         });
         self.focus.set(scene.camera.focus_xyz);
+        // Explicit saved focus must survive the first image-shape response.
+        self.navigation_seeded.set_value(true);
         self.crosshair.set(
             scene
                 .camera
@@ -4869,17 +4966,32 @@ impl Session {
                 }
             }
         });
-        self.annotation_visibility.set(scene.layers.iter().filter(|l|l.kind==MovieLayerKind::Annotation).map(|l| {
-            let key=match l.stable_key.strip_prefix("annotation:") {Some(id) if !id.contains(':')=>format!("annotation:primary:{id}"),_=>l.stable_key.clone()}; (key,l.visible)
-        }).collect());
+        self.annotation_visibility.set(
+            scene
+                .layers
+                .iter()
+                .filter(|l| l.kind == MovieLayerKind::Annotation)
+                .map(|l| {
+                    let key = match l.stable_key.strip_prefix("annotation:") {
+                        Some(id) if !id.contains(':') => format!("annotation:primary:{id}"),
+                        _ => l.stable_key.clone(),
+                    };
+                    (key, l.visible)
+                })
+                .collect(),
+        );
         self.annotation_layers.update(|layers| {
             for layer in layers {
-                if let Some(state) = scene
-                    .layers
-                    .iter()
-                    .find(|state| state.stable_key == format!("annotation:{}:{}", self.annotation_instance.get_untracked(),layer.id)
-                        || (self.annotation_instance.get_untracked()=="primary" && state.stable_key==format!("annotation:{}",layer.id)))
-                {
+                if let Some(state) = scene.layers.iter().find(|state| {
+                    state.stable_key
+                        == format!(
+                            "annotation:{}:{}",
+                            self.annotation_instance.get_untracked(),
+                            layer.id
+                        )
+                        || (self.annotation_instance.get_untracked() == "primary"
+                            && state.stable_key == format!("annotation:{}", layer.id))
+                }) {
                     layer.visible = state.visible;
                 }
             }
@@ -5013,14 +5125,17 @@ impl Session {
                 .layers
                 .get_untracked()
                 .into_iter()
-                .map(|layer| { let pose = effective_placement(&layer); SavedImageInstance {
-                    instance_id: layer.instance_id,
-                    dataset_id: layer.dataset_id,
-                    source_revision: layer.source_revision,
-                    visible: layer.visible,
-                    translation_xyz: layer.transform.translation,
-                    placement: Some(pose),
-                }})
+                .map(|layer| {
+                    let pose = effective_placement(&layer);
+                    SavedImageInstance {
+                        instance_id: layer.instance_id,
+                        dataset_id: layer.dataset_id,
+                        source_revision: layer.source_revision,
+                        visible: layer.visible,
+                        translation_xyz: layer.transform.translation,
+                        placement: Some(pose),
+                    }
+                })
                 .collect(),
             analysis,
         }
@@ -5033,10 +5148,27 @@ impl Session {
             self.reconcile_viewer_snapshot_images(snapshot);
             return;
         }
-        self.instance_overlay_states.set(snapshot.instance_overlays.iter().map(|o| (o.instance_id.clone(), instance_overlays::SourceOverlaySelection {
-            labels: o.labels.iter().map(|l| l.name.clone()).collect(), objects: o.objects.iter().map(|l| l.name.clone()).collect(),
-            opacity: o.labels.first().map(|l| l.opacity).or_else(|| o.objects.first().map(|l| l.opacity)).unwrap_or(0.5),
-        })).collect());
+        self.instance_overlay_states.set(
+            snapshot
+                .instance_overlays
+                .iter()
+                .map(|o| {
+                    (
+                        o.instance_id.clone(),
+                        instance_overlays::SourceOverlaySelection {
+                            labels: o.labels.iter().map(|l| l.name.clone()).collect(),
+                            objects: o.objects.iter().map(|l| l.name.clone()).collect(),
+                            opacity: o
+                                .labels
+                                .first()
+                                .map(|l| l.opacity)
+                                .or_else(|| o.objects.first().map(|l| l.opacity))
+                                .unwrap_or(0.5),
+                        },
+                    )
+                })
+                .collect(),
+        );
         let available_channels = self
             .layers
             .get_untracked()
@@ -5120,6 +5252,9 @@ impl Session {
             }
         });
         apply_saved_pane(self, snapshot.workspace.pane_preset);
+        if let Some(shape) = self.voxel_shape.get_untracked() {
+            self.constrain_layout_to_shape(shape);
+        }
         self.apply_scientific_scene(snapshot.scene, false);
         match snapshot.analysis {
             Some(AnalysisView::LineProfile {
@@ -5168,6 +5303,18 @@ impl Session {
             None => {}
         }
         self.relayout();
+        // A restored view already supplies its final layout/navigation. Tiled
+        // comparisons can render without a bootstrap Orthogonal socket reply,
+        // so that legacy reply must not be the only way to reveal the layout.
+        if self.voxel_shape.get_untracked().is_some() {
+            let restored_dataset = self.dataset.get_untracked();
+            request_animation_frame(move || {
+                if self.dataset.get_untracked() == restored_dataset {
+                    self.layout_tick.update(|tick| *tick += 1);
+                    self.dataset_layout_ready.set(true);
+                }
+            });
+        }
         let suffix = if warnings.is_empty() {
             String::new()
         } else {
@@ -5186,7 +5333,8 @@ impl Session {
                     && current.dataset_id == wanted.dataset_id
                     && current.source_revision == wanted.source_revision
                     && current.visible == wanted.visible
-                    && wanted.placement_for_source_origin(current.source_transform.translation)
+                    && wanted
+                        .placement_for_source_origin(current.source_transform.translation)
                         .is_ok_and(|pose| effective_placement(current) == pose)
             })
     }
@@ -5195,17 +5343,24 @@ impl Session {
     /// same public layer endpoints as direct UI actions, keeping one mutation path and ensuring
     /// the server renderer and every 2D tile route see the same ordered scene.
     fn reconcile_viewer_snapshot_images(self, snapshot: ViewerSnapshot) {
-        let Some(dataset) = self.dataset.get_untracked() else { return; };
-        let url = format!("{}/restore", layers_url(&self.origin.get_untracked(), &dataset));
-        self.status.set("Validating comparison sources and restoring placement…".into());
+        let Some(dataset) = self.dataset.get_untracked() else {
+            return;
+        };
+        let url = format!(
+            "{}/restore",
+            layers_url(&self.origin.get_untracked(), &dataset)
+        );
+        self.status
+            .set("Validating comparison sources and restoring placement…".into());
         spawn_local(async move {
-            match post_json::<Vec<LayerChannelSummary>,_>(&url,&snapshot).await {
+            match post_json::<Vec<LayerChannelSummary>, _>(&url, &snapshot).await {
                 Ok(layers) if self.dataset.get_untracked().as_ref() == Some(&dataset) => {
                     self.layers.set(layers);
                     self.refresh_peer_annotations();
                     self.apply_viewer_snapshot(snapshot);
-                },
-                Ok(_) => {}, Err(e) => self.fail(e),
+                }
+                Ok(_) => {}
+                Err(e) => self.fail(e),
             }
         });
     }
@@ -5221,6 +5376,9 @@ impl Session {
             return;
         }
         self.pending_shared_view.set_value(None);
+        self.pending_default_view.set_value(false);
+        // Explicit shared navigation takes priority over cached tab history.
+        self.pending_tab_snapshot.set_value(None);
         self.apply_viewer_snapshot(shared.snapshot);
     }
 
@@ -5265,8 +5423,23 @@ impl Session {
             }
             match (bookmarks, shares) {
                 (Ok(bookmarks), Ok(shares)) => {
+                    let default = self
+                        .pending_default_view
+                        .get_value()
+                        .then(|| {
+                            bookmarks
+                                .iter()
+                                .find(|bookmark| bookmark.name == "Default view")
+                                .map(|bookmark| bookmark.id.clone())
+                        })
+                        .flatten();
+                    self.pending_default_view.set_value(false);
                     self.bookmarks.set(bookmarks);
                     self.shared_views.set(shares);
+                    if let Some(id) = default {
+                        self.status.set("Opening default view…".into());
+                        self.open_bookmark(id);
+                    }
                 }
                 (Err(message), _) | (_, Err(message)) => self.fail(message),
             }
@@ -5407,8 +5580,17 @@ impl Session {
     }
 
     fn create_movie(self, name: String) {
-        if self.layers.get_untracked().len() > 1 || self.layers.get_untracked().iter().any(|l| !effective_placement(l).is_identity()) {
-            self.fail("Movies do not yet capture image placements; save/share this comparison as a view"); return;
+        if self.layers.get_untracked().len() > 1
+            || self
+                .layers
+                .get_untracked()
+                .iter()
+                .any(|l| !effective_placement(l).is_identity())
+        {
+            self.fail(
+                "Movies do not yet capture image placements; save/share this comparison as a view",
+            );
+            return;
         }
 
         let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
@@ -5481,8 +5663,17 @@ impl Session {
     }
 
     fn add_movie_keyframe(self) {
-        if self.layers.get_untracked().len() > 1 || self.layers.get_untracked().iter().any(|l| !effective_placement(l).is_identity()) {
-            self.fail("Movies do not yet capture image placements; save/share this comparison as a view"); return;
+        if self.layers.get_untracked().len() > 1
+            || self
+                .layers
+                .get_untracked()
+                .iter()
+                .any(|l| !effective_placement(l).is_identity())
+        {
+            self.fail(
+                "Movies do not yet capture image placements; save/share this comparison as a view",
+            );
+            return;
         }
 
         let Some(mut project) = self.movie.get_untracked() else {
@@ -5813,8 +6004,17 @@ impl Session {
     }
 
     fn replace_movie_keyframe(self, id: String) {
-        if self.layers.get_untracked().len() > 1 || self.layers.get_untracked().iter().any(|l| !effective_placement(l).is_identity()) {
-            self.fail("Movies do not yet capture image placements; save/share this comparison as a view"); return;
+        if self.layers.get_untracked().len() > 1
+            || self
+                .layers
+                .get_untracked()
+                .iter()
+                .any(|l| !effective_placement(l).is_identity())
+        {
+            self.fail(
+                "Movies do not yet capture image placements; save/share this comparison as a view",
+            );
+            return;
         }
 
         let Some(mut project) = self.movie.get_untracked() else {
@@ -8046,7 +8246,13 @@ impl Session {
                         }
                     }
                     layers.extend(dirty.into_values());
-                    for layer in &mut layers {layer.visible=self.annotation_visible_for(&self.annotation_instance.get_untracked(),layer.id,layer.visible);}
+                    for layer in &mut layers {
+                        layer.visible = self.annotation_visible_for(
+                            &self.annotation_instance.get_untracked(),
+                            layer.id,
+                            layer.visible,
+                        );
+                    }
 
                     let annotation_count = layers.iter().map(|layer| layer.annotations.len()).sum();
                     let has_annotations = layers
@@ -8122,16 +8328,28 @@ impl Session {
 
     fn set_annotation_layer_for(self, dataset: &str, mut updated: AnnotationLayer) {
         self.peer_annotations.update(|sources| {
-            if let Some(source)=sources.iter_mut().find(|s|s.dataset_id==dataset) {
-                if let Some(layer)=source.layers.iter_mut().find(|l|l.id==updated.id) {*layer=updated.clone();}
-                else {source.layers.push(updated.clone());}
+            if let Some(source) = sources.iter_mut().find(|s| s.dataset_id == dataset) {
+                if let Some(layer) = source.layers.iter_mut().find(|l| l.id == updated.id) {
+                    *layer = updated.clone();
+                } else {
+                    source.layers.push(updated.clone());
+                }
             }
         });
-        if self.annotation_dataset_id().as_deref()!=Some(dataset) {return;}
-        updated.visible=self.annotation_visible_for(&self.annotation_instance.get_untracked(),updated.id,updated.visible);
+        if self.annotation_dataset_id().as_deref() != Some(dataset) {
+            return;
+        }
+        updated.visible = self.annotation_visible_for(
+            &self.annotation_instance.get_untracked(),
+            updated.id,
+            updated.visible,
+        );
         self.annotation_layers.update(|layers| {
-            if let Some(existing)=layers.iter_mut().find(|l|l.id==updated.id) {*existing=updated;}
-            else {layers.push(updated);}
+            if let Some(existing) = layers.iter_mut().find(|l| l.id == updated.id) {
+                *existing = updated;
+            } else {
+                layers.push(updated);
+            }
         });
     }
 
@@ -8265,7 +8483,9 @@ impl Session {
             match put_json::<AnnotationLayer, _>(&url, &rows).await {
                 Ok(updated) => {
                     self.refresh_peer_annotations();
-                    if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
+                    if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
+                        return;
+                    }
                     self.annotation_undo.update_value(|history| {
                         history.pop();
                     });
@@ -8281,7 +8501,10 @@ impl Session {
     }
 
     fn finish_annotation_draft(self) {
-        if self.annotation_image().is_some_and(|i| i.layer_id!=0 || !effective_placement(&i).is_identity()) {
+        if self
+            .annotation_image()
+            .is_some_and(|i| i.layer_id != 0 || !effective_placement(&i).is_identity())
+        {
             self.annotation_draft.set(Vec::new());
             self.fail("Use source-owned 3D landmarks to annotate a placed image; planar ROI drawing needs its native view");
             return;
@@ -8406,7 +8629,9 @@ impl Session {
             match post_json::<AnnotationLayer, _>(&url, &body).await {
                 Ok(layer) => {
                     self.refresh_peer_annotations();
-                    if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
+                    if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
+                        return;
+                    }
                     let key = format!("{}:{}", layer.id, layer.name);
                     let color = assign_distinct_colors(
                         std::iter::once(key.as_str()),
@@ -8451,7 +8676,10 @@ impl Session {
         let coordinate_system = LandmarkCoordinateSystem {
             id: format!("dataset:{dataset}:level-zero-voxel-centres"),
             dataset_id: dataset.clone(),
-            source_revision: self.annotation_image().map(|i| i.source_revision).unwrap_or_default(),
+            source_revision: self
+                .annotation_image()
+                .map(|i| i.source_revision)
+                .unwrap_or_default(),
             axes,
             // The numbers are intrinsic voxel-centre indices, not physical lengths.  Physical
             // axis units remain available from the dataset transform and are applied when the
@@ -8469,7 +8697,9 @@ impl Session {
             match post_json::<AnnotationLayer, _>(&url, &body).await {
                 Ok(layer) => {
                     self.refresh_peer_annotations();
-                    if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
+                    if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
+                        return;
+                    }
                     let key = format!("{}:{}", layer.id, layer.name);
                     let color = assign_distinct_colors(
                         std::iter::once(key.as_str()),
@@ -8514,7 +8744,9 @@ impl Session {
         let cut = self.crosshair.get_untracked()[plane.axes().2] as f64;
         let native_xyz = self.annotation_pointer_xyz(plane, at);
         let position = if coordinate_system.axes.len() == 2 {
-            LandmarkPosition::D2 { coordinates: [native_xyz[0], native_xyz[1]] }
+            LandmarkPosition::D2 {
+                coordinates: [native_xyz[0], native_xyz[1]],
+            }
         } else {
             LandmarkPosition::D3 {
                 coordinates: native_xyz,
@@ -8545,16 +8777,35 @@ impl Session {
 
     fn relocate_selected_landmark(self, plane: Plane, at: [f64; 2]) {
         let native = self.annotation_pointer_xyz(plane, at);
-        let is_2d=self.active_annotations().into_iter().find(|a|Some(a.id)==self.selected_annotation.get_untracked())
-            .is_some_and(|a|matches!(a.semantic,Some(newvolim_protocol::AnnotationSemantic::Landmark(LandmarkData{position:LandmarkPosition::D2{..},..}))));
+        let is_2d = self
+            .active_annotations()
+            .into_iter()
+            .find(|a| Some(a.id) == self.selected_annotation.get_untracked())
+            .is_some_and(|a| {
+                matches!(
+                    a.semantic,
+                    Some(newvolim_protocol::AnnotationSemantic::Landmark(
+                        LandmarkData {
+                            position: LandmarkPosition::D2 { .. },
+                            ..
+                        }
+                    ))
+                )
+            });
         if is_2d {
             self.edit_selected_annotation(|item| {
-                if let Some(newvolim_protocol::AnnotationSemantic::Landmark(landmark))=item.semantic.as_mut() {
-                    landmark.position=LandmarkPosition::D2{coordinates:[native[0],native[1]]};
-                    item.geometry=Geometry::Point([native[0],native[1]]);
+                if let Some(newvolim_protocol::AnnotationSemantic::Landmark(landmark)) =
+                    item.semantic.as_mut()
+                {
+                    landmark.position = LandmarkPosition::D2 {
+                        coordinates: [native[0], native[1]],
+                    };
+                    item.geometry = Geometry::Point([native[0], native[1]]);
                 }
             });
-        } else { self.relocate_selected_landmark_xyz(native); }
+        } else {
+            self.relocate_selected_landmark_xyz(native);
+        }
     }
 
     fn add_landmark_xyz(self, voxel_xyz: [f64; 3]) {
@@ -8624,8 +8875,8 @@ impl Session {
     }
 
     fn request_landmark_surface_pick(self, pixel: [u32; 2], extent: [u32; 2]) {
-        let owner_instance=self.annotation_instance.get_untracked();
-        let pose_key=self.frame_presentation_key();
+        let owner_instance = self.annotation_instance.get_untracked();
+        let pose_key = self.frame_presentation_key();
         let Some(dataset) = self.dataset.get_untracked() else {
             return;
         };
@@ -8653,7 +8904,9 @@ impl Session {
         let targets = isosurfaces
             .into_iter()
             .filter_map(|((layer_id, channel), isosurface_value)| {
-                if owner_id != Some(layer_id) { return None; }
+                if owner_id != Some(layer_id) {
+                    return None;
+                }
                 let layer = layers
                     .iter()
                     .find(|layer| layer.layer_id == layer_id && layer.visible)?;
@@ -8700,7 +8953,12 @@ impl Session {
                 return;
             }
             self.landmark_pick_inflight.set(false);
-            if self.annotation_instance.get_untracked()!=owner_instance || self.dataset.get_untracked().as_ref()!=Some(&dataset) || self.frame_presentation_key()!=pose_key {return;}
+            if self.annotation_instance.get_untracked() != owner_instance
+                || self.dataset.get_untracked().as_ref() != Some(&dataset)
+                || self.frame_presentation_key() != pose_key
+            {
+                return;
+            }
             match result {
                 Ok(hit) if hit.request_id == request_id => {
                     if relocate {
@@ -8746,7 +9004,9 @@ impl Session {
             match delete_request(&url).await {
                 Ok(()) => {
                     self.refresh_peer_annotations();
-                    if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
+                    if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
+                        return;
+                    }
                     self.annotation_layers
                         .update(|layers| layers.retain(|layer| layer.id != id));
                     self.select_annotation_layer(
@@ -8789,7 +9049,9 @@ impl Session {
                 {
                     Ok(layer) => {
                         self.refresh_peer_annotations();
-                        if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
+                        if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
+                            return;
+                        }
                         self.select_annotation_layer(Some(layer.id));
                         self.set_annotation_layer_for(&dataset, layer);
                         let queued = self.queued_annotations.get_value();
@@ -8826,7 +9088,9 @@ impl Session {
             match post_json::<Annotation, _>(&url, &annotation).await {
                 Ok(stored) => {
                     self.refresh_peer_annotations();
-                    if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
+                    if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
+                        return;
+                    }
                     self.annotation_layers.update(|layers| {
                         if let Some(layer) = layers.iter_mut().find(|layer| layer.id == id) {
                             layer.annotations.push(stored.clone());
@@ -8858,7 +9122,9 @@ impl Session {
             match put_json::<Annotation, _>(&url, &annotation).await {
                 Ok(stored) => {
                     self.refresh_peer_annotations();
-                    if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
+                    if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
+                        return;
+                    }
                     self.annotation_layers.update(|layers| {
                         if let Some(layer) = layers.iter_mut().find(|item| item.id == layer) {
                             if let Some(item) = layer
@@ -8895,7 +9161,9 @@ impl Session {
             match delete_request(&url).await {
                 Ok(()) => {
                     self.refresh_peer_annotations();
-                    if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
+                    if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
+                        return;
+                    }
                     self.annotation_layers.update(|layers| {
                         if let Some(layer) = layers.iter_mut().find(|item| item.id == layer) {
                             layer.annotations.retain(|item| item.id != id);
@@ -8937,7 +9205,9 @@ impl Session {
             {
                 Ok(report) => {
                     self.refresh_peer_annotations();
-                    if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
+                    if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
+                        return;
+                    }
                     self.annotation_layers.update(|layers| {
                         if let Some(item) = layers.iter_mut().find(|item| item.id == layer) {
                             item.dirty = false;
@@ -8962,10 +9232,22 @@ impl Session {
     }
 
     fn set_annotation_visibility(self, visible: bool) {
-        let Some(layer)=self.annotation_layer.get_untracked() else{return;};
-        let key=format!("annotation:{}:{}",self.annotation_instance.get_untracked(),layer);
-        self.annotation_visibility.update(|m|{m.insert(key,visible);});
-        self.annotation_layers.update(|layers|if let Some(l)=layers.iter_mut().find(|l|l.id==layer) {l.visible=visible;});
+        let Some(layer) = self.annotation_layer.get_untracked() else {
+            return;
+        };
+        let key = format!(
+            "annotation:{}:{}",
+            self.annotation_instance.get_untracked(),
+            layer
+        );
+        self.annotation_visibility.update(|m| {
+            m.insert(key, visible);
+        });
+        self.annotation_layers.update(|layers| {
+            if let Some(l) = layers.iter_mut().find(|l| l.id == layer) {
+                l.visible = visible;
+            }
+        });
         self.request_volume();
     }
 
@@ -8984,7 +9266,9 @@ impl Session {
             match post_json::<RoiSaveReport, _>(&url, &serde_json::json!({})).await {
                 Ok(report) => {
                     self.refresh_peer_annotations();
-                    if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
+                    if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
+                        return;
+                    }
                     self.status.set(format!(
                         "ROI table saved to {}; {} shapes reduced to boxes",
                         report.target, report.flattened
@@ -9005,7 +9289,9 @@ impl Session {
             match post_json::<AnnotationLayer, _>(&url, &serde_json::json!({})).await {
                 Ok(layer) => {
                     self.refresh_peer_annotations();
-                    if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
+                    if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
+                        return;
+                    }
                     self.select_annotation_layer(Some(layer.id));
                     self.set_annotation_layer_for(&dataset, layer);
                     self.error.set(None);
@@ -9032,7 +9318,9 @@ impl Session {
             match put_geojson(&url, text).await {
                 Ok(updated) => {
                     self.refresh_peer_annotations();
-                    if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
+                    if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
+                        return;
+                    }
                     self.set_annotation_layer_for(&dataset, updated);
                     self.selected_annotation.set(None);
                     self.error.set(None);
@@ -9060,7 +9348,9 @@ impl Session {
             match post_empty(&url).await {
                 Ok(()) => {
                     self.refresh_peer_annotations();
-                    if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
+                    if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
+                        return;
+                    }
                     self.refresh_annotations();
                     self.error.set(None);
                 }
@@ -9246,6 +9536,8 @@ impl Session {
             }
             self.socket.set_value(None);
             self.volume_inflight.set_value(None);
+            self.volume_server_refining.set_value(false);
+            self.volume_request_start.set_value(None);
             self.ortho_pending.set_value(None);
             self.update_busy();
             if self.dataset.get_untracked().is_none() {
@@ -9367,6 +9659,7 @@ impl Session {
             orientation: None,
             request_id,
             view: RenderView::Orthogonal,
+            render_intent: newvolim_protocol::VolumeRenderIntent::Settled,
             x: crosshair.map(|c| c[0]),
             y: crosshair.map(|c| c[1]),
             z: crosshair.map(|c| c[2]),
@@ -9383,7 +9676,47 @@ impl Session {
     /// The volume frame for the current camera: from the server over the socket, or rendered
     /// here from the server's scene packet.
     fn frame_presentation_key(self) -> String {
-        serde_json::to_string(&(self.dataset.get_untracked(),self.layers.get_untracked(),self.current_scientific_scene(),self.image_volume_visible.get_untracked(),self.instance_overlay_requests())).unwrap_or_default()
+        serde_json::to_string(&(
+            self.dataset.get_untracked(),
+            self.layers.get_untracked(),
+            self.current_scientific_scene(),
+            self.image_volume_visible.get_untracked(),
+            self.instance_overlay_requests(),
+        ))
+        .unwrap_or_default()
+    }
+
+    /// Latency learned for one renderer/scene class must not make an unrelated class inherit its
+    /// resolution. In particular, an isosurface and a translucent multi-channel volume have very
+    /// different ray costs even when they share the same dataset and camera.
+    fn volume_interaction_profile_key(self) -> String {
+        let scene = self.current_scientific_scene();
+        let channels = scene
+            .channels
+            .into_iter()
+            .filter(|channel| channel.enabled && channel.volume_enabled)
+            .map(|channel| {
+                (
+                    channel.dataset_id,
+                    channel.layer_key,
+                    channel.source_index_fallback,
+                    channel.rendering_mode,
+                    channel.isosurface_value.map(f32::to_bits),
+                    channel.opacity.to_bits(),
+                )
+            })
+            .collect::<Vec<_>>();
+        serde_json::to_string(&(
+            self.dataset.get_untracked(),
+            self.renderer.get_untracked() == Renderer::Browser,
+            self.image_volume_visible.get_untracked(),
+            self.depth_scale.get_untracked().to_bits(),
+            channels,
+            self.selected_label_overlay_requests().len(),
+            self.object_overlay_requests().len(),
+            self.instance_overlay_requests().len(),
+        ))
+        .unwrap_or_default()
     }
 
     pub fn request_volume(self) {
@@ -9415,10 +9748,25 @@ impl Session {
         if self.renderer.get_untracked() == Renderer::Browser {
             return self.render_in_browser(dataset);
         }
-        if self.volume_inflight.get_value().is_some() {
+        if self.volume_inflight.get_value().is_some() && !self.volume_server_refining.get_value() {
             self.volume_dirty.set_value(true);
             return;
         }
+        let interactive = self.volume_preview.get_value();
+        let profile_key = self.volume_interaction_profile_key();
+        let profile = self
+            .volume_interaction_profiles
+            .get_value()
+            .get(&profile_key)
+            .copied()
+            .unwrap_or(VolumeInteractionProfile {
+                scale: 0.25,
+                telemetry: None,
+            });
+        let interactive_scale = profile.scale;
+        self.volume_interactive_scale.set_value(profile.scale);
+        self.volume_interaction_telemetry
+            .set_value(profile.telemetry);
         let (width, height) = self
             .volume_pane
             .get_untracked()
@@ -9431,7 +9779,11 @@ impl Session {
                         movie.default_render.height,
                     )
                 });
-                preview_size(size, self.volume_preview.get_value())
+                if interactive {
+                    scaled_preview_size(size, interactive_scale)
+                } else {
+                    size
+                }
             })
             .unwrap_or((256, 256));
         let camera = self.camera.get_untracked();
@@ -9440,8 +9792,20 @@ impl Session {
             .get_untracked()
             .map(|shape| normalized_focus_xyz(self.effective_volume_focus(), shape));
         let request_id = self.next_request_id();
+        let presentation_key = self.frame_presentation_key();
+        let preview_already_presented =
+            self.volume_presented_key.get_value().as_deref() == Some(presentation_key.as_str());
         self.volume_inflight.set_value(Some(request_id));
-        self.volume_request_key.set_value(Some(self.frame_presentation_key()));
+        self.volume_request_start
+            .set_value(Some(VolumeRequestStart {
+                request_id,
+                started_ms: js_sys::Date::now(),
+                interactive,
+                scale: if interactive { interactive_scale } else { 1.0 },
+                profile_key,
+            }));
+        self.volume_server_refining.set_value(false);
+        self.volume_request_key.set_value(Some(presentation_key));
         self.volume_dirty.set_value(false);
         self.update_busy();
         let request = FrameRequest {
@@ -9455,6 +9819,13 @@ impl Session {
             orientation: Some(camera.orientation),
             request_id,
             view: RenderView::Volume,
+            render_intent: if interactive {
+                newvolim_protocol::VolumeRenderIntent::Interactive
+            } else if preview_already_presented {
+                newvolim_protocol::VolumeRenderIntent::Final
+            } else {
+                newvolim_protocol::VolumeRenderIntent::Settled
+            },
             x: None,
             y: None,
             z: None,
@@ -9626,7 +9997,14 @@ impl Session {
         let (width, height) = self
             .volume_pane
             .get_untracked()
-            .map(|pane| preview_size(physical_size(&pane), self.volume_preview.get_value()))
+            .map(|pane| {
+                let size = physical_size(&pane);
+                if self.volume_preview.get_value() {
+                    scaled_preview_size(size, self.volume_interactive_scale.get_value())
+                } else {
+                    size
+                }
+            })
             .unwrap_or((256, 256));
         let camera = self.camera.get_untracked();
         let image_volume_visible = self.image_volume_visible.get_untracked();
@@ -9697,8 +10075,9 @@ impl Session {
         image_volume_visible: bool,
     ) -> Result<String, String> {
         use newvolim_residency::{ChunkCache, ClientResidency, ScenePlan, StepOutcome};
-        let expected_key=self.frame_presentation_key();
-        let image_recipe=TileDisplayRecipe::from_layers(&self.layers.get_untracked(),&HashMap::new());
+        let expected_key = self.frame_presentation_key();
+        let image_recipe =
+            TileDisplayRecipe::from_layers(&self.layers.get_untracked(), &HashMap::new());
         install_shader()?;
         let excluded_channels = self
             .volume_channel_exclusions
@@ -9711,20 +10090,23 @@ impl Session {
             .into_iter()
             .map(|((layer, channel), value)| (layer, channel, value))
             .collect::<Vec<_>>();
-        let plan: ScenePlan = get_json(&with_image_recipe(scene_plan_url(
-            origin,
-            dataset,
-            width,
-            height,
-            0,
-            0,
-            camera.zoom,
-            Some(camera.orientation),
-            focus_xyz,
-            &excluded_channels,
-            &isosurfaces,
-            None,
-        ),&image_recipe))
+        let plan: ScenePlan = get_json(&with_image_recipe(
+            scene_plan_url(
+                origin,
+                dataset,
+                width,
+                height,
+                0,
+                0,
+                camera.zoom,
+                Some(camera.orientation),
+                focus_xyz,
+                &excluded_channels,
+                &isosurfaces,
+                None,
+            ),
+            &image_recipe,
+        ))
         .await?;
         // Every image layer hidden: the plan carries only the camera. Draw the overlays on an
         // empty frame of the same geometry.
@@ -9732,8 +10114,18 @@ impl Session {
             let (rgba, depths) = newvolim_residency::points::empty_frame(width, height);
             let drawn = self
                 .composite_browser_overlays(
-                    origin, dataset, canvas, width, height, camera, focus_xyz, &plan, rgba, depths,
-                    None, expected_key.clone(),
+                    origin,
+                    dataset,
+                    canvas,
+                    width,
+                    height,
+                    camera,
+                    focus_xyz,
+                    &plan,
+                    rgba,
+                    depths,
+                    None,
+                    expected_key.clone(),
                 )
                 .await?;
             return Ok(format!("Image volume hidden · overlays only{drawn}"));
@@ -9756,7 +10148,11 @@ impl Session {
             camera.orientation,
             focus_xyz,
         );
-        let projection_words: Vec<u32> = get_json(&with_annotation_visibility(with_image_recipe(projection_url,&image_recipe),&self.current_scientific_scene().layers)).await?;
+        let projection_words: Vec<u32> = get_json(&with_annotation_visibility(
+            with_image_recipe(projection_url, &image_recipe),
+            &self.current_scientific_scene().layers,
+        ))
+        .await?;
         let projected_primitives = projected_annotations_from_words(&projection_words)?;
         let (surface_primitives, overlay_primitives): (Vec<_>, Vec<_>) =
             projected_primitives.into_iter().partition(|primitive| {
@@ -9804,7 +10200,8 @@ impl Session {
                             &plan,
                             rgba,
                             depths,
-                            Some(overlay_primitives), expected_key.clone(),
+                            Some(overlay_primitives),
+                            expected_key.clone(),
                         )
                         .await?;
                     let cache = client.cache();
@@ -9839,20 +10236,23 @@ impl Session {
                                     plan.levels
                                 )
                             })?;
-                    let plan: ScenePlan = get_json(&with_image_recipe(scene_plan_url(
-                        origin,
-                        dataset,
-                        width,
-                        height,
-                        0,
-                        0,
-                        camera.zoom,
-                        Some(camera.orientation),
-                        focus_xyz,
-                        &excluded_channels,
-                        &isosurfaces,
-                        Some(&coarser),
-                    ),&image_recipe))
+                    let plan: ScenePlan = get_json(&with_image_recipe(
+                        scene_plan_url(
+                            origin,
+                            dataset,
+                            width,
+                            height,
+                            0,
+                            0,
+                            camera.zoom,
+                            Some(camera.orientation),
+                            focus_xyz,
+                            &excluded_channels,
+                            &isosurfaces,
+                            Some(&coarser),
+                        ),
+                        &image_recipe,
+                    ))
                     .await?;
                     ray_words = newvolim_residency::ray_words_for_plan(&plan)?;
                     client = ClientResidency::new(plan, &ray_words, client.into_cache())?;
@@ -9884,11 +10284,19 @@ impl Session {
         annotation_primitives: Option<Vec<palace_core::gpu::ProjectedAnnotationPrimitive>>,
         expected_key: String,
     ) -> Result<String, String> {
-        let image_recipe=TileDisplayRecipe::from_layers(&self.layers.get_untracked(),&HashMap::new());
+        let image_recipe =
+            TileDisplayRecipe::from_layers(&self.layers.get_untracked(), &HashMap::new());
         if let Some((key, markers)) = self.instance_display_markers.get_untracked() {
             if key == self.instance_overlay_key() {
                 let projection = newvolim_residency::points::ProjectionCamera::from(&plan.camera);
-                newvolim_residency::points::overlay_marker_set_with_volume_depth(&mut rgba, &depths, width, height, &projection, &markers)?;
+                newvolim_residency::points::overlay_marker_set_with_volume_depth(
+                    &mut rgba,
+                    &depths,
+                    width,
+                    height,
+                    &projection,
+                    &markers,
+                )?;
             }
         }
         let overlays = self.object_overlay_requests();
@@ -9972,7 +10380,11 @@ impl Session {
                         camera.orientation,
                         focus_xyz,
                     );
-                    let words: Vec<u32> = get_json(&with_annotation_visibility(with_image_recipe(url,&image_recipe),&self.current_scientific_scene().layers)).await?;
+                    let words: Vec<u32> = get_json(&with_annotation_visibility(
+                        with_image_recipe(url, &image_recipe),
+                        &self.current_scientific_scene().layers,
+                    ))
+                    .await?;
                     projected_annotations_from_words(&words)?
                 }
             };
@@ -9987,7 +10399,9 @@ impl Session {
                     .rgba;
             }
         }
-        if self.frame_presentation_key()!=expected_key { return Ok("Discarded a superseded image/camera recipe".into()); }
+        if self.frame_presentation_key() != expected_key {
+            return Ok("Discarded a superseded image/camera recipe".into());
+        }
         scene_webgpu_present(
             canvas,
             js_sys::Uint8ClampedArray::from(&rgba[..]),
@@ -10004,32 +10418,146 @@ impl Session {
             SocketReply::Frame {
                 request_id,
                 render_ms,
+                queue_ms,
+                refinement_passes,
+                refinement_ms,
+                transport_bytes,
+                gpu_ms,
+                overlay_ms,
+                encode_ms,
+                chunk_cache_hits,
+                chunk_cache_misses,
+                page_cache_hits,
+                page_cache_misses,
+                progress,
                 data_base64,
                 objects_shown,
                 objects_total,
                 ..
             } => {
                 if self.volume_inflight.get_value() == Some(request_id) {
-                    self.volume_inflight.set_value(None);
-                    if self.volume_request_key.get_value().as_deref()!=Some(self.frame_presentation_key().as_str()) {
-                        self.update_busy(); self.request_volume(); return;
+                    if let Some(start) = self
+                        .volume_request_start
+                        .get_value()
+                        .filter(|start| start.request_id == request_id && start.interactive)
+                    {
+                        let wall_ms = (js_sys::Date::now() - start.started_ms).max(0.1);
+                        let server_ms = (render_ms + refinement_ms + queue_ms).max(0.0);
+                        let delivery_ms = (wall_ms - server_ms).max(0.0);
+                        let old_profile = self
+                            .volume_interaction_profiles
+                            .get_value()
+                            .get(&start.profile_key)
+                            .copied();
+                        let smoothed_wall = old_profile
+                            .and_then(|profile| profile.telemetry)
+                            .map(|old| old.wall_ms * 0.65 + wall_ms * 0.35)
+                            .unwrap_or(wall_ms);
+                        let adjustment = (INTERACTION_TARGET_MS / smoothed_wall)
+                            .sqrt()
+                            .clamp(0.75, 1.25);
+                        let scale = (start.scale * adjustment)
+                            .clamp(INTERACTION_SCALE_RANGE.0, INTERACTION_SCALE_RANGE.1);
+                        let telemetry = VolumeInteractionTelemetry {
+                            wall_ms: smoothed_wall,
+                            server_ms,
+                            delivery_ms,
+                            scale: start.scale,
+                        };
+                        self.volume_interaction_profiles.update_value(|profiles| {
+                            profiles.insert(
+                                start.profile_key,
+                                VolumeInteractionProfile {
+                                    scale,
+                                    telemetry: Some(telemetry),
+                                },
+                            );
+                        });
+                        self.volume_interactive_scale.set_value(scale);
+                        self.volume_interaction_telemetry.set_value(Some(telemetry));
                     }
-                    self.volume_png
-                        .set(Some(format!("data:image/png;base64,{data_base64}")));
-                    self.error.set(None);
+                    let server_refining = progress == "refining";
+                    if !server_refining {
+                        self.volume_inflight.set_value(None);
+                        self.volume_request_start.set_value(None);
+                    }
+                    self.volume_server_refining.set_value(server_refining);
+                    let presentation_key = self.frame_presentation_key();
+                    if self.volume_request_key.get_value().as_deref()
+                        != Some(presentation_key.as_str())
+                    {
+                        self.update_busy();
+                        self.request_volume();
+                        return;
+                    }
                     let markers = objects_shown.zip(objects_total);
-                    self.object_marker_stats.set(markers);
-                    self.status.set(format!(
-                        "Server volume frame in {render_ms:.0} ms{}",
-                        markers
-                            .map(|(shown, total)| if shown < total {
-                                format!("; {shown} of {total} detections (sampled)")
-                            } else {
-                                format!("; {shown} detections")
+                    let first_frame_for_key = self.volume_presented_key.get_value().as_deref()
+                        != Some(presentation_key.as_str());
+                    if progress != "preview" || first_frame_for_key {
+                        self.volume_png
+                            .set(Some(format!("data:image/png;base64,{data_base64}")));
+                        self.volume_presented_key.set_value(Some(presentation_key));
+                        self.error.set(None);
+                        self.object_marker_stats.set(markers);
+                        let interaction = self
+                            .volume_interaction_telemetry
+                            .get_value()
+                            .map(|value| {
+                                format!(
+                                    "; interaction {:.0} ms ({:.0} fps) at {:.0}% · server {:.0} ms, delivery {:.0} ms",
+                                    value.wall_ms,
+                                    1_000.0 / value.wall_ms.max(1.0),
+                                    value.scale * 100.0,
+                                    value.server_ms,
+                                    value.delivery_ms,
+                                )
                             })
-                            .unwrap_or_default()
-                    ));
+                            .unwrap_or_default();
+                        self.status.set(format!(
+                            "Server volume {} in {:.0} ms{}{}{}{}{}{}",
+                            match progress.as_str() {
+                                "preview" => "preview",
+                                "refining" => "preview; refining",
+                                _ => "final",
+                            },
+                            render_ms + refinement_ms,
+                            markers
+                                .map(|(shown, total)| if shown < total {
+                                    format!("; {shown} of {total} detections (sampled)")
+                                } else {
+                                    format!("; {shown} detections")
+                                })
+                                .unwrap_or_default(),
+                            (queue_ms >= 1.0)
+                                .then(|| format!("; queued {queue_ms:.0} ms"))
+                                .unwrap_or_default(),
+                            (gpu_ms + overlay_ms + encode_ms >= 1.0)
+                                .then(|| format!(
+                                    "; core {gpu_ms:.0} ms, overlays {overlay_ms:.0} ms, PNG {encode_ms:.0} ms"
+                                ))
+                                .unwrap_or_default(),
+                            (chunk_cache_hits
+                                + chunk_cache_misses
+                                + page_cache_hits
+                                + page_cache_misses
+                                > 0)
+                                .then(|| format!(
+                                    "; cache chunks {chunk_cache_hits} hit/{chunk_cache_misses} miss, pages {page_cache_hits} hit/{page_cache_misses} miss"
+                                ))
+                                .unwrap_or_default(),
+                            (refinement_passes > 0)
+                                .then(|| format!(
+                                    "; {refinement_passes} hidden GPU refinement pass{} in {refinement_ms:.0} ms + {render_ms:.0} ms presentation; {:.1} MB wire",
+                                    if refinement_passes == 1 { "" } else { "es" },
+                                    transport_bytes as f64 / 1_000_000.0,
+                                ))
+                                .unwrap_or_default(),
+                            interaction,
+                        ));
+                    }
                     self.update_busy();
+                    // Palace owns convergence after `refining`; the client sends another request
+                    // only when its scientific scene/camera became dirty in the meantime.
                     if self.volume_dirty.get_value() {
                         self.request_volume();
                     }
@@ -10059,7 +10587,17 @@ impl Session {
                 {
                     self.ortho_pending.set_value(None);
                     let first_artifact = !self.dataset_layout_ready.get_untracked();
+                    let explicit_navigation = self.navigation_seeded.get_value();
+                    let desired_cut = self.crosshair.get_untracked().map(|v| v);
+                    let desired_cut = std::array::from_fn::<_, 3, _>(|i| {
+                        desired_cut[i].min(voxel_shape_xyz[i].saturating_sub(1))
+                    });
+                    let stale_bootstrap = first_artifact
+                        && explicit_navigation
+                        && (!pending.capture.navigation_seeded
+                            || pending.capture.crosshair_xyz != desired_cut);
                     self.voxel_shape.set(Some(voxel_shape_xyz));
+                    self.constrain_layout_to_shape(voxel_shape_xyz);
                     self.pyramid_shapes_xyz.set(pyramid_shapes_xyz);
                     self.voxel_spacing.set(voxel_spacing_xyz);
                     self.spatial_units.set(spatial_units_xyz);
@@ -10073,8 +10611,10 @@ impl Session {
                     capture.crosshair_xyz = crosshair_xyz;
                     capture.timepoint = timepoint;
                     if first_artifact {
-                        self.crosshair.set(crosshair_xyz);
-                        if !capture.navigation_seeded {
+                        if !explicit_navigation {
+                            self.crosshair.set(crosshair_xyz);
+                        }
+                        if !explicit_navigation && !capture.navigation_seeded {
                             capture.focus_xyz = crosshair_xyz.map(|value| value as f64 + 0.5);
                             capture.zooms = [1.0; 3];
                             self.focus.set(capture.focus_xyz);
@@ -10089,12 +10629,11 @@ impl Session {
                                 .saturating_add(z_radius)
                                 .min(voxel_shape_xyz[2].saturating_sub(1)),
                         );
-                        if voxel_shape_xyz[2] == 1 {
-                            self.pane_preset.set(PanePreset::TwoDReview);
-                            self.set_view_mode(ViewMode::Xy);
-                        } else {
-                            self.pane_preset.set(PanePreset::VolumeReview);
-                            self.request_volume();
+                        if !explicit_navigation {
+                            if voxel_shape_xyz[2] != 1 {
+                                self.pane_preset.set(PanePreset::VolumeReview);
+                                self.request_volume();
+                            }
                         }
                         // Keep the provisional grid hidden until its final pane visibility and
                         // control set have reached layout. This also remeasures tile geometry.
@@ -10102,6 +10641,13 @@ impl Session {
                             self.layout_tick.update(|tick| *tick += 1);
                             self.dataset_layout_ready.set(true);
                         });
+                    }
+                    if stale_bootstrap {
+                        // Its metadata is useful, but its auto-centred pixels must
+                        // not replace an explicit shared/bookmarked navigation.
+                        self.update_busy();
+                        self.request_orthogonal();
+                        return;
                     }
                     self.slices.set(Some(Slices {
                         images: PerPlane {
@@ -10135,6 +10681,8 @@ impl Session {
                 let volume = request_id.is_some() && self.volume_inflight.get_value() == request_id;
                 if volume {
                     self.volume_inflight.set_value(None);
+                    self.volume_server_refining.set_value(false);
+                    self.volume_request_start.set_value(None);
                 }
                 if request_id.is_some()
                     && self
@@ -10286,8 +10834,11 @@ impl Session {
         let world_per_pixel = f64::from(camera.zoom) * longest_extent / short_side;
         let current = self.effective_volume_focus();
         let next = std::array::from_fn(|axis| {
+            // Both components use grab-and-drag semantics: moving the pointer right/down moves
+            // the rendered volume right/down. Browser Y grows downward, whereas the camera's
+            // local up vector grows toward the top of the pane.
             let physical_delta = (-f64::from(dx) * f64::from(right[axis])
-                + f64::from(dy) * f64::from(up[axis]))
+                - f64::from(dy) * f64::from(up[axis]))
                 * world_per_pixel;
             (current[axis] + physical_delta / spacing[axis].max(1e-12))
                 .clamp(0.0, f64::from(shape[axis].max(1)))
@@ -10752,24 +11303,27 @@ impl Session {
                 .layers
                 .get_untracked()
                 .into_iter()
-                .map(|layer| { let pose = effective_placement(&layer); ImageInstanceDisplayState {
-                    instance_id: layer.instance_id,
-                    visible: layer.visible,
-                    translation_xyz: layer.transform.translation,
-                    channels: layer
-                        .channels
-                        .into_iter()
-                        .map(|channel| ImageChannelDisplayState {
-                            source_index: channel.source_index,
-                            enabled: channel.enabled,
-                            color_srgb: channel.color_srgb,
-                            window: [channel.window_start, channel.window_end],
-                            opacity: channel.opacity,
-                            inverted: channel.inverted,
-                        })
-                        .collect(),
-                    placement: Some(pose),
-                }})
+                .map(|layer| {
+                    let pose = effective_placement(&layer);
+                    ImageInstanceDisplayState {
+                        instance_id: layer.instance_id,
+                        visible: layer.visible,
+                        translation_xyz: layer.transform.translation,
+                        channels: layer
+                            .channels
+                            .into_iter()
+                            .map(|channel| ImageChannelDisplayState {
+                                source_index: channel.source_index,
+                                enabled: channel.enabled,
+                                color_srgb: channel.color_srgb,
+                                window: [channel.window_start, channel.window_end],
+                                opacity: channel.opacity,
+                                inverted: channel.inverted,
+                            })
+                            .collect(),
+                        placement: Some(pose),
+                    }
+                })
                 .collect(),
         };
         let url = layers_state_url(&self.origin.get_untracked(), &dataset);
@@ -10979,7 +11533,7 @@ async fn fetch_chunks(
     for ((layer_id, level, source_index), requests) in groups {
         for batch in requests.chunks(CHUNKS_PER_REQUEST) {
             let body = SceneChunksRequest {
-                source_key: batch.first().map(|r|r.source_key.clone()),
+                source_key: batch.first().map(|r| r.source_key.clone()),
                 layer_id,
                 level,
                 source_index,
@@ -11675,12 +12229,12 @@ fn physical_size(element: &web_sys::Element) -> (u32, u32) {
     (size(element.client_width()), size(element.client_height()))
 }
 
-fn preview_size(size: (u32, u32), preview: bool) -> (u32, u32) {
-    if preview {
-        (size.0.div_ceil(2), size.1.div_ceil(2))
-    } else {
-        size
-    }
+fn scaled_preview_size(size: (u32, u32), scale: f64) -> (u32, u32) {
+    let scale = scale.clamp(INTERACTION_SCALE_RANGE.0, INTERACTION_SCALE_RANGE.1);
+    (
+        (f64::from(size.0) * scale).ceil().max(1.0) as u32,
+        (f64::from(size.1) * scale).ceil().max(1.0) as u32,
+    )
 }
 
 fn fit_size_to_aspect(size: (u32, u32), aspect_width: u32, aspect_height: u32) -> (u32, u32) {
@@ -11708,7 +12262,9 @@ pub fn App() -> impl IntoView {
     provide_context(session);
     session.connect();
     Effect::new(move |_| {
-        let _=session.layers.get(); let _=session.instance_overlay_states.get(); let _=session.timepoint.get();
+        let _ = session.layers.get();
+        let _ = session.instance_overlay_states.get();
+        let _ = session.timepoint.get();
         session.refresh_instance_overlays();
     });
     Effect::new(move |_| {
@@ -17391,7 +17947,17 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
     let plane_position = move || {
         let axis = plane.axes().2;
         let index = render_cut.get();
-        let physical = (f64::from(index) + 0.5) * session.voxel_spacing.get()[axis];
+        // Slice indices denote calibrated sample centres, not voxel faces.
+        // Include the reference origin; a comparison grid need not start at zero.
+        let mut voxel = session.crosshair.get().map(f64::from);
+        voxel[axis] = f64::from(index);
+        let physical = session
+            .layers
+            .get()
+            .iter()
+            .find(|layer| layer.instance_id == "primary")
+            .map(|layer| layer.transform.voxel_to_world(voxel)[axis])
+            .unwrap_or(f64::from(index) * session.voxel_spacing.get()[axis]);
         let units = session.spatial_units.get();
         let unit = match units[axis].as_deref().unwrap_or("") {
             "micrometer" | "micrometre" | "um" | "µm" => "µm",
@@ -18470,7 +19036,10 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                                 ) {
                                     return None;
                                 }
-                                item.geometry = self::instance_annotations::landmark_plane_geometry(&item, plane, cut, timepoint, slab)?;
+                                item.geometry =
+                                    self::instance_annotations::landmark_plane_geometry(
+                                        &item, plane, cut, timepoint, slab,
+                                    )?;
                                 item.contains(at[0], at[1], 10.0 / scale)
                                     .then_some((layer_id, item))
                             })
@@ -19225,6 +19794,8 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                         style:width=format!("{width}px") style:height=format!("{height}px")/>
                 }.into_any(),
                 (Some(src), _, _, _, _) => view! { <img class="pane-image" src=src alt=plane.label() draggable="false"/> }.into_any(),
+                (None, _, _, _, _) if active_tiles.get().is_some() || committed_tiles.get().is_some() =>
+                    view! { <span></span> }.into_any(),
                 (None, _, _, _, _) => view! { <div class="pane-empty">"waiting for slices…"</div> }.into_any(),
             }}
             <ProgressiveImageLayer
@@ -22365,7 +22936,10 @@ fn LayerCard(layer: LayerChannelSummary, can_move_up: bool, can_move_down: bool)
     let count = layer.channels.len();
     let storage = layer.storage.clone();
     let storage_info = storage.clone();
-    let expanded = RwSignal::new(true);
+    // Hidden reference layers (for example a metadata-only comparison grid) must not lead with
+    // meaningless fill-value contrast controls. They remain available and can be expanded, while
+    // the visible image sources open normally.
+    let expanded = RwSignal::new(layer.visible);
     let metadata_open = RwSignal::new(false);
     let metadata_dataset = (!dataset.is_empty()).then_some(dataset.clone());
     view! {

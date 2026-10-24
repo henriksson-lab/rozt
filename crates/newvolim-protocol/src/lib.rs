@@ -20,6 +20,20 @@ pub use movie::*;
 pub use placement::*;
 pub use view::*;
 
+/// Why a client is requesting a volume frame. Interactive requests produce one bounded preview;
+/// settled requests let the server own progressive convergence and push a final frame unless a
+/// newer camera supersedes them.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VolumeRenderIntent {
+    Interactive,
+    #[default]
+    Settled,
+    /// A matching interactive preview is already visible. Refine without transporting another
+    /// preview, then push only the full-resolution final frame.
+    Final,
+}
+
 /// Stable browser/server contract for durable background work. Job-specific payloads remain JSON,
 /// but every registered definition deserializes that value into its own strict Rust type before a
 /// job is accepted and again before it runs.
@@ -2399,7 +2413,11 @@ mod tests {
             orientation: [0.0, 0.0, 0.0, 1.0],
             zoom: 2.0,
             focus_xyz: Some([1.0, 2.0, 3.0]),
-            targets: vec![LandmarkSurfaceTarget { layer_id: 4, channel: 2, isosurface_value: 127.5 }],
+            targets: vec![LandmarkSurfaceTarget {
+                layer_id: 4,
+                channel: 2,
+                isosurface_value: 127.5,
+            }],
         };
         let pick_wire = serde_json::to_value(&pick).unwrap();
         assert_eq!(pick_wire["requestId"], "pick-1");

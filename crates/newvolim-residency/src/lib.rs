@@ -155,8 +155,17 @@ impl ChunkCache {
     }
 
     fn key(request: &ChunkRequest) -> (String, u32, u32, u32) {
-        let source = if request.source_key.is_empty() { format!("legacy-layer:{}", request.layer_id) } else { request.source_key.clone() };
-        (source, request.level, request.source_index, request.chunk_index)
+        let source = if request.source_key.is_empty() {
+            format!("legacy-layer:{}", request.layer_id)
+        } else {
+            request.source_key.clone()
+        };
+        (
+            source,
+            request.level,
+            request.source_index,
+            request.chunk_index,
+        )
     }
 
     pub fn contains(&self, request: &ChunkRequest) -> bool {
@@ -244,7 +253,9 @@ impl ClientResidency {
         plan.step = plan.step.max(bounded * (1.0 + 4.0 * f32::EPSILON));
         let mut loops = Vec::new();
         for (layer_index, layer) in plan.layers.iter().enumerate() {
-            if layer.scalar_encoding > 1 { return Err("unsupported scene scalar encoding".into()); }
+            if layer.scalar_encoding > 1 {
+                return Err("unsupported scene scalar encoding".into());
+            }
             let grid = PortableChunkGrid::new(layer.dimensions_xyz, layer.chunk_shape_xyz)
                 .ok_or_else(|| format!("layer {} has an empty extent or chunk", layer.layer_id))?;
             for (channel_index, channel) in layer.channels.iter().enumerate() {
@@ -468,7 +479,11 @@ impl ClientResidency {
                         PortableDvrSceneResidency::new(layer.chunk_shape_xyz, channel.tag)
                             .ok_or("residency tag is outside the portable key")?,
                     )
-                    .with_scalar_encoding(if layer.scalar_encoding == 1 { palace_core::gpu::PortableScalarEncoding::Float32 } else { palace_core::gpu::PortableScalarEncoding::Unsigned })
+                    .with_scalar_encoding(if layer.scalar_encoding == 1 {
+                        palace_core::gpu::PortableScalarEncoding::Float32
+                    } else {
+                        palace_core::gpu::PortableScalarEncoding::Unsigned
+                    })
                     .with_render_mode(mode, channel.isosurface_value)
                     .with_scene_to_source(layer.scene_to_source)
                     .ok_or("scene plan has invalid image placement")?,
@@ -821,14 +836,27 @@ mod tests {
     #[test]
     fn source_cache_survives_instance_reorder_but_not_source_revision_or_timepoint_change() {
         let mut cache = ChunkCache::new(64);
-        let source = ChunkRequest { layer_id: 1, source_key: "source-A/rev1/t0".into(), level: 0, source_index: 2, ordinal: 0, chunk_index: 3, chunk_xyz: [3,0,0] };
-        cache.insert(&source, vec![17,29]);
-        let mut copy = source.clone(); copy.layer_id = 12; copy.ordinal = 3;
-        assert_eq!(cache.get(&copy), Some([17,29].as_slice()));
+        let source = ChunkRequest {
+            layer_id: 1,
+            source_key: "source-A/rev1/t0".into(),
+            level: 0,
+            source_index: 2,
+            ordinal: 0,
+            chunk_index: 3,
+            chunk_xyz: [3, 0, 0],
+        };
+        cache.insert(&source, vec![17, 29]);
+        let mut copy = source.clone();
+        copy.layer_id = 12;
+        copy.ordinal = 3;
+        assert_eq!(cache.get(&copy), Some([17, 29].as_slice()));
         for different in ["source-B/rev1/t0", "source-A/rev2/t0", "source-A/rev1/t1"] {
-            copy.source_key = different.into(); assert!(!cache.contains(&copy));
+            copy.source_key = different.into();
+            assert!(!cache.contains(&copy));
         }
-        copy = source.clone(); copy.source_index += 1; assert!(!cache.contains(&copy));
+        copy = source.clone();
+        copy.source_index += 1;
+        assert!(!cache.contains(&copy));
     }
 
     #[test]

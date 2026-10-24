@@ -13,7 +13,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, OnceLock, RwLock,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 mod access_policy;
@@ -74,13 +74,13 @@ use newvolim_portable::{
     render_budget::is_unrenderable,
     routes::{
         composite_scene_overlays, demand_scene_plan, demand_scene_plan_only, empty_scene_frame,
-        full_level_scene_inputs_fitting, layer_chunk_words,
+        full_level_scene_inputs_fitting, layer_chunk_words, palace_annotation_primitives,
         portable_orthogonal_slice_pngs_for_view, portable_plane_crop_rgba,
         portable_plane_line_profile, portable_plane_tile_png, portable_pyramid_shapes_xyz,
         portable_xy_crop_rgba, portable_xy_tile_png, rgba_over_black_rgb,
         scene_route_frame_for_display, ChannelStateInput, NativePortableDrawRequest, RouteRenderer,
     },
-    session::{DatasetPixels, LayerChannelSummary, LocalSession},
+    session::{DatasetPixels, LayerChannelSummary, LocalSession, PortableRendererContext},
 };
 use newvolim_protocol::{
     decode_sam_mask_patch, encode_sam_preview_binary, AccessClass, AnnotationLayerCreateRequest,
@@ -101,15 +101,16 @@ use newvolim_protocol::{
     SamWorkAreaImageRecipe, SamWorkAreaPublishedResult, SamWorkAreaUpdate,
     SegmentationDimensionality, SegmentationModelRevision, SegmentationPromptCapability,
     SegmentationTaskKind, SelectedLabel3dRequest, TrainSamDecoderJobPayload, UploadCreateRequest,
-    UploadSessionSummary, MAX_SAM_MASK_PATCH_BYTES, SAM_MASK_PATCH_CONTENT_TYPE,
-    SAM_PREVIEW_BINARY_CONTENT_TYPE,
+    UploadSessionSummary, VolumeRenderIntent, MAX_SAM_MASK_PATCH_BYTES,
+    SAM_MASK_PATCH_CONTENT_TYPE, SAM_PREVIEW_BINARY_CONTENT_TYPE,
 };
 use newvolim_render::{ColorEncoding, ColorFormat, DepthAttachment, PhysicalExtent, RenderTarget};
 use newvolim_residency::points::MarkerSet;
 use newvolim_scene::{qupath::Annotation as QuPathAnnotation, qupath_geojson, LayerId};
 use palace_frame::{
     render_local_zarr_orthogonal_at_png, render_local_zarr_with_camera_attachments, CameraControls,
-    FrameSize,
+    FrameSize, PersistentFrameRenderer, PersistentRefineResult, PersistentRenderResult,
+    ProgressiveFramePolicy, ScalarTransfer, ScalarVolumeSelection,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -136,6 +137,23 @@ struct Args {
     /// authentication, tenancy, audit, and remote-source policy.
     #[arg(long, default_value = "127.0.0.1:9876")]
     bind: SocketAddr,
+
+    /// CPU bytes reserved for the long-lived Palace native renderer cache.
+    #[arg(long, default_value_t = 512 * 1024 * 1024_usize)]
+    palace_cpu_cache_bytes: usize,
+
+    /// GPU bytes reserved for the long-lived Palace native renderer cache.
+    #[arg(long, default_value_t = 512 * 1024 * 1024_u64)]
+    palace_gpu_cache_bytes: u64,
+
+    /// Maximum number of Palace dataset operator graphs retained by the render worker.
+    #[arg(long, default_value_t = 32)]
+    palace_cached_datasets: usize,
+
+    /// Palace Vulkan device index used by the persistent render worker. Repeat or provide a
+    /// comma-separated list to admit several devices; one device avoids unused per-device caches.
+    #[arg(long, value_delimiter = ',', default_value = "0")]
+    palace_device: Vec<usize>,
 
     /// A filesystem root that clients may request datasets below. Repeat for multiple roots.
     #[arg(long)]
@@ -710,6 +728,7 @@ struct SessionStore {
     sessions: Arc<Mutex<HashMap<String, LocalSession>>>,
     revisions: Arc<Mutex<HashMap<String, String>>>,
     pixels: DatasetPixels,
+    portable_renderer: PortableRendererContext,
     physical_objects: physical_object_store::PhysicalObjectStore,
 }
 
@@ -725,6 +744,7 @@ impl Clone for SessionStore {
             sessions: self.sessions.clone(),
             revisions: self.revisions.clone(),
             pixels: self.pixels.clone(),
+            portable_renderer: self.portable_renderer.clone(),
             physical_objects: self.physical_objects.clone(),
         }
     }
@@ -776,6 +796,7 @@ impl Default for SessionStore {
             sessions: Default::default(),
             revisions: Default::default(),
             pixels: Default::default(),
+            portable_renderer: Default::default(),
             physical_objects: Default::default(),
         }
     }
@@ -788,6 +809,7 @@ impl SessionStore {
             sessions: Default::default(),
             revisions: Default::default(),
             pixels,
+            portable_renderer: Default::default(),
             physical_objects: Default::default(),
         }
     }
@@ -795,6 +817,10 @@ impl SessionStore {
     fn with_physical_state(mut self, root: Option<PathBuf>) -> Self {
         self.physical_objects = physical_object_store::PhysicalObjectStore::with_root(root);
         self
+    }
+
+    fn prewarm_portable_renderer(&self) -> bool {
+        self.portable_renderer.prewarm()
     }
 
     fn attach_physical_objects(
@@ -818,17 +844,29 @@ impl SessionStore {
     /// of now, so a render never holds the store's lock.
     fn session_for(&self, dataset: &str, root: &Path) -> Result<LocalSession, String> {
         let source_revision = self.revision_for(dataset, root)?;
-        let mut sessions = self
-            .sessions
-            .lock()
-            .map_err(|_| "portable session store lock was poisoned".to_owned())?;
-        if let Some(session) = sessions.get(&self.session_key(dataset)) {
-            return self.attach_physical_objects(root, session.clone());
+        let key = self.session_key(dataset);
+        {
+            let sessions = self
+                .sessions
+                .lock()
+                .map_err(|_| "portable session store lock was poisoned".to_owned())?;
+            if let Some(session) = sessions.get(&key) {
+                return self.attach_physical_objects(root, session.clone());
+            }
+            if sessions.len() >= 256 {
+                return Err(
+                    "Too many open view recipes; restart the server or reuse a view".into(),
+                );
+            }
         }
-        if sessions.len() >= 256 {
-            return Err("Too many open view recipes; restart the server or reuse a view".into());
-        }
-        let mut session = LocalSession::with_dataset_pixels(self.pixels.clone());
+        // Metadata opening, sampled default windows and source preparation can touch disk. Build
+        // outside the registry lock so one user's new tab does not pause every established tab.
+        // A same-key race is resolved below in favour of the session inserted first, preserving
+        // any display edits it received while this candidate was being prepared.
+        let mut session = LocalSession::with_dataset_pixels_and_renderer(
+            self.pixels.clone(),
+            self.portable_renderer.clone(),
+        );
         session
             .open_local_omezarr(root)
             .map_err(|error| error.to_string())?;
@@ -842,23 +880,52 @@ impl SessionStore {
                 source_revision,
             )
             .map_err(|error| error.to_string())?;
-        sessions.insert(self.session_key(dataset), session.clone());
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| "portable session store lock was poisoned".to_owned())?;
+        let session = if let Some(existing) = sessions.get(&key) {
+            existing.clone()
+        } else {
+            if sessions.len() >= 256 {
+                return Err(
+                    "Too many open view recipes; restart the server or reuse a view".into(),
+                );
+            }
+            sessions.insert(key, session.clone());
+            session
+        };
+        drop(sessions);
         self.attach_physical_objects(root, session)
     }
 
     /// Stable identity for immutable image tile URLs. Metadata is hashed only once per opened
     /// dataset; explicit dataset eviction invalidates both the session and this revision.
     fn revision_for(&self, dataset: &str, root: &Path) -> Result<String, String> {
+        {
+            let revisions = self
+                .revisions
+                .lock()
+                .map_err(|_| "dataset revision cache lock was poisoned".to_owned())?;
+            // Content identity belongs to the immutable dataset, not to a tab's mutable view
+            // recipe. Using `session_key` here meant a scoped request looked up
+            // `scope\0dataset` but inserted `dataset`: every frame in the ordinary UI missed this
+            // cache and re-hashed metadata.
+            if let Some(revision) = revisions.get(dataset) {
+                return Ok(revision.clone());
+            }
+        }
+        // Hashing may touch several metadata files. Do not serialize unrelated dataset opens on
+        // the map lock; a same-dataset race may compute twice, then converges on one value below.
+        let revision = zarr_metadata_revision(root)?;
         let mut revisions = self
             .revisions
             .lock()
             .map_err(|_| "dataset revision cache lock was poisoned".to_owned())?;
-        if let Some(revision) = revisions.get(&self.session_key(dataset)) {
-            return Ok(revision.clone());
-        }
-        let revision = zarr_metadata_revision(root)?;
-        revisions.insert(dataset.to_owned(), revision.clone());
-        Ok(revision)
+        Ok(revisions
+            .entry(dataset.to_owned())
+            .or_insert(revision)
+            .clone())
     }
 
     /// Forget every cached session that reads `root` (as its dataset or as an added layer) or is
@@ -1101,9 +1168,10 @@ impl SessionStore {
 }
 
 struct FrameJob {
+    admitted_at: Instant,
+    session_prepare_ms: f64,
     captured_session: Option<LocalSession>,
     session_id: SessionId,
-    dataset: String,
     sessions: SessionStore,
     annotations: AnnotationStore,
     annotation_roots: HashMap<String, PathBuf>,
@@ -1117,10 +1185,18 @@ struct FrameJob {
     feature_root: PathBuf,
     size: FrameSize,
     controls: CameraControls,
+    render_work: VolumeRenderWork,
+    wants_depth: bool,
     view: RenderView,
     crosshair: Option<[u32; 3]>,
     slice_zooms: [f64; 3],
     response: oneshot::Sender<RenderResult>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VolumeRenderWork {
+    Present(VolumeRenderIntent),
+    Refine,
 }
 
 struct RenderedFrame {
@@ -1132,6 +1208,65 @@ struct RenderedFrame {
     objects_total: u64,
     /// Which route produced the frame, for the `Server-Timing` header and the socket reply.
     renderer: &'static str,
+    /// Palace may return a usable preview while its residency loop is still refining.
+    progress: &'static str,
+    prepare_ms: f64,
+    native_timings: Option<palace_frame::PersistentRenderTimings>,
+    attachment_ms: f64,
+    overlay_ms: f64,
+    encode_ms: f64,
+    queue_ms: f64,
+    session_prepare_ms: f64,
+    cache: RenderCacheTelemetry,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RenderCacheTelemetry {
+    chunk_hits: u64,
+    chunk_misses: u64,
+    page_hits: u64,
+    page_misses: u64,
+}
+
+struct VolumeRenderFrame {
+    png: Vec<u8>,
+    ray_distance_pfm: Option<Vec<u8>>,
+    renderer: &'static str,
+    native_timings: Option<palace_frame::PersistentRenderTimings>,
+    attachment_ms: f64,
+    overlay_ms: f64,
+    encode_ms: f64,
+    cache: RenderCacheTelemetry,
+}
+
+const PALACE_INTERACTIVE_BUDGET: Duration = Duration::from_millis(10);
+const PALACE_SETTLED_BUDGET: Duration = Duration::from_millis(50);
+
+fn palace_native_scalar_request(
+    session: &LocalSession,
+    root: &Path,
+) -> Option<(ScalarVolumeSelection, ScalarTransfer)> {
+    let native = session.palace_native_scalar_channel(root)?;
+    Some((
+        ScalarVolumeSelection {
+            source_revision: native.source_revision,
+            source_index: native.source_index,
+            timepoint: native.timepoint,
+            channel_axis: native.channel_axis,
+            time_axis: native.time_axis,
+            spatial_axes_xyz: native.spatial_axes_xyz,
+        },
+        ScalarTransfer {
+            window: [
+                native.channel.window.start as f32,
+                native.channel.window.end as f32,
+            ],
+            color_srgb: native.channel.color_srgb,
+            opacity: native.channel.opacity,
+            inverted: native.channel.inverted,
+            opacity_reference_scale: native.opacity_reference_scale,
+        },
+    ))
 }
 
 /// The volume frame for one request. With the dataset's portable session available this is
@@ -1146,7 +1281,10 @@ fn render_volume_frame(
     size: FrameSize,
     controls: CameraControls,
     markers: &MarkerSet,
-) -> Result<(Vec<u8>, Option<Vec<u8>>, &'static str), String> {
+    palace_native: Option<&PalaceNativeService>,
+    render_intent: VolumeRenderIntent,
+    wants_depth: bool,
+) -> Result<VolumeRenderFrame, String> {
     if let Some(session) = session {
         let request = NativePortableDrawRequest {
             orientation: controls.orientation,
@@ -1170,17 +1308,128 @@ fn render_volume_frame(
                 false,
             )?;
             let (png, pfm) =
-                palace_png::encode_portable_frame_attachments(&attachments).into_parts();
-            return Ok((png, pfm, "portable-empty"));
+                palace_png::encode_portable_for_transport(&attachments, wants_depth).into_parts();
+            return Ok(VolumeRenderFrame {
+                png,
+                ray_distance_pfm: pfm,
+                renderer: "portable-empty",
+                native_timings: None,
+                attachment_ms: 0.0,
+                overlay_ms: 0.0,
+                encode_ms: 0.0,
+                cache: Default::default(),
+            });
         }
+        // Prefer Palace's mature native Vulkan runtime when it can represent the scene exactly.
+        // The capability check is deliberately narrow; ordered multi-image/channel scenes,
+        // placed layers, label volumes and isosurfaces stay on the portable scene renderer.
+        let native_request = palace_native_scalar_request(session, root);
+        if let (Some(service), Some((selection, transfer))) = (palace_native, native_request) {
+            let annotations = palace_annotation_primitives(session, root, size, controls)?;
+            let markers_need_depth = !(markers.points.is_empty()
+                && markers.segments.is_empty()
+                && markers.masks.is_empty());
+            let read_depth = markers_need_depth || wants_depth;
+            let frame_duration = match render_intent {
+                VolumeRenderIntent::Interactive => PALACE_INTERACTIVE_BUDGET,
+                VolumeRenderIntent::Settled | VolumeRenderIntent::Final => PALACE_SETTLED_BUDGET,
+            };
+            match service.render(
+                root,
+                size,
+                controls,
+                Some((selection, transfer)),
+                annotations,
+                ProgressiveFramePolicy {
+                    frame_duration,
+                    read_depth,
+                },
+            ) {
+                Ok(native) => {
+                    let native_timings = native.timings;
+                    let renderer = if native.is_final() {
+                        "palace-vulkan-final"
+                    } else {
+                        "palace-vulkan-preview"
+                    };
+                    let attachment_started = Instant::now();
+                    if let Some(native) = native.attachments.portable_frame_attachments() {
+                        let attachment_ms = attachment_started.elapsed().as_secs_f64() * 1_000.0;
+                        let overlay_started = Instant::now();
+                        let attachments = composite_scene_overlays(
+                            session, request, native, markers, false, false,
+                        )?;
+                        let overlay_ms = overlay_started.elapsed().as_secs_f64() * 1_000.0;
+                        let encode_started = Instant::now();
+                        let (png, pfm) =
+                            palace_png::encode_portable_for_transport(&attachments, wants_depth)
+                                .into_parts();
+                        let encode_ms = encode_started.elapsed().as_secs_f64() * 1_000.0;
+                        return Ok(VolumeRenderFrame {
+                            png,
+                            ray_distance_pfm: pfm,
+                            renderer,
+                            native_timings: Some(native_timings),
+                            attachment_ms,
+                            overlay_ms,
+                            encode_ms,
+                            cache: Default::default(),
+                        });
+                    }
+                    if !read_depth {
+                        let attachment_ms = attachment_started.elapsed().as_secs_f64() * 1_000.0;
+                        let encode_started = Instant::now();
+                        let (png, pfm) =
+                            palace_png::encode_attachments(&native.attachments).into_parts();
+                        let encode_ms = encode_started.elapsed().as_secs_f64() * 1_000.0;
+                        return Ok(VolumeRenderFrame {
+                            png,
+                            ray_distance_pfm: pfm,
+                            renderer,
+                            native_timings: Some(native_timings),
+                            attachment_ms,
+                            overlay_ms: 0.0,
+                            encode_ms,
+                            cache: Default::default(),
+                        });
+                    }
+                    eprintln!(
+                        "Palace native route returned no depth attachment for {}",
+                        root.display()
+                    );
+                }
+                Err(error) => eprintln!(
+                    "Palace native route declined {} after capability admission: {error}",
+                    root.display()
+                ),
+            }
+        } else if palace_native.is_some() {
+            eprintln!(
+                "Palace native route capability check declined {}",
+                root.display()
+            );
+        }
+        let chunks_before = session.chunk_cache_stats();
+        let pages_before = session.page_cache_stats();
+        let portable_started = Instant::now();
         match scene_route_frame_for_display(session, request) {
             Ok((attachments, route)) => {
+                let route_ms = portable_started.elapsed().as_secs_f64() * 1_000.0;
+                let chunks_after = session.chunk_cache_stats();
+                let pages_after = session.page_cache_stats();
+                let cache = RenderCacheTelemetry {
+                    chunk_hits: chunks_after.0.saturating_sub(chunks_before.0),
+                    chunk_misses: chunks_after.1.saturating_sub(chunks_before.1),
+                    page_hits: pages_after.0.saturating_sub(pages_before.0),
+                    page_misses: pages_after.1.saturating_sub(pages_before.1),
+                };
                 let renderer = match route {
                     RouteRenderer::Demand => "portable-demand",
                     RouteRenderer::Palace => "portable-palace",
                     RouteRenderer::Native => "portable-native",
                 };
                 // The native recorder draws annotations itself; markers go on every route.
+                let overlay_started = Instant::now();
                 let attachments = composite_scene_overlays(
                     session,
                     request,
@@ -1189,32 +1438,83 @@ fn render_volume_frame(
                     !matches!(route, RouteRenderer::Native),
                     matches!(route, RouteRenderer::Demand),
                 )?;
+                let overlay_ms = overlay_started.elapsed().as_secs_f64() * 1_000.0;
+                let encode_started = Instant::now();
                 let (png, pfm) =
-                    palace_png::encode_portable_frame_attachments(&attachments).into_parts();
-                return Ok((png, pfm, renderer));
+                    palace_png::encode_portable_for_transport(&attachments, wants_depth)
+                        .into_parts();
+                let encode_ms = encode_started.elapsed().as_secs_f64() * 1_000.0;
+                return Ok(VolumeRenderFrame {
+                    png,
+                    ray_distance_pfm: pfm,
+                    renderer,
+                    native_timings: None,
+                    attachment_ms: route_ms,
+                    overlay_ms,
+                    encode_ms,
+                    cache,
+                });
             }
             // The store's chunks defeat every route, Vulkan included: report it, do not try.
             Err(portable_error)
                 if is_unrenderable(&portable_error)
                     || newvolim_portable::comparison_slice::needs_common_frame(session) =>
             {
-                return Err(portable_error)
+                return Err(portable_error);
             }
             Err(portable_error) => {
                 // Vulkan is the last resort; when it fails too, the portable route's reason is
                 // the one worth reading.
-                let attachments =
-                    render_local_zarr_with_camera_attachments(root, size, controls)
-                        .map_err(|error| format!("{portable_error} (Vulkan fallback: {error})"))?;
+                let attachments = render_palace_native(palace_native, root, size, controls)
+                    .map_err(|error| format!("{portable_error} (Vulkan fallback: {error})"))?;
                 let (png, pfm) = palace_png::encode_attachments(&attachments).into_parts();
-                return Ok((png, pfm, "vulkan"));
+                return Ok(VolumeRenderFrame {
+                    png,
+                    ray_distance_pfm: pfm,
+                    renderer: "vulkan",
+                    native_timings: None,
+                    attachment_ms: 0.0,
+                    overlay_ms: 0.0,
+                    encode_ms: 0.0,
+                    cache: Default::default(),
+                });
             }
         }
     }
-    let attachments = render_local_zarr_with_camera_attachments(root, size, controls)
-        .map_err(|error| error.to_string())?;
+    let attachments = render_palace_native(palace_native, root, size, controls)?;
     let (png, pfm) = palace_png::encode_attachments(&attachments).into_parts();
-    Ok((png, pfm, "vulkan"))
+    Ok(VolumeRenderFrame {
+        png,
+        ray_distance_pfm: pfm,
+        renderer: "vulkan",
+        native_timings: None,
+        attachment_ms: 0.0,
+        overlay_ms: 0.0,
+        encode_ms: 0.0,
+        cache: Default::default(),
+    })
+}
+
+fn render_palace_native(
+    service: Option<&PalaceNativeService>,
+    root: &Path,
+    size: FrameSize,
+    controls: CameraControls,
+) -> Result<palace_png::FrameAttachments, String> {
+    match service {
+        Some(service) => service
+            .render(
+                root,
+                size,
+                controls,
+                None,
+                Vec::new(),
+                ProgressiveFramePolicy::default(),
+            )
+            .map(|result| result.attachments),
+        None => render_local_zarr_with_camera_attachments(root, size, controls)
+            .map_err(|error| error.to_string()),
+    }
 }
 
 struct RenderedOrthogonal {
@@ -1229,11 +1529,22 @@ struct RenderedOrthogonal {
     spatial_units_xyz: [Option<String>; 3],
     timepoint: u32,
     timepoint_count: u32,
+    queue_ms: f64,
+    session_prepare_ms: f64,
+}
+
+struct RenderedRefinement {
+    render_ms: f64,
+    renderer: &'static str,
+    progress: &'static str,
+    native_timings: palace_frame::PersistentRenderTimings,
+    queue_ms: f64,
 }
 
 enum RenderOutput {
     Volume(RenderedFrame),
     Orthogonal(RenderedOrthogonal),
+    Refinement(RenderedRefinement),
 }
 
 type RenderResult = Result<RenderOutput, String>;
@@ -1280,6 +1591,8 @@ struct FrameRequest {
     request_id: u64,
     #[serde(default)]
     view: RenderView,
+    #[serde(default)]
+    render_intent: VolumeRenderIntent,
     /// Socket volume frames carry the ray-distance PFM only when asked: it is 888 KB of base64
     /// per frame at pane size and the page does not read it.
     #[serde(default)]
@@ -1397,6 +1710,22 @@ struct SocketFrame {
     progress: &'static str,
     /// Renderer wall time only, excluding dispatcher wait, socket transfer, and client decode.
     render_ms: f64,
+    session_ms: f64,
+    queue_ms: f64,
+    gpu_ms: f64,
+    overlay_ms: f64,
+    encode_ms: f64,
+    chunk_cache_hits: u64,
+    chunk_cache_misses: u64,
+    page_cache_hits: u64,
+    page_cache_misses: u64,
+    png_bytes: usize,
+    transport_bytes: usize,
+    refinement_passes: u16,
+    refinement_ms: f64,
+    refinement_gpu_ms: f64,
+    refinement_queue_ms: f64,
+    package_ms: f64,
     data_base64: String,
     /// Optional first-opacity distance attachment, encoded as a little-endian grayscale PFM.
     /// It is omitted only for renderer paths that do not produce a paired attachment.
@@ -1422,6 +1751,8 @@ struct SocketOrthogonal {
     target: RenderTarget,
     progress: &'static str,
     render_ms: f64,
+    session_ms: f64,
+    queue_ms: f64,
     xy_base64: String,
     xz_base64: String,
     yz_base64: String,
@@ -1502,7 +1833,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let (render_queue, queue_receiver) = mpsc::channel(8);
-    tokio::spawn(render_dispatcher(queue_receiver));
+    tokio::spawn(render_dispatcher(
+        queue_receiver,
+        PalaceNativeConfig {
+            cpu_cache_bytes: args.palace_cpu_cache_bytes,
+            gpu_cache_bytes: args.palace_gpu_cache_bytes,
+            cached_datasets: args.palace_cached_datasets,
+            devices: args.palace_device,
+        },
+    ));
     let policy = LocalSourcePolicy::new(args.allow_root)?;
     let output_roots = parse_job_output_roots(
         &args.job_output_root,
@@ -1711,6 +2050,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|root| root.join("uploads"))
             .unwrap_or_else(|| PathBuf::from("/tmp/rozt-uploads")),
     )?;
+    let sessions = SessionStore::with_pixels(pixels).with_physical_state(
+        state_root
+            .as_ref()
+            .map(|root| root.join("physical-objects")),
+    );
+    if !sessions.prewarm_portable_renderer() {
+        eprintln!("portable WGPU renderer unavailable; CPU fallback remains enabled");
+    }
     let state = AppState {
         datasets: Arc::new(RwLock::new(datasets)),
         overlays: Arc::new(RwLock::new(overlays)),
@@ -1718,11 +2065,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         registry_config,
         render_queue,
         next_session_id: Arc::new(AtomicU64::new(1)),
-        sessions: SessionStore::with_pixels(pixels).with_physical_state(
-            state_root
-                .as_ref()
-                .map(|root| root.join("physical-objects")),
-        ),
+        sessions,
         annotations: AnnotationStore::default(),
         features: FeatureStore::with_state_root(state_root),
         jobs,
@@ -2836,8 +3179,27 @@ fn bind_instance_annotations(
     roots: &HashMap<String, PathBuf>,
     scene_layers: Option<&[newvolim_protocol::MovieLayerState]>,
 ) -> Result<(), String> {
+    let images = session.layer_channels();
+    let mut revisions = Vec::new();
+    for image in images.iter().filter(|image| image.visible) {
+        let image_root = PathBuf::from(&image.source_path);
+        let annotation_root = roots.get(&image.dataset_id).unwrap_or(&image_root);
+        revisions.push((
+            image.dataset_id.clone(),
+            annotation_root.to_string_lossy().into_owned(),
+            annotations.revision(&image.dataset_id, annotation_root)?,
+        ));
+    }
+    let binding_key = serde_json::to_vec(&(&images, &revisions, scene_layers.unwrap_or_default()))
+        .map_err(|error| format!("annotation binding cache key: {error}"))?;
+    if let Some(display) = annotations.cached_binding(&binding_key) {
+        return session
+            .set_instance_annotation_display(display.as_ref().clone())
+            .map_err(|error| error.to_string());
+    }
+
     let mut display = Vec::new();
-    for image in session.layer_channels() {
+    for image in images {
         if !image.visible {
             continue;
         }
@@ -2905,8 +3267,10 @@ fn bind_instance_annotations(
             }
         }
     }
+    let display = Arc::new(display);
+    annotations.cache_binding(binding_key, display.clone());
     session
-        .set_instance_annotation_display(display)
+        .set_instance_annotation_display(display.as_ref().clone())
         .map_err(|e| e.to_string())
 }
 
@@ -5386,7 +5750,10 @@ async fn movie_keyframe_thumbnail(
                 scene
                     .layers
                     .iter()
-                    .find(|state| state.stable_key == format!("annotation:{}", layer.id) || state.stable_key==format!("annotation:primary:{}",layer.id))
+                    .find(|state| {
+                        state.stable_key == format!("annotation:{}", layer.id)
+                            || state.stable_key == format!("annotation:primary:{}", layer.id)
+                    })
                     .map_or(layer.visible, |state| state.visible)
             })
             .flat_map(|layer| layer.annotations)
@@ -5424,8 +5791,11 @@ async fn movie_keyframe_thumbnail(
                 orientation: Some(scene.camera.orientation),
             },
             &markers,
+            None,
+            VolumeRenderIntent::Settled,
+            false,
         )
-        .map(|value| value.0)
+        .map(|value| value.png)
     })
     .await
     .map_err(|error| {
@@ -5702,7 +6072,10 @@ fn zarr_metadata_revision(root: &Path) -> Result<String, String> {
                 .is_dir()
             {
                 if relative.components().next().is_some_and(|part| {
-                    matches!(part.as_os_str().to_str(), Some("labels" | "tables" | "annotations"))
+                    matches!(
+                        part.as_os_str().to_str(),
+                        Some("labels" | "tables" | "annotations")
+                    )
                 }) {
                     continue;
                 }
@@ -11636,10 +12009,28 @@ async fn render_frame(
     let RenderOutput::Volume(rendered) = rendered else {
         unreachable!("volume HTTP request cannot produce slices")
     };
-    // Two Server-Timing metrics: the renderer's wall time, and which route produced the frame.
+    let native_timing = rendered.native_timings.map_or_else(String::new, |timings| {
+        format!(
+            ", prepare;dur={:.3}, source;dur={:.3};desc=\"{}\", graph;dur={:.3}, gpu_resolve_readback;dur={:.3}, attachments;dur={:.3}, overlays;dur={:.3}, encode;dur={:.3}",
+            rendered.prepare_ms,
+            timings.source_ms,
+            if timings.source_cache_hit { "cache-hit" } else { "opened" },
+            timings.frame_graph_ms,
+            timings.resolve_readback_ms,
+            rendered.attachment_ms,
+            rendered.overlay_ms,
+            rendered.encode_ms,
+        )
+    });
     let server_timing = HeaderValue::try_from(format!(
-        "render;dur={:.3}, route;desc=\"{}\", objects;desc=\"{}/{}\"",
-        rendered.render_ms, rendered.renderer, rendered.objects_shown, rendered.objects_total
+        "render;dur={:.3}, session;dur={:.3}, queue;dur={:.3}, route;desc=\"{}\", objects;desc=\"{}/{}\"{}",
+        rendered.render_ms,
+        rendered.session_prepare_ms,
+        rendered.queue_ms,
+        rendered.renderer,
+        rendered.objects_shown,
+        rendered.objects_total,
+        native_timing,
     ))
     .map_err(|_| {
         (
@@ -11667,6 +12058,23 @@ async fn enqueue_render(
     session_id: SessionId,
     request: FrameRequest,
 ) -> Result<RenderOutput, (StatusCode, String)> {
+    let intent = request.render_intent;
+    enqueue_render_work(
+        state,
+        session_id,
+        request,
+        VolumeRenderWork::Present(intent),
+    )
+    .await
+}
+
+async fn enqueue_render_work(
+    state: &AppState,
+    session_id: SessionId,
+    request: FrameRequest,
+    render_work: VolumeRenderWork,
+) -> Result<RenderOutput, (StatusCode, String)> {
+    let session_started = Instant::now();
     validate_render_extent(request.width, request.height, request.view)
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     if request.slice_axis > 2 {
@@ -11715,18 +12123,21 @@ async fn enqueue_render(
         request_crosshair(&request).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     let root = state.resolve_dataset(&request.dataset)?;
     let feature_root = state.resolve_features(&request.dataset)?;
+    let captured_session = Some(
+        state
+            .sessions
+            .session_for(&request.dataset, &root)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
+    );
+    let session_prepare_ms = session_started.elapsed().as_secs_f64() * 1_000.0;
     let (response, response_receiver) = oneshot::channel();
     state
         .render_queue
         .try_send(FrameJob {
-            captured_session: Some(
-                state
-                    .sessions
-                    .session_for(&request.dataset, &root)
-                    .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
-            ),
+            admitted_at: Instant::now(),
+            session_prepare_ms,
+            captured_session,
             session_id,
-            dataset: request.dataset.clone(),
             sessions: state.sessions.clone(),
             annotations: state.annotations.clone(),
             annotation_roots: state
@@ -11748,6 +12159,8 @@ async fn enqueue_render(
             feature_root,
             size,
             controls,
+            render_work,
+            wants_depth: request.depth,
             view: request.view,
             crosshair,
             slice_zooms,
@@ -11834,11 +12247,168 @@ async fn frame_socket(
     })
 }
 
-/// A deliberately sequential socket connection: the global dispatcher already retains the
-/// newest request while a Palace task is active, and sequential replies keep per-connection
-/// backpressure bounded. Clients may send the next camera state after receiving a final/error.
+struct SocketRenderCompletion {
+    generation: u64,
+    request: FrameRequest,
+    preview_sent: bool,
+    refinement_passes: u16,
+    refinement: RefinementTelemetry,
+    work: VolumeRenderWork,
+    result: Result<RenderOutput, (StatusCode, String)>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RefinementTelemetry {
+    passes: u16,
+    render_ms: f64,
+    gpu_ms: f64,
+    queue_ms: f64,
+    /// Work since the last image sent to the browser. Long convergence publishes a checkpoint
+    /// when this reaches the bounded interval; short convergence still emits only preview/final.
+    since_present_ms: f64,
+}
+
+fn spawn_socket_render(
+    state: AppState,
+    session_id: SessionId,
+    generation: u64,
+    request: FrameRequest,
+    preview_sent: bool,
+    refinement_passes: u16,
+    refinement: RefinementTelemetry,
+    work: VolumeRenderWork,
+    completed: mpsc::UnboundedSender<SocketRenderCompletion>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let result = enqueue_render_work(&state, session_id, request.clone(), work).await;
+        let _ = completed.send(SocketRenderCompletion {
+            generation,
+            request,
+            preview_sent,
+            refinement_passes,
+            refinement,
+            work,
+            result,
+        });
+    })
+}
+
+async fn send_socket_volume(
+    socket: &mut WebSocket,
+    request: &FrameRequest,
+    mut rendered: RenderedFrame,
+    progress: &'static str,
+    refinement: RefinementTelemetry,
+) -> Result<(), axum::Error> {
+    if !request.depth {
+        rendered.ray_distance_pfm = None;
+    }
+    let package_started = Instant::now();
+    let png_bytes = rendered.png.len();
+    let has_depth = rendered.ray_distance_pfm.is_some();
+    let data_base64 = STANDARD.encode(rendered.png);
+    let ray_distance_pfm_base64 = rendered.ray_distance_pfm.map(|pfm| STANDARD.encode(pfm));
+    let transport_bytes = data_base64.len()
+        + ray_distance_pfm_base64
+            .as_ref()
+            .map_or(0, std::string::String::len);
+    let package_ms = package_started.elapsed().as_secs_f64() * 1_000.0;
+    let frame = SocketFrame {
+        kind: "frame",
+        request_id: request.request_id,
+        width: request.width,
+        height: request.height,
+        mime_type: "image/png",
+        target: png_target(request.width, request.height, has_depth),
+        progress,
+        render_ms: rendered.render_ms,
+        session_ms: rendered.session_prepare_ms,
+        queue_ms: rendered.queue_ms,
+        gpu_ms: rendered
+            .native_timings
+            .map_or(rendered.attachment_ms, |timings| {
+                timings.resolve_readback_ms
+            }),
+        overlay_ms: rendered.overlay_ms,
+        encode_ms: rendered.encode_ms,
+        chunk_cache_hits: rendered.cache.chunk_hits,
+        chunk_cache_misses: rendered.cache.chunk_misses,
+        page_cache_hits: rendered.cache.page_hits,
+        page_cache_misses: rendered.cache.page_misses,
+        png_bytes,
+        transport_bytes,
+        refinement_passes: refinement.passes,
+        refinement_ms: refinement.render_ms,
+        refinement_gpu_ms: refinement.gpu_ms,
+        refinement_queue_ms: refinement.queue_ms,
+        package_ms,
+        data_base64,
+        ray_distance_pfm_base64,
+        objects_shown: (rendered.objects_total > 0).then_some(rendered.objects_shown),
+        objects_total: (rendered.objects_total > 0).then_some(rendered.objects_total),
+    };
+    socket
+        .send(Message::Text(
+            serde_json::to_string(&frame)
+                .expect("SocketFrame is serializable")
+                .into(),
+        ))
+        .await
+}
+
+async fn send_socket_orthogonal(
+    socket: &mut WebSocket,
+    request: &FrameRequest,
+    rendered: RenderedOrthogonal,
+) -> Result<(), axum::Error> {
+    let frame = SocketOrthogonal {
+        kind: "orthogonal",
+        request_id: request.request_id,
+        width: request.width,
+        height: request.height,
+        mime_type: "image/png",
+        target: png_target(request.width, request.height, false),
+        progress: "final",
+        render_ms: rendered.render_ms,
+        session_ms: rendered.session_prepare_ms,
+        queue_ms: rendered.queue_ms,
+        xy_base64: STANDARD.encode(&rendered.png[0]),
+        xz_base64: STANDARD.encode(&rendered.png[1]),
+        yz_base64: STANDARD.encode(&rendered.png[2]),
+        voxel_shape_xyz: rendered.voxel_shape_xyz,
+        crosshair_xyz: rendered.crosshair_xyz,
+        pyramid_levels: rendered.pyramid_levels,
+        viewport: rendered.viewport,
+        pyramid_shapes_xyz: rendered.pyramid_shapes_xyz,
+        voxel_spacing_xyz: rendered.voxel_spacing_xyz,
+        spatial_units_xyz: rendered.spatial_units_xyz,
+        timepoint: rendered.timepoint,
+        timepoint_count: rendered.timepoint_count,
+    };
+    socket
+        .send(Message::Text(
+            serde_json::to_string(&frame)
+                .expect("SocketOrthogonal is serializable")
+                .into(),
+        ))
+        .await
+}
+
+/// Receive camera changes while Palace is refining. One settled request may produce a first
+/// `refining` image and one `final` image; intermediate passes stay on the GPU. A newer request
+/// aborts this socket's waiter immediately, enters the global newest-per-session queue, and the
+/// bounded active Palace pass remains the only unavoidable cancellation latency.
 async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: SessionId) {
-    while let Some(message) = socket.recv().await {
+    const MAX_REFINEMENT_PASSES: u16 = 128;
+    const REFINEMENT_CHECKPOINT_MS: f64 = 600.0;
+    let (completed_tx, mut completed_rx) = mpsc::unbounded_channel();
+    let mut generation = 0_u64;
+    let mut active: Option<tokio::task::JoinHandle<()>> = None;
+
+    loop {
+        tokio::select! {
+        message = socket.recv() => {
+        let Some(message) = message else { break };
         let message = match message {
             Ok(Message::Text(text)) => {
                 if text.len() > MAX_SOCKET_REQUEST_BYTES {
@@ -11946,79 +12516,164 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                 continue;
             }
         };
-        let request_id = request.request_id;
-        let (width, height) = (request.width, request.height);
-        let wants_depth = request.depth;
-        match enqueue_render(&state, session_id, request).await {
-            Ok(RenderOutput::Volume(mut rendered)) => {
-                if !wants_depth {
-                    rendered.ray_distance_pfm = None;
-                }
-                let frame = SocketFrame {
-                    kind: "frame",
-                    request_id,
-                    width,
-                    height,
-                    mime_type: "image/png",
-                    target: png_target(width, height, rendered.ray_distance_pfm.is_some()),
-                    progress: "final",
-                    render_ms: rendered.render_ms,
-                    data_base64: STANDARD.encode(rendered.png),
-                    ray_distance_pfm_base64: rendered
-                        .ray_distance_pfm
-                        .map(|pfm| STANDARD.encode(pfm)),
-                    objects_shown: (rendered.objects_total > 0).then_some(rendered.objects_shown),
-                    objects_total: (rendered.objects_total > 0).then_some(rendered.objects_total),
-                };
-                let encoded = serde_json::to_string(&frame).expect("SocketFrame is serializable");
-                if socket.send(Message::Text(encoded.into())).await.is_err() {
-                    break;
-                }
+        generation = generation.wrapping_add(1);
+        if let Some(active) = active.take() {
+            active.abort();
+        }
+        let work = if request.render_intent == VolumeRenderIntent::Final
+            && request.view == RenderView::Volume
+        {
+            VolumeRenderWork::Refine
+        } else {
+            VolumeRenderWork::Present(request.render_intent)
+        };
+        active = Some(spawn_socket_render(
+            state.clone(), session_id, generation, request, false, 0,
+            RefinementTelemetry::default(), work,
+            completed_tx.clone(),
+        ));
+        }
+        Some(completion) = completed_rx.recv() => {
+            if completion.generation != generation {
+                continue;
             }
-            Ok(RenderOutput::Orthogonal(rendered)) => {
-                let frame = SocketOrthogonal {
-                    kind: "orthogonal",
-                    request_id,
-                    width,
-                    height,
-                    mime_type: "image/png",
-                    target: png_target(width, height, false),
-                    progress: "final",
-                    render_ms: rendered.render_ms,
-                    xy_base64: STANDARD.encode(&rendered.png[0]),
-                    xz_base64: STANDARD.encode(&rendered.png[1]),
-                    yz_base64: STANDARD.encode(&rendered.png[2]),
-                    voxel_shape_xyz: rendered.voxel_shape_xyz,
-                    crosshair_xyz: rendered.crosshair_xyz,
-                    pyramid_levels: rendered.pyramid_levels,
-                    viewport: rendered.viewport,
-                    pyramid_shapes_xyz: rendered.pyramid_shapes_xyz,
-                    voxel_spacing_xyz: rendered.voxel_spacing_xyz,
-                    spatial_units_xyz: rendered.spatial_units_xyz,
-                    timepoint: rendered.timepoint,
-                    timepoint_count: rendered.timepoint_count,
-                };
-                if socket
-                    .send(Message::Text(
-                        serde_json::to_string(&frame)
-                            .expect("SocketOrthogonal is serializable")
-                            .into(),
-                    ))
-                    .await
-                    .is_err()
-                {
-                    break;
+            active = None;
+            let request_id = completion.request.request_id;
+            match completion.result {
+                Ok(RenderOutput::Volume(rendered)) => {
+                    let final_frame = rendered.progress == "final";
+                    let interactive = matches!(
+                        completion.work,
+                        VolumeRenderWork::Present(VolumeRenderIntent::Interactive)
+                    );
+                    if final_frame || interactive {
+                        let progress = if final_frame { "final" } else { "preview" };
+                        if send_socket_volume(
+                            &mut socket,
+                            &completion.request,
+                            rendered,
+                            progress,
+                            completion.refinement,
+                        )
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    } else {
+                        let checkpoint = completion.preview_sent
+                            && matches!(
+                                completion.work,
+                                VolumeRenderWork::Present(VolumeRenderIntent::Settled)
+                            );
+                        if (!completion.preview_sent || checkpoint)
+                            && send_socket_volume(
+                                &mut socket,
+                                &completion.request,
+                                rendered,
+                                "refining",
+                                completion.refinement,
+                            )
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        active = Some(spawn_socket_render(
+                            state.clone(),
+                            session_id,
+                            generation,
+                            completion.request,
+                            true,
+                            completion.refinement_passes,
+                            completion.refinement,
+                            VolumeRenderWork::Refine,
+                            completed_tx.clone(),
+                        ));
+                    }
                 }
-            }
-            Err((status, message)) => {
-                if send_socket_error(&mut socket, Some(request_id), status, &message)
-                    .await
-                    .is_err()
-                {
-                    break;
+                Ok(RenderOutput::Refinement(refined)) => {
+                    let mut refinement = completion.refinement;
+                    refinement.passes = refinement.passes.saturating_add(1);
+                    refinement.render_ms += refined.render_ms;
+                    refinement.gpu_ms += refined.native_timings.resolve_readback_ms;
+                    refinement.queue_ms += refined.queue_ms;
+                    refinement.since_present_ms += refined.render_ms;
+                    let _renderer = refined.renderer;
+                    if completion.refinement_passes >= MAX_REFINEMENT_PASSES {
+                        if send_socket_error(
+                            &mut socket,
+                            Some(request_id),
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Palace did not converge within the bounded refinement pass limit",
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                    } else {
+                        let work = if refined.progress == "final"
+                            || refinement.since_present_ms >= REFINEMENT_CHECKPOINT_MS
+                        {
+                            refinement.since_present_ms = 0.0;
+                            VolumeRenderWork::Present(VolumeRenderIntent::Settled)
+                        } else {
+                            VolumeRenderWork::Refine
+                        };
+                        active = Some(spawn_socket_render(
+                            state.clone(),
+                            session_id,
+                            generation,
+                            completion.request,
+                            true,
+                            completion.refinement_passes.saturating_add(1),
+                            refinement,
+                            work,
+                            completed_tx.clone(),
+                        ));
+                    }
+                }
+                Ok(RenderOutput::Orthogonal(rendered)) => {
+                    if send_socket_orthogonal(&mut socket, &completion.request, rendered)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err((status, message)) => {
+                    if completion.work == VolumeRenderWork::Refine
+                        && completion.refinement_passes == 0
+                        && completion.request.render_intent == VolumeRenderIntent::Final
+                    {
+                        active = Some(spawn_socket_render(
+                            state.clone(),
+                            session_id,
+                            generation,
+                            completion.request,
+                            true,
+                            0,
+                            completion.refinement,
+                            VolumeRenderWork::Present(VolumeRenderIntent::Settled),
+                            completed_tx.clone(),
+                        ));
+                        continue;
+                    }
+                    if send_socket_error(&mut socket, Some(request_id), status, &message)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
             }
         }
+        else => break,
+        }
+    }
+    if let Some(active) = active {
+        active.abort();
     }
 }
 
@@ -12046,11 +12701,209 @@ async fn send_socket_error(
 
 const SUPERSEDED_MESSAGE: &str = "superseded by a newer frame request";
 
+#[derive(Clone, Debug)]
+struct PalaceNativeConfig {
+    cpu_cache_bytes: usize,
+    gpu_cache_bytes: u64,
+    cached_datasets: usize,
+    devices: Vec<usize>,
+}
+
+impl Default for PalaceNativeConfig {
+    fn default() -> Self {
+        Self {
+            cpu_cache_bytes: 512 * 1024 * 1024,
+            gpu_cache_bytes: 512 * 1024 * 1024,
+            cached_datasets: 32,
+            devices: vec![0],
+        }
+    }
+}
+
+enum PalaceNativeRequest {
+    Render {
+        root: PathBuf,
+        size: FrameSize,
+        controls: CameraControls,
+        transfer: Option<(ScalarVolumeSelection, ScalarTransfer)>,
+        annotations: Vec<palace_frame::ProjectedAnnotationPrimitive>,
+        policy: ProgressiveFramePolicy,
+        response: std::sync::mpsc::SyncSender<Result<PersistentRenderResult, String>>,
+    },
+    Refine {
+        root: PathBuf,
+        size: FrameSize,
+        controls: CameraControls,
+        selection: ScalarVolumeSelection,
+        transfer: ScalarTransfer,
+        frame_duration: Duration,
+        response: std::sync::mpsc::SyncSender<Result<PersistentRefineResult, String>>,
+    },
+}
+
+/// Sendable handle for a Palace renderer which remains on one dedicated OS thread.
+///
+/// `palace_core::RunTime` and its operator graphs deliberately contain thread-affine state and
+/// are not `Send`. Creating them inside this worker, rather than moving them into a Tokio blocking
+/// task, lets Palace retain Vulkan pipelines, feedback state, and CPU/GPU allocations across all
+/// server frames.
+#[derive(Clone)]
+struct PalaceNativeService {
+    requests: std::sync::mpsc::Sender<PalaceNativeRequest>,
+}
+
+impl PalaceNativeService {
+    fn start(config: PalaceNativeConfig) -> Result<Self, String> {
+        let (requests, receiver) = std::sync::mpsc::channel::<PalaceNativeRequest>();
+        std::thread::Builder::new()
+            .name("rozt-palace-vulkan".into())
+            .spawn(move || {
+                let make_renderer = || {
+                    PersistentFrameRenderer::with_runtime_config(
+                        config.cpu_cache_bytes,
+                        config.gpu_cache_bytes,
+                        config.cached_datasets,
+                        config.devices.clone(),
+                    )
+                    .map_err(|error| error.to_string())
+                };
+                let mut renderer = make_renderer();
+                while let Ok(request) = receiver.recv() {
+                    match request {
+                        PalaceNativeRequest::Render {
+                            root,
+                            size,
+                            controls,
+                            transfer,
+                            annotations,
+                            policy,
+                            response,
+                        } => {
+                            let result = match renderer.as_mut() {
+                                Ok(renderer) => match transfer {
+                                    Some((selection, transfer)) if !annotations.is_empty() => renderer
+                                        .render_local_zarr_scalar_selection_with_annotations_versioned_using(
+                                            &root, selection, size, controls, transfer, &annotations, policy,
+                                        ),
+                                    Some((selection, transfer)) => renderer
+                                        .render_local_zarr_scalar_selection_versioned_using(
+                                            &root, selection, size, controls, transfer, policy,
+                                        ),
+                                    None => renderer
+                                        .render_local_zarr_with_camera_attachments_using_versioned(
+                                            &root,
+                                            size,
+                                            controls,
+                                            palace_frame::CameraRenderOptions::default(),
+                                        ),
+                                }
+                                .map_err(|error| error.to_string()),
+                                Err(error) => Err(error.clone()),
+                            };
+                            if result.is_err() {
+                                renderer = make_renderer();
+                            }
+                            let _ = response.send(result);
+                        }
+                        PalaceNativeRequest::Refine {
+                            root,
+                            size,
+                            controls,
+                            selection,
+                            transfer,
+                            frame_duration,
+                            response,
+                        } => {
+                            let result = match renderer.as_mut() {
+                                Ok(renderer) => renderer
+                                    .refine_local_zarr_scalar_selection_versioned(
+                                        &root,
+                                        selection,
+                                        size,
+                                        controls,
+                                        transfer,
+                                        frame_duration,
+                                    )
+                                    .map_err(|error| error.to_string()),
+                                Err(error) => Err(error.clone()),
+                            };
+                            if result.is_err() {
+                                renderer = make_renderer();
+                            }
+                            let _ = response.send(result);
+                        }
+                    }
+                }
+            })
+            .map_err(|error| format!("could not start Palace Vulkan worker: {error}"))?;
+        Ok(Self { requests })
+    }
+
+    fn render(
+        &self,
+        root: &Path,
+        size: FrameSize,
+        controls: CameraControls,
+        transfer: Option<(ScalarVolumeSelection, ScalarTransfer)>,
+        annotations: Vec<palace_frame::ProjectedAnnotationPrimitive>,
+        policy: ProgressiveFramePolicy,
+    ) -> Result<PersistentRenderResult, String> {
+        let (response, receive) = std::sync::mpsc::sync_channel(1);
+        self.requests
+            .send(PalaceNativeRequest::Render {
+                root: root.to_path_buf(),
+                size,
+                controls,
+                transfer,
+                annotations,
+                policy,
+                response,
+            })
+            .map_err(|_| "Palace Vulkan worker stopped".to_owned())?;
+        receive
+            .recv()
+            .map_err(|_| "Palace Vulkan worker dropped a frame".to_owned())?
+    }
+
+    fn refine(
+        &self,
+        root: &Path,
+        size: FrameSize,
+        controls: CameraControls,
+        selection: ScalarVolumeSelection,
+        transfer: ScalarTransfer,
+        frame_duration: Duration,
+    ) -> Result<PersistentRefineResult, String> {
+        let (response, receive) = std::sync::mpsc::sync_channel(1);
+        self.requests
+            .send(PalaceNativeRequest::Refine {
+                root: root.to_path_buf(),
+                size,
+                controls,
+                selection,
+                transfer,
+                frame_duration,
+                response,
+            })
+            .map_err(|_| "Palace Vulkan worker stopped".to_owned())?;
+        receive
+            .recv()
+            .map_err(|_| "Palace Vulkan worker dropped a refinement".to_owned())?
+    }
+}
+
 /// Owns the non-cancellable Palace admission boundary. A single active render is allowed to
 /// finish; while it runs, new requests replace the one pending request and notify the displaced
 /// client, so only the newest camera state is rendered next.
-async fn render_dispatcher(mut jobs: mpsc::Receiver<FrameJob>) {
+async fn render_dispatcher(mut jobs: mpsc::Receiver<FrameJob>, palace_config: PalaceNativeConfig) {
     let (completed_tx, mut completed_rx) = mpsc::unbounded_channel::<RenderCompletion>();
+    let palace_native = match PalaceNativeService::start(palace_config) {
+        Ok(service) => Some(service),
+        Err(error) => {
+            eprintln!("Palace Vulkan worker unavailable: {error}");
+            None
+        }
+    };
     let mut active = false;
     let mut pending = PendingJobs::default();
 
@@ -12059,7 +12912,7 @@ async fn render_dispatcher(mut jobs: mpsc::Receiver<FrameJob>) {
             admit_pending(&mut pending, job);
             continue;
         }
-        start_render(job, &completed_tx);
+        start_render(job, &completed_tx, palace_native.clone());
         active = true;
 
         while active {
@@ -12068,7 +12921,7 @@ async fn render_dispatcher(mut jobs: mpsc::Receiver<FrameJob>) {
                 Some(completion) = completed_rx.recv() => {
                     let _ = completion.response.send(completion.result);
                     if let Some(job) = pending.take_next() {
-                        start_render(job, &completed_tx);
+                        start_render(job, &completed_tx, palace_native.clone());
                     } else {
                         active = false;
                     }
@@ -12106,12 +12959,73 @@ fn session_object_markers(
     )
 }
 
-fn start_render(job: FrameJob, completed_tx: &mpsc::UnboundedSender<RenderCompletion>) {
+fn refine_volume_frame(
+    session: Option<&LocalSession>,
+    root: &Path,
+    size: FrameSize,
+    controls: CameraControls,
+    palace_native: Option<&PalaceNativeService>,
+) -> Result<PersistentRefineResult, String> {
+    let session = session.ok_or("Palace refinement has no captured image recipe")?;
+    let (selection, transfer) = palace_native_scalar_request(session, root)
+        .ok_or("Palace refinement scene no longer satisfies native capability")?;
+    palace_native
+        .ok_or("Palace Vulkan worker is unavailable")?
+        .refine(
+            root,
+            size,
+            controls,
+            selection,
+            transfer,
+            PALACE_SETTLED_BUDGET,
+        )
+}
+
+fn start_render(
+    job: FrameJob,
+    completed_tx: &mpsc::UnboundedSender<RenderCompletion>,
+    palace_native: Option<PalaceNativeService>,
+) {
     let completed_tx = completed_tx.clone();
     scoped_blocking(move || {
+        let queue_ms = job.admitted_at.elapsed().as_secs_f64() * 1_000.0;
         let started = Instant::now();
         let result = match job.view {
+            RenderView::Volume if job.render_work == VolumeRenderWork::Refine => {
+                let mut session = job.captured_session.clone();
+                let prepared = if let Some(session) = session.as_mut() {
+                    job.movie_scene
+                        .as_ref()
+                        .map_or(Ok(()), |scene| movie_job::apply_scene(session, scene))
+                } else {
+                    Ok(())
+                };
+                prepared.and_then(|()| {
+                    refine_volume_frame(
+                        session.as_ref(),
+                        &job.root,
+                        job.size,
+                        job.controls,
+                        palace_native.as_ref(),
+                    )
+                    .map(|refined| {
+                        let is_final = refined.is_final();
+                        RenderOutput::Refinement(RenderedRefinement {
+                            render_ms: started.elapsed().as_secs_f64() * 1_000.0,
+                            renderer: if is_final {
+                                "palace-vulkan-refine-final"
+                            } else {
+                                "palace-vulkan-refine-preview"
+                            },
+                            progress: if is_final { "final" } else { "preview" },
+                            native_timings: refined.timings,
+                            queue_ms,
+                        })
+                    })
+                })
+            }
             RenderView::Volume => {
+                let prepare_started = Instant::now();
                 let mut session = job.captured_session.clone();
                 let prepared = if let Some(session) = session.as_mut() {
                     job.movie_scene
@@ -12157,27 +13071,45 @@ fn start_render(job: FrameJob, completed_tx: &mpsc::UnboundedSender<RenderComple
                 };
                 prepared
                     .and_then(|markers| {
+                        let prepare_ms = prepare_started.elapsed().as_secs_f64() * 1_000.0;
                         render_volume_frame(
                             session.as_ref(),
                             &job.root,
                             job.size,
                             job.controls,
                             &markers,
+                            palace_native.as_ref(),
+                            match job.render_work {
+                                VolumeRenderWork::Present(intent) => intent,
+                                VolumeRenderWork::Refine => unreachable!(),
+                            },
+                            job.wants_depth,
                         )
-                        .map(|frame| (frame, markers.shown(), markers.total()))
+                        .map(|frame| (frame, markers.shown(), markers.total(), prepare_ms))
                     })
-                    .map(
-                        |((png, ray_distance_pfm, renderer), objects_shown, objects_total)| {
-                            RenderOutput::Volume(RenderedFrame {
-                                png,
-                                ray_distance_pfm,
-                                render_ms: started.elapsed().as_secs_f64() * 1_000.0,
-                                objects_shown,
-                                objects_total,
-                                renderer,
-                            })
-                        },
-                    )
+                    .map(|(frame, objects_shown, objects_total, prepare_ms)| {
+                        RenderOutput::Volume(RenderedFrame {
+                            png: frame.png,
+                            ray_distance_pfm: frame.ray_distance_pfm,
+                            render_ms: started.elapsed().as_secs_f64() * 1_000.0,
+                            objects_shown,
+                            objects_total,
+                            renderer: frame.renderer,
+                            progress: if frame.renderer == "palace-vulkan-preview" {
+                                "preview"
+                            } else {
+                                "final"
+                            },
+                            prepare_ms,
+                            native_timings: frame.native_timings,
+                            attachment_ms: frame.attachment_ms,
+                            overlay_ms: frame.overlay_ms,
+                            encode_ms: frame.encode_ms,
+                            queue_ms,
+                            session_prepare_ms: job.session_prepare_ms,
+                            cache: frame.cache,
+                        })
+                    })
             }
             RenderView::Orthogonal => {
                 // Select a level from pane size and 2D zoom, then slice the whole base layer on
@@ -12223,6 +13155,8 @@ fn start_render(job: FrameJob, completed_tx: &mpsc::UnboundedSender<RenderComple
                         spatial_units_xyz: calibration.1.clone(),
                         timepoint: time.0,
                         timepoint_count: time.1,
+                        queue_ms,
+                        session_prepare_ms: job.session_prepare_ms,
                         render_ms: started.elapsed().as_secs_f64() * 1_000.0,
                     })),
                     // Over the per-view decode budget: the Vulkan slicer would read even more.
@@ -12258,6 +13192,8 @@ fn start_render(job: FrameJob, completed_tx: &mpsc::UnboundedSender<RenderComple
                                 spatial_units_xyz: calibration.1.clone(),
                                 timepoint: time.0,
                                 timepoint_count: time.1,
+                                queue_ms,
+                                session_prepare_ms: job.session_prepare_ms,
                                 render_ms: started.elapsed().as_secs_f64() * 1_000.0,
                             })
                         })
@@ -12473,6 +13409,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn dataset_revision_cache_is_shared_by_view_scopes() {
+        let store = SessionStore::default();
+        store
+            .revisions
+            .lock()
+            .unwrap()
+            .insert("image".into(), "known-content".into());
+        let missing = Path::new("/this/path/must/not/be-read-for-a-cached-revision");
+        let revision = REQUEST_VIEW_SCOPE.sync_scope(Some("tab-one".into()), || {
+            store.revision_for("image", missing)
+        });
+        assert_eq!(revision.unwrap(), "known-content");
+        assert_eq!(store.revisions.lock().unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn atomic_comparison_restore_preserves_pose_when_a_source_revision_is_rejected() {
         let temp = tempfile::tempdir().unwrap();
@@ -12592,9 +13544,10 @@ mod tests {
 
     fn test_job(session_id: u64, response: oneshot::Sender<RenderResult>) -> FrameJob {
         FrameJob {
+            admitted_at: Instant::now(),
+            session_prepare_ms: 0.0,
             captured_session: None,
             session_id: SessionId(session_id),
-            dataset: "test".to_owned(),
             sessions: SessionStore::default(),
             annotations: AnnotationStore::default(),
             annotation_roots: HashMap::new(),
@@ -12607,6 +13560,8 @@ mod tests {
             feature_root: PathBuf::from("/tmp/test.ome.zarr"),
             size: FrameSize::new(1, 1).unwrap(),
             controls: CameraControls::default(),
+            render_work: VolumeRenderWork::Present(VolumeRenderIntent::Settled),
+            wants_depth: false,
             view: RenderView::Volume,
             crosshair: None,
             slice_zooms: [1.0; 3],
@@ -12646,11 +13601,17 @@ mod tests {
         // Editable collections are not part of immutable image calibration.
         let annotations = root.path().join("annotations/mylandmarks");
         std::fs::create_dir_all(&annotations).unwrap();
-        std::fs::write(annotations.join("zarr.json"),
-            r#"{"zarr_format":3,"node_type":"group","attributes":{"type":"geojson_annotations"}}"#).unwrap();
+        std::fs::write(
+            annotations.join("zarr.json"),
+            r#"{"zarr_format":3,"node_type":"group","attributes":{"type":"geojson_annotations"}}"#,
+        )
+        .unwrap();
         assert_eq!(before, zarr_metadata_revision(root.path()).unwrap());
-        std::fs::write(array.join("zarr.json"),
-            r#"{"zarr_format":3,"node_type":"array","shape":[2],"attributes":{}}"#).unwrap();
+        std::fs::write(
+            array.join("zarr.json"),
+            r#"{"zarr_format":3,"node_type":"array","shape":[2],"attributes":{}}"#,
+        )
+        .unwrap();
         assert_ne!(before, zarr_metadata_revision(root.path()).unwrap());
     }
 
@@ -12926,12 +13887,15 @@ mod tests {
     #[test]
     fn socket_requests_parse_frames_and_channel_edits() {
         // Poses must decode through serde's buffered untagged socket envelope.
-        let placed = serde_json::from_str::<SocketRequest>(r#"{
+        let placed = serde_json::from_str::<SocketRequest>(
+            r#"{
             "dataset":"cells3d","width":32,"height":24,"requestId":8,
             "instanceOverlays":[{"instanceId":"moving","sourceRevision":"rev1",
                 "placement":{"rotationXyzw":[0.5,0.5,0.5,0.5],"translationXyz":[10,20,30]},
                 "labels":[],"objects":[]}]
-        }"#).unwrap();
+        }"#,
+        )
+        .unwrap();
         assert!(matches!(placed, SocketRequest::Frame(request)
             if request.instance_overlays.len()==1
                 && request.instance_overlays[0].placement.translation_xyz==[10.,20.,30.]));
@@ -13348,12 +14312,22 @@ mod tests {
         }
         .validate()
         .unwrap();
-        let (png, pfm, renderer) =
-            render_volume_frame(Some(&session), &root, size, controls, &MarkerSet::default())
-                .unwrap();
-        assert_eq!(renderer, "portable-demand");
-        assert_eq!(png_dimensions(&png), [48, 32]);
-        let pfm = pfm.expect("portable frames carry the paired depth");
+        let rendered = render_volume_frame(
+            Some(&session),
+            &root,
+            size,
+            controls,
+            &MarkerSet::default(),
+            None,
+            VolumeRenderIntent::Settled,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rendered.renderer, "portable-demand");
+        assert_eq!(png_dimensions(&rendered.png), [48, 32]);
+        let pfm = rendered
+            .ray_distance_pfm
+            .expect("portable frames carry the paired depth");
         let header = b"Pf\n48 32\n-1.0\n";
         assert!(pfm.starts_with(header));
         let distances = pfm[header.len()..]
@@ -13382,10 +14356,19 @@ mod tests {
         assert_eq!(distances, frame.attachments.first_opacity_distance);
         assert!(distances.iter().any(|distance| distance.is_finite()));
         // Without a session the same request is Palace's Vulkan frame, as before.
-        let (_, pfm, renderer) =
-            render_volume_frame(None, &root, size, controls, &MarkerSet::default()).unwrap();
-        assert_eq!(renderer, "vulkan");
-        assert!(pfm.is_some());
+        let rendered = render_volume_frame(
+            None,
+            &root,
+            size,
+            controls,
+            &MarkerSet::default(),
+            None,
+            VolumeRenderIntent::Settled,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rendered.renderer, "vulkan");
+        assert!(rendered.ray_distance_pfm.is_some());
     }
 
     #[test]
@@ -13429,6 +14412,22 @@ mod tests {
             target: png_target(32, 24, true),
             progress: "final",
             render_ms: 0.0,
+            session_ms: 0.0,
+            queue_ms: 0.0,
+            gpu_ms: 0.0,
+            overlay_ms: 0.0,
+            encode_ms: 0.0,
+            chunk_cache_hits: 0,
+            chunk_cache_misses: 0,
+            page_cache_hits: 0,
+            page_cache_misses: 0,
+            png_bytes: png.len(),
+            transport_bytes: 0,
+            refinement_passes: 0,
+            refinement_ms: 0.0,
+            refinement_gpu_ms: 0.0,
+            refinement_queue_ms: 0.0,
+            package_ms: 0.0,
             data_base64: STANDARD.encode(png),
             ray_distance_pfm_base64: Some(STANDARD.encode(ray_distance_pfm)),
             objects_shown: None,
@@ -13560,6 +14559,7 @@ mod tests {
             orientation: None,
             request_id: 0,
             view,
+            render_intent: VolumeRenderIntent::Settled,
             depth: false,
             x,
             y,
@@ -13655,6 +14655,22 @@ mod tests {
             target: png_target(2, 1, false),
             progress: "final",
             render_ms: 12.5,
+            session_ms: 0.0,
+            queue_ms: 0.0,
+            gpu_ms: 0.0,
+            overlay_ms: 0.0,
+            encode_ms: 0.0,
+            chunk_cache_hits: 0,
+            chunk_cache_misses: 0,
+            page_cache_hits: 0,
+            page_cache_misses: 0,
+            png_bytes: 4,
+            transport_bytes: 8,
+            refinement_passes: 0,
+            refinement_ms: 0.0,
+            refinement_gpu_ms: 0.0,
+            refinement_queue_ms: 0.0,
+            package_ms: 0.0,
             data_base64: STANDARD.encode([137, 80, 78, 71]),
             ray_distance_pfm_base64: None,
             objects_shown: None,
@@ -13687,6 +14703,22 @@ mod tests {
             target: png_target(2, 1, true),
             progress: "final",
             render_ms: 1.0,
+            session_ms: 0.0,
+            queue_ms: 0.0,
+            gpu_ms: 0.0,
+            overlay_ms: 0.0,
+            encode_ms: 0.0,
+            chunk_cache_hits: 0,
+            chunk_cache_misses: 0,
+            page_cache_hits: 0,
+            page_cache_misses: 0,
+            png_bytes: 6,
+            transport_bytes: 6,
+            refinement_passes: 0,
+            refinement_ms: 0.0,
+            refinement_gpu_ms: 0.0,
+            refinement_queue_ms: 0.0,
+            package_ms: 0.0,
             data_base64: "colour".into(),
             ray_distance_pfm_base64: Some(STANDARD.encode(b"Pf\n2 1\n-1.0\n")),
             objects_shown: Some(3),
@@ -13713,6 +14745,8 @@ mod tests {
             target: png_target(2, 1, false),
             progress: "final",
             render_ms: 1.5,
+            session_ms: 0.0,
+            queue_ms: 0.0,
             xy_base64: "eHk=".into(),
             xz_base64: "eHo=".into(),
             yz_base64: "eXo=".into(),
@@ -14861,7 +15895,10 @@ mod tests {
             .canonicalize()
             .unwrap();
         let (render_queue, queue_receiver) = mpsc::channel(1);
-        tokio::spawn(render_dispatcher(queue_receiver));
+        tokio::spawn(render_dispatcher(
+            queue_receiver,
+            PalaceNativeConfig::default(),
+        ));
         let (jobs, auth) = test_services();
         let state = AppState {
             datasets: Arc::new(RwLock::new(HashMap::from([("cells3d".to_owned(), root)]))),
@@ -14964,6 +16001,7 @@ mod tests {
                 orientation: None,
                 request_id: 1,
                 view: RenderView::Volume,
+                render_intent: VolumeRenderIntent::Settled,
                 depth: false,
                 x: None,
                 y: None,
@@ -15003,6 +16041,7 @@ mod tests {
                 orientation: None,
                 request_id: 2,
                 view: RenderView::Orthogonal,
+                render_intent: VolumeRenderIntent::Settled,
                 depth: false,
                 // Deliberately outside the fixture extent: the shared renderer boundary must
                 // clamp all three linked panes before it reaches Palace.

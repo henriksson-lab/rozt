@@ -2501,19 +2501,64 @@ mod tests {
     #[test]
     #[ignore = "requires a local WGPU adapter"]
     fn rotated_anisotropic_scene_samples_native_voxels() {
-        let pose=newvolim_scene::RigidPlacement::new([0.5;4],[100.,-20.,30.]).unwrap();
-        let transform=LayerTransform::new([2.,3.,4.],[5.,6.,7.]).unwrap().with_placement(pose).unwrap();
-        let transfer=PortableChannelTransfer{color_srgb:[255,0,0],window_start:0.,window_end:1.,opacity:1.,inverted:false};
-        let scene=NativePortableSceneInput::new(NativePortableFrameInput::new(vec![NativeLayerDescriptor{layer_id:LayerId(0),page_offset:0,page_count:1,transform}],PortablePageSubmission::from_uploads([PortablePageUpload{page:0,words:vec![1,0]}]).unwrap()).unwrap(),vec![newvolim_render::PortableSceneLayerInput{layer_id:LayerId(0),transform,voxel_origin_xyz:[0;3],dimensions_xyz:[2,1,1],scalar_type:PortableScalarType::Uint16,channels:vec![newvolim_render::PortableVolumeChannel{page_offset:0,page_count:1,transfer}]}]).unwrap();
-        let rays=(0..2).map(|x| {
-            let origin=transform.voxel_to_world([x as f64,0.,-2.]);let direction=pose.rotate([0.,0.,1.]);
-            newvolim_render::PortableWorldRay::new(origin,direction).unwrap()
-        }).collect();
-        let camera=newvolim_render::NativePortableSceneCameraDrawInput::new(newvolim_render::NativePortableSceneDrawInput::new(scene,[2,1],Vec::new()).unwrap(),rays).unwrap();
-        let rendered=render_portable_scene_camera_draw(&camera,0).unwrap();
-        assert!(rendered.rgba[0][0]>0 && rendered.rgba[0][3]>0);
-        assert_eq!(rendered.rgba[1],[0;4]);
-        assert!(rendered.ray_distances[0].is_finite());assert!(rendered.ray_distances[1].is_infinite());
+        let pose = newvolim_scene::RigidPlacement::new([0.5; 4], [100., -20., 30.]).unwrap();
+        let transform = LayerTransform::new([2., 3., 4.], [5., 6., 7.])
+            .unwrap()
+            .with_placement(pose)
+            .unwrap();
+        let transfer = PortableChannelTransfer {
+            color_srgb: [255, 0, 0],
+            window_start: 0.,
+            window_end: 1.,
+            opacity: 1.,
+            inverted: false,
+        };
+        let scene = NativePortableSceneInput::new(
+            NativePortableFrameInput::new(
+                vec![NativeLayerDescriptor {
+                    layer_id: LayerId(0),
+                    page_offset: 0,
+                    page_count: 1,
+                    transform,
+                }],
+                PortablePageSubmission::from_uploads([PortablePageUpload {
+                    page: 0,
+                    words: vec![1, 0],
+                }])
+                .unwrap(),
+            )
+            .unwrap(),
+            vec![newvolim_render::PortableSceneLayerInput {
+                layer_id: LayerId(0),
+                transform,
+                voxel_origin_xyz: [0; 3],
+                dimensions_xyz: [2, 1, 1],
+                scalar_type: PortableScalarType::Uint16,
+                channels: vec![newvolim_render::PortableVolumeChannel {
+                    page_offset: 0,
+                    page_count: 1,
+                    transfer,
+                }],
+            }],
+        )
+        .unwrap();
+        let rays = (0..2)
+            .map(|x| {
+                let origin = transform.voxel_to_world([x as f64, 0., -2.]);
+                let direction = pose.rotate([0., 0., 1.]);
+                newvolim_render::PortableWorldRay::new(origin, direction).unwrap()
+            })
+            .collect();
+        let camera = newvolim_render::NativePortableSceneCameraDrawInput::new(
+            newvolim_render::NativePortableSceneDrawInput::new(scene, [2, 1], Vec::new()).unwrap(),
+            rays,
+        )
+        .unwrap();
+        let rendered = render_portable_scene_camera_draw(&camera, 0).unwrap();
+        assert!(rendered.rgba[0][0] > 0 && rendered.rgba[0][3] > 0);
+        assert_eq!(rendered.rgba[1], [0; 4]);
+        assert!(rendered.ray_distances[0].is_finite());
+        assert!(rendered.ray_distances[1].is_infinite());
     }
 
     #[test]

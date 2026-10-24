@@ -51,9 +51,13 @@ impl ProofTool {
     fn title(self) -> &'static str {
         match self {
             Self::Select => "Select a segment (V)",
-            Self::Paint => "Pick an object and paint its identity; start on background to erase (B)",
+            Self::Paint => {
+                "Pick an object and paint its identity; start on background to erase (B)"
+            }
             Self::Merge => "Merge: click segment A, then segment B (M)",
-            Self::Split => "Split: click seeds of part A and part B inside one segment, then Apply or Enter; Esc cancels (S)",
+            Self::Split => {
+                "Split: click seeds of part A and part B inside one segment, then Apply or Enter; Esc cancels (S)"
+            }
             Self::Detach => "Detach: click a fragment to move it into a new segment (D)",
         }
     }

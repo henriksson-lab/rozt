@@ -110,8 +110,13 @@ pub(super) fn PlacementControls(layer: LayerChannelSummary) -> impl IntoView {
     let layer_id = layer.layer_id;
     let pose = effective_placement(&layer);
     let offset = RwSignal::new(pose.translation_xyz.map(|x| x.to_string()));
-    let preference_key=StoredValue::new(session.placement_key(&layer.instance_id));
-    let preferences=session.placement_preferences.get_value().get(&preference_key.get_value()).cloned().unwrap_or(("5".into(),false));
+    let preference_key = StoredValue::new(session.placement_key(&layer.instance_id));
+    let preferences = session
+        .placement_preferences
+        .get_value()
+        .get(&preference_key.get_value())
+        .cloned()
+        .unwrap_or(("5".into(), false));
     let degrees = RwSignal::new(preferences.0);
     let pivot_landmark = RwSignal::new(preferences.1);
     let unit = session.spatial_units.get_untracked()[0]

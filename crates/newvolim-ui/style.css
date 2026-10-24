@@ -159,6 +159,7 @@ button { cursor: pointer; }
 .pane { position: relative; background: var(--bg-deep); overflow: hidden; }
 .pane .pane-image { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill; display: block; image-rendering: auto; user-select: none; -webkit-user-drag: none; }
 .pane .pane-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.pane .pane-canvas[hidden] { display: none; }
 .pane .pane-label { position: absolute; left: 8px; bottom: 6px; font-size: 11px; color: var(--muted-light); letter-spacing: 1px; pointer-events: none; text-shadow: 0 0 3px #000; }
 .pane .crosshair-v { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--crosshair); pointer-events: none; }
 .pane .crosshair-h { position: absolute; left: 0; right: 0; height: 1px; background: var(--crosshair); pointer-events: none; }

@@ -2014,14 +2014,42 @@ pub fn composite_scene_overlays(
     Ok(frame)
 }
 
+/// Whether a finished volume frame needs a physical depth attachment for visible overlays.
+/// This is evaluated before native Palace readback so an image-only scene does not copy an f32
+/// surface to the CPU only to discover that no consumer exists.
+pub fn scene_overlays_need_depth(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    markers: &newvolim_residency::points::MarkerSet,
+) -> Result<bool, String> {
+    if !(markers.points.is_empty() && markers.segments.is_empty() && markers.masks.is_empty()) {
+        return Ok(true);
+    }
+    let root = session
+        .dataset_root()
+        .ok_or_else(|| "open a local OME-Zarr dataset before projecting annotations".to_owned())?;
+    Ok(!palace_annotation_primitives(
+        session,
+        &root,
+        FrameSize::new(request.width, request.height).map_err(|error| error.to_string())?,
+        CameraControls {
+            focus_xyz: request.focus_xyz,
+            orientation: request.orientation,
+            orbit_delta: [request.orbit_x, request.orbit_y],
+            zoom: request.zoom,
+        },
+    )?
+    .is_empty())
+}
+
 /// Acquire a local adapter and composite, returning `None` for every host-capability or recording
 /// failure so the caller can fall back to the core oracle.
 pub fn palace_annotation_composite_on_adapter(
     session: &LocalSession,
     input: &palace_core::gpu::PortableAnnotationCompositeInput,
 ) -> Option<palace_core::gpu::PortableFrameAttachments> {
-    let (device, queue) = session.portable_device()?;
-    palace_wgpu::WgpuOperatorRecorder::new(device, queue)
+    session
+        .portable_recorder()?
         .record_annotation_composite(input)
         .ok()
 }
@@ -2224,6 +2252,7 @@ pub struct PreparedDemandScene {
     step: f32,
     opacity_reference: f32,
     surface_events: Vec<Option<palace_core::gpu::PortableSurfaceEvent>>,
+    cache_seeded: bool,
 }
 
 fn fixed_reference_geometry(
@@ -2389,25 +2418,30 @@ fn prepare_demand_scene_inner(
     let mut transfers = Vec::new();
     let mut owners = Vec::new();
     let mut ordinal = 0_u32;
+    let mut cache_seeded = false;
     for (layer_index, layer) in layers.iter().enumerate() {
         for channel in &layer.channels {
             let tag = palace_core::gpu::PortableResidencyTag::compose(ordinal, layer.level)
                 .ok_or_else(|| "source level is outside the portable residency key".to_owned())?;
             let owner_base = 1 + u64::from(ordinal) * DEMAND_SCENE_OWNERS_PER_CHANNEL;
-            loops.push((
-                layer_index,
-                channel.source_index,
+            let mut residency = palace_core::gpu::PortableResidencyLoop::new(
                 tag,
-                palace_core::gpu::PortableResidencyLoop::new(
-                    tag,
-                    layer.grid,
-                    owner_base,
-                    4_096,
-                    16,
-                    DEMAND_SCENE_MAX_ITERATIONS,
-                )
-                .ok_or_else(|| "demand-driven residency loop could not be started".to_owned())?,
-            ));
+                layer.grid,
+                owner_base,
+                4_096,
+                16,
+                DEMAND_SCENE_MAX_ITERATIONS,
+            )
+            .ok_or_else(|| "demand-driven residency loop could not be started".to_owned())?;
+            if let Some(plan) = session
+                .most_recent_packed_plan(layer.layer_id, layer.level, channel.source_index)
+                .map_err(|error| error.to_string())?
+            {
+                if residency.seed_plan(&plan).is_some() {
+                    cache_seeded = true;
+                }
+            }
+            loops.push((layer_index, channel.source_index, tag, residency));
             transfers.push(palace_transfer_from_channel_state(&channel.state)?);
             owners.push(owner_base);
             ordinal += 1;
@@ -2424,6 +2458,7 @@ fn prepare_demand_scene_inner(
         step,
         opacity_reference,
         surface_events,
+        cache_seeded,
     })
 }
 
@@ -2462,6 +2497,45 @@ pub fn assemble_demand_scene(
                 *source_index,
                 scene.owners[loop_index],
             )?;
+            // The page plan already gives exact chunk spans. Record decoded per-chunk bounds in
+            // the same hash slots as residency so isosurfaces can conservatively reject chunks
+            // that cannot cross their threshold. This is derived from the words actually bound
+            // for this frame, so cache reuse cannot leave stale acceleration metadata behind.
+            let ranges = session
+                .packed_plan_scalar_ranges(
+                    layer.layer_id,
+                    layer.level,
+                    *source_index,
+                    residency.plan(),
+                    &pages,
+                    layer.scalar_type,
+                )
+                .map_err(|error| error.to_string())?;
+            let chunk_range_skipping = selected.state.volume_mode
+                == newvolim_scene::ChannelVolumeMode::Isosurface
+                // On small working sets the additional range lookup costs more than the saved
+                // scalar fetches even when most chunks are empty. DDA skipping is admitted only
+                // for a genuinely large sparse set, where crossing chunk interiors dominates.
+                && ranges.len() >= 64
+                && ranges
+                    .iter()
+                    .flatten()
+                    .filter(|range| {
+                        range[1] < selected.state.isosurface_value
+                            || range[0] >= selected.state.isosurface_value
+                    })
+                    .count()
+                    * 20
+                    >= ranges.len() * 19;
+            for (chunk, range) in residency.plan().chunks().iter().zip(ranges) {
+                if let Some([minimum, maximum]) = range {
+                    let key = palace_core::gpu::PortableFeedbackKey::new(chunk.chunk_index, *tag)
+                        .ok_or("planned chunk has an invalid residency key")?;
+                    table
+                        .set_scalar_range(key, minimum, maximum)
+                        .ok_or("planned chunk range has no residency entry")?;
+                }
+            }
             bound_pages += pages.len();
             if bound_pages > palace_core::gpu::PortableDvrPageFrameInput::MAX_PAGES {
                 return Err(format!(
@@ -2495,6 +2569,7 @@ pub fn assemble_demand_scene(
                 )
                 .with_scalar_encoding(palace_scalar_encoding(layer.scalar_type))
                 .with_render_mode(mode, selected.state.isosurface_value)
+                .with_chunk_range_skipping(chunk_range_skipping)
                 .with_scene_to_source(scene_to_source_rows(layer.transform)?)
                 .ok_or("demand scene channel has invalid rigid placement")?,
             );
@@ -2575,9 +2650,11 @@ fn demand_scene_feedback_at_levels(
             "{DEMAND_EXCEEDS_PAGE_BOUND}: sampled rays alone exceed four pages"
         ));
     }
-    for _ in 0..=DEMAND_SCENE_MAX_ITERATIONS {
+    let mut pass = 0_usize;
+    while pass <= DEMAND_SCENE_MAX_ITERATIONS {
+        pass += 1;
         let (input, table) = assemble_demand_scene(session, &scene)?;
-        let (frame, _, requests) = palace_demand_scene_on_adapter(session, &input, &table)
+        let requests = palace_demand_scene_feedback_on_adapter(session, &input, &table)
             .ok_or("demand-driven scene render needs an eligible WGPU adapter")?;
 
         // Route each recorded key back to the (layer, channel) whose ordinal it carries.
@@ -2594,6 +2671,7 @@ fn demand_scene_feedback_at_levels(
         }
         // The frame is finished only when *every* channel of every layer reported no misses.
         let mut complete = true;
+        let mut retry_without_seed = false;
         for ((_, _, _, residency), keys) in scene.loops.iter_mut().zip(per_loop) {
             match residency
                 .absorb(keys)
@@ -2606,14 +2684,37 @@ fn demand_scene_feedback_at_levels(
                 palace_core::gpu::PortableResidencyStep::ExceedsPortableBound {
                     required_pages,
                 } => {
+                    if scene.cache_seeded {
+                        retry_without_seed = true;
+                        break;
+                    }
                     return Err(format!(
                         "{DEMAND_EXCEEDS_PAGE_BOUND}: {required_pages} pages needed"
-                    ))
+                    ));
                 }
                 other => return Err(format!("demand-driven scene stopped: {other:?}")),
             }
         }
+        if retry_without_seed {
+            // Cached residency is only a latency hint. If its union with the new camera's demand
+            // does not fit, rediscover from an empty plan; cache history must never force a
+            // coarser level or change frame correctness.
+            for (_, _, _, residency) in &mut scene.loops {
+                residency.reset();
+            }
+            scene.cache_seeded = false;
+            pass = 0;
+            continue;
+        }
         if complete {
+            // Feedback passes intentionally never map their frame-sized output. Once residency
+            // is complete, execute exactly one presentation pass and read its colour/depth.
+            let (frame, _, final_requests) =
+                palace_demand_scene_on_adapter(session, &input, &table)
+                    .ok_or("demand-driven scene presentation needs an eligible WGPU adapter")?;
+            if final_requests.iter().any(|word| *word != u32::MAX) {
+                return Err("complete residency changed before presentation".into());
+            }
             return Ok((frame, scene.rays));
         }
     }
@@ -2644,7 +2745,7 @@ fn sparse_feedback_exceeds_page_bound(
         input.opacity_reference(),
     )
     .ok_or("sparse feedback scene is not admitted")?;
-    let (_, _, requests) = palace_demand_scene_on_adapter(session, &sampled, &table)
+    let requests = palace_demand_scene_feedback_on_adapter(session, &sampled, &table)
         .ok_or("sparse feedback needs an eligible WGPU adapter")?;
     let keys: Vec<_> = requests
         .into_iter()
@@ -4174,8 +4275,19 @@ fn demand_scene_plan_inner(
         layers.push(newvolim_residency::PlanLayer {
             layer_id: layer.layer_id.0,
             scalar_encoding: palace_scalar_encoding(layer.scalar_type) as u32,
-            source_key: { let source = session.layer_channels().into_iter().find(|s| s.layer_id == layer.layer_id.0).ok_or("scene source is absent")?;
-                serde_json::to_string(&(source.dataset_id, source.source_revision, session.timepoint())).map_err(|e| e.to_string())? },
+            source_key: {
+                let source = session
+                    .layer_channels()
+                    .into_iter()
+                    .find(|s| s.layer_id == layer.layer_id.0)
+                    .ok_or("scene source is absent")?;
+                serde_json::to_string(&(
+                    source.dataset_id,
+                    source.source_revision,
+                    session.timepoint(),
+                ))
+                .map_err(|e| e.to_string())?
+            },
             level: layer.level,
             dimensions_xyz: layer.dimensions,
             chunk_shape_xyz: layer.grid.chunk_shape_xyz(),
@@ -4509,9 +4621,20 @@ pub fn palace_demand_scene_on_adapter(
     Vec<u32>,
     Vec<u32>,
 )> {
-    let (device, queue) = session.portable_device()?;
-    palace_wgpu::WgpuOperatorRecorder::new(device, queue)
+    session
+        .portable_recorder()?
         .record_dvr_scene_frame_with_residency(scene, Some(page_table), 4_096, 16)
+        .ok()
+}
+
+pub fn palace_demand_scene_feedback_on_adapter(
+    session: &LocalSession,
+    scene: &palace_core::gpu::PortableDvrSceneFrameInput,
+    page_table: &palace_core::gpu::PortablePageTable,
+) -> Option<Vec<u32>> {
+    session
+        .portable_recorder()?
+        .record_dvr_scene_feedback_with_residency(scene, Some(page_table), 4_096, 16)
         .ok()
 }
 
@@ -4731,8 +4854,8 @@ pub fn palace_portable_scene_camera_draw_on_adapter(
     session: &LocalSession,
     scene: &palace_core::gpu::PortableDvrSceneFrameInput,
 ) -> Option<palace_core::gpu::PortableFrameAttachments> {
-    let (device, queue) = session.portable_device()?;
-    palace_wgpu::WgpuOperatorRecorder::new(device, queue)
+    session
+        .portable_recorder()?
         .record_dvr_scene_frame(scene)
         .ok()
 }
@@ -8388,6 +8511,10 @@ mod tests {
                 session.portable_device().unwrap()
             ));
         }
+        let recorder = session.portable_recorder().unwrap();
+        for _ in 0..8 {
+            assert!(std::ptr::eq(recorder, session.portable_recorder().unwrap(),));
+        }
         assert_eq!(
             PORTABLE_DEVICE_ACQUISITIONS.load(Ordering::Relaxed) - before,
             1
@@ -8421,6 +8548,7 @@ mod tests {
             first.unwrap(),
             shared.portable_device().unwrap()
         ));
+        assert!(std::ptr::eq(recorder, shared.portable_recorder().unwrap(),));
         assert_eq!(
             PORTABLE_DEVICE_ACQUISITIONS.load(Ordering::Relaxed) - before,
             1
@@ -8433,6 +8561,25 @@ mod tests {
         assert_eq!(
             PORTABLE_DEVICE_ACQUISITIONS.load(Ordering::Relaxed) - before,
             2
+        );
+
+        // A server-owned context deliberately crosses otherwise independent dataset sessions.
+        // It is still dropped normally with the application, unlike the unsafe leaked static
+        // which motivated session ownership originally.
+        let context = crate::session::PortableRendererContext::default();
+        let first_dataset =
+            LocalSession::with_dataset_pixels_and_renderer(Default::default(), context.clone());
+        let second_dataset =
+            LocalSession::with_dataset_pixels_and_renderer(Default::default(), context);
+        let process_recorder = first_dataset.portable_recorder().unwrap();
+        assert!(std::ptr::eq(
+            process_recorder,
+            second_dataset.portable_recorder().unwrap(),
+        ));
+        assert_eq!(
+            PORTABLE_DEVICE_ACQUISITIONS.load(Ordering::Relaxed) - before,
+            3,
+            "two independent datasets in one server context acquire only once"
         );
     }
 

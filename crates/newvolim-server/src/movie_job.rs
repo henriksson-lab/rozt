@@ -117,7 +117,7 @@ pub fn run(context: MovieJobContext<'_>, payload: MovieRenderJobPayload) -> Resu
             None
         }
         MovieOutputFormat::TiffSequence | MovieOutputFormat::RoztFrames => {
-            return Err("this movie output format is not implemented yet".into())
+            return Err("this movie output format is not implemented yet".into());
         }
     };
     let render_result = (|| {
@@ -136,7 +136,10 @@ pub fn run(context: MovieJobContext<'_>, payload: MovieRenderJobPayload) -> Resu
                     scene
                         .layers
                         .iter()
-                        .find(|state| state.stable_key == format!("annotation:{}", layer.id) || state.stable_key==format!("annotation:primary:{}",layer.id))
+                        .find(|state| {
+                            state.stable_key == format!("annotation:{}", layer.id)
+                                || state.stable_key == format!("annotation:primary:{}", layer.id)
+                        })
                         .map_or(layer.visible, |state| state.visible)
                 })
                 .flat_map(|layer| layer.annotations.iter().cloned())
@@ -403,7 +406,10 @@ pub(crate) fn apply_scene(
         .collect::<Vec<_>>();
     for (layer_index, layer) in layers.iter().enumerate() {
         let instance_key = format!("image:{}", layer.instance_id);
-        let captured_layer = captured_layers.iter().copied().find(|l| l.stable_key == instance_key)
+        let captured_layer = captured_layers
+            .iter()
+            .copied()
+            .find(|l| l.stable_key == instance_key)
             .or_else(|| captured_layers.get(layer_index).copied());
         session
             .set_layer_visible(
@@ -415,7 +421,8 @@ pub(crate) fn apply_scene(
         for channel in &layer.channels {
             let captured = scene.channels.iter().find(|value| {
                 source.is_none_or(|source| source == value.dataset_id)
-                    && (value.layer_key == instance_key || !scene.channels.iter().any(|c| c.layer_key == instance_key))
+                    && (value.layer_key == instance_key
+                        || !scene.channels.iter().any(|c| c.layer_key == instance_key))
                     && match (&value.channel_name, &channel.label) {
                         (Some(left), Some(right)) => left == right,
                         _ => value.source_index_fallback == channel.source_index,

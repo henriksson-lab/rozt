@@ -188,9 +188,14 @@ mod tests {
         .unwrap();
         #[derive(Debug, Deserialize)]
         #[serde(untagged)]
-        enum Message { Pose(RigidPlacement), Other { message: String } }
+        enum Message {
+            Pose(RigidPlacement),
+            Other { message: String },
+        }
         let json = serde_json::to_string(&pose).unwrap();
-        let Message::Pose(buffered) = serde_json::from_str::<Message>(&json).unwrap() else { panic!("pose was not recognized") };
+        let Message::Pose(buffered) = serde_json::from_str::<Message>(&json).unwrap() else {
+            panic!("pose was not recognized")
+        };
         assert_eq!(pose, buffered);
         assert_eq!(pose, serde_json::from_str(&json).unwrap());
         assert_eq!(

@@ -62,7 +62,7 @@ pub struct LocalSession {
     landmark_annotation_ids: HashSet<AnnotationId>,
     source_annotation_ids: HashMap<AnnotationId, u64>,
     instance_annotation_owners: HashMap<AnnotationId, newvolim_protocol::ImageAnnotationOwner>,
-    portable_device: Arc<OnceLock<Option<(wgpu::Device, wgpu::Queue)>>>,
+    portable_renderer: PortableRendererContext,
     depth_scale: DepthScale,
     /// Native decoded source chunks shared process-wide with Blockflow consumers. Portable words
     /// are derived only at the renderer boundary; source precision and channel identity remain
@@ -73,17 +73,31 @@ pub struct LocalSession {
     packed_pages: Arc<Mutex<SessionPageCache>>,
 }
 
+/// Process-owned portable GPU state shared by every dataset and tab session of one server.
+///
+/// This is an ordinary owned value, not a leaked static: application teardown drops WGPU before
+/// the driver exits, while cloned contexts let adapter acquisition, compiled pipelines and GPU
+/// page uploads survive dataset/session boundaries. A standalone `LocalSession::default()` keeps
+/// an independent context so command-line tools and tests retain deterministic lifetime.
+#[derive(Clone, Debug, Default)]
+pub struct PortableRendererContext {
+    device: Arc<OnceLock<Option<(wgpu::Device, wgpu::Queue)>>>,
+    recorder: Arc<OnceLock<Option<palace_wgpu::WgpuRuntimeRecorder>>>,
+}
+
 #[derive(Debug)]
 struct SessionPageCache {
-    entries: HashMap<
+    /// Several camera working sets may exist for the same source channel. Keeping the plan in
+    /// the entry identity lets an orbit return to a recently visible set without repacking and
+    /// re-uploading it; the previous map keyed only by source silently replaced that set on every
+    /// camera change.
+    entries: std::collections::VecDeque<(
         (PathBuf, u64, u32, u32, u32),
-        (
-            palace_core::gpu::PortableChunkPlan,
-            Vec<palace_core::gpu::PortableTensorPage>,
-            blockflow::budget::Lease,
-        ),
-    >,
-    order: std::collections::VecDeque<(PathBuf, u64, u32, u32, u32)>,
+        palace_core::gpu::PortableChunkPlan,
+        Vec<palace_core::gpu::PortableTensorPage>,
+        blockflow::budget::Lease,
+    )>,
+    scalar_ranges: HashMap<((PathBuf, u64, u32, u32, u32), u32), [f32; 2]>,
     total_words: usize,
     hits: u64,
     misses: u64,
@@ -97,18 +111,31 @@ impl SessionPageCache {
         key: &(PathBuf, u64, u32, u32, u32),
         plan: &palace_core::gpu::PortableChunkPlan,
     ) -> Option<Vec<palace_core::gpu::PortableTensorPage>> {
-        let pages = self
+        let index = self
             .entries
-            .get(key)
-            .and_then(|(cached_plan, pages, _)| (cached_plan == plan).then(|| pages.clone()));
-        if pages.is_some() {
+            .iter()
+            .position(|(cached_key, cached_plan, _, _)| cached_key == key && cached_plan == plan);
+        if let Some(index) = index {
             self.hits += 1;
-            self.order.retain(|held| held != key);
-            self.order.push_back(key.clone());
+            let entry = self.entries.remove(index).expect("found packed page plan");
+            let pages = entry.2.clone();
+            self.entries.push_back(entry);
+            Some(pages)
         } else {
             self.misses += 1;
+            None
         }
-        pages
+    }
+
+    fn most_recent_plan(
+        &self,
+        key: &(PathBuf, u64, u32, u32, u32),
+    ) -> Option<palace_core::gpu::PortableChunkPlan> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|(cached_key, _, _, _)| cached_key == key)
+            .map(|(_, plan, _, _)| plan.clone())
     }
 
     fn insert(
@@ -118,34 +145,86 @@ impl SessionPageCache {
         pages: &[palace_core::gpu::PortableTensorPage],
         lease: blockflow::budget::Lease,
     ) {
-        if let Some((_, old, _)) = self.entries.remove(&key) {
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|(cached_key, cached_plan, _, _)| cached_key == &key && cached_plan == plan)
+        {
+            let (_, _, old, _) = self.entries.remove(index).expect("found packed page plan");
             self.total_words -= old.iter().map(|page| page.words().len()).sum::<usize>();
-            self.order.retain(|held| *held != key);
         }
         self.total_words += pages.iter().map(|page| page.words().len()).sum::<usize>();
         self.entries
-            .insert(key.clone(), (plan.clone(), pages.to_vec(), lease));
-        self.order.push_back(key);
-        while self.total_words > Self::BUDGET_WORDS && self.order.len() > 1 {
-            let Some(oldest) = self.order.pop_front() else {
+            .push_back((key, plan.clone(), pages.to_vec(), lease));
+        while self.total_words > Self::BUDGET_WORDS && self.entries.len() > 1 {
+            let Some((_, _, oldest, _)) = self.entries.pop_front() else {
                 break;
             };
-            if let Some((_, old, _)) = self.entries.remove(&oldest) {
-                self.total_words -= old.iter().map(|page| page.words().len()).sum::<usize>();
-            }
+            self.total_words -= oldest.iter().map(|page| page.words().len()).sum::<usize>();
         }
     }
 
     fn stats(&self) -> (u64, u64, usize, usize) {
         (self.hits, self.misses, self.entries.len(), self.total_words)
     }
+
+    fn scalar_ranges_for_plan(
+        &mut self,
+        key: &(PathBuf, u64, u32, u32, u32),
+        plan: &palace_core::gpu::PortableChunkPlan,
+        pages: &[palace_core::gpu::PortableTensorPage],
+        scalar_type: PortableScalarType,
+    ) -> Result<Vec<Option<[f32; 2]>>, SessionError> {
+        plan.chunks()
+            .iter()
+            .map(|chunk| {
+                let range_key = (key.clone(), chunk.chunk_index);
+                if let Some(range) = self.scalar_ranges.get(&range_key) {
+                    return Ok(Some(*range));
+                }
+                let page = pages.get(chunk.page as usize).ok_or_else(|| {
+                    SessionError::LayerSource("planned chunk names a missing scalar page".into())
+                })?;
+                let length = chunk
+                    .logical_xyz
+                    .iter()
+                    .try_fold(1_usize, |total, extent| total.checked_mul(*extent as usize))
+                    .ok_or_else(|| {
+                        SessionError::LayerSource("planned chunk scalar count overflows".into())
+                    })?;
+                let first = chunk.first_word as usize;
+                let words = page.words().get(first..first + length).ok_or_else(|| {
+                    SessionError::LayerSource("planned chunk exceeds its scalar page".into())
+                })?;
+                let mut minimum = f32::INFINITY;
+                let mut maximum = f32::NEG_INFINITY;
+                for word in words {
+                    let value = match scalar_type {
+                        PortableScalarType::Float32 => f32::from_bits(*word),
+                        PortableScalarType::Uint8
+                        | PortableScalarType::Uint16
+                        | PortableScalarType::Uint32 => *word as f32,
+                    };
+                    if value.is_finite() {
+                        minimum = minimum.min(value);
+                        maximum = maximum.max(value);
+                    }
+                }
+                let range = minimum.is_finite().then_some([minimum, maximum]);
+                if let Some(range) = range {
+                    self.scalar_ranges.insert(range_key, range);
+                }
+                Ok(range)
+            })
+            .collect()
+    }
 }
 
 impl Default for SessionPageCache {
     fn default() -> Self {
         Self {
-            entries: HashMap::new(),
-            order: Default::default(),
+            entries: Default::default(),
+            scalar_ranges: Default::default(),
             total_words: 0,
             hits: 0,
             misses: 0,
@@ -257,29 +336,47 @@ impl Default for DepthScale {
     }
 }
 
-
-fn scene_unit_conversion(reference: &DatasetMetadata, source: &DatasetMetadata) -> Result<[f64; 3], SessionError> {
+fn scene_unit_conversion(
+    reference: &DatasetMetadata,
+    source: &DatasetMetadata,
+) -> Result<[f64; 3], SessionError> {
     fn unit<'a>(metadata: &'a DatasetMetadata, name: &str) -> Option<&'a str> {
-        metadata.multiscales.first()?.axes.iter().find(|a| a.name.eq_ignore_ascii_case(name))?.unit.as_deref()
+        metadata
+            .multiscales
+            .first()?
+            .axes
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(name))?
+            .unit
+            .as_deref()
     }
     fn metres(unit: &str) -> Option<f64> {
         match unit.to_ascii_lowercase().as_str() {
             "m" | "meter" | "metre" => Some(1.),
             "mm" | "millimeter" | "millimetre" => Some(1e-3),
             "um" | "µm" | "micrometer" | "micrometre" => Some(1e-6),
-            "nm" | "nanometer" | "nanometre" => Some(1e-9), _ => None,
+            "nm" | "nanometer" | "nanometre" => Some(1e-9),
+            _ => None,
         }
     }
     let mut factors = [1.; 3];
     for (d, axis) in ["x", "y", "z"].iter().enumerate() {
         match (unit(reference, axis), unit(source, axis)) {
-            (None, None) => {},
-            (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => {},
+            (None, None) => {}
+            (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => {}
             (Some(a), Some(b)) => {
-                factors[d] = metres(b).zip(metres(a)).map(|(b,a)| b/a)
-                    .ok_or_else(|| SessionError::LayerSource(format!("incompatible {axis} units: {a}/{b}")))?;
-            },
-            _ => return Err(SessionError::LayerSource(format!("reference and source must both declare {axis} units"))),
+                factors[d] = metres(b)
+                    .zip(metres(a))
+                    .map(|(b, a)| b / a)
+                    .ok_or_else(|| {
+                        SessionError::LayerSource(format!("incompatible {axis} units: {a}/{b}"))
+                    })?;
+            }
+            _ => {
+                return Err(SessionError::LayerSource(format!(
+                    "reference and source must both declare {axis} units"
+                )))
+            }
         }
     }
     Ok(factors)
@@ -311,30 +408,51 @@ impl LocalSession {
         }
     }
 
+    pub fn with_dataset_pixels_and_renderer(
+        pixels: DatasetPixels,
+        portable_renderer: PortableRendererContext,
+    ) -> Self {
+        Self {
+            pixels,
+            portable_renderer,
+            ..Self::default()
+        }
+    }
+
     pub fn dataset_pixels(&self) -> DatasetPixels {
         self.pixels.clone()
     }
 
-    /// One WGPU device shared by every portable route of this session.
+    /// One WGPU device shared by every portable route of this server context.
     ///
     /// Acquisition is expensive, and the demand loop re-renders until it converges, so acquiring
     /// per call multiplied that cost by the number of passes — and an annotated frame paid it
     /// again for the composite.
     ///
-    /// The device is deliberately owned by the **session**, not by a process-wide static. A static
-    /// is never dropped, which leaves the graphics driver's own background threads alive at
+    /// The device is deliberately owned by a dropped application context, not by a process-wide
+    /// static. A static is never dropped, which leaves the graphics driver's background threads alive at
     /// `exit()`; on this host that faults in the driver's `[vkps] Update` thread on roughly a
     /// third of runs. A twenty-line probe confirmed the cause directly: dropping a device before
-    /// exit crashed 0/20 times, leaking one crashed 8/20. Session ownership keeps the sharing that
-    /// matters — every pass of one frame — while guaranteeing the device is destroyed before the
-    /// process tears down.
+    /// exit crashed 0/20 times, leaking one crashed 8/20. Application-context ownership shares
+    /// the device across tabs and datasets while guaranteeing it is destroyed before the process
+    /// tears down.
     ///
     /// A failed acquisition is cached as a failure rather than retried. An eligible adapter does
     /// not normally appear part-way through a session, and retrying per frame would pay the full
     /// acquisition cost on every frame of exactly the host that most needs its CPU fallback to be
     /// cheap.
     pub fn portable_device(&self) -> Option<&(wgpu::Device, wgpu::Queue)> {
-        self.portable_device
+        self.portable_renderer.device()
+    }
+
+    pub fn portable_recorder(&self) -> Option<&palace_wgpu::WgpuRuntimeRecorder> {
+        self.portable_renderer.recorder()
+    }
+}
+
+impl PortableRendererContext {
+    pub fn device(&self) -> Option<&(wgpu::Device, wgpu::Queue)> {
+        self.device
             .get_or_init(|| {
                 PORTABLE_DEVICE_ACQUISITIONS.fetch_add(1, Ordering::Relaxed);
                 let instance =
@@ -351,6 +469,33 @@ impl LocalSession {
                 .ok()
             })
             .as_ref()
+    }
+
+    /// One portable Palace recorder shared by every route, dataset and tab in this context.
+    ///
+    /// The recorder owns cloned WGPU handles (the handles refer to the same underlying device)
+    /// and retains compiled pipelines. A failed device acquisition is already cached by
+    /// [`Self::device`], and the corresponding recorder failure is cached here too.
+    pub fn recorder(&self) -> Option<&palace_wgpu::WgpuRuntimeRecorder> {
+        self.recorder
+            .get_or_init(|| {
+                let (device, queue) = self.device()?;
+                Some(palace_wgpu::WgpuRuntimeRecorder::new(
+                    device.clone(),
+                    queue.clone(),
+                ))
+            })
+            .as_ref()
+    }
+
+    /// Acquire the optional adapter and compile fixed frame pipelines during server startup.
+    /// Returns false on hosts where the portable CPU fallback must remain active.
+    pub fn prewarm(&self) -> bool {
+        let Some(recorder) = self.recorder() else {
+            return false;
+        };
+        recorder.prepare_frame_pipelines();
+        true
     }
 }
 
@@ -403,6 +548,18 @@ pub struct ChannelSummary {
     pub window_end: f64,
     pub opacity: f32,
     pub inverted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PalaceNativeScalarChannel {
+    pub channel: ChannelState,
+    pub source_revision: String,
+    pub opacity_reference_scale: f32,
+    pub source_index: u32,
+    pub timepoint: u32,
+    pub channel_axis: Option<u32>,
+    pub time_axis: Option<u32>,
+    pub spatial_axes_xyz: [u32; 3],
 }
 
 /// A local, canonicalized OME-Zarr address for one image layer.  The layer plan selects display
@@ -779,10 +936,15 @@ impl LocalSession {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "OME-Zarr layer".to_owned());
         let (mut layer, source) = image_layer_for_dataset(layer_id, name, &root, &metadata, 0)?;
-        let reference = self.metadata.as_ref().ok_or_else(|| SessionError::LayerSource("missing reference metadata".into()))?;
+        let reference = self
+            .metadata
+            .as_ref()
+            .ok_or_else(|| SessionError::LayerSource("missing reference metadata".into()))?;
         let scene_unit_scale = scene_unit_conversion(reference, &metadata)?;
-        layer.transform.scale = std::array::from_fn(|d| layer.transform.scale[d] * scene_unit_scale[d]);
-        layer.transform.translation = std::array::from_fn(|d| layer.transform.translation[d] * scene_unit_scale[d]);
+        layer.transform.scale =
+            std::array::from_fn(|d| layer.transform.scale[d] * scene_unit_scale[d]);
+        layer.transform.translation =
+            std::array::from_fn(|d| layer.transform.translation[d] * scene_unit_scale[d]);
         let source_transform = layer.transform;
         let enabled_channels = self
             .scene
@@ -1297,6 +1459,89 @@ impl LocalSession {
             layer.kind == newvolim_scene::LayerKind::Image
                 && layer.visible
                 && layer.channels.iter().any(|channel| channel.enabled)
+        })
+    }
+
+    /// The narrow scene shape Palace's native scalar-volume raycaster can reproduce without
+    /// flattening ROZT scene semantics. The server uses this as a capability check, never as a
+    /// heuristic fallback: multi-image scenes, multiple enabled channels, placed images, label
+    /// volumes, and isosurfaces remain on the portable ordered-scene renderer. A single channel
+    /// or timepoint may be selected out of a TCZYX source without changing those semantics.
+    pub fn palace_native_scalar_channel(&self, root: &Path) -> Option<PalaceNativeScalarChannel> {
+        if self
+            .scene
+            .layers()
+            .iter()
+            .any(|layer| layer.visible && layer.kind == newvolim_scene::LayerKind::Labels)
+        {
+            return None;
+        }
+        let mut images = self.scene.layers().iter().filter(|layer| {
+            layer.kind == newvolim_scene::LayerKind::Image
+                && layer.visible
+                && layer.channels.iter().any(|channel| channel.enabled)
+        });
+        let layer = images.next()?;
+        if images.next().is_some()
+            || layer.transform.placement != newvolim_scene::RigidPlacement::IDENTITY
+        {
+            return None;
+        }
+        let dataset = self.layer_datasets.get(&layer.id)?;
+        if dataset.root != root {
+            return None;
+        }
+        let source = self.layer_sources.get(&layer.id)?;
+        if source.spatial_axes_xyz.contains(&VIRTUAL_SPATIAL_AXIS) {
+            return None;
+        }
+        let scalar_axes = [source.channel_axis, source.time_axis]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        if scalar_axes.len() + 3 != source.axes.len()
+            || scalar_axes.iter().any(|axis| {
+                source
+                    .spatial_axes_xyz
+                    .iter()
+                    .any(|spatial| spatial == axis)
+            })
+        {
+            return None;
+        }
+        let remaining = (0..source.axes.len() as u32)
+            .filter(|axis| !scalar_axes.contains(axis))
+            .collect::<Vec<_>>();
+        if remaining
+            != [
+                source.spatial_axes_xyz[2],
+                source.spatial_axes_xyz[1],
+                source.spatial_axes_xyz[0],
+            ]
+        {
+            return None;
+        }
+        let mut enabled = layer
+            .channels
+            .iter()
+            .enumerate()
+            .filter(|(_, channel)| channel.enabled);
+        let (source_index, channel) = enabled.next()?;
+        let channel = channel.clone();
+        if enabled.next().is_some()
+            || channel.volume_mode != newvolim_scene::ChannelVolumeMode::Volume
+        {
+            return None;
+        }
+        Some(PalaceNativeScalarChannel {
+            source_index: source_index.try_into().ok()?,
+            channel,
+            source_revision: dataset.source_revision.clone(),
+            opacity_reference_scale: self.depth_scale.get(),
+            timepoint: source.timepoint,
+            channel_axis: source.channel_axis,
+            time_axis: source.time_axis,
+            spatial_axes_xyz: source.spatial_axes_xyz,
         })
     }
 
@@ -2859,6 +3104,55 @@ impl LocalSession {
             .lock()
             .map_err(|_| SessionError::LayerSource("page cache lock was poisoned".into()))
             .map(|mut cache| cache.get(&key, plan))
+    }
+
+    pub fn most_recent_packed_plan(
+        &self,
+        layer_id: LayerId,
+        level: u32,
+        channel: u32,
+    ) -> Result<Option<palace_core::gpu::PortableChunkPlan>, SessionError> {
+        let timepoint = self
+            .layer_sources
+            .get(&layer_id)
+            .map_or(0, |source| source.timepoint);
+        let key = (
+            self.layer_dataset(layer_id)?.0.to_path_buf(),
+            layer_id.0,
+            level,
+            timepoint,
+            channel,
+        );
+        self.packed_pages
+            .lock()
+            .map_err(|_| SessionError::LayerSource("page cache lock was poisoned".into()))
+            .map(|cache| cache.most_recent_plan(&key))
+    }
+
+    pub fn packed_plan_scalar_ranges(
+        &self,
+        layer_id: LayerId,
+        level: u32,
+        channel: u32,
+        plan: &palace_core::gpu::PortableChunkPlan,
+        pages: &[palace_core::gpu::PortableTensorPage],
+        scalar_type: PortableScalarType,
+    ) -> Result<Vec<Option<[f32; 2]>>, SessionError> {
+        let timepoint = self
+            .layer_sources
+            .get(&layer_id)
+            .map_or(0, |source| source.timepoint);
+        let key = (
+            self.layer_dataset(layer_id)?.0.to_path_buf(),
+            layer_id.0,
+            level,
+            timepoint,
+            channel,
+        );
+        self.packed_pages
+            .lock()
+            .map_err(|_| SessionError::LayerSource("page cache lock was poisoned".into()))?
+            .scalar_ranges_for_plan(&key, plan, pages, scalar_type)
     }
 
     pub fn remember_packed_pages(
@@ -4621,19 +4915,123 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires a local WGPU adapter"]
+    fn portable_renderer_context_is_shared_across_independent_sessions() {
+        let before = PORTABLE_DEVICE_ACQUISITIONS.load(Ordering::Relaxed);
+        let context = PortableRendererContext::default();
+        let first = LocalSession::with_dataset_pixels_and_renderer(
+            DatasetPixels::default(),
+            context.clone(),
+        );
+        let second =
+            LocalSession::with_dataset_pixels_and_renderer(DatasetPixels::default(), context);
+        let recorder = first.portable_recorder().unwrap();
+        recorder.prepare_frame_pipelines();
+        assert!(std::ptr::eq(recorder, second.portable_recorder().unwrap()));
+        assert_eq!(
+            PORTABLE_DEVICE_ACQUISITIONS.load(Ordering::Relaxed) - before,
+            1
+        );
+    }
+
+    #[test]
+    fn palace_native_capability_admits_one_exact_scalar_selection_and_declines_richer_scenes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("two-channel.zarr");
+        write_placement_test_store(&root, 2, 1, [1., 2., 3.]);
+        let mut session = LocalSession::default();
+        session.open_local_omezarr(&root).unwrap();
+        session.prepare_default_portable_image_layer().unwrap();
+
+        assert!(
+            session.palace_native_scalar_channel(&root).is_none(),
+            "two enabled channels must stay on the ordered portable renderer"
+        );
+
+        let mut first = session.scene.layer(LayerId(0)).unwrap().channels[0].clone();
+        first.enabled = false;
+        session.set_channel_state(LayerId(0), 0, first).unwrap();
+        let selected = session.palace_native_scalar_channel(&root).unwrap();
+        assert_eq!(selected.source_index, 1);
+        assert_eq!(selected.channel_axis, Some(0));
+        assert_eq!(selected.time_axis, None);
+        assert_eq!(selected.spatial_axes_xyz, [3, 2, 1]);
+
+        let mut second = selected.channel.clone();
+        second.volume_mode = newvolim_scene::ChannelVolumeMode::Isosurface;
+        session.set_channel_state(LayerId(0), 1, second).unwrap();
+        assert!(session.palace_native_scalar_channel(&root).is_none());
+
+        let mut second = selected.channel;
+        second.volume_mode = newvolim_scene::ChannelVolumeMode::Volume;
+        session.set_channel_state(LayerId(0), 1, second).unwrap();
+        session
+            .set_image_layer_placement(
+                LayerId(0),
+                newvolim_scene::RigidPlacement::new([0., 0., 0., 1.], [1., 0., 0.]).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            session.palace_native_scalar_channel(&root).is_none(),
+            "a placed layer must not be flattened into the unplaced native volume"
+        );
+    }
+
+    #[test]
+    fn palace_native_capability_carries_time_and_channel_axis_selection() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("zarr.json"),
+            r#"{"zarr_format":3,"node_type":"group","attributes":{"multiscales":[{"axes":[{"name":"t","type":"time"},{"name":"c","type":"channel"},{"name":"z","type":"space"},{"name":"y","type":"space"},{"name":"x","type":"space"}],"datasets":[{"path":"0","coordinateTransformations":[{"type":"scale","scale":[1,1,2,1,1]}]}]}],"omero":{"channels":[{"active":false,"window":{"start":0,"end":100,"min":0,"max":65535}},{"active":true,"window":{"start":10,"end":200,"min":0,"max":65535}}]}}}"#,
+        )
+        .unwrap();
+        fs::create_dir(root.path().join("0")).unwrap();
+        fs::write(
+            root.path().join("0/zarr.json"),
+            r#"{"zarr_format":3,"node_type":"array","shape":[3,2,4,8,8],"data_type":"uint16","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1,1,4,8,8]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0,"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"attributes":{}}"#,
+        )
+        .unwrap();
+        let mut session = LocalSession::default();
+        session.open_local_omezarr(root.path()).unwrap();
+        session.prepare_default_portable_image_layer().unwrap();
+        session.set_timepoint(2).unwrap();
+        let selected = session.palace_native_scalar_channel(root.path()).unwrap();
+        assert_eq!(selected.timepoint, 2);
+        assert_eq!(selected.source_index, 1);
+        assert_eq!(selected.time_axis, Some(0));
+        assert_eq!(selected.channel_axis, Some(1));
+        assert_eq!(selected.spatial_axes_xyz, [4, 3, 2]);
+    }
+
+    #[test]
     fn compatible_units_are_normalized_without_rewriting_source_metadata() {
         let temp = tempfile::tempdir().unwrap();
-        let reference = temp.path().join("reference.zarr"); let moving = temp.path().join("moving.zarr");
-        write_placement_test_store(&reference, 1, 1, [1.,2.,3.]);
-        write_placement_test_store(&moving, 1, 2, [0.001,0.002,0.003]);
+        let reference = temp.path().join("reference.zarr");
+        let moving = temp.path().join("moving.zarr");
+        write_placement_test_store(&reference, 1, 1, [1., 2., 3.]);
+        write_placement_test_store(&moving, 1, 2, [0.001, 0.002, 0.003]);
         let path = moving.join("zarr.json");
-        let authored = std::fs::read_to_string(&path).unwrap().replace("micrometer", "millimeter");
+        let authored = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("micrometer", "millimeter");
         std::fs::write(&path, &authored).unwrap();
-        let mut session = LocalSession::default(); session.open_local_omezarr(&reference).unwrap(); session.prepare_default_portable_image_layer().unwrap();
-        let id = session.add_portable_image_layer_with_identity(&moving, "moving".into(), "rev".into()).unwrap();
-        for (level, expected) in [(0, [1.,2.,3.]), (1, [2.,4.,3.])] {
-            let actual = session.portable_layer_level_transform(id, level).unwrap().scale;
-            for d in 0..3 { assert!((actual[d] - expected[d]).abs() < 1e-12, "{actual:?} != {expected:?}"); }
+        let mut session = LocalSession::default();
+        session.open_local_omezarr(&reference).unwrap();
+        session.prepare_default_portable_image_layer().unwrap();
+        let id = session
+            .add_portable_image_layer_with_identity(&moving, "moving".into(), "rev".into())
+            .unwrap();
+        for (level, expected) in [(0, [1., 2., 3.]), (1, [2., 4., 3.])] {
+            let actual = session
+                .portable_layer_level_transform(id, level)
+                .unwrap()
+                .scale;
+            for d in 0..3 {
+                assert!(
+                    (actual[d] - expected[d]).abs() < 1e-12,
+                    "{actual:?} != {expected:?}"
+                );
+            }
         }
         assert_eq!(std::fs::read_to_string(path).unwrap(), authored);
     }

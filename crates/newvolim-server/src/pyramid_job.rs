@@ -420,7 +420,7 @@ pub fn run(context: RunContext<'_>, payload: &BuildPyramidJobPayload) -> Result<
             return Err(format!(
                 "cannot write into the dataset's image group {}: {error}",
                 plan.source.display()
-            ))
+            ));
         }
     };
     let guard = LockGuard(lock.clone());

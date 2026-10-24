@@ -14,6 +14,9 @@ exec target/release/newvolim-server \
   --job-output-root teresa=/husky/otherdataset/teresa \
   --job-cpus-per-node 8 \
   --job-max-memory-per-node 34359738368 \
+  --palace-cpu-cache-bytes 4294967296 \
+  --palace-gpu-cache-bytes 4294967296 \
+  --palace-device 0 \
   --sam-checkpoint /home/mahogny/github/em/found/sam2-rs/checkpoints/sam2.1_hiera_tiny.safetensors \
   --sam2-small-checkpoint /home/mahogny/github/em/found/sam2-rs/checkpoints/sam2.1_hiera_small.safetensors \
   --sam2-base-plus-checkpoint /home/mahogny/github/em/found/sam2-rs/checkpoints/sam2.1_hiera_base_plus.safetensors \

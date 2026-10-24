@@ -956,7 +956,9 @@ impl FeatureStore {
         spacing_xyz: [f64; 3],
         budget: usize,
     ) -> Result<Arc<MarkerSet>, String> {
-        if selected_labels.len()>4 { return Err("at most four bounded categorical label previews per source".into()); }
+        if selected_labels.len() > 4 {
+            return Err("at most four bounded categorical label previews per source".into());
+        }
         let data = self.dataset(root)?;
         // Everything the set depends on: the discovered tables (a rediscovery replaces the
         // Arc), each table's review revision, the requests, spacing and budget.
@@ -1213,7 +1215,10 @@ impl FeatureStore {
             label.levels[0][2] as f64 / shape[2].max(1) as f64,
         ];
         set.masks.push(MaskVolume {
-            placement: newvolim_protocol::RigidPlacement::new([0.,0.,0.,1.], std::array::from_fn(|d| -0.5 * scale_xyz[d] * spacing_xyz[d]))?,
+            placement: newvolim_protocol::RigidPlacement::new(
+                [0., 0., 0., 1.],
+                std::array::from_fn(|d| -0.5 * scale_xyz[d] * spacing_xyz[d]),
+            )?,
             dimensions_xyz: shape,
             occupied_min_xyz,
             occupied_max_xyz,
@@ -5907,7 +5912,7 @@ fn read_native_object_table(path: &Path, name: String) -> Result<ObjectTable, St
                 .collect()
         }),
         NativeDType::F32 | NativeDType::F64 => {
-            return Err("native object identity must use an integer type".into())
+            return Err("native object identity must use an integer type".into());
         }
     }
     .map_err(|error| format!("native identity: {error:?}"))?;
@@ -6625,16 +6630,25 @@ mod tests {
 
     #[test]
     fn categorical_masks_use_nearest_voxel_centres_after_placement() {
-        let root=fixture();let store=FeatureStore::default();
-        let request:SelectedLabel3dRequest=serde_json::from_value(serde_json::json!({"name":"nuclei","all":true,"selections":[],"opacity":1.0})).unwrap();
-        let set=store.scene_markers(root.path(),&[],&[request],[2.,3.,5.],100).unwrap();
-        let mask=&set.masks[0];
-        assert_eq!(mask.sample_scene_rgba([2.,0.,0.]),[10,20,30,255]);
-        assert_eq!(mask.sample_scene_rgba([1.02,0.,0.]),[10,20,30,255]);
-        assert_eq!(mask.sample_scene_rgba([0.98,0.,0.]),[0;4]);
-        let pose=newvolim_protocol::RigidPlacement::new([0.5;4],[7.,8.,9.]).unwrap();
-        let placed=set.placed_by(pose).unwrap();
-        assert_eq!(placed.masks[0].sample_scene_rgba(pose.transform_point([2.,0.,0.])),[10,20,30,255]);
+        let root = fixture();
+        let store = FeatureStore::default();
+        let request: SelectedLabel3dRequest = serde_json::from_value(
+            serde_json::json!({"name":"nuclei","all":true,"selections":[],"opacity":1.0}),
+        )
+        .unwrap();
+        let set = store
+            .scene_markers(root.path(), &[], &[request], [2., 3., 5.], 100)
+            .unwrap();
+        let mask = &set.masks[0];
+        assert_eq!(mask.sample_scene_rgba([2., 0., 0.]), [10, 20, 30, 255]);
+        assert_eq!(mask.sample_scene_rgba([1.02, 0., 0.]), [10, 20, 30, 255]);
+        assert_eq!(mask.sample_scene_rgba([0.98, 0., 0.]), [0; 4]);
+        let pose = newvolim_protocol::RigidPlacement::new([0.5; 4], [7., 8., 9.]).unwrap();
+        let placed = set.placed_by(pose).unwrap();
+        assert_eq!(
+            placed.masks[0].sample_scene_rgba(pose.transform_point([2., 0., 0.])),
+            [10, 20, 30, 255]
+        );
     }
 
     /// A `[t, y, x]` label of three frames, each 2 x 2, whose ids encode the frame: frame `t`

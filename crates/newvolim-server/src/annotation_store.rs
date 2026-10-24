@@ -1,7 +1,7 @@
 //! Dataset-scoped editable QuPath annotation layers. Edits remain in memory until Save.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::Path,
     sync::{Arc, Mutex},
@@ -11,7 +11,7 @@ use newvolim_portable::session::LocalSession;
 use newvolim_protocol::{AnnotationLayerKind, LandmarkCoordinateSystem};
 use newvolim_scene::{
     qupath::{containing_parent, Annotation},
-    qupath_geojson,
+    qupath_geojson, Annotation as SceneAnnotation,
 };
 use serde::{Deserialize, Serialize};
 
@@ -371,11 +371,67 @@ fn validate_landmark_coordinate_system(
 struct AnnotationDataset {
     layers: Vec<AnnotationLayer>,
     next_layer_id: u64,
+    revision: u64,
+}
+
+pub(crate) type AnnotationDisplayItem = (
+    SceneAnnotation,
+    bool,
+    newvolim_protocol::ImageAnnotationOwner,
+);
+
+#[derive(Default)]
+struct AnnotationBindingCache {
+    entries: HashMap<Vec<u8>, Arc<Vec<AnnotationDisplayItem>>>,
+    order: VecDeque<Vec<u8>>,
+    total_items: usize,
+}
+
+impl AnnotationBindingCache {
+    const MAX_ENTRIES: usize = 16;
+    const MAX_ITEMS: usize = 200_000;
+
+    fn get(&mut self, key: &[u8]) -> Option<Arc<Vec<AnnotationDisplayItem>>> {
+        let value = self.entries.get(key).cloned()?;
+        self.order.retain(|held| held.as_slice() != key);
+        self.order.push_back(key.to_vec());
+        Some(value)
+    }
+
+    fn insert(&mut self, key: Vec<u8>, value: Arc<Vec<AnnotationDisplayItem>>) {
+        if value.len() > Self::MAX_ITEMS {
+            return;
+        }
+        if let Some(previous) = self.entries.remove(&key) {
+            self.total_items = self.total_items.saturating_sub(previous.len());
+            self.order.retain(|held| held != &key);
+        }
+        while self.entries.len() >= Self::MAX_ENTRIES
+            || self.total_items.saturating_add(value.len()) > Self::MAX_ITEMS
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_items = self.total_items.saturating_sub(removed.len());
+            }
+        }
+        self.total_items = self.total_items.saturating_add(value.len());
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_items = 0;
+    }
 }
 
 #[derive(Clone, Default)]
 pub struct AnnotationStore {
     datasets: Arc<Mutex<HashMap<String, AnnotationDataset>>>,
+    bindings: Arc<Mutex<AnnotationBindingCache>>,
 }
 
 impl AnnotationStore {
@@ -393,6 +449,37 @@ impl AnnotationStore {
             guard.insert(dataset.into(), load_dataset(root)?);
         }
         action(guard.get_mut(dataset).expect("dataset was inserted"))
+    }
+
+    fn with_dataset_mut<T>(
+        &self,
+        dataset: &str,
+        root: &Path,
+        action: impl FnOnce(&mut AnnotationDataset) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let result = self.with_dataset(dataset, root, |state| {
+            let result = action(state)?;
+            state.revision = state.revision.wrapping_add(1);
+            Ok(result)
+        })?;
+        if let Ok(mut bindings) = self.bindings.lock() {
+            bindings.clear();
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn revision(&self, dataset: &str, root: &Path) -> Result<u64, String> {
+        self.with_dataset(dataset, root, |state| Ok(state.revision))
+    }
+
+    pub(crate) fn cached_binding(&self, key: &[u8]) -> Option<Arc<Vec<AnnotationDisplayItem>>> {
+        self.bindings.lock().ok()?.get(key)
+    }
+
+    pub(crate) fn cache_binding(&self, key: Vec<u8>, value: Arc<Vec<AnnotationDisplayItem>>) {
+        if let Ok(mut bindings) = self.bindings.lock() {
+            bindings.insert(key, value);
+        }
     }
 
     pub fn layers(&self, dataset: &str, root: &Path) -> Result<Vec<AnnotationLayer>, String> {
@@ -420,19 +507,19 @@ impl AnnotationStore {
                 return Err(
                     "landmark layer coordinate system does not identify this dataset revision"
                         .into(),
-                )
+                );
             }
             (AnnotationLayerKind::Landmark, None) => {
-                return Err("landmark layers require an explicit coordinate system".into())
+                return Err("landmark layers require an explicit coordinate system".into());
             }
             (AnnotationLayerKind::Annotation, Some(_)) => {
                 return Err(
                     "ordinary annotation layers cannot declare a landmark coordinate system".into(),
-                )
+                );
             }
             (AnnotationLayerKind::Annotation, None) => {}
         }
-        self.with_dataset(dataset, root, |state| {
+        self.with_dataset_mut(dataset, root, |state| {
             if state.layers.iter().any(|layer| layer.name == name) {
                 return Err("annotation layer name already exists".into());
             }
@@ -451,7 +538,7 @@ impl AnnotationStore {
     /// Remove a layer from this session. Saved files remain in the dataset and can be opened
     /// again after a restart, matching the viewer's layer removal rather than file deletion.
     pub fn remove_layer(&self, dataset: &str, root: &Path, id: u64) -> Result<(), String> {
-        self.with_dataset(dataset, root, |state| {
+        self.with_dataset_mut(dataset, root, |state| {
             let old_len = state.layers.len();
             state.layers.retain(|layer| layer.id != id);
             if state.layers.len() == old_len {
@@ -469,7 +556,7 @@ impl AnnotationStore {
         id: u64,
         action: impl FnOnce(&mut AnnotationLayer) -> Result<T, String>,
     ) -> Result<T, String> {
-        self.with_dataset(dataset, root, |state| {
+        self.with_dataset_mut(dataset, root, |state| {
             let layer = state
                 .layers
                 .iter_mut()
@@ -742,14 +829,14 @@ impl AnnotationStore {
             other => {
                 return Err(format!(
                     "ROI table backend {other} is not supported by this importer"
-                ))
+                ));
             }
         };
         let annotations = rows
             .into_iter()
             .map(|row| roi_row_to_annotation(&row, session, scale))
             .collect::<Result<Vec<_>, _>>()?;
-        self.with_dataset(dataset, root, |state| {
+        self.with_dataset_mut(dataset, root, |state| {
             let candidate = format!("roi_{name}");
             let mut layer_name = candidate.clone();
             let mut suffix = 2;
@@ -1427,7 +1514,11 @@ mod tests {
                     id: "native".into(),
                     dataset_id: "sample".into(),
                     source_revision: "revision".into(),
-                    axes: vec![newvolim_protocol::Axis3::X, newvolim_protocol::Axis3::Y, newvolim_protocol::Axis3::Z],
+                    axes: vec![
+                        newvolim_protocol::Axis3::X,
+                        newvolim_protocol::Axis3::Y,
+                        newvolim_protocol::Axis3::Z,
+                    ],
                     units: vec![None; 3],
                     space: newvolim_protocol::LandmarkCoordinateSpace::LevelZeroVoxelCenter,
                 },
@@ -1522,6 +1613,38 @@ mod tests {
         assert_eq!(reopened[0].source_revision, "revision-3");
         assert_eq!(reopened[0].coordinate_system, Some(coordinate_system));
         assert_eq!(reopened[0].annotations[0].semantic, stored.semantic);
+    }
+
+    #[test]
+    fn annotation_edits_advance_revision_and_invalidate_display_bindings() {
+        let root = tempfile::tempdir().unwrap();
+        let store = AnnotationStore::default();
+        assert_eq!(store.revision("sample", root.path()).unwrap(), 0);
+
+        store.cache_binding(b"recipe-0".to_vec(), Arc::new(Vec::new()));
+        assert!(store.cached_binding(b"recipe-0").is_some());
+        let layer = store
+            .create(
+                "sample",
+                root.path(),
+                "regions".into(),
+                AnnotationLayerKind::Annotation,
+                String::new(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(store.revision("sample", root.path()).unwrap(), 1);
+        assert!(store.cached_binding(b"recipe-0").is_none());
+
+        store.cache_binding(b"recipe-1".to_vec(), Arc::new(Vec::new()));
+        store
+            .edit("sample", root.path(), layer.id, |layer| {
+                layer.visible = false;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.revision("sample", root.path()).unwrap(), 2);
+        assert!(store.cached_binding(b"recipe-1").is_none());
     }
 
     #[test]

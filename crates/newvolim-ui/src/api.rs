@@ -20,39 +20,38 @@ pub use newvolim_protocol::{
     ConversionCompression, ConversionDownsampling, ConvertOmeZarrJobPayload,
     DatasetCatalogMetadata, DatasetId, DatasetImageMetadata, EmbeddingId, EmbeddingPoint,
     EmbeddingSample, ImageChannelDisplayState, ImageInstanceAddRequest, ImageInstanceDisplayState,
-    ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit, ImageInstanceTransformEdit,
-    ImageInstancePlacementEdit, RigidPlacement, ImageInstanceOverlays, SelectedLabel3dSelection,
-    ImageMetadataDocument, ImageMetadataKeySummary, ImageMetadataPatchOperation,
-    ImageMetadataPatchStatus, ImageMetadataProperty, JobDefinitionSummary, JobDetail, JobEventPage,
-    JobLabelPreviewSummary, JobLifecycleState, JobLogSlice, JobNotification,
-    JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget, JobPhaseProgress,
-    JobRunProgress, JobSubmission, JobSummary, JobTileState, JobViewerLink,
-    LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintResponse, LabelPaintTarget,
-    LandmarkCoordinateSpace, LandmarkCoordinateSystem, LandmarkData, LandmarkPosition,
-    LandmarkSurfacePickRequest, LandmarkSurfacePickResponse, LandmarkSurfaceTarget, LocatedObject,
-    LocatorCoordinateSpace, LoginRequest, MeasureLabelsJobPayload, ModelAliasRequest,
-    ModelArchiveRequest, ModelTrainingScope, MovieCamera, MovieChannelState, MovieEasing,
-    MovieLabelState, MovieLayerKind, MovieLayerState, MovieOutputFormat, MovieOverlayState,
-    MovieProject, MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate, MovieProjection,
-    MovieRenderJobPayload, MovieRenderQuality, MovieRenderSettings, MovieSceneKeyframe,
-    MovieSelectedLabel3dMode, MovieTrack, ObjectLocator, ObjectOverlayRequest, ObjectRef,
-    ObservationLookupRequest, OrthogonalPlane, PerPlane, PlaneFrame, QuaternionKeyframe,
-    RegisterMergeJobPayload, ReplaceImageMetadataRequest, ReviewMutation, ReviewOperation,
-    SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamBoxPrompt, SamMaskCandidate,
-    SamMaskMode, SamMaskPatch, SamMaskPatchHeader, SamMaskSessionCreate, SamMaskSessionRef,
-    SamMaskSessionState, SamMaskShape, SamMaskStroke, SamMaskTileDescriptor, SamMaskTilePlanes,
-    SamPointPrompt, SamPreviewRequest, SamPreviewResponse, SamPromptSet,
-    SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationDirection,
-    SamPropagationRequest, SamPropagationState, SamPropagationStatus, SamRleMask,
-    SamWholeImageJobPayload, SamWorkArea, SamWorkAreaChannel, SamWorkAreaCreate,
+    ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit, ImageInstanceOverlays,
+    ImageInstancePlacementEdit, ImageInstanceTransformEdit, ImageMetadataDocument,
+    ImageMetadataKeySummary, ImageMetadataPatchOperation, ImageMetadataPatchStatus,
+    ImageMetadataProperty, JobDefinitionSummary, JobDetail, JobEventPage, JobLabelPreviewSummary,
+    JobLifecycleState, JobLogSlice, JobNotification, JobOutputConflictPolicy, JobOutputRootSummary,
+    JobOutputTarget, JobPhaseProgress, JobRunProgress, JobSubmission, JobSummary, JobTileState,
+    JobViewerLink, LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintResponse,
+    LabelPaintTarget, LandmarkCoordinateSpace, LandmarkCoordinateSystem, LandmarkData,
+    LandmarkPosition, LandmarkSurfacePickRequest, LandmarkSurfacePickResponse,
+    LandmarkSurfaceTarget, LocatedObject, LocatorCoordinateSpace, LoginRequest,
+    MeasureLabelsJobPayload, ModelAliasRequest, ModelArchiveRequest, ModelTrainingScope,
+    MovieCamera, MovieChannelState, MovieEasing, MovieLabelState, MovieLayerKind, MovieLayerState,
+    MovieOutputFormat, MovieOverlayState, MovieProject, MovieProjectCreate, MovieProjectSummary,
+    MovieProjectUpdate, MovieProjection, MovieRenderJobPayload, MovieRenderQuality,
+    MovieRenderSettings, MovieSceneKeyframe, MovieSelectedLabel3dMode, MovieTrack, ObjectLocator,
+    ObjectOverlayRequest, ObjectRef, ObservationLookupRequest, OrthogonalPlane, PerPlane,
+    PlaneFrame, QuaternionKeyframe, RegisterMergeJobPayload, ReplaceImageMetadataRequest,
+    ReviewMutation, ReviewOperation, RigidPlacement, SamAcceptMode, SamAcceptRequest,
+    SamAcceptResponse, SamBoxPrompt, SamMaskCandidate, SamMaskMode, SamMaskPatch,
+    SamMaskPatchHeader, SamMaskSessionCreate, SamMaskSessionRef, SamMaskSessionState, SamMaskShape,
+    SamMaskStroke, SamMaskTileDescriptor, SamMaskTilePlanes, SamPointPrompt, SamPreviewRequest,
+    SamPreviewResponse, SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection,
+    SamPropagationDirection, SamPropagationRequest, SamPropagationState, SamPropagationStatus,
+    SamRleMask, SamWholeImageJobPayload, SamWorkArea, SamWorkAreaChannel, SamWorkAreaCreate,
     SamWorkAreaImageRecipe, SamWorkAreaUpdate, SavedChannelWindow, SavedGateClause,
     SavedGateDefinition, SavedGatePlot, SavedImageInstance, SavedPanePreset, ScalarKeyframe,
     SceneSnapshot, SegmentationModelRevision, SegmentationPromptCapability, SelectedLabel3dRequest,
-    ShareCurrentView, ShareLink, SharedView, SharedViewSummary, StardistJobPayload,
-    TrackingEditRequest, TrackingEditResponse, TrainSamDecoderJobPayload, U32Keyframe,
-    UploadCreateRequest, UploadFileSpec, UploadSessionSummary, Vec3Keyframe, ViewerSnapshot,
-    WorkspaceView, COLLECTION_MANIFEST_VERSION, MOVIE_SCHEMA_VERSION, SAM_MASK_PATCH_CONTENT_TYPE,
-    SAM_MASK_TILE_SIDE, VIEWER_SNAPSHOT_VERSION,
+    SelectedLabel3dSelection, ShareCurrentView, ShareLink, SharedView, SharedViewSummary,
+    StardistJobPayload, TrackingEditRequest, TrackingEditResponse, TrainSamDecoderJobPayload,
+    U32Keyframe, UploadCreateRequest, UploadFileSpec, UploadSessionSummary, Vec3Keyframe,
+    ViewerSnapshot, WorkspaceView, COLLECTION_MANIFEST_VERSION, MOVIE_SCHEMA_VERSION,
+    SAM_MASK_PATCH_CONTENT_TYPE, SAM_MASK_TILE_SIDE, VIEWER_SNAPSHOT_VERSION,
 };
 use newvolim_protocol::{LabelTileQuery, ObjectsQuery};
 use newvolim_scene::qupath::Annotation;
@@ -532,7 +531,6 @@ pub fn layer_order_url(origin: &str, dataset: &str, layer_id: u64) -> String {
     format!("{}/order", layer_url(origin, dataset, layer_id))
 }
 
-
 /// Unique per page load, including duplicate tabs. Source identity is independent of this key.
 #[cfg(target_arch = "wasm32")]
 pub fn view_scope() -> String {
@@ -541,9 +539,14 @@ pub fn view_scope() -> String {
 }
 pub fn scoped_url(url: String) -> String {
     #[cfg(target_arch = "wasm32")]
-    { let separator = if url.contains('?') { '&' } else { '?' }; format!("{url}{separator}viewScope={}", view_scope()) }
+    {
+        let separator = if url.contains('?') { '&' } else { '?' };
+        format!("{url}{separator}viewScope={}", view_scope())
+    }
     #[cfg(not(target_arch = "wasm32"))]
-    { url }
+    {
+        url
+    }
 }
 pub fn layer_placement_url(origin: &str, dataset: &str, layer_id: u64) -> String {
     format!("{}/placement", layer_url(origin, dataset, layer_id))
@@ -591,20 +594,35 @@ pub struct LayerChannelSummary {
 
 impl LayerChannelSummary {
     pub fn canonical_placement(&self) -> RigidPlacement {
-        let delta=std::array::from_fn(|d|self.transform.translation[d]-self.source_transform.translation[d]);
-        RigidPlacement::new([0.,0.,0.,1.],delta).expect("valid source origin")
-            .then(self.transform.placement).expect("valid source placement")
+        let delta = std::array::from_fn(|d| {
+            self.transform.translation[d] - self.source_transform.translation[d]
+        });
+        RigidPlacement::new([0., 0., 0., 1.], delta)
+            .expect("valid source origin")
+            .then(self.transform.placement)
+            .expect("valid source placement")
     }
 }
-pub fn with_annotation_visibility(url:String,layers:&[MovieLayerState])->String {
-    let layers=layers.iter().filter(|l|l.kind==MovieLayerKind::Annotation).collect::<Vec<_>>();
-    let separator=if url.contains('?') {'&'} else {'?'};
-    let query=serde_urlencoded::to_string([("annotationVisibility",serde_json::to_string(&layers).expect("annotation visibility"))]).expect("annotation query");
+pub fn with_annotation_visibility(url: String, layers: &[MovieLayerState]) -> String {
+    let layers = layers
+        .iter()
+        .filter(|l| l.kind == MovieLayerKind::Annotation)
+        .collect::<Vec<_>>();
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let query = serde_urlencoded::to_string([(
+        "annotationVisibility",
+        serde_json::to_string(&layers).expect("annotation visibility"),
+    )])
+    .expect("annotation query");
     format!("{url}{separator}{query}")
 }
 pub fn with_image_recipe(url: String, recipe: &TileDisplayRecipe) -> String {
-    let separator=if url.contains('?') {'&'} else {'?'};
-    let query=serde_urlencoded::to_string([("recipe",serde_json::to_string(recipe).expect("image recipe"))]).expect("image recipe query");
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let query = serde_urlencoded::to_string([(
+        "recipe",
+        serde_json::to_string(recipe).expect("image recipe"),
+    )])
+    .expect("image recipe query");
     format!("{url}{separator}{query}")
 }
 
@@ -1755,6 +1773,8 @@ pub struct FrameRequest {
     pub orientation: Option<[f32; 4]>,
     pub request_id: u64,
     pub view: RenderView,
+    #[serde(default)]
+    pub render_intent: newvolim_protocol::VolumeRenderIntent,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1770,7 +1790,7 @@ pub struct FrameRequest {
     pub selected_label_overlays: Vec<SelectedLabel3dRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub movie_scene: Option<SceneSnapshot>,
-    #[serde(default, skip_serializing_if="Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub instance_overlays: Vec<ImageInstanceOverlays>,
 }
 
@@ -1795,6 +1815,40 @@ pub enum SocketReply {
         width: u32,
         height: u32,
         render_ms: f64,
+        #[serde(default)]
+        session_ms: f64,
+        #[serde(default)]
+        queue_ms: f64,
+        #[serde(default)]
+        gpu_ms: f64,
+        #[serde(default)]
+        overlay_ms: f64,
+        #[serde(default)]
+        encode_ms: f64,
+        #[serde(default)]
+        chunk_cache_hits: u64,
+        #[serde(default)]
+        chunk_cache_misses: u64,
+        #[serde(default)]
+        page_cache_hits: u64,
+        #[serde(default)]
+        page_cache_misses: u64,
+        #[serde(default)]
+        png_bytes: usize,
+        #[serde(default)]
+        transport_bytes: usize,
+        #[serde(default)]
+        refinement_passes: u16,
+        #[serde(default)]
+        refinement_ms: f64,
+        #[serde(default)]
+        refinement_gpu_ms: f64,
+        #[serde(default)]
+        refinement_queue_ms: f64,
+        #[serde(default)]
+        package_ms: f64,
+        #[serde(default = "final_progress")]
+        progress: String,
         data_base64: String,
         #[serde(default)]
         ray_distance_pfm_base64: Option<String>,
@@ -1810,6 +1864,10 @@ pub enum SocketReply {
         width: u32,
         height: u32,
         render_ms: f64,
+        #[serde(default)]
+        session_ms: f64,
+        #[serde(default)]
+        queue_ms: f64,
         xy_base64: String,
         xz_base64: String,
         yz_base64: String,
@@ -1846,6 +1904,10 @@ pub enum SocketReply {
         #[serde(default)]
         code: Option<String>,
     },
+}
+
+fn final_progress() -> String {
+    "final".into()
 }
 
 fn unit_spacing() -> [f64; 3] {
@@ -2053,7 +2115,12 @@ pub fn plane_profile_url(
         .join(",");
     format!(
         "{origin}/v1/datasets/{}/profile/{}?level={level}&u0={}&v0={}&u1={}&v1={}&cut={cut}&channels={channels}",
-        encode_path(dataset), plane.route_token(), from[0], from[1], to[0], to[1]
+        encode_path(dataset),
+        plane.route_token(),
+        from[0],
+        from[1],
+        to[0],
+        to[1]
     )
 }
 
@@ -2324,7 +2391,7 @@ pub fn scene_chunks_url(origin: &str, dataset: &str) -> String {
 #[serde(rename_all = "camelCase")]
 pub struct SceneChunksRequest {
     pub layer_id: u64,
-    #[serde(default, skip_serializing_if="Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_key: Option<String>,
     pub level: u32,
     pub source_index: u32,
@@ -2470,6 +2537,7 @@ mod tests {
             orientation: None,
             request_id: 7,
             view: RenderView::Volume,
+            render_intent: newvolim_protocol::VolumeRenderIntent::Interactive,
             x: None,
             y: None,
             z: None,
@@ -2483,7 +2551,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             volume,
-            serde_json::json!({"dataset":"demo","width":256,"height":192,"orbitX":30,"orbitY":-20,"zoom":1.5,"requestId":7,"view":"volume","sliceAxis":2})
+            serde_json::json!({"dataset":"demo","width":256,"height":192,"orbitX":30,"orbitY":-20,"zoom":1.5,"requestId":7,"view":"volume","renderIntent":"interactive","sliceAxis":2})
+        );
+        assert_eq!(
+            serde_json::to_value(newvolim_protocol::VolumeRenderIntent::Final).unwrap(),
+            serde_json::json!("final")
         );
         let orthogonal = serde_json::to_value(FrameRequest {
             focus_xyz: None,
@@ -2496,6 +2568,7 @@ mod tests {
             orientation: None,
             request_id: 8,
             view: RenderView::Orthogonal,
+            render_intent: newvolim_protocol::VolumeRenderIntent::Settled,
             x: Some(1),
             y: Some(2),
             z: Some(3),
@@ -2531,6 +2604,7 @@ mod tests {
             orientation: Some([0.0, 0.0, 0.0, 1.0]),
             request_id: 9,
             view: RenderView::Volume,
+            render_intent: newvolim_protocol::VolumeRenderIntent::Settled,
             x: None,
             y: None,
             z: None,
@@ -2698,8 +2772,11 @@ mod tests {
             layer_visibility_url("http://h", "demo", 3),
             "http://h/v1/datasets/demo/layers/3/visibility"
         );
-        assert!(object_markers_url("http://h", "demo", &[], &[], 1000, 2)
-            .starts_with("http://h/v1/datasets/demo/objects-3d?render=markers-v6&budget=1000&v=2&overlays="));
+        assert!(
+            object_markers_url("http://h", "demo", &[], &[], 1000, 2).starts_with(
+                "http://h/v1/datasets/demo/objects-3d?render=markers-v6&budget=1000&v=2&overlays="
+            )
+        );
         assert_eq!(frames_socket_url("http://h:1"), "ws://h:1/v1/frames");
         assert_eq!(frames_socket_url("https://h"), "wss://h/v1/frames");
         assert_eq!(

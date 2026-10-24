@@ -20,7 +20,7 @@ pub struct ViewerSnapshot {
     /// separate so the same source may be loaded more than once with different placement.
     #[serde(default)]
     pub image_instances: Vec<SavedImageInstance>,
-    #[serde(default, skip_serializing_if="Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub instance_overlays: Vec<crate::ImageInstanceOverlays>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<AnalysisView>,
@@ -199,9 +199,14 @@ impl ViewerSnapshot {
             }
         }
         for overlay in &self.instance_overlays {
-            let owner = self.image_instances.iter().find(|i| i.instance_id == overlay.instance_id)
+            let owner = self
+                .image_instances
+                .iter()
+                .find(|i| i.instance_id == overlay.instance_id)
                 .ok_or("saved overlay owner is absent")?;
-            if owner.source_revision != overlay.source_revision || owner.placement != Some(overlay.placement) {
+            if owner.source_revision != overlay.source_revision
+                || owner.placement != Some(overlay.placement)
+            {
                 return Err("saved overlay source/placement does not match its image".into());
             }
         }
