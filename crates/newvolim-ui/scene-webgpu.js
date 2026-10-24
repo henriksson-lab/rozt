@@ -72,7 +72,7 @@ window.newvolimSceneWebGpu = (function () {
       const requests = storage("requests", "scene requests", new Uint32Array(requestCapacity).fill(0xffffffff), true);
       if (!owner.pipeline) {
         const module = gpuDevice.createShaderModule({ label: "scene shader", code: window.newvolimSceneWebGpu.shader });
-        owner.pipeline = gpuDevice.createComputePipeline({ label: "scene pipeline", layout: "auto", compute: { module, entryPoint: "main" } });
+        owner.pipeline = await gpuDevice.createComputePipelineAsync({ label: "scene pipeline", layout: "auto", compute: { module, entryPoint: "main" } });
       }
       const pipeline = owner.pipeline;
       const outputReadback = buffer("outputReadback", "scene output readback", outputWords * 4, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);

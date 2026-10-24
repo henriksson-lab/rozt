@@ -351,6 +351,7 @@ mod tests {
     fn snapshot() -> ViewerSnapshot {
         ViewerSnapshot {
             schema_version: VIEWER_SNAPSHOT_VERSION,
+            instance_overlays: Vec::new(),
             scene: SceneSnapshot {
                 camera: MovieCamera {
                     orientation: [0.0, 0.0, 0.0, 1.0],
@@ -369,6 +370,7 @@ mod tests {
             },
             workspace: WorkspaceView::default(),
             slice_channel_windows: Vec::new(),
+            image_instances: Vec::new(),
             analysis: None,
         }
     }

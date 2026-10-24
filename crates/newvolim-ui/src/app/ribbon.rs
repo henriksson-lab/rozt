@@ -185,30 +185,8 @@ fn LandmarksTab() -> impl IntoView {
                     on:input=move |ev| session.landmark_type.set(event_target_value(&ev))/>
             </label>
         </RibbonGroup>
-        <RibbonGroup label="3D surface">
-            <select aria-label="Landmark isosurface target" title="The exact channel isosurface used for a click in the 3D view"
-                on:change=move |ev| {
-                    let value = event_target_value(&ev);
-                    session.landmark_surface_target.set(value.split_once(':').and_then(|(layer, channel)| {
-                        Some((layer.parse().ok()?, channel.parse().ok()?))
-                    }));
-                }>
-                <option value="">"Choose isosurface…"</option>
-                {move || {
-                    let layers = session.layers.get();
-                    session.volume_channel_isosurfaces.get().into_iter().filter_map(|((layer_id, channel), value)| {
-                        let layer = layers.iter().find(|layer| layer.layer_id == layer_id)?;
-                        let channel_view = layer.channels.get(channel)?;
-                        let label = channel_view.label.clone().filter(|name| !name.trim().is_empty())
-                            .unwrap_or_else(|| format!("Channel {}", channel + 1));
-                        let option_value = format!("{layer_id}:{channel}");
-                        Some(view! { <option value=option_value
-                            prop:selected=move || session.landmark_surface_target.get() == Some((layer_id, channel))>
-                            {format!("{} · {} · {:.3}", layer.name, label, value)}
-                        </option> })
-                    }).collect_view()
-                }}
-            </select>
+        <RibbonGroup label="3D">
+            <span class="ribbon-note">"Displayed isosurfaces"</span>
             <Show when=move || session.landmark_pick_inflight.get()>
                 <span class="ribbon-note busy">"Picking…"</span>
             </Show>

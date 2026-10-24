@@ -216,8 +216,9 @@ button { cursor: pointer; }
 .pane-menu-actions { display: flex; gap: 5px; padding-top: 2px; }
 .pane-menu-actions button { flex: 1; padding: 4px 6px; border: 1px solid var(--border); border-radius: 4px; background: var(--surface); color: var(--text); cursor: pointer; white-space: nowrap; }
 .pane-menu-actions button:hover { border-color: var(--accent); }
-.pane.volume { cursor: grab; }
-.pane.volume:active { cursor: grabbing; }
+.pane.volume { cursor: default; }
+.pane.volume.panning { cursor: grab; }
+.pane.volume.panning:active { cursor: grabbing; }
 .pane.volume.movie-framing .pane-image { object-fit: contain; background: #000; }
 .movie-frame-boundary { position: absolute; inset: 0; z-index: 6; width: 100%; height: 100%; pointer-events: none; }
 .movie-frame-boundary rect { fill: none; stroke: rgba(255,255,255,.72); stroke-width: 2; vector-effect: non-scaling-stroke; stroke-dasharray: 7 4; }
@@ -505,6 +506,14 @@ button { cursor: pointer; }
 .compact-button { padding: 3px 6px; font-size: 11px; }
 .image-layer-card { padding: 4px; }
 .image-layer-content { margin-top: 2px; }
+.image-placement { margin: 2px 0 4px; padding: 2px 3px; border: 1px solid var(--border); border-radius: 4px; }
+.image-placement summary { cursor: pointer; color: var(--muted-light); font-size: 10px; }
+.image-translation-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px; margin: 3px 0; }
+.image-translation-grid label { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px; align-items: center; font-size: 10px; }
+.image-translation-grid input { width: 100%; min-width: 0; padding: 2px; }
+.image-instance-actions { justify-content: flex-end; margin-top: 3px; }
+.add-image-instance select { min-width: 0; flex: 1 1 auto; }
+.layer-info-popover > div { overflow-wrap: anywhere; }
 .compact-control { display: grid; grid-template-columns: 70px 1fr; align-items: center; gap: 4px; margin: 3px 0; font-size: 12px; }
 .compact-control input[type="range"], .compact-control select { width: 100%; min-width: 0; }
 .feature-inspection { margin-top: 6px; color: var(--muted-light); font-size: 11px; overflow-wrap: anywhere; }

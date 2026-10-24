@@ -14,3 +14,7 @@ members = [
 ]
 resolver = "2"
 exclude = ["palace-dev"]
+
+# The adjacent converter consumes the unit-aware metadata API in this checkout.
+[patch."https://github.com/henriksson-lab/bioformats-rs.git"]
+bioformats = { path = "../bioformats-rs" }

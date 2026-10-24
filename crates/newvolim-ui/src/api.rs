@@ -19,18 +19,21 @@ pub use newvolim_protocol::{
     CollectionJobSource, CollectionManifest, CollectionRangePredicate, CollectionSummary,
     ConversionCompression, ConversionDownsampling, ConvertOmeZarrJobPayload,
     DatasetCatalogMetadata, DatasetId, DatasetImageMetadata, EmbeddingId, EmbeddingPoint,
-    EmbeddingSample, ImageMetadataDocument, ImageMetadataKeySummary, ImageMetadataPatchOperation,
+    EmbeddingSample, ImageChannelDisplayState, ImageInstanceAddRequest, ImageInstanceDisplayState,
+    ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit, ImageInstanceTransformEdit,
+    ImageInstancePlacementEdit, RigidPlacement, ImageInstanceOverlays, SelectedLabel3dSelection,
+    ImageMetadataDocument, ImageMetadataKeySummary, ImageMetadataPatchOperation,
     ImageMetadataPatchStatus, ImageMetadataProperty, JobDefinitionSummary, JobDetail, JobEventPage,
     JobLabelPreviewSummary, JobLifecycleState, JobLogSlice, JobNotification,
     JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget, JobPhaseProgress,
     JobRunProgress, JobSubmission, JobSummary, JobTileState, JobViewerLink,
     LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintResponse, LabelPaintTarget,
     LandmarkCoordinateSpace, LandmarkCoordinateSystem, LandmarkData, LandmarkPosition,
-    LandmarkSurfacePickRequest, LandmarkSurfacePickResponse, LocatedObject, LocatorCoordinateSpace,
-    LoginRequest, MeasureLabelsJobPayload, ModelAliasRequest, ModelArchiveRequest,
-    ModelTrainingScope, MovieCamera, MovieChannelState, MovieEasing, MovieLabelState,
-    MovieLayerKind, MovieLayerState, MovieOutputFormat, MovieOverlayState, MovieProject,
-    MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate, MovieProjection,
+    LandmarkSurfacePickRequest, LandmarkSurfacePickResponse, LandmarkSurfaceTarget, LocatedObject,
+    LocatorCoordinateSpace, LoginRequest, MeasureLabelsJobPayload, ModelAliasRequest,
+    ModelArchiveRequest, ModelTrainingScope, MovieCamera, MovieChannelState, MovieEasing,
+    MovieLabelState, MovieLayerKind, MovieLayerState, MovieOutputFormat, MovieOverlayState,
+    MovieProject, MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate, MovieProjection,
     MovieRenderJobPayload, MovieRenderQuality, MovieRenderSettings, MovieSceneKeyframe,
     MovieSelectedLabel3dMode, MovieTrack, ObjectLocator, ObjectOverlayRequest, ObjectRef,
     ObservationLookupRequest, OrthogonalPlane, PerPlane, PlaneFrame, QuaternionKeyframe,
@@ -43,8 +46,8 @@ pub use newvolim_protocol::{
     SamPropagationRequest, SamPropagationState, SamPropagationStatus, SamRleMask,
     SamWholeImageJobPayload, SamWorkArea, SamWorkAreaChannel, SamWorkAreaCreate,
     SamWorkAreaImageRecipe, SamWorkAreaUpdate, SavedChannelWindow, SavedGateClause,
-    SavedGateDefinition, SavedGatePlot, SavedPanePreset, ScalarKeyframe, SceneSnapshot,
-    SegmentationModelRevision, SegmentationPromptCapability, SelectedLabel3dRequest,
+    SavedGateDefinition, SavedGatePlot, SavedImageInstance, SavedPanePreset, ScalarKeyframe,
+    SceneSnapshot, SegmentationModelRevision, SegmentationPromptCapability, SelectedLabel3dRequest,
     ShareCurrentView, ShareLink, SharedView, SharedViewSummary, StardistJobPayload,
     TrackingEditRequest, TrackingEditResponse, TrainSamDecoderJobPayload, U32Keyframe,
     UploadCreateRequest, UploadFileSpec, UploadSessionSummary, Vec3Keyframe, ViewerSnapshot,
@@ -503,7 +506,7 @@ pub fn object_markers_url(
     generation: u64,
 ) -> String {
     format!(
-        "{origin}/v1/datasets/{}/objects-3d?budget={budget}&v={generation}&overlays={}&labels={}",
+        "{origin}/v1/datasets/{}/objects-3d?render=markers-v6&budget={budget}&v={generation}&overlays={}&labels={}",
         encode_path(dataset),
         encode_path(&serde_json::to_string(overlays).unwrap_or_default()),
         encode_path(&serde_json::to_string(labels).unwrap_or_default())
@@ -516,6 +519,38 @@ pub fn layer_visibility_url(origin: &str, dataset: &str, layer_id: u64) -> Strin
         "{origin}/v1/datasets/{}/layers/{layer_id}/visibility",
         encode_path(dataset)
     )
+}
+
+pub fn layer_url(origin: &str, dataset: &str, layer_id: u64) -> String {
+    format!(
+        "{origin}/v1/datasets/{}/layers/{layer_id}",
+        encode_path(dataset)
+    )
+}
+
+pub fn layer_order_url(origin: &str, dataset: &str, layer_id: u64) -> String {
+    format!("{}/order", layer_url(origin, dataset, layer_id))
+}
+
+
+/// Unique per page load, including duplicate tabs. Source identity is independent of this key.
+#[cfg(target_arch = "wasm32")]
+pub fn view_scope() -> String {
+    thread_local! { static TOKEN: String = format!("view-{:x}-{:x}", js_sys::Date::now() as u64, (js_sys::Math::random() * 9007199254740991.) as u64); }
+    TOKEN.with(Clone::clone)
+}
+pub fn scoped_url(url: String) -> String {
+    #[cfg(target_arch = "wasm32")]
+    { let separator = if url.contains('?') { '&' } else { '?' }; format!("{url}{separator}viewScope={}", view_scope()) }
+    #[cfg(not(target_arch = "wasm32"))]
+    { url }
+}
+pub fn layer_placement_url(origin: &str, dataset: &str, layer_id: u64) -> String {
+    format!("{}/placement", layer_url(origin, dataset, layer_id))
+}
+
+pub fn layer_transform_url(origin: &str, dataset: &str, layer_id: u64) -> String {
+    format!("{}/transform", layer_url(origin, dataset, layer_id))
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -541,11 +576,36 @@ pub fn annotation_roi_import_url(origin: &str, dataset: &str, name: &str) -> Str
 #[serde(rename_all = "camelCase")]
 pub struct LayerChannelSummary {
     pub layer_id: u64,
+    pub instance_id: String,
+    pub dataset_id: String,
+    pub source_revision: String,
+    pub source_path: String,
     pub name: String,
     pub visible: bool,
+    pub transform: newvolim_scene::LayerTransform,
+    pub source_transform: newvolim_scene::LayerTransform,
     pub channels: Vec<ChannelSummary>,
     #[serde(default)]
     pub storage: Option<StorageBudget>,
+}
+
+impl LayerChannelSummary {
+    pub fn canonical_placement(&self) -> RigidPlacement {
+        let delta=std::array::from_fn(|d|self.transform.translation[d]-self.source_transform.translation[d]);
+        RigidPlacement::new([0.,0.,0.,1.],delta).expect("valid source origin")
+            .then(self.transform.placement).expect("valid source placement")
+    }
+}
+pub fn with_annotation_visibility(url:String,layers:&[MovieLayerState])->String {
+    let layers=layers.iter().filter(|l|l.kind==MovieLayerKind::Annotation).collect::<Vec<_>>();
+    let separator=if url.contains('?') {'&'} else {'?'};
+    let query=serde_urlencoded::to_string([("annotationVisibility",serde_json::to_string(&layers).expect("annotation visibility"))]).expect("annotation query");
+    format!("{url}{separator}{query}")
+}
+pub fn with_image_recipe(url: String, recipe: &TileDisplayRecipe) -> String {
+    let separator=if url.contains('?') {'&'} else {'?'};
+    let query=serde_urlencoded::to_string([("recipe",serde_json::to_string(recipe).expect("image recipe"))]).expect("image recipe query");
+    format!("{url}{separator}{query}")
 }
 
 /// What a layer's pyramid and chunking permit, decided by the server from metadata alone
@@ -653,6 +713,8 @@ pub struct TileDisplayRecipe {
 #[serde(rename_all = "camelCase")]
 pub struct TileLayerRecipe {
     pub layer_id: u64,
+    pub placement: Option<RigidPlacement>,
+    pub source_revision: Option<String>,
     pub visible: bool,
     pub channels: Vec<TileChannelRecipe>,
 }
@@ -674,6 +736,8 @@ impl TileDisplayRecipe {
                 .iter()
                 .map(|layer| TileLayerRecipe {
                     layer_id: layer.layer_id,
+                    placement: Some(layer.canonical_placement()),
+                    source_revision: Some(layer.source_revision.clone()),
                     visible: layer.visible,
                     channels: layer
                         .channels
@@ -703,13 +767,6 @@ pub struct ChannelEdit {
     pub layer_id: u64,
     pub channel: usize,
     pub state: ChannelStateInput,
-}
-
-/// `POST /v1/datasets/{d}/layers`: bind another configured dataset as a further image layer.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LayerRequest {
-    pub dataset: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -1713,6 +1770,8 @@ pub struct FrameRequest {
     pub selected_label_overlays: Vec<SelectedLabel3dRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub movie_scene: Option<SceneSnapshot>,
+    #[serde(default, skip_serializing_if="Vec::is_empty")]
+    pub instance_overlays: Vec<ImageInstanceOverlays>,
 }
 
 /// A channel edit over the socket: the edit plus the dataset and a request id, flattened.
@@ -1829,10 +1888,10 @@ pub fn api_origin(
 /// The frame socket for an origin: same host, `ws`/`wss`.
 pub fn frames_socket_url(origin: &str) -> String {
     let host = origin.trim_end_matches('/');
-    match host.strip_prefix("https://") {
+    scoped_url(match host.strip_prefix("https://") {
         Some(rest) => format!("wss://{rest}/v1/frames"),
         None => format!("ws://{}/v1/frames", host.trim_start_matches("http://")),
-    }
+    })
 }
 
 pub fn datasets_url(origin: &str) -> String {
@@ -1910,11 +1969,11 @@ pub fn plane_tile_url(
         ),
     ])
     .expect("tile query serializes");
-    format!(
+    scoped_url(format!(
         "{origin}/v1/datasets/{}/tiles/{}/{level}/{cut}/{tile_u}/{tile_v}?{query}",
         encode_path(dataset),
         plane.route_token()
-    )
+    ))
 }
 
 /// Keep a source-aligned tile near one physical screen tile across zoom levels. At ordinary
@@ -2048,6 +2107,10 @@ pub fn plane_tile_level(
 
 pub fn layers_url(origin: &str, dataset: &str) -> String {
     format!("{origin}/v1/datasets/{}/layers", encode_path(dataset))
+}
+
+pub fn layers_state_url(origin: &str, dataset: &str) -> String {
+    format!("{}/state", layers_url(origin, dataset))
 }
 
 /// Scene-wide settings of a dataset's session: `GET`/`POST /v1/datasets/{d}/settings`.
@@ -2261,6 +2324,8 @@ pub fn scene_chunks_url(origin: &str, dataset: &str) -> String {
 #[serde(rename_all = "camelCase")]
 pub struct SceneChunksRequest {
     pub layer_id: u64,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub source_key: Option<String>,
     pub level: u32,
     pub source_index: u32,
     pub chunks: Vec<[u32; 3]>,
@@ -2412,6 +2477,7 @@ mod tests {
             slice_zooms: None,
             object_overlays: Vec::new(),
             selected_label_overlays: Vec::new(),
+            instance_overlays: Vec::new(),
             movie_scene: None,
         })
         .unwrap();
@@ -2437,6 +2503,7 @@ mod tests {
             slice_zooms: Some([1.0, 2.0, 3.0]),
             object_overlays: Vec::new(),
             selected_label_overlays: Vec::new(),
+            instance_overlays: Vec::new(),
             movie_scene: None,
         })
         .unwrap();
@@ -2471,6 +2538,7 @@ mod tests {
             slice_zooms: None,
             object_overlays: Vec::new(),
             selected_label_overlays: Vec::new(),
+            instance_overlays: Vec::new(),
             movie_scene: None,
         };
         assert_eq!(
@@ -2557,7 +2625,7 @@ mod tests {
             }
         ));
         let reply: SocketReply = serde_json::from_str(
-            r#"{"type":"channels","requestId":6,"dataset":"demo","layers":[{"layerId":1,"name":"image","visible":true,"channels":[{"sourceIndex":0,"enabled":true,"colorSrgb":[1,2,3],"windowStart":0.0,"windowEnd":1.0,"opacity":1.0}]}]}"#,
+            r#"{"type":"channels","requestId":6,"dataset":"demo","layers":[{"layerId":1,"instanceId":"peer","datasetId":"demo","sourceRevision":"rev1","sourcePath":"/fixture/demo.zarr","transform":{"scale":[1,1,1],"translation":[0,0,0]},"sourceTransform":{"scale":[1,1,1],"translation":[0,0,0]},"name":"image","visible":true,"channels":[{"sourceIndex":0,"enabled":true,"colorSrgb":[1,2,3],"windowStart":0.0,"windowEnd":1.0,"opacity":1.0}]}]}"#,
         )
         .unwrap();
         assert!(
@@ -2565,7 +2633,7 @@ mod tests {
         );
         // A layer's storage assessment, as the server serializes `StorageBudget`.
         let layer: LayerChannelSummary = serde_json::from_str(
-            r#"{"layerId":1,"name":"image","visible":true,"channels":[],"storage":{"levels":1,"pyramid":false,"dtype":"uint16","dtypeBytes":2,"channels":1,"level0ShapeZyx":[1030,2387,1422],"level0ChunkZyx":[160,640,640],"level0ChunkBytes":131072000,"coarsestShapeZyx":[1030,2387,1422],"coarsestChunkZyx":[160,640,640],"coarsestChunkBytes":131072000,"coarsestLevelBytes":6992381320,"finest3dLevel":null,"overview3d":false,"fitView2dDecodeBytes":6291456000,"suggestedChunkZyx":[64,128,128],"threeDError":"Cannot render 3D: …","threeDWarning":null,"twoDError":null}}"#,
+            r#"{"layerId":1,"instanceId":"peer","datasetId":"demo","sourceRevision":"rev1","sourcePath":"/fixture/demo.zarr","transform":{"scale":[1,1,1],"translation":[0,0,0]},"sourceTransform":{"scale":[1,1,1],"translation":[0,0,0]},"name":"image","visible":true,"channels":[],"storage":{"levels":1,"pyramid":false,"dtype":"uint16","dtypeBytes":2,"channels":1,"level0ShapeZyx":[1030,2387,1422],"level0ChunkZyx":[160,640,640],"level0ChunkBytes":131072000,"coarsestShapeZyx":[1030,2387,1422],"coarsestChunkZyx":[160,640,640],"coarsestChunkBytes":131072000,"coarsestLevelBytes":6992381320,"finest3dLevel":null,"overview3d":false,"fitView2dDecodeBytes":6291456000,"suggestedChunkZyx":[64,128,128],"threeDError":"Cannot render 3D: …","threeDWarning":null,"twoDError":null}}"#,
         )
         .unwrap();
         let storage = layer.storage.unwrap();
@@ -2631,7 +2699,7 @@ mod tests {
             "http://h/v1/datasets/demo/layers/3/visibility"
         );
         assert!(object_markers_url("http://h", "demo", &[], &[], 1000, 2)
-            .starts_with("http://h/v1/datasets/demo/objects-3d?budget=1000&v=2&overlays="));
+            .starts_with("http://h/v1/datasets/demo/objects-3d?render=markers-v6&budget=1000&v=2&overlays="));
         assert_eq!(frames_socket_url("http://h:1"), "ws://h:1/v1/frames");
         assert_eq!(frames_socket_url("https://h"), "wss://h/v1/frames");
         assert_eq!(
@@ -2771,6 +2839,7 @@ mod tests {
         assert_eq!(adaptive_plane_tile_edge([4.25, 3.0]), 128);
         assert_eq!(adaptive_plane_tile_edge([20.0, 10.0]), 64);
         let body = serde_json::to_value(SceneChunksRequest {
+            source_key: None,
             layer_id: 1,
             level: 2,
             source_index: 0,

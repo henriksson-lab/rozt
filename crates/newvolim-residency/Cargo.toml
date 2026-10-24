@@ -6,6 +6,7 @@ license = "MPL-2.0"
 description = "The demand-driven residency loop as a client: scene plan, chunk cache, page assembly and dispatch packing, host-independent"
 
 [dependencies]
+newvolim-protocol = { path = "../newvolim-protocol" }
 palace-core = { path = "../../palace-dev/palace-core", default-features = false }
 serde = { version = "1", features = ["derive"] }
 

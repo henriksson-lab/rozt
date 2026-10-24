@@ -5,3 +5,5 @@
 pub mod render_budget;
 pub mod routes;
 pub mod session;
+
+pub mod comparison_slice;

@@ -37,7 +37,7 @@ pub const MAX_PORTABLE_SCENE_CHANNELS: usize = PAGE_COUNT as usize * PAGE_COUNT 
 /// behaviour.
 #[derive(Debug, PartialEq)]
 pub struct PortableSceneGpuPacket {
-    pub config: [u32; 200],
+    pub config: [u32; 264],
     pub page_table: Vec<u32>,
     pub rays: Vec<u32>,
 }
@@ -739,14 +739,14 @@ fn portable_scene_f32_bits(value: f64, field: &str) -> Result<u32, String> {
     Ok(narrowed.to_bits())
 }
 
-/// Fixed 64-byte layer records for the future native scene raymarch shader. The record is kept
+/// Fixed 128-byte layer records for the future native scene raymarch shader. The record is kept
 /// separate from the current one-volume frame uniform so scene page ownership cannot be inferred
 /// from a channel's ordinal position.
-pub fn pack_portable_scene_layers(scene: &NativePortableSceneInput) -> Result<[u32; 64], String> {
+pub fn pack_portable_scene_layers(scene: &NativePortableSceneInput) -> Result<[u32; 128], String> {
     if scene.layers.len() > PAGE_COUNT as usize {
         return Err("portable scene exceeds four layer records".into());
     }
-    let mut packed = [0_u32; 64];
+    let mut packed = [0_u32; 128];
     let mut channel_table_offset = 0_u32;
     for (index, layer) in scene.layers.iter().enumerate() {
         if layer.scalar_type != PortableScalarType::Uint16 {
@@ -761,7 +761,7 @@ pub fn pack_portable_scene_layers(scene: &NativePortableSceneInput) -> Result<[u
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| "portable scene voxel origin exceeds GPU record range".to_owned())?;
-        let base = index * 16;
+        let base = index * 32;
         packed[base..base + 8].copy_from_slice(&[
             layer.dimensions_xyz[0],
             layer.dimensions_xyz[1],
@@ -780,6 +780,19 @@ pub fn pack_portable_scene_layers(scene: &NativePortableSceneInput) -> Result<[u
             portable_scene_f32_bits(layer.transform.translation[1], "layer translation")?,
             portable_scene_f32_bits(layer.transform.translation[2], "layer translation")?,
         ]);
+        let inverse = layer.transform.placement.inverse()?;
+        let matrix = inverse.rotation_matrix();
+        for row in 0..3 {
+            for column in 0..4 {
+                let value = if column < 3 {
+                    matrix[row][column]
+                } else {
+                    inverse.translation_xyz[row]
+                };
+                packed[base + 16 + row * 4 + column] =
+                    portable_scene_f32_bits(value, "inverse rigid placement")?;
+            }
+        }
         channel_table_offset = channel_table_offset
             .checked_add(layer.channels.len() as u32)
             .ok_or_else(|| "portable scene channel table offset overflows u32".to_owned())?;
@@ -874,7 +887,7 @@ pub fn prepare_portable_scene_gpu_packet(
     let layer_records = pack_portable_scene_layers(&input.draw.scene)?;
     let channel_records = pack_portable_scene_channels(&input.draw.scene)?;
     let ranges = portable_scene_ray_ranges(input)?;
-    let mut config = [0_u32; 200];
+    let mut config = [0_u32; 264];
     config[..5].copy_from_slice(&[
         input.draw.extent_pixels[0],
         input.draw.extent_pixels[1],
@@ -883,8 +896,8 @@ pub fn prepare_portable_scene_gpu_packet(
         u32::try_from(input.draw.annotation_words.len() / PortableAnnotationPrimitive::WORDS)
             .map_err(|_| "portable scene annotation count overflows u32")?,
     ]);
-    config[8..72].copy_from_slice(&layer_records);
-    config[72..200].copy_from_slice(&channel_records);
+    config[8..136].copy_from_slice(&layer_records);
+    config[136..264].copy_from_slice(&channel_records);
     let mut page_table = Vec::new();
     for layer in &input.draw.scene.layers {
         let words = layer
@@ -1991,6 +2004,8 @@ struct Layer {
   scale_x: f32, scale_y: f32, scale_z: f32,
   translation_x: f32, translation_y: f32, translation_z: f32,
   _pad0: u32, _pad1: u32,
+  scene_to_source0: vec4f, scene_to_source1: vec4f, scene_to_source2: vec4f,
+  _placement_pad: vec4u,
 }
 struct Channel {
   page_offset: u32, page_count: u32, window_start: f32, window_end: f32,
@@ -2045,7 +2060,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       var sample_colour = vec3f(0.0); var sample_opacity = 0.0; var table_offset = 0u;
       for (var layer_index = 0u; layer_index < scene.layer_count; layer_index = layer_index + 1u) {
         let layer = scene.layers[layer_index];
-        let voxel = (world - vec3f(layer.translation_x, layer.translation_y, layer.translation_z)) /
+        let source_world=vec3f(dot(layer.scene_to_source0,vec4f(world,1.0)),dot(layer.scene_to_source1,vec4f(world,1.0)),dot(layer.scene_to_source2,vec4f(world,1.0)));
+        let voxel = (source_world - vec3f(layer.translation_x, layer.translation_y, layer.translation_z)) /
           vec3f(layer.scale_x, layer.scale_y, layer.scale_z) - vec3f(f32(layer.origin_x), f32(layer.origin_y), f32(layer.origin_z));
         var layer_colour = vec3f(0.0); var layer_opacity = 0.0;
         // Voxel-centred: nearest voxel, inside [-0.5, dimension - 0.5).
@@ -2438,13 +2454,13 @@ mod tests {
         let packed = pack_portable_scene_layers(&scene).unwrap();
         let channels = pack_portable_scene_channels(&scene).unwrap();
         assert_eq!(&packed[..8], &[2, 2, 2, 1, 0, 0, 0, 0]);
-        assert_eq!(&packed[16..24], &[2, 2, 2, 1, 9, 8, 7, 1]);
+        assert_eq!(&packed[32..40], &[2, 2, 2, 1, 9, 8, 7, 1]);
         assert_eq!(&channels[..2], &[0, 1]);
         assert_eq!(&channels[8..10], &[1, 1]);
         assert_eq!(channels[5], 1.0_f32.to_bits());
         assert_eq!(channels[6], 0.0_f32.to_bits());
         assert_eq!(
-            packed[24..30],
+            packed[40..46],
             [
                 2.0_f32.to_bits(),
                 3.0_f32.to_bits(),
@@ -2482,6 +2498,24 @@ mod tests {
 
     /// The typed packet test above is adapter-free; this opt-in check additionally asks the
     /// local backend to validate the scene shader's resource layout and bounded world-ray loop.
+    #[test]
+    #[ignore = "requires a local WGPU adapter"]
+    fn rotated_anisotropic_scene_samples_native_voxels() {
+        let pose=newvolim_scene::RigidPlacement::new([0.5;4],[100.,-20.,30.]).unwrap();
+        let transform=LayerTransform::new([2.,3.,4.],[5.,6.,7.]).unwrap().with_placement(pose).unwrap();
+        let transfer=PortableChannelTransfer{color_srgb:[255,0,0],window_start:0.,window_end:1.,opacity:1.,inverted:false};
+        let scene=NativePortableSceneInput::new(NativePortableFrameInput::new(vec![NativeLayerDescriptor{layer_id:LayerId(0),page_offset:0,page_count:1,transform}],PortablePageSubmission::from_uploads([PortablePageUpload{page:0,words:vec![1,0]}]).unwrap()).unwrap(),vec![newvolim_render::PortableSceneLayerInput{layer_id:LayerId(0),transform,voxel_origin_xyz:[0;3],dimensions_xyz:[2,1,1],scalar_type:PortableScalarType::Uint16,channels:vec![newvolim_render::PortableVolumeChannel{page_offset:0,page_count:1,transfer}]}]).unwrap();
+        let rays=(0..2).map(|x| {
+            let origin=transform.voxel_to_world([x as f64,0.,-2.]);let direction=pose.rotate([0.,0.,1.]);
+            newvolim_render::PortableWorldRay::new(origin,direction).unwrap()
+        }).collect();
+        let camera=newvolim_render::NativePortableSceneCameraDrawInput::new(newvolim_render::NativePortableSceneDrawInput::new(scene,[2,1],Vec::new()).unwrap(),rays).unwrap();
+        let rendered=render_portable_scene_camera_draw(&camera,0).unwrap();
+        assert!(rendered.rgba[0][0]>0 && rendered.rgba[0][3]>0);
+        assert_eq!(rendered.rgba[1],[0;4]);
+        assert!(rendered.ray_distances[0].is_finite());assert!(rendered.ray_distances[1].is_infinite());
+    }
+
     #[test]
     #[ignore = "requires a local WGPU adapter"]
     fn scene_shader_compiles_on_a_local_adapter() {

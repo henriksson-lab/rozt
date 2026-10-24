@@ -53,6 +53,11 @@ const fn unaudited(operation: Operation) -> Operation {
 }
 
 pub const OPERATIONS: &[Operation] = &[
+    op("PUT", "/v1/datasets/{dataset}/layers/{layer}/placement", "display.layer_placement", View),
+    op("POST", "/v1/datasets/{dataset}/layers/restore", "display.comparison_restore", View),
+    op("POST", "/v1/datasets/{dataset}/instance-overlays", "display.instance_overlays", Read),
+    op("GET", "/v1/datasets/{dataset}/annotations/instances", "annotations.instance_sources", Read),
+    op("GET", "/v1/datasets/{dataset}/annotations/instance-owners", "annotations.instance_owners", Read),
     // Service and sign-in.
     op("GET", "/health", "health", Public),
     op("GET", "/v1/auth/session", "auth.session", Public),
@@ -705,8 +710,32 @@ pub const OPERATIONS: &[Operation] = &[
     ),
     op(
         "PUT",
+        "/v1/datasets/{dataset}/layers/state",
+        "display.layers_state",
+        View,
+    ),
+    op(
+        "DELETE",
+        "/v1/datasets/{dataset}/layers/{layer}",
+        "display.layer_remove",
+        View,
+    ),
+    op(
+        "PUT",
         "/v1/datasets/{dataset}/layers/{layer}/visibility",
         "display.layer_visibility",
+        View,
+    ),
+    op(
+        "PUT",
+        "/v1/datasets/{dataset}/layers/{layer}/order",
+        "display.layer_order",
+        View,
+    ),
+    op(
+        "PUT",
+        "/v1/datasets/{dataset}/layers/{layer}/transform",
+        "display.layer_transform",
         View,
     ),
     op(

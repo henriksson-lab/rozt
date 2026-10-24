@@ -5,6 +5,7 @@
 
 use std::fmt;
 
+pub use newvolim_protocol::RigidPlacement;
 use serde::{Deserialize, Serialize};
 
 /// QuPath-compatible vector annotations, shared by the browser editor and server storage.
@@ -52,6 +53,35 @@ pub enum AnnotationGeometry {
 }
 
 impl AnnotationGeometry {
+    /// Transport a physical source annotation through its image instance, keeping
+    /// the stored source geometry unchanged. Vectors use no translation.
+    pub fn mapped_between_images(&self, source: LayerTransform, target: LayerTransform) -> Self {
+        let point = |p| target.voxel_to_world(source.world_to_voxel(p));
+        let vector = |v| target.voxel_direction_to_world(source.world_direction_to_voxel(v));
+        match self {
+            Self::Point(p) => Self::Point(point(*p)),
+            Self::Polyline(p) => Self::Polyline(p.iter().copied().map(point).collect()),
+            Self::Polygon(p) => Self::Polygon(p.iter().copied().map(point).collect()),
+            Self::TriangleMesh {
+                vertices,
+                triangles,
+                wireframe,
+            } => Self::TriangleMesh {
+                vertices: vertices.iter().copied().map(point).collect(),
+                triangles: triangles.clone(),
+                wireframe: *wireframe,
+            },
+            Self::Rectangle { center, half_axes } => Self::Rectangle {
+                center: point(*center),
+                half_axes: half_axes.map(vector),
+            },
+            Self::Ellipse { center, radii } => Self::Ellipse {
+                center: point(*center),
+                radii: radii.map(vector),
+            },
+        }
+    }
+
     pub fn validate(&self) -> Result<(), SceneError> {
         let points: &[PhysicalVec3] = match self {
             Self::Point(point) => std::slice::from_ref(point),
@@ -190,14 +220,18 @@ fn opaque_annotation() -> f32 {
 /// camera, picking, and orthogonal-view geometry for the common anisotropic case.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub struct LayerTransform {
+    /// Immutable authored scale/origin; placement is applied afterwards.
     pub scale: PhysicalVec3,
     pub translation: PhysicalVec3,
+    #[serde(default, skip_serializing_if = "RigidPlacement::is_identity")]
+    pub placement: RigidPlacement,
 }
 
 impl LayerTransform {
     pub const IDENTITY: Self = Self {
         scale: [1.0, 1.0, 1.0],
         translation: [0.0, 0.0, 0.0],
+        placement: RigidPlacement::IDENTITY,
     };
 
     pub fn new(scale: PhysicalVec3, translation: PhysicalVec3) -> Result<Self, SceneError> {
@@ -210,25 +244,80 @@ impl LayerTransform {
         if translation.iter().any(|value| !value.is_finite()) {
             return Err(SceneError::InvalidTranslation(translation));
         }
-        Ok(Self { scale, translation })
+        Ok(Self {
+            scale,
+            translation,
+            placement: RigidPlacement::IDENTITY,
+        })
+    }
+
+    pub fn with_placement(mut self, placement: RigidPlacement) -> Result<Self, SceneError> {
+        self.placement = placement
+            .validated()
+            .map_err(SceneError::InvalidPlacement)?;
+        Ok(self)
+    }
+
+    pub fn voxel_direction_to_world(self, direction: PhysicalVec3) -> PhysicalVec3 {
+        self.placement.rotate(std::array::from_fn(|axis| {
+            direction[axis] * self.scale[axis]
+        }))
+    }
+
+    /// Transform a source-voxel normal by inverse transpose, then normalize.
+    pub fn voxel_normal_to_world(self, normal: PhysicalVec3) -> Option<PhysicalVec3> {
+        let n = self
+            .placement
+            .rotate(std::array::from_fn(|axis| normal[axis] / self.scale[axis]));
+        let largest = n.iter().map(|x| x.abs()).fold(0., f64::max);
+        if largest == 0. || !largest.is_finite() {
+            return None;
+        }
+        let n = n.map(|x| x / largest);
+        let length = n.iter().map(|x| x * x).sum::<f64>().sqrt();
+        Some(n.map(|x| x / length))
+    }
+
+    /// Conservative scene AABB from all eight source corners, including oblique poses.
+    pub fn voxel_bounds_to_world(self, low: PhysicalVec3, high: PhysicalVec3) -> [PhysicalVec3; 2] {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for corner in 0..8 {
+            let p = self.voxel_to_world(std::array::from_fn(|d| {
+                if corner & (1 << d) == 0 {
+                    low[d]
+                } else {
+                    high[d]
+                }
+            }));
+            for d in 0..3 {
+                lo[d] = lo[d].min(p[d]);
+                hi[d] = hi[d].max(p[d]);
+            }
+        }
+        [lo, hi]
     }
 
     /// Maps a voxel coordinate to physical space without assuming cubic voxels.
     pub fn voxel_to_world(self, voxel: PhysicalVec3) -> PhysicalVec3 {
-        std::array::from_fn(|axis| self.translation[axis] + voxel[axis] * self.scale[axis])
+        self.placement.transform_point(std::array::from_fn(|axis| {
+            self.translation[axis] + voxel[axis] * self.scale[axis]
+        }))
     }
 
     /// Maps a physical world coordinate into this layer's local voxel space. Layer scales are
     /// strictly positive by construction, so this is the exact inverse of [`Self::voxel_to_world`]
     /// without introducing a cubic-voxel assumption.
     pub fn world_to_voxel(self, world: PhysicalVec3) -> PhysicalVec3 {
-        std::array::from_fn(|axis| (world[axis] - self.translation[axis]) / self.scale[axis])
+        let source = self.placement.inverse_point(world);
+        std::array::from_fn(|axis| (source[axis] - self.translation[axis]) / self.scale[axis])
     }
 
     /// Maps a physical world-space direction into local voxel units. Translation intentionally
     /// does not participate, which lets camera and pick rays share this transform safely.
     pub fn world_direction_to_voxel(self, direction: PhysicalVec3) -> PhysicalVec3 {
-        std::array::from_fn(|axis| direction[axis] / self.scale[axis])
+        let source = self.placement.inverse_rotate(direction);
+        std::array::from_fn(|axis| source[axis] / self.scale[axis])
     }
 }
 
@@ -478,16 +567,35 @@ impl Scene {
             .position(|layer| layer.id == id)
             .map(|index| self.layers.remove(index))
     }
+
+    /// Exchange two existing layer positions without changing either identity. Rendering order
+    /// is scene order, so this is the only mutation needed by the image-instance sidebar.
+    pub fn swap_layers(&mut self, left: LayerId, right: LayerId) -> Result<(), SceneError> {
+        let left_index = self
+            .layers
+            .iter()
+            .position(|layer| layer.id == left)
+            .ok_or(SceneError::MissingLayer(left))?;
+        let right_index = self
+            .layers
+            .iter()
+            .position(|layer| layer.id == right)
+            .ok_or(SceneError::MissingLayer(right))?;
+        self.layers.swap(left_index, right_index);
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SceneError {
     DuplicateLayerId(LayerId),
+    MissingLayer(LayerId),
     DuplicateLabelValue(u32),
     DuplicateAnnotationId(AnnotationId),
     InvalidOpacity(f32),
     InvalidScale(PhysicalVec3),
     InvalidTranslation(PhysicalVec3),
+    InvalidPlacement(String),
     InvalidWindow { start: f64, end: f64 },
     InvalidAnnotationCoordinate,
     InvalidAnnotationBasis,
@@ -499,6 +607,7 @@ impl fmt::Display for SceneError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DuplicateLayerId(id) => write!(formatter, "duplicate layer id {}", id.0),
+            Self::MissingLayer(id) => write!(formatter, "scene has no layer {}", id.0),
             Self::DuplicateLabelValue(value) => {
                 write!(formatter, "duplicate label palette value {value}")
             }
@@ -510,6 +619,7 @@ impl fmt::Display for SceneError {
             Self::InvalidTranslation(translation) => {
                 write!(formatter, "invalid physical translation {translation:?}")
             }
+            Self::InvalidPlacement(message) => write!(formatter, "invalid rigid placement: {message}"),
             Self::InvalidWindow { start, end } => {
                 write!(formatter, "invalid channel window [{start}, {end}]")
             }
@@ -535,6 +645,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn source_annotation_geometry_follows_instance_without_editing_original() {
+        let source = LayerTransform::new([0.5, 1., 2.], [3., 4., 5.]).unwrap();
+        let q = std::f64::consts::FRAC_1_SQRT_2;
+        let target = source
+            .with_placement(RigidPlacement::new([0., 0., q, q], [10., 20., 30.]).unwrap())
+            .unwrap();
+        let geometry = AnnotationGeometry::Rectangle {
+            center: source.voxel_to_world([2., 3., 4.]),
+            half_axes: [[1., 0., 0.], [0., 2., 0.]],
+        };
+        let before = geometry.clone();
+        let moved = geometry.mapped_between_images(source, target);
+        let AnnotationGeometry::Rectangle { center, half_axes } = moved else {
+            panic!("geometry kind changed")
+        };
+        for (a, b) in center.into_iter().zip([3., 24., 43.]) {
+            assert!((a - b).abs() < 1e-12);
+        }
+        assert!(half_axes[0][0].abs() < 1e-12 && (half_axes[0][1] - 1.).abs() < 1e-12);
+        assert!((half_axes[1][0] + 2.).abs() < 1e-12 && half_axes[1][1].abs() < 1e-12);
+        assert_eq!(geometry, before);
+    }
+
+    #[test]
     fn anisotropic_transform_preserves_each_axis() {
         let transform = LayerTransform::new([0.5, 0.5, 5.0], [10.0, 20.0, 30.0]).unwrap();
 
@@ -550,6 +684,72 @@ mod tests {
             transform.world_direction_to_voxel([1.0, 2.0, 10.0]),
             [2.0, 4.0, 2.0]
         );
+    }
+
+    #[test]
+    fn rigid_instance_placement_preserves_authored_anisotropic_calibration() {
+        let q = std::f64::consts::FRAC_1_SQRT_2;
+        let source = LayerTransform::new([2., 3., 5.], [10., 20., 30.]).unwrap();
+        let placed = source
+            .with_placement(RigidPlacement::new([0., 0., q, q], [100., -10., 7.]).unwrap())
+            .unwrap();
+        assert_eq!(placed.scale, source.scale);
+        assert_eq!(placed.translation, source.translation);
+        let v = [1., 2., 3.];
+        let world = placed.voxel_to_world(v);
+        for (a, b) in world.into_iter().zip([74., 2., 52.]) {
+            assert!((a - b).abs() < 1e-12);
+        }
+        for (a, b) in placed.world_to_voxel(world).into_iter().zip(v) {
+            assert!((a - b).abs() < 1e-12);
+        }
+        let direction = [1., -2., 3.];
+        let physical = placed.voxel_direction_to_world(direction);
+        for (a, b) in placed
+            .world_direction_to_voxel(physical)
+            .into_iter()
+            .zip(direction)
+        {
+            assert!((a - b).abs() < 1e-12);
+        }
+        let n = placed.voxel_normal_to_world([1., 1., 0.]).unwrap();
+        let tangent = placed.voxel_direction_to_world([1., -1., 0.]);
+        assert!(n.iter().zip(tangent).map(|(a, b)| a * b).sum::<f64>().abs() < 1e-12);
+        assert_eq!(source.placement, RigidPlacement::IDENTITY);
+    }
+
+    #[test]
+    fn rotated_bounds_cover_all_corners_and_legacy_json_stays_compatible() {
+        let a = std::f64::consts::FRAC_PI_8;
+        let p = RigidPlacement::new([0., 0., a.sin(), a.cos()], [0.; 3]).unwrap();
+        let t = LayerTransform::new([1., 2., 3.], [0.; 3])
+            .unwrap()
+            .with_placement(p)
+            .unwrap();
+        let [lo, hi] = t.voxel_bounds_to_world([-0.5; 3], [3.5, 4.5, 5.5]);
+        assert!(lo[0] < -6. && hi[0] > 3.); // min/max are not one diagonal pair
+        for bits in 0..8 {
+            let v = std::array::from_fn(|d| {
+                if bits & (1 << d) == 0 {
+                    -0.5
+                } else {
+                    [3.5, 4.5, 5.5][d]
+                }
+            });
+            let q = t.voxel_to_world(v);
+            for d in 0..3 {
+                assert!(q[d] >= lo[d] && q[d] <= hi[d]);
+            }
+        }
+        let legacy = r#"{"scale":[1,2,3],"translation":[10,20,30]}"#;
+        let source: LayerTransform = serde_json::from_str(legacy).unwrap();
+        assert!(source.placement.is_identity());
+        assert!(serde_json::to_value(source)
+            .unwrap()
+            .get("placement")
+            .is_none());
+        let encoded = serde_json::to_string(&t).unwrap();
+        assert_eq!(serde_json::from_str::<LayerTransform>(&encoded).unwrap(), t);
     }
 
     #[test]
@@ -596,13 +796,26 @@ mod tests {
         scene
             .insert_layer(Layer::image(LayerId(7), "kidney", transform, Vec::new()))
             .unwrap();
+        scene
+            .insert_layer(Layer::image(LayerId(8), "vessels", transform, Vec::new()))
+            .unwrap();
 
         assert_eq!(scene.layers()[0].name, "kidney");
         assert!(scene
             .insert_layer(Layer::image(LayerId(7), "duplicate", transform, Vec::new()))
             .is_err());
+        scene.swap_layers(LayerId(7), LayerId(8)).unwrap();
+        assert_eq!(
+            scene
+                .layers()
+                .iter()
+                .map(|layer| layer.id)
+                .collect::<Vec<_>>(),
+            [LayerId(8), LayerId(7)]
+        );
+        assert!(scene.swap_layers(LayerId(7), LayerId(99)).is_err());
         assert!(scene.remove_layer(LayerId(7)).is_some());
-        assert!(scene.layers().is_empty());
+        assert_eq!(scene.layers().len(), 1);
     }
 
     #[test]

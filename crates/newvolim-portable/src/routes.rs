@@ -298,6 +298,10 @@ pub const ANNOTATION_PICK_STYLE: OverlayStyle = OverlayStyle {
     line_radius: 0.25,
 };
 
+/// Typed landmarks are navigation handles, not data-scaled glyphs. Keep their projected radius
+/// legible at fit-to-volume zoom while retaining their exact physical centre and depth.
+pub const LANDMARK_MIN_SCREEN_RADIUS: f32 = 6.0;
+
 /// Adapter from persisted physical NGFF annotations to the fitted Palace camera. Palace retains
 /// raw `[z, y, x]` array ordering, while the session owns the physical `[x, y, z]` transform.
 pub struct DesktopAnnotationProjector<'a> {
@@ -621,6 +625,14 @@ pub fn project_session_annotation_records(
     for (annotation, overlay) in session.annotations().iter().zip(&overlays) {
         match project_annotation_overlays(std::slice::from_ref(overlay), extent, &projector) {
             Ok(mut projected) => {
+                if session.is_landmark_annotation(annotation.id) {
+                    for primitive in &mut projected {
+                        if primitive.kind == newvolim_render::PortableAnnotationPrimitiveKind::Point
+                        {
+                            primitive.radius = primitive.radius.max(LANDMARK_MIN_SCREEN_RADIUS);
+                        }
+                    }
+                }
                 if annotation.label.starts_with("\0rozt-object:") {
                     for primitive in &mut projected {
                         for vertex in &mut primitive.vertices {
@@ -783,7 +795,7 @@ pub fn native_portable_scene_camera_draw_for_session(
         annotations,
     )
     .map_err(|error| error.to_string())?;
-    let rays = portable_scene_world_rays(&root, size, controls, &scene)?;
+    let rays = portable_scene_world_rays(session, &root, size, controls)?;
     newvolim_render::NativePortableSceneCameraDrawInput::new(draw, rays)
         .map_err(|error| error.to_string())
 }
@@ -1249,7 +1261,10 @@ pub fn portable_linear_premultiplied_to_srgb8(linear: [f32; 4]) -> [u8; 4] {
     ]
 }
 
-fn portable_scalar_value(scalar_type: newvolim_render::PortableScalarType, word: u32) -> f32 {
+pub(crate) fn portable_scalar_value(
+    scalar_type: newvolim_render::PortableScalarType,
+    word: u32,
+) -> f32 {
     match scalar_type {
         newvolim_render::PortableScalarType::Uint8
         | newvolim_render::PortableScalarType::Uint16
@@ -1477,19 +1492,41 @@ pub fn layer_world_box(
     origin: [u64; 3],
     dimensions: [u32; 3],
 ) -> ([f32; 3], [f32; 3]) {
-    let corner = |offset: f64| -> [f32; 3] {
-        std::array::from_fn(|axis| {
-            (transform.translation[axis] + transform.scale[axis] * (origin[axis] as f64 + offset))
-                as f32
+    let low = origin.map(|v| v as f64 - 0.5);
+    let high = std::array::from_fn(|d| origin[d] as f64 + f64::from(dimensions[d]) - 0.5);
+    let [lo, hi] = transform.voxel_bounds_to_world(low, high);
+    (lo.map(|v| v as f32), hi.map(|v| v as f32))
+}
+
+/// A channel's scalar pages remain in their authored physical box. Scene bounds
+/// use layer_world_box; sampling uses this unplaced box plus an inverse rigid map.
+fn source_layer_world_box(
+    mut transform: newvolim_scene::LayerTransform,
+    origin: [u64; 3],
+    dimensions: [u32; 3],
+) -> ([f32; 3], [f32; 3]) {
+    transform.placement = newvolim_scene::RigidPlacement::IDENTITY;
+    layer_world_box(transform, origin, dimensions)
+}
+
+fn scene_to_source_rows(
+    transform: newvolim_scene::LayerTransform,
+) -> Result<[[f32; 4]; 3], String> {
+    let inverse = transform.placement.inverse()?;
+    let matrix = inverse.rotation_matrix();
+    let rows = std::array::from_fn(|i| {
+        std::array::from_fn(|j| {
+            if j < 3 {
+                matrix[i][j] as f32
+            } else {
+                inverse.translation_xyz[i] as f32
+            }
         })
-    };
-    let minimum = corner(-0.5);
-    let maximum: [f32; 3] = std::array::from_fn(|axis| {
-        (transform.translation[axis]
-            + transform.scale[axis] * (origin[axis] as f64 + f64::from(dimensions[axis]) - 0.5))
-            as f32
     });
-    (minimum, maximum)
+    if rows.iter().flatten().any(|v| !v.is_finite()) {
+        return Err("image placement exceeds renderer coordinate range".into());
+    }
+    Ok(rows)
 }
 
 /// Which renderer produced a route's frame. Kept so a test can assert that a pick was tested
@@ -1718,7 +1755,7 @@ pub fn palace_dvr_scene_from_native_camera(
     let pages = &scene.frame.page_submission.pages;
     let mut layers = Vec::new();
     for layer in &scene.layers {
-        let (minimum, maximum) = layer_world_box(
+        let (minimum, maximum) = source_layer_world_box(
             layer.transform,
             layer.voxel_origin_xyz,
             layer.dimensions_xyz,
@@ -1775,7 +1812,9 @@ pub fn palace_dvr_scene_from_native_camera(
                 .ok_or("scene transfer is invalid")?;
             channels.push(
                 palace_core::gpu::PortableDvrSceneChannel::new(volume, transfer)
-                    .with_scalar_encoding(palace_scalar_encoding(layer.scalar_type)),
+                    .with_scalar_encoding(palace_scalar_encoding(layer.scalar_type))
+                    .with_scene_to_source(scene_to_source_rows(layer.transform)?)
+                    .ok_or("scene channel has invalid rigid placement")?,
             );
         }
         layers.push(
@@ -2187,6 +2226,24 @@ pub struct PreparedDemandScene {
     surface_events: Vec<Option<palace_core::gpu::PortableSurfaceEvent>>,
 }
 
+fn fixed_reference_geometry(
+    session: &LocalSession,
+) -> Result<(newvolim_scene::LayerTransform, [u32; 3]), String> {
+    let dimensions = session
+        .summary()
+        .voxel_shape_xyz
+        .ok_or("reference dataset has no spatial shape")?;
+    let dimensions = dimensions
+        .map(u32::try_from)
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "reference dimensions exceed renderer range")?;
+    let transform = session
+        .portable_level_transform(0)
+        .map_err(|e| e.to_string())?;
+    Ok((transform, [dimensions[0], dimensions[1], dimensions[2]]))
+}
+
 pub fn prepare_demand_scene(
     session: &LocalSession,
     request: NativePortableDrawRequest,
@@ -2275,13 +2332,13 @@ fn prepare_demand_scene_inner(
             .map(|layer| layer.maximum[axis])
             .fold(f32::NEG_INFINITY, f32::max)
     });
-    let reference = &layers[0];
+    let (reference_transform, reference_dimensions) = fixed_reference_geometry(session)?;
     let rays = if include_rays {
         portable_demand_world_rays(
-            reference.dimensions,
+            reference_dimensions,
             size,
             controls,
-            reference.transform,
+            reference_transform,
             scene_minimum,
             scene_maximum,
         )?
@@ -2413,8 +2470,8 @@ pub fn assemble_demand_scene(
             }
             let volume = palace_core::gpu::PortableDvrVolumeLevel::new_demand_resident(
                 layer.dimensions,
-                layer.minimum,
-                layer.maximum,
+                source_layer_world_box(layer.transform, [0; 3], layer.dimensions).0,
+                source_layer_world_box(layer.transform, [0; 3], layer.dimensions).1,
                 pages,
             )
             .ok_or("demand-driven scene volume is invalid")?;
@@ -2437,7 +2494,9 @@ pub fn assemble_demand_scene(
                     .ok_or("residency tag is outside the portable key")?,
                 )
                 .with_scalar_encoding(palace_scalar_encoding(layer.scalar_type))
-                .with_render_mode(mode, selected.state.isosurface_value),
+                .with_render_mode(mode, selected.state.isosurface_value)
+                .with_scene_to_source(scene_to_source_rows(layer.transform)?)
+                .ok_or("demand scene channel has invalid rigid placement")?,
             );
             loop_index += 1;
         }
@@ -3098,29 +3157,25 @@ pub fn portable_xy_line_profile(
 }
 
 pub fn portable_pyramid_shapes_xyz(session: &LocalSession) -> Result<Vec<[u32; 3]>, String> {
-    let limits = LayerRenderLimits::new(4, 4);
-    let base = session
-        .local_layer_render_requests(limits)
-        .map_err(|error| error.to_string())?
+    let primary = session
+        .layer_channels()
         .into_iter()
-        .next()
-        .ok_or_else(|| "no image layer to inspect".to_owned())?;
-    let mut shapes = Vec::new();
-    for level in 0.. {
-        let Ok(requests) = session.local_layer_render_requests_at_level(limits, level) else {
-            break;
-        };
-        let Some(request) = requests
-            .into_iter()
-            .find(|request| request.layer.layer_id == base.layer.layer_id)
-        else {
-            break;
-        };
-        shapes.push(std::array::from_fn(|axis| {
-            u32::try_from(request.source.spatial_shape(axis)).unwrap_or(u32::MAX)
-        }));
-    }
-    Ok(shapes)
+        .find(|l| l.instance_id == "primary")
+        .ok_or("image stack has no primary reference")?;
+    let (levels, _) = session
+        .layer_storage(newvolim_scene::LayerId(primary.layer_id))
+        .map_err(|e| e.to_string())?;
+    levels
+        .into_iter()
+        .map(|l| {
+            l.shape_xyz
+                .map(u32::try_from)
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .map(|s| [s[0], s[1], s[2]])
+                .map_err(|_| "reference pyramid shape exceeds u32".into())
+        })
+        .collect()
 }
 
 /// One native-resolution, source-aligned tile for an orthogonal browser cache. `cut` is expressed
@@ -3135,6 +3190,18 @@ pub fn portable_plane_tile_png(
     tile_edge: u32,
     window_overrides: &[(usize, [f64; 2])],
 ) -> Result<(Vec<u8>, [u32; 2]), String> {
+    if crate::comparison_slice::needs_common_frame(session) {
+        return crate::comparison_slice::tile(
+            session,
+            plane,
+            level,
+            cut,
+            tile_u,
+            tile_v,
+            tile_edge,
+            window_overrides,
+        );
+    }
     let limits = LayerRenderLimits::new(4, 4);
     let request = session
         .local_layer_render_requests_at_level(limits, level)
@@ -3798,6 +3865,56 @@ pub fn portable_orthogonal_slice_pngs_for_view(
     if !session.has_visible_image_layer() {
         return hidden_orthogonal_slices(session, crosshair_xyz, pane_size);
     }
+    if crate::comparison_slice::needs_common_frame(session) {
+        let shape = session
+            .summary()
+            .voxel_shape_xyz
+            .ok_or("reference image has no shape")?
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+        let crosshair = crosshair_xyz.unwrap_or(shape.map(|n| n / 2)).map(|n| n);
+        let crosshair = std::array::from_fn(|d| crosshair[d].min(shape[d].saturating_sub(1)));
+        let focus = focus_normalized_xyz
+            .map(|p| std::array::from_fn(|d| f64::from(p[d]) * f64::from(shape[d])))
+            .unwrap_or(crosshair.map(|n| f64::from(n) + 0.5));
+        let definitions = [
+            (OrthogonalPlane::Xy, 2),
+            (OrthogonalPlane::Xz, 1),
+            (OrthogonalPlane::Yz, 0),
+        ];
+        let mut rendered = Vec::new();
+        for (i, (plane, axis)) in definitions.into_iter().enumerate() {
+            rendered.push(crate::comparison_slice::viewport(
+                session,
+                plane,
+                crosshair[axis],
+                focus,
+                pane_size,
+                zooms[i],
+            )?);
+        }
+        let planes: [(u32, u32, Vec<u8>); 3] =
+            rendered.try_into().map_err(|_| "comparison plane count")?;
+        let pngs = planes
+            .iter()
+            .map(|p| {
+                palace_png::RgbaFrame::new(p.0, p.1, p.2.clone())
+                    .map(|image| palace_png::encode_rgba(&image))
+                    .map_err(|e| e.to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .try_into()
+            .map_err(|_| "comparison plane count")?;
+        return Ok((
+            pngs,
+            PortableOrthogonalViewSlices {
+                planes,
+                levels: [0; 3],
+                voxel_shape_xyz: shape,
+                crosshair_xyz: crosshair,
+                pyramid_shapes_xyz: portable_pyramid_shapes_xyz(session)?,
+            },
+        ));
+    }
     let limits = LayerRenderLimits::new(4, 4);
     let base = session
         .local_layer_render_requests(limits)
@@ -4004,16 +4121,16 @@ fn demand_scene_plan_inner(
     };
     let scene = prepare_demand_scene_inner(session, request, &levels, include_rays)?;
     let level_counts = demand_scene_level_counts(session)?;
-    let reference = &scene.layers[0];
+    let (reference_transform, reference_dimensions) = fixed_reference_geometry(session)?;
     let dimensions_zyx = [
-        reference.dimensions[2],
-        reference.dimensions[1],
-        reference.dimensions[0],
+        reference_dimensions[2],
+        reference_dimensions[1],
+        reference_dimensions[0],
     ];
     let spacing_zyx = [
-        reference.transform.scale[2].abs() as f32,
-        reference.transform.scale[1].abs() as f32,
-        reference.transform.scale[0].abs() as f32,
+        reference_transform.scale[2] as f32,
+        reference_transform.scale[1] as f32,
+        reference_transform.scale[0] as f32,
     ];
     let basis = palace_frame::camera_ray_basis_for_geometry(dimensions_zyx, spacing_zyx, controls)
         .map_err(|error| error.to_string())?;
@@ -4056,11 +4173,15 @@ fn demand_scene_plan_inner(
         }
         layers.push(newvolim_residency::PlanLayer {
             layer_id: layer.layer_id.0,
+            scalar_encoding: palace_scalar_encoding(layer.scalar_type) as u32,
+            source_key: { let source = session.layer_channels().into_iter().find(|s| s.layer_id == layer.layer_id.0).ok_or("scene source is absent")?;
+                serde_json::to_string(&(source.dataset_id, source.source_revision, session.timepoint())).map_err(|e| e.to_string())? },
             level: layer.level,
             dimensions_xyz: layer.dimensions,
             chunk_shape_xyz: layer.grid.chunk_shape_xyz(),
-            minimum: layer.minimum,
-            maximum: layer.maximum,
+            minimum: source_layer_world_box(layer.transform, [0; 3], layer.dimensions).0,
+            maximum: source_layer_world_box(layer.transform, [0; 3], layer.dimensions).1,
+            scene_to_source: scene_to_source_rows(layer.transform)?,
             channels,
         });
     }
@@ -4073,7 +4194,7 @@ fn demand_scene_plan_inner(
             right_zyx: basis.right,
             up_zyx: basis.up,
             focal_scale: basis.focal_scale,
-            translation_xyz: reference.transform.translation,
+            translation_xyz: reference_transform.translation,
             minimum: scene_minimum,
             maximum: scene_maximum,
         },
@@ -4775,32 +4896,26 @@ pub fn portable_camera_rays_xyz(
 /// physical world rays. The scene renderer then independently inverts every other layer's
 /// transform, so camera authority is never copied from an arbitrary layer ordinal.
 pub fn portable_scene_world_rays(
+    session: &LocalSession,
     root: &Path,
     size: FrameSize,
     controls: CameraControls,
-    scene: &newvolim_render::NativePortableSceneInput,
 ) -> Result<Vec<newvolim_render::PortableWorldRay>, String> {
-    let layer = scene
-        .layers
-        .first()
-        .ok_or_else(|| "portable scene has no reference layer".to_owned())?;
+    let (reference_transform, _) = fixed_reference_geometry(session)?;
     let local = portable_camera_rays_xyz(
         root,
         size,
         controls,
-        layer.voxel_origin_xyz,
-        layer.transform.scale.map(|value| value.abs() as f32),
+        [0; 3],
+        reference_transform.scale.map(|value| value.abs() as f32),
     )?;
     local
         .into_iter()
         .map(|ray| {
-            let global_origin = std::array::from_fn(|axis| {
-                f64::from(ray.origin_xyz[axis]) + layer.voxel_origin_xyz[axis] as f64
-            });
-            let world_origin = layer.transform.voxel_to_world(global_origin);
-            let raw_direction = std::array::from_fn(|axis| {
-                f64::from(ray.direction_xyz[axis]) * layer.transform.scale[axis]
-            });
+            let global_origin = std::array::from_fn(|axis| f64::from(ray.origin_xyz[axis]));
+            let world_origin = reference_transform.voxel_to_world(global_origin);
+            let raw_direction =
+                reference_transform.voxel_direction_to_world(ray.direction_xyz.map(f64::from));
             let length = raw_direction
                 .iter()
                 .map(|component| component * component)

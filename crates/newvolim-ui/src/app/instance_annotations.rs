@@ -1,0 +1,257 @@
+//! Native annotations remain attached to their source; display copies are view-local.
+use super::*;
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AnnotationDatasetSource {
+    pub dataset_id: String,
+    pub source_revision: String,
+    pub layers: Vec<AnnotationLayer>,
+}
+#[derive(serde::Deserialize)]
+struct Sources {
+    sources: Vec<AnnotationDatasetSource>,
+}
+
+impl Session {
+    pub(super) fn annotation_visible_for(self, instance: &str, layer: u64, default: bool) -> bool {
+        self.annotation_visibility
+            .get_untracked()
+            .get(&format!("annotation:{instance}:{layer}"))
+            .copied()
+            .unwrap_or(default)
+    }
+    pub(super) fn annotation_image(self) -> Option<LayerChannelSummary> {
+        let instance = self.annotation_instance.get_untracked();
+        self.layers
+            .get_untracked()
+            .into_iter()
+            .find(|l| l.instance_id == instance)
+    }
+    pub(super) fn annotation_dataset_id(self) -> Option<String> {
+        self.annotation_image()
+            .map(|l| l.dataset_id)
+            .or_else(|| self.dataset.get_untracked())
+    }
+    pub(super) fn refresh_peer_annotations(self) {
+        let Some(dataset) = self.dataset.get_untracked() else {
+            return;
+        };
+        let url = format!(
+            "{}/instances",
+            annotation_layers_url(&self.origin.get_untracked(), &dataset)
+        );
+        spawn_local(async move {
+            match get_json::<Sources>(&url).await {
+                Ok(sources) if self.dataset.get_untracked().as_ref() == Some(&dataset) => {
+                    self.peer_annotations.set(sources.sources)
+                }
+                Ok(_) => {}
+                Err(e) => self.fail(e),
+            }
+        });
+    }
+    pub(super) fn annotation_pointer_xyz(self, plane: Plane, uv: [f64; 2]) -> [f64; 3] {
+        let cut = self.crosshair.get_untracked()[plane.axes().2] as f64;
+        let mut reference_xyz = plane.frame().plane_to_xyz(uv, cut);
+        let (h, v, _) = plane.axes();
+        reference_xyz[h] -= 0.5;
+        reference_xyz[v] -= 0.5;
+        let layers = self.layers.get_untracked();
+        let Some(reference) = layers.iter().find(|l| l.layer_id == 0) else {
+            return reference_xyz;
+        };
+        self.annotation_image().map_or(reference_xyz, |owner| {
+            owner
+                .transform
+                .world_to_voxel(reference.transform.voxel_to_world(reference_xyz))
+        })
+    }
+    fn display_copy_for(
+        self,
+        mut item: Annotation,
+        image: &LayerChannelSummary,
+    ) -> Option<Annotation> {
+        if !image.visible {
+            return None;
+        }
+        let reference = self
+            .layers
+            .get_untracked()
+            .into_iter()
+            .find(|l| l.layer_id == 0)?;
+        if let Some(newvolim_protocol::AnnotationSemantic::Landmark(landmark)) =
+            item.semantic.as_mut()
+        {
+            if let LandmarkPosition::D2 { coordinates } = landmark.position {
+                if image.layer_id != 0 || !effective_placement(image).is_identity() {
+                    landmark.position = LandmarkPosition::D3 {
+                        coordinates: [coordinates[0], coordinates[1], 0.],
+                    };
+                }
+            }
+            if let LandmarkPosition::D3 { coordinates } = &mut landmark.position {
+                *coordinates = reference
+                    .transform
+                    .world_to_voxel(image.transform.voxel_to_world(*coordinates));
+                // The SVG canvas addresses pixel edges. Keep cut coordinates in voxel centres.
+            }
+        } else if image.layer_id != 0 || !effective_placement(image).is_identity() {
+            // Arbitrary oblique ROI contours are rendered by the 3D scene overlay, not as an
+            // incorrect unrotated 2D path. Typed 3D landmarks work in every plane below.
+            return None;
+        }
+        Some(item)
+    }
+    pub(super) fn annotation_display_copy(self, item: Annotation) -> Option<Annotation> {
+        self.display_copy_for(item, &self.annotation_image()?)
+    }
+    fn switch_annotation_image(self, instance: String) -> bool {
+        if self.annotation_create_inflight.get_value() {
+            self.fail("Wait for the annotation layer to finish loading before switching source");
+            return false;
+        }
+        self.landmark_pick_generation
+            .update_value(|g| *g = g.wrapping_add(1));
+        self.landmark_pick_inflight.set(false);
+        if self
+            .annotation_layers
+            .get_untracked()
+            .iter()
+            .any(|l| l.dirty)
+        {
+            self.fail("Save annotation changes before switching their source image");
+            return false;
+        }
+        self.annotation_instance.set(instance.clone());
+        let native = self
+            .layers
+            .get_untracked()
+            .into_iter()
+            .find(|l| l.instance_id == instance)
+            .and_then(|image| {
+                self.peer_annotations
+                    .get_untracked()
+                    .into_iter()
+                    .find(|s| s.dataset_id == image.dataset_id)
+            })
+            .map(|source| source.layers)
+            .unwrap_or_default();
+        self.annotation_layers.set(
+            native
+                .into_iter()
+                .map(|mut l| {
+                    l.visible = self.annotation_visible_for(&instance, l.id, l.visible);
+                    l
+                })
+                .collect(),
+        );
+        self.annotation_styles.set_value(HashMap::new());
+        self.annotation_undo.set_value(Vec::new());
+        self.annotation_layer.set(None);
+        self.selected_annotation.set(None);
+        self.refresh_annotations();
+        true
+    }
+}
+
+#[component]
+pub(super) fn AnnotationSourceControl() -> impl IntoView {
+    let session = expect_context::<Session>();
+    view! {
+        <label>"Landmark source image"
+            <select on:change=move |e| { session.switch_annotation_image(event_target_value(&e)); }>
+                {move || session.layers.get().into_iter().map(|l| {
+                    let id = l.instance_id.clone();
+                    view! { <option value=l.instance_id prop:selected=move || session.annotation_instance.get() == id>{l.dataset_id}</option> }
+                }).collect_view()}
+            </select>
+        </label>
+    }
+}
+
+#[component]
+pub(super) fn PeerLandmarks(plane: Plane, scale: f64) -> impl IntoView {
+    let session = expect_context::<Session>();
+    move || {
+        let _ = session.annotation_visibility.get();
+        let active = session.annotation_instance.get();
+        let images = session.layers.get();
+        let sources = session.peer_annotations.get();
+        let cut = session.crosshair.get()[plane.axes().2] as f64;
+        let time = session.timepoint.get() as i32;
+        let mut points = Vec::new();
+        for image in images
+            .iter()
+            .filter(|i| i.visible && i.instance_id != active)
+        {
+            let Some(source) = sources.iter().find(|s| {
+                s.dataset_id == image.dataset_id && s.source_revision == image.source_revision
+            }) else {
+                continue;
+            };
+            let color = image
+                .channels
+                .first()
+                .map(|c| c.color_srgb)
+                .unwrap_or([180, 200, 255]);
+            for layer in source.layers.iter().filter(|l| {
+                session.annotation_visible_for(&image.instance_id, l.id, l.visible)
+                    && l.kind == AnnotationLayerKind::Landmark
+            }) {
+                for native in &layer.annotations {
+                    let Some(mut display) = session.display_copy_for(native.clone(), image) else {
+                        continue;
+                    };
+                    let Some(Geometry::Point(mut point)) = display.geometry_in_orthogonal_plane(
+                        plane,
+                        cut,
+                        time,
+                        session.annotation_slab.get().max(0.5),
+                    ) else {
+                        continue;
+                    };
+                    point = point.map(|x| x + 0.5);
+                    display.geometry = Geometry::Point(point);
+                    points.push((
+                        annotation_svg_path(&display.geometry, 6.0 / scale),
+                        color,
+                        native.name.clone().unwrap_or_else(|| native.id.to_string()),
+                        image.instance_id.clone(),
+                        layer.id,
+                        native.id,
+                    ));
+                }
+            }
+        }
+        points.into_iter().map(|(path, color, name, instance, layer, id)| view! {
+            <g><title>{name}</title><path class="annotation-shape" style:pointer-events="stroke" d=path fill="none" stroke=format!("rgb({},{},{})", color[0],color[1],color[2]) stroke-width=(2.0/scale).to_string()
+                on:pointerdown=|e: web_sys::PointerEvent| e.stop_propagation()
+                on:click=move |e: web_sys::MouseEvent| {
+                    e.stop_propagation();
+                    if session.switch_annotation_image(instance.clone()) {
+                        session.select_annotation_layer(Some(layer));
+                        session.selected_annotation.set(Some(id));
+                        session.annotation_tool.set(AnnotationTool::LandmarkSelect);
+                    }
+                }/></g>
+        }).collect_view()
+    }
+}
+
+pub(super) fn landmark_plane_geometry(
+    item: &Annotation,
+    plane: Plane,
+    cut: f64,
+    time: i32,
+    slab: f64,
+) -> Option<Geometry> {
+    let geometry = item.geometry_in_orthogonal_plane(plane, cut, time, slab)?;
+    if item.semantic.is_some() {
+        match geometry {
+            Geometry::Point(p) => Some(Geometry::Point(p.map(|x| x + 0.5))),
+            other => Some(other),
+        }
+    } else {
+        Some(geometry)
+    }
+}

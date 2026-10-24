@@ -615,7 +615,6 @@ dependencies = [
 [[package]]
 name = "bioformats"
 version = "0.1.10"
-source = "git+https://github.com/henriksson-lab/bioformats-rs.git#98f445145a093b6673b1c8a42018401c721b5117"
 dependencies = [
  "bincode",
  "byteorder",
@@ -5341,6 +5340,7 @@ dependencies = [
 name = "newvolim-residency"
 version = "0.1.0"
 dependencies = [
+ "newvolim-protocol",
  "palace-core",
  "serde",
  "serde_json",
@@ -5394,6 +5394,7 @@ dependencies = [
  "schemars 1.2.2",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sha2 0.10.9",
  "tempfile",
  "tokio",

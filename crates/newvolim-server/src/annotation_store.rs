@@ -1,7 +1,7 @@
 //! Dataset-scoped editable QuPath annotation layers. Edits remain in memory until Save.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::Path,
     sync::{Arc, Mutex},
@@ -83,8 +83,42 @@ pub struct AnnotationSaveReport {
 
 impl AnnotationLayer {
     fn new(id: u64, name: String, annotations: Vec<Annotation>) -> Self {
-        // The parser numbers rows by position. Remap parent references with the rows.
-        let assigned: Vec<u64> = (1..=annotations.len() as u64).collect();
+        // GeoJSON parser IDs are row indices. Standard generated landmark IDs
+        // preserve stable numeric ownership across reloads, including deletions.
+        let preferred: Vec<Option<u64>> = annotations
+            .iter()
+            .map(|item| {
+                item.semantic.as_ref().and_then(|semantic| match semantic {
+                    newvolim_protocol::AnnotationSemantic::Landmark(landmark) => landmark
+                        .landmark_id
+                        .strip_prefix("landmark-")
+                        .and_then(|id| id.parse::<u64>().ok())
+                        .filter(|&id| id > 0 && id < u64::MAX),
+                })
+            })
+            .collect();
+        let reserved: HashSet<u64> = preferred.iter().flatten().copied().collect();
+        let mut used = HashSet::new();
+        let mut available = 1;
+        let assigned: Vec<u64> = preferred
+            .into_iter()
+            .map(|preferred| {
+                if let Some(id) = preferred.filter(|id| used.insert(*id)) {
+                    return id;
+                }
+                while reserved.contains(&available) || used.contains(&available) {
+                    available += 1;
+                }
+                used.insert(available);
+                available
+            })
+            .collect();
+        let next_id = assigned
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
         let annotations = annotations
             .into_iter()
             .enumerate()
@@ -109,7 +143,7 @@ impl AnnotationLayer {
             dataset_id: String::new(),
             source_revision: String::new(),
             coordinate_system: None,
-            next_id: assigned.len() as u64 + 1,
+            next_id,
         }
     }
 
@@ -1381,6 +1415,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(metadata["attributes"]["type"], "geojson_annotations");
+    }
+
+    #[test]
+    fn landmark_numeric_ids_survive_deleted_rows_and_do_not_get_reused() {
+        use newvolim_protocol::{AnnotationSemantic, LandmarkData, LandmarkPosition};
+        let fixture = |id: &str| Annotation {
+            semantic: Some(AnnotationSemantic::Landmark(LandmarkData {
+                landmark_id: id.into(),
+                coordinate_system: LandmarkCoordinateSystem {
+                    id: "native".into(),
+                    dataset_id: "sample".into(),
+                    source_revision: "revision".into(),
+                    axes: vec![newvolim_protocol::Axis3::X, newvolim_protocol::Axis3::Y, newvolim_protocol::Axis3::Z],
+                    units: vec![None; 3],
+                    space: newvolim_protocol::LandmarkCoordinateSpace::LevelZeroVoxelCenter,
+                },
+                position: LandmarkPosition::D3 {
+                    coordinates: [1., 2., 3.],
+                },
+                landmark_type: None,
+                description: None,
+                confidence: None,
+                enabled: true,
+            })),
+            ..Annotation::default()
+        };
+        let mut layer = AnnotationLayer::new(
+            1,
+            "landmarks".into(),
+            vec![fixture("landmark-2"), fixture("landmark-19")],
+        );
+        layer.kind = AnnotationLayerKind::Landmark;
+        assert_eq!(
+            layer.annotations.iter().map(|a| a.id).collect::<Vec<_>>(),
+            vec![2, 19]
+        );
+        assert_eq!(layer.add(fixture("")).unwrap().id, 20);
+        let semantic = layer.annotations.last().unwrap().semantic.as_ref().unwrap();
+        let AnnotationSemantic::Landmark(landmark) = semantic;
+        assert_eq!(landmark.landmark_id, "landmark-20");
+        let reopened = AnnotationLayer::new(1, "landmarks".into(), layer.annotations);
+        assert_eq!(reopened.next_id, 21);
     }
 
     #[test]

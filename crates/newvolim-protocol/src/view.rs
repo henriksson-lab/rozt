@@ -3,9 +3,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::SceneSnapshot;
+use crate::{RigidPlacement, SceneSnapshot};
 
-pub const VIEWER_SNAPSHOT_VERSION: u32 = 1;
+pub const VIEWER_SNAPSHOT_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -16,8 +16,107 @@ pub struct ViewerSnapshot {
     pub workspace: WorkspaceView,
     #[serde(default)]
     pub slice_channel_windows: Vec<SavedChannelWindow>,
+    /// Peer image instances in compositing order. Dataset identity and occurrence identity are
+    /// separate so the same source may be loaded more than once with different placement.
+    #[serde(default)]
+    pub image_instances: Vec<SavedImageInstance>,
+    #[serde(default, skip_serializing_if="Vec::is_empty")]
+    pub instance_overlays: Vec<crate::ImageInstanceOverlays>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<AnalysisView>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SavedImageInstance {
+    pub instance_id: String,
+    pub dataset_id: String,
+    pub source_revision: String,
+    pub visible: bool,
+    pub translation_xyz: [f64; 3],
+    /// Version 2 proper placement after source calibration. Missing in legacy views;
+    /// translation_xyz then denotes the old effective source-origin translation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<RigidPlacement>,
+}
+
+impl SavedImageInstance {
+    /// Upgrade the legacy absolute effective origin using the matching source
+    /// calibration. Call only after verifying source_revision against that source.
+    pub fn placement_for_source_origin(
+        &self,
+        authored_origin: [f64; 3],
+    ) -> Result<RigidPlacement, String> {
+        if authored_origin.iter().any(|v| !v.is_finite()) {
+            return Err("source calibration origin must be finite".into());
+        }
+        match self.placement {
+            Some(placement) => placement.validated(),
+            None => RigidPlacement::new(
+                [0., 0., 0., 1.],
+                std::array::from_fn(|d| self.translation_xyz[d] - authored_origin[d]),
+            ),
+        }
+    }
+}
+
+/// Explicit proper physical placement. This does not overload the legacy
+/// absolute-origin translation endpoint or accept a camera quaternion.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImageInstancePlacementEdit {
+    pub placement: RigidPlacement,
+    pub source_revision: String,
+    pub physical_unit: String,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImageInstanceAddRequest {
+    pub dataset_id: String,
+    pub instance_id: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImageInstanceOrderEdit {
+    pub direction: i8,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImageInstanceTransformEdit {
+    pub translation_xyz: [f64; 3],
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImageInstanceDisplayStateRequest {
+    pub instances: Vec<ImageInstanceDisplayState>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImageInstanceDisplayState {
+    pub instance_id: String,
+    pub visible: bool,
+    pub translation_xyz: [f64; 3],
+    pub channels: Vec<ImageChannelDisplayState>,
+    /// New clients send canonical placement; legacy clients retain absolute-origin translation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<RigidPlacement>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImageChannelDisplayState {
+    pub source_index: usize,
+    pub enabled: bool,
+    pub color_srgb: [u8; 3],
+    pub window: [f64; 2],
+    pub opacity: f32,
+    #[serde(default)]
+    pub inverted: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -33,7 +132,7 @@ pub struct SavedChannelWindow {
 
 impl ViewerSnapshot {
     pub fn validate(&self) -> Result<(), String> {
-        if self.schema_version != VIEWER_SNAPSHOT_VERSION {
+        if self.schema_version != 1 && self.schema_version != VIEWER_SNAPSHOT_VERSION {
             return Err(format!(
                 "unsupported viewer snapshot schema {}",
                 self.schema_version
@@ -90,6 +189,34 @@ impl ViewerSnapshot {
                 || channel.window[0] > channel.window[1]
         }) {
             return Err("viewer snapshot has an invalid 2D channel window".into());
+        }
+        for instance in &self.image_instances {
+            if let Some(placement) = instance.placement {
+                if self.schema_version == 1 {
+                    return Err("schema-1 viewer snapshots cannot carry rigid placements".into());
+                }
+                placement.validated()?;
+            }
+        }
+        for overlay in &self.instance_overlays {
+            let owner = self.image_instances.iter().find(|i| i.instance_id == overlay.instance_id)
+                .ok_or("saved overlay owner is absent")?;
+            if owner.source_revision != overlay.source_revision || owner.placement != Some(overlay.placement) {
+                return Err("saved overlay source/placement does not match its image".into());
+            }
+        }
+        let mut instances = std::collections::HashSet::new();
+        if self.image_instances.iter().any(|instance| {
+            instance.instance_id.trim().is_empty()
+                || instance.dataset_id.trim().is_empty()
+                || instance.source_revision.trim().is_empty()
+                || !instances.insert(instance.instance_id.as_str())
+                || instance
+                    .translation_xyz
+                    .iter()
+                    .any(|value| !value.is_finite())
+        }) {
+            return Err("viewer snapshot has an invalid or duplicate image instance".into());
         }
         Ok(())
     }
@@ -313,4 +440,112 @@ pub struct ViewApplyReport {
     pub applied_layers: usize,
     #[serde(default)]
     pub warnings: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MovieCamera, MovieOverlayState, MovieProjection, SceneSnapshot};
+
+    fn snapshot(instances: Vec<SavedImageInstance>) -> ViewerSnapshot {
+        ViewerSnapshot {
+            schema_version: VIEWER_SNAPSHOT_VERSION,
+            instance_overlays: Vec::new(),
+            scene: SceneSnapshot {
+                camera: MovieCamera {
+                    orientation: [0.0, 0.0, 0.0, 1.0],
+                    focus_xyz: [0.0; 3],
+                    zoom: 1.0,
+                    projection: MovieProjection::Orthographic,
+                },
+                timepoint: 0,
+                channels: Vec::new(),
+                layers: Vec::new(),
+                label_styles: Vec::new(),
+                object_overlays: Vec::new(),
+                slices_xyz: [0.0; 3],
+                depth_scale: 1.0,
+                overlays: MovieOverlayState::default(),
+            },
+            workspace: WorkspaceView::default(),
+            slice_channel_windows: Vec::new(),
+            image_instances: instances,
+            analysis: None,
+        }
+    }
+
+    #[test]
+    fn legacy_origin_migration_and_new_pose_round_trip_are_distinct() {
+        let instance = SavedImageInstance {
+            instance_id: "peer".into(),
+            dataset_id: "moving".into(),
+            source_revision: "rev".into(),
+            visible: true,
+            translation_xyz: [15., 18., 40.],
+            placement: None,
+        };
+        let old = instance
+            .placement_for_source_origin([10., 20., 30.])
+            .unwrap();
+        assert_eq!(old.translation_xyz, [5., -2., 10.]);
+        assert_eq!(
+            old.transform_point([10., 20., 30.]),
+            instance.translation_xyz
+        );
+        let mut legacy = snapshot(vec![instance.clone()]);
+        legacy.schema_version = 1;
+        legacy.validate().unwrap();
+        let q = std::f64::consts::FRAC_1_SQRT_2;
+        let pose = RigidPlacement::new([q, 0., 0., q], [12., 13., 14.]).unwrap();
+        let mut modern = instance;
+        modern.placement = Some(pose);
+        assert_eq!(
+            modern.placement_for_source_origin([10., 20., 30.]).unwrap(),
+            pose
+        );
+        let value = snapshot(vec![modern]);
+        value.validate().unwrap();
+        let wire = serde_json::to_string(&value).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ViewerSnapshot>(&wire).unwrap(),
+            value
+        );
+        let mut invalid = value;
+        invalid.schema_version = 1;
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn image_instances_are_strict_ordered_and_uniquely_identified() {
+        let primary = SavedImageInstance {
+            instance_id: "primary".into(),
+            dataset_id: "round-a".into(),
+            source_revision: "revision-a".into(),
+            visible: true,
+            translation_xyz: [0.0; 3],
+            placement: None,
+        };
+        let peer = SavedImageInstance {
+            instance_id: "aligned-copy".into(),
+            dataset_id: "round-b".into(),
+            source_revision: "revision-b".into(),
+            visible: false,
+            translation_xyz: [1.25, -2.5, 3.75],
+            placement: None,
+        };
+        let value = snapshot(vec![primary.clone(), peer.clone()]);
+        value.validate().unwrap();
+        let wire = serde_json::to_value(&value).unwrap();
+        assert_eq!(wire["imageInstances"][1]["instanceId"], "aligned-copy");
+        assert_eq!(wire["imageInstances"][1]["translationXyz"][2], 3.75);
+        assert_eq!(
+            serde_json::from_value::<ViewerSnapshot>(wire).unwrap(),
+            value
+        );
+
+        assert!(snapshot(vec![primary.clone(), primary]).validate().is_err());
+        let mut invalid = peer;
+        invalid.translation_xyz[0] = f64::NAN;
+        assert!(snapshot(vec![invalid]).validate().is_err());
+    }
 }

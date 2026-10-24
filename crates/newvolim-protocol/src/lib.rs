@@ -10,12 +10,14 @@ use serde::{Deserialize, Serialize};
 mod collection;
 mod image_metadata;
 mod movie;
+mod placement;
 mod view;
 
 pub use blockflow_label_edit::ConflictPolicy as LabelPaintConflictPolicy;
 pub use collection::*;
 pub use image_metadata::*;
 pub use movie::*;
+pub use placement::*;
 pub use view::*;
 
 /// Stable browser/server contract for durable background work. Job-specific payloads remain JSON,
@@ -1391,6 +1393,13 @@ pub struct LandmarkSurfacePickRequest {
     pub zoom: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_xyz: Option<[f32; 3]>,
+    pub targets: Vec<LandmarkSurfaceTarget>,
+}
+
+/// One isosurface currently displayed by the client and eligible for a landmark hit.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LandmarkSurfaceTarget {
     pub layer_id: u64,
     pub channel: usize,
     pub isosurface_value: f32,
@@ -2390,13 +2399,11 @@ mod tests {
             orientation: [0.0, 0.0, 0.0, 1.0],
             zoom: 2.0,
             focus_xyz: Some([1.0, 2.0, 3.0]),
-            layer_id: 4,
-            channel: 2,
-            isosurface_value: 127.5,
+            targets: vec![LandmarkSurfaceTarget { layer_id: 4, channel: 2, isosurface_value: 127.5 }],
         };
         let pick_wire = serde_json::to_value(&pick).unwrap();
         assert_eq!(pick_wire["requestId"], "pick-1");
-        assert_eq!(pick_wire["isosurfaceValue"], 127.5);
+        assert_eq!(pick_wire["targets"][0]["isosurfaceValue"], 127.5);
         assert_eq!(
             serde_json::from_value::<LandmarkSurfacePickRequest>(pick_wire).unwrap(),
             pick

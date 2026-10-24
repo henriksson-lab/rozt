@@ -5,7 +5,7 @@
 //! concern; this module establishes the small, serializable state that transport will consume.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -22,6 +22,7 @@ use newvolim_io::{
     level_transform, read_array_info, read_array_region, read_dataset_metadata,
     CoordinateTransformation, DatasetMetadata, MetadataError, Multiscale,
 };
+use newvolim_protocol::ImageInstanceDisplayState;
 use newvolim_render::{
     native_layer_descriptors, ImageLayerRenderRequest, LayerRenderError, LayerRenderLimits,
     LayerRenderPlan, NativeLayerDescriptor, NativePortableFrameInput, NativePortableSceneInput,
@@ -51,7 +52,16 @@ pub struct LocalSession {
     /// resolution — level sources, transforms, spacings, chunk reads — goes through this map,
     /// so a layer never silently reads the opened dataset's arrays.
     layer_datasets: HashMap<LayerId, LayerDataset>,
+    /// Monotonic within this scene. A removed image instance never donates its identity to a
+    /// later instance, so delayed replies and saved state cannot target the wrong image.
+    next_layer_id: u64,
     next_annotation_id: u64,
+    /// Scene annotation IDs originating from typed landmarks. Their semantic survives the
+    /// QuPath-to-render conversion here so presentation may keep them visibly selectable
+    /// without changing their stored coordinates or the sizing of ordinary annotations.
+    landmark_annotation_ids: HashSet<AnnotationId>,
+    source_annotation_ids: HashMap<AnnotationId, u64>,
+    instance_annotation_owners: HashMap<AnnotationId, newvolim_protocol::ImageAnnotationOwner>,
     portable_device: Arc<OnceLock<Option<(wgpu::Device, wgpu::Queue)>>>,
     depth_scale: DepthScale,
     /// Native decoded source chunks shared process-wide with Blockflow consumers. Portable words
@@ -247,11 +257,45 @@ impl Default for DepthScale {
     }
 }
 
+
+fn scene_unit_conversion(reference: &DatasetMetadata, source: &DatasetMetadata) -> Result<[f64; 3], SessionError> {
+    fn unit<'a>(metadata: &'a DatasetMetadata, name: &str) -> Option<&'a str> {
+        metadata.multiscales.first()?.axes.iter().find(|a| a.name.eq_ignore_ascii_case(name))?.unit.as_deref()
+    }
+    fn metres(unit: &str) -> Option<f64> {
+        match unit.to_ascii_lowercase().as_str() {
+            "m" | "meter" | "metre" => Some(1.),
+            "mm" | "millimeter" | "millimetre" => Some(1e-3),
+            "um" | "µm" | "micrometer" | "micrometre" => Some(1e-6),
+            "nm" | "nanometer" | "nanometre" => Some(1e-9), _ => None,
+        }
+    }
+    let mut factors = [1.; 3];
+    for (d, axis) in ["x", "y", "z"].iter().enumerate() {
+        match (unit(reference, axis), unit(source, axis)) {
+            (None, None) => {},
+            (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => {},
+            (Some(a), Some(b)) => {
+                factors[d] = metres(b).zip(metres(a)).map(|(b,a)| b/a)
+                    .ok_or_else(|| SessionError::LayerSource(format!("incompatible {axis} units: {a}/{b}")))?;
+            },
+            _ => return Err(SessionError::LayerSource(format!("reference and source must both declare {axis} units"))),
+        }
+    }
+    Ok(factors)
+}
+
 /// One image layer's canonical dataset root and parsed NGFF metadata.
 #[derive(Clone, Debug)]
 struct LayerDataset {
     root: PathBuf,
     metadata: DatasetMetadata,
+    instance_id: String,
+    dataset_id: String,
+    source_revision: String,
+    source_transform: LayerTransform,
+    /// Unit conversion into the reference scene; original NGFF metadata is untouched.
+    scene_unit_scale: [f64; 3],
 }
 
 /// Number of times a WGPU device has actually been acquired in this process.
@@ -334,8 +378,14 @@ pub struct PalacePhysicalRay {
 #[serde(rename_all = "camelCase")]
 pub struct LayerChannelSummary {
     pub layer_id: u64,
+    pub instance_id: String,
+    pub dataset_id: String,
+    pub source_revision: String,
+    pub source_path: String,
     pub name: String,
     pub visible: bool,
+    pub transform: LayerTransform,
+    pub source_transform: LayerTransform,
     pub channels: Vec<ChannelSummary>,
     /// Pyramid, chunking and what they permit; `None` when the metadata cannot be assessed.
     pub storage: Option<StorageBudget>,
@@ -631,13 +681,40 @@ impl LocalSession {
         let layer_id = LayerId(0);
         let (layer, source) =
             image_layer_for_dataset(layer_id, "OME-Zarr level 0", &root, &metadata, level)?;
+        let source_transform = layer.transform;
         self.scene
             .insert_layer(layer)
             .map_err(|error| SessionError::LayerSource(error.to_string()))?;
         self.layer_sources.insert(layer_id, source.clone());
-        self.layer_datasets
-            .insert(layer_id, LayerDataset { root, metadata });
+        self.layer_datasets.insert(
+            layer_id,
+            LayerDataset {
+                root,
+                metadata,
+                instance_id: "primary".into(),
+                dataset_id: String::new(),
+                source_revision: String::new(),
+                source_transform,
+                scene_unit_scale: [1.; 3],
+            },
+        );
+        self.next_layer_id = 1;
         Ok(source)
+    }
+
+    /// Bind registry identity after the configured dataset has been resolved by the host.
+    pub fn bind_image_layer_identity(
+        &mut self,
+        layer_id: LayerId,
+        dataset_id: impl Into<String>,
+        source_revision: impl Into<String>,
+    ) -> Result<(), SessionError> {
+        let source = self.layer_datasets.get_mut(&layer_id).ok_or_else(|| {
+            SessionError::LayerSource(format!("scene has no image layer {}", layer_id.0))
+        })?;
+        source.dataset_id = dataset_id.into();
+        source.source_revision = source_revision.into();
+        Ok(())
     }
 
     /// Add a second (or later) image layer that reads its **own** OME-Zarr dataset, composited
@@ -649,6 +726,25 @@ impl LocalSession {
     pub fn add_portable_image_layer(
         &mut self,
         root: impl AsRef<Path>,
+    ) -> Result<LayerId, SessionError> {
+        self.add_portable_image_layer_with_identity(root, String::new(), String::new())
+    }
+
+    pub fn add_portable_image_layer_with_identity(
+        &mut self,
+        root: impl AsRef<Path>,
+        dataset_id: String,
+        source_revision: String,
+    ) -> Result<LayerId, SessionError> {
+        self.add_portable_image_layer_instance(root, dataset_id, source_revision, String::new())
+    }
+
+    pub fn add_portable_image_layer_instance(
+        &mut self,
+        root: impl AsRef<Path>,
+        dataset_id: String,
+        source_revision: String,
+        requested_instance_id: String,
     ) -> Result<LayerId, SessionError> {
         if self.dataset_root.is_none() {
             return Err(SessionError::LayerSource(
@@ -663,38 +759,65 @@ impl LocalSession {
             return Err(SessionError::NotDirectory(root));
         }
         let metadata = read_dataset_metadata(&root)?;
-        let layer_id = LayerId(
-            self.scene
-                .layers()
-                .iter()
-                .map(|layer| layer.id.0 + 1)
-                .max()
-                .unwrap_or(0),
-        );
+        let layer_id = LayerId(self.next_layer_id.max(1));
+        let instance_id = if requested_instance_id.trim().is_empty() {
+            format!("image-{}", layer_id.0)
+        } else {
+            requested_instance_id.trim().to_owned()
+        };
+        if self
+            .layer_datasets
+            .values()
+            .any(|source| source.instance_id == instance_id)
+        {
+            return Err(SessionError::LayerSource(format!(
+                "image instance ID `{instance_id}` is already loaded"
+            )));
+        }
         let name = root
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "OME-Zarr layer".to_owned());
-        let (layer, source) = image_layer_for_dataset(layer_id, name, &root, &metadata, 0)?;
+        let (mut layer, source) = image_layer_for_dataset(layer_id, name, &root, &metadata, 0)?;
+        let reference = self.metadata.as_ref().ok_or_else(|| SessionError::LayerSource("missing reference metadata".into()))?;
+        let scene_unit_scale = scene_unit_conversion(reference, &metadata)?;
+        layer.transform.scale = std::array::from_fn(|d| layer.transform.scale[d] * scene_unit_scale[d]);
+        layer.transform.translation = std::array::from_fn(|d| layer.transform.translation[d] * scene_unit_scale[d]);
+        let source_transform = layer.transform;
         let enabled_channels = self
             .scene
             .layers()
             .iter()
             .flat_map(|layer| layer.channels.iter())
-            .chain(layer.channels.iter())
             .filter(|channel| channel.enabled)
             .count();
-        if enabled_channels > 4 {
-            return Err(SessionError::LayerSource(format!(
-                "the scene would enable {enabled_channels} channels but the portable pool has four page bindings"
-            )));
+        let mut remaining = 4_usize.saturating_sub(enabled_channels);
+        for channel in &mut layer.channels {
+            if channel.enabled {
+                channel.enabled = remaining > 0;
+                remaining = remaining.saturating_sub(1);
+            }
         }
         self.scene
             .insert_layer(layer)
             .map_err(|error| SessionError::LayerSource(error.to_string()))?;
         self.layer_sources.insert(layer_id, source);
-        self.layer_datasets
-            .insert(layer_id, LayerDataset { root, metadata });
+        self.layer_datasets.insert(
+            layer_id,
+            LayerDataset {
+                root,
+                metadata,
+                instance_id,
+                dataset_id,
+                source_revision,
+                source_transform,
+                scene_unit_scale,
+            },
+        );
+        self.next_layer_id = layer_id
+            .0
+            .checked_add(1)
+            .ok_or_else(|| SessionError::LayerSource("image layer IDs exhausted".into()))?;
         Ok(layer_id)
     }
 
@@ -901,14 +1024,28 @@ impl LocalSession {
             .iter()
             .filter(|layer| layer.kind == newvolim_scene::LayerKind::Image)
             .map(|layer| {
-                let metadata = self
-                    .layer_dataset(layer.id)
-                    .ok()
-                    .map(|(_, metadata)| metadata);
+                let source = self.layer_datasets.get(&layer.id);
+                let metadata = source.map(|source| &source.metadata);
                 LayerChannelSummary {
                     layer_id: layer.id.0,
+                    instance_id: source
+                        .map(|source| source.instance_id.clone())
+                        .unwrap_or_else(|| format!("image-{}", layer.id.0)),
+                    dataset_id: source
+                        .map(|source| source.dataset_id.clone())
+                        .unwrap_or_default(),
+                    source_revision: source
+                        .map(|source| source.source_revision.clone())
+                        .unwrap_or_default(),
+                    source_path: source
+                        .map(|source| source.root.display().to_string())
+                        .unwrap_or_default(),
                     name: layer.name.clone(),
                     visible: layer.visible,
+                    transform: layer.transform,
+                    source_transform: source
+                        .map(|source| source.source_transform)
+                        .unwrap_or(layer.transform),
                     storage: self.layer_storage_budget(layer.id).ok(),
                     channels: layer
                         .channels
@@ -1037,6 +1174,121 @@ impl LocalSession {
         Ok(())
     }
 
+    /// Remove one added image instance. The primary image is the coordinate/navigation anchor
+    /// and cannot be removed from its own dataset session.
+    pub fn remove_image_layer(&mut self, layer_id: LayerId) -> Result<(), SessionError> {
+        if layer_id == LayerId(0) {
+            return Err(SessionError::LayerSource(
+                "the primary image cannot be removed from its dataset session".into(),
+            ));
+        }
+        let layer = self.scene.layer(layer_id).ok_or_else(|| {
+            SessionError::LayerSource(format!("scene has no layer {}", layer_id.0))
+        })?;
+        if layer.kind != newvolim_scene::LayerKind::Image {
+            return Err(SessionError::LayerSource(format!(
+                "layer {} is not an image layer",
+                layer_id.0
+            )));
+        }
+        self.scene.remove_layer(layer_id);
+        self.layer_sources.remove(&layer_id);
+        self.layer_datasets.remove(&layer_id);
+        Ok(())
+    }
+
+    /// Move an image one position in image compositing order. Non-image scene overlays retain
+    /// their own ordering and identity.
+    pub fn move_image_layer(
+        &mut self,
+        layer_id: LayerId,
+        direction: i8,
+    ) -> Result<(), SessionError> {
+        if !matches!(direction, -1 | 1) {
+            return Err(SessionError::LayerSource(
+                "image layer direction must be -1 or 1".into(),
+            ));
+        }
+        let images = self
+            .scene
+            .layers()
+            .iter()
+            .filter(|layer| layer.kind == newvolim_scene::LayerKind::Image)
+            .map(|layer| layer.id)
+            .collect::<Vec<_>>();
+        let index = images
+            .iter()
+            .position(|id| *id == layer_id)
+            .ok_or_else(|| {
+                SessionError::LayerSource(format!("scene has no image layer {}", layer_id.0))
+            })?;
+        let other = if direction < 0 {
+            index.checked_sub(1)
+        } else {
+            (index + 1 < images.len()).then_some(index + 1)
+        };
+        if let Some(other) = other {
+            self.scene
+                .swap_layers(layer_id, images[other])
+                .map_err(|error| SessionError::LayerSource(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Apply a presentation translation while preserving the dataset's authored scale. The
+    /// source transform remains in the summary, making Reset exact and preventing cumulative
+    /// rounding drift.
+    pub fn set_image_layer_translation(
+        &mut self,
+        layer_id: LayerId,
+        translation: [f64; 3],
+    ) -> Result<(), SessionError> {
+        let layer = self.scene.layer_mut(layer_id).ok_or_else(|| {
+            SessionError::LayerSource(format!("scene has no layer {}", layer_id.0))
+        })?;
+        if layer.kind != newvolim_scene::LayerKind::Image {
+            return Err(SessionError::LayerSource(format!(
+                "layer {} is not an image layer",
+                layer_id.0
+            )));
+        }
+        layer.transform = LayerTransform::new(layer.transform.scale, translation)
+            .map_err(|error| SessionError::LayerSource(error.to_string()))?;
+        Ok(())
+    }
+
+    /// Apply proper physical placement after the immutable source calibration.
+    /// Unlike the legacy translation setter, this never rewrites the authored origin.
+    pub fn set_image_layer_placement(
+        &mut self,
+        layer_id: LayerId,
+        placement: newvolim_scene::RigidPlacement,
+    ) -> Result<(), SessionError> {
+        let placement = placement.validated().map_err(SessionError::LayerSource)?;
+        let layer = self.scene.layer(layer_id).ok_or_else(|| {
+            SessionError::LayerSource(format!("scene has no layer {}", layer_id.0))
+        })?;
+        if layer.kind != newvolim_scene::LayerKind::Image {
+            return Err(SessionError::LayerSource(format!(
+                "layer {} is not an image layer",
+                layer_id.0
+            )));
+        }
+        let authored = self
+            .layer_datasets
+            .get(&layer_id)
+            .map(|s| s.source_transform)
+            .unwrap_or(layer.transform);
+        let transformed = authored
+            .with_placement(placement)
+            .map_err(|e| SessionError::LayerSource(e.to_string()))?;
+        self.scene
+            .layer_mut(layer_id)
+            .expect("validated image layer")
+            .transform = transformed;
+        Ok(())
+    }
+
     /// Whether any image layer is visible with at least one enabled channel: when none is,
     /// renderers draw overlays alone. A layer whose channels are all disabled contributes
     /// nothing to a render plan, so it counts as hidden here.
@@ -1069,6 +1321,27 @@ impl LocalSession {
                 state.opacity
             )));
         }
+        let enabled_elsewhere = self
+            .scene
+            .layers()
+            .iter()
+            .flat_map(|layer| {
+                layer
+                    .channels
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, state)| (layer.id, index, state))
+            })
+            .filter(|(id, index, current)| {
+                !(*id == layer_id && *index == channel) && current.enabled
+            })
+            .count();
+        if state.enabled && enabled_elsewhere >= 4 {
+            return Err(SessionError::LayerSource(
+                "four image channels are already enabled; disable one before enabling another"
+                    .into(),
+            ));
+        }
         let layer = self.scene.layer_mut(layer_id).ok_or_else(|| {
             SessionError::LayerSource(format!("scene has no layer {}", layer_id.0))
         })?;
@@ -1086,6 +1359,154 @@ impl LocalSession {
             )));
         }
         layer.channels[channel] = state;
+        Ok(())
+    }
+
+    /// Atomically replace the complete display state of every loaded image instance.
+    ///
+    /// Bookmarks can exchange enabled channels between images. Applying those channels one at a
+    /// time would transiently exceed the four-page renderer bound and could leave half a scene
+    /// applied after an error. This validates the complete, identity-keyed request and commits a
+    /// session clone only after every visibility, placement and channel edit succeeds.
+    pub fn apply_image_display_states(
+        &mut self,
+        states: &[ImageInstanceDisplayState],
+    ) -> Result<(), SessionError> {
+        let image_layers = self
+            .scene
+            .layers()
+            .iter()
+            .filter(|layer| layer.kind == newvolim_scene::LayerKind::Image)
+            .map(|layer| layer.id)
+            .collect::<Vec<_>>();
+        if states.len() != image_layers.len() {
+            return Err(SessionError::LayerSource(format!(
+                "display state names {} image instances, but the scene has {}",
+                states.len(),
+                image_layers.len()
+            )));
+        }
+        let by_instance = image_layers
+            .iter()
+            .map(|layer_id| {
+                self.layer_datasets
+                    .get(layer_id)
+                    .map(|source| (source.instance_id.as_str(), *layer_id))
+                    .ok_or_else(|| {
+                        SessionError::LayerSource(format!(
+                            "image layer {} has no source identity",
+                            layer_id.0
+                        ))
+                    })
+            })
+            .collect::<Result<HashMap<_, _>, _>>()?;
+        let mut seen = std::collections::HashSet::new();
+        let mut enabled = 0_usize;
+        for state in states {
+            if state.instance_id.trim().is_empty() || !seen.insert(state.instance_id.as_str()) {
+                return Err(SessionError::LayerSource(format!(
+                    "duplicate or empty image instance ID `{}`",
+                    state.instance_id
+                )));
+            }
+            let layer_id = by_instance.get(state.instance_id.as_str()).ok_or_else(|| {
+                SessionError::LayerSource(format!(
+                    "scene has no image instance `{}`",
+                    state.instance_id
+                ))
+            })?;
+            let layer = self
+                .scene
+                .layer(*layer_id)
+                .expect("indexed image layer exists");
+            if state.channels.len() != layer.channels.len() {
+                return Err(SessionError::LayerSource(format!(
+                    "image instance `{}` has {} channels, not {}",
+                    state.instance_id,
+                    layer.channels.len(),
+                    state.channels.len()
+                )));
+            }
+            let mut channel_indexes = std::collections::HashSet::new();
+            for channel in &state.channels {
+                if channel.source_index >= layer.channels.len()
+                    || !channel_indexes.insert(channel.source_index)
+                {
+                    return Err(SessionError::LayerSource(format!(
+                        "image instance `{}` has a duplicate or invalid channel index {}",
+                        state.instance_id, channel.source_index
+                    )));
+                }
+                ChannelWindow::new(channel.window[0], channel.window[1]).map_err(|error| {
+                    SessionError::LayerSource(format!("channel window: {error:?}"))
+                })?;
+                if !channel.opacity.is_finite() || !(0.0..=1.0).contains(&channel.opacity) {
+                    return Err(SessionError::LayerSource(format!(
+                        "channel opacity {} is outside [0, 1]",
+                        channel.opacity
+                    )));
+                }
+                enabled += usize::from(channel.enabled);
+            }
+        }
+        if seen.len() != by_instance.len() {
+            return Err(SessionError::LayerSource(
+                "display state does not name every loaded image instance".into(),
+            ));
+        }
+        if enabled > 4 {
+            return Err(SessionError::LayerSource(format!(
+                "display state enables {enabled} image channels; at most four fit the renderer"
+            )));
+        }
+
+        let mut next = self.clone();
+        // Disable first so exchanging channels across images never observes a transient fifth.
+        for layer_id in &image_layers {
+            let channel_count = next
+                .scene
+                .layer(*layer_id)
+                .expect("validated image layer exists")
+                .channels
+                .len();
+            for index in 0..channel_count {
+                let mut channel = next
+                    .scene
+                    .layer(*layer_id)
+                    .expect("validated image layer exists")
+                    .channels[index]
+                    .clone();
+                channel.enabled = false;
+                next.set_channel_state(*layer_id, index, channel)?;
+            }
+        }
+        for state in states {
+            let layer_id = *by_instance
+                .get(state.instance_id.as_str())
+                .expect("validated instance exists");
+            next.set_layer_visible(layer_id, state.visible)?;
+            if let Some(placement) = state.placement {
+                next.set_image_layer_placement(layer_id, placement)?;
+            } else {
+                next.set_image_layer_translation(layer_id, state.translation_xyz)?;
+            }
+            for desired in &state.channels {
+                let mut channel = next
+                    .scene
+                    .layer(layer_id)
+                    .expect("validated image layer exists")
+                    .channels[desired.source_index]
+                    .clone();
+                channel.enabled = desired.enabled;
+                channel.color_srgb = desired.color_srgb;
+                channel.window = ChannelWindow::new(desired.window[0], desired.window[1])
+                    .expect("window was validated");
+                channel.opacity = desired.opacity;
+                channel.inverted = desired.inverted;
+                next.set_channel_state(layer_id, desired.source_index, channel)?;
+            }
+        }
+        *self = next;
         Ok(())
     }
 
@@ -1247,6 +1668,9 @@ impl LocalSession {
                 self.scene.remove_annotation(id);
             }
         }
+        self.landmark_annotation_ids.clear();
+        self.source_annotation_ids.clear();
+        self.instance_annotation_owners.clear();
         let mut next_id = 0_u64;
         for item in items {
             if let Some(newvolim_protocol::AnnotationSemantic::Landmark(landmark)) = &item.semantic
@@ -1276,6 +1700,9 @@ impl LocalSession {
                 self.scene
                     .insert_annotation(converted)
                     .map_err(|error| SessionError::Annotation(error.to_string()))?;
+                self.source_annotation_ids
+                    .insert(AnnotationId(next_id), item.id);
+                self.landmark_annotation_ids.insert(AnnotationId(next_id));
                 next_id = next_id
                     .checked_add(1)
                     .ok_or_else(|| SessionError::Annotation("annotation IDs exhausted".into()))?;
@@ -1300,6 +1727,8 @@ impl LocalSession {
                     display.extend(self.qupath_span_connectors(geometry, frame, cut, end_cut)?);
                 }
                 for geometry in display {
+                    self.source_annotation_ids
+                        .insert(AnnotationId(next_id), item.id);
                     if next_id >= (1_u64 << 31) {
                         return Err(SessionError::Annotation(
                             "QuPath display ID namespace exhausted".into(),
@@ -1323,6 +1752,68 @@ impl LocalSession {
         }
         self.next_annotation_id = next_id;
         Ok(())
+    }
+
+    pub fn source_annotation_id(&self, id: AnnotationId) -> Option<u64> {
+        self.source_annotation_ids.get(&id).copied()
+    }
+
+    pub fn instance_annotation_owners(
+        &self,
+    ) -> &HashMap<AnnotationId, newvolim_protocol::ImageAnnotationOwner> {
+        &self.instance_annotation_owners
+    }
+
+    /// Replace only ephemeral source-annotation display records. Registered physical
+    /// surfaces have a separate namespace and remain intact. Source stores are never edited.
+    pub fn set_instance_annotation_display(
+        &mut self,
+        items: Vec<(Annotation, bool, newvolim_protocol::ImageAnnotationOwner)>,
+    ) -> Result<(), SessionError> {
+        let mut scene = self.scene.clone();
+        let existing = scene
+            .annotations()
+            .iter()
+            .filter(|a| a.id.0 < (1u64 << 31))
+            .map(|a| a.id)
+            .collect::<Vec<_>>();
+        for id in existing {
+            scene.remove_annotation(id);
+        }
+        let mut landmarks = HashSet::new();
+        let mut sources = HashMap::new();
+        let mut owners = HashMap::new();
+        for (index, (mut annotation, is_landmark, owner)) in items.into_iter().enumerate() {
+            if index as u64 >= (1u64 << 31) {
+                return Err(SessionError::Annotation(
+                    "instance annotation namespace exhausted".into(),
+                ));
+            }
+            let id = AnnotationId(index as u64);
+            annotation.id = id;
+            annotation
+                .geometry
+                .validate()
+                .map_err(|e| SessionError::Annotation(e.to_string()))?;
+            sources.insert(id, owner.annotation_id);
+            owners.insert(id, owner);
+            if is_landmark {
+                landmarks.insert(id);
+            }
+            scene
+                .insert_annotation(annotation)
+                .map_err(|e| SessionError::Annotation(e.to_string()))?;
+        }
+        self.scene = scene;
+        self.landmark_annotation_ids = landmarks;
+        self.source_annotation_ids = sources;
+        self.instance_annotation_owners = owners;
+        Ok(())
+    }
+
+    /// Whether a renderer annotation was created from a typed landmark observation.
+    pub fn is_landmark_annotation(&self, id: AnnotationId) -> bool {
+        self.landmark_annotation_ids.contains(&id)
     }
 
     /// A Z-spanning QuPath shape becomes two planar end caps and vertical edges in the 3D
@@ -1685,7 +2176,23 @@ impl LocalSession {
         let multiscale = metadata.multiscales.first().ok_or_else(|| {
             SessionError::LayerSource("dataset has no multiscale metadata".into())
         })?;
-        portable_axis_aligned_transform(multiscale, level as usize)
+        let mut transform = portable_axis_aligned_transform(multiscale, level as usize)?;
+        if let Some(layer) = self.scene.layer(layer_id) {
+            if let Some(source) = self.layer_datasets.get(&layer_id) {
+                for d in 0..3 {
+                    transform.scale[d] *= source.scene_unit_scale[d];
+                    transform.translation[d] *= source.scene_unit_scale[d];
+                }
+                // Legacy translation edits changed the level-zero effective origin.
+                // Carry that physical delta to every level without scaling it by LOD.
+                for d in 0..3 {
+                    transform.translation[d] +=
+                        layer.transform.translation[d] - source.source_transform.translation[d];
+                }
+            }
+            transform.placement = layer.transform.placement;
+        }
+        Ok(transform)
     }
 
     /// One image layer's voxel spacings per pyramid level, from the dataset that layer reads.
@@ -1699,7 +2206,7 @@ impl LocalSession {
         })?;
         (0..multiscale.datasets.len())
             .map(|level| {
-                let transform = portable_axis_aligned_transform(multiscale, level)?;
+                let transform = self.portable_layer_level_transform(layer_id, level as u32)?;
                 Ok(transform.scale.map(|value| value.abs() as f32))
             })
             .collect()
@@ -2402,8 +2909,19 @@ impl LocalSession {
         channel: u32,
         chunk_indices: &[u32],
     ) -> Result<Vec<Arc<Vec<u32>>>, SessionError> {
+        let requests = self.local_layer_render_requests(limits)?;
+        let levels = requests
+            .iter()
+            .map(|r| {
+                if r.layer.layer_id == layer_id {
+                    level
+                } else {
+                    0
+                }
+            })
+            .collect::<Vec<_>>();
         let request = self
-            .local_layer_render_requests_at_level(limits, level)?
+            .local_layer_render_requests_at_levels(limits, &levels)?
             .into_iter()
             .find(|request| request.layer.layer_id == layer_id)
             .ok_or_else(|| {
@@ -4054,10 +4572,71 @@ fn assemble_portable_xyz_tiles(
 }
 
 #[cfg(test)]
+pub(crate) fn write_placement_test_store(
+    root: &std::path::Path,
+    channels: usize,
+    levels: usize,
+    spacing: [f64; 3],
+) {
+    use serde_json::json;
+    use std::fs;
+    fs::create_dir_all(root).unwrap();
+    let datasets=(0..levels).map(|l|json!({"path":l.to_string(),"coordinateTransformations":[{"type":"scale","scale":[1.,spacing[2],spacing[1]*(1<<l) as f64,spacing[0]*(1<<l) as f64]}]})).collect::<Vec<_>>();
+    let metadata = json!({"zarr_format":3,"node_type":"group","attributes":{
+        "multiscales":[{"version":"0.4","axes":[{"name":"c","type":"channel"},{"name":"z","type":"space","unit":"micrometer"},{"name":"y","type":"space","unit":"micrometer"},{"name":"x","type":"space","unit":"micrometer"}],"datasets":datasets}],
+        "omero":{"channels":(0..channels).map(|_|json!({"active":true,"window":{"start":0,"end":4000,"min":0,"max":65535}})).collect::<Vec<_>>()}
+    }});
+    fs::write(
+        root.join("zarr.json"),
+        serde_json::to_vec(&metadata).unwrap(),
+    )
+    .unwrap();
+    for level in 0..levels {
+        let side = 8 >> level;
+        let array = root.join(level.to_string());
+        fs::create_dir_all(&array).unwrap();
+        let md = json!({"zarr_format":3,"node_type":"array","shape":[channels,4,side,side],"data_type":"uint16","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1,4,side,side]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0,"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"attributes":{}});
+        fs::write(array.join("zarr.json"), serde_json::to_vec(&md).unwrap()).unwrap();
+        for channel in 0..channels {
+            let directory = array.join(format!("c/{channel}/0/0"));
+            fs::create_dir_all(&directory).unwrap();
+            let mut values = Vec::new();
+            for _z in 0..4 {
+                for y in 0..side {
+                    for x in 0..side {
+                        let v = 1000 + 200 * if channel == 0 { x } else { y };
+                        values.extend_from_slice(&(v as u16).to_le_bytes());
+                    }
+                }
+            }
+            fs::write(directory.join("0"), values).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn compatible_units_are_normalized_without_rewriting_source_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let reference = temp.path().join("reference.zarr"); let moving = temp.path().join("moving.zarr");
+        write_placement_test_store(&reference, 1, 1, [1.,2.,3.]);
+        write_placement_test_store(&moving, 1, 2, [0.001,0.002,0.003]);
+        let path = moving.join("zarr.json");
+        let authored = std::fs::read_to_string(&path).unwrap().replace("micrometer", "millimeter");
+        std::fs::write(&path, &authored).unwrap();
+        let mut session = LocalSession::default(); session.open_local_omezarr(&reference).unwrap(); session.prepare_default_portable_image_layer().unwrap();
+        let id = session.add_portable_image_layer_with_identity(&moving, "moving".into(), "rev".into()).unwrap();
+        for (level, expected) in [(0, [1.,2.,3.]), (1, [2.,4.,3.])] {
+            let actual = session.portable_layer_level_transform(id, level).unwrap().scale;
+            for d in 0..3 { assert!((actual[d] - expected[d]).abs() < 1e-12, "{actual:?} != {expected:?}"); }
+        }
+        assert_eq!(std::fs::read_to_string(path).unwrap(), authored);
+    }
 
     #[test]
     fn declared_dtype_range_window_is_replaced_by_sampled_percentiles() {
@@ -4522,11 +5101,14 @@ mod tests {
     /// roots, chunk plans and reads resolve per layer, and the page budget is enforced across the
     /// scene.
     #[test]
-    fn a_second_image_layer_is_bound_to_its_own_dataset() {
-        let cells = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-data/cells3d-anisotropic.ome.zarr");
-        let gradient = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-data/two-channel-gradient.ome.zarr");
+    fn image_instance_is_bound_to_its_own_dataset_with_rigid_placement() {
+        // Synthetic analytic gradients: this regression does not depend on the
+        // optional downloaded cells3d fixture or any of the user's source volumes.
+        let fixtures = tempfile::tempdir().unwrap();
+        let cells = fixtures.path().join("reference-anisotropic.ome.zarr");
+        let gradient = fixtures.path().join("two-channel-gradient.ome.zarr");
+        write_placement_test_store(&cells, 1, 3, [0.5, 0.5, 1.5]);
+        write_placement_test_store(&gradient, 2, 2, [0.25, 0.25, 0.5]);
         let mut session = LocalSession::default();
         assert!(
             session.add_portable_image_layer(&gradient).is_err(),
@@ -4534,7 +5116,17 @@ mod tests {
         );
         session.open_local_omezarr(&cells).unwrap();
         session.prepare_default_portable_image_layer().unwrap();
-        let second = session.add_portable_image_layer(&gradient).unwrap();
+        session
+            .bind_image_layer_identity(LayerId(0), "cells", "cells-r1")
+            .unwrap();
+        let second = session
+            .add_portable_image_layer_instance(
+                &gradient,
+                "gradient".into(),
+                "gradient-r2".into(),
+                "comparison".into(),
+            )
+            .unwrap();
         assert_eq!(second, LayerId(1));
         let limits = LayerRenderLimits::new(4, 4);
         let requests = session
@@ -4544,7 +5136,7 @@ mod tests {
         assert!(requests[0]
             .source
             .root
-            .ends_with("cells3d-anisotropic.ome.zarr"));
+            .ends_with("reference-anisotropic.ome.zarr"));
         assert!(requests[1]
             .source
             .root
@@ -4587,11 +5179,71 @@ mod tests {
             .unwrap();
         assert_eq!(loaded.len(), 2, "one chunk per enabled channel");
         // The channel panel lists both layers.
-        assert_eq!(session.layer_channels().len(), 2);
-        // Four page bindings: cells (1 channel) + gradient (2) is three; a second gradient layer
-        // would make five and is refused before it enters the scene.
-        assert!(session.add_portable_image_layer(&gradient).is_err());
-        assert_eq!(session.layer_channels().len(), 2);
+        let summaries = session.layer_channels();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].dataset_id, "cells");
+        assert_eq!(summaries[0].source_revision, "cells-r1");
+        assert_eq!(summaries[1].instance_id, "comparison");
+        assert_eq!(summaries[1].dataset_id, "gradient");
+        assert_eq!(summaries[1].source_revision, "gradient-r2");
+        assert!(summaries[1]
+            .source_path
+            .ends_with("two-channel-gradient.ome.zarr"));
+        let authored = summaries[1].source_transform;
+        session
+            .set_image_layer_translation(second, [10.0, 20.0, 30.0])
+            .unwrap();
+        let placed = &session.layer_channels()[1];
+        assert_eq!(placed.transform.translation, [10.0, 20.0, 30.0]);
+        assert_eq!(placed.source_transform, authored);
+        let original_source = session.layer_sources.get(&second).unwrap().clone();
+        let q = std::f64::consts::FRAC_1_SQRT_2;
+        let pose = newvolim_scene::RigidPlacement::new([0., 0., q, q], [12., 13., 14.]).unwrap();
+        session.set_image_layer_placement(second, pose).unwrap();
+        let placed = session.layer_channels()[1].clone();
+        assert_eq!(placed.source_transform, authored);
+        assert_eq!(placed.transform.translation, authored.translation);
+        assert_eq!(placed.transform.placement, pose);
+        assert_eq!(
+            session.layer_sources.get(&second).unwrap(),
+            &original_source
+        );
+        assert_eq!(
+            session.portable_layer_level_transform(second, 0).unwrap(),
+            placed.transform
+        );
+        assert_eq!(
+            session.layer_channels()[0].transform.placement,
+            newvolim_scene::RigidPlacement::IDENTITY
+        );
+        session
+            .set_image_layer_placement(second, newvolim_scene::RigidPlacement::IDENTITY)
+            .unwrap();
+        session.move_image_layer(second, -1).unwrap();
+        assert_eq!(session.layer_channels()[0].instance_id, "comparison");
+        session.move_image_layer(second, 1).unwrap();
+        assert_eq!(session.layer_channels()[1].instance_id, "comparison");
+        // Four page bindings: cells (1 channel) + gradient (2) is three. A repeated dataset is
+        // admitted as a distinct instance, but only the one remaining channel slot starts on.
+        let third = session.add_portable_image_layer(&gradient).unwrap();
+        assert_eq!(
+            session.layer_channels()[2]
+                .channels
+                .iter()
+                .filter(|channel| channel.enabled)
+                .count(),
+            1
+        );
+        session.remove_image_layer(third).unwrap();
+        session.remove_image_layer(second).unwrap();
+        assert_eq!(session.layer_channels().len(), 1);
+        assert!(session.remove_image_layer(LayerId(0)).is_err());
+        let replacement = session.add_portable_image_layer(&gradient).unwrap();
+        assert_eq!(
+            replacement,
+            LayerId(3),
+            "removed instance IDs are never reused"
+        );
     }
 
     #[test]

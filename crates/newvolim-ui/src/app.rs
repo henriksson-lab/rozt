@@ -24,6 +24,12 @@ use wasm_bindgen::JsCast;
 use crate::api::*;
 use crate::cube::CubeView;
 
+mod instance_overlays;
+use instance_overlays::{InstanceOverlaysControl, InstanceOverlayPlane};
+mod instance_annotations;
+use instance_annotations::{AnnotationSourceControl, PeerLandmarks};
+mod placement;
+use placement::{PlacementControls, effective_placement};
 mod surface_controls;
 use surface_controls::SurfaceControls;
 mod proofread;
@@ -1206,6 +1212,9 @@ struct DatasetTabCache {
     pyramid_shapes_xyz: Vec<[u32; 3]>,
     layers: Vec<LayerChannelSummary>,
     annotation_layers: Vec<AnnotationLayer>,
+    annotation_instance: String,
+    annotation_visibility: HashMap<String,bool>,
+    peer_annotations: Vec<instance_annotations::AnnotationDatasetSource>,
     annotation_layer: Option<u64>,
     annotation_styles: HashMap<u64, AnnotationViewStyle>,
     annotation_tool: AnnotationTool,
@@ -1307,11 +1316,19 @@ pub struct Session {
     jobs_socket: StoredValue<Option<Rc<RefCell<Socket>>>, LocalStorage>,
     jobs_socket_generation: StoredValue<u64>,
     pub layers: RwSignal<Vec<LayerChannelSummary>>,
+    placement_undo: StoredValue<HashMap<String, Vec<RigidPlacement>>>,
+    placement_preferences: StoredValue<HashMap<String,(String,bool)>>,
+    placement_open: RwSignal<HashSet<String>>,
+    instance_overlay_states: RwSignal<HashMap<String, instance_overlays::SourceOverlaySelection>>,
+    instance_display_markers: RwSignal<Option<(String, Arc<newvolim_residency::points::MarkerSet>)>>,
     pub source_revision: RwSignal<String>,
     image_resources: StoredValue<DatasetResourcePool>,
     next_pane_id: StoredValue<u8>,
     pending_image_view: StoredValue<Option<PendingImageView>>,
     pub annotation_layers: RwSignal<Vec<AnnotationLayer>>,
+    annotation_instance: RwSignal<String>,
+    annotation_visibility: RwSignal<HashMap<String,bool>>,
+    peer_annotations: RwSignal<Vec<instance_annotations::AnnotationDatasetSource>>,
     pub annotation_loading: RwSignal<bool>,
     pub annotation_loading_count: RwSignal<Option<usize>>,
     pub feature_loading: RwSignal<bool>,
@@ -1363,7 +1380,6 @@ pub struct Session {
     pub annotation_slab: RwSignal<f64>,
     pub landmark_next_name: RwSignal<String>,
     pub landmark_type: RwSignal<String>,
-    pub landmark_surface_target: RwSignal<Option<(u64, usize)>>,
     pub landmark_pick_inflight: RwSignal<bool>,
     landmark_pick_generation: StoredValue<u64>,
     pub annotation_draft: RwSignal<Vec<[f64; 2]>>,
@@ -1503,6 +1519,7 @@ pub struct Session {
     socket_generation: StoredValue<u64>,
     next_request: StoredValue<u64>,
     volume_inflight: StoredValue<Option<u64>>,
+    volume_request_key: StoredValue<Option<String>>,
     volume_dirty: StoredValue<bool>,
     volume_preview: StoredValue<bool>,
     volume_preview_generation: StoredValue<u64>,
@@ -1675,11 +1692,19 @@ impl Session {
             jobs_socket: StoredValue::new_local(None),
             jobs_socket_generation: StoredValue::new(0),
             layers: RwSignal::new(Vec::new()),
+            placement_undo: StoredValue::new(HashMap::new()),
+            placement_preferences: StoredValue::new(HashMap::new()),
+            placement_open: RwSignal::new(HashSet::new()),
+            instance_overlay_states: RwSignal::new(HashMap::new()),
+            instance_display_markers: RwSignal::new(None),
             source_revision: RwSignal::new(String::new()),
             image_resources: StoredValue::new(DatasetResourcePool::default()),
             next_pane_id: StoredValue::new(128),
             pending_image_view: StoredValue::new(None),
             annotation_layers: RwSignal::new(Vec::new()),
+            annotation_instance: RwSignal::new("primary".into()),
+            annotation_visibility: RwSignal::new(HashMap::new()),
+            peer_annotations: RwSignal::new(Vec::new()),
             annotation_loading: RwSignal::new(false),
             annotation_loading_count: RwSignal::new(None),
             feature_loading: RwSignal::new(false),
@@ -1720,7 +1745,6 @@ impl Session {
             annotation_slab: RwSignal::new(8.0),
             landmark_next_name: RwSignal::new(String::new()),
             landmark_type: RwSignal::new(String::new()),
-            landmark_surface_target: RwSignal::new(None),
             landmark_pick_inflight: RwSignal::new(false),
             landmark_pick_generation: StoredValue::new(0),
             annotation_draft: RwSignal::new(Vec::new()),
@@ -1832,6 +1856,7 @@ impl Session {
             socket_generation: StoredValue::new(0),
             next_request: StoredValue::new(1),
             volume_inflight: StoredValue::new(None),
+            volume_request_key: StoredValue::new(None),
             volume_dirty: StoredValue::new(false),
             volume_preview: StoredValue::new(false),
             volume_preview_generation: StoredValue::new(0),
@@ -1989,7 +2014,9 @@ impl Session {
                     self.auth_session.set(Some(auth));
                     self.connect();
                 }
-                Err(message) => self.fail(message),
+                Err(message) => {
+                    self.fail(message);
+                }
             }
         });
     }
@@ -2155,6 +2182,9 @@ impl Session {
             pyramid_shapes_xyz: self.pyramid_shapes_xyz.get_untracked(),
             layers: self.layers.get_untracked(),
             annotation_layers: self.annotation_layers.get_untracked(),
+            annotation_instance: self.annotation_instance.get_untracked(),
+            annotation_visibility: self.annotation_visibility.get_untracked(),
+            peer_annotations: self.peer_annotations.get_untracked(),
             annotation_layer: self.annotation_layer.get_untracked(),
             annotation_styles: self.annotation_styles.get_value(),
             annotation_tool: self.annotation_tool.get_untracked(),
@@ -2188,6 +2218,9 @@ impl Session {
         self.spatial_units.set(cached.spatial_units);
         self.pyramid_shapes_xyz.set(cached.pyramid_shapes_xyz);
         self.layers.set(cached.layers);
+        self.annotation_instance.set(cached.annotation_instance);
+        self.annotation_visibility.set(cached.annotation_visibility);
+        self.peer_annotations.set(cached.peer_annotations);
         self.annotation_layers.set(cached.annotation_layers);
         self.annotation_styles.set_value(cached.annotation_styles);
         self.select_annotation_layer(cached.annotation_layer);
@@ -2324,6 +2357,11 @@ impl Session {
         self.select_annotation_layer(None);
         self.annotation_styles.set_value(HashMap::new());
         self.annotation_layers.set(Vec::new());
+        self.annotation_instance.set("primary".into());
+        self.annotation_visibility.set(HashMap::new());
+        self.peer_annotations.set(Vec::new());
+        self.instance_overlay_states.set(HashMap::new());
+        self.instance_display_markers.set(None);
         self.annotation_loading.set(false);
         self.annotation_loading_count.set(None);
         self.feature_loading.set(false);
@@ -2397,7 +2435,6 @@ impl Session {
         self.slice_windows.set(HashMap::new());
         self.volume_channel_exclusions.set(HashSet::new());
         self.volume_channel_isosurfaces.set(HashMap::new());
-        self.landmark_surface_target.set(None);
         self.landmark_pick_inflight.set(false);
         self.landmark_pick_generation
             .update_value(|value| *value = value.wrapping_add(1));
@@ -4424,20 +4461,15 @@ impl Session {
     }
 
     fn current_scientific_scene(self) -> SceneSnapshot {
-        let dataset = self.dataset.get_untracked().unwrap_or_default();
         let image_layers = self.layers.get_untracked();
         let channel_windows = self.slice_windows.get_untracked();
         let volume_exclusions = self.volume_channel_exclusions.get_untracked();
         let volume_isosurfaces = self.volume_channel_isosurfaces.get_untracked();
         let channels = image_layers
             .iter()
-            .enumerate()
-            .flat_map(|(index, layer)| {
-                let source = if index == 0 {
-                    dataset.clone()
-                } else {
-                    layer.name.clone()
-                };
+            .flat_map(|layer| {
+                let source = layer.dataset_id.clone();
+                let layer_key = format!("image:{}", layer.instance_id);
                 let mut name_counts = HashMap::<String, usize>::new();
                 for name in layer
                     .channels
@@ -4457,7 +4489,7 @@ impl Session {
                         .unwrap_or([channel.window_start, channel.window_end]);
                     MovieChannelState {
                         dataset_id: source.clone(),
-                        layer_key: format!("image:{source}"),
+                        layer_key: layer_key.clone(),
                         channel_name: channel.label.clone().filter(|value| {
                             !value.trim().is_empty() && name_counts.get(value) == Some(&1)
                         }),
@@ -4490,23 +4522,11 @@ impl Session {
             .collect();
         let mut layers = image_layers
             .iter()
-            .enumerate()
-            .map(|(index, layer)| MovieLayerState {
-                stable_key: format!(
-                    "image:{}",
-                    if index == 0 {
-                        dataset.as_str()
-                    } else {
-                        layer.name.as_str()
-                    }
-                ),
+            .map(|layer| MovieLayerState {
+                stable_key: format!("image:{}", layer.instance_id),
                 kind: MovieLayerKind::Image,
-                source_dataset: Some(if index == 0 {
-                    dataset.clone()
-                } else {
-                    layer.name.clone()
-                }),
-                source_revision: None,
+                source_dataset: Some(layer.dataset_id.clone()),
+                source_revision: Some(layer.source_revision.clone()),
                 visible: layer.visible,
                 opacity: 1.0,
                 style_revision: None,
@@ -4548,7 +4568,7 @@ impl Session {
                 .get_untracked()
                 .iter()
                 .map(|layer| MovieLayerState {
-                    stable_key: format!("annotation:{}", layer.id),
+                    stable_key: format!("annotation:{}:{}", self.annotation_instance.get_untracked(), layer.id),
                     kind: MovieLayerKind::Annotation,
                     source_dataset: None,
                     source_revision: None,
@@ -4558,6 +4578,11 @@ impl Session {
                     filter_revision: None,
                 }),
         );
+        for (key,visible) in self.annotation_visibility.get_untracked() {
+            if !layers.iter().any(|l|l.stable_key==key) {
+                layers.push(MovieLayerState {stable_key:key,kind:MovieLayerKind::Annotation,source_dataset:None,source_revision:None,visible,opacity:1.,style_revision:None,filter_revision:None});
+            }
+        }
         let camera = self.camera.get_untracked();
         let label_styles = self
             .label_layers
@@ -4658,25 +4683,21 @@ impl Session {
                 .timepoint
                 .min(self.timepoint_count.get_untracked().saturating_sub(1)),
         );
-        let primary_dataset = self.dataset.get_untracked().unwrap_or_default();
         self.layers.update(|layers| {
-            for (layer_index, layer) in layers.iter_mut().enumerate() {
-                let source = if layer_index == 0 {
-                    primary_dataset.as_str()
-                } else {
-                    layer.name.as_str()
-                };
+            for layer in layers.iter_mut() {
+                let source = layer.dataset_id.as_str();
+                let layer_key = format!("image:{}", layer.instance_id);
                 if let Some(state) = scene
                     .layers
                     .iter()
-                    .find(|state| state.stable_key == format!("image:{source}"))
+                    .find(|state| state.stable_key == layer_key)
                 {
                     layer.visible = state.visible;
                 }
                 for channel in &mut layer.channels {
                     if let Some(state) = scene.channels.iter().find(|state| {
                         state.dataset_id == source
-                            && state.layer_key == format!("image:{source}")
+                            && state.layer_key == layer_key
                             && match (&state.channel_name, &channel.label) {
                                 (Some(left), Some(right)) => left == right,
                                 _ => state.source_index_fallback == channel.source_index,
@@ -4697,16 +4718,13 @@ impl Session {
         let mut exclusions = HashSet::new();
         let mut isosurfaces = HashMap::new();
         let mut applied_windows = Vec::new();
-        for (layer_index, layer) in self.layers.get_untracked().iter().enumerate() {
-            let source = if layer_index == 0 {
-                primary_dataset.as_str()
-            } else {
-                layer.name.as_str()
-            };
+        for layer in self.layers.get_untracked().iter() {
+            let source = layer.dataset_id.as_str();
+            let layer_key = format!("image:{}", layer.instance_id);
             for channel in &layer.channels {
                 if let Some(state) = scene.channels.iter().find(|state| {
                     state.dataset_id == source
-                        && state.layer_key == format!("image:{source}")
+                        && state.layer_key == layer_key
                         && match (&state.channel_name, &channel.label) {
                             (Some(left), Some(right)) => left == right,
                             _ => state.source_index_fallback == channel.source_index,
@@ -4851,12 +4869,16 @@ impl Session {
                 }
             }
         });
+        self.annotation_visibility.set(scene.layers.iter().filter(|l|l.kind==MovieLayerKind::Annotation).map(|l| {
+            let key=match l.stable_key.strip_prefix("annotation:") {Some(id) if !id.contains(':')=>format!("annotation:primary:{id}"),_=>l.stable_key.clone()}; (key,l.visible)
+        }).collect());
         self.annotation_layers.update(|layers| {
             for layer in layers {
                 if let Some(state) = scene
                     .layers
                     .iter()
-                    .find(|state| state.stable_key == format!("annotation:{}", layer.id))
+                    .find(|state| state.stable_key == format!("annotation:{}:{}", self.annotation_instance.get_untracked(),layer.id)
+                        || (self.annotation_instance.get_untracked()=="primary" && state.stable_key==format!("annotation:{}",layer.id)))
                 {
                     layer.visible = state.visible;
                 }
@@ -4866,8 +4888,12 @@ impl Session {
             .update(|value| *value = value.wrapping_add(1));
         self.tile_generation
             .update(|value| *value = value.wrapping_add(1));
-        self.request_orthogonal();
-        self.request_volume();
+        if movie_preview {
+            self.request_orthogonal();
+            self.request_volume();
+        } else {
+            self.sync_image_display_state();
+        }
     }
 
     fn frame_movie_scene(self) -> Option<SceneSnapshot> {
@@ -4893,11 +4919,6 @@ impl Session {
             .frame_movie_scene()
             .unwrap_or_else(|| self.current_scientific_scene());
         if !visible {
-            for layer in &mut scene.layers {
-                if layer.kind == MovieLayerKind::Image {
-                    layer.visible = false;
-                }
-            }
             for channel in &mut scene.channels {
                 channel.enabled = false;
             }
@@ -4946,6 +4967,7 @@ impl Session {
         };
         ViewerSnapshot {
             schema_version: VIEWER_SNAPSHOT_VERSION,
+            instance_overlays: self.instance_overlay_requests(),
             scene: self.current_scientific_scene(),
             workspace: WorkspaceView {
                 pane_preset: save_pane_preset(
@@ -4963,18 +4985,12 @@ impl Session {
             },
             slice_channel_windows: {
                 let windows = self.slice_windows.get_untracked();
-                let primary = self.dataset.get_untracked().unwrap_or_default();
                 self.layers
                     .get_untracked()
                     .iter()
-                    .enumerate()
-                    .flat_map(|(index, layer)| {
-                        let dataset_id = if index == 0 {
-                            primary.clone()
-                        } else {
-                            layer.name.clone()
-                        };
-                        let layer_key = format!("image:{dataset_id}");
+                    .flat_map(|layer| {
+                        let dataset_id = layer.dataset_id.clone();
+                        let layer_key = format!("image:{}", layer.instance_id);
                         let windows = &windows;
                         layer.channels.iter().filter_map(move |channel| {
                             windows
@@ -4993,11 +5009,34 @@ impl Session {
                     })
                     .collect()
             },
+            image_instances: self
+                .layers
+                .get_untracked()
+                .into_iter()
+                .map(|layer| { let pose = effective_placement(&layer); SavedImageInstance {
+                    instance_id: layer.instance_id,
+                    dataset_id: layer.dataset_id,
+                    source_revision: layer.source_revision,
+                    visible: layer.visible,
+                    translation_xyz: layer.transform.translation,
+                    placement: Some(pose),
+                }})
+                .collect(),
             analysis,
         }
     }
 
     fn apply_viewer_snapshot(self, snapshot: ViewerSnapshot) {
+        if !snapshot.image_instances.is_empty()
+            && !self.viewer_snapshot_images_match(&snapshot.image_instances)
+        {
+            self.reconcile_viewer_snapshot_images(snapshot);
+            return;
+        }
+        self.instance_overlay_states.set(snapshot.instance_overlays.iter().map(|o| (o.instance_id.clone(), instance_overlays::SourceOverlaySelection {
+            labels: o.labels.iter().map(|l| l.name.clone()).collect(), objects: o.objects.iter().map(|l| l.name.clone()).collect(),
+            opacity: o.labels.first().map(|l| l.opacity).or_else(|| o.objects.first().map(|l| l.opacity)).unwrap_or(0.5),
+        })).collect());
         let available_channels = self
             .layers
             .get_untracked()
@@ -5009,27 +5048,34 @@ impl Session {
             .channels
             .iter()
             .filter(|saved| {
-                self.layers
-                    .get_untracked()
-                    .iter()
-                    .enumerate()
-                    .any(|(index, layer)| {
-                        let source = if index == 0 {
-                            self.dataset.get_untracked().unwrap_or_default()
-                        } else {
-                            layer.name.clone()
-                        };
-                        source == saved.dataset_id
-                            && layer.channels.iter().any(|channel| {
-                                match (&saved.channel_name, &channel.label) {
-                                    (Some(left), Some(right)) => left == right,
-                                    _ => saved.source_index_fallback == channel.source_index,
-                                }
-                            })
-                    })
+                self.layers.get_untracked().iter().any(|layer| {
+                    layer.dataset_id == saved.dataset_id
+                        && format!("image:{}", layer.instance_id) == saved.layer_key
+                        && layer.channels.iter().any(|channel| {
+                            match (&saved.channel_name, &channel.label) {
+                                (Some(left), Some(right)) => left == right,
+                                _ => saved.source_index_fallback == channel.source_index,
+                            }
+                        })
+                })
             })
             .count();
         let mut warnings = Vec::new();
+        for saved in &snapshot.image_instances {
+            if let Some(current) = self
+                .layers
+                .get_untracked()
+                .into_iter()
+                .find(|layer| layer.instance_id == saved.instance_id)
+            {
+                if current.source_revision != saved.source_revision {
+                    warnings.push(format!(
+                        "{} changed since this view was saved",
+                        saved.dataset_id
+                    ));
+                }
+            }
+        }
         if applied_channels < snapshot.scene.channels.len() {
             warnings.push(format!(
                 "{} saved channel(s) are no longer present",
@@ -5056,18 +5102,13 @@ impl Session {
             .set(snapshot.workspace.centered_2d_zoom);
         self.image_volume_visible
             .set(snapshot.workspace.image_volume_visible);
-        let primary = self.dataset.get_untracked().unwrap_or_default();
         let saved_windows = snapshot.slice_channel_windows.clone();
         self.slice_windows.update(|windows| {
-            for (index, layer) in self.layers.get_untracked().iter().enumerate() {
-                let dataset_id = if index == 0 {
-                    primary.as_str()
-                } else {
-                    layer.name.as_str()
-                };
+            for layer in self.layers.get_untracked().iter() {
                 for channel in &layer.channels {
                     if let Some(saved) = saved_windows.iter().find(|saved| {
-                        saved.dataset_id == dataset_id
+                        saved.dataset_id == layer.dataset_id
+                            && saved.layer_key == format!("image:{}", layer.instance_id)
                             && match (&saved.channel_name, &channel.label) {
                                 (Some(left), Some(right)) => left == right,
                                 _ => saved.source_index_fallback == channel.source_index,
@@ -5135,6 +5176,38 @@ impl Session {
         self.status.set(format!(
             "Applied shared view ({applied_channels} channel settings){suffix}"
         ));
+    }
+
+    fn viewer_snapshot_images_match(self, wanted: &[SavedImageInstance]) -> bool {
+        let current = self.layers.get_untracked();
+        current.len() == wanted.len()
+            && current.iter().zip(wanted).all(|(current, wanted)| {
+                current.instance_id == wanted.instance_id
+                    && current.dataset_id == wanted.dataset_id
+                    && current.source_revision == wanted.source_revision
+                    && current.visible == wanted.visible
+                    && wanted.placement_for_source_origin(current.source_transform.translation)
+                        .is_ok_and(|pose| effective_placement(current) == pose)
+            })
+    }
+
+    /// Reconstruct image peers before applying channel/camera state. This intentionally uses the
+    /// same public layer endpoints as direct UI actions, keeping one mutation path and ensuring
+    /// the server renderer and every 2D tile route see the same ordered scene.
+    fn reconcile_viewer_snapshot_images(self, snapshot: ViewerSnapshot) {
+        let Some(dataset) = self.dataset.get_untracked() else { return; };
+        let url = format!("{}/restore", layers_url(&self.origin.get_untracked(), &dataset));
+        self.status.set("Validating comparison sources and restoring placement…".into());
+        spawn_local(async move {
+            match post_json::<Vec<LayerChannelSummary>,_>(&url,&snapshot).await {
+                Ok(layers) if self.dataset.get_untracked().as_ref() == Some(&dataset) => {
+                    self.layers.set(layers);
+                    self.refresh_peer_annotations();
+                    self.apply_viewer_snapshot(snapshot);
+                },
+                Ok(_) => {}, Err(e) => self.fail(e),
+            }
+        });
     }
 
     fn try_apply_pending_shared_view(self) {
@@ -5334,6 +5407,10 @@ impl Session {
     }
 
     fn create_movie(self, name: String) {
+        if self.layers.get_untracked().len() > 1 || self.layers.get_untracked().iter().any(|l| !effective_placement(l).is_identity()) {
+            self.fail("Movies do not yet capture image placements; save/share this comparison as a view"); return;
+        }
+
         let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
         else {
             return;
@@ -5404,6 +5481,10 @@ impl Session {
     }
 
     fn add_movie_keyframe(self) {
+        if self.layers.get_untracked().len() > 1 || self.layers.get_untracked().iter().any(|l| !effective_placement(l).is_identity()) {
+            self.fail("Movies do not yet capture image placements; save/share this comparison as a view"); return;
+        }
+
         let Some(mut project) = self.movie.get_untracked() else {
             return;
         };
@@ -5732,6 +5813,10 @@ impl Session {
     }
 
     fn replace_movie_keyframe(self, id: String) {
+        if self.layers.get_untracked().len() > 1 || self.layers.get_untracked().iter().any(|l| !effective_placement(l).is_identity()) {
+            self.fail("Movies do not yet capture image placements; save/share this comparison as a view"); return;
+        }
+
         let Some(mut project) = self.movie.get_untracked() else {
             return;
         };
@@ -7930,9 +8015,10 @@ impl Session {
     }
 
     fn refresh_annotations(self) {
-        let Some(dataset) = self.dataset.get_untracked() else {
+        let Some(dataset) = self.annotation_dataset_id() else {
             return;
         };
+        self.refresh_peer_annotations();
         let url = annotation_layers_url(&self.origin.get_untracked(), &dataset);
         let annotation_dataset = dataset.clone();
         self.annotation_loading.set(true);
@@ -7941,7 +8027,7 @@ impl Session {
         spawn_local(async move {
             match get_json::<Vec<AnnotationLayer>>(&url).await {
                 Ok(mut layers) => {
-                    if self.dataset.get_untracked().as_ref() != Some(&annotation_dataset) {
+                    if self.annotation_dataset_id().as_ref() != Some(&annotation_dataset) {
                         return;
                     }
                     // A tab switch retains unsaved annotation layers in memory. Fresh server
@@ -7960,6 +8046,8 @@ impl Session {
                         }
                     }
                     layers.extend(dirty.into_values());
+                    for layer in &mut layers {layer.visible=self.annotation_visible_for(&self.annotation_instance.get_untracked(),layer.id,layer.visible);}
+
                     let annotation_count = layers.iter().map(|layer| layer.annotations.len()).sum();
                     let has_annotations = layers
                         .iter()
@@ -8006,7 +8094,7 @@ impl Session {
                     }
                     request_animation_frame(move || {
                         request_animation_frame(move || {
-                            if self.dataset.get_untracked().as_ref() == Some(&annotation_dataset) {
+                            if self.annotation_dataset_id().as_ref() == Some(&annotation_dataset) {
                                 self.annotation_loading.set(false);
                                 self.annotation_loading_count.set(None);
                                 self.update_busy();
@@ -8015,7 +8103,7 @@ impl Session {
                     });
                 }
                 Err(message) => {
-                    if self.dataset.get_untracked().as_ref() == Some(&annotation_dataset) {
+                    if self.annotation_dataset_id().as_ref() == Some(&annotation_dataset) {
                         self.annotation_loading.set(false);
                         self.annotation_loading_count.set(None);
                         self.update_busy();
@@ -8032,13 +8120,18 @@ impl Session {
         });
     }
 
-    fn set_annotation_layer(self, updated: AnnotationLayer) {
-        self.annotation_layers.update(|layers| {
-            if let Some(existing) = layers.iter_mut().find(|layer| layer.id == updated.id) {
-                *existing = updated;
-            } else {
-                layers.push(updated);
+    fn set_annotation_layer_for(self, dataset: &str, mut updated: AnnotationLayer) {
+        self.peer_annotations.update(|sources| {
+            if let Some(source)=sources.iter_mut().find(|s|s.dataset_id==dataset) {
+                if let Some(layer)=source.layers.iter_mut().find(|l|l.id==updated.id) {*layer=updated.clone();}
+                else {source.layers.push(updated.clone());}
             }
+        });
+        if self.annotation_dataset_id().as_deref()!=Some(dataset) {return;}
+        updated.visible=self.annotation_visible_for(&self.annotation_instance.get_untracked(),updated.id,updated.visible);
+        self.annotation_layers.update(|layers| {
+            if let Some(existing)=layers.iter_mut().find(|l|l.id==updated.id) {*existing=updated;}
+            else {layers.push(updated);}
         });
     }
 
@@ -8161,7 +8254,7 @@ impl Session {
         let Some((layer, rows)) = self.annotation_undo.get_value().last().cloned() else {
             return;
         };
-        let Some(dataset) = self.dataset.get_untracked() else {
+        let Some(dataset) = self.annotation_dataset_id() else {
             return;
         };
         let url = format!(
@@ -8171,11 +8264,13 @@ impl Session {
         spawn_local(async move {
             match put_json::<AnnotationLayer, _>(&url, &rows).await {
                 Ok(updated) => {
+                    self.refresh_peer_annotations();
+                    if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
                     self.annotation_undo.update_value(|history| {
                         history.pop();
                     });
                     self.select_annotation_layer(Some(layer));
-                    self.set_annotation_layer(updated);
+                    self.set_annotation_layer_for(&dataset, updated);
                     self.selected_annotation.set(None);
                     self.error.set(None);
                     self.request_volume();
@@ -8186,6 +8281,11 @@ impl Session {
     }
 
     fn finish_annotation_draft(self) {
+        if self.annotation_image().is_some_and(|i| i.layer_id!=0 || !effective_placement(&i).is_identity()) {
+            self.annotation_draft.set(Vec::new());
+            self.fail("Use source-owned 3D landmarks to annotate a placed image; planar ROI drawing needs its native view");
+            return;
+        }
         let points = self.annotation_draft.get_untracked();
         self.annotation_draft.set(Vec::new());
         let tool = self.annotation_tool.get_untracked();
@@ -8293,7 +8393,7 @@ impl Session {
     }
 
     fn create_annotation_layer(self, name: String) {
-        let Some(dataset) = self.dataset.get_untracked() else {
+        let Some(dataset) = self.annotation_dataset_id() else {
             return;
         };
         let url = annotation_layers_url(&self.origin.get_untracked(), &dataset);
@@ -8305,6 +8405,8 @@ impl Session {
             };
             match post_json::<AnnotationLayer, _>(&url, &body).await {
                 Ok(layer) => {
+                    self.refresh_peer_annotations();
+                    if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
                     let key = format!("{}:{}", layer.id, layer.name);
                     let color = assign_distinct_colors(
                         std::iter::once(key.as_str()),
@@ -8320,7 +8422,7 @@ impl Session {
                         );
                     });
                     self.select_annotation_layer(Some(layer.id));
-                    self.set_annotation_layer(layer);
+                    self.set_annotation_layer_for(&dataset, layer);
                     self.error.set(None);
                 }
                 Err(message) => self.fail(message),
@@ -8329,7 +8431,7 @@ impl Session {
     }
 
     fn create_landmark_layer(self, name: String) {
-        let Some(dataset) = self.dataset.get_untracked() else {
+        let Some(dataset) = self.annotation_dataset_id() else {
             return;
         };
         let dimensions = if self
@@ -8349,7 +8451,7 @@ impl Session {
         let coordinate_system = LandmarkCoordinateSystem {
             id: format!("dataset:{dataset}:level-zero-voxel-centres"),
             dataset_id: dataset.clone(),
-            source_revision: self.source_revision.get_untracked(),
+            source_revision: self.annotation_image().map(|i| i.source_revision).unwrap_or_default(),
             axes,
             // The numbers are intrinsic voxel-centre indices, not physical lengths.  Physical
             // axis units remain available from the dataset transform and are applied when the
@@ -8366,6 +8468,8 @@ impl Session {
             };
             match post_json::<AnnotationLayer, _>(&url, &body).await {
                 Ok(layer) => {
+                    self.refresh_peer_annotations();
+                    if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
                     let key = format!("{}:{}", layer.id, layer.name);
                     let color = assign_distinct_colors(
                         std::iter::once(key.as_str()),
@@ -8383,7 +8487,7 @@ impl Session {
                         );
                     });
                     self.select_annotation_layer(Some(layer.id));
-                    self.set_annotation_layer(layer);
+                    self.set_annotation_layer_for(&dataset, layer);
                     self.annotation_tool.set(AnnotationTool::LandmarkPlace);
                     self.error.set(None);
                 }
@@ -8408,11 +8512,12 @@ impl Session {
             return;
         };
         let cut = self.crosshair.get_untracked()[plane.axes().2] as f64;
+        let native_xyz = self.annotation_pointer_xyz(plane, at);
         let position = if coordinate_system.axes.len() == 2 {
-            LandmarkPosition::D2 { coordinates: at }
+            LandmarkPosition::D2 { coordinates: [native_xyz[0], native_xyz[1]] }
         } else {
             LandmarkPosition::D3 {
-                coordinates: plane.frame().plane_to_xyz(at, cut),
+                coordinates: native_xyz,
             }
         };
         let name = self.landmark_next_name.get_untracked().trim().to_owned();
@@ -8439,24 +8544,17 @@ impl Session {
     }
 
     fn relocate_selected_landmark(self, plane: Plane, at: [f64; 2]) {
-        let cut = self.crosshair.get_untracked()[plane.axes().2] as f64;
-        self.edit_selected_annotation(|item| {
-            let Some(newvolim_protocol::AnnotationSemantic::Landmark(landmark)) =
-                item.semantic.as_mut()
-            else {
-                return;
-            };
-            landmark.position = if landmark.coordinate_system.axes.len() == 2 {
-                LandmarkPosition::D2 { coordinates: at }
-            } else {
-                LandmarkPosition::D3 {
-                    coordinates: plane.frame().plane_to_xyz(at, cut),
+        let native = self.annotation_pointer_xyz(plane, at);
+        let is_2d=self.active_annotations().into_iter().find(|a|Some(a.id)==self.selected_annotation.get_untracked())
+            .is_some_and(|a|matches!(a.semantic,Some(newvolim_protocol::AnnotationSemantic::Landmark(LandmarkData{position:LandmarkPosition::D2{..},..}))));
+        if is_2d {
+            self.edit_selected_annotation(|item| {
+                if let Some(newvolim_protocol::AnnotationSemantic::Landmark(landmark))=item.semantic.as_mut() {
+                    landmark.position=LandmarkPosition::D2{coordinates:[native[0],native[1]]};
+                    item.geometry=Geometry::Point([native[0],native[1]]);
                 }
-            };
-            item.geometry = Geometry::Point(at);
-            item.orthogonal_plane = plane;
-            item.plane = AnnotationPlane::at(cut.round() as i32, item.plane.t);
-        });
+            });
+        } else { self.relocate_selected_landmark_xyz(native); }
     }
 
     fn add_landmark_xyz(self, voxel_xyz: [f64; 3]) {
@@ -8526,22 +8624,56 @@ impl Session {
     }
 
     fn request_landmark_surface_pick(self, pixel: [u32; 2], extent: [u32; 2]) {
-        let (Some(dataset), Some((layer_id, channel))) = (
-            self.dataset.get_untracked(),
-            self.landmark_surface_target.get_untracked(),
-        ) else {
-            self.fail("Choose an isosurface target in the Landmarks ribbon first");
+        let owner_instance=self.annotation_instance.get_untracked();
+        let pose_key=self.frame_presentation_key();
+        let Some(dataset) = self.dataset.get_untracked() else {
             return;
         };
-        let Some(isosurface_value) = self
-            .volume_channel_isosurfaces
+        let Some(landmark_layer) = self
+            .annotation_layers
             .get_untracked()
-            .get(&(layer_id, channel))
-            .copied()
+            .into_iter()
+            .find(|layer| Some(layer.id) == self.annotation_layer.get_untracked())
+            .filter(|layer| layer.kind == AnnotationLayerKind::Landmark)
         else {
-            self.fail("The chosen landmark target is no longer an isosurface");
+            self.fail("Select or create a landmark layer first");
             return;
         };
+        if landmark_layer
+            .coordinate_system
+            .as_ref()
+            .is_none_or(|coordinates| coordinates.axes.len() != 3)
+        {
+            self.fail("The selected landmark layer stores 2D coordinates and cannot receive a 3D surface point");
+            return;
+        }
+        let isosurfaces = self.volume_channel_isosurfaces.get_untracked();
+        let layers = self.layers.get_untracked();
+        let owner_id = self.annotation_image().map(|l| l.layer_id);
+        let targets = isosurfaces
+            .into_iter()
+            .filter_map(|((layer_id, channel), isosurface_value)| {
+                if owner_id != Some(layer_id) { return None; }
+                let layer = layers
+                    .iter()
+                    .find(|layer| layer.layer_id == layer_id && layer.visible)?;
+                layer
+                    .channels
+                    .iter()
+                    .find(|candidate| candidate.source_index == channel && candidate.enabled)?;
+                Some(LandmarkSurfaceTarget {
+                    layer_id,
+                    channel,
+                    isosurface_value,
+                })
+            })
+            .collect::<Vec<_>>();
+        if targets.is_empty() {
+            self.fail(
+                "Set at least one visible image channel to Isosurface, then click its surface",
+            );
+            return;
+        }
         let Some(shape) = self.voxel_shape.get_untracked() else {
             self.fail("The volume geometry is not loaded yet");
             return;
@@ -8558,9 +8690,7 @@ impl Session {
             orientation: self.camera.get_untracked().orientation,
             zoom: self.camera.get_untracked().zoom,
             focus_xyz: Some(normalized_focus_xyz(self.effective_volume_focus(), shape)),
-            layer_id,
-            channel,
-            isosurface_value,
+            targets,
         };
         let url = landmark_surface_pick_url(&self.origin.get_untracked(), &dataset);
         self.landmark_pick_inflight.set(true);
@@ -8570,6 +8700,7 @@ impl Session {
                 return;
             }
             self.landmark_pick_inflight.set(false);
+            if self.annotation_instance.get_untracked()!=owner_instance || self.dataset.get_untracked().as_ref()!=Some(&dataset) || self.frame_presentation_key()!=pose_key {return;}
             match result {
                 Ok(hit) if hit.request_id == request_id => {
                     if relocate {
@@ -8591,7 +8722,7 @@ impl Session {
 
     fn remove_annotation_layer(self) {
         let (Some(dataset), Some(id)) = (
-            self.dataset.get_untracked(),
+            self.annotation_dataset_id(),
             self.annotation_layer.get_untracked(),
         ) else {
             return;
@@ -8614,6 +8745,8 @@ impl Session {
         spawn_local(async move {
             match delete_request(&url).await {
                 Ok(()) => {
+                    self.refresh_peer_annotations();
+                    if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
                     self.annotation_layers
                         .update(|layers| layers.retain(|layer| layer.id != id));
                     self.select_annotation_layer(
@@ -8637,7 +8770,7 @@ impl Session {
     }
 
     fn add_annotation(self, mut annotation: Annotation) {
-        let Some(dataset) = self.dataset.get_untracked() else {
+        let Some(dataset) = self.annotation_dataset_id() else {
             return;
         };
         let origin = self.origin.get_untracked();
@@ -8655,8 +8788,10 @@ impl Session {
                     .await
                 {
                     Ok(layer) => {
+                        self.refresh_peer_annotations();
+                        if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
                         self.select_annotation_layer(Some(layer.id));
-                        self.set_annotation_layer(layer);
+                        self.set_annotation_layer_for(&dataset, layer);
                         let queued = self.queued_annotations.get_value();
                         self.queued_annotations.set_value(Vec::new());
                         for item in queued {
@@ -8690,6 +8825,8 @@ impl Session {
             let url = annotation_layer_url(&origin, &dataset, id);
             match post_json::<Annotation, _>(&url, &annotation).await {
                 Ok(stored) => {
+                    self.refresh_peer_annotations();
+                    if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
                     self.annotation_layers.update(|layers| {
                         if let Some(layer) = layers.iter_mut().find(|layer| layer.id == id) {
                             layer.annotations.push(stored.clone());
@@ -8707,7 +8844,7 @@ impl Session {
 
     fn update_annotation(self, annotation: Annotation) {
         let (Some(dataset), Some(layer)) = (
-            self.dataset.get_untracked(),
+            self.annotation_dataset_id(),
             self.annotation_layer.get_untracked(),
         ) else {
             return;
@@ -8720,6 +8857,8 @@ impl Session {
         spawn_local(async move {
             match put_json::<Annotation, _>(&url, &annotation).await {
                 Ok(stored) => {
+                    self.refresh_peer_annotations();
+                    if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
                     self.annotation_layers.update(|layers| {
                         if let Some(layer) = layers.iter_mut().find(|item| item.id == layer) {
                             if let Some(item) = layer
@@ -8742,7 +8881,7 @@ impl Session {
 
     fn delete_annotation(self, id: u64) {
         let (Some(dataset), Some(layer)) = (
-            self.dataset.get_untracked(),
+            self.annotation_dataset_id(),
             self.annotation_layer.get_untracked(),
         ) else {
             return;
@@ -8755,6 +8894,8 @@ impl Session {
         spawn_local(async move {
             match delete_request(&url).await {
                 Ok(()) => {
+                    self.refresh_peer_annotations();
+                    if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
                     self.annotation_layers.update(|layers| {
                         if let Some(layer) = layers.iter_mut().find(|item| item.id == layer) {
                             layer.annotations.retain(|item| item.id != id);
@@ -8772,7 +8913,7 @@ impl Session {
 
     fn save_annotations(self) {
         let (Some(dataset), Some(layer)) = (
-            self.dataset.get_untracked(),
+            self.annotation_dataset_id(),
             self.annotation_layer.get_untracked(),
         ) else {
             return;
@@ -8795,6 +8936,8 @@ impl Session {
                 .await
             {
                 Ok(report) => {
+                    self.refresh_peer_annotations();
+                    if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
                     self.annotation_layers.update(|layers| {
                         if let Some(item) = layers.iter_mut().find(|item| item.id == layer) {
                             item.dirty = false;
@@ -8819,33 +8962,16 @@ impl Session {
     }
 
     fn set_annotation_visibility(self, visible: bool) {
-        let (Some(dataset), Some(layer)) = (
-            self.dataset.get_untracked(),
-            self.annotation_layer.get_untracked(),
-        ) else {
-            return;
-        };
-        let url = format!(
-            "{}/visibility",
-            annotation_layer_url(&self.origin.get_untracked(), &dataset, layer)
-        );
-        spawn_local(async move {
-            match put_json::<AnnotationLayer, _>(&url, &serde_json::json!({"visible": visible}))
-                .await
-            {
-                Ok(updated) => {
-                    self.set_annotation_layer(updated);
-                    self.error.set(None);
-                    self.request_volume();
-                }
-                Err(message) => self.fail(message),
-            }
-        });
+        let Some(layer)=self.annotation_layer.get_untracked() else{return;};
+        let key=format!("annotation:{}:{}",self.annotation_instance.get_untracked(),layer);
+        self.annotation_visibility.update(|m|{m.insert(key,visible);});
+        self.annotation_layers.update(|layers|if let Some(l)=layers.iter_mut().find(|l|l.id==layer) {l.visible=visible;});
+        self.request_volume();
     }
 
     fn save_annotation_roi(self) {
         let (Some(dataset), Some(layer)) = (
-            self.dataset.get_untracked(),
+            self.annotation_dataset_id(),
             self.annotation_layer.get_untracked(),
         ) else {
             return;
@@ -8857,6 +8983,8 @@ impl Session {
         spawn_local(async move {
             match post_json::<RoiSaveReport, _>(&url, &serde_json::json!({})).await {
                 Ok(report) => {
+                    self.refresh_peer_annotations();
+                    if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
                     self.status.set(format!(
                         "ROI table saved to {}; {} shapes reduced to boxes",
                         report.target, report.flattened
@@ -8869,15 +8997,17 @@ impl Session {
     }
 
     fn import_annotation_roi(self, name: String) {
-        let Some(dataset) = self.dataset.get_untracked() else {
+        let Some(dataset) = self.annotation_dataset_id() else {
             return;
         };
         let url = annotation_roi_import_url(&self.origin.get_untracked(), &dataset, &name);
         spawn_local(async move {
             match post_json::<AnnotationLayer, _>(&url, &serde_json::json!({})).await {
                 Ok(layer) => {
+                    self.refresh_peer_annotations();
+                    if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
                     self.select_annotation_layer(Some(layer.id));
-                    self.set_annotation_layer(layer);
+                    self.set_annotation_layer_for(&dataset, layer);
                     self.error.set(None);
                     self.request_volume();
                 }
@@ -8888,7 +9018,7 @@ impl Session {
 
     fn import_annotations(self, text: String) {
         let (Some(dataset), Some(layer)) = (
-            self.dataset.get_untracked(),
+            self.annotation_dataset_id(),
             self.annotation_layer.get_untracked(),
         ) else {
             return;
@@ -8901,7 +9031,9 @@ impl Session {
         spawn_local(async move {
             match put_geojson(&url, text).await {
                 Ok(updated) => {
-                    self.set_annotation_layer(updated);
+                    self.refresh_peer_annotations();
+                    if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
+                    self.set_annotation_layer_for(&dataset, updated);
                     self.selected_annotation.set(None);
                     self.error.set(None);
                     self.request_volume();
@@ -8913,7 +9045,7 @@ impl Session {
 
     fn annotation_action(self, suffix: String) {
         let (Some(dataset), Some(layer)) = (
-            self.dataset.get_untracked(),
+            self.annotation_dataset_id(),
             self.annotation_layer.get_untracked(),
         ) else {
             return;
@@ -8927,6 +9059,8 @@ impl Session {
         spawn_local(async move {
             match post_empty(&url).await {
                 Ok(()) => {
+                    self.refresh_peer_annotations();
+                    if self.annotation_dataset_id().as_deref()!=Some(dataset.as_str()) {return;}
                     self.refresh_annotations();
                     self.error.set(None);
                 }
@@ -9240,6 +9374,7 @@ impl Session {
             slice_zooms: Some(zoom_values),
             object_overlays: Vec::new(),
             selected_label_overlays: Vec::new(),
+            instance_overlays: Vec::new(),
             movie_scene: self.frame_movie_scene(),
         };
         self.socket_send(serde_json::to_string(&request).expect("FrameRequest serializes"));
@@ -9247,6 +9382,10 @@ impl Session {
 
     /// The volume frame for the current camera: from the server over the socket, or rendered
     /// here from the server's scene packet.
+    fn frame_presentation_key(self) -> String {
+        serde_json::to_string(&(self.dataset.get_untracked(),self.layers.get_untracked(),self.current_scientific_scene(),self.image_volume_visible.get_untracked(),self.instance_overlay_requests())).unwrap_or_default()
+    }
+
     pub fn request_volume(self) {
         let Some(dataset) = self.dataset.get_untracked() else {
             return;
@@ -9302,6 +9441,7 @@ impl Session {
             .map(|shape| normalized_focus_xyz(self.effective_volume_focus(), shape));
         let request_id = self.next_request_id();
         self.volume_inflight.set_value(Some(request_id));
+        self.volume_request_key.set_value(Some(self.frame_presentation_key()));
         self.volume_dirty.set_value(false);
         self.update_busy();
         let request = FrameRequest {
@@ -9322,6 +9462,7 @@ impl Session {
             slice_zooms: None,
             object_overlays: self.object_overlay_requests(),
             selected_label_overlays: self.selected_label_overlay_requests(),
+            instance_overlays: self.instance_overlay_requests(),
             movie_scene: self.frame_volume_scene(),
         };
         self.socket_send(serde_json::to_string(&request).expect("FrameRequest serializes"));
@@ -9556,6 +9697,8 @@ impl Session {
         image_volume_visible: bool,
     ) -> Result<String, String> {
         use newvolim_residency::{ChunkCache, ClientResidency, ScenePlan, StepOutcome};
+        let expected_key=self.frame_presentation_key();
+        let image_recipe=TileDisplayRecipe::from_layers(&self.layers.get_untracked(),&HashMap::new());
         install_shader()?;
         let excluded_channels = self
             .volume_channel_exclusions
@@ -9568,7 +9711,7 @@ impl Session {
             .into_iter()
             .map(|((layer, channel), value)| (layer, channel, value))
             .collect::<Vec<_>>();
-        let plan: ScenePlan = get_json(&scene_plan_url(
+        let plan: ScenePlan = get_json(&with_image_recipe(scene_plan_url(
             origin,
             dataset,
             width,
@@ -9581,7 +9724,7 @@ impl Session {
             &excluded_channels,
             &isosurfaces,
             None,
-        ))
+        ),&image_recipe))
         .await?;
         // Every image layer hidden: the plan carries only the camera. Draw the overlays on an
         // empty frame of the same geometry.
@@ -9590,7 +9733,7 @@ impl Session {
             let drawn = self
                 .composite_browser_overlays(
                     origin, dataset, canvas, width, height, camera, focus_xyz, &plan, rgba, depths,
-                    None,
+                    None, expected_key.clone(),
                 )
                 .await?;
             return Ok(format!("Image volume hidden · overlays only{drawn}"));
@@ -9613,7 +9756,7 @@ impl Session {
             camera.orientation,
             focus_xyz,
         );
-        let projection_words: Vec<u32> = get_json(&projection_url).await?;
+        let projection_words: Vec<u32> = get_json(&with_annotation_visibility(with_image_recipe(projection_url,&image_recipe),&self.current_scientific_scene().layers)).await?;
         let projected_primitives = projected_annotations_from_words(&projection_words)?;
         let (surface_primitives, overlay_primitives): (Vec<_>, Vec<_>) =
             projected_primitives.into_iter().partition(|primitive| {
@@ -9661,7 +9804,7 @@ impl Session {
                             &plan,
                             rgba,
                             depths,
-                            Some(overlay_primitives),
+                            Some(overlay_primitives), expected_key.clone(),
                         )
                         .await?;
                     let cache = client.cache();
@@ -9696,7 +9839,7 @@ impl Session {
                                     plan.levels
                                 )
                             })?;
-                    let plan: ScenePlan = get_json(&scene_plan_url(
+                    let plan: ScenePlan = get_json(&with_image_recipe(scene_plan_url(
                         origin,
                         dataset,
                         width,
@@ -9709,7 +9852,7 @@ impl Session {
                         &excluded_channels,
                         &isosurfaces,
                         Some(&coarser),
-                    ))
+                    ),&image_recipe))
                     .await?;
                     ray_words = newvolim_residency::ray_words_for_plan(&plan)?;
                     client = ClientResidency::new(plan, &ray_words, client.into_cache())?;
@@ -9739,7 +9882,15 @@ impl Session {
         mut rgba: Vec<u8>,
         depths: Vec<f32>,
         annotation_primitives: Option<Vec<palace_core::gpu::ProjectedAnnotationPrimitive>>,
+        expected_key: String,
     ) -> Result<String, String> {
+        let image_recipe=TileDisplayRecipe::from_layers(&self.layers.get_untracked(),&HashMap::new());
+        if let Some((key, markers)) = self.instance_display_markers.get_untracked() {
+            if key == self.instance_overlay_key() {
+                let projection = newvolim_residency::points::ProjectionCamera::from(&plan.camera);
+                newvolim_residency::points::overlay_marker_set_with_volume_depth(&mut rgba, &depths, width, height, &projection, &markers)?;
+            }
+        }
         let overlays = self.object_overlay_requests();
         let selected_labels = self.selected_label_overlay_requests();
         let mut status = String::new();
@@ -9821,7 +9972,7 @@ impl Session {
                         camera.orientation,
                         focus_xyz,
                     );
-                    let words: Vec<u32> = get_json(&url).await?;
+                    let words: Vec<u32> = get_json(&with_annotation_visibility(with_image_recipe(url,&image_recipe),&self.current_scientific_scene().layers)).await?;
                     projected_annotations_from_words(&words)?
                 }
             };
@@ -9836,6 +9987,7 @@ impl Session {
                     .rgba;
             }
         }
+        if self.frame_presentation_key()!=expected_key { return Ok("Discarded a superseded image/camera recipe".into()); }
         scene_webgpu_present(
             canvas,
             js_sys::Uint8ClampedArray::from(&rgba[..]),
@@ -9859,6 +10011,9 @@ impl Session {
             } => {
                 if self.volume_inflight.get_value() == Some(request_id) {
                     self.volume_inflight.set_value(None);
+                    if self.volume_request_key.get_value().as_deref()!=Some(self.frame_presentation_key().as_str()) {
+                        self.update_busy(); self.request_volume(); return;
+                    }
                     self.volume_png
                         .set(Some(format!("data:image/png;base64,{data_base64}")));
                     self.error.set(None);
@@ -10562,7 +10717,10 @@ impl Session {
                     }
                     self.error.set(None);
                 }
-                Err(message) => self.fail(message),
+                Err(message) => {
+                    self.fail(message);
+                    self.refresh_layers();
+                }
             }
             self.channel_inflight.set_value(false);
             self.update_busy();
@@ -10582,17 +10740,77 @@ impl Session {
         });
     }
 
+    /// Commit a complete image recipe after restoring a bookmark/shared view. Sending one
+    /// identity-keyed transaction avoids transient fifth-channel failures and prevents the
+    /// browser's cards from getting ahead of the session used by tiles and server frames.
+    fn sync_image_display_state(self) {
+        let Some(dataset) = self.dataset.get_untracked() else {
+            return;
+        };
+        let request = ImageInstanceDisplayStateRequest {
+            instances: self
+                .layers
+                .get_untracked()
+                .into_iter()
+                .map(|layer| { let pose = effective_placement(&layer); ImageInstanceDisplayState {
+                    instance_id: layer.instance_id,
+                    visible: layer.visible,
+                    translation_xyz: layer.transform.translation,
+                    channels: layer
+                        .channels
+                        .into_iter()
+                        .map(|channel| ImageChannelDisplayState {
+                            source_index: channel.source_index,
+                            enabled: channel.enabled,
+                            color_srgb: channel.color_srgb,
+                            window: [channel.window_start, channel.window_end],
+                            opacity: channel.opacity,
+                            inverted: channel.inverted,
+                        })
+                        .collect(),
+                    placement: Some(pose),
+                }})
+                .collect(),
+        };
+        let url = layers_state_url(&self.origin.get_untracked(), &dataset);
+        self.status.set("Applying image display state…".into());
+        spawn_local(async move {
+            match put_json::<Vec<LayerChannelSummary>, _>(&url, &request).await {
+                Ok(layers) if self.dataset.get_untracked().as_ref() == Some(&dataset) => {
+                    self.layers.set(layers);
+                    self.error.set(None);
+                    self.status.set("Image display state applied".into());
+                    self.tile_generation
+                        .update(|generation| *generation = generation.wrapping_add(1));
+                    self.request_orthogonal();
+                    self.request_volume();
+                }
+                Ok(_) => {}
+                Err(message) => {
+                    self.fail(message);
+                    self.refresh_layers();
+                }
+            }
+        });
+    }
+
     pub fn add_layer(self, layer_dataset: String) {
         let Some(dataset) = self.dataset.get_untracked() else {
             return;
         };
         let url = layers_url(&self.origin.get_untracked(), &dataset);
+        let instance_id = format!(
+            "image-{:.0}-{}",
+            js_sys::Date::now(),
+            self.layers.get_untracked().len()
+        );
         self.status.set(format!("Adding layer {layer_dataset}…"));
         spawn_local(async move {
             match post_json::<Vec<LayerChannelSummary>, _>(
                 &url,
-                &LayerRequest {
-                    dataset: layer_dataset,
+                &ImageInstanceAddRequest {
+                    dataset_id: layer_dataset,
+                    instance_id,
                 },
             )
             .await
@@ -10601,9 +10819,86 @@ impl Session {
                     self.layers.set(layers);
                     self.error.set(None);
                     self.status.set("Layer added".into());
+                    self.refresh_peer_annotations();
                     self.request_orthogonal();
                     self.request_volume();
                 }
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    fn image_layers_changed(self, layers: Vec<LayerChannelSummary>, status: &str) {
+        let held = layers
+            .iter()
+            .flat_map(|layer| {
+                layer
+                    .channels
+                    .iter()
+                    .map(move |channel| (layer.layer_id, channel.source_index))
+            })
+            .collect::<HashSet<_>>();
+        self.slice_windows
+            .update(|windows| windows.retain(|key, _| held.contains(key)));
+        self.layers.set(layers);
+        self.refresh_peer_annotations();
+        self.error.set(None);
+        self.status.set(status.into());
+        self.volume_unrenderable.set(None);
+        self.tile_generation
+            .update(|generation| *generation = generation.wrapping_add(1));
+        self.request_orthogonal();
+        self.request_volume();
+    }
+
+    pub fn remove_image_layer(self, layer_id: u64) {
+        let Some(dataset) = self.dataset.get_untracked() else {
+            return;
+        };
+        let url = layer_url(&self.origin.get_untracked(), &dataset, layer_id);
+        spawn_local(async move {
+            match delete_json::<Vec<LayerChannelSummary>>(&url).await {
+                Ok(layers) => self.image_layers_changed(layers, "Image removed"),
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    pub fn move_image_layer(self, layer_id: u64, direction: i8) {
+        let Some(dataset) = self.dataset.get_untracked() else {
+            return;
+        };
+        let url = layer_order_url(&self.origin.get_untracked(), &dataset, layer_id);
+        spawn_local(async move {
+            match put_json::<Vec<LayerChannelSummary>, _>(
+                &url,
+                &ImageInstanceOrderEdit { direction },
+            )
+            .await
+            {
+                Ok(layers) => self.image_layers_changed(layers, "Image order changed"),
+                Err(message) => self.fail(message),
+            }
+        });
+    }
+
+    pub fn set_image_layer_translation(self, layer_id: u64, translation_xyz: [f64; 3]) {
+        let Some(dataset) = self.dataset.get_untracked() else {
+            return;
+        };
+        if translation_xyz.iter().any(|value| !value.is_finite()) {
+            self.fail("Image translation must contain three finite numbers");
+            return;
+        }
+        let url = layer_transform_url(&self.origin.get_untracked(), &dataset, layer_id);
+        spawn_local(async move {
+            match put_json::<Vec<LayerChannelSummary>, _>(
+                &url,
+                &ImageInstanceTransformEdit { translation_xyz },
+            )
+            .await
+            {
+                Ok(layers) => self.image_layers_changed(layers, "Image placement changed"),
                 Err(message) => self.fail(message),
             }
         });
@@ -10676,14 +10971,15 @@ async fn fetch_chunks(
     for request in missing {
         let key = (request.layer_id, request.level, request.source_index);
         match groups.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, list)) => list.push(*request),
-            None => groups.push((key, vec![*request])),
+            Some((_, list)) => list.push(request.clone()),
+            None => groups.push((key, vec![request.clone()])),
         }
     }
     let url = scene_chunks_url(origin, dataset);
     for ((layer_id, level, source_index), requests) in groups {
         for batch in requests.chunks(CHUNKS_PER_REQUEST) {
             let body = SceneChunksRequest {
+                source_key: batch.first().map(|r|r.source_key.clone()),
                 layer_id,
                 level,
                 source_index,
@@ -10780,7 +11076,12 @@ fn csrf_token() -> Option<String> {
         .find_map(|item| item.strip_prefix("rozt_csrf=").map(str::to_owned))
 }
 
+fn view_get(url: &str) -> gloo_net::http::RequestBuilder {
+    gloo_net::http::Request::get(url).header("x-rozt-view", &view_scope())
+}
+
 fn mutation_request(request: gloo_net::http::RequestBuilder) -> gloo_net::http::RequestBuilder {
+    let request = request.header("x-rozt-view", &view_scope());
     match csrf_token() {
         Some(token) => request.header("x-rozt-csrf", &token),
         None => request,
@@ -10827,7 +11128,7 @@ async fn post_bytes<B: serde::Serialize>(url: &str, body: &B) -> Result<Vec<u8>,
 }
 
 async fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
-    let response = gloo_net::http::Request::get(url)
+    let response = view_get(url)
         .send()
         .await
         .map_err(|error| format!("GET {url}: {error}"))?;
@@ -10845,7 +11146,7 @@ async fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String
 }
 
 async fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let response = gloo_net::http::Request::get(url)
+    let response = view_get(url)
         .send()
         .await
         .map_err(|error| format!("GET {url}: {error}"))?;
@@ -11406,6 +11707,10 @@ pub fn App() -> impl IntoView {
     let session = Session::new();
     provide_context(session);
     session.connect();
+    Effect::new(move |_| {
+        let _=session.layers.get(); let _=session.instance_overlay_states.get(); let _=session.timepoint.get();
+        session.refresh_instance_overlays();
+    });
     Effect::new(move |_| {
         let _ = session.feature_generation.get();
         if session.dataset.get_untracked().is_some()
@@ -12904,8 +13209,14 @@ mod analysis_display_tests {
     fn layer(channels: Vec<ChannelSummary>) -> LayerChannelSummary {
         LayerChannelSummary {
             layer_id: 0,
+            instance_id: "image-0".into(),
+            dataset_id: "image".into(),
+            source_revision: "revision".into(),
+            source_path: "/image".into(),
             name: "image".into(),
             visible: true,
+            transform: newvolim_scene::LayerTransform::IDENTITY,
+            source_transform: newvolim_scene::LayerTransform::IDENTITY,
             channels,
             storage: None,
         }
@@ -16893,6 +17204,9 @@ struct ClickPanGesture {
     /// Annotation selected by a click in Select mode. Committed only on pointer-up after the
     /// gesture has remained below the pan threshold.
     annotation: Option<u64>,
+    /// Owning layer of a landmark hit. Landmark IDs are layer-local, so selecting by ID without
+    /// this would silently target the wrong layer or nothing at all.
+    annotation_layer: Option<u64>,
 }
 
 fn selected_handle(annotation: &Annotation, at: [f64; 2], pad: f64) -> AnnotationHandle {
@@ -18123,6 +18437,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     client: [ev.client_x(), ev.client_y()],
                     additive: ev.shift_key(),
                     annotation: None,
+                    annotation_layer: None,
                 }));
                 last.set_value(Some((ev.client_x(), ev.client_y())));
                 return;
@@ -18131,33 +18446,45 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 AnnotationTool::LandmarkSelect => {
                     let cut = session.crosshair.get_untracked()[plane.axes().2] as f64;
                     let timepoint = session.timepoint.get_untracked() as i32;
-                    let projected = session
-                        .active_annotations()
+                    let chosen = session
+                        .annotation_layers
+                        .get_untracked()
                         .into_iter()
-                        .filter(|item| {
-                            matches!(
-                                &item.semantic,
-                                Some(newvolim_protocol::AnnotationSemantic::Landmark(_))
-                            )
+                        .filter(|layer| {
+                            layer.visible && layer.kind == AnnotationLayerKind::Landmark
                         })
-                        .filter_map(|mut item| {
-                            item.geometry = item.geometry_in_orthogonal_plane(
-                                plane,
-                                cut,
-                                timepoint,
-                                session.annotation_slab.get_untracked().max(0.5),
-                            )?;
-                            Some(item)
+                        .flat_map(|layer| {
+                            let layer_id = layer.id;
+                            let slab = session
+                                .annotation_styles
+                                .get_value()
+                                .get(&layer_id)
+                                .map(|style| style.slab)
+                                .unwrap_or_else(|| session.annotation_slab.get_untracked())
+                                .max(0.5);
+                            layer.annotations.into_iter().filter_map(move |item| {
+                                let mut item = session.annotation_display_copy(item)?;
+                                if !matches!(
+                                    &item.semantic,
+                                    Some(newvolim_protocol::AnnotationSemantic::Landmark(_))
+                                ) {
+                                    return None;
+                                }
+                                item.geometry = self::instance_annotations::landmark_plane_geometry(&item, plane, cut, timepoint, slab)?;
+                                item.contains(at[0], at[1], 10.0 / scale)
+                                    .then_some((layer_id, item))
+                            })
                         })
-                        .collect::<Vec<_>>();
-                    let chosen = qupath::pick_annotation(&projected, at[0], at[1], 8.0 / scale)
-                        .map(|item| item.id);
+                        .min_by(|(_, left), (_, right)| {
+                            left.geometry.area().total_cmp(&right.geometry.area())
+                        });
                     click_pan.set_value(Some(ClickPanGesture {
                         tool,
                         at,
                         client: [ev.client_x(), ev.client_y()],
                         additive: false,
-                        annotation: chosen,
+                        annotation: chosen.as_ref().map(|(_, item)| item.id),
+                        annotation_layer: chosen.map(|(layer, _)| layer),
                     }));
                     last.set_value(Some((ev.client_x(), ev.client_y())));
                 }
@@ -18187,6 +18514,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                             client: [ev.client_x(), ev.client_y()],
                             additive: ev.shift_key(),
                             annotation: chosen.as_ref().map(|item| item.id),
+                            annotation_layer: None,
                         }));
                         last.set_value(Some((ev.client_x(), ev.client_y())));
                     }
@@ -18456,6 +18784,9 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                         session.annotation_tool.set(AnnotationTool::LandmarkSelect);
                     }
                     AnnotationTool::LandmarkSelect => {
+                        if let Some(layer) = pending.annotation_layer {
+                            session.select_annotation_layer(Some(layer));
+                        }
                         session.selected_annotation.set(pending.annotation);
                     }
                     AnnotationTool::SamPositive | AnnotationTool::SamNegative => {
@@ -18956,6 +19287,8 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 }
             />
             <canvas class="object-overlay" node_ref=object_canvas></canvas>
+            <InstanceOverlayPlane plane=plane bounds=Signal::derive(move || placement().map(|(l,t,w,h)| [l,t,w,h]))/>
+
             <canvas class="sam-preview-raster" node_ref=sam_preview_canvas style=move || {
                 let selected = session.sam_candidate.get();
                 let mask_geometry = session.sam_work_area.get()
@@ -18993,11 +19326,12 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     let active = Some(layer.id) == active_id;
                     let style = if active { current_style.clone() } else { saved_styles.get(&layer.id).cloned().unwrap_or_default() };
                     layer.annotations.into_iter().filter_map(move |item| {
+                        let item = session.annotation_display_copy(item)?;
                         if !style.filter.as_ref().is_none_or(|name| &item.label == name) {
                             return None;
                         }
-                        let owning_plane = item.orthogonal_plane == plane;
-                        let geometry = item.geometry_in_orthogonal_plane(
+                        let owning_plane = item.orthogonal_plane == plane && item.semantic.is_none();
+                        let geometry = self::instance_annotations::landmark_plane_geometry(&item,
                             plane,
                             cut as f64,
                             timepoint,
@@ -19130,6 +19464,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     <svg class="annotation-overlay" style:left=format!("{left}px") style:top=format!("{top}px")
                         style:width=format!("{width}px") style:height=format!("{height}px")
                         viewBox=format!("0 0 {} {}", shape[h_axis], shape[plane.axes().1]) preserveAspectRatio="none">
+                        <PeerLandmarks plane=plane scale=scale/>
                         {visible.into_iter().map(|(active, item, style, owning_plane)| {
                             // A typed landmark has one authoritative spatial position and is
                             // projected into every orthogonal pane.  Its compatibility GeoJSON
@@ -20481,6 +20816,7 @@ fn GatePanel() -> impl IntoView {
 fn VolumePane() -> impl IntoView {
     let session = expect_context::<Session>();
     let hidden = move || !session.view_mode.get().shows_volume();
+    let panning = RwSignal::new(false);
     // The boolean records whether this drag began with Shift held: modifiers are sampled at
     // pointer-down so changing keys halfway through a gesture cannot switch orbit into pan.
     let last = StoredValue::new(None::<(i32, i32, bool, i32, i32, bool)>);
@@ -20489,6 +20825,7 @@ fn VolumePane() -> impl IntoView {
             return;
         }
         ev.prevent_default();
+        panning.set(ev.shift_key());
         last.set_value(Some((
             ev.client_x(),
             ev.client_y(),
@@ -20533,6 +20870,7 @@ fn VolumePane() -> impl IntoView {
     let on_up = move |ev: web_sys::PointerEvent| {
         let state = last.get_value();
         last.set_value(None);
+        panning.set(false);
         let Some((_, _, _, _, _, moved)) = state else {
             return;
         };
@@ -20560,6 +20898,10 @@ fn VolumePane() -> impl IntoView {
             .clamp(0.0, f64::from(height.saturating_sub(1))) as u32;
         session.request_landmark_surface_pick([x, y], [width, height]);
     };
+    let on_cancel = move |_: web_sys::PointerEvent| {
+        last.set_value(None);
+        panning.set(false);
+    };
     let on_wheel = move |ev: web_sys::WheelEvent| {
         ev.prevent_default();
         // Camera zoom scales eye distance: smaller values bring the volume closer.
@@ -20568,13 +20910,14 @@ fn VolumePane() -> impl IntoView {
     view! {
         <div
             class="pane volume"
+            class:panning=move || panning.get()
             class:movie-framing=move || session.movie.get().is_some()
             class:hidden-pane=hidden
             node_ref=session.volume_pane
             on:pointerdown=on_down
             on:pointermove=on_move
             on:pointerup=on_up
-            on:pointercancel=on_up
+            on:pointercancel=on_cancel
             on:wheel=on_wheel
         >
             <canvas class="pane-canvas" node_ref=session.volume_canvas hidden=move || session.renderer.get() != Renderer::Browser || session.volume_unrenderable.get().is_some()></canvas>
@@ -21003,15 +21346,25 @@ fn Sidebar() -> impl IntoView {
         <aside class="control-panel" class:hidden=move || !session.panel_open.get()>
             <div class="layer-block layer-block-first">
                 <h3>"Layers"</h3>
-                {move || session.layers.get().into_iter().enumerate().map(|(index, layer)| {
-                    // The first image layer is the opened dataset; added layers are other
-                    // datasets, built from their own tab.
-                    let dataset = (index == 0).then(|| session.dataset.get()).flatten();
-                    view! { <LayerCard layer=layer dataset=dataset/> }
-                }).collect_view()}
+                {move || {
+                    let layers = session.layers.get();
+                    let count = layers.len();
+                    layers.into_iter().enumerate().map(|(index, layer)| view! {
+                        <LayerCard layer=layer can_move_up={index > 0} can_move_down={index + 1 < count}/>
+                    }).collect_view()
+                }}
                 <Show when=move || session.layers.get().is_empty()>
                     <div class="hint">"No image layers yet."</div>
                 </Show>
+                <div class="row add-image-instance">
+                    <select aria-label="Dataset to superimpose" on:change=move |ev| add_choice.set(event_target_value(&ev))>
+                        <option value="">"Add image…"</option>
+                        {move || session.datasets.get().into_iter().map(|name| { let value = name.clone(); view! { <option value=value>{name}</option> } }).collect_view()}
+                    </select>
+                    <button class="accent-button" disabled=move || add_choice.get().is_empty()
+                        title="Superimpose this dataset in the shared 2D and 3D views"
+                        on:click=move |_| session.add_layer(add_choice.get())>"Add"</button>
+                </div>
             </div>
             <BookmarkControls/>
             <MovieControls/>
@@ -21025,17 +21378,6 @@ fn Sidebar() -> impl IntoView {
                 <AnnotationControls/>
             </div>
             <SurfaceControls/>
-            <div class="layer-block add-layer">
-                <h3>"Add layer"</h3>
-                <div class="row">
-                    <select on:change=move |ev| add_choice.set(event_target_value(&ev))>
-                        <option value="">"configured dataset…"</option>
-                        {move || session.datasets.get().into_iter().map(|name| { let value = name.clone(); view! { <option value=value>{name}</option> } }).collect_view()}
-                    </select>
-                    <button class="accent-button" disabled=move || add_choice.get().is_empty() on:click=move |_| session.add_layer(add_choice.get())>"Add"</button>
-                </div>
-                <div class="hint">"Another configured OME-Zarr rendered in its own box over this one; its levels are chosen per layer."</div>
-            </div>
         </aside>
     }
 }
@@ -21624,6 +21966,7 @@ fn LandmarkControls() -> impl IntoView {
             </Show>
         </div>
         <Show when=move || expanded.get()>
+            <AnnotationSourceControl/>
             <div class="row">
                 <select aria-label="Active landmark layer" on:change=move |ev| {
                     session.select_annotation_layer(event_target_value(&ev).parse().ok());
@@ -21900,7 +22243,7 @@ fn AnnotationControls() -> impl IntoView {
             <div class="row">
                 <button class="plain-button" on:click=move |_| session.annotation_action("renest".into())>"Renest"</button>
                 <a class="plain-button" href=move || {
-                    let (Some(dataset), Some(layer)) = (session.dataset.get(), session.annotation_layer.get()) else { return "#".into() };
+                    let (Some(dataset), Some(layer)) = (session.annotation_dataset_id(), session.annotation_layer.get()) else { return "#".into() };
                     format!("{}/geojson", annotation_layer_url(&session.origin.get(), &dataset, layer))
                 } download="annotations.geojson">"Export GeoJSON"</a>
             </div>
@@ -22007,20 +22350,24 @@ fn BuildPyramidAction(dataset: String) -> impl IntoView {
 }
 
 #[component]
-fn LayerCard(layer: LayerChannelSummary, dataset: Option<String>) -> impl IntoView {
+fn LayerCard(layer: LayerChannelSummary, can_move_up: bool, can_move_down: bool) -> impl IntoView {
     let session = expect_context::<Session>();
     let layer_id = layer.layer_id;
-    let display_name = if layer.name == "OME-Zarr level 0" {
-        "OME-Zarr image".to_owned()
-    } else {
+    let dataset = layer.dataset_id.clone();
+    let display_name = if dataset.is_empty() {
         layer.name.clone()
+    } else {
+        dataset.clone()
     };
+    let source_path = layer.source_path.clone();
+    let source_revision = layer.source_revision.clone();
+    let instance_id = layer.instance_id.clone();
     let count = layer.channels.len();
     let storage = layer.storage.clone();
     let storage_info = storage.clone();
     let expanded = RwSignal::new(true);
     let metadata_open = RwSignal::new(false);
-    let metadata_dataset = dataset.clone();
+    let metadata_dataset = (!dataset.is_empty()).then_some(dataset.clone());
     view! {
         <div class="feature-card image-layer-card">
             <div class="card-header">
@@ -22029,7 +22376,7 @@ fn LayerCard(layer: LayerChannelSummary, dataset: Option<String>) -> impl IntoVi
                     on:click=move |_| expanded.update(|value| *value = !*value)>
                     {move || if expanded.get() { "▼" } else { "▶" }}
                 </button>
-                <label class="card-title" title=format!("{} — untick to hide the image and show overlays alone", display_name)>
+                <label class="card-title" title=format!("{}\n{}\n{}", display_name, source_path, source_revision)>
                     <input type="checkbox" prop:checked=layer.visible
                         on:change=move |ev| session.set_layer_visible(layer_id, event_target_checked(&ev))/>
                     {display_name.clone()}
@@ -22038,7 +22385,10 @@ fn LayerCard(layer: LayerChannelSummary, dataset: Option<String>) -> impl IntoVi
                 <details class="card-menu layer-info-menu">
                     <summary aria-label="Image layer information" title="Image layer information">"…"</summary>
                     <div class="card-menu-popover layer-info-popover">
-                        {dataset.clone().map(|_| view! { <button class="plain-button" on:click=move |_| metadata_open.set(true)>"Edit metadata…"</button> })}
+                        {metadata_dataset.clone().map(|_| view! { <button class="plain-button" on:click=move |_| metadata_open.set(true)>"Edit metadata…"</button> })}
+                        <strong>{instance_id.clone()}</strong>
+                        <div title=source_path.clone()>{source_path.clone()}</div>
+                        <div title=source_revision.clone()>{source_revision.clone()}</div>
                         <strong>{format!("{count} channels")}</strong>
                         {storage_info.map(|storage| view! {
                             <div>{storage.summary()}</div>
@@ -22053,12 +22403,29 @@ fn LayerCard(layer: LayerChannelSummary, dataset: Option<String>) -> impl IntoVi
                 let problems = [storage.three_d_error.clone(), storage.two_d_error.clone()];
                 view! {
                     {problems.iter().flatten().map(|problem| view! { <div class="error storage-problem">{problem.clone()}</div> }).collect_view()}
-                    {dataset.clone().filter(|_| problems.iter().any(Option::is_some)).map(|dataset| view! { <BuildPyramidAction dataset=dataset/> })}
+                    {(!dataset.is_empty() && problems.iter().any(Option::is_some))
+                        .then(|| dataset.clone())
+                        .map(|dataset| view! { <BuildPyramidAction dataset=dataset/> })}
                     {storage.three_d_warning.clone().map(|warning| view! { <div class="hint storage-problem">{warning}</div> })}
                 }
             })}
             <div class="card-content image-layer-content" class:hidden=move || !expanded.get()>
+                <PlacementControls layer=layer.clone()/>
+                <InstanceOverlaysControl layer=layer.clone()/>
                 {layer.channels.into_iter().map(|channel| view! { <ChannelRow layer_id=layer_id channel=channel/> }).collect_view()}
+                <div class="row image-instance-actions">
+                    <button class="plain-button" disabled=!can_move_up title="Composite earlier"
+                        on:click=move |_| session.move_image_layer(layer_id, -1)>"↑"</button>
+                    <button class="plain-button" disabled=!can_move_down title="Composite later"
+                        on:click=move |_| session.move_image_layer(layer_id, 1)>"↓"</button>
+                    <Show when=move || layer_id != 0>
+                        <button class="plain-button danger-button" on:click=move |_| {
+                            if window().confirm_with_message("Remove this image from the current view?").unwrap_or(false) {
+                                session.remove_image_layer(layer_id);
+                            }
+                        }>"Remove"</button>
+                    </Show>
+                </div>
             </div>
             {metadata_dataset.map(|dataset| view! { <ImageMetadataEditor dataset=dataset open=metadata_open/> })}
         </div>

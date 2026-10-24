@@ -956,6 +956,7 @@ impl FeatureStore {
         spacing_xyz: [f64; 3],
         budget: usize,
     ) -> Result<Arc<MarkerSet>, String> {
+        if selected_labels.len()>4 { return Err("at most four bounded categorical label previews per source".into()); }
         let data = self.dataset(root)?;
         // Everything the set depends on: the discovered tables (a rediscovery replaces the
         // Arc), each table's review revision, the requests, spacing and budget.
@@ -1107,7 +1108,7 @@ impl FeatureStore {
                     .try_fold(1_u64, |total, extent| total.checked_mul(u64::from(*extent)))
                     .is_some_and(|total| total <= MAX_SCAN_VOXELS)
             })
-            .unwrap_or_else(|| label.levels.len().saturating_sub(1));
+            .ok_or("selected label preview exceeds the sixteen-million-voxel budget even at the coarsest level; build a label pyramid")?;
         let shape = label.levels[level];
         let plane_len = (shape[0] as usize)
             .checked_mul(shape[1] as usize)
@@ -1212,6 +1213,7 @@ impl FeatureStore {
             label.levels[0][2] as f64 / shape[2].max(1) as f64,
         ];
         set.masks.push(MaskVolume {
+            placement: newvolim_protocol::RigidPlacement::new([0.,0.,0.,1.], std::array::from_fn(|d| -0.5 * scale_xyz[d] * spacing_xyz[d]))?,
             dimensions_xyz: shape,
             occupied_min_xyz,
             occupied_max_xyz,
@@ -6619,6 +6621,20 @@ mod tests {
         .unwrap();
         fs::write(root.path().join("atlas.jsonl"),"{\"id\":16777217,\"name\":\"Exact region\",\"acronym\":\"EX\"}\n{\"id\":2,\"name\":\"Other\"}\n").unwrap();
         root
+    }
+
+    #[test]
+    fn categorical_masks_use_nearest_voxel_centres_after_placement() {
+        let root=fixture();let store=FeatureStore::default();
+        let request:SelectedLabel3dRequest=serde_json::from_value(serde_json::json!({"name":"nuclei","all":true,"selections":[],"opacity":1.0})).unwrap();
+        let set=store.scene_markers(root.path(),&[],&[request],[2.,3.,5.],100).unwrap();
+        let mask=&set.masks[0];
+        assert_eq!(mask.sample_scene_rgba([2.,0.,0.]),[10,20,30,255]);
+        assert_eq!(mask.sample_scene_rgba([1.02,0.,0.]),[10,20,30,255]);
+        assert_eq!(mask.sample_scene_rgba([0.98,0.,0.]),[0;4]);
+        let pose=newvolim_protocol::RigidPlacement::new([0.5;4],[7.,8.,9.]).unwrap();
+        let placed=set.placed_by(pose).unwrap();
+        assert_eq!(placed.masks[0].sample_scene_rgba(pose.transform_point([2.,0.,0.])),[10,20,30,255]);
     }
 
     /// A `[t, y, x]` label of three frames, each 2 x 2, whose ids encode the frame: frame `t`

@@ -126,6 +126,8 @@ pub struct MarkerSegment {
 /// One selected integer mask retained as exact voxel occupancy for 3D ray casting.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MaskVolume {
+    /// Proper map from native mask physical coordinates to the reference camera frame.
+    pub placement: newvolim_protocol::RigidPlacement,
     pub dimensions_xyz: [u32; 3],
     /// Tight half-open bounds of nonzero occupancy. These are derived data and are intentionally
     /// omitted from the wire format; decoders recover them once while unpacking the volume.
@@ -180,6 +182,15 @@ fn occupied_bounds(
 }
 
 impl MaskVolume {
+    /// Nearest categorical lookup in the displayed physical camera frame. IDs are never blended.
+    pub fn sample_scene_rgba(&self, scene_xyz: [f64;3]) -> [u8;4] {
+        if scene_xyz.iter().any(|x| !x.is_finite()) || self.voxel_size_xyz.iter().any(|x| !x.is_finite() || *x<=0.) {return [0;4];}
+        let native = self.placement.inverse_point(scene_xyz);
+        let voxel = std::array::from_fn::<_,3,_>(|d| (native[d] / self.voxel_size_xyz[d] as f64).floor() as i32);
+        if !self.in_bounds(voxel[0],voxel[1],voxel[2]) || self.class_at(voxel[0],voxel[1],voxel[2]) == 0 { return [0;4]; }
+        self.color_at(voxel)
+    }
+
     fn linear_index(&self, x: i32, y: i32, z: i32) -> Option<usize> {
         self.in_bounds(x, y, z).then(|| {
             z as usize * self.dimensions_xyz[0] as usize * self.dimensions_xyz[1] as usize
@@ -260,17 +271,29 @@ const MARKER_MAGIC_V1: &[u8; 8] = b"RZMARK01";
 const MARKER_MAGIC_V2: &[u8; 8] = b"RZMARK02";
 const MARKER_MAGIC_V3: &[u8; 8] = b"RZMARK03";
 const MARKER_MAGIC_V4: &[u8; 8] = b"RZMARK04";
-const MARKER_MAGIC: &[u8; 8] = b"RZMARK05";
+const MARKER_MAGIC_V5: &[u8; 8] = b"RZMARK05";
+const MARKER_MAGIC: &[u8; 8] = b"RZMARK06";
 const MARKER_BYTES: usize = 24;
 const SEGMENT_BYTES: usize = 32;
 const MASK_HEADER_BYTES_V3: usize = 36;
-const MASK_HEADER_BYTES: usize = 40;
+const MASK_HEADER_BYTES_V4: usize = 40;
+const MASK_HEADER_BYTES: usize = 96;
 /// The splat never draws a disc larger than this, whatever the camera distance.
 pub const MAX_MARKER_RADIUS_PIXELS: f32 = 48.0;
 /// Nor smaller: a sub-pixel cell still lights one pixel.
 pub const MIN_MARKER_RADIUS_PIXELS: f32 = 0.6;
 
 impl MarkerSet {
+    pub fn placed_by(&self, placement: newvolim_protocol::RigidPlacement) -> Result<Self, String> {
+        let placement = placement.validated()?;
+        let point = |zyx: [f32;3]| { let q = placement.transform_point([zyx[2] as f64, zyx[1] as f64, zyx[0] as f64]); [q[2] as f32, q[1] as f32, q[0] as f32] };
+        let mut display = self.clone();
+        for p in &mut display.points { p.position_zyx = point(p.position_zyx); }
+        for s in &mut display.segments { s.from_zyx = point(s.from_zyx); s.to_zyx = point(s.to_zyx); }
+        for mask in &mut display.masks { mask.placement = mask.placement.then(placement)?; }
+        Ok(display)
+    }
+
     pub fn shown(&self) -> u64 {
         self.layers.iter().map(|layer| layer.shown).sum()
     }
@@ -356,6 +379,9 @@ impl MarkerSet {
             ]);
             out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
             out.extend_from_slice(&(mask.palette.len() as u32).to_le_bytes());
+            for value in mask.placement.rotation_xyzw.into_iter().chain(mask.placement.translation_xyz) {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
             for color in &mask.palette {
                 out.extend_from_slice(color);
             }
@@ -371,7 +397,8 @@ impl MarkerSet {
                 .ok_or_else(|| "marker set is truncated".to_owned())
         };
         let version = match take(0, 8)? {
-            magic if magic == MARKER_MAGIC => 5,
+            magic if magic == MARKER_MAGIC => 6,
+            magic if magic == MARKER_MAGIC_V5 => 5,
             magic if magic == MARKER_MAGIC_V4 => 4,
             magic if magic == MARKER_MAGIC_V3 => 3,
             magic if magic == MARKER_MAGIC_V2 => 2,
@@ -448,8 +475,10 @@ impl MarkerSet {
         let mut masks = Vec::with_capacity(mask_count);
         let mut at = masks_at;
         for _ in 0..mask_count {
-            let mask_header_bytes = if version >= 4 {
+            let mask_header_bytes = if version >= 6 {
                 MASK_HEADER_BYTES
+            } else if version >= 4 {
+                MASK_HEADER_BYTES_V4
             } else {
                 MASK_HEADER_BYTES_V3
             };
@@ -531,7 +560,12 @@ impl MarkerSet {
             let dimensions_xyz = [u32_from(0), u32_from(4), u32_from(8)];
             let (occupied_min_xyz, occupied_max_xyz) =
                 occupied_bounds(dimensions_xyz, &occupancy, &palette_indices);
+            let placement = if version >= 6 {
+                let read = |offset| f64::from_le_bytes(header[offset..offset+8].try_into().unwrap());
+                newvolim_protocol::RigidPlacement::new(std::array::from_fn(|i| read(40+i*8)), std::array::from_fn(|i| read(72+i*8)))?
+            } else { newvolim_protocol::RigidPlacement::IDENTITY };
             masks.push(MaskVolume {
+            placement,
                 dimensions_xyz,
                 occupied_min_xyz,
                 occupied_max_xyz,
@@ -645,16 +679,10 @@ fn mask_ray_hit(
     {
         return None;
     }
-    let origin = [
-        origin_zyx[2] / mask.voxel_size_xyz[0],
-        origin_zyx[1] / mask.voxel_size_xyz[1],
-        origin_zyx[0] / mask.voxel_size_xyz[2],
-    ];
-    let direction = [
-        direction_zyx[2] / mask.voxel_size_xyz[0],
-        direction_zyx[1] / mask.voxel_size_xyz[1],
-        direction_zyx[0] / mask.voxel_size_xyz[2],
-    ];
+    let native_origin = mask.placement.inverse_point([origin_zyx[2] as f64, origin_zyx[1] as f64, origin_zyx[0] as f64]);
+    let native_direction = mask.placement.inverse_rotate([direction_zyx[2] as f64, direction_zyx[1] as f64, direction_zyx[0] as f64]);
+    let origin = std::array::from_fn::<_,3,_>(|d| native_origin[d] as f32 / mask.voxel_size_xyz[d]);
+    let direction = std::array::from_fn::<_,3,_>(|d| native_direction[d] as f32 / mask.voxel_size_xyz[d]);
     let mut enter = 0.0_f32;
     let mut exit = f32::INFINITY;
     for axis in 0..3 {
@@ -774,11 +802,8 @@ fn mask_screen_bounds(
     for z in [mask.occupied_min_xyz[2], mask.occupied_max_xyz[2]] {
         for y in [mask.occupied_min_xyz[1], mask.occupied_max_xyz[1]] {
             for x in [mask.occupied_min_xyz[0], mask.occupied_max_xyz[0]] {
-                let point_zyx = [
-                    z as f32 * mask.voxel_size_xyz[2],
-                    y as f32 * mask.voxel_size_xyz[1],
-                    x as f32 * mask.voxel_size_xyz[0],
-                ];
+                let world = mask.placement.transform_point([x as f64 * mask.voxel_size_xyz[0] as f64, y as f64 * mask.voxel_size_xyz[1] as f64, z as f64 * mask.voxel_size_xyz[2] as f64]);
+                let point_zyx = [world[2] as f32, world[1] as f32, world[0] as f32];
                 let Some(projected) = camera.project(point_zyx, width, height) else {
                     return Some([0, 0, width, height]);
                 };
@@ -829,7 +854,8 @@ fn raycast_masks_with_volume_depth(
                 }
                 let shade = if mask.shaded {
                     let normal = mask_normal(mask, voxel[0], voxel[1], voxel[2]);
-                    mask_shade(normal, ray)
+                    let rotated = mask.placement.rotate([normal[2] as f64, normal[1] as f64, normal[0] as f64]);
+                    mask_shade([rotated[2] as f32, rotated[1] as f32, rotated[0] as f32], ray)
                 } else {
                     1.0
                 };
@@ -1253,6 +1279,24 @@ mod tests {
     }
 
     #[test]
+    fn placed_categorical_masks_points_and_wire_roundtrip_agree() {
+        let mask=MaskVolume { placement:newvolim_protocol::RigidPlacement::IDENTITY, dimensions_xyz:[2,1,1], occupied_min_xyz:[0;3],occupied_max_xyz:[2,1,1],voxel_size_xyz:[2.,3.,5.],occupancy:Vec::new(),palette_indices:vec![1,2],palette:vec![[255,0,0,255],[0,0,255,255]],rgba:[255;4],shaded:true,surface_only:false,exclude_volume_boundary:false };
+        let pose=newvolim_protocol::RigidPlacement::new([0.5;4],[7.,8.,9.]).unwrap();
+        let native=MarkerSet {points:vec![MarkerPoint{position_zyx:[2.5,1.5,1.],radius_world:1.,radius_pixels:1.,rgba:[255;4]}],masks:vec![mask.clone()],..MarkerSet::default()};
+        let placed=native.placed_by(pose).unwrap();
+        let red=pose.transform_point([1.,1.5,2.5]);let blue=pose.transform_point([3.,1.5,2.5]);
+        assert_eq!(placed.masks[0].sample_scene_rgba(red),[255,0,0,255]);
+        assert_eq!(placed.masks[0].sample_scene_rgba(blue),[0,0,255,255]);
+        assert_eq!(placed.masks[0].sample_scene_rgba([f64::NAN;3]),[0;4]);
+        assert_eq!(placed.points[0].position_zyx,[red[2] as f32,red[1] as f32,red[0] as f32]);
+        let origin=pose.transform_point([-2.,1.5,2.5]);let direction=pose.rotate([1.,0.,0.]);
+        let hit=mask_ray_hit(&placed.masks[0],[origin[2] as f32,origin[1] as f32,origin[0] as f32],[direction[2] as f32,direction[1] as f32,direction[0] as f32]).unwrap();
+        assert_eq!(hit.1,[0,0,0]);assert!((hit.0-2.).abs()<0.001);
+        assert_eq!(MarkerSet::decode(&placed.encode()).unwrap(),placed);
+        assert_eq!(native.masks[0],mask);
+    }
+
+    #[test]
     fn projection_matches_the_fitted_camera_convention() {
         let projection = camera().project([0.0, 0.0, 0.0], 64, 32).unwrap();
         assert_eq!(projection.pixel, [31.5, 15.5]);
@@ -1270,6 +1314,7 @@ mod tests {
             ..camera()
         };
         let mask = MaskVolume {
+            placement: newvolim_protocol::RigidPlacement::IDENTITY,
             dimensions_xyz: [4, 4, 2],
             occupied_min_xyz: [0, 0, 0],
             occupied_max_xyz: [4, 4, 2],
@@ -1293,6 +1338,7 @@ mod tests {
 
         let (mut rgba, mut depth) = empty_frame(32, 32);
         let clipped = MaskVolume {
+            placement: newvolim_protocol::RigidPlacement::IDENTITY,
             surface_only: true,
             exclude_volume_boundary: true,
             ..mask
@@ -1325,6 +1371,7 @@ mod tests {
             ..camera()
         };
         let mask = MaskVolume {
+            placement: newvolim_protocol::RigidPlacement::IDENTITY,
             dimensions_xyz: [4, 4, 2],
             occupied_min_xyz: [0, 0, 0],
             occupied_max_xyz: [4, 4, 2],
@@ -1392,6 +1439,7 @@ mod tests {
             ..camera()
         };
         let mask = MaskVolume {
+            placement: newvolim_protocol::RigidPlacement::IDENTITY,
             dimensions_xyz: [4, 4, 2],
             occupied_min_xyz: [0, 0, 0],
             occupied_max_xyz: [4, 4, 2],
@@ -1597,6 +1645,7 @@ mod tests {
             }],
             masks: vec![
                 MaskVolume {
+            placement: newvolim_protocol::RigidPlacement::IDENTITY,
                     dimensions_xyz: [2, 2, 1],
                     occupied_min_xyz: [0, 0, 0],
                     occupied_max_xyz: [2, 2, 1],
@@ -1610,6 +1659,7 @@ mod tests {
                     exclude_volume_boundary: false,
                 },
                 MaskVolume {
+            placement: newvolim_protocol::RigidPlacement::IDENTITY,
                     dimensions_xyz: [8, 1, 1],
                     occupied_min_xyz: [2, 0, 0],
                     occupied_max_xyz: [8, 1, 1],
