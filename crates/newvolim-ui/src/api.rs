@@ -11,25 +11,26 @@ pub use newvolim_protocol::{
     Axis3, Bookmark, BookmarkCreate, BookmarkSummary, BookmarkUpdate, BoundsColumnNames,
     BuildCollectionJobPayload, BulkImageMetadataPatchRequest, BulkImageMetadataPatchResponse,
     CatalogCreateDirectoryRequest, CatalogDirectoryList, CatalogMoveDatasetsRequest,
-    CellposeJobPayload, CollectionColorEncoding, CollectionColumnRole, CollectionColumnScope,
-    CollectionColumnType, CollectionEmbeddingComputation, CollectionEmbeddingQuery,
-    CollectionHistogram, CollectionHistogramRequest, CollectionId, CollectionJobEmbedding,
-    CollectionJobSource, CollectionManifest, CollectionRangePredicate, CollectionSummary,
-    CompatibleJobDefinitions, CompatibleJobDefinitionsRequest, ConversionCompression,
-    ConversionDownsampling, ConvertOmeZarrJobPayload, CreateJobLaunchDraftRequest,
-    DatasetCatalogMetadata, DatasetId, DatasetImageMetadata, DatasetInputRef, DatasetVersion,
-    DaughterOutcome, DaughterOutcomeSuggestion, DivisionAnnotation, DivisionOutcome, EmbeddingId,
-    EmbeddingPoint, EmbeddingSample, ImageChannelDisplayState, ImageInstanceAddRequest,
-    ImageInstanceDisplayState, ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit,
-    ImageInstanceOverlays, ImageInstancePlacementEdit, ImageInstanceTransformEdit,
-    ImageMetadataDocument, ImageMetadataKeySummary, ImageMetadataPatchOperation,
-    ImageMetadataPatchStatus, ImageMetadataProperty, InputRole, JobBatchSubmission,
-    JobBatchSubmissionResult, JobCompatibilityRequest, JobCompatibilityResult,
-    JobDefinitionContractSummary, JobDefinitionId, JobDefinitionSummary, JobDefinitionVersion,
-    JobDetail, JobEventPage, JobInputSelection, JobLabelPreviewSummary, JobLaunchDraft,
-    JobLaunchDraftId, JobLaunchSource, JobLifecycleState, JobLogSlice, JobNotification,
-    JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget, JobPhaseProgress,
-    JobRunProgress, JobSubmission, JobSummary, JobTileState, JobViewerLink,
+    CatalogScanMode, CatalogScanStatus, CatalogSource, CatalogSourceCapabilities,
+    CatalogSourceKind, CellposeJobPayload, CollectionColorEncoding, CollectionColumnRole,
+    CollectionColumnScope, CollectionColumnType, CollectionEmbeddingComputation,
+    CollectionEmbeddingQuery, CollectionHistogram, CollectionHistogramRequest, CollectionId,
+    CollectionJobEmbedding, CollectionJobSource, CollectionManifest, CollectionRangePredicate,
+    CollectionSummary, CompatibleJobDefinitions, CompatibleJobDefinitionsRequest,
+    ConversionCompression, ConversionDownsampling, ConvertOmeZarrJobPayload,
+    CreateJobLaunchDraftRequest, DatasetCatalogMetadata, DatasetId, DatasetImageMetadata,
+    DatasetInputRef, DatasetList, DatasetListEntry, DatasetVersion, DaughterOutcome,
+    DaughterOutcomeSuggestion, DivisionAnnotation, DivisionOutcome, EmbeddingId, EmbeddingPoint,
+    EmbeddingSample, ImageChannelDisplayState, ImageInstanceAddRequest, ImageInstanceDisplayState,
+    ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit, ImageInstanceOverlays,
+    ImageInstancePlacementEdit, ImageInstanceTransformEdit, ImageMetadataDocument,
+    ImageMetadataKeySummary, ImageMetadataPatchOperation, ImageMetadataPatchStatus,
+    ImageMetadataProperty, InputRole, JobBatchSubmission, JobBatchSubmissionResult,
+    JobCompatibilityRequest, JobCompatibilityResult, JobDefinitionContractSummary, JobDefinitionId,
+    JobDefinitionSummary, JobDefinitionVersion, JobDetail, JobEventPage, JobInputSelection,
+    JobLabelPreviewSummary, JobLaunchDraft, JobLaunchDraftId, JobLaunchSource, JobLifecycleState,
+    JobLogSlice, JobNotification, JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget,
+    JobPhaseProgress, JobRunProgress, JobSubmission, JobSummary, JobTileState, JobViewerLink,
     LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintResponse, LabelPaintTarget,
     LandmarkCoordinateSpace, LandmarkCoordinateSystem, LandmarkData, LandmarkPosition,
     LandmarkSurfacePickRequest, LandmarkSurfacePickResponse, LandmarkSurfaceTarget,
@@ -41,32 +42,38 @@ pub use newvolim_protocol::{
     MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate, MovieProjection,
     MovieRenderJobPayload, MovieRenderQuality, MovieRenderSettings, MovieSceneKeyframe,
     MovieSelectedLabel3dMode, MovieTrack, ObjectLocator, ObjectOverlayRequest, ObjectRef,
-    ObservationLookupRequest, OrthogonalPlane, PerPlane, PlaneFrame, QuaternionKeyframe,
-    RegisterMergeJobPayload, ReplaceImageMetadataRequest, RequestedJobResources,
-    RequestedOutputPlacement, ReviewMutation, ReviewOperation, RigidPlacement, SamAcceptMode,
-    SamAcceptRequest, SamAcceptResponse, SamBoxPrompt, SamMaskCandidate, SamMaskMode, SamMaskPatch,
-    SamMaskPatchHeader, SamMaskSessionCreate, SamMaskSessionRef, SamMaskSessionState, SamMaskShape,
-    SamMaskStroke, SamMaskTileDescriptor, SamMaskTilePlanes, SamPointPrompt, SamPreviewRequest,
-    SamPreviewResponse, SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection,
-    SamPropagationDirection, SamPropagationRequest, SamPropagationState, SamPropagationStatus,
-    SamRleMask, SamWholeImageJobPayload, SamWorkArea, SamWorkAreaChannel, SamWorkAreaCreate,
+    ObservationLookupRequest, OrthogonalPlane, PerPlane, PlaneFrame, PlateListEntry,
+    QuaternionKeyframe, RegisterMergeJobPayload, ReplaceImageMetadataRequest,
+    RequestedJobResources, RequestedOutputPlacement, ReviewMutation, ReviewOperation,
+    RigidPlacement, SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamBoxPrompt,
+    SamMaskCandidate, SamMaskMode, SamMaskPatch, SamMaskPatchHeader, SamMaskSessionCreate,
+    SamMaskSessionRef, SamMaskSessionState, SamMaskShape, SamMaskStroke, SamMaskTileDescriptor,
+    SamMaskTilePlanes, SamPointPrompt, SamPreviewRequest, SamPreviewResponse, SamPromptSet,
+    SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationDirection,
+    SamPropagationRequest, SamPropagationState, SamPropagationStatus, SamRleMask,
+    SamWholeImageJobPayload, SamWorkArea, SamWorkAreaChannel, SamWorkAreaCreate,
     SamWorkAreaImageRecipe, SamWorkAreaUpdate, SavedChannelWindow, SavedGateClause,
     SavedGateDefinition, SavedGatePlot, SavedImageInstance, SavedPanePreset, ScalarKeyframe,
-    SceneSnapshot, SegmentationModelRevision, SegmentationPromptCapability, SelectedLabel3dRequest,
-    SelectedLabel3dSelection, ShareCurrentView, ShareLink, SharedView, SharedViewSummary,
-    SourceChunkValues, SourcePlaneChunksRequest, StardistJobPayload, TrackingEditRequest,
-    TrackingEditResponse, TrainSamDecoderJobPayload, U32Keyframe, UploadCreateRequest,
-    UploadFileSpec, UploadSessionSummary, Vec3Keyframe, ViewerSnapshot, WorkspaceView,
-    COLLECTION_MANIFEST_VERSION, MOVIE_SCHEMA_VERSION, SAM_MASK_PATCH_CONTENT_TYPE,
+    SceneChunksRequest, SceneSnapshot, SegmentationModelRevision, SegmentationPromptCapability,
+    SelectedLabel3dRequest, SelectedLabel3dSelection, ShareCurrentView, ShareLink, SharedView,
+    SharedViewSummary, SourceChunkValues, SourcePlaneChunksRequest, StardistJobPayload,
+    TrackingEditRequest, TrackingEditResponse, TrainSamDecoderJobPayload, U32Keyframe,
+    UploadCreateRequest, UploadFileSpec, UploadSessionSummary, Vec3Keyframe, ViewerSnapshot,
+    WorkspaceView, COLLECTION_MANIFEST_VERSION, MOVIE_SCHEMA_VERSION, SAM_MASK_PATCH_CONTENT_TYPE,
     SAM_MASK_TILE_SIDE, VIEWER_SNAPSHOT_VERSION,
 };
-use newvolim_protocol::{LabelTileQuery, ObjectsQuery};
+use newvolim_protocol::{endpoints, LabelTileQuery, ObjectsQuery};
+pub use newvolim_protocol::{
+    AnnotationSaveReport, FeatureMetadata, LabelInspection, LabelSummary, MeasurementSummary,
+    ObjectColumn, ObjectPoint, ObjectQueryResult, ObjectSummary, RegionCount, RoiSaveReport,
+    RoiTableSummary, SegmentationSummary, TrashEntry,
+};
 use newvolim_scene::qupath::Annotation;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub fn jobs_url(origin: &str) -> String {
-    format!("{origin}/v1/jobs")
+    format!("{origin}{}", endpoints::LIST_JOBS.path)
 }
 
 pub fn completed_jobs_url(origin: &str) -> String {
@@ -281,7 +288,7 @@ pub fn job_log_url(origin: &str, id: &str, stream: &str, offset: u64, limit: usi
 }
 
 pub fn job_definitions_url(origin: &str) -> String {
-    format!("{origin}/v1/job-definitions")
+    format!("{origin}{}", endpoints::JOB_DEFINITIONS.path)
 }
 
 pub fn job_compatibility_url(origin: &str) -> String {
@@ -289,11 +296,11 @@ pub fn job_compatibility_url(origin: &str) -> String {
 }
 
 pub fn compatible_job_definitions_url(origin: &str) -> String {
-    format!("{origin}/v2/job-definitions/compatible")
+    format!("{origin}{}", endpoints::COMPATIBLE_JOB_DEFINITIONS.path)
 }
 
 pub fn job_launch_drafts_url(origin: &str) -> String {
-    format!("{origin}/v2/job-launch-drafts")
+    format!("{origin}{}", endpoints::CREATE_JOB_LAUNCH_DRAFT.path)
 }
 
 pub fn job_launch_draft_url(origin: &str, id: &str) -> String {
@@ -301,7 +308,7 @@ pub fn job_launch_draft_url(origin: &str, id: &str) -> String {
 }
 
 pub fn job_batches_url(origin: &str) -> String {
-    format!("{origin}/v2/job-batches")
+    format!("{origin}{}", endpoints::SUBMIT_JOB_BATCH.path)
 }
 
 pub fn job_output_roots_url(origin: &str) -> String {
@@ -439,30 +446,6 @@ pub struct AnnotationLayer {
     pub source_revision: String,
     #[serde(default)]
     pub coordinate_system: Option<LandmarkCoordinateSystem>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct AnnotationSaveReport {
-    pub target: String,
-    pub format: String,
-    pub flattened: usize,
-    pub rows: usize,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct RoiSaveReport {
-    pub target: String,
-    pub flattened: usize,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct RoiTableSummary {
-    pub name: String,
-    pub backend: String,
-    pub supported: bool,
 }
 
 pub fn physical_objects_url(origin: &str, dataset: &str) -> String {
@@ -845,99 +828,6 @@ pub struct ChannelEdit {
     pub state: ChannelStateInput,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct DatasetList {
-    pub datasets: Vec<String>,
-    #[serde(default)]
-    pub sources: Vec<CatalogSource>,
-    #[serde(default)]
-    pub entries: Vec<DatasetListEntry>,
-    #[serde(default, rename = "metadataKeys")]
-    pub metadata_keys: Vec<ImageMetadataKeySummary>,
-    #[serde(default)]
-    pub plates: Vec<PlateListEntry>,
-    #[serde(default, rename = "catalogRevision")]
-    pub catalog_revision: u64,
-    #[serde(default)]
-    pub scan: CatalogScanStatus,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum CatalogScanMode {
-    #[default]
-    Incremental,
-    FullAudit,
-    Publication,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CatalogScanStatus {
-    pub catalog_revision: u64,
-    pub running: bool,
-    pub mode: CatalogScanMode,
-    pub phase: String,
-    pub started_at_ms: Option<u64>,
-    pub completed_at_ms: Option<u64>,
-    pub elapsed_ms: Option<u64>,
-    pub datasets: usize,
-    pub metadata_reused: usize,
-    pub metadata_loaded: usize,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CatalogSource {
-    pub id: String,
-    pub display_name: String,
-    pub kind: CatalogSourceKind,
-    pub capabilities: CatalogSourceCapabilities,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum CatalogSourceKind {
-    Local,
-    S3,
-    RemoteCatalog,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CatalogSourceCapabilities {
-    pub refresh: bool,
-    pub write_metadata: bool,
-    #[serde(default)]
-    pub organize: bool,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct DatasetListEntry {
-    pub name: String,
-    #[serde(default = "default_catalog_source_id", rename = "sourceId")]
-    pub source_id: String,
-    pub path: Vec<String>,
-    #[serde(default, rename = "absolutePath")]
-    pub absolute_path: Option<String>,
-    /// For an overlay dataset: the image dataset it overlays.
-    #[serde(default, rename = "overlayOf")]
-    pub overlay_of: Option<String>,
-    /// For an image dataset: the overlay datasets that point at it.
-    #[serde(default)]
-    pub overlays: Vec<String>,
-    #[serde(default)]
-    pub metadata: Option<DatasetCatalogMetadata>,
-}
-
-fn default_catalog_source_id() -> String {
-    "datasets".to_owned()
-}
-
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct FeatureManifest {
@@ -1159,21 +1049,6 @@ pub struct BandResponse {
     pub lines: Vec<TrackSeries>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PlateListEntry {
-    pub id: String,
-    #[serde(default = "default_catalog_source_id", rename = "sourceId")]
-    pub source_id: String,
-    pub name: String,
-    pub path: Vec<String>,
-    pub row_count: usize,
-    pub column_count: usize,
-    pub well_count: usize,
-    pub maximum_field_count: Option<u64>,
-    pub acquisition_count: usize,
-}
-
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PlateDetail {
@@ -1226,70 +1101,6 @@ pub fn hashed_color(id: u64) -> [u8; 3] {
     ]
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct SegmentationSummary {
-    pub name: String,
-    pub label: Option<String>,
-    pub objects: Option<String>,
-    pub reviewable: bool,
-    #[serde(default)]
-    pub identity_column: Option<String>,
-    #[serde(default)]
-    pub label_identity: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct TrashEntry {
-    pub id: String,
-    pub name: String,
-    pub labels: bool,
-    pub objects: bool,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct LabelSummary {
-    pub name: String,
-    pub shape_xyz: [u32; 3],
-    pub levels: Vec<[u32; 3]>,
-    pub has_color_table: bool,
-    /// Extent of the label's `t` axis; 1 when it has none.
-    #[serde(default = "one_timepoint")]
-    pub timepoints: u32,
-    /// The label declares a fragment -> segment map: ids shown are segment ids.
-    #[serde(default)]
-    pub has_segment_map: bool,
-    /// The label declares a supervoxel region graph, so segments can be split.
-    #[serde(default)]
-    pub has_region_graph: bool,
-    /// Typed stored/display identities and their available mappings.
-    #[serde(default)]
-    pub identity_graph: Option<ngff_label_map::IdentityGraphMetadata>,
-    #[serde(default)]
-    pub identity_generations:
-        std::collections::BTreeMap<ngff_label_map::DomainId, ngff_label_map::Generation>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectSummary {
-    pub name: String,
-    pub count: usize,
-    pub has_z: bool,
-    pub columns: Vec<ObjectColumn>,
-    pub identity_column: Option<String>,
-    #[serde(default)]
-    pub identity_domain: Option<ngff_label_map::DomainId>,
-    /// Column whose value is each row's timepoint, when the table is timed.
-    #[serde(default)]
-    pub time_column: Option<String>,
-    /// One past the largest timepoint, when the table is timed.
-    #[serde(default)]
-    pub timepoints: Option<u32>,
-}
-
 /// The numeric column that holds each object's voxel count, if the table has a conventional one
 /// (`size`, `voxels`, `voxel_count`, `num_voxels`, `pixel_count`): 3D markers are sized by it.
 pub fn default_size_column(summary: &ObjectSummary) -> Option<usize> {
@@ -1304,61 +1115,9 @@ pub fn default_size_column(summary: &ObjectSummary) -> Option<usize> {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct FeatureMetadata {
-    pub label: String,
-    pub unit: String,
-    pub source: String,
-    pub statistic: String,
-    pub producer: String,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct FeatureSeries {
     pub column: String,
     pub lines: Vec<TrackSeries>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectColumn {
-    #[serde(default)]
-    pub feature: Option<FeatureMetadata>,
-    pub name: String,
-    pub numeric: bool,
-    pub range: Option<[f64; 2]>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct MeasurementSummary {
-    pub name: String,
-    pub count: usize,
-    pub region: Option<String>,
-    pub columns: Vec<ObjectColumn>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectPoint {
-    pub row: usize,
-    pub id: Option<u64>,
-    pub x: f64,
-    pub y: f64,
-    pub z: f64,
-    pub values: Vec<Option<f64>>,
-    pub toggled: bool,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectQueryResult {
-    pub points: Vec<ObjectPoint>,
-    pub total: usize,
-    pub too_dense: bool,
-    /// `points` is a deterministic, unbiased subset of the `total` matching objects.
-    #[serde(default)]
-    pub decimated: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -1558,28 +1317,6 @@ pub struct GatePlotResponse {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct LabelInspection {
-    /// The id as drawn (the segment id when the label has a segment map).
-    pub id: u64,
-    pub name: Option<String>,
-    pub acronym: Option<String>,
-    /// The stored fragment id, when a segment map translated it.
-    #[serde(default)]
-    pub fragment: Option<u64>,
-    /// Revision of the fragment-to-segment map that produced `id`.
-    #[serde(default)]
-    pub segment_map_revision: Option<u64>,
-    #[serde(default)]
-    pub stored_entity: Option<ngff_label_map::EntityKey>,
-    #[serde(default)]
-    pub display_entity: Option<ngff_label_map::EntityKey>,
-    #[serde(default)]
-    pub related_entities: std::collections::BTreeMap<String, ngff_label_map::EntityKey>,
-}
-
-/// `GET .../labels/{label}/segment-map`.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
 pub struct SegmentMapStatus {
     pub present: bool,
     pub revision: u64,
@@ -1659,15 +1396,6 @@ pub fn segment_map_url(origin: &str, dataset: &str, label: &str) -> String {
         encode_path(dataset),
         encode_path(label)
     )
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct RegionCount {
-    pub id: u64,
-    pub name: Option<String>,
-    pub acronym: Option<String>,
-    pub count: usize,
 }
 
 pub fn features_url(origin: &str, dataset: &str) -> String {
@@ -1995,10 +1723,6 @@ pub enum SocketReply {
     },
 }
 
-fn one_timepoint() -> u32 {
-    1
-}
-
 /// Where the API is. An empty box means the page's own origin (the server's `--page-dir`
 /// deployment); a `file:` or `tauri:` page has no usable origin and must name the server.
 pub fn api_origin(
@@ -2298,6 +2022,7 @@ pub fn layers_state_url(origin: &str, dataset: &str) -> String {
 }
 
 /// Scene-wide settings of a dataset's session: `GET`/`POST /v1/datasets/{d}/settings`.
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SceneSettings {
@@ -2538,20 +2263,6 @@ pub fn source_chunks_url(origin: &str, dataset: &str) -> String {
         "{origin}/v1/datasets/{}/portable/source-chunks",
         encode_path(dataset)
     )
-}
-
-/// The body of a chunk request, as the server reads it.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SceneChunksRequest {
-    pub layer_id: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_key: Option<String>,
-    pub level: u32,
-    pub source_index: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timepoint: Option<u32>,
-    pub chunks: Vec<[u32; 3]>,
 }
 
 /// Little-endian bytes to words; the server's binary routes are whole `u32`s.

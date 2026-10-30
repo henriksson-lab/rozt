@@ -1,0 +1,169 @@
+//! Canonical browser/server catalog contracts.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{DatasetCatalogMetadata, ImageMetadataKeySummary};
+
+pub fn default_catalog_source_id() -> String {
+    "datasets".to_owned()
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CatalogScanMode {
+    #[default]
+    Incremental,
+    FullAudit,
+    Publication,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogScanStatus {
+    #[serde(default)]
+    pub catalog_revision: u64,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub mode: CatalogScanMode,
+    #[serde(default = "idle_phase")]
+    pub phase: String,
+    #[serde(default)]
+    pub started_at_ms: Option<u64>,
+    #[serde(default)]
+    pub completed_at_ms: Option<u64>,
+    #[serde(default)]
+    pub elapsed_ms: Option<u64>,
+    #[serde(default)]
+    pub datasets: usize,
+    #[serde(default)]
+    pub metadata_reused: usize,
+    #[serde(default)]
+    pub metadata_loaded: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn idle_phase() -> String {
+    "idle".into()
+}
+
+impl Default for CatalogScanStatus {
+    fn default() -> Self {
+        Self {
+            catalog_revision: 0,
+            running: false,
+            mode: CatalogScanMode::Incremental,
+            phase: idle_phase(),
+            started_at_ms: None,
+            completed_at_ms: None,
+            elapsed_ms: None,
+            datasets: 0,
+            metadata_reused: 0,
+            metadata_loaded: 0,
+            error: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogSource {
+    pub id: String,
+    pub display_name: String,
+    pub kind: CatalogSourceKind,
+    pub capabilities: CatalogSourceCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CatalogSourceKind {
+    Local,
+    S3,
+    RemoteCatalog,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogSourceCapabilities {
+    pub refresh: bool,
+    pub write_metadata: bool,
+    #[serde(default)]
+    pub organize: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatasetListEntry {
+    pub name: String,
+    #[serde(default = "default_catalog_source_id")]
+    pub source_id: String,
+    pub path: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absolute_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlays: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<DatasetCatalogMetadata>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatasetList {
+    #[serde(default)]
+    pub datasets: Vec<String>,
+    #[serde(default)]
+    pub sources: Vec<CatalogSource>,
+    #[serde(default)]
+    pub entries: Vec<DatasetListEntry>,
+    #[serde(default)]
+    pub metadata_keys: Vec<ImageMetadataKeySummary>,
+    #[serde(default)]
+    pub plates: Vec<PlateListEntry>,
+    #[serde(default)]
+    pub catalog_revision: u64,
+    #[serde(default)]
+    pub scan: CatalogScanStatus,
+}
+
+/// A cheap plate row: no well arrays or per-field metadata are opened for this response.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlateListEntry {
+    pub id: String,
+    #[serde(default = "default_catalog_source_id")]
+    pub source_id: String,
+    pub name: String,
+    pub path: Vec<String>,
+    pub row_count: usize,
+    pub column_count: usize,
+    pub well_count: usize,
+    pub maximum_field_count: Option<u64>,
+    pub acquisition_count: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_json_spelling_and_legacy_defaults_are_stable() {
+        let decoded: DatasetList = serde_json::from_value(serde_json::json!({
+            "datasets": ["cells"],
+            "entries": [{"name": "cells", "path": ["cells.ome.zarr"]}],
+            "catalogRevision": 7
+        }))
+        .unwrap();
+        assert_eq!(decoded.entries[0].source_id, "datasets");
+        assert_eq!(decoded.catalog_revision, 7);
+        assert_eq!(decoded.scan.phase, "idle");
+        let encoded = serde_json::to_value(decoded).unwrap();
+        assert_eq!(encoded["catalogRevision"], 7);
+        assert_eq!(encoded["entries"][0]["sourceId"], "datasets");
+        assert!(encoded.get("catalog_revision").is_none());
+    }
+}

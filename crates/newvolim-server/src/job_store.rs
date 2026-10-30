@@ -12,15 +12,18 @@ use std::{
 };
 
 use newvolim_protocol::{
-    BuildCollectionJobPayload, BuildPyramidJobPayload, CellposeJobPayload,
-    ConvertOmeZarrJobPayload, CreateJobLaunchDraftRequest, InspectDatasetJobPayload, JobArtifact,
-    JobArtifactKind, JobBatchChild, JobBatchId, JobBatchMode, JobBatchSubmissionResult,
-    JobCleanupStatus, JobCompatibilityResult, JobDefinitionSummary, JobDetail, JobEventPage, JobId,
+    BuildCollectionJob, BuildCollectionJobPayload, BuildPyramidJob, BuiltinJobDefinition,
+    CellposeJob, CellposeJobPayload, ConvertOmeZarrJob, ConvertOmeZarrJobPayload,
+    CreateJobLaunchDraftRequest, DatasetVersion, InspectDatasetJob, InspectDatasetJobPayload,
+    InspectDatasetProcessJob, JobArtifact, JobArtifactKind, JobBatchChild, JobBatchId,
+    JobBatchMode, JobBatchSubmissionResult, JobCleanupStatus, JobCompatibilityResult,
+    JobDefinition as TypedJobDefinition, JobDefinitionSummary, JobDetail, JobEventPage, JobId,
     JobLaunchDraft, JobLaunchDraftId, JobLifecycleState, JobLogSlice, JobManifest,
     JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget, JobPhaseProgress, JobProgress,
     JobProgressTile, JobResources, JobRunProgress, JobSubmission, JobSummary, JobTileState,
-    JobViewerLink, MeasureLabelsJobPayload, MovieRenderJobPayload, PatchJobLaunchDraftRequest,
-    RegisterMergeJobPayload, SamWholeImageJobPayload, StardistJobPayload,
+    JobViewerLink, LegacyTrainSam2DecoderJob, MeasureLabelsJob, MeasureLabelsJobPayload,
+    MovieRenderJobPayload, PatchJobLaunchDraftRequest, RegisterMergeJob, RenderMovieJob,
+    SamWholeImageJob, SamWholeImageJobPayload, StardistJob, StardistJobPayload, TrainSamDecoderJob,
     TrainSamDecoderJobPayload,
 };
 use serde::{Deserialize, Serialize};
@@ -36,20 +39,20 @@ use crate::batch_backend::{
 use crate::job_review::{SamJobReview, SAM_REVIEW_SCHEMA_VERSION};
 
 const MANIFEST_SCHEMA_VERSION: u32 = 1;
-const INSPECT_DEFINITION: &str = "dataset.inspect";
-const INSPECT_PROCESS_DEFINITION: &str = "dataset.inspect-process";
-const SAM_WHOLE_IMAGE_DEFINITION: &str = "sam.whole-image";
-const TRAIN_SAM_DECODER_DEFINITION: &str = "model.train-sam-decoder";
-const LEGACY_TRAIN_SAM2_DECODER_DEFINITION: &str = "model.train-sam2-decoder";
-const MEASURE_LABELS_DEFINITION: &str = "labels.measure";
-const CELLPOSE_DEFINITION: &str = "cellpose.segment";
-const STARDIST_DEFINITION: &str = "stardist.segment";
-const BUILD_PYRAMID_DEFINITION: &str = "dataset.build-pyramid";
-pub const CONVERT_OMEZARR_DEFINITION: &str = "image.convert-omezarr";
-const REGISTER_MERGE_DEFINITION: &str = "dataset.register-merge";
+const INSPECT_DEFINITION: &str = BuiltinJobDefinition::InspectDataset.id();
+const INSPECT_PROCESS_DEFINITION: &str = BuiltinJobDefinition::InspectDatasetProcess.id();
+const SAM_WHOLE_IMAGE_DEFINITION: &str = BuiltinJobDefinition::SamWholeImage.id();
+const TRAIN_SAM_DECODER_DEFINITION: &str = BuiltinJobDefinition::TrainSamDecoder.id();
+const LEGACY_TRAIN_SAM2_DECODER_DEFINITION: &str =
+    BuiltinJobDefinition::LegacyTrainSam2Decoder.id();
+const MEASURE_LABELS_DEFINITION: &str = BuiltinJobDefinition::MeasureLabels.id();
+const CELLPOSE_DEFINITION: &str = BuiltinJobDefinition::Cellpose.id();
+const STARDIST_DEFINITION: &str = BuiltinJobDefinition::Stardist.id();
+const BUILD_PYRAMID_DEFINITION: &str = BuiltinJobDefinition::BuildPyramid.id();
+pub const CONVERT_OMEZARR_DEFINITION: &str = BuiltinJobDefinition::ConvertOmeZarr.id();
 pub const BEAD_LAYER_DEFINITION: &str = rozt_bead_job::DEFINITION_ID;
-pub const BUILD_COLLECTION_DEFINITION: &str = "analysis.build-collection";
-pub const MOVIE_RENDER_DEFINITION: &str = "movie.render";
+pub const BUILD_COLLECTION_DEFINITION: &str = BuiltinJobDefinition::BuildCollection.id();
+pub const MOVIE_RENDER_DEFINITION: &str = BuiltinJobDefinition::RenderMovie.id();
 const MEMORY_ADMISSION_UNIT: u64 = 1024 * 1024;
 const LAUNCH_DRAFT_LIFETIME_MS: u64 = 24 * 60 * 60 * 1_000;
 
@@ -67,13 +70,6 @@ struct PersistedJobBatch {
     definition_id: String,
     definition_version: u32,
     result: JobBatchSubmissionResult,
-}
-
-fn is_sam_training_definition(definition: &str) -> bool {
-    matches!(
-        definition,
-        TRAIN_SAM_DECODER_DEFINITION | LEGACY_TRAIN_SAM2_DECODER_DEFINITION
-    )
 }
 
 fn viewer_links(summary: &JobSummary, result: Option<&Value>) -> Vec<JobViewerLink> {
@@ -126,7 +122,11 @@ pub struct JobOutputRoot {
 
 /// Called with a dataset's registry name and root after a job changed that dataset's image in
 /// place, before the job is reported as succeeded, so cached sessions never outlive the change.
-pub type DatasetChangeHook = Arc<dyn Fn(&str, &Path) + Send + Sync>;
+pub type DatasetChangeHook = Arc<dyn Fn(&str, &Path) -> Result<(), String> + Send + Sync>;
+
+/// Revalidates a durable input publication identity immediately before a queued job executes.
+pub type DatasetVersionValidator =
+    Arc<dyn Fn(&str, DatasetVersion) -> Result<(), String> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct JobStore {
@@ -160,6 +160,7 @@ pub struct JobStore {
     notification_revision: Arc<AtomicU64>,
     publications: broadcast::Sender<DatasetPublication>,
     dataset_change_hooks: Arc<Mutex<Vec<DatasetChangeHook>>>,
+    input_version_validator: Arc<Mutex<Option<DatasetVersionValidator>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -516,6 +517,7 @@ impl JobStore {
             notification_revision: Arc::new(AtomicU64::new(0)),
             publications,
             dataset_change_hooks: Default::default(),
+            input_version_validator: Default::default(),
         };
         // Definition artifacts are immutable for the life of the server. Hash
         // configured executables once at startup, never once per menu item or
@@ -751,6 +753,13 @@ impl JobStore {
         }
     }
 
+    /// Install the catalog publication validator used at the execution boundary.
+    pub fn on_validate_input_version(&self, validator: DatasetVersionValidator) {
+        if let Ok(mut current) = self.input_version_validator.lock() {
+            *current = Some(validator);
+        }
+    }
+
     pub fn subscribe_publications(&self) -> broadcast::Receiver<DatasetPublication> {
         self.publications.subscribe()
     }
@@ -786,72 +795,64 @@ impl JobStore {
             .clone()
     }
 
+    fn typed_definition<D: TypedJobDefinition>(
+        &self,
+        name: &str,
+        description: &str,
+        supports_pause: bool,
+        artifact: Option<JobArtifact>,
+    ) -> JobDefinitionSummary {
+        JobDefinitionSummary {
+            id: D::KIND.id().into(),
+            version: D::VERSION,
+            name: name.into(),
+            description: description.into(),
+            payload_schema: payload_schema::<D::Payload>(),
+            profile: self.resources_for_definition(D::KIND.id()),
+            supports_pause,
+            artifact,
+        }
+    }
+
     fn compute_definitions(&self) -> Vec<JobDefinitionSummary> {
-        let inspect_schema = payload_schema::<InspectDatasetJobPayload>();
-        let mut definitions = vec![JobDefinitionSummary {
-            id: INSPECT_DEFINITION.into(),
-            version: 1,
-            name: "Inspect dataset".into(),
-            description: "Read the selected dataset tree and report its stored files and bytes."
-                .into(),
-            payload_schema: inspect_schema.clone(),
-            profile: self.resources_for_definition(INSPECT_DEFINITION),
-            supports_pause: false,
-            artifact: Some(self.server_artifact.clone()),
-        }, JobDefinitionSummary {
-            id: INSPECT_PROCESS_DEFINITION.into(),
-            version: 1,
-            name: "Inspect dataset (isolated process)".into(),
-            description: "Run the same typed inspection through the durable process or scheduler backend.".into(),
-            payload_schema: inspect_schema,
-            profile: self.resources_for_definition(INSPECT_PROCESS_DEFINITION),
-            supports_pause: true,
-            artifact: self.backend.artifact().ok(),
-        }];
-        definitions.push(JobDefinitionSummary {
-            id: CONVERT_OMEZARR_DEFINITION.into(),
-            version: 1,
-            name: "Convert uploaded image to OME-Zarr".into(),
-            description: "Convert a completed raw-image upload into a pyramidal OME-Zarr dataset."
-                .into(),
-            payload_schema: payload_schema::<ConvertOmeZarrJobPayload>(),
-            profile: self.resources_for_definition(CONVERT_OMEZARR_DEFINITION),
-            supports_pause: false,
-            artifact: Some(self.server_artifact.clone()),
-        });
-        definitions.push(JobDefinitionSummary {
-            id: MEASURE_LABELS_DEFINITION.into(),
-            version: 1,
-            name: "Measure label objects".into(),
-            description: "Build a native spatial object table from an existing label result."
-                .into(),
-            payload_schema: payload_schema::<MeasureLabelsJobPayload>(),
-            profile: self.resources_for_definition(MEASURE_LABELS_DEFINITION),
-            supports_pause: true,
-            artifact: self.backend.artifact().ok(),
-        });
-        definitions.push(JobDefinitionSummary {
-            id: BUILD_COLLECTION_DEFINITION.into(),
-            version: 2,
-            name: "Build cross-dataset analysis".into(),
-            description: "Materialize selected object tables and compute or import a PCA/UMAP embedding into a portable cross-dataset analysis collection.".into(),
-            payload_schema: payload_schema::<BuildCollectionJobPayload>(),
-            profile: self.resources_for_definition(BUILD_COLLECTION_DEFINITION),
-            supports_pause: true,
-            artifact: self.backend.artifact().ok(),
-        });
-        definitions.push(JobDefinitionSummary {
-            id: MOVIE_RENDER_DEFINITION.into(),
-            version: 1,
-            name: "Render movie".into(),
-            description:
-                "Render a frozen movie project and atomically publish its video or frame sequence."
-                    .into(),
-            payload_schema: payload_schema::<MovieRenderJobPayload>(),
-            profile: self.resources_for_definition(MOVIE_RENDER_DEFINITION),
-            supports_pause: false,
-            artifact: Some(self.server_artifact.clone()),
-        });
+        let mut definitions = vec![
+            self.typed_definition::<InspectDatasetJob>(
+                "Inspect dataset",
+                "Read the selected dataset tree and report its stored files and bytes.",
+                false,
+                Some(self.server_artifact.clone()),
+            ),
+            self.typed_definition::<InspectDatasetProcessJob>(
+                "Inspect dataset (isolated process)",
+                "Run the same typed inspection through the durable process or scheduler backend.",
+                true,
+                self.backend.artifact().ok(),
+            ),
+            self.typed_definition::<ConvertOmeZarrJob>(
+                "Convert uploaded image to OME-Zarr",
+                "Convert a completed raw-image upload into a pyramidal OME-Zarr dataset.",
+                false,
+                Some(self.server_artifact.clone()),
+            ),
+            self.typed_definition::<MeasureLabelsJob>(
+                "Measure label objects",
+                "Build a native spatial object table from an existing label result.",
+                true,
+                self.backend.artifact().ok(),
+            ),
+            self.typed_definition::<BuildCollectionJob>(
+                "Build cross-dataset analysis",
+                "Materialize selected object tables and compute or import a PCA/UMAP embedding into a portable cross-dataset analysis collection.",
+                true,
+                self.backend.artifact().ok(),
+            ),
+            self.typed_definition::<RenderMovieJob>(
+                "Render movie",
+                "Render a frozen movie project and atomically publish its video or frame sequence.",
+                false,
+                Some(self.server_artifact.clone()),
+            ),
+        ];
         if self.bead_executable.is_some() {
             definitions.push(JobDefinitionSummary {
                 id: BEAD_LAYER_DEFINITION.into(),
@@ -865,40 +866,26 @@ impl JobStore {
             });
         }
         if self.registration_executable.is_some() {
-            definitions.push(JobDefinitionSummary {
-                id: REGISTER_MERGE_DEFINITION.into(),
-                version: 1,
-                name: "Register and merge rounds".into(),
-                description: "Align consecutive datasets on a shared channel, then write their channels into one merged OME-Zarr.".into(),
-                payload_schema: payload_schema::<RegisterMergeJobPayload>(),
-                profile: self.resources_for_definition(REGISTER_MERGE_DEFINITION),
-                supports_pause: true,
-                artifact: self.backend.artifact().ok(),
-            });
+            definitions.push(self.typed_definition::<RegisterMergeJob>(
+                "Register and merge rounds",
+                "Align consecutive datasets on a shared channel, then write their channels into one merged OME-Zarr.",
+                true,
+                self.backend.artifact().ok(),
+            ));
         }
-        definitions.push(JobDefinitionSummary {
-            id: BUILD_PYRAMID_DEFINITION.into(),
-            version: 1,
-            name: "Build image pyramid".into(),
-            description: "Append coarser intensity levels with renderable (unsharded, page-sized) chunks to the dataset's image; existing levels are not modified."
-                .into(),
-            payload_schema: payload_schema::<BuildPyramidJobPayload>(),
-            profile: self.resources_for_definition(BUILD_PYRAMID_DEFINITION),
-            supports_pause: true,
-            artifact: self.backend.artifact().ok(),
-        });
+        definitions.push(self.typed_definition::<BuildPyramidJob>(
+            "Build image pyramid",
+            "Append coarser intensity levels with renderable (unsharded, page-sized) chunks to the dataset's image; existing levels are not modified.",
+            true,
+            self.backend.artifact().ok(),
+        ));
         if self.sam_checkpoint.is_some() {
-            definitions.push(JobDefinitionSummary {
-                id: SAM_WHOLE_IMAGE_DEFINITION.into(),
-                version: 1,
-                name: "SAM whole image".into(),
-                description: "Run windowed automatic SAM and publish an OME-Zarr label pyramid."
-                    .into(),
-                payload_schema: payload_schema::<SamWholeImageJobPayload>(),
-                profile: self.resources_for_definition(SAM_WHOLE_IMAGE_DEFINITION),
-                supports_pause: true,
-                artifact: self.backend.artifact().ok(),
-            });
+            definitions.push(self.typed_definition::<SamWholeImageJob>(
+                "SAM whole image",
+                "Run windowed automatic SAM and publish an OME-Zarr label pyramid.",
+                true,
+                self.backend.artifact().ok(),
+            ));
         }
         if self.sam_checkpoint.is_some()
             || self.sam2_small_checkpoint.is_some()
@@ -906,35 +893,27 @@ impl JobStore {
             || self.sam2_large_checkpoint.is_some()
             || self.sam1_checkpoint.is_some()
         {
-            definitions.push(JobDefinitionSummary {
-                id: TRAIN_SAM_DECODER_DEFINITION.into(),
-                version: 1,
-                name: "Train SAM mask decoder".into(),
-                description: "Fine-tune the selected native SAM1 or SAM2 mask decoder from an immutable corrected-annotation snapshot and publish an immutable child model revision.".into(),
-                payload_schema: payload_schema::<TrainSamDecoderJobPayload>(),
-                profile: self.resources_for_definition(TRAIN_SAM_DECODER_DEFINITION),
-                supports_pause: true,
-                artifact: self.backend.artifact().ok(),
-            });
+            definitions.push(self.typed_definition::<TrainSamDecoderJob>(
+                "Train SAM mask decoder",
+                "Fine-tune the selected native SAM1 or SAM2 mask decoder from an immutable corrected-annotation snapshot and publish an immutable child model revision.",
+                true,
+                self.backend.artifact().ok(),
+            ));
         }
         if let Some(config) = &self.cellpose {
-            definitions.push(model_definition(
-                CELLPOSE_DEFINITION,
+            definitions.push(self.typed_definition::<CellposeJob>(
                 "Cellpose segmentation",
                 "Run the configured Cellpose OME-Zarr executable as a durable batch job.",
-                self.resources_for_definition(CELLPOSE_DEFINITION),
-                executable_artifact(&config.executable).ok(),
                 true,
+                executable_artifact(&config.executable).ok(),
             ));
         }
         if let Some(config) = &self.stardist {
-            definitions.push(model_definition(
-                STARDIST_DEFINITION,
+            definitions.push(self.typed_definition::<StardistJob>(
                 "StarDist segmentation",
                 "Run the configured StarDist OME-Zarr executable as a durable batch job.",
-                self.resources_for_definition(STARDIST_DEFINITION),
+                true,
                 executable_artifact(&config.executable).ok(),
-                false,
             ));
         }
         definitions
@@ -943,15 +922,21 @@ impl JobStore {
     fn resources_for_definition(&self, definition: &str) -> JobResources {
         let mut resources = self.profile.clone();
         if matches!(
-            definition,
-            INSPECT_DEFINITION | MOVIE_RENDER_DEFINITION | CONVERT_OMEZARR_DEFINITION
+            BuiltinJobDefinition::from_id(definition),
+            Some(
+                BuiltinJobDefinition::InspectDataset
+                    | BuiltinJobDefinition::RenderMovie
+                    | BuiltinJobDefinition::ConvertOmeZarr
+            )
         ) {
             resources.backend = "embeddedLocal".into();
             resources.profile_id = "embedded-short".into();
             resources.gpus_per_node = 0;
             resources.gpu_kind = None;
         }
-        if definition == BEAD_LAYER_DEFINITION {
+        if BuiltinJobDefinition::from_id(definition)
+            == Some(BuiltinJobDefinition::BeadLayerDistance)
+        {
             resources.profile_id = "bead-layer-cpu".into();
             resources.gpus_per_node = 0;
             resources.gpu_kind = None;
@@ -981,8 +966,12 @@ impl JobStore {
 
     fn artifact_for_definition(&self, definition: &str) -> Result<JobArtifact, String> {
         if matches!(
-            definition,
-            INSPECT_DEFINITION | MOVIE_RENDER_DEFINITION | CONVERT_OMEZARR_DEFINITION
+            BuiltinJobDefinition::from_id(definition),
+            Some(
+                BuiltinJobDefinition::InspectDataset
+                    | BuiltinJobDefinition::RenderMovie
+                    | BuiltinJobDefinition::ConvertOmeZarr
+            )
         ) {
             Ok(self.server_artifact.clone())
         } else {
@@ -994,24 +983,24 @@ impl JobStore {
         &self,
         definition: &str,
     ) -> Result<Option<JobArtifact>, String> {
-        match definition {
-            BEAD_LAYER_DEFINITION => Ok(self.bead_artifact.clone()),
-            CELLPOSE_DEFINITION => self
+        match BuiltinJobDefinition::from_id(definition) {
+            Some(BuiltinJobDefinition::BeadLayerDistance) => Ok(self.bead_artifact.clone()),
+            Some(BuiltinJobDefinition::Cellpose) => self
                 .cellpose
                 .as_ref()
                 .map(|config| executable_artifact(&config.executable))
                 .transpose(),
-            STARDIST_DEFINITION => self
+            Some(BuiltinJobDefinition::Stardist) => self
                 .stardist
                 .as_ref()
                 .map(|config| executable_artifact(&config.executable))
                 .transpose(),
-            REGISTER_MERGE_DEFINITION => self
+            Some(BuiltinJobDefinition::RegisterMerge) => self
                 .registration_executable
                 .as_ref()
                 .map(|path| executable_artifact(path))
                 .transpose(),
-            _ => Ok(None),
+            Some(_) | None => Ok(None),
         }
     }
 
@@ -1020,14 +1009,21 @@ impl JobStore {
         definition: &str,
         payload: &serde_json::Value,
     ) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String> {
-        if definition == SAM_WHOLE_IMAGE_DEFINITION {
+        let kind = BuiltinJobDefinition::from_id(definition);
+        if kind == Some(BuiltinJobDefinition::SamWholeImage) {
             return self
                 .sam_checkpoint
                 .as_deref()
                 .map(|checkpoint| model_artifact(checkpoint).map(|artifact| (Some(artifact), None)))
                 .unwrap_or(Ok((None, None)));
         }
-        if is_sam_training_definition(definition) {
+        if matches!(
+            kind,
+            Some(
+                BuiltinJobDefinition::TrainSamDecoder
+                    | BuiltinJobDefinition::LegacyTrainSam2Decoder
+            )
+        ) {
             let family = payload
                 .get("baseModelFamily")
                 .and_then(serde_json::Value::as_str)
@@ -1048,9 +1044,9 @@ impl JobStore {
                     ))
                 });
         }
-        let config = match definition {
-            CELLPOSE_DEFINITION => self.cellpose.as_deref(),
-            STARDIST_DEFINITION => self.stardist.as_deref(),
+        let config = match kind {
+            Some(BuiltinJobDefinition::Cellpose) => self.cellpose.as_deref(),
+            Some(BuiltinJobDefinition::Stardist) => self.stardist.as_deref(),
             _ => None,
         };
         let Some(config) = config else {
@@ -1296,6 +1292,7 @@ impl JobStore {
             definition_id: definition.id.clone(),
             definition_version: definition.version,
             input_dataset: request.input_dataset.clone(),
+            input_dataset_version: request.input_dataset_version,
             submitted_at_ms,
             submitter: submitter.clone(),
             backend: backend.clone(),
@@ -1807,6 +1804,7 @@ impl JobStore {
                     job.manifest.definition_id.clone()
                 },
                 input_dataset: job.manifest.input_dataset.clone(),
+                input_dataset_version: job.manifest.input_dataset_version,
                 payload: job.manifest.payload.clone(),
                 output: job.manifest.output.clone(),
             },
@@ -1901,6 +1899,41 @@ impl JobStore {
     }
 
     async fn run_job(&self, id: String, input: ResolvedJobInput) {
+        let pinned_input = self.lock().ok().and_then(|jobs| {
+            jobs.get(&id).map(|job| {
+                (
+                    job.manifest.input_dataset.clone(),
+                    job.manifest.input_dataset_version,
+                )
+            })
+        });
+        if let Some((dataset, expected_version)) = pinned_input {
+            // Version zero is reserved for manifests written before durable input identities were
+            // introduced. Those retain their historical execution behavior.
+            if expected_version.0 != 0 {
+                let validator = self
+                    .input_version_validator
+                    .lock()
+                    .map_err(|_| "dataset version validator lock was poisoned".to_owned())
+                    .and_then(|validator| {
+                        validator
+                            .clone()
+                            .ok_or_else(|| "dataset version validator is not configured".to_owned())
+                    });
+                let validation = validator.and_then(|validator| {
+                    validator(&dataset, expected_version).map_err(|message| {
+                        format!(
+                            "input dataset {dataset} changed before execution (expected publication {}): {message}",
+                            expected_version.0
+                        )
+                    })
+                });
+                if let Err(message) = validation {
+                    let _ = self.finish_failed(&id, message);
+                    return;
+                }
+            }
+        }
         let backend = self
             .lock()
             .ok()
@@ -1911,15 +1944,20 @@ impl JobStore {
                     .lock()
                     .ok()
                     .and_then(|jobs| jobs.get(&id).map(|job| job.manifest.definition_id.clone()));
-                match definition.as_deref() {
-                    Some(INSPECT_DEFINITION) => {
+                match definition
+                    .as_deref()
+                    .and_then(BuiltinJobDefinition::from_id)
+                {
+                    Some(BuiltinJobDefinition::InspectDataset) => {
                         self.run_embedded_inspection(&id, &input.input_root).await
                     }
-                    Some(MOVIE_RENDER_DEFINITION) => self.run_embedded_movie(&id, &input).await,
-                    Some(CONVERT_OMEZARR_DEFINITION) => {
+                    Some(BuiltinJobDefinition::RenderMovie) => {
+                        self.run_embedded_movie(&id, &input).await
+                    }
+                    Some(BuiltinJobDefinition::ConvertOmeZarr) => {
                         self.run_embedded_conversion(&id, &input).await
                     }
-                    Some(definition) => Err(format!("embedded job {definition} is unavailable")),
+                    Some(kind) => Err(format!("embedded job {} is unavailable", kind.id())),
                     None => Err("job disappeared".into()),
                 }
             }
@@ -2243,6 +2281,8 @@ impl JobStore {
             .get(id)
             .map(|job| job.manifest.clone())
             .ok_or("job disappeared")?;
+        let definition_kind = BuiltinJobDefinition::from_id(&manifest.definition_id)
+            .ok_or_else(|| format!("unknown job definition {}", manifest.definition_id))?;
         let execution_backend = match manifest.backend.as_str() {
             "localProcess" => self.local_backend.clone(),
             "slurm" if self.backend.id() == "slurm" => self.backend.clone(),
@@ -2330,7 +2370,10 @@ impl JobStore {
             "ROZT_MODEL_REGISTRY".into(),
             self.model_registry_root.as_os_str().to_owned(),
         ));
-        if is_sam_training_definition(&manifest.definition_id) {
+        if matches!(
+            definition_kind,
+            BuiltinJobDefinition::TrainSamDecoder | BuiltinJobDefinition::LegacyTrainSam2Decoder
+        ) {
             if let Some(source_id) = manifest.retry_of.as_deref() {
                 Uuid::parse_str(source_id)
                     .map_err(|_| "training retry source is not a valid job ID".to_owned())?;
@@ -2351,9 +2394,9 @@ impl JobStore {
                 }
             }
         }
-        let model_config = match manifest.definition_id.as_str() {
-            CELLPOSE_DEFINITION => self.cellpose.as_deref(),
-            STARDIST_DEFINITION => self.stardist.as_deref(),
+        let model_config = match definition_kind {
+            BuiltinJobDefinition::Cellpose => self.cellpose.as_deref(),
+            BuiltinJobDefinition::Stardist => self.stardist.as_deref(),
             _ => None,
         };
         if let Some(config) = model_config {
@@ -2369,7 +2412,7 @@ impl JobStore {
                 environment.push(("ROZT_MODEL_WEIGHTS".into(), weights.as_os_str().to_owned()));
             }
         }
-        if manifest.definition_id == BEAD_LAYER_DEFINITION {
+        if definition_kind == BuiltinJobDefinition::BeadLayerDistance {
             let executable = self
                 .bead_executable
                 .as_ref()
@@ -2383,7 +2426,7 @@ impl JobStore {
                 input.input_root.as_os_str().to_owned(),
             ));
         }
-        if manifest.definition_id == REGISTER_MERGE_DEFINITION {
+        if definition_kind == BuiltinJobDefinition::RegisterMerge {
             let executable = self
                 .registration_executable
                 .as_deref()
@@ -2403,7 +2446,7 @@ impl JobStore {
                 input.input_root.as_os_str().to_owned(),
             ));
         }
-        if manifest.definition_id == BUILD_COLLECTION_DEFINITION {
+        if definition_kind == BuiltinJobDefinition::BuildCollection {
             environment.push((
                 "ROZT_ADDITIONAL_INPUT_ROOTS".into(),
                 serde_json::to_string(&input.additional_input_roots)
@@ -2509,13 +2552,14 @@ impl JobStore {
             .get(id)
             .map(|job| job.manifest.clone())
             .ok_or("job disappeared while preparing output")?;
-        let definition = manifest.definition_id.as_str();
+        let definition = BuiltinJobDefinition::from_id(&manifest.definition_id)
+            .ok_or_else(|| format!("unknown job definition {}", manifest.definition_id))?;
         if matches!(
             definition,
-            REGISTER_MERGE_DEFINITION
-                | BUILD_COLLECTION_DEFINITION
-                | CONVERT_OMEZARR_DEFINITION
-                | BEAD_LAYER_DEFINITION
+            BuiltinJobDefinition::RegisterMerge
+                | BuiltinJobDefinition::BuildCollection
+                | BuiltinJobDefinition::ConvertOmeZarr
+                | BuiltinJobDefinition::BeadLayerDistance
         ) {
             fs::create_dir(&output.staging_root)
                 .map_err(|error| format!("create {}: {error}", output.staging_root.display()))?;
@@ -2523,7 +2567,7 @@ impl JobStore {
                 &output.staging_root.join(OUTPUT_OWNER_FILE),
                 &json!({"schema":"rozt.job-output-owner/v1","jobId":id}),
             )?;
-            if definition == BEAD_LAYER_DEFINITION {
+            if definition == BuiltinJobDefinition::BeadLayerDistance {
                 prepare_bead_overlay(
                     &output.staging_root,
                     &input.input_root,
@@ -2595,9 +2639,15 @@ impl JobStore {
         };
         let changed_in_place = resolved.separate_output.is_none()
             && self.lock()?.get(id).is_some_and(|job| {
-                (job.manifest.definition_id == BUILD_PYRAMID_DEFINITION
-                    && result.get("addedLevels").is_some())
-                    || job.manifest.definition_id == BEAD_LAYER_DEFINITION
+                matches!(
+                    job.manifest.definition_id.as_str(),
+                    BUILD_PYRAMID_DEFINITION
+                        | BEAD_LAYER_DEFINITION
+                        | MEASURE_LABELS_DEFINITION
+                        | SAM_WHOLE_IMAGE_DEFINITION
+                        | CELLPOSE_DEFINITION
+                        | STARDIST_DEFINITION
+                )
             });
         if changed_in_place {
             // Evict cached sessions before anyone can observe the success and reload.
@@ -2612,7 +2662,7 @@ impl JobStore {
                 .map(|hooks| hooks.clone())
                 .unwrap_or_default();
             for hook in hooks {
-                hook(&dataset, &resolved.input_root);
+                hook(&dataset, &resolved.input_root)?;
             }
         }
         let mut jobs = self.lock()?;
@@ -3317,7 +3367,9 @@ fn owned_artifact_inventory(manifest: &JobManifest) -> Result<OwnedArtifactInven
             relative_path: "review/artifacts.tmp".into(),
         },
     ];
-    if manifest.definition_id == BEAD_LAYER_DEFINITION {
+    let definition = BuiltinJobDefinition::from_id(&manifest.definition_id)
+        .ok_or_else(|| format!("unknown job definition {}", manifest.definition_id))?;
+    if definition == BuiltinJobDefinition::BeadLayerDistance {
         artifacts.push(OwnedArtifact::JobDirectory {
             relative_path: "artifacts".into(),
         });
@@ -3329,54 +3381,72 @@ fn owned_artifact_inventory(manifest: &JobManifest) -> Result<OwnedArtifactInven
         artifacts.push(OwnedArtifact::SeparateDatasetAttempt {
             configured_root_id: configured_root_id.clone(),
         });
-    } else if manifest.definition_id == SAM_WHOLE_IMAGE_DEFINITION {
-        let payload: SamWholeImageJobPayload = serde_json::from_value(manifest.payload.clone())
-            .map_err(|error| format!("stored SAM payload is invalid for ownership: {error}"))?;
-        artifacts.push(OwnedArtifact::SamLabelAttempt {
-            result_name: payload.result_name.trim().into(),
-        });
-        artifacts.push(OwnedArtifact::SamObjectTableAttempt {
-            result_name: payload.result_name.trim().into(),
-        });
-    } else if is_sam_training_definition(&manifest.definition_id) {
-        let payload: TrainSamDecoderJobPayload = serde_json::from_value(manifest.payload.clone())
-            .map_err(|error| {
-            format!("stored training payload is invalid for ownership: {error}")
-        })?;
-        artifacts.push(OwnedArtifact::ModelTrainingAttempt {
-            model_id: payload.output_model_id,
-        });
-        artifacts.push(OwnedArtifact::JobDirectory {
-            relative_path: "training".into(),
-        });
-    } else if manifest.definition_id == BUILD_PYRAMID_DEFINITION {
-        artifacts.push(OwnedArtifact::PyramidLevelsAttempt);
-    } else if manifest.definition_id == MOVIE_RENDER_DEFINITION {
-        artifacts.push(OwnedArtifact::JobDirectory {
-            relative_path: "artifacts".into(),
-        });
-    } else if manifest.definition_id == MEASURE_LABELS_DEFINITION {
-        let payload: MeasureLabelsJobPayload = serde_json::from_value(manifest.payload.clone())
-            .map_err(|error| format!("stored measurement payload is invalid: {error}"))?;
-        artifacts.push(OwnedArtifact::ObjectTableAttempt {
-            result_name: payload.result_name.trim().into(),
-        });
-    } else if manifest.definition_id == CELLPOSE_DEFINITION {
-        let payload: CellposeJobPayload = serde_json::from_value(manifest.payload.clone())
-            .map_err(|error| {
-                format!("stored Cellpose payload is invalid for ownership: {error}")
-            })?;
-        artifacts.push(OwnedArtifact::ModelSegmentationAttempt {
-            result_name: payload.result_name.trim().into(),
-        });
-    } else if manifest.definition_id == STARDIST_DEFINITION {
-        let payload: StardistJobPayload = serde_json::from_value(manifest.payload.clone())
-            .map_err(|error| {
-                format!("stored StarDist payload is invalid for ownership: {error}")
-            })?;
-        artifacts.push(OwnedArtifact::ModelSegmentationAttempt {
-            result_name: payload.result_name.trim().into(),
-        });
+    } else {
+        match definition {
+            BuiltinJobDefinition::SamWholeImage => {
+                let payload: SamWholeImageJobPayload =
+                    serde_json::from_value(manifest.payload.clone()).map_err(|error| {
+                        format!("stored SAM payload is invalid for ownership: {error}")
+                    })?;
+                artifacts.push(OwnedArtifact::SamLabelAttempt {
+                    result_name: payload.result_name.trim().into(),
+                });
+                artifacts.push(OwnedArtifact::SamObjectTableAttempt {
+                    result_name: payload.result_name.trim().into(),
+                });
+            }
+            BuiltinJobDefinition::TrainSamDecoder
+            | BuiltinJobDefinition::LegacyTrainSam2Decoder => {
+                let payload: TrainSamDecoderJobPayload =
+                    serde_json::from_value(manifest.payload.clone()).map_err(|error| {
+                        format!("stored training payload is invalid for ownership: {error}")
+                    })?;
+                artifacts.push(OwnedArtifact::ModelTrainingAttempt {
+                    model_id: payload.output_model_id,
+                });
+                artifacts.push(OwnedArtifact::JobDirectory {
+                    relative_path: "training".into(),
+                });
+            }
+            BuiltinJobDefinition::BuildPyramid => {
+                artifacts.push(OwnedArtifact::PyramidLevelsAttempt)
+            }
+            BuiltinJobDefinition::RenderMovie => artifacts.push(OwnedArtifact::JobDirectory {
+                relative_path: "artifacts".into(),
+            }),
+            BuiltinJobDefinition::MeasureLabels => {
+                let payload: MeasureLabelsJobPayload =
+                    serde_json::from_value(manifest.payload.clone()).map_err(|error| {
+                        format!("stored measurement payload is invalid: {error}")
+                    })?;
+                artifacts.push(OwnedArtifact::ObjectTableAttempt {
+                    result_name: payload.result_name.trim().into(),
+                });
+            }
+            BuiltinJobDefinition::Cellpose | BuiltinJobDefinition::Stardist => {
+                let result_name = match definition {
+                    BuiltinJobDefinition::Cellpose => {
+                        serde_json::from_value::<CellposeJobPayload>(manifest.payload.clone())
+                            .map(|payload| payload.result_name)
+                            .map_err(|error| {
+                                format!("stored Cellpose payload is invalid for ownership: {error}")
+                            })?
+                    }
+                    BuiltinJobDefinition::Stardist => {
+                        serde_json::from_value::<StardistJobPayload>(manifest.payload.clone())
+                            .map(|payload| payload.result_name)
+                            .map_err(|error| {
+                                format!("stored StarDist payload is invalid for ownership: {error}")
+                            })?
+                    }
+                    _ => unreachable!(),
+                };
+                artifacts.push(OwnedArtifact::ModelSegmentationAttempt {
+                    result_name: result_name.trim().into(),
+                });
+            }
+            _ => {}
+        }
     }
     Ok(OwnedArtifactInventory {
         schema_version: 2,
@@ -4063,23 +4133,28 @@ fn memory_permits(bytes: u64) -> Result<u32, String> {
 }
 
 fn validate_payload(definition: &str, value: Value) -> Result<Value, String> {
-    match definition {
-        BEAD_LAYER_DEFINITION => {
+    let kind = BuiltinJobDefinition::from_id(definition)
+        .ok_or_else(|| format!("unknown job definition {definition}"))?;
+    match kind {
+        BuiltinJobDefinition::BeadLayerDistance => {
             let value = if value.is_null() { json!({}) } else { value };
             let payload: rozt_bead_job::Payload = serde_json::from_value(value)
                 .map_err(|error| format!("invalid bead analysis payload: {error}"))?;
             payload.validate()?;
             serde_json::to_value(payload).map_err(|error| error.to_string())
         }
-        INSPECT_DEFINITION | INSPECT_PROCESS_DEFINITION => {
+        BuiltinJobDefinition::InspectDataset => {
             let value = if value.is_null() { json!({}) } else { value };
-            let payload: InspectDatasetJobPayload = serde_json::from_value(value)
-                .map_err(|error| format!("invalid {definition} payload: {error}"))?;
+            let payload = decode_job_payload::<InspectDatasetJob>(definition, value)?;
             serde_json::to_value(payload).map_err(|error| error.to_string())
         }
-        SAM_WHOLE_IMAGE_DEFINITION => {
-            let payload: SamWholeImageJobPayload = serde_json::from_value(value)
-                .map_err(|error| format!("invalid {definition} payload: {error}"))?;
+        BuiltinJobDefinition::InspectDatasetProcess => {
+            let value = if value.is_null() { json!({}) } else { value };
+            let payload = decode_job_payload::<InspectDatasetProcessJob>(definition, value)?;
+            serde_json::to_value(payload).map_err(|error| error.to_string())
+        }
+        BuiltinJobDefinition::SamWholeImage => {
+            let payload = decode_job_payload::<SamWholeImageJob>(definition, value)?;
             if payload.result_name.trim().is_empty()
                 || payload.window_size < 256
                 || payload.window_size > 2048
@@ -4097,59 +4172,14 @@ fn validate_payload(definition: &str, value: Value) -> Result<Value, String> {
             }
             serde_json::to_value(payload).map_err(|error| error.to_string())
         }
-        TRAIN_SAM_DECODER_DEFINITION | LEGACY_TRAIN_SAM2_DECODER_DEFINITION => {
-            let payload: TrainSamDecoderJobPayload = serde_json::from_value(value)
-                .map_err(|error| format!("invalid {definition} payload: {error}"))?;
-            let snapshot = payload
-                .snapshot
-                .as_ref()
-                .ok_or("training payload was not hydrated from the server snapshot store")?;
-            let safe_component = |value: &str| {
-                !value.trim().is_empty()
-                    && !value.starts_with('.')
-                    && !value.contains('/')
-                    && !value.contains('\\')
-            };
-            if payload.snapshot_id != snapshot.snapshot_id
-                || snapshot.schema_version < 3
-                || !safe_component(&payload.output_model_id)
-                || payload.output_display_name.trim().is_empty()
-                || payload.base_model_revision_id.trim().is_empty()
-                || !matches!(
-                    (
-                        payload.base_model_family.as_deref(),
-                        payload.base_runtime_id.as_deref()
-                    ),
-                    (Some("sam2.1-hiera"), Some("blockflow-sam2-rs-v1"))
-                        | (Some("sam2.1-hiera-small"), Some("blockflow-sam2-rs-v1"))
-                        | (Some("sam2.1-hiera-base-plus"), Some("blockflow-sam2-rs-v1"))
-                        | (Some("sam2.1-hiera-large"), Some("blockflow-sam2-rs-v1"))
-                        | (Some("sam1-vit"), Some("blockflow-sam1-candle-v1"))
-                )
-                || payload.epochs == 0
-                || payload.epochs > 10_000
-                || !payload.learning_rate.is_finite()
-                || payload.learning_rate <= 0.0
-                || !payload.weight_decay.is_finite()
-                || payload.weight_decay < 0.0
-                || snapshot.samples.is_empty()
-                || snapshot.samples.iter().any(|sample| {
-                    sample.final_mask.is_none()
-                        || sample.prompts.is_none()
-                        || sample.image_rgb_sha256.is_none()
-                        || sample.class_name.trim().is_empty()
-                })
-            {
-                return Err(format!(
-                    "invalid {definition} snapshot, model identity, or hyperparameters"
-                ));
-            }
-            snapshot.label_schema.validate()?;
-            serde_json::to_value(payload).map_err(|error| error.to_string())
+        BuiltinJobDefinition::TrainSamDecoder => {
+            validate_training_payload::<TrainSamDecoderJob>(definition, value)
         }
-        MEASURE_LABELS_DEFINITION => {
-            let payload: MeasureLabelsJobPayload = serde_json::from_value(value)
-                .map_err(|error| format!("invalid {definition} payload: {error}"))?;
+        BuiltinJobDefinition::LegacyTrainSam2Decoder => {
+            validate_training_payload::<LegacyTrainSam2DecoderJob>(definition, value)
+        }
+        BuiltinJobDefinition::MeasureLabels => {
+            let payload = decode_job_payload::<MeasureLabelsJob>(definition, value)?;
             let safe_name = |name: &str| {
                 let name = name.trim();
                 !name.is_empty()
@@ -4162,16 +4192,14 @@ fn validate_payload(definition: &str, value: Value) -> Result<Value, String> {
             }
             serde_json::to_value(payload).map_err(|error| error.to_string())
         }
-        BUILD_PYRAMID_DEFINITION => {
+        BuiltinJobDefinition::BuildPyramid => {
             let value = if value.is_null() { json!({}) } else { value };
-            let payload: BuildPyramidJobPayload = serde_json::from_value(value)
-                .map_err(|error| format!("invalid {definition} payload: {error}"))?;
+            let payload = decode_job_payload::<BuildPyramidJob>(definition, value)?;
             crate::pyramid_job::validate_payload(&payload)?;
             serde_json::to_value(payload).map_err(|error| error.to_string())
         }
-        CONVERT_OMEZARR_DEFINITION => {
-            let payload: ConvertOmeZarrJobPayload = serde_json::from_value(value)
-                .map_err(|error| format!("invalid {definition} payload: {error}"))?;
+        BuiltinJobDefinition::ConvertOmeZarr => {
+            let payload = decode_job_payload::<ConvertOmeZarrJob>(definition, value)?;
             let safe_relative = |name: &str| {
                 let path = Path::new(name);
                 !name.is_empty()
@@ -4199,9 +4227,8 @@ fn validate_payload(definition: &str, value: Value) -> Result<Value, String> {
             }
             serde_json::to_value(payload).map_err(|error| error.to_string())
         }
-        MOVIE_RENDER_DEFINITION => {
-            let payload: MovieRenderJobPayload = serde_json::from_value(value)
-                .map_err(|error| format!("invalid {definition} payload: {error}"))?;
+        BuiltinJobDefinition::RenderMovie => {
+            let payload = decode_job_payload::<RenderMovieJob>(definition, value)?;
             let project = payload
                 .project
                 .as_ref()
@@ -4225,9 +4252,8 @@ fn validate_payload(definition: &str, value: Value) -> Result<Value, String> {
             }
             serde_json::to_value(payload).map_err(|error| error.to_string())
         }
-        CELLPOSE_DEFINITION => {
-            let payload: CellposeJobPayload = serde_json::from_value(value)
-                .map_err(|error| format!("invalid {definition} payload: {error}"))?;
+        BuiltinJobDefinition::Cellpose => {
+            let payload = decode_job_payload::<CellposeJob>(definition, value)?;
             validate_model_payload(
                 definition,
                 &payload.result_name,
@@ -4247,9 +4273,8 @@ fn validate_payload(definition: &str, value: Value) -> Result<Value, String> {
             }
             serde_json::to_value(payload).map_err(|error| error.to_string())
         }
-        STARDIST_DEFINITION => {
-            let payload: StardistJobPayload = serde_json::from_value(value)
-                .map_err(|error| format!("invalid {definition} payload: {error}"))?;
+        BuiltinJobDefinition::Stardist => {
+            let payload = decode_job_payload::<StardistJob>(definition, value)?;
             validate_model_payload(
                 definition,
                 &payload.result_name,
@@ -4271,9 +4296,8 @@ fn validate_payload(definition: &str, value: Value) -> Result<Value, String> {
             }
             serde_json::to_value(payload).map_err(|error| error.to_string())
         }
-        REGISTER_MERGE_DEFINITION => {
-            let payload: RegisterMergeJobPayload = serde_json::from_value(value)
-                .map_err(|error| format!("invalid {definition} payload: {error}"))?;
+        BuiltinJobDefinition::RegisterMerge => {
+            let payload = decode_job_payload::<RegisterMergeJob>(definition, value)?;
             if payload.moving_datasets.is_empty()
                 || payload
                     .moving_datasets
@@ -4296,99 +4320,165 @@ fn validate_payload(definition: &str, value: Value) -> Result<Value, String> {
             }
             serde_json::to_value(payload).map_err(|error| error.to_string())
         }
-        BUILD_COLLECTION_DEFINITION => {
-            let payload: BuildCollectionJobPayload = serde_json::from_value(value)
-                .map_err(|error| format!("invalid {definition} payload: {error}"))?;
-            let safe = |value: &str| {
-                !value.trim().is_empty()
-                    && !value.starts_with('.')
-                    && !value.contains('/')
-                    && !value.contains('\\')
-            };
-            let coordinate_names = [
-                Some(payload.embedding.x_column.as_str()),
-                Some(payload.embedding.y_column.as_str()),
-                payload.embedding.z_column.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .chain(
-                payload
-                    .embedding
-                    .additional_columns
-                    .iter()
-                    .map(String::as_str),
-            )
-            .collect::<Vec<_>>();
-            let embedding_valid = match &payload.embedding.computation {
-                newvolim_protocol::CollectionEmbeddingComputation::ExistingColumns => true,
-                newvolim_protocol::CollectionEmbeddingComputation::Pca { feature_columns } => {
-                    feature_columns.len() >= coordinate_names.len()
-                        && feature_columns.iter().all(|column| safe(column))
-                }
-                newvolim_protocol::CollectionEmbeddingComputation::Umap {
-                    feature_columns,
-                    n_neighbors,
-                    min_dist,
-                    spread,
-                    epochs,
-                    pca_dimensions,
-                    ..
-                } => {
-                    feature_columns.len() >= coordinate_names.len()
-                        && feature_columns.iter().all(|column| safe(column))
-                        && *n_neighbors >= 2
-                        && min_dist.is_finite()
-                        && spread.is_finite()
-                        && *min_dist >= 0.0
-                        && *spread > 0.0
-                        && *min_dist <= *spread
-                        && epochs.is_none_or(|epochs| epochs > 0)
-                        && *pca_dimensions >= coordinate_names.len()
-                }
-            };
-            if !safe(&payload.collection_id.0)
-                || payload.display_name.trim().is_empty()
-                || payload.sources.is_empty()
-                || !(2..=64).contains(&coordinate_names.len())
-                || coordinate_names
-                    .iter()
-                    .collect::<std::collections::HashSet<_>>()
-                    .len()
-                    != coordinate_names.len()
-                || coordinate_names.iter().any(|name| !safe(name))
-                || payload.sources.iter().any(|source| {
-                    !safe(&source.dataset_id.0)
-                        || !safe(&source.table_id.0)
-                        || source.identity_domain.0.trim().is_empty()
-                        || source
-                            .radius_column
-                            .as_deref()
-                            .is_some_and(|column| !safe(column))
-                        || source.fallback_radius <= 0.0
-                        || !source.fallback_radius.is_finite()
-                        || source
-                            .resolved_revision
-                            .as_deref()
-                            .is_none_or(str::is_empty)
-                })
-                || !safe(&payload.embedding.id.0)
-                || payload.embedding.display_name.trim().is_empty()
-                || coordinate_names.iter().any(|name| !safe(name))
-                || coordinate_names
-                    .iter()
-                    .enumerate()
-                    .any(|(index, name)| coordinate_names[..index].contains(name))
-                || !embedding_valid
-            {
-                return Err(format!(
-                    "invalid {definition} identifiers, sources, or embedding"
-                ));
-            }
-            serde_json::to_value(payload).map_err(|error| error.to_string())
+        BuiltinJobDefinition::BuildCollection => {
+            let payload = decode_job_payload::<BuildCollectionJob>(definition, value)?;
+            validate_collection_payload(definition, payload)
         }
-        _ => Err(format!("unknown job definition {definition}")),
     }
+}
+
+fn decode_job_payload<D: TypedJobDefinition>(
+    definition: &str,
+    value: Value,
+) -> Result<D::Payload, String> {
+    debug_assert_eq!(definition, D::KIND.id());
+    serde_json::from_value(value).map_err(|error| format!("invalid {definition} payload: {error}"))
+}
+
+fn validate_training_payload<D>(definition: &str, value: Value) -> Result<Value, String>
+where
+    D: TypedJobDefinition<Payload = TrainSamDecoderJobPayload>,
+{
+    let payload = decode_job_payload::<D>(definition, value)?;
+    let snapshot = payload
+        .snapshot
+        .as_ref()
+        .ok_or("training payload was not hydrated from the server snapshot store")?;
+    let safe_component = |value: &str| {
+        !value.trim().is_empty()
+            && !value.starts_with('.')
+            && !value.contains('/')
+            && !value.contains('\\')
+    };
+    if payload.snapshot_id != snapshot.snapshot_id
+        || snapshot.schema_version < 3
+        || !safe_component(&payload.output_model_id)
+        || payload.output_display_name.trim().is_empty()
+        || payload.base_model_revision_id.trim().is_empty()
+        || !matches!(
+            (
+                payload.base_model_family.as_deref(),
+                payload.base_runtime_id.as_deref()
+            ),
+            (Some("sam2.1-hiera"), Some("blockflow-sam2-rs-v1"))
+                | (Some("sam2.1-hiera-small"), Some("blockflow-sam2-rs-v1"))
+                | (Some("sam2.1-hiera-base-plus"), Some("blockflow-sam2-rs-v1"))
+                | (Some("sam2.1-hiera-large"), Some("blockflow-sam2-rs-v1"))
+                | (Some("sam1-vit"), Some("blockflow-sam1-candle-v1"))
+        )
+        || payload.epochs == 0
+        || payload.epochs > 10_000
+        || !payload.learning_rate.is_finite()
+        || payload.learning_rate <= 0.0
+        || !payload.weight_decay.is_finite()
+        || payload.weight_decay < 0.0
+        || snapshot.samples.is_empty()
+        || snapshot.samples.iter().any(|sample| {
+            sample.final_mask.is_none()
+                || sample.prompts.is_none()
+                || sample.image_rgb_sha256.is_none()
+                || sample.class_name.trim().is_empty()
+        })
+    {
+        return Err(format!(
+            "invalid {definition} snapshot, model identity, or hyperparameters"
+        ));
+    }
+    snapshot.label_schema.validate()?;
+    serde_json::to_value(payload).map_err(|error| error.to_string())
+}
+
+fn validate_collection_payload(
+    definition: &str,
+    payload: BuildCollectionJobPayload,
+) -> Result<Value, String> {
+    let safe = |value: &str| {
+        !value.trim().is_empty()
+            && !value.starts_with('.')
+            && !value.contains('/')
+            && !value.contains('\\')
+    };
+    let coordinate_names = [
+        Some(payload.embedding.x_column.as_str()),
+        Some(payload.embedding.y_column.as_str()),
+        payload.embedding.z_column.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(
+        payload
+            .embedding
+            .additional_columns
+            .iter()
+            .map(String::as_str),
+    )
+    .collect::<Vec<_>>();
+    let embedding_valid = match &payload.embedding.computation {
+        newvolim_protocol::CollectionEmbeddingComputation::ExistingColumns => true,
+        newvolim_protocol::CollectionEmbeddingComputation::Pca { feature_columns } => {
+            feature_columns.len() >= coordinate_names.len()
+                && feature_columns.iter().all(|column| safe(column))
+        }
+        newvolim_protocol::CollectionEmbeddingComputation::Umap {
+            feature_columns,
+            n_neighbors,
+            min_dist,
+            spread,
+            epochs,
+            pca_dimensions,
+            ..
+        } => {
+            feature_columns.len() >= coordinate_names.len()
+                && feature_columns.iter().all(|column| safe(column))
+                && *n_neighbors >= 2
+                && min_dist.is_finite()
+                && spread.is_finite()
+                && *min_dist >= 0.0
+                && *spread > 0.0
+                && *min_dist <= *spread
+                && epochs.is_none_or(|epochs| epochs > 0)
+                && *pca_dimensions >= coordinate_names.len()
+        }
+    };
+    if !safe(&payload.collection_id.0)
+        || payload.display_name.trim().is_empty()
+        || payload.sources.is_empty()
+        || !(2..=64).contains(&coordinate_names.len())
+        || coordinate_names
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            != coordinate_names.len()
+        || coordinate_names.iter().any(|name| !safe(name))
+        || payload.sources.iter().any(|source| {
+            !safe(&source.dataset_id.0)
+                || !safe(&source.table_id.0)
+                || source.identity_domain.0.trim().is_empty()
+                || source
+                    .radius_column
+                    .as_deref()
+                    .is_some_and(|column| !safe(column))
+                || source.fallback_radius <= 0.0
+                || !source.fallback_radius.is_finite()
+                || source
+                    .resolved_revision
+                    .as_deref()
+                    .is_none_or(str::is_empty)
+        })
+        || !safe(&payload.embedding.id.0)
+        || payload.embedding.display_name.trim().is_empty()
+        || coordinate_names.iter().any(|name| !safe(name))
+        || coordinate_names
+            .iter()
+            .enumerate()
+            .any(|(index, name)| coordinate_names[..index].contains(name))
+        || !embedding_valid
+    {
+        return Err(format!(
+            "invalid {definition} identifiers, sources, or embedding"
+        ));
+    }
+    serde_json::to_value(payload).map_err(|error| error.to_string())
 }
 
 fn validate_model_payload(
@@ -4412,30 +4502,6 @@ fn validate_model_payload(
         ));
     }
     Ok(())
-}
-
-fn model_definition(
-    id: &str,
-    name: &str,
-    description: &str,
-    profile: JobResources,
-    artifact: Option<JobArtifact>,
-    cellpose: bool,
-) -> JobDefinitionSummary {
-    JobDefinitionSummary {
-        id: id.into(),
-        version: 1,
-        name: name.into(),
-        description: description.into(),
-        payload_schema: if cellpose {
-            payload_schema::<CellposeJobPayload>()
-        } else {
-            payload_schema::<StardistJobPayload>()
-        },
-        profile,
-        supports_pause: true,
-        artifact,
-    }
 }
 
 fn payload_schema<T: schemars::JsonSchema>() -> Value {
@@ -4685,6 +4751,7 @@ mod tests {
         let request = JobSubmission {
             definition_id: BEAD_LAYER_DEFINITION.into(),
             input_dataset: "source".into(),
+            input_dataset_version: Default::default(),
             payload: json!({}),
             output: JobOutputTarget::default(),
         };

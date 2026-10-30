@@ -7,8 +7,13 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+mod annotation_contract;
+mod catalog;
 mod collection;
+mod endpoint;
+mod feature_contract;
 mod image_metadata;
+mod job_definition;
 mod job_launch;
 mod movie;
 mod placement;
@@ -17,9 +22,14 @@ mod trace_graph;
 mod view;
 pub use trace_graph::*;
 
+pub use annotation_contract::*;
 pub use blockflow_label_edit::ConflictPolicy as LabelPaintConflictPolicy;
+pub use catalog::*;
 pub use collection::*;
+pub use endpoint::*;
+pub use feature_contract::*;
 pub use image_metadata::*;
+pub use job_definition::*;
 pub use job_launch::*;
 pub use movie::*;
 pub use placement::*;
@@ -75,6 +85,10 @@ pub enum VolumeRenderIntent {
 pub struct JobSubmission {
     pub definition_id: String,
     pub input_dataset: String,
+    /// Concrete publication generation pinned by typed batch admission. Zero is retained only for
+    /// legacy V1 submissions which predate dataset versioning.
+    #[serde(default)]
+    pub input_dataset_version: DatasetVersion,
     #[serde(default)]
     pub payload: serde_json::Value,
     #[serde(default)]
@@ -604,6 +618,10 @@ pub struct JobManifest {
     pub definition_id: String,
     pub definition_version: u32,
     pub input_dataset: String,
+    /// Durable input generation revalidated immediately before execution. Legacy manifests omit
+    /// this field and deserialize as zero, preserving their historical behavior.
+    #[serde(default)]
+    pub input_dataset_version: DatasetVersion,
     pub submitted_at_ms: u64,
     pub submitter: String,
     pub backend: String,
@@ -1343,6 +1361,111 @@ pub enum Axis3 {
     Z,
 }
 
+/// A three-vector whose storage order is explicitly X, Y, Z.
+///
+/// The transparent representation keeps existing JSON arrays wire-compatible while Rust code can
+/// no longer pass a ZYX vector to an XYZ boundary accidentally.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct Xyz<T>(pub [T; 3]);
+
+/// A three-vector whose storage order is explicitly Z, Y, X, as used by array/storage APIs.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct Zyx<T>(pub [T; 3]);
+
+impl<T> Xyz<T> {
+    pub const fn new(x: T, y: T, z: T) -> Self {
+        Self([x, y, z])
+    }
+
+    pub fn from_fn(mut value: impl FnMut(Axis3) -> T) -> Self {
+        Self([value(Axis3::X), value(Axis3::Y), value(Axis3::Z)])
+    }
+
+    pub fn into_array(self) -> [T; 3] {
+        self.0
+    }
+}
+
+impl<T> Zyx<T> {
+    pub const fn new(z: T, y: T, x: T) -> Self {
+        Self([z, y, x])
+    }
+
+    pub fn into_array(self) -> [T; 3] {
+        self.0
+    }
+}
+
+impl<T> From<[T; 3]> for Xyz<T> {
+    fn from(value: [T; 3]) -> Self {
+        Self(value)
+    }
+}
+
+impl<T> From<Xyz<T>> for [T; 3] {
+    fn from(value: Xyz<T>) -> Self {
+        value.0
+    }
+}
+
+impl<T> From<[T; 3]> for Zyx<T> {
+    fn from(value: [T; 3]) -> Self {
+        Self(value)
+    }
+}
+
+impl<T> From<Zyx<T>> for [T; 3] {
+    fn from(value: Zyx<T>) -> Self {
+        value.0
+    }
+}
+
+impl<T> std::ops::Index<Axis3> for Xyz<T> {
+    type Output = T;
+
+    fn index(&self, axis: Axis3) -> &Self::Output {
+        &self.0[axis.index()]
+    }
+}
+
+impl<T> std::ops::IndexMut<Axis3> for Xyz<T> {
+    fn index_mut(&mut self, axis: Axis3) -> &mut Self::Output {
+        &mut self.0[axis.index()]
+    }
+}
+
+impl<T> std::ops::Index<Axis3> for Zyx<T> {
+    type Output = T;
+
+    fn index(&self, axis: Axis3) -> &Self::Output {
+        &self.0[2 - axis.index()]
+    }
+}
+
+impl<T> std::ops::IndexMut<Axis3> for Zyx<T> {
+    fn index_mut(&mut self, axis: Axis3) -> &mut Self::Output {
+        &mut self.0[2 - axis.index()]
+    }
+}
+
+impl<T> From<Xyz<T>> for Zyx<T> {
+    fn from(value: Xyz<T>) -> Self {
+        let [x, y, z] = value.0;
+        Self([z, y, x])
+    }
+}
+
+impl<T> From<Zyx<T>> for Xyz<T> {
+    fn from(value: Zyx<T>) -> Self {
+        let [z, y, x] = value.0;
+        Self([x, y, z])
+    }
+}
+
 /// An explicitly named coordinate system for a stored landmark.  The first landmark delivery
 /// writes level-zero voxel-centre coordinates; the tagged space prevents a future physical or
 /// workspace coordinate from being mistaken for the same numbers.
@@ -1570,6 +1693,22 @@ pub struct SourcePlaneChunksRequest {
     pub chunks: Vec<[u32; 3]>,
 }
 
+/// Immutable full-source chunk request used by the browser residency renderer.  This lives next
+/// to the plane request so the server and WASM client cannot independently change its JSON field
+/// spelling or optional identity semantics.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SceneChunksRequest {
+    pub layer_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_key: Option<String>,
+    pub level: u32,
+    pub source_index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timepoint: Option<u32>,
+    pub chunks: Vec<[u32; 3]>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum SourceChunkScalar {
@@ -1745,17 +1884,22 @@ impl PlaneFrame {
     }
 
     pub fn plane_to_xyz<T: Copy>(self, uv: [T; 2], cut: T) -> [T; 3] {
-        let mut xyz = [cut; 3];
-        xyz[self.horizontal.index()] = uv[0];
-        xyz[self.vertical.index()] = uv[1];
+        self.plane_to_xyz_typed(uv, cut).into_array()
+    }
+
+    pub fn plane_to_xyz_typed<T: Copy>(self, uv: [T; 2], cut: T) -> Xyz<T> {
+        let mut xyz = Xyz([cut; 3]);
+        xyz[self.horizontal] = uv[0];
+        xyz[self.vertical] = uv[1];
         xyz
     }
 
     pub fn xyz_to_plane<T: Copy>(self, xyz: [T; 3]) -> ([T; 2], T) {
-        (
-            [xyz[self.horizontal.index()], xyz[self.vertical.index()]],
-            xyz[self.cut.index()],
-        )
+        self.xyz_to_plane_typed(Xyz(xyz))
+    }
+
+    pub fn xyz_to_plane_typed<T: Copy>(self, xyz: Xyz<T>) -> ([T; 2], T) {
+        ([xyz[self.horizontal], xyz[self.vertical]], xyz[self.cut])
     }
 
     pub fn plane_values<T: Copy>(self, xyz: [T; 3]) -> [T; 2] {
@@ -3206,7 +3350,15 @@ mod tests {
 
     #[test]
     fn orthogonal_plane_frames_round_trip_axis_permutations() {
-        let xyz = [13_u32, 9, 5];
+        let typed = Xyz::new(13_u32, 9, 5);
+        let xyz = typed.into_array();
+        let zyx: Zyx<_> = typed.into();
+        assert_eq!(zyx.into_array(), [5, 9, 13]);
+        assert_eq!(Xyz::from(zyx), typed);
+        assert_eq!(
+            serde_json::to_value(typed).unwrap(),
+            serde_json::json!([13, 9, 5])
+        );
         for plane in [
             OrthogonalPlane::Xy,
             OrthogonalPlane::Xz,
@@ -3215,6 +3367,8 @@ mod tests {
             let frame = plane.frame();
             let (uv, cut) = frame.xyz_to_plane(xyz);
             assert_eq!(frame.plane_to_xyz(uv, cut), xyz);
+            let (typed_uv, typed_cut) = frame.xyz_to_plane_typed(typed);
+            assert_eq!(frame.plane_to_xyz_typed(typed_uv, typed_cut), typed);
             let (horizontal, vertical, cut_axis) = frame.axis_indices();
             assert_ne!(horizontal, vertical);
             assert_ne!(horizontal, cut_axis);

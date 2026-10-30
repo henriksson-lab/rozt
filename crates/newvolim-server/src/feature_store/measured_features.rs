@@ -4,16 +4,6 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct FeatureMetadata {
-    pub label: String,
-    pub unit: String,
-    pub source: String,
-    pub statistic: String,
-    pub producer: String,
-}
-
 #[derive(Serialize)]
 pub struct FeatureSeries {
     pub column: String,

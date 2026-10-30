@@ -10,10 +10,14 @@
 //! everything that touches the DOM is `wasm32`-only.
 
 pub mod api;
+pub mod catalog;
 pub mod catalog_choices;
 pub mod channel_groups;
 pub mod cube;
+pub mod lifecycle;
 pub mod overlay_colors;
+pub mod resource_cache;
+pub mod tab_workspace;
 
 #[cfg(target_arch = "wasm32")]
 mod app;

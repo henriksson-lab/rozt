@@ -26,6 +26,10 @@ use newvolim_protocol::{
     ObjectOverlayRequest, OrthogonalPlane, ReviewMutation, ReviewOperation, SelectedLabel3dRequest,
     TrackingEditRequest, TrackingEditResponse,
 };
+pub use newvolim_protocol::{
+    LabelInspection, LabelSummary, MeasurementSummary, ObjectColumn, ObjectPoint,
+    ObjectQueryResult, ObjectSummary, RegionCount, SegmentationSummary, TrashEntry,
+};
 use newvolim_residency::points::{
     MarkerLayerStats, MarkerPoint, MarkerSegment, MarkerSet, MaskVolume,
 };
@@ -39,7 +43,8 @@ use serde::{Deserialize, Serialize};
 
 mod dense_label_edits;
 mod measured_features;
-pub use measured_features::{FeatureMetadata, FeatureSeries};
+pub use measured_features::FeatureSeries;
+pub use newvolim_protocol::FeatureMetadata;
 mod segment_map;
 
 /// Stable only for this server process, exactly matching the lifetime of Palace's GPU caches.
@@ -63,153 +68,6 @@ pub struct FeatureManifest {
     pub segmentations: Vec<SegmentationSummary>,
     /// Tracking results over the object tables, by detections table.
     pub tracking: Vec<crate::tracking::TrackingSummary>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SegmentationSummary {
-    pub name: String,
-    pub label: Option<String>,
-    pub objects: Option<String>,
-    pub reviewable: bool,
-    pub identity_column: Option<String>,
-    pub label_identity: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TrashEntry {
-    pub id: String,
-    pub name: String,
-    pub labels: bool,
-    pub objects: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub object_name: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LabelSummary {
-    pub name: String,
-    pub shape_xyz: [u32; 3],
-    pub levels: Vec<[u32; 3]>,
-    pub has_color_table: bool,
-    /// Extent of the label's `t` axis; 1 when it has none.
-    pub timepoints: u32,
-    /// The label declares a fragment -> segment map (`attributes.segment_map`); tiles and
-    /// inspection then show segment ids.
-    pub has_segment_map: bool,
-    /// The label declares a supervoxel region graph (`attributes.region_graph`), so segments
-    /// can be split along their weakest membrane.
-    pub has_region_graph: bool,
-    /// Typed identity domains and transforms used by rendering, selection and review.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub identity_graph: Option<IdentityGraphMetadata>,
-    /// Exact relation revisions for each reachable render domain. Clients put the selected
-    /// token in tile requests, so immutable browser URLs cannot return an older identity view.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub identity_generations: BTreeMap<DomainId, Generation>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectSummary {
-    pub name: String,
-    pub count: usize,
-    pub has_z: bool,
-    pub columns: Vec<ObjectColumn>,
-    pub identity_column: Option<String>,
-    /// Typed identity owned by each row, when declared by the table writer.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub identity_domain: Option<DomainId>,
-    /// Column whose value is each row's timepoint, when the table is timed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub time_column: Option<String>,
-    /// One past the largest timepoint, when the table is timed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub timepoints: Option<u32>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectColumn {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub feature: Option<FeatureMetadata>,
-    pub name: String,
-    pub numeric: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub range: Option<[f64; 2]>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MeasurementSummary {
-    pub name: String,
-    pub count: usize,
-    pub region: Option<String>,
-    pub columns: Vec<ObjectColumn>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectPoint {
-    pub row: usize,
-    pub id: Option<u64>,
-    pub x: f64,
-    pub y: f64,
-    pub z: f64,
-    pub values: Vec<Option<f64>>,
-    pub toggled: bool,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectQueryResult {
-    pub points: Vec<ObjectPoint>,
-    pub total: usize,
-    /// Retained for older pages; the query now always returns a (possibly decimated) subset.
-    pub too_dense: bool,
-    /// `points` is a deterministic, unbiased subset of the `total` matching objects.
-    pub decimated: bool,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LabelInspection {
-    /// The id as drawn: the segment id when the label has a segment map, else the stored id.
-    pub id: u64,
-    /// The stored (fragment) id, present when a segment map translated it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fragment: Option<u64>,
-    /// Revision of the segment map that translated it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub segment_map_revision: Option<u64>,
-    /// Stored raster identity and displayed identity are explicit so equal numbers in different
-    /// domains cannot be confused.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stored_entity: Option<EntityKey>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub display_entity: Option<EntityKey>,
-    /// Reachable identities keyed by semantic role, such as `track` and `lineage`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub related_entities: BTreeMap<String, EntityKey>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub acronym: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RegionCount {
-    pub id: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub acronym: Option<String>,
-    pub count: usize,
 }
 
 #[derive(Clone, Debug)]

@@ -810,6 +810,7 @@ mod tests {
             definition_id: "dataset.inspect-process".into(),
             definition_version: 1,
             input_dataset: "fixture".into(),
+            input_dataset_version: Default::default(),
             submitted_at_ms: 1,
             submitter: "test".into(),
             backend: "slurm".into(),

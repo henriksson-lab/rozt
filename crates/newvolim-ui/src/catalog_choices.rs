@@ -42,17 +42,6 @@ pub fn selected_image_dataset_ids(
         .collect()
 }
 
-/// An overlay may be shown without its image only as an explicit search/filter result whose
-/// parent did not match the query. A parent which exists in the projected catalog but is hidden
-/// by a collapsed directory still owns the overlay, so the overlay must remain hidden too.
-pub fn standalone_overlay_search_result(
-    filtering: bool,
-    present_image_names: &HashSet<String>,
-    parent: &str,
-) -> bool {
-    filtering && !present_image_names.contains(parent)
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CatalogDatasetChoice {
     pub dataset_id: String,
@@ -157,17 +146,5 @@ mod tests {
         assert!(!catalog_job_definition("image.convert-omezarr"));
         assert!(!catalog_job_definition("model.manage"));
         assert_eq!(job_kind_for_definition("labels.measure"), Some("measure"));
-    }
-
-    #[test]
-    fn overlays_cannot_escape_an_existing_collapsed_parent() {
-        let images = HashSet::from(["image".to_owned()]);
-        assert!(!standalone_overlay_search_result(false, &images, "image"));
-        assert!(!standalone_overlay_search_result(true, &images, "image"));
-        assert!(standalone_overlay_search_result(
-            true,
-            &HashSet::new(),
-            "image"
-        ));
     }
 }

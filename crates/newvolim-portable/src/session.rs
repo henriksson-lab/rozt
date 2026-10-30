@@ -30,6 +30,7 @@ use newvolim_render::{
     NativePortableFrameInput, NativePortableSceneInput, NativePortableVolumeInput,
     OverlayPrimitive, OverlayStyle, PickRay, PortableChannelTransfer, PortablePageSubmission,
     PortablePageUpload, PortableScalarType, PortableSceneLayerInput, PortableVolumeChannel,
+    SelectedChannel,
 };
 use newvolim_scene::qupath::{Annotation as QuPathAnnotation, Geometry as QuPathGeometry};
 use newvolim_scene::{
@@ -2873,6 +2874,63 @@ impl LocalSession {
                 })
             })
             .collect()
+    }
+
+    /// Resolve one immutable source channel without consulting its current display visibility or
+    /// enabled state. Chunk transport is source-data access: toggling a channel in WebGL must not
+    /// mutate the server scene merely to make that source readable.
+    pub fn local_layer_source_request_at_level(
+        &self,
+        layer_id: LayerId,
+        level: u32,
+        source_index: u32,
+    ) -> Result<LocalLayerRenderRequest, SessionError> {
+        let layer = self.scene.layer(layer_id).ok_or_else(|| {
+            SessionError::LayerSource(format!("scene has no layer {}", layer_id.0))
+        })?;
+        if layer.kind != newvolim_scene::LayerKind::Image {
+            return Err(SessionError::LayerSource(format!(
+                "layer {} is not an image layer",
+                layer_id.0
+            )));
+        }
+        let state = layer
+            .channels
+            .get(source_index as usize)
+            .cloned()
+            .ok_or_else(|| {
+                SessionError::LayerSource(format!(
+                    "image layer {} has no source channel {source_index}",
+                    layer_id.0
+                ))
+            })?;
+        let (root, metadata) = self.layer_dataset(layer_id)?;
+        let mut source = LocalOmeZarrSource::for_level(root, metadata, level)?;
+        source.timepoint = self
+            .layer_sources
+            .get(&layer_id)
+            .map_or(0, |bound| bound.timepoint);
+        let channel_count = source
+            .channel_axis
+            .map(|axis| source.shape[axis as usize])
+            .unwrap_or(1);
+        if u64::from(source_index) >= channel_count {
+            return Err(SessionError::LayerSource(format!(
+                "image layer {} selected C={source_index} but level {level} has {channel_count} channel(s)",
+                layer_id.0
+            )));
+        }
+        Ok(LocalLayerRenderRequest {
+            layer: ImageLayerRenderRequest {
+                layer_id,
+                transform: layer.transform,
+                channels: vec![SelectedChannel {
+                    source_index,
+                    state,
+                }],
+            },
+            source,
+        })
     }
 
     /// Render requests with one level per image layer, in plan order. A scene of layers at

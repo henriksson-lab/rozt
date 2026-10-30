@@ -123,6 +123,12 @@ pub const OPERATIONS: &[Operation] = &[
     op("GET", "/v1/frames", "frame.socket", Read),
     // Dataset discovery.
     op("GET", "/v1/datasets", "datasets.list", Read),
+    op(
+        "POST",
+        "/v1/datasets/{dataset}/invalidate",
+        "datasets.invalidate",
+        Write,
+    ),
     op("GET", "/v1/datasets/rescan", "datasets.scan_status", Read),
     op("POST", "/v1/datasets/rescan", "datasets.rescan", Write),
     op(

@@ -14,7 +14,7 @@ use std::{
 use newvolim_portable::{
     routes::{
         composite_scene_overlays, scene_route_frame_for_display_with_markers,
-        session_marker_camera, NativePortableDrawRequest, RouteRenderer,
+        session_marker_camera, NativePortableDrawRequest,
     },
     session::LocalSession,
 };
@@ -169,13 +169,14 @@ pub fn run(context: MovieJobContext<'_>, payload: MovieRenderJobPayload) -> Resu
             };
             let (attachments, route) =
                 scene_route_frame_for_display_with_markers(&session, request, &markers)?;
+            let overlay_plan = route.overlay_plan();
             let attachments = composite_scene_overlays(
                 &session,
                 request,
                 attachments,
                 &markers,
-                !matches!(route, RouteRenderer::Native),
-                matches!(route, RouteRenderer::Demand),
+                overlay_plan.composite_annotations,
+                overlay_plan.physical_surfaces_are_integrated,
             )?;
             let mut attachments = attachments;
             draw_export_overlays(

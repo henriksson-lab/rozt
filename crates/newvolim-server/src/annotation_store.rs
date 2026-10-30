@@ -9,6 +9,7 @@ use std::{
 
 use newvolim_portable::session::LocalSession;
 use newvolim_protocol::{AnnotationLayerKind, LandmarkCoordinateSystem};
+pub use newvolim_protocol::{AnnotationSaveReport, RoiSaveReport, RoiTableSummary};
 use newvolim_scene::{
     qupath::{containing_parent, Annotation},
     qupath_geojson, Annotation as SceneAnnotation,
@@ -58,30 +59,6 @@ struct AnnotationLayerDescriptor {
     source_revision: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     coordinate_system: Option<LandmarkCoordinateSystem>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RoiSaveReport {
-    pub target: String,
-    pub flattened: usize,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RoiTableSummary {
-    pub name: String,
-    pub backend: String,
-    pub supported: bool,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AnnotationSaveReport {
-    pub target: String,
-    pub format: &'static str,
-    pub flattened: usize,
-    pub rows: usize,
 }
 
 impl AnnotationLayer {
@@ -775,7 +752,7 @@ impl AnnotationStore {
         })?;
         Ok(AnnotationSaveReport {
             target: path,
-            format,
+            format: format.into(),
             flattened,
             rows,
         })

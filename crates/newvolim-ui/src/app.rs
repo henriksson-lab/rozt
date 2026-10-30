@@ -11,27 +11,40 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     sync::Arc,
 };
 
 use futures::StreamExt;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use newvolim_protocol::{BinaryRenderVolume, BinarySetVolumeScene, BinaryVolumeFrame, VolumeScene};
+use newvolim_protocol::{
+    BinaryRenderVolume, BinarySetVolumeScene, BinaryVolumeFrame, BuildCollectionJob,
+    BuildPyramidJob, CellposeJob, ConvertOmeZarrJob, JobDefinition, RegisterMergeJob,
+    RenderMovieJob, SamWholeImageJob, StardistJob, TrainSamDecoderJob, VolumeScene,
+};
 use newvolim_scene::qupath::{self, Annotation, Geometry, ObjectType, Plane as AnnotationPlane};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::api::*;
+use crate::catalog::{
+    CatalogProjection, CatalogQuery, CatalogRowKind, CatalogStore, CatalogTreeState,
+    MetadataOperator, MetadataPredicate,
+};
 use crate::catalog_choices::{
     catalog_job_definition, image_dataset_choices, job_kind_for_definition,
-    selected_image_dataset_ids, standalone_overlay_search_result,
+    selected_image_dataset_ids,
 };
 use crate::cube::CubeView;
+use crate::lifecycle::{RequestToken, ResourceLifecycle, ResourcePhase};
+use crate::resource_cache::ResourceCache;
+use crate::tab_workspace::{MetadataPart, TabWorkspaceStore, WorkspaceToken};
 
 mod image_group;
 use image_group::ImageGroupControls;
+mod job_store;
+use job_store::{JobStore, PendingJobSubmission};
 mod instance_overlays;
 use instance_overlays::{InstanceOverlayPlane, InstanceOverlaysControl};
 mod annotation_editors;
@@ -123,18 +136,21 @@ const CHUNKS_PER_REQUEST: usize = 256;
 const PLANE_FETCH_SETTLE_MS: u32 = 12;
 const LABEL_TILE_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
-#[derive(Default)]
 struct RawSourcePlanCache {
-    entries: HashMap<String, Arc<newvolim_residency::SourcePlan>>,
-    lru: VecDeque<String>,
+    resources: ResourceCache<String, Arc<newvolim_residency::SourcePlan>>,
+}
+
+impl Default for RawSourcePlanCache {
+    fn default() -> Self {
+        Self {
+            resources: ResourceCache::new(64, |_| 1),
+        }
+    }
 }
 
 impl RawSourcePlanCache {
     fn get(&mut self, key: &str) -> Option<Arc<newvolim_residency::SourcePlan>> {
-        let value = self.entries.get(key).cloned()?;
-        self.lru.retain(|candidate| candidate != key);
-        self.lru.push_back(key.to_owned());
-        Some(value)
+        self.resources.get_cloned(&key.to_owned())
     }
 
     fn insert(
@@ -143,32 +159,26 @@ impl RawSourcePlanCache {
         plan: newvolim_residency::SourcePlan,
     ) -> Arc<newvolim_residency::SourcePlan> {
         let plan = Arc::new(plan);
-        self.entries.insert(key.clone(), plan.clone());
-        self.lru.retain(|candidate| candidate != &key);
-        self.lru.push_back(key);
-        while self.entries.len() > 64 {
-            if let Some(oldest) = self.lru.pop_front() {
-                self.entries.remove(&oldest);
-            }
-        }
+        self.resources.insert(key, plan.clone());
         plan
     }
 }
 
-#[derive(Default)]
 struct RawLabelTileCache {
-    entries: HashMap<String, Arc<newvolim_protocol::BinaryLabelTile>>,
-    lru: VecDeque<String>,
-    bytes: usize,
-    in_flight: HashSet<String>,
+    resources: ResourceCache<String, Arc<newvolim_protocol::BinaryLabelTile>>,
+}
+
+impl Default for RawLabelTileCache {
+    fn default() -> Self {
+        Self {
+            resources: ResourceCache::new(LABEL_TILE_CACHE_BYTES, |tile| tile.ids.len() * 8),
+        }
+    }
 }
 
 impl RawLabelTileCache {
     fn get(&mut self, key: &str) -> Option<Arc<newvolim_protocol::BinaryLabelTile>> {
-        let value = self.entries.get(key).cloned()?;
-        self.lru.retain(|candidate| candidate != key);
-        self.lru.push_back(key.to_owned());
-        Some(value)
+        self.resources.get_cloned(&key.to_owned())
     }
 
     fn insert(
@@ -177,29 +187,16 @@ impl RawLabelTileCache {
         tile: newvolim_protocol::BinaryLabelTile,
     ) -> Arc<newvolim_protocol::BinaryLabelTile> {
         let tile = Arc::new(tile);
-        if let Some(previous) = self.entries.insert(key.clone(), tile.clone()) {
-            self.bytes = self.bytes.saturating_sub(previous.ids.len() * 8);
-            self.lru.retain(|candidate| candidate != &key);
-        }
-        self.bytes = self.bytes.saturating_add(tile.ids.len() * 8);
-        self.lru.push_back(key.clone());
-        while self.bytes > LABEL_TILE_CACHE_BYTES && self.lru.len() > 1 {
-            let Some(oldest) = self.lru.pop_front() else {
-                break;
-            };
-            if let Some(removed) = self.entries.remove(&oldest) {
-                self.bytes = self.bytes.saturating_sub(removed.ids.len() * 8);
-            }
-        }
+        self.resources.insert(key, tile.clone());
         tile
     }
 
     fn claim_fetch(&mut self, key: &str) -> bool {
-        !self.entries.contains_key(key) && self.in_flight.insert(key.to_owned())
+        self.resources.claim_fetch(key.to_owned())
     }
 
     fn abandon_fetch(&mut self, key: &str) {
-        self.in_flight.remove(key);
+        self.resources.release_fetch(&key.to_owned());
     }
 }
 
@@ -1323,6 +1320,8 @@ struct DatasetTabCache {
 #[derive(Clone, Debug)]
 struct VolumeRequestStart {
     request_id: u64,
+    lifecycle_token: RequestToken,
+    presentation_key: String,
     /// Timestamp of the most recent input which selected this camera, before RAF coalescing.
     input_started_ms: f64,
     started_ms: f64,
@@ -1379,17 +1378,6 @@ fn default_sam_label_schema() -> AnnotationClassSchema {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct PendingJobSubmission {
-    display_name: String,
-    message: String,
-    count: usize,
-    /// Empty until the server accepts a batch. Once populated, the pending row remains until
-    /// every child is present in the normal job list.
-    expected_job_ids: Vec<String>,
-    form_kind: String,
-}
-
 /// Everything the page knows, as signals; `Copy` so every component and closure can hold it.
 #[derive(Clone, Copy)]
 pub struct Session {
@@ -1417,26 +1405,17 @@ pub struct Session {
     pub analysis_histogram_column: RwSignal<Option<String>>,
     pub analysis_color_column: RwSignal<Option<String>>,
     analysis_pending_selection: StoredValue<Vec<ObjectRef>>,
-    pub catalog_sources: RwSignal<Vec<CatalogSource>>,
-    pub dataset_entries: RwSignal<Vec<DatasetListEntry>>,
-    /// Expanded directory paths per catalog source. This belongs to the workspace session rather
-    /// than `FrontPage`, which is unmounted whenever an image tab is shown.
-    pub catalog_expanded_paths: RwSignal<HashMap<String, HashSet<String>>>,
-    pub metadata_keys: RwSignal<Vec<ImageMetadataKeySummary>>,
+    /// Authoritative catalog ownership and tree expansion state. DOM components consume pure
+    /// projections rather than independently rebuilding directory and overlay relationships.
+    pub catalog: RwSignal<CatalogStore>,
     pub dataset: RwSignal<Option<String>>,
     pub open_datasets: RwSignal<Vec<String>>,
-    tab_cache: StoredValue<HashMap<String, DatasetTabCache>>,
-    /// Dataset, semantic state, and the number of metadata refreshes which must settle before
-    /// that state is reapplied. This prevents whichever response finishes last from resetting a
-    /// restored tab.
-    pending_tab_snapshot: StoredValue<Option<(String, ViewerSnapshot, u8)>>,
+    /// Owns both inactive tab resources and the tokened open/metadata/restore lifecycle.
+    tab_workspaces: StoredValue<TabWorkspaceStore<DatasetTabCache, ViewerSnapshot>>,
     pub workspace_page: RwSignal<WorkspacePage>,
     pub auth_session: RwSignal<Option<AuthSession>>,
     pub auth_checked: RwSignal<bool>,
-    pub jobs: RwSignal<Vec<JobSummary>>,
-    /// Immediate acknowledgement while a job submission request is in flight. Batch
-    /// submissions keep this row until the authoritative list contains every returned child.
-    pending_job_submission: RwSignal<Option<PendingJobSubmission>>,
+    job_store: JobStore,
     pub movies: RwSignal<Vec<MovieProjectSummary>>,
     pub bookmarks: RwSignal<Vec<BookmarkSummary>>,
     pub shared_views: RwSignal<Vec<SharedViewSummary>>,
@@ -1451,26 +1430,6 @@ pub struct Session {
     pub movie_playing: RwSignal<bool>,
     pub movie_frame_scene: RwSignal<Option<SceneSnapshot>>,
     movie_preview_generation: StoredValue<u64>,
-    pub job_definitions: RwSignal<Vec<JobDefinitionSummary>>,
-    pub job_output_roots: RwSignal<Vec<JobOutputRootSummary>>,
-    pub new_job_kind: RwSignal<String>,
-    pub selected_job: RwSignal<Option<JobDetail>>,
-    pub selected_job_progress: RwSignal<Option<JobRunProgress>>,
-    selected_job_poll_generation: StoredValue<u64>,
-    selected_job_poll_target: StoredValue<Option<String>>,
-    pub selected_job_events: RwSignal<Vec<serde_json::Value>>,
-    pub selected_job_stdout: RwSignal<String>,
-    pub selected_job_stderr: RwSignal<String>,
-    pub job_label_preview: RwSignal<Option<JobLabelPreviewSummary>>,
-    /// The `dataset.build-pyramid` job this page submitted, followed until it ends; on success
-    /// the dataset it changed is reopened so the new levels are used.
-    pub pyramid_job: RwSignal<Option<PyramidJobView>>,
-    job_outputs_seen: StoredValue<HashSet<String>>,
-    jobs_refresh_inflight: StoredValue<bool>,
-    job_summaries_refresh_inflight: StoredValue<bool>,
-    job_summaries_refresh_queued: StoredValue<bool>,
-    jobs_socket: StoredValue<Option<Rc<RefCell<Socket>>>, LocalStorage>,
-    jobs_socket_generation: StoredValue<u64>,
     pub layers: RwSignal<Vec<LayerChannelSummary>>,
     placement_undo: StoredValue<HashMap<String, Vec<RigidPlacement>>>,
     placement_preferences: StoredValue<HashMap<String, (String, bool)>>,
@@ -1619,7 +1578,6 @@ pub struct Session {
     pub trails: RwSignal<PerPlane<PaneTrails>>,
     pub series: RwSignal<SeriesState>,
     /// Cheap HCS plate catalog rows. Per-well metadata is loaded only for `selected_plate`.
-    pub plates: RwSignal<Vec<PlateListEntry>>,
     pub selected_plate: RwSignal<Option<PlateDetail>>,
     pub selected_plate_well: RwSignal<Option<(String, String)>>,
     pub plate_loading: RwSignal<bool>,
@@ -1679,10 +1637,9 @@ pub struct Session {
     socket: StoredValue<Option<Rc<RefCell<Socket>>>, LocalStorage>,
     socket_generation: StoredValue<u64>,
     next_request: StoredValue<u64>,
-    volume_inflight: StoredValue<Option<u64>>,
-    /// A settled Palace request has returned its first preview and is refining server-side. A
-    /// newer camera may supersede it immediately even though its final reply is still pending.
-    volume_server_refining: StoredValue<bool>,
+    /// Canonical 3D presentation lifecycle. Server and WebGPU completions carry its generation
+    /// and semantic key; a stale completion cannot draw even when its camera happens to match.
+    volume_lifecycle: StoredValue<ResourceLifecycle<String>>,
     volume_request_start: StoredValue<Option<VolumeRequestStart>>,
     volume_input_started_ms: StoredValue<Option<f64>>,
     volume_last_presented_ms: StoredValue<Option<f64>>,
@@ -1694,7 +1651,6 @@ pub struct Session {
     volume_interactive_scale: StoredValue<f64>,
     volume_interaction_telemetry: StoredValue<Option<VolumeInteractionTelemetry>>,
     volume_interaction_profiles: StoredValue<HashMap<String, VolumeInteractionProfile>>,
-    volume_request_key: StoredValue<Option<String>>,
     /// Last immutable scene installed on the frame socket and its monotonic revision.
     volume_wire_scene: StoredValue<Option<(u64, VolumeScene)>>,
     next_volume_scene_revision: StoredValue<u64>,
@@ -1718,7 +1674,9 @@ pub struct Session {
     /// paint. The server independently keeps only this session's newest pending camera.
     volume_interactive_raf_pending: StoredValue<bool>,
     ortho_dirty: StoredValue<bool>,
-    browser_busy: StoredValue<bool>,
+    /// The active WebGPU request identity. Scheduling uses this record rather than a second
+    /// presentation boolean; lifecycle acceptance decides whether it is still current.
+    browser_request: StoredValue<Option<(RequestToken, String)>>,
     browser_dirty: StoredValue<bool>,
     channel_inflight: StoredValue<bool>,
     channel_dirty: StoredValue<Option<ChannelEdit>>,
@@ -1870,19 +1828,16 @@ impl Session {
             analysis_histogram_column: RwSignal::new(None),
             analysis_color_column: RwSignal::new(None),
             analysis_pending_selection: StoredValue::new(Vec::new()),
-            catalog_sources: RwSignal::new(Vec::new()),
-            dataset_entries: RwSignal::new(Vec::new()),
-            catalog_expanded_paths: RwSignal::new(saved_catalog_expanded_paths()),
-            metadata_keys: RwSignal::new(Vec::new()),
+            catalog: RwSignal::new(CatalogStore::with_expanded_paths(
+                saved_catalog_expanded_paths(),
+            )),
             dataset: RwSignal::new(None),
             open_datasets: RwSignal::new(saved_open_datasets()),
-            tab_cache: StoredValue::new(HashMap::new()),
-            pending_tab_snapshot: StoredValue::new(None),
+            tab_workspaces: StoredValue::new(TabWorkspaceStore::default()),
             workspace_page: RwSignal::new(WorkspacePage::Datasets),
             auth_session: RwSignal::new(None),
             auth_checked: RwSignal::new(false),
-            jobs: RwSignal::new(Vec::new()),
-            pending_job_submission: RwSignal::new(None),
+            job_store: JobStore::new(),
             movies: RwSignal::new(Vec::new()),
             bookmarks: RwSignal::new(Vec::new()),
             shared_views: RwSignal::new(Vec::new()),
@@ -1894,24 +1849,6 @@ impl Session {
             movie_playing: RwSignal::new(false),
             movie_frame_scene: RwSignal::new(None),
             movie_preview_generation: StoredValue::new(0),
-            job_definitions: RwSignal::new(Vec::new()),
-            job_output_roots: RwSignal::new(Vec::new()),
-            new_job_kind: RwSignal::new(String::new()),
-            selected_job: RwSignal::new(None),
-            selected_job_progress: RwSignal::new(None),
-            selected_job_poll_generation: StoredValue::new(0),
-            selected_job_poll_target: StoredValue::new(None),
-            selected_job_events: RwSignal::new(Vec::new()),
-            selected_job_stdout: RwSignal::new(String::new()),
-            selected_job_stderr: RwSignal::new(String::new()),
-            job_label_preview: RwSignal::new(None),
-            pyramid_job: RwSignal::new(None),
-            job_outputs_seen: StoredValue::new(HashSet::new()),
-            jobs_refresh_inflight: StoredValue::new(false),
-            job_summaries_refresh_inflight: StoredValue::new(false),
-            job_summaries_refresh_queued: StoredValue::new(false),
-            jobs_socket: StoredValue::new_local(None),
-            jobs_socket_generation: StoredValue::new(0),
             layers: RwSignal::new(Vec::new()),
             placement_undo: StoredValue::new(HashMap::new()),
             placement_preferences: StoredValue::new(HashMap::new()),
@@ -2043,7 +1980,6 @@ impl Session {
             tracking_label_styles: StoredValue::new(None),
             trails: RwSignal::new(PerPlane::from_fn(|_| PaneTrails::default())),
             series: RwSignal::new(SeriesState::default()),
-            plates: RwSignal::new(Vec::new()),
             selected_plate: RwSignal::new(None),
             selected_plate_well: RwSignal::new(None),
             plate_loading: RwSignal::new(false),
@@ -2082,8 +2018,7 @@ impl Session {
             socket: StoredValue::new_local(None),
             socket_generation: StoredValue::new(0),
             next_request: StoredValue::new(1),
-            volume_inflight: StoredValue::new(None),
-            volume_server_refining: StoredValue::new(false),
+            volume_lifecycle: StoredValue::new(ResourceLifecycle::default()),
             volume_request_start: StoredValue::new(None),
             volume_input_started_ms: StoredValue::new(None),
             volume_last_presented_ms: StoredValue::new(None),
@@ -2092,7 +2027,6 @@ impl Session {
             volume_interactive_scale: StoredValue::new(INTERACTION_SCALE_RANGE.0),
             volume_interaction_telemetry: StoredValue::new(None),
             volume_interaction_profiles: StoredValue::new(HashMap::new()),
-            volume_request_key: StoredValue::new(None),
             volume_wire_scene: StoredValue::new(None),
             next_volume_scene_revision: StoredValue::new(1),
             volume_presented_key: RwSignal::new(None),
@@ -2103,7 +2037,7 @@ impl Session {
             volume_preview_generation: StoredValue::new(0),
             volume_interactive_raf_pending: StoredValue::new(false),
             ortho_dirty: StoredValue::new(false),
-            browser_busy: StoredValue::new(false),
+            browser_request: StoredValue::new(None),
             browser_dirty: StoredValue::new(false),
             channel_inflight: StoredValue::new(false),
             channel_dirty: StoredValue::new(None),
@@ -2135,9 +2069,35 @@ impl Session {
         self.error.set(Some(message));
     }
 
+    fn volume_lifecycle_pending(self) -> bool {
+        self.volume_lifecycle
+            .try_get_value()
+            .is_some_and(|lifecycle| {
+                matches!(
+                    lifecycle.phase(),
+                    ResourcePhase::Requested { .. } | ResourcePhase::Refining { .. }
+                )
+            })
+    }
+
+    fn volume_lifecycle_refining(self) -> bool {
+        self.volume_lifecycle
+            .try_get_value()
+            .is_some_and(|lifecycle| matches!(lifecycle.phase(), ResourcePhase::Refining { .. }))
+    }
+
+    fn active_volume_request_id(self) -> Option<u64> {
+        let start = self.volume_request_start.get_value()?;
+        self.volume_lifecycle
+            .try_get_value()
+            .is_some_and(|lifecycle| {
+                lifecycle.accepts(start.lifecycle_token, &start.presentation_key)
+            })
+            .then_some(start.request_id)
+    }
+
     fn update_busy(self) {
-        let busy = self.volume_inflight.get_value().is_some()
-            || self.browser_busy.get_value()
+        let busy = self.volume_lifecycle_pending()
             || self.channel_inflight.get_value()
             || self.settings_inflight.get_value()
             || self.annotation_loading.get_untracked()
@@ -2305,9 +2265,7 @@ impl Session {
                     self.selected_collection.set(None);
                     self.analysis_embedding.set(None);
                     self.analysis_selected_object.set(None);
-                    self.catalog_sources.set(Vec::new());
-                    self.dataset_entries.set(Vec::new());
-                    self.metadata_keys.set(Vec::new());
+                    self.catalog.update(CatalogStore::clear);
                     self.workspace_page.set(WorkspacePage::Datasets);
                 }
                 Err(message) => self.fail(message),
@@ -2316,66 +2274,13 @@ impl Session {
     }
 
     fn apply_dataset_list(self, list: DatasetList) {
-        let plates = list.plates.clone();
-        let mut sources = list.sources;
-        if sources.is_empty() {
-            sources.push(CatalogSource {
-                id: "datasets".to_owned(),
-                display_name: "Datasets".to_owned(),
-                kind: CatalogSourceKind::Local,
-                capabilities: CatalogSourceCapabilities {
-                    refresh: true,
-                    write_metadata: true,
-                    organize: false,
-                },
-                error: None,
-            });
-        }
-        let entries = if list.entries.is_empty() {
-            list.datasets
-                .iter()
-                .map(|name| DatasetListEntry {
-                    name: name.clone(),
-                    source_id: sources[0].id.clone(),
-                    path: vec![name.clone()],
-                    absolute_path: None,
-                    overlay_of: None,
-                    overlays: Vec::new(),
-                    metadata: None,
-                })
-                .collect()
-        } else {
-            list.entries
-        };
-        let mut available_folders = HashMap::<String, HashSet<String>>::new();
-        for entry in &entries {
-            let folders = &entry.path[..entry.path.len().saturating_sub(1)];
-            let source_folders = available_folders
-                .entry(entry.source_id.clone())
-                .or_default();
-            for depth in 0..folders.len() {
-                source_folders.insert(folders[..=depth].join("/"));
-            }
-        }
-        self.catalog_expanded_paths.update(|expanded| {
-            expanded.retain(|source, paths| {
-                let Some(available) = available_folders.get(source) else {
-                    return false;
-                };
-                paths.retain(|path| available.contains(path));
-                true
-            });
-        });
-        save_catalog_expanded_paths(&self.catalog_expanded_paths.get_untracked());
         let available = list.datasets.iter().cloned().collect::<HashSet<_>>();
         self.open_datasets
             .update(|open| open.retain(|name| available.contains(name)));
         save_open_datasets(&self.open_datasets.get_untracked());
-        self.datasets.set(list.datasets);
-        self.catalog_sources.set(sources);
-        self.plates.set(plates);
-        self.dataset_entries.set(entries);
-        self.metadata_keys.set(list.metadata_keys);
+        self.datasets.set(list.datasets.clone());
+        self.catalog.update(|catalog| catalog.apply_list(list));
+        save_catalog_expanded_paths(&self.catalog.get_untracked().expanded_paths);
     }
 
     pub fn rescan_datasets(self, full: bool) {
@@ -2468,8 +2373,8 @@ impl Session {
             volume_frame: self.volume_cached_frame.get_value(),
             chunk_cache,
         };
-        self.tab_cache
-            .update_value(|tabs| _ = tabs.insert(dataset, cached));
+        self.tab_workspaces
+            .update_value(|tabs| tabs.cache(dataset, cached));
     }
 
     /// Restore pixels and metadata synchronously, then return the semantic state which is also
@@ -2477,8 +2382,8 @@ impl Session {
     /// moves nor clones decoded words.
     fn restore_cached_tab(self, dataset: &str) -> Option<ViewerSnapshot> {
         let mut cached = None;
-        self.tab_cache
-            .update_value(|tabs| cached = tabs.remove(dataset));
+        self.tab_workspaces
+            .update_value(|tabs| cached = tabs.take_cached(dataset));
         let cached = cached?;
         let viewer = cached.viewer.clone();
         self.renderer.set(cached.renderer);
@@ -2557,10 +2462,9 @@ impl Session {
         let had_cached = cached.is_some();
         self.pending_default_view
             .set_value(!had_cached && self.pending_shared_view.get_value().is_none());
-        if let Some(snapshot) = cached.as_ref() {
-            self.pending_tab_snapshot
-                .set_value(Some((name.clone(), snapshot.clone(), 2)));
-        }
+        self.tab_workspaces.update_value(|tabs| {
+            tabs.begin_open(name.clone(), cached.clone());
+        });
         self.refresh_layers();
         self.refresh_movies();
         self.refresh_bookmarks();
@@ -2612,7 +2516,8 @@ impl Session {
         if preserve_tab {
             self.cache_active_tab();
         }
-        self.pending_tab_snapshot.set_value(None);
+        self.tab_workspaces
+            .update_value(TabWorkspaceStore::cancel_restore);
         self.pending_default_view.set_value(false);
         let mask_session = self.sam_mask_session.get_untracked();
         let mask_dataset = self.dataset.get_untracked();
@@ -2640,7 +2545,7 @@ impl Session {
         // this cleanup for the new session.
         self.volume_wire_scene.set_value(None);
         self.dataset.set(None);
-        self.job_label_preview.set(None);
+        self.job_store.label_preview.set(None);
         self.movies.set(Vec::new());
         self.bookmarks.set(Vec::new());
         self.shared_views.set(Vec::new());
@@ -2742,8 +2647,8 @@ impl Session {
         self.camera.set(Camera::default());
         self.volume_focus.set([0.0; 3]);
         self.volume_center_locked.set(true);
-        self.volume_inflight.set_value(None);
-        self.volume_server_refining.set_value(false);
+        self.volume_lifecycle.update_value(ResourceLifecycle::reset);
+        self.browser_request.set_value(None);
         self.volume_request_start.set_value(None);
         self.volume_last_presented_request.set_value(0);
         self.volume_input_started_ms.set_value(None);
@@ -2769,9 +2674,8 @@ impl Session {
         self.open_datasets
             .update(|datasets| datasets.retain(|dataset| dataset != &name));
         save_open_datasets(&self.open_datasets.get_untracked());
-        self.tab_cache.update_value(|tabs| {
-            tabs.remove(&name);
-        });
+        self.tab_workspaces
+            .update_value(|tabs| tabs.remove_cached(&name));
         if active {
             if let Some(next) = self.open_datasets.get_untracked().last().cloned() {
                 self.open(next);
@@ -2783,12 +2687,13 @@ impl Session {
     }
 
     fn show_jobs(self) {
-        self.new_job_kind.set(String::new());
+        self.job_store.new_kind.set(String::new());
         self.workspace_page.set(WorkspacePage::Jobs);
         update_workspace_url(WorkspacePage::Jobs, None, None);
         self.refresh_jobs();
         if let Some(id) = self
-            .selected_job
+            .job_store
+            .selected
             .get_untracked()
             .map(|detail| detail.summary.id)
         {
@@ -2797,8 +2702,8 @@ impl Session {
     }
 
     fn show_upload(self) {
-        self.new_job_kind.set("convert".into());
-        self.selected_job.set(None);
+        self.job_store.new_kind.set("convert".into());
+        self.job_store.selected.set(None);
         self.stop_selected_job_poll();
         self.workspace_page.set(WorkspacePage::Jobs);
         update_workspace_url(WorkspacePage::Jobs, None, None);
@@ -3264,7 +3169,7 @@ impl Session {
         let origin = self.origin.get_untracked();
         spawn_local(async move {
             match get_json::<Vec<PlateListEntry>>(&plates_url(&origin)).await {
-                Ok(plates) => self.plates.set(plates),
+                Ok(plates) => self.catalog.update(|catalog| catalog.plates = plates),
                 Err(message) => self.plate_error.set(Some(message)),
             }
         });
@@ -3357,10 +3262,9 @@ impl Session {
     }
 
     fn refresh_jobs(self) {
-        if self.jobs_refresh_inflight.get_value() {
+        if !self.job_store.begin_refresh() {
             return;
         }
-        self.jobs_refresh_inflight.set_value(true);
         let origin = self.origin.get_untracked();
         spawn_local(async move {
             let definitions =
@@ -3375,14 +3279,16 @@ impl Session {
             match (jobs, definitions, output_roots, datasets, models) {
                 (Ok(jobs), Ok(definitions), Ok(output_roots), Ok(datasets), Ok(models)) => {
                     let active_preview = self
-                        .job_label_preview
+                        .job_store
+                        .label_preview
                         .get_untracked()
                         .map(|preview| preview.job_id);
                     let active_preview_state = active_preview
                         .as_ref()
                         .and_then(|id| jobs.iter().find(|job| &job.id == id).map(|job| job.state));
                     if self
-                        .pending_job_submission
+                        .job_store
+                        .pending_submission
                         .get_untracked()
                         .is_some_and(|pending| {
                             !pending.expected_job_ids.is_empty()
@@ -3392,13 +3298,13 @@ impl Session {
                                     .all(|id| jobs.iter().any(|job| &job.id == id))
                         })
                     {
-                        self.pending_job_submission.set(None);
+                        self.job_store.pending_submission.set(None);
                     }
                     self.track_pyramid_job(&jobs);
                     self.refresh_completed_in_place_job_outputs(&jobs);
-                    self.jobs.set(jobs);
-                    self.job_definitions.set(definitions);
-                    self.job_output_roots.set(output_roots);
+                    self.job_store.jobs.set(jobs);
+                    self.job_store.definitions.set(definitions);
+                    self.job_store.output_roots.set(output_roots);
                     self.segmentation_models.set(models);
                     self.apply_dataset_list(datasets);
                     if let Some(id) = active_preview {
@@ -3417,13 +3323,13 @@ impl Session {
                                 )
                                 .await
                                 {
-                                    self.job_label_preview.set(Some(preview));
+                                    self.job_store.label_preview.set(Some(preview));
                                 }
                             }
                             self.tile_generation
                                 .update(|value| *value = value.wrapping_add(1));
                         } else {
-                            self.job_label_preview.set(None);
+                            self.job_store.label_preview.set(None);
                         }
                     }
                     // A selected job has its own lightweight progress/detail poll. Re-selecting it
@@ -3435,24 +3341,23 @@ impl Session {
                 | (_, _, _, Err(message), _)
                 | (_, _, _, _, Err(message)) => self.fail(message),
             }
-            self.jobs_refresh_inflight.set_value(false);
+            self.job_store.finish_refresh();
         });
     }
 
     /// Refresh only volatile job summaries. Job websocket notifications can arrive faster than a
     /// catalog/model refresh; coalesce them instead of dropping the last state transition.
     fn refresh_job_summaries(self) {
-        if self.job_summaries_refresh_inflight.get_value() {
-            self.job_summaries_refresh_queued.set_value(true);
+        if !self.job_store.begin_summary_refresh() {
             return;
         }
-        self.job_summaries_refresh_inflight.set_value(true);
         let origin = self.origin.get_untracked();
         spawn_local(async move {
             match get_json::<Vec<JobSummary>>(&jobs_url(&origin)).await {
                 Ok(jobs) => {
                     if self
-                        .pending_job_submission
+                        .job_store
+                        .pending_submission
                         .get_untracked()
                         .is_some_and(|pending| {
                             !pending.expected_job_ids.is_empty()
@@ -3462,17 +3367,15 @@ impl Session {
                                     .all(|id| jobs.iter().any(|job| &job.id == id))
                         })
                     {
-                        self.pending_job_submission.set(None);
+                        self.job_store.pending_submission.set(None);
                     }
                     self.track_pyramid_job(&jobs);
                     self.refresh_completed_in_place_job_outputs(&jobs);
-                    self.jobs.set(jobs);
+                    self.job_store.jobs.set(jobs);
                 }
                 Err(message) => self.fail(message),
             }
-            self.job_summaries_refresh_inflight.set_value(false);
-            if self.job_summaries_refresh_queued.get_value() {
-                self.job_summaries_refresh_queued.set_value(false);
+            if self.job_store.finish_summary_refresh() {
                 self.refresh_job_summaries();
             }
         });
@@ -3489,11 +3392,11 @@ impl Session {
             if job.state != JobLifecycleState::Succeeded
                 || job.input_dataset != active
                 || !matches!(job.output, JobOutputTarget::InInputDataset { .. })
-                || self.job_outputs_seen.get_value().contains(&job.id)
+                || self.job_store.outputs_seen.get_value().contains(&job.id)
             {
                 continue;
             }
-            self.job_outputs_seen.update_value(|seen| {
+            self.job_store.outputs_seen.update_value(|seen| {
                 seen.insert(job.id.clone());
             });
             refresh = true;
@@ -3548,9 +3451,9 @@ impl Session {
     }
 
     fn open_jobs_socket(self) {
-        let generation = self.jobs_socket_generation.get_value().wrapping_add(1);
-        self.jobs_socket_generation.set_value(generation);
-        if let Some(socket) = self.jobs_socket.get_value() {
+        let generation = self.job_store.socket_generation.get_value().wrapping_add(1);
+        self.job_store.socket_generation.set_value(generation);
+        if let Some(socket) = self.job_store.socket.get_value() {
             let _ = socket.borrow().ws.close();
         }
         let url = jobs_socket_url(&self.origin.get_untracked());
@@ -3585,13 +3488,13 @@ impl Session {
         ws.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
         closures.push(on_message);
         let on_close = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
-            if self.jobs_socket_generation.get_value() != generation {
+            if self.job_store.socket_generation.get_value() != generation {
                 return;
             }
-            self.jobs_socket.set_value(None);
+            self.job_store.socket.set_value(None);
             spawn_local(async move {
                 gloo_timers::future::TimeoutFuture::new(1_500).await;
-                if self.jobs_socket_generation.get_value() == generation
+                if self.job_store.socket_generation.get_value() == generation
                     && self
                         .auth_session
                         .get_untracked()
@@ -3604,24 +3507,23 @@ impl Session {
         ws.set_onclose(Some(on_close.as_ref().unchecked_ref()));
         closures.push(on_close);
         socket.borrow_mut()._closures = closures;
-        self.jobs_socket.set_value(Some(socket));
+        self.job_store.socket.set_value(Some(socket));
     }
 
     fn stop_selected_job_poll(self) {
-        self.selected_job_poll_target.set_value(None);
-        self.selected_job_poll_generation
-            .update_value(|generation| *generation = generation.wrapping_add(1));
+        self.job_store.stop_selected_poll();
     }
 
     /// Close the editor synchronously and put an acknowledgement in the job list before the
     /// network request starts. Returning false makes repeated clicks harmless even if a browser
     /// delivers two click events before it redraws the disabled button.
     fn begin_job_submission(self, definition_id: &str, count: usize) -> bool {
-        if self.pending_job_submission.get_untracked().is_some() {
+        if self.job_store.pending_submission.get_untracked().is_some() {
             return false;
         }
         let display_name = self
-            .job_definitions
+            .job_store
+            .definitions
             .get_untracked()
             .into_iter()
             .find(|definition| definition.id == definition_id)
@@ -3630,38 +3532,40 @@ impl Session {
         let form_kind = job_kind_for_definition(definition_id)
             .unwrap_or_default()
             .to_owned();
-        self.pending_job_submission.set(Some(PendingJobSubmission {
-            display_name,
-            message: format!(
-                "Submitting {count} job{}…",
-                if count == 1 { "" } else { "s" }
-            ),
-            count,
-            expected_job_ids: Vec::new(),
-            form_kind,
-        }));
-        self.new_job_kind.set(String::new());
-        self.selected_job.set(None);
+        self.job_store
+            .pending_submission
+            .set(Some(PendingJobSubmission {
+                display_name,
+                message: format!(
+                    "Submitting {count} job{}…",
+                    if count == 1 { "" } else { "s" }
+                ),
+                count,
+                expected_job_ids: Vec::new(),
+                form_kind,
+            }));
+        self.job_store.new_kind.set(String::new());
+        self.job_store.selected.set(None);
         self.stop_selected_job_poll();
         self.error.set(None);
         true
     }
 
     fn job_submission_failed(self, message: String) {
-        if let Some(pending) = self.pending_job_submission.get_untracked() {
-            self.new_job_kind.set(pending.form_kind);
+        if let Some(pending) = self.job_store.pending_submission.get_untracked() {
+            self.job_store.new_kind.set(pending.form_kind);
         }
-        self.pending_job_submission.set(None);
+        self.job_store.pending_submission.set(None);
         self.fail(message);
     }
 
     fn job_submission_accepted(self, summary: JobSummary) {
-        self.jobs.update(|jobs| {
+        self.job_store.jobs.update(|jobs| {
             if !jobs.iter().any(|job| job.id == summary.id) {
                 jobs.insert(0, summary);
             }
         });
-        self.pending_job_submission.set(None);
+        self.job_store.pending_submission.set(None);
         self.refresh_job_summaries();
     }
 
@@ -3676,7 +3580,8 @@ impl Session {
         draft: Option<JobLaunchDraft>,
     ) {
         let Some(definition) = self
-            .job_definitions
+            .job_store
+            .definitions
             .get_untracked()
             .into_iter()
             .find(|definition| definition.id == definition_id)
@@ -3695,7 +3600,15 @@ impl Session {
             definition_version: JobDefinitionVersion(definition.version),
             launch_draft_id: draft_matches.then(|| draft.as_ref().unwrap().id.clone()),
             launch_draft_revision: draft_matches.then(|| draft.as_ref().unwrap().revision),
-            inputs: job_dataset_inputs(definition_id, &ids),
+            inputs: if draft_matches {
+                draft
+                    .as_ref()
+                    .expect("matching draft exists")
+                    .inputs
+                    .clone()
+            } else {
+                job_dataset_inputs(definition_id, &ids)
+            },
             payload,
             output: if definition_id == "analysis.bead-layer-distance" {
                 RequestedOutputPlacement::InputDataset {
@@ -3716,7 +3629,7 @@ impl Session {
                 .await
             {
                 Ok(batch) => {
-                    self.pending_job_submission.update(|pending| {
+                    self.job_store.pending_submission.update(|pending| {
                         if let Some(pending) = pending {
                             pending.expected_job_ids =
                                 batch.jobs.iter().map(|job| job.job_id.0.clone()).collect();
@@ -3737,13 +3650,13 @@ impl Session {
     /// Submit `dataset.build-pyramid` for `dataset` and follow it from the viewer.
     pub fn build_pyramid_job(self, dataset: String) {
         let origin = self.origin.get_untracked();
-        let request = JobSubmission {
-            definition_id: BUILD_PYRAMID_DEFINITION.into(),
-            input_dataset: dataset.clone(),
-            payload: serde_json::json!({}),
-            output: JobOutputTarget::default(),
-        };
-        self.pyramid_job.set(Some(PyramidJobView {
+        let request = JobSubmission::typed::<BuildPyramidJob>(
+            dataset.clone(),
+            &newvolim_protocol::BuildPyramidJobPayload::default(),
+            JobOutputTarget::default(),
+        )
+        .expect("the built-in pyramid payload is serializable");
+        self.job_store.pyramid.set(Some(PyramidJobView {
             id: String::new(),
             dataset: dataset.clone(),
             state: JobLifecycleState::Accepted,
@@ -3753,7 +3666,7 @@ impl Session {
         spawn_local(async move {
             match post_json::<JobSummary, _>(&jobs_url(&origin), &request).await {
                 Ok(summary) => {
-                    self.pyramid_job.set(Some(PyramidJobView {
+                    self.job_store.pyramid.set(Some(PyramidJobView {
                         id: summary.id,
                         dataset,
                         state: summary.state,
@@ -3763,7 +3676,7 @@ impl Session {
                     self.refresh_jobs();
                 }
                 Err(message) => {
-                    self.pyramid_job.set(None);
+                    self.job_store.pyramid.set(None);
                     self.fail(message);
                 }
             }
@@ -3773,7 +3686,7 @@ impl Session {
     /// Follow the viewer's pyramid job through a fresh job list: progress while it runs, and on
     /// success reopen the dataset (the server has already dropped its cached session).
     fn track_pyramid_job(self, jobs: &[JobSummary]) {
-        let Some(tracked) = self.pyramid_job.get_untracked() else {
+        let Some(tracked) = self.job_store.pyramid.get_untracked() else {
             return;
         };
         let Some(job) = jobs.iter().find(|job| job.id == tracked.id) else {
@@ -3781,7 +3694,7 @@ impl Session {
         };
         let active = !job.state.terminal();
         if job.state == JobLifecycleState::Succeeded {
-            self.pyramid_job.set(None);
+            self.job_store.pyramid.set(None);
             self.notice
                 .set(Some(format!("Pyramid built: {}", job.progress.message)));
             if self.dataset.get_untracked().as_deref() == Some(tracked.dataset.as_str()) {
@@ -3789,7 +3702,7 @@ impl Session {
             }
             return;
         }
-        self.pyramid_job.set(Some(PyramidJobView {
+        self.job_store.pyramid.set(Some(PyramidJobView {
             state: job.state,
             message: job
                 .error
@@ -3804,7 +3717,7 @@ impl Session {
                 if let Ok(Some(progress)) =
                     get_json::<Option<JobRunProgress>>(&job_progress_url(&origin, &id)).await
                 {
-                    self.pyramid_job.update(|view| {
+                    self.job_store.pyramid.update(|view| {
                         if let Some(view) = view.as_mut().filter(|view| view.id == id) {
                             view.percent = Some(progress.percent);
                         }
@@ -3830,24 +3743,19 @@ impl Session {
         payload: SamWholeImageJobPayload,
         output: JobOutputTarget,
     ) {
-        self.submit_model_job("sam.whole-image", dataset, payload, output);
+        self.submit_typed_job::<SamWholeImageJob>(dataset, payload, output);
     }
 
     fn train_sam_decoder_job(self, dataset: String, payload: TrainSamDecoderJobPayload) {
-        self.submit_model_job(
-            "model.train-sam-decoder",
-            dataset,
-            payload,
-            JobOutputTarget::default(),
-        );
+        self.submit_typed_job::<TrainSamDecoderJob>(dataset, payload, JobOutputTarget::default());
     }
 
     fn cellpose_job(self, dataset: String, payload: CellposeJobPayload, output: JobOutputTarget) {
-        self.submit_model_job("cellpose.segment", dataset, payload, output);
+        self.submit_typed_job::<CellposeJob>(dataset, payload, output);
     }
 
     fn stardist_job(self, dataset: String, payload: StardistJobPayload, output: JobOutputTarget) {
-        self.submit_model_job("stardist.segment", dataset, payload, output);
+        self.submit_typed_job::<StardistJob>(dataset, payload, output);
     }
 
     fn register_merge_job(
@@ -3856,7 +3764,7 @@ impl Session {
         payload: RegisterMergeJobPayload,
         output: JobOutputTarget,
     ) {
-        self.submit_model_job("dataset.register-merge", dataset, payload, output);
+        self.submit_typed_job::<RegisterMergeJob>(dataset, payload, output);
     }
 
     fn build_collection_job(
@@ -3865,25 +3773,28 @@ impl Session {
         payload: BuildCollectionJobPayload,
         output: JobOutputTarget,
     ) {
-        self.submit_model_job("analysis.build-collection", dataset, payload, output);
+        self.submit_typed_job::<BuildCollectionJob>(dataset, payload, output);
     }
 
-    fn submit_model_job(
+    fn submit_typed_job<D: JobDefinition>(
         self,
-        definition: &str,
         dataset: String,
-        payload: impl serde::Serialize,
+        payload: D::Payload,
         output: JobOutputTarget,
     ) {
+        let definition = D::KIND.id();
         if !self.begin_job_submission(definition, 1) {
             return;
         }
         let origin = self.origin.get_untracked();
-        let request = JobSubmission {
-            definition_id: definition.into(),
-            input_dataset: dataset,
-            payload: serde_json::to_value(payload).unwrap_or_default(),
-            output,
+        let request = match JobSubmission::typed::<D>(dataset, &payload, output) {
+            Ok(request) => request,
+            Err(error) => {
+                self.job_submission_failed(format!(
+                    "Could not serialize {definition} payload: {error}"
+                ));
+                return;
+            }
         };
         spawn_local(async move {
             match post_json::<JobSummary, _>(&jobs_url(&origin), &request).await {
@@ -3896,30 +3807,35 @@ impl Session {
     fn select_job(self, id: String) {
         update_workspace_url(WorkspacePage::Jobs, None, Some(&id));
         close_job_diagnostic_sections();
-        self.selected_job_poll_target.set_value(Some(id.clone()));
+        self.job_store
+            .selected_poll_target
+            .set_value(Some(id.clone()));
         let generation = self
-            .selected_job_poll_generation
+            .job_store
+            .selected_poll_generation
             .try_update_value(|generation| {
                 *generation = generation.wrapping_add(1);
                 *generation
             })
             .unwrap_or_default();
-        self.selected_job.set(None);
-        self.selected_job_progress.set(None);
+        self.job_store.selected.set(None);
+        self.job_store.selected_progress.set(None);
         let origin = self.origin.get_untracked();
         let detail_origin = origin.clone();
         let detail_id = id.clone();
         spawn_local(async move {
             match get_json::<JobDetail>(&job_url(&detail_origin, &detail_id)).await {
                 Ok(detail)
-                    if self.selected_job_poll_generation.get_value() == generation
-                        && self.selected_job_poll_target.get_value().as_deref()
+                    if self.job_store.selected_poll_generation.get_value() == generation
+                        && self.job_store.selected_poll_target.get_value().as_deref()
                             == Some(detail_id.as_str()) =>
                 {
-                    self.selected_job.set(Some(detail));
+                    self.job_store.selected.set(Some(detail));
                     request_animation_frame(close_job_diagnostic_sections);
                 }
-                Err(message) if self.selected_job_poll_generation.get_value() == generation => {
+                Err(message)
+                    if self.job_store.selected_poll_generation.get_value() == generation =>
+                {
                     self.fail(message)
                 }
                 _ => {}
@@ -3949,12 +3865,15 @@ impl Session {
                 1024 * 1024,
             ))
             .await;
-            if self.selected_job_poll_generation.get_value() == generation {
-                self.selected_job_events
+            if self.job_store.selected_poll_generation.get_value() == generation {
+                self.job_store
+                    .selected_events
                     .set(events.map(|page| page.events).unwrap_or_default());
-                self.selected_job_stdout
+                self.job_store
+                    .selected_stdout
                     .set(stdout.map(|slice| slice.text).unwrap_or_default());
-                self.selected_job_stderr
+                self.job_store
+                    .selected_stderr
                     .set(stderr.map(|slice| slice.text).unwrap_or_default());
             }
         });
@@ -3963,10 +3882,11 @@ impl Session {
         // for the full list, but block-level progress changes more often than durable summaries.
         spawn_local(async move {
             loop {
-                if self.selected_job_poll_generation.get_value() != generation
-                    || self.selected_job_poll_target.get_value().as_deref() != Some(id.as_str())
+                if self.job_store.selected_poll_generation.get_value() != generation
+                    || self.job_store.selected_poll_target.get_value().as_deref()
+                        != Some(id.as_str())
                     || self.workspace_page.get_untracked() != WorkspacePage::Jobs
-                    || !self.new_job_kind.get_untracked().is_empty()
+                    || !self.job_store.new_kind.get_untracked().is_empty()
                 {
                     break;
                 }
@@ -3974,7 +3894,7 @@ impl Session {
                     Ok(detail) => {
                         let summary = detail.summary.clone();
                         let terminal = summary.state.terminal();
-                        self.jobs.update(|jobs| {
+                        self.job_store.jobs.update(|jobs| {
                             if let Some(job) = jobs.iter_mut().find(|job| job.id == summary.id) {
                                 *job = summary.clone();
                             }
@@ -3984,7 +3904,7 @@ impl Session {
                                 &summary,
                             ));
                         }
-                        self.selected_job.set(Some(detail));
+                        self.job_store.selected.set(Some(detail));
                         terminal
                     }
                     Err(_) => false,
@@ -3993,7 +3913,7 @@ impl Session {
                     // Blockflow's last persisted phase can legitimately be incomplete when the
                     // runner has already assembled and published the final result. The durable
                     // job state is authoritative after termination.
-                    self.selected_job_progress.set(None);
+                    self.job_store.selected_progress.set(None);
                     self.refresh_job_summaries();
                     break;
                 }
@@ -4002,8 +3922,8 @@ impl Session {
                 if let Ok(Some(progress)) =
                     get_json::<Option<JobRunProgress>>(&job_progress_url(&origin, &id)).await
                 {
-                    self.selected_job_progress.set(Some(progress.clone()));
-                    self.jobs.update(|jobs| {
+                    self.job_store.selected_progress.set(Some(progress.clone()));
+                    self.job_store.jobs.update(|jobs| {
                         if let Some(job) = jobs.iter_mut().find(|job| job.id == id) {
                             if job_progress_has_activity(&progress)
                                 && matches!(
@@ -4051,7 +3971,7 @@ impl Session {
                     let level_zero_tiles = preview.shape_xyz[0].div_ceil(512) as u64
                         * preview.shape_xyz[1].div_ceil(512) as u64;
                     self.open(preview.input_dataset.clone());
-                    self.job_label_preview.set(Some(preview));
+                    self.job_store.label_preview.set(Some(preview));
                     self.tile_generation
                         .update(|value| *value = value.wrapping_add(1));
                     self.status.set(if level_zero_tiles > 64 {
@@ -4073,17 +3993,18 @@ impl Session {
             match result {
                 Ok(_) => {
                     if self
-                        .job_label_preview
+                        .job_store
+                        .label_preview
                         .get_untracked()
                         .as_ref()
                         .is_some_and(|preview| preview.job_id == id)
                     {
-                        self.job_label_preview.set(None);
+                        self.job_store.label_preview.set(None);
                         self.tile_generation
                             .update(|value| *value = value.wrapping_add(1));
                     }
-                    self.selected_job.set(None);
-                    self.selected_job_progress.set(None);
+                    self.job_store.selected.set(None);
+                    self.job_store.selected_progress.set(None);
                     self.stop_selected_job_poll();
                     self.refresh_jobs();
                 }
@@ -4097,8 +4018,8 @@ impl Session {
         spawn_local(async move {
             match delete_request(&job_url(&origin, &id)).await {
                 Ok(()) => {
-                    self.selected_job.set(None);
-                    self.selected_job_progress.set(None);
+                    self.job_store.selected.set(None);
+                    self.job_store.selected_progress.set(None);
                     self.stop_selected_job_poll();
                     self.refresh_jobs();
                 }
@@ -4110,6 +4031,7 @@ impl Session {
     fn clear_completed_jobs(self) {
         let origin = self.origin.get_untracked();
         let completed = self
+            .job_store
             .jobs
             .get_untracked()
             .iter()
@@ -4123,28 +4045,31 @@ impl Session {
         // Clearing job directories can involve substantial diagnostic output. Reflect the
         // requested state immediately; the DELETE response is authoritative and carries the IDs
         // that were actually retired, so a second broad jobs/datasets/models refresh is needless.
-        self.jobs
+        self.job_store
+            .jobs
             .update(|jobs| jobs.retain(|job| !completed.contains(&job.id)));
         let selected_was_cleared = self
-            .selected_job
+            .job_store
+            .selected
             .get_untracked()
             .as_ref()
             .is_some_and(|detail| completed.contains(&detail.summary.id));
         if selected_was_cleared {
-            self.selected_job.set(None);
-            self.selected_job_progress.set(None);
+            self.job_store.selected.set(None);
+            self.job_store.selected_progress.set(None);
             self.stop_selected_job_poll();
-            self.selected_job_events.set(Vec::new());
-            self.selected_job_stdout.set(String::new());
-            self.selected_job_stderr.set(String::new());
+            self.job_store.selected_events.set(Vec::new());
+            self.job_store.selected_stdout.set(String::new());
+            self.job_store.selected_stderr.set(String::new());
         }
         let preview_was_cleared = self
-            .job_label_preview
+            .job_store
+            .label_preview
             .get_untracked()
             .as_ref()
             .is_some_and(|preview| completed.contains(&preview.job_id));
         if preview_was_cleared {
-            self.job_label_preview.set(None);
+            self.job_store.label_preview.set(None);
             self.tile_generation
                 .update(|value| *value = value.wrapping_add(1));
         }
@@ -4155,7 +4080,8 @@ impl Session {
             match delete_json::<Vec<String>>(&completed_jobs_url(&origin)).await {
                 Ok(cleared) => {
                     let cleared = cleared.into_iter().collect::<HashSet<_>>();
-                    self.jobs
+                    self.job_store
+                        .jobs
                         .update(|jobs| jobs.retain(|job| !cleared.contains(&job.id)));
                     self.status
                         .set(format!("Cleared {} completed jobs", cleared.len()));
@@ -4916,6 +4842,7 @@ impl Session {
         let Some(dataset) = self.dataset.get() else {
             return;
         };
+        let tab_token = self.tab_restore_token(&dataset);
         let url = dataset_image_url(&self.origin.get(), &dataset);
         spawn_local(async move {
             match get_json::<DatasetImageDescriptor>(&url).await {
@@ -5018,13 +4945,11 @@ impl Session {
                         }
                     }
                     self.try_apply_pending_shared_view();
-                    self.finish_pending_tab_refresh(&dataset);
-                    self.try_apply_pending_tab_snapshot();
+                    self.finish_tab_metadata(&dataset, tab_token, MetadataPart::Image);
                 }
                 Err(message) => {
                     if self.dataset.get_untracked().as_ref() == Some(&dataset) {
-                        self.finish_pending_tab_refresh(&dataset);
-                        self.try_apply_pending_tab_snapshot();
+                        self.fail_tab_metadata(&dataset, tab_token, MetadataPart::Image);
                         self.fail(message);
                     }
                 }
@@ -5944,34 +5869,45 @@ impl Session {
         self.pending_shared_view.set_value(None);
         self.pending_default_view.set_value(false);
         // Explicit shared navigation takes priority over cached tab history.
-        self.pending_tab_snapshot.set_value(None);
+        self.tab_workspaces
+            .update_value(TabWorkspaceStore::cancel_restore);
         self.apply_viewer_snapshot(shared.snapshot);
     }
 
-    fn finish_pending_tab_refresh(self, dataset: &str) {
-        self.pending_tab_snapshot.update_value(|pending| {
-            if let Some((wanted, _, remaining)) = pending.as_mut() {
-                if wanted == dataset {
-                    *remaining = remaining.saturating_sub(1);
-                }
-            }
-        });
+    fn tab_restore_token(self, dataset: &str) -> Option<WorkspaceToken> {
+        self.tab_workspaces
+            .try_update_value(|tabs| tabs.token_for(dataset))
+            .flatten()
     }
 
-    fn try_apply_pending_tab_snapshot(self) {
-        if self.feature_loading.get_untracked() || self.layers.get_untracked().is_empty() {
-            return;
-        }
-        let Some((dataset, snapshot, remaining)) = self.pending_tab_snapshot.get_value() else {
+    fn finish_tab_metadata(self, dataset: &str, token: Option<WorkspaceToken>, part: MetadataPart) {
+        let Some(token) = token else {
             return;
         };
-        if remaining != 0 || self.dataset.get_untracked().as_deref() != Some(dataset.as_str()) {
+        let mut ready = None;
+        self.tab_workspaces.update_value(|tabs| {
+            if tabs.metadata_ready(token, dataset, part) {
+                ready = tabs.take_metadata_ready();
+            }
+        });
+        let Some((token, wanted, snapshot)) = ready else {
+            return;
+        };
+        if self.dataset.get_untracked().as_deref() != Some(wanted.as_str()) {
             return;
         }
-        self.pending_tab_snapshot.set_value(None);
         self.apply_viewer_snapshot(snapshot);
+        self.tab_workspaces
+            .update_value(|tabs| _ = tabs.restored(token, &wanted));
         self.status
-            .set(format!("Restored cached view for {dataset}"));
+            .set(format!("Restored cached view for {wanted}"));
+    }
+
+    fn fail_tab_metadata(self, dataset: &str, token: Option<WorkspaceToken>, part: MetadataPart) {
+        if let Some(token) = token {
+            self.tab_workspaces
+                .update_value(|tabs| _ = tabs.metadata_failed(token, dataset, part));
+        }
     }
 
     fn refresh_bookmarks(self) {
@@ -6543,24 +6479,24 @@ impl Session {
                 .collect::<String>(),
             extension
         );
-        let request = JobSubmission {
-            definition_id: "movie.render".into(),
-            input_dataset: project.dataset_id.clone(),
-            payload: serde_json::to_value(MovieRenderJobPayload {
-                project_id: project.id,
-                project_revision: project.revision,
-                filename,
-                settings: project.default_render,
-                project: None,
-            })
-            .unwrap(),
-            output: JobOutputTarget::default(),
+        let payload = MovieRenderJobPayload {
+            project_id: project.id,
+            project_revision: project.revision,
+            filename,
+            settings: project.default_render,
+            project: None,
         };
+        let request = JobSubmission::typed::<RenderMovieJob>(
+            project.dataset_id.clone(),
+            &payload,
+            JobOutputTarget::default(),
+        )
+        .expect("the built-in movie payload is serializable");
         let origin = self.origin.get_untracked();
         spawn_local(async move {
             match post_json::<JobSummary, _>(&jobs_url(&origin), &request).await {
                 Ok(job) => {
-                    self.selected_job.set(None);
+                    self.job_store.selected.set(None);
                     self.show_jobs();
                     self.select_job(job.id);
                 }
@@ -7270,6 +7206,7 @@ impl Session {
         let Some(dataset) = self.dataset.get_untracked() else {
             return;
         };
+        let tab_token = self.tab_restore_token(&dataset);
         let url = features_url(&self.origin.get_untracked(), &dataset);
         self.feature_loading.set(true);
         self.update_busy();
@@ -7449,8 +7386,7 @@ impl Session {
                             self.feature_loading.set(false);
                             self.update_busy();
                             self.try_apply_pending_shared_view();
-                            self.finish_pending_tab_refresh(&dataset);
-                            self.try_apply_pending_tab_snapshot();
+                            self.finish_tab_metadata(&dataset, tab_token, MetadataPart::Features);
                         }
                     });
                 }
@@ -7458,8 +7394,7 @@ impl Session {
                     if self.dataset.get_untracked().as_ref() == Some(&dataset) {
                         self.feature_loading.set(false);
                         self.update_busy();
-                        self.finish_pending_tab_refresh(&dataset);
-                        self.try_apply_pending_tab_snapshot();
+                        self.fail_tab_metadata(&dataset, tab_token, MetadataPart::Features);
                         self.fail(format!("feature layers: {message}"));
                     }
                 }
@@ -10175,8 +10110,8 @@ impl Session {
             }
             self.socket.set_value(None);
             self.volume_wire_scene.set_value(None);
-            self.volume_inflight.set_value(None);
-            self.volume_server_refining.set_value(false);
+            self.volume_lifecycle.update_value(ResourceLifecycle::reset);
+            self.browser_request.set_value(None);
             self.volume_request_start.set_value(None);
             self.volume_last_presented_request.set_value(0);
             self.update_busy();
@@ -10320,9 +10255,10 @@ impl Session {
         let in_flight_interactive = self
             .volume_request_start
             .get_value()
+            .filter(|request| self.active_volume_request_id() == Some(request.request_id))
             .is_some_and(|request| request.interactive);
-        if self.volume_inflight.get_value().is_some()
-            && !self.volume_server_refining.get_value()
+        if self.active_volume_request_id().is_some()
+            && !self.volume_lifecycle_refining()
             && !interactive
             && !in_flight_interactive
         {
@@ -10391,18 +10327,21 @@ impl Session {
         if !interactive {
             self.volume_input_started_ms.set_value(None);
         }
-        self.volume_inflight.set_value(Some(request_id));
+        let lifecycle_token = self
+            .volume_lifecycle
+            .try_update_value(|lifecycle| lifecycle.request(presentation_key.clone(), "server"))
+            .expect("volume lifecycle exists while the viewer is mounted");
         self.volume_request_start
             .set_value(Some(VolumeRequestStart {
                 request_id,
+                lifecycle_token,
+                presentation_key: presentation_key.clone(),
                 input_started_ms,
                 started_ms,
                 interactive,
                 scale: if interactive { interactive_scale } else { 1.0 },
                 profile_key,
             }));
-        self.volume_server_refining.set_value(false);
-        self.volume_request_key.set_value(Some(presentation_key));
         self.volume_dirty.set_value(false);
         self.update_busy();
         let mut movie_scene = self.frame_volume_scene();
@@ -10433,7 +10372,11 @@ impl Session {
                 match message.encode() {
                     Ok(bytes) => self.socket_send_binary(bytes),
                     Err(error) => {
-                        self.volume_inflight.set_value(None);
+                        self.volume_lifecycle.update_value(|lifecycle| {
+                            lifecycle.fail(lifecycle_token, &presentation_key, error.clone());
+                        });
+                        self.volume_request_start.set_value(None);
+                        self.update_busy();
                         return self.fail(error);
                     }
                 }
@@ -10464,7 +10407,11 @@ impl Session {
         match request.encode() {
             Ok(bytes) => self.socket_send_binary(bytes),
             Err(error) => {
-                self.volume_inflight.set_value(None);
+                self.volume_lifecycle.update_value(|lifecycle| {
+                    lifecycle.fail(lifecycle_token, &presentation_key, error.clone());
+                });
+                self.volume_request_start.set_value(None);
+                self.update_busy();
                 self.fail(error);
             }
         }
@@ -10619,7 +10566,15 @@ impl Session {
     }
 
     fn render_in_browser(self, dataset: String) {
-        if self.browser_busy.get_value() {
+        if self
+            .browser_request
+            .get_value()
+            .is_some_and(|(token, key)| {
+                self.volume_lifecycle
+                    .try_get_value()
+                    .is_some_and(|lifecycle| lifecycle.accepts(token, &key))
+            })
+        {
             self.browser_dirty.set_value(true);
             return;
         }
@@ -10645,7 +10600,13 @@ impl Session {
             .get_untracked()
             .map(|shape| normalized_focus_xyz(self.effective_volume_focus(), shape));
         let origin = self.origin.get_untracked();
-        self.browser_busy.set_value(true);
+        let presentation_key = self.frame_presentation_key();
+        let lifecycle_token = self
+            .volume_lifecycle
+            .try_update_value(|lifecycle| lifecycle.request(presentation_key.clone(), "webgpu"))
+            .expect("volume lifecycle exists while the viewer is mounted");
+        self.browser_request
+            .set_value(Some((lifecycle_token, presentation_key.clone())));
         self.browser_dirty.set_value(false);
         self.update_busy();
         spawn_local(async move {
@@ -10660,12 +10621,24 @@ impl Session {
                     camera,
                     focus_xyz,
                     image_volume_visible,
+                    lifecycle_token,
+                    presentation_key.clone(),
                 )
                 .await;
-            self.browser_busy.set_value(false);
-            self.update_busy();
+            let current = self
+                .volume_lifecycle
+                .try_get_value()
+                .is_some_and(|lifecycle| lifecycle.accepts(lifecycle_token, &presentation_key));
+            if !current {
+                return;
+            }
+            self.browser_request.set_value(None);
             match outcome {
                 Ok(summary) => {
+                    self.volume_lifecycle.update_value(|lifecycle| {
+                        lifecycle.presenting(lifecycle_token, &presentation_key);
+                    });
+                    self.update_busy();
                     self.error.set(None);
                     self.status.set(summary);
                     if self.browser_dirty.get_value() {
@@ -10673,11 +10646,19 @@ impl Session {
                     }
                 }
                 Err(message) if is_unrenderable_message(&message) => {
+                    self.volume_lifecycle.update_value(|lifecycle| {
+                        lifecycle.fail(lifecycle_token, &presentation_key, message.clone());
+                    });
+                    self.update_busy();
                     // The server's frames would fail the same way: show why, do not fall back.
                     self.volume_unrenderable
                         .set(Some(unrenderable_text(&message)));
                 }
                 Err(message) => {
+                    self.volume_lifecycle.update_value(|lifecycle| {
+                        lifecycle.fail(lifecycle_token, &presentation_key, message.clone());
+                    });
+                    self.update_busy();
                     // No WebGPU, or a failed pass: say so and go back to server frames rather
                     // than leave the 3D pane empty.
                     web_sys::console::error_1(&JsValue::from_str(&message));
@@ -10705,9 +10686,10 @@ impl Session {
         camera: Camera,
         focus_xyz: Option<[f32; 3]>,
         image_volume_visible: bool,
+        lifecycle_token: RequestToken,
+        expected_key: String,
     ) -> Result<String, String> {
         use newvolim_residency::{ChunkCache, ClientResidency, ScenePlan, StepOutcome};
-        let expected_key = self.frame_presentation_key();
         let image_recipe =
             TileDisplayRecipe::from_layers(&self.layers.get_untracked(), &HashMap::new());
         install_shader()?;
@@ -10757,6 +10739,7 @@ impl Session {
                     rgba,
                     depths,
                     None,
+                    lifecycle_token,
                     expected_key.clone(),
                 )
                 .await?;
@@ -10831,6 +10814,7 @@ impl Session {
                             rgba,
                             depths,
                             Some(overlay_primitives),
+                            lifecycle_token,
                             expected_key.clone(),
                         )
                         .await?;
@@ -10918,6 +10902,7 @@ impl Session {
         mut rgba: Vec<u8>,
         depths: Vec<f32>,
         annotation_primitives: Option<Vec<palace_core::gpu::ProjectedAnnotationPrimitive>>,
+        lifecycle_token: RequestToken,
         expected_key: String,
     ) -> Result<String, String> {
         let image_recipe =
@@ -11035,7 +11020,12 @@ impl Session {
                     .rgba;
             }
         }
-        if self.frame_presentation_key() != expected_key {
+        if self.frame_presentation_key() != expected_key
+            || !self
+                .volume_lifecycle
+                .try_get_value()
+                .is_some_and(|lifecycle| lifecycle.accepts(lifecycle_token, &expected_key))
+        {
             return Ok("Discarded a superseded image/camera recipe".into());
         }
         scene_webgpu_present(
@@ -11118,6 +11108,14 @@ impl Session {
                 let decoded_ms = js_sys::Date::now();
                 if self.volume_decode_generation.get_value() != generation
                     || self.frame_presentation_key() != frame.presentation_key
+                    || request_start.as_ref().is_some_and(|start| {
+                        !self
+                            .volume_lifecycle
+                            .try_get_value()
+                            .is_some_and(|lifecycle| {
+                                lifecycle.accepts(start.lifecycle_token, &start.presentation_key)
+                            })
+                    })
                 {
                     bitmap.close();
                     return Ok::<VolumeFramePresentation, String>(
@@ -11206,7 +11204,17 @@ impl Session {
             .volume_wire_scene
             .get_value()
             .map(|(revision, _)| revision);
-        let latest_request = self.volume_inflight.get_value() == Some(request_id);
+        let request_start = self
+            .volume_request_start
+            .get_value()
+            .filter(|start| start.request_id == request_id);
+        let latest_request = request_start.as_ref().is_some_and(|start| {
+            self.volume_lifecycle
+                .try_get_value()
+                .is_some_and(|lifecycle| {
+                    lifecycle.accepts(start.lifecycle_token, &start.presentation_key)
+                })
+        });
         if frame.view_generation != request_id
             || expected_scene != Some(frame.scene_revision)
             || request_id <= self.volume_last_presented_request.get_value()
@@ -11220,10 +11228,6 @@ impl Session {
         let render_ms = f64::from(timings.render_ms);
         let refinement_ms = f64::from(timings.refinement_ms);
         let queue_ms = f64::from(timings.queue_ms);
-        let request_start = self
-            .volume_request_start
-            .get_value()
-            .filter(|start| start.request_id == request_id);
         let server_ms = (render_ms + refinement_ms + queue_ms).max(0.0);
         // A rapid drag can supersede the request whose start record is retained by the UI. Those
         // older interactive frames are still the most important overload samples: ignoring them
@@ -11309,14 +11313,24 @@ impl Session {
             }
         }
         if latest_request {
+            if let Some(start) = request_start.as_ref() {
+                self.volume_lifecycle.update_value(|lifecycle| {
+                    if server_refining {
+                        lifecycle.refining(start.lifecycle_token, &start.presentation_key);
+                    } else {
+                        lifecycle.presenting(start.lifecycle_token, &start.presentation_key);
+                    }
+                });
+            }
             if !server_refining {
-                self.volume_inflight.set_value(None);
                 self.volume_request_start.set_value(None);
             }
-            self.volume_server_refining.set_value(server_refining);
         }
         let presentation_key = self.frame_presentation_key();
-        if self.volume_request_key.get_value().as_deref() != Some(presentation_key.as_str()) {
+        if request_start
+            .as_ref()
+            .is_none_or(|start| start.presentation_key != presentation_key)
+        {
             self.update_busy();
             self.request_volume();
             return;
@@ -11457,10 +11471,20 @@ impl Session {
                         .update_value(|count| *count = count.saturating_add(1));
                     return;
                 }
-                let volume = request_id.is_some() && self.volume_inflight.get_value() == request_id;
+                let start = self.volume_request_start.get_value().filter(|start| {
+                    request_id == Some(start.request_id)
+                        && self.active_volume_request_id() == Some(start.request_id)
+                });
+                let volume = start.is_some();
                 if volume {
-                    self.volume_inflight.set_value(None);
-                    self.volume_server_refining.set_value(false);
+                    let start = start.as_ref().expect("volume request was matched");
+                    self.volume_lifecycle.update_value(|lifecycle| {
+                        lifecycle.fail(
+                            start.lifecycle_token,
+                            &start.presentation_key,
+                            message.clone(),
+                        );
+                    });
                     self.volume_request_start.set_value(None);
                 }
                 self.update_busy();
@@ -12566,26 +12590,20 @@ async fn upload_and_submit_conversion(
     progress.set(format!(
         "Image {batch_index}/{batch_total}: upload complete · submitting conversion…"
     ));
-    post_json(
-        &jobs_url(&origin),
-        &JobSubmission {
-            definition_id: "image.convert-omezarr".into(),
-            input_dataset: format!("upload:{}", upload.id),
-            payload: serde_json::to_value(ConvertOmeZarrJobPayload {
-                upload_id: upload.id,
-                input_file,
-                series: Vec::new(),
-                chunk_zyx: [32, 64, 64],
-                target_min_size: 256,
-                compression: ConversionCompression::Zstd,
-                compression_level: 3,
-                downsampling: ConversionDownsampling::Average,
-            })
-            .map_err(|error| error.to_string())?,
-            output,
-        },
-    )
-    .await
+    let input_dataset = format!("upload:{}", upload.id);
+    let payload = ConvertOmeZarrJobPayload {
+        upload_id: upload.id,
+        input_file,
+        series: Vec::new(),
+        chunk_zyx: [32, 64, 64],
+        target_min_size: 256,
+        compression: ConversionCompression::Zstd,
+        compression_level: 3,
+        downsampling: ConversionDownsampling::Average,
+    };
+    let request = JobSubmission::typed::<ConvertOmeZarrJob>(input_dataset, &payload, output)
+        .map_err(|error| error.to_string())?;
+    post_json(&jobs_url(&origin), &request).await
 }
 
 fn conversion_dataset_name(source_name: &str) -> String {
@@ -13275,14 +13293,14 @@ pub fn App() -> impl IntoView {
                     update_workspace_url(WorkspacePage::Datasets, None, None);
                 }>"ROZT"</button>
                 <button class="tab" class:active=move || session.workspace_page.get() == WorkspacePage::Plates on:click=move |_| session.show_plates()>
-                    {move || format!("Plates ({})", session.plates.get().len())}
+                    {move || format!("Plates ({})", session.catalog.get().plates.len())}
                 </button>
                 <button class="tab" class:active=move || session.workspace_page.get() == WorkspacePage::Analysis on:click=move |_| session.show_analysis()>
                     {move || format!("Analysis ({})", session.collections.get().len())}
                 </button>
                 <button class="tab" class:active=move || session.workspace_page.get() == WorkspacePage::Jobs on:click=move |_| session.show_jobs()>
                     {move || {
-                        let jobs = session.jobs.get();
+                        let jobs = session.job_store.jobs.get();
                         let active = jobs.iter().filter(|job| !job.state.terminal()).count();
                         let failed = jobs.iter().filter(|job| matches!(job.state,
                             JobLifecycleState::Failed | JobLifecycleState::Lost | JobLifecycleState::CleanupFailed)).count();
@@ -13302,10 +13320,10 @@ pub fn App() -> impl IntoView {
                         let title_name = name.clone();
                         view! {
                             <span class="tab"
-                                title=move || dataset_tab_identity(&session.dataset_entries.get(), &session.catalog_sources.get(), &title_name).1
+                                title=move || { let catalog = session.catalog.get(); dataset_tab_identity(&catalog.entries, &catalog.sources, &title_name).1 }
                                 class:active=move || session.dataset.get().as_ref() == Some(&active_name) && session.workspace_page.get() == WorkspacePage::Dataset
                                 on:click=move |_| session.open(open_name.clone())>
-                                <span class="tab-name">{move || dataset_tab_identity(&session.dataset_entries.get(), &session.catalog_sources.get(), &label_name).0}</span>
+                                <span class="tab-name">{move || { let catalog = session.catalog.get(); dataset_tab_identity(&catalog.entries, &catalog.sources, &label_name).0 }}</span>
                                 <button class="tab-close" title="Close dataset" on:click=move |ev| { ev.stop_propagation(); session.close_tab(close_name.clone()); }>"✕"</button>
                             </span>
                         }
@@ -14656,6 +14674,204 @@ fn AnalysisChannelRow(
 }
 
 #[component]
+fn RawPlaneSurface(
+    plane: Plane,
+    source: Signal<Option<(RawPlaneState, u32)>, LocalStorage>,
+) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let canvas = NodeRef::<leptos::html::Canvas>::new();
+    let calibrated = RwSignal::new_local(None::<(RawPlaneState, u32)>);
+    let lifecycle = StoredValue::new(ResourceLifecycle::<RawPlaneIdentity>::default());
+    let pinned = StoredValue::new(Vec::<RawChunkRequest>::new());
+    let last_presented = StoredValue::new_local(None::<PresentedRawPlane>);
+    let error = RwSignal::new(None::<String>);
+    on_cleanup(move || {
+        let cleanup_cache = session.raw_chunk_cache.get_value();
+        for request in pinned.get_value() {
+            cleanup_cache.unpin(&request);
+        }
+    });
+    Effect::new(move |_| {
+        let Some((state, wanted_cut)) = source.get() else {
+            return;
+        };
+        let Some(canvas_element) = canvas.get() else {
+            return;
+        };
+        if !raw_plane_source_grid_eligible(&state.layers) {
+            lifecycle.update_value(ResourceLifecycle::reset);
+            calibrated.set(Some((state, wanted_cut)));
+            error.set(None);
+            return;
+        }
+        calibrated.set(None);
+        let identity = RawPlaneIdentity {
+            dataset: state.dataset.clone(),
+            source_revision: state.source_revision.clone(),
+            timepoint: state.timepoint,
+            cut: wanted_cut,
+            display_key: raw_plane_display_key(&state),
+        };
+        let (fallback_width, fallback_height) = physical_size(&canvas_element.clone().into());
+        let mut progressive_fallback = None;
+        if let Some(mut fallback) = last_presented
+            .get_value()
+            .filter(|presented| presented.identity == identity)
+        {
+            reproject_raw_plane_tiles(
+                &state,
+                plane,
+                [fallback_width, fallback_height],
+                &mut fallback.tiles,
+            );
+            let _ = present_raw_plane_tiles(
+                &canvas_element,
+                fallback_width,
+                fallback_height,
+                &fallback.tiles,
+                false,
+            );
+            progressive_fallback = Some(fallback.tiles);
+        }
+        let token = lifecycle
+            .try_update_value(|lifecycle| lifecycle.request(identity.clone(), "webgl-plane"))
+            .expect("plane lifecycle exists while its component is mounted");
+        spawn_local(async move {
+            let canvas_element: web_sys::HtmlCanvasElement = canvas_element.clone();
+            let draw_cache = state.cache.clone();
+            if let Ok((width, height, tiles, desired, complete)) = build_raw_plane_tiles(
+                state.clone(),
+                plane,
+                wanted_cut,
+                &canvas_element,
+                false,
+                None,
+            )
+            .await
+            {
+                if lifecycle
+                    .try_get_value()
+                    .is_some_and(|current| current.accepts(token, &identity))
+                    && complete
+                {
+                    match present_raw_plane_tiles(&canvas_element, width, height, &tiles, true) {
+                        Ok(_) => {
+                            last_presented.set_value(Some(PresentedRawPlane {
+                                identity: identity.clone(),
+                                tiles,
+                            }));
+                            for request in &desired {
+                                draw_cache.pin(request);
+                            }
+                            let previous = pinned.try_get_value().unwrap_or_default();
+                            let _ = pinned.try_set_value(desired);
+                            for request in &previous {
+                                draw_cache.unpin(request);
+                            }
+                            error.set(None);
+                            lifecycle.update_value(|current| {
+                                current.presenting(token, &identity);
+                            });
+                        }
+                        Err(message) => {
+                            lifecycle.update_value(|current| {
+                                current.fail(token, &identity, message.clone());
+                            });
+                            error.set(Some(message));
+                        }
+                    }
+                    return;
+                }
+            }
+            if !lifecycle
+                .try_get_value()
+                .is_some_and(|current| current.accepts(token, &identity))
+            {
+                return;
+            }
+            gloo_timers::future::TimeoutFuture::new(PLANE_FETCH_SETTLE_MS).await;
+            if !lifecycle
+                .try_get_value()
+                .is_some_and(|current| current.accepts(token, &identity))
+            {
+                return;
+            }
+            let mut batch_chunks = RAW_FIRST_BATCH_CHUNKS;
+            loop {
+                let result = build_raw_plane_tiles(
+                    state.clone(),
+                    plane,
+                    wanted_cut,
+                    &canvas_element,
+                    true,
+                    Some(batch_chunks),
+                )
+                .await;
+                if !lifecycle
+                    .try_get_value()
+                    .is_some_and(|current| current.accepts(token, &identity))
+                {
+                    return;
+                }
+                let (width, height, tiles, desired, complete) = match result {
+                    Ok(value) => value,
+                    Err(message) => {
+                        lifecycle.update_value(|current| {
+                            current.fail(token, &identity, message.clone());
+                        });
+                        error.set(Some(message));
+                        return;
+                    }
+                };
+                let draw_tiles =
+                    progressive_raw_plane_tiles(progressive_fallback.as_deref(), &tiles, complete);
+                if let Err(message) =
+                    present_raw_plane_tiles(&canvas_element, width, height, &draw_tiles, true)
+                {
+                    lifecycle.update_value(|current| {
+                        current.fail(token, &identity, message.clone());
+                    });
+                    error.set(Some(message));
+                    return;
+                }
+                error.set(None);
+                if complete {
+                    last_presented.set_value(Some(PresentedRawPlane {
+                        identity: identity.clone(),
+                        tiles,
+                    }));
+                    for request in &desired {
+                        draw_cache.pin(request);
+                    }
+                    let previous = pinned.try_get_value().unwrap_or_default();
+                    let _ = pinned.try_set_value(desired);
+                    for request in &previous {
+                        draw_cache.unpin(request);
+                    }
+                    lifecycle.update_value(|current| {
+                        current.presenting(token, &identity);
+                    });
+                    return;
+                }
+                lifecycle.update_value(|current| {
+                    current.refining(token, &identity);
+                });
+                batch_chunks = RAW_BULK_BATCH_CHUNKS;
+                gloo_timers::future::TimeoutFuture::new(0).await;
+            }
+        });
+    });
+    view! {
+        <canvas class="raw-plane-canvas" node_ref=canvas
+            style:visibility=move || if calibrated.get().is_some() { "hidden" } else { "visible" }></canvas>
+        <CalibratedPlaneTiles plane=plane state=calibrated/>
+        {move || error.get().map(|message| view! {
+            <div class="pane-empty raw-plane-error">{message}</div>
+        })}
+    }
+}
+
+#[component]
 fn AnalysisRawPlaneCanvas(
     descriptor: DatasetImageDescriptor,
     layers: RwSignal<Vec<LayerChannelSummary>>,
@@ -14669,25 +14885,9 @@ fn AnalysisRawPlaneCanvas(
 ) -> impl IntoView {
     let session = expect_context::<Session>();
     let descriptor = StoredValue::new(descriptor);
-    let canvas = NodeRef::<leptos::html::Canvas>::new();
-    let calibrated = RwSignal::new_local(None::<(RawPlaneState, u32)>);
-    let generation = StoredValue::new(0_u64);
-    let pinned = StoredValue::new(Vec::<RawChunkRequest>::new());
-    let last_presented = StoredValue::new_local(None::<PresentedRawPlane>);
-    let error = RwSignal::new(None::<String>);
-    on_cleanup(move || {
-        let cache = session.raw_chunk_cache.get_value();
-        for request in pinned.get_value() {
-            cache.unpin(&request);
-        }
-    });
-    Effect::new(move |_| {
-        let current_layers = layers.get();
-        let current_windows = windows.get();
-        let current_focus = focus.get();
-        let current_zoom = zoom.get();
-        let current_cut = cut.get();
-        let current_timepoint = timepoint.get();
+    let cache = session.raw_chunk_cache.get_value();
+    let source = Signal::derive_local(move || {
+        let descriptor = descriptor.get_value();
         let preferences = label_preferences.get();
         let labels = label_summaries
             .get()
@@ -14707,165 +14907,29 @@ fn AnalysisRawPlaneCanvas(
             })
             .collect();
         let _ = session.layout_tick.get();
-        let Some(canvas_element) = canvas.get() else {
-            return;
-        };
-        let descriptor = descriptor.get_value();
-        let state = RawPlaneState {
-            origin: session.origin.get_untracked(),
-            dataset: descriptor.dataset_id.clone(),
-            source_revision: descriptor.source_revision.clone(),
-            label_revision: 0,
-            shape_xyz: descriptor.voxel_shape_xyz,
-            pyramid_shapes_xyz: descriptor.pyramid_shapes_xyz,
-            spacing_xyz: descriptor.voxel_spacing_xyz,
-            layers: current_layers,
-            windows: current_windows,
-            focus: current_focus,
-            zoom: current_zoom,
-            timepoint: current_timepoint,
-            cache: session.raw_chunk_cache.get_value(),
-            labels,
-            label_cache: session.label_tile_cache.get_value(),
-            source_plan_cache: session.source_plan_cache.get_value(),
-        };
-        if !raw_plane_source_grid_eligible(&state.layers) {
-            generation.update_value(|value| *value = value.wrapping_add(1));
-            calibrated.set(Some((state, current_cut)));
-            error.set(None);
-            return;
-        }
-        calibrated.set(None);
-        let identity = RawPlaneIdentity {
-            dataset: state.dataset.clone(),
-            source_revision: state.source_revision.clone(),
-            timepoint: state.timepoint,
-            cut: current_cut,
-            display_key: raw_plane_display_key(&state),
-        };
-        let (fallback_width, fallback_height) = physical_size(&canvas_element.clone().into());
-        let mut progressive_fallback = None;
-        if let Some(mut fallback) = last_presented
-            .get_value()
-            .filter(|presented| presented.identity == identity)
-        {
-            reproject_raw_plane_tiles(
-                &state,
-                Plane::Xy,
-                [fallback_width, fallback_height],
-                &mut fallback.tiles,
-            );
-            let _ = present_raw_plane_tiles(
-                &canvas_element,
-                fallback_width,
-                fallback_height,
-                &fallback.tiles,
-                false,
-            );
-            progressive_fallback = Some(fallback.tiles);
-        }
-        let current = generation.get_value().wrapping_add(1);
-        generation.set_value(current);
-        spawn_local(async move {
-            let canvas_element: web_sys::HtmlCanvasElement = canvas_element.clone();
-            let draw_cache = state.cache.clone();
-            if let Ok((width, height, tiles, desired, complete)) = build_raw_plane_tiles(
-                state.clone(),
-                Plane::Xy,
-                current_cut,
-                &canvas_element,
-                false,
-                None,
-            )
-            .await
-            {
-                if generation.try_get_value() == Some(current) && complete {
-                    match present_raw_plane_tiles(&canvas_element, width, height, &tiles, true) {
-                        Ok(_) => {
-                            last_presented.set_value(Some(PresentedRawPlane {
-                                identity: identity.clone(),
-                                tiles,
-                            }));
-                            for request in &desired {
-                                draw_cache.pin(request);
-                            }
-                            let previous = pinned.try_get_value().unwrap_or_default();
-                            let _ = pinned.try_set_value(desired);
-                            for request in &previous {
-                                draw_cache.unpin(request);
-                            }
-                            error.set(None);
-                        }
-                        Err(message) => error.set(Some(message)),
-                    }
-                    return;
-                }
-            }
-            if generation.try_get_value() != Some(current) {
-                return;
-            }
-            gloo_timers::future::TimeoutFuture::new(PLANE_FETCH_SETTLE_MS).await;
-            if generation.try_get_value() != Some(current) {
-                return;
-            }
-            let mut batch_chunks = RAW_FIRST_BATCH_CHUNKS;
-            loop {
-                let result = build_raw_plane_tiles(
-                    state.clone(),
-                    Plane::Xy,
-                    current_cut,
-                    &canvas_element,
-                    true,
-                    Some(batch_chunks),
-                )
-                .await;
-                if generation.try_get_value() != Some(current) {
-                    return;
-                }
-                let (width, height, tiles, desired, complete) = match result {
-                    Ok(value) => value,
-                    Err(message) => {
-                        error.set(Some(message));
-                        return;
-                    }
-                };
-                let draw_tiles =
-                    progressive_raw_plane_tiles(progressive_fallback.as_deref(), &tiles, complete);
-                if let Err(message) =
-                    present_raw_plane_tiles(&canvas_element, width, height, &draw_tiles, true)
-                {
-                    error.set(Some(message));
-                    return;
-                }
-                error.set(None);
-                if complete {
-                    last_presented.set_value(Some(PresentedRawPlane {
-                        identity: identity.clone(),
-                        tiles,
-                    }));
-                    for request in &desired {
-                        draw_cache.pin(request);
-                    }
-                    let previous = pinned.try_get_value().unwrap_or_default();
-                    let _ = pinned.try_set_value(desired);
-                    for request in &previous {
-                        draw_cache.unpin(request);
-                    }
-                    return;
-                }
-                batch_chunks = RAW_BULK_BATCH_CHUNKS;
-                gloo_timers::future::TimeoutFuture::new(0).await;
-            }
-        });
+        Some((
+            RawPlaneState {
+                origin: session.origin.get_untracked(),
+                dataset: descriptor.dataset_id,
+                source_revision: descriptor.source_revision,
+                label_revision: 0,
+                shape_xyz: descriptor.voxel_shape_xyz,
+                pyramid_shapes_xyz: descriptor.pyramid_shapes_xyz,
+                spacing_xyz: descriptor.voxel_spacing_xyz,
+                layers: layers.get(),
+                windows: windows.get(),
+                focus: focus.get(),
+                zoom: zoom.get(),
+                timepoint: timepoint.get(),
+                cache: cache.clone(),
+                labels,
+                label_cache: session.label_tile_cache.get_value(),
+                source_plan_cache: session.source_plan_cache.get_value(),
+            },
+            cut.get(),
+        ))
     });
-    view! {
-        <canvas class="raw-plane-canvas" node_ref=canvas
-            style:visibility=move || if calibrated.get().is_some() { "hidden" } else { "visible" }></canvas>
-        <CalibratedPlaneTiles plane=Plane::Xy state=calibrated/>
-        {move || error.get().map(|message| view! {
-            <div class="pane-empty raw-plane-error">{message}</div>
-        })}
-    }
+    view! { <RawPlaneSurface plane=Plane::Xy source=source/> }
 }
 
 #[component]
@@ -15365,7 +15429,7 @@ fn FrontPage() -> impl IntoView {
     let active_source = RwSignal::new(saved_catalog_source());
     let selected = RwSignal::new(HashSet::<String>::new());
     let search = RwSignal::new(String::new());
-    let filters = RwSignal::new(Vec::<MetadataFilter>::new());
+    let filters = RwSignal::new(Vec::<MetadataPredicate>::new());
     let filter_key = RwSignal::new(String::new());
     let filter_mode = RwSignal::new("has".to_owned());
     let filter_value = RwSignal::new(String::new());
@@ -15392,8 +15456,9 @@ fn FrontPage() -> impl IntoView {
     let active_selection_count = Memo::new(move |_| {
         let source = active_source.get();
         session
-            .dataset_entries
+            .catalog
             .get()
+            .entries
             .iter()
             .filter(|entry| {
                 Some(&entry.source_id) == source.as_ref() && selected.get().contains(&entry.name)
@@ -15403,43 +15468,39 @@ fn FrontPage() -> impl IntoView {
     // Build hierarchy and row visibility once. The table header and body must consume the same
     // projection; otherwise metadata from a closed branch can reserve blank columns.
     let catalog_rows = Memo::new(move |_| {
-        let source = active_source.get();
-        let all_entries = session
-            .dataset_entries
-            .get()
-            .into_iter()
-            .filter(|entry| Some(&entry.source_id) == source.as_ref())
-            .collect::<Vec<_>>();
-        let entries = filtered_dataset_entries(&all_entries, &search.get(), &filters.get());
-        let plates = session
-            .plates
-            .get()
-            .into_iter()
-            .filter(|plate| Some(&plate.source_id) == source.as_ref())
-            .collect::<Vec<_>>();
-        let filtering = !search.get().trim().is_empty() || !filters.get().is_empty();
-        let expanded = source
-            .as_ref()
-            .and_then(|source| session.catalog_expanded_paths.get().get(source).cloned())
-            .unwrap_or_default();
-        let filter_collapsed = source
-            .as_ref()
-            .and_then(|source| catalog_filter_collapsed_paths.get().get(source).cloned())
-            .unwrap_or_default();
-        dataset_browser_rows(
-            entries,
-            &expanded,
-            &filter_collapsed,
-            &plates,
+        let Some(source) = active_source.get() else {
+            return CatalogProjection::default();
+        };
+        let catalog = session.catalog.get();
+        let tree = CatalogTreeState {
+            expanded: catalog
+                .expanded_paths
+                .get(&source)
+                .cloned()
+                .unwrap_or_default(),
+            filter_collapsed: catalog_filter_collapsed_paths
+                .get()
+                .get(&source)
+                .cloned()
+                .unwrap_or_default(),
+        };
+        catalog.project(
+            &source,
+            &CatalogQuery {
+                search: search.get(),
+                metadata: filters.get(),
+            },
+            &tree,
             &catalog_directories.get(),
-            filtering,
         )
     });
     let displayed_metadata_columns = Memo::new(move |_| {
-        metadata_columns_present_in_rows(&visible_columns.get(), &catalog_rows.get())
+        catalog_rows
+            .get()
+            .displayed_metadata_columns(&visible_columns.get())
     });
     Effect::new(move |_| {
-        let sources = session.catalog_sources.get();
+        let sources = session.catalog.get().sources;
         let current = active_source.get();
         let next = if sources
             .iter()
@@ -15465,8 +15526,9 @@ fn FrontPage() -> impl IntoView {
             return;
         };
         if !session
-            .catalog_sources
+            .catalog
             .get()
+            .sources
             .into_iter()
             .find(|catalog| catalog.id == source)
             .is_some_and(|catalog| catalog.capabilities.organize)
@@ -15500,8 +15562,9 @@ fn FrontPage() -> impl IntoView {
     Effect::new(move |_| {
         if visible_columns.get().is_empty() {
             let defaults = session
-                .metadata_keys
+                .catalog
                 .get()
+                .metadata_keys
                 .into_iter()
                 .take(3)
                 .map(|summary| summary.key)
@@ -15515,15 +15578,16 @@ fn FrontPage() -> impl IntoView {
         let source = active_source.get();
         let selected_now = selected.get();
         let entries = session
-            .dataset_entries
+            .catalog
             .get()
+            .entries
             .into_iter()
             .filter(|entry| Some(&entry.source_id) == source.as_ref())
             .collect::<Vec<_>>();
         let dataset_ids = selected_image_dataset_ids(&entries, &selected_now);
         // Refresh when the installed definition registry changes; the compatibility endpoint is
         // authoritative for contracts and catalog advertising.
-        let _definitions_revision = session.job_definitions.get();
+        let _definitions_revision = session.job_store.definitions.get();
         compatibility_generation.update(|generation| *generation += 1);
         let generation = compatibility_generation.get_untracked();
         compatible_jobs.set(Vec::new());
@@ -15567,7 +15631,7 @@ fn FrontPage() -> impl IntoView {
             <div class="front-browser">
                 <h1>"ROZT"</h1>
                 <div class="catalog-source-tabs" role="tablist" aria-label="Dataset sources">
-                    <For each=move || session.catalog_sources.get() key=|source| source.id.clone() children=move |source| {
+                    <For each=move || session.catalog.get().sources key=|source| source.id.clone() children=move |source| {
                         let source_id = StoredValue::new(source.id.clone());
                         let count_id = source.id.clone();
                         view! {
@@ -15576,7 +15640,7 @@ fn FrontPage() -> impl IntoView {
                                 title=source.error.clone().unwrap_or_else(|| format!("{} source", match source.kind { CatalogSourceKind::Local => "Local", CatalogSourceKind::S3 => "S3", CatalogSourceKind::RemoteCatalog => "Remote catalog" }))
                                 on:click=move |_| active_source.set(Some(source_id.get_value()))>
                                 <span>{source.display_name}</span>
-                                <small>{move || session.dataset_entries.get().iter().filter(|entry| entry.source_id == count_id && entry.overlay_of.is_none()).count()}</small>
+                                <small>{move || session.catalog.get().entries.iter().filter(|entry| entry.source_id == count_id && entry.overlay_of.is_none()).count()}</small>
                             </button>
                         }
                     }/>
@@ -15585,7 +15649,7 @@ fn FrontPage() -> impl IntoView {
                     <input class="catalog-search" type="search" placeholder="Search names and paths" prop:value=move || search.get() on:input=move |event| search.set(event_target_value(&event))/>
                     <select prop:value=move || filter_key.get() on:change=move |event| filter_key.set(event_target_value(&event))>
                         <option value="">"Metadata key"</option>
-                        {move || session.metadata_keys.get().into_iter().map(|summary| view! { <option value=summary.key.clone()>{summary.key.clone()}</option> }).collect_view()}
+                        {move || session.catalog.get().metadata_keys.into_iter().map(|summary| view! { <option value=summary.key.clone()>{summary.key.clone()}</option> }).collect_view()}
                     </select>
                     <select prop:value=move || filter_mode.get() on:change=move |event| filter_mode.set(event_target_value(&event))>
                         <option value="has">"is present"</option>
@@ -15594,20 +15658,25 @@ fn FrontPage() -> impl IntoView {
                     </select>
                     <Show when=move || filter_mode.get() == "equals">
                         <input class="catalog-filter-value" list="metadata-filter-values" placeholder="value" prop:value=move || filter_value.get() on:input=move |event| filter_value.set(event_target_value(&event))/>
-                        <datalist id="metadata-filter-values">{move || session.metadata_keys.get().into_iter().find(|summary| summary.key == filter_key.get()).map(|summary| summary.values.into_iter().map(|value| view! { <option value=value/> }).collect_view())}</datalist>
+                        <datalist id="metadata-filter-values">{move || session.catalog.get().metadata_keys.into_iter().find(|summary| summary.key == filter_key.get()).map(|summary| summary.values.into_iter().map(|value| view! { <option value=value/> }).collect_view())}</datalist>
                     </Show>
                     <button class="plain-button" disabled=move || filter_key.get().is_empty() on:click=move |_| {
                         let key = filter_key.get_untracked();
                         let mode = filter_mode.get_untracked();
                         let value = filter_value.get_untracked();
-                        filters.update(|items| items.push(MetadataFilter { key, mode, value }));
+                        let operator = match mode.as_str() {
+                            "equals" => MetadataOperator::Equals,
+                            "absent" => MetadataOperator::Absent,
+                            _ => MetadataOperator::Present,
+                        };
+                        filters.update(|items| items.push(MetadataPredicate { key, operator, value }));
                         filter_key.set(String::new());
                         filter_value.set(String::new());
                     }>"Add filter"</button>
                     <details class="catalog-columns">
                         <summary>"Columns"</summary>
                         <div class="catalog-column-menu">
-                            {move || session.metadata_keys.get().into_iter().map(|summary| {
+                            {move || session.catalog.get().metadata_keys.into_iter().map(|summary| {
                                 let key = StoredValue::new(summary.key.clone());
                                 view! { <label><input type="checkbox" prop:checked=move || visible_columns.get().contains(&key.get_value()) on:change=move |_| {
                                     let key = key.get_value();
@@ -15628,22 +15697,20 @@ fn FrontPage() -> impl IntoView {
                 <div class="catalog-selection-bar">
                     <span>{move || {
                         let source = active_source.get();
-                        let source_entries = session.dataset_entries.get().into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref()).collect::<Vec<_>>();
+                        let source_entries = session.catalog.get().entries.into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref()).collect::<Vec<_>>();
                         let total = source_entries.iter().filter(|entry| entry.overlay_of.is_none()).count();
-                        let visible = filtered_dataset_entries(&source_entries, &search.get(), &filters.get()).len();
+                        let visible = catalog_rows.get().matching_images.len();
                         let selected_count = source_entries.iter().filter(|entry| selected.get().contains(&entry.name)).count();
                         format!("{visible} of {total} images · {selected_count} selected")
                     }}</span>
                     <button class="plain-button" on:click=move |_| {
-                        let source = active_source.get_untracked();
-                        let source_entries = session.dataset_entries.get_untracked().into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref()).collect::<Vec<_>>();
-                        let visible = filtered_dataset_entries(&source_entries, &search.get_untracked(), &filters.get_untracked());
-                        selected.update(|selection| selection.extend(visible.into_iter().map(|entry| entry.name)));
+                        let visible = catalog_rows.get_untracked().matching_images;
+                        selected.update(|selection| selection.extend(visible));
                     }>"Select visible"</button>
                     <Show when=move || { active_selection_count.get() > 0 }>
                         <button class="plain-button" on:click=move |_| {
                             let source = active_source.get_untracked();
-                            let names = session.dataset_entries.get_untracked().into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref()).map(|entry| entry.name).collect::<HashSet<_>>();
+                            let names = session.catalog.get_untracked().entries.into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref()).map(|entry| entry.name).collect::<HashSet<_>>();
                             selected.update(|selection| selection.retain(|name| !names.contains(name)));
                         }>"Clear selection"</button>
                     </Show>
@@ -15655,7 +15722,7 @@ fn FrontPage() -> impl IntoView {
                             if definition_id.is_empty() { return; }
                             let Some(definition) = compatible_jobs.get_untracked().into_iter().find(|definition| definition.id.0 == definition_id) else { return; };
                             let source = active_source.get_untracked();
-                            let entries = session.dataset_entries.get_untracked().into_iter()
+                            let entries = session.catalog.get_untracked().entries.into_iter()
                                 .filter(|entry| Some(&entry.source_id) == source.as_ref()).collect::<Vec<_>>();
                             let dataset_ids = selected_image_dataset_ids(&entries, &selected.get_untracked());
                             if dataset_ids.is_empty() { return; }
@@ -15673,8 +15740,8 @@ fn FrontPage() -> impl IntoView {
                                 match post_json::<JobLaunchDraft, _>(&job_launch_drafts_url(&origin), &request).await {
                                     Ok(draft) => {
                                         if let Some(kind) = job_kind_for_definition(&draft.definition_id.0) {
-                                            session.new_job_kind.set(kind.to_owned());
-                                            session.selected_job.set(None);
+                                            session.job_store.new_kind.set(kind.to_owned());
+                                            session.job_store.selected.set(None);
                                             open_jobs_launch_url(&draft.id.0);
                                             session.workspace_page.set(WorkspacePage::Jobs);
                                             session.refresh_jobs();
@@ -15698,13 +15765,13 @@ fn FrontPage() -> impl IntoView {
                     <Show when=move || { active_selection_count.get() > 0 }>
                         <button class="accent-button catalog-metadata-action" disabled=move || session.readonly() on:click=move |_| {
                             let source = active_source.get_untracked();
-                            let active = session.dataset_entries.get_untracked().into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref() && selected.get_untracked().contains(&entry.name)).map(|entry| entry.name).collect();
+                            let active = session.catalog.get_untracked().entries.into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref() && selected.get_untracked().contains(&entry.name)).map(|entry| entry.name).collect();
                             bulk_selected.set(active);
                             bulk_open.set(true);
                         }>{move || format!("Edit metadata ({})", active_selection_count.get())}</button>
                     </Show>
                     <button class="plain-button" disabled=move || {
-                        session.readonly() || organizing.get() || !active_source.get().and_then(|id|session.catalog_sources.get().into_iter().find(|source|source.id==id)).is_some_and(|source|source.capabilities.organize)
+                        session.readonly() || organizing.get() || !active_source.get().and_then(|id|session.catalog.get().source(&id).cloned()).is_some_and(|source|source.capabilities.organize)
                     } on:click=move |_| {
                         create_directory_parent.set(String::new());
                         create_directory_name.set(String::new());
@@ -15714,7 +15781,7 @@ fn FrontPage() -> impl IntoView {
                         <button class="plain-button" disabled=move || {
                             let source=active_source.get();
                             session.readonly() || organizing.get()
-                                || !source.as_ref().and_then(|id|session.catalog_sources.get().into_iter().find(|catalog|&catalog.id==id)).is_some_and(|catalog|catalog.capabilities.organize)
+                                || !source.as_ref().and_then(|id|session.catalog.get().source(id).cloned()).is_some_and(|catalog|catalog.capabilities.organize)
                         } on:click=move |_| {
                             move_destination.set(String::new());
                             move_open.set(true);
@@ -15731,13 +15798,13 @@ fn FrontPage() -> impl IntoView {
                     </div>
                     {move || {
                         let source = active_source.get();
-                        let rows = catalog_rows.get();
+                        let rows = catalog_rows.get().rows;
                         if rows.is_empty() {
                             view! { <div class="hint">"No datasets match."</div> }.into_any()
                         } else {
                             let columns = displayed_metadata_columns.get();
                             rows.into_iter().map(|row| match row {
-                                DatasetBrowserRow::Folder { name, key, depth, open, plate, descendant_plate_count } => {
+                                crate::catalog::CatalogRow { depth, kind: CatalogRowKind::Folder { name, path: key, open, plate, descendant_plate_count }, .. } => {
                                     let plate_id = StoredValue::new(plate.as_ref().map(|plate| plate.id.clone()));
                                     let action = plate.as_ref().map(|_| "Open plate".to_owned()).or_else(||
                                         (descendant_plate_count > 0).then(|| format!("{descendant_plate_count} plate{}", if descendant_plate_count == 1 { "" } else { "s" })));
@@ -15749,15 +15816,13 @@ fn FrontPage() -> impl IntoView {
                                     view! {
                                     <div class="browser-folder catalog-row" class:plate-catalog-folder=direct_plate class:no-metadata=columns.is_empty() style=format!("--tree-indent:{}px;--metadata-columns:{}", depth * 14, columns.len())>
                                         <input type="checkbox" title="Select all images in folder" prop:checked=move || {
-                                            let prefix = format!("{}/", folder_key.get_value());
                                             let source = active_source.get();
-                                            let descendants = session.dataset_entries.get().into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref() && entry.overlay_of.is_none() && entry.path.join("/").starts_with(&prefix)).map(|entry| entry.name).collect::<Vec<_>>();
+                                            let descendants = source.as_ref().map(|source| session.catalog.get().descendant_images(source, &folder_key.get_value())).unwrap_or_default();
                                             !descendants.is_empty() && descendants.iter().all(|name| selected.get().contains(name))
                                         } on:change=move |event| {
                                             let checked = event_target_checked(&event);
-                                            let prefix = format!("{}/", folder_key.get_value());
                                             let source = active_source.get_untracked();
-                                            let descendants = session.dataset_entries.get_untracked().into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref() && entry.overlay_of.is_none() && entry.path.join("/").starts_with(&prefix)).map(|entry| entry.name).collect::<Vec<_>>();
+                                            let descendants = source.as_ref().map(|source| session.catalog.get_untracked().descendant_images(source, &folder_key.get_value())).unwrap_or_default();
                                             selected.update(|selection| for name in descendants { if checked { selection.insert(name); } else { selection.remove(&name); } });
                                         }/>
                                         <button class="browser-folder-main" on:click=move |_| {
@@ -15770,19 +15835,8 @@ fn FrontPage() -> impl IntoView {
                                                     }
                                                 });
                                             } else {
-                                                session.catalog_expanded_paths.update(|sources| {
-                                                    let folders = sources.entry(source).or_default();
-                                                    if folders.remove(&key) {
-                                                        // A closed directory owns no visible open
-                                                        // descendants. Removing them prevents
-                                                        // stale child state surviving a refresh.
-                                                        let prefix = format!("{key}/");
-                                                        folders.retain(|path| !path.starts_with(&prefix));
-                                                    } else {
-                                                        folders.insert(key.clone());
-                                                    }
-                                                });
-                                                save_catalog_expanded_paths(&session.catalog_expanded_paths.get_untracked());
+                                                session.catalog.update(|catalog| catalog.toggle_folder(&source, &key));
+                                                save_catalog_expanded_paths(&session.catalog.get_untracked().expanded_paths);
                                             }
                                         }>
                                             <span class="icon">{if open { "▾" } else { "▸" }}</span>
@@ -15796,7 +15850,9 @@ fn FrontPage() -> impl IntoView {
                                     </div>
                                     }.into_any()
                                 },
-                                DatasetBrowserRow::Dataset { entry, depth } => {
+                                crate::catalog::CatalogRow { depth, kind: CatalogRowKind::Image(entry), .. }
+                                | crate::catalog::CatalogRow { depth, kind: CatalogRowKind::Overlay { entry, .. }, .. }
+                                | crate::catalog::CatalogRow { depth, kind: CatalogRowKind::FilteredOverlay { entry, .. }, .. } => {
                                     let open_name = entry.name.clone();
                                     let select_name = StoredValue::new(entry.name.clone());
                                     let edit_name = StoredValue::new(entry.name.clone());
@@ -15875,7 +15931,7 @@ fn FrontPage() -> impl IntoView {
                                     Ok(list)=>{
                                         let path=Some(created_components.join("/"));
                                         catalog_directories.set(list.directories);
-                                        if let Some(path)=path {session.catalog_expanded_paths.update(|sources|{let folders=sources.entry(source_id).or_default();let mut parts=Vec::new();for part in path.split('/'){parts.push(part);folders.insert(parts.join("/"));}});save_catalog_expanded_paths(&session.catalog_expanded_paths.get_untracked());}
+                                        if let Some(path)=path {session.catalog.update(|catalog|catalog.expand_ancestors(&source_id,&path));save_catalog_expanded_paths(&session.catalog.get_untracked().expanded_paths);}
                                         create_directory_open.set(false);
                                         session.status.set(format!("Created folder {name}"));
                                     }
@@ -15900,7 +15956,7 @@ fn FrontPage() -> impl IntoView {
                         on:submit=move |event| {
                             event.prevent_default();
                             let Some(source_id)=active_source.get_untracked() else {return};
-                            let datasets=session.dataset_entries.get_untracked().into_iter().filter(|entry|entry.source_id==source_id&&selected.get_untracked().contains(&entry.name)&&entry.overlay_of.is_none()).map(|entry|entry.name).collect::<Vec<_>>();
+                            let datasets=session.catalog.get_untracked().entries.into_iter().filter(|entry|entry.source_id==source_id&&selected.get_untracked().contains(&entry.name)&&entry.overlay_of.is_none()).map(|entry|entry.name).collect::<Vec<_>>();
                             if datasets.is_empty(){return;}
                             let destination=move_destination.get_untracked().split('/').filter(|part|!part.is_empty()).map(str::to_owned).collect();
                             let origin=session.origin.get_untracked();
@@ -15921,7 +15977,7 @@ fn FrontPage() -> impl IntoView {
                                 organizing.set(false);
                             });
                         }>
-                        <header><h3>{move||{let source=active_source.get();let count=session.dataset_entries.get().iter().filter(|entry|Some(&entry.source_id)==source.as_ref()&&selected.get().contains(&entry.name)).count();format!("Move {count} image{}",if count==1{""}else{"s"})}}</h3></header>
+                        <header><h3>{move||{let source=active_source.get();let count=session.catalog.get().entries.iter().filter(|entry|Some(&entry.source_id)==source.as_ref()&&selected.get().contains(&entry.name)).count();format!("Move {count} image{}",if count==1{""}else{"s"})}}</h3></header>
                         <label>"Destination folder"<select prop:value=move||move_destination.get() on:change=move|event|move_destination.set(event_target_value(&event))>
                             <option value="">"/ (source root)"</option>
                             {move||catalog_directories.get().into_iter().map(|path|{let value=path.join("/");view!{<option value=value.clone()>{value.clone()}</option>}}).collect_view()}
@@ -16003,11 +16059,11 @@ fn PlatesPage() -> impl IntoView {
                     <div><h1>"Plates"</h1><p>"Open a plate to inspect its layout. Image data is loaded only when miniature view is selected."</p></div>
                     <button class="plain-button" on:click=move |_| session.show_plates()>"Refresh list"</button>
                 </div>
-                <Show when=move || session.plates.get().is_empty()>
+                <Show when=move || session.catalog.get().plates.is_empty()>
                     <div class="plates-empty">"No OME-Zarr plates were found under the configured roots."</div>
                 </Show>
                 <div class="plate-catalog">
-                    <For each=move || session.plates.get() key=|plate| plate.id.clone() children=move |plate| {
+                    <For each=move || session.catalog.get().plates key=|plate| plate.id.clone() children=move |plate| {
                         let id = plate.id.clone();
                         let fields = plate.maximum_field_count.map(|count| format!(" · up to {count} fields/well")).unwrap_or_default();
                         view! {
@@ -16696,7 +16752,7 @@ fn dataset_ids_from_inputs(inputs: &JobInputSelection) -> Vec<String> {
 fn JobsPage() -> impl IntoView {
     let session = expect_context::<Session>();
     let selected_job_phase = RwSignal::new(None::<usize>);
-    let initial_choices = image_dataset_choices(&session.dataset_entries.get_untracked());
+    let initial_choices = image_dataset_choices(&session.catalog.get_untracked().entries);
     let current_dataset = session.dataset.get_untracked();
     let initial_dataset = current_dataset
         .filter(|current| {
@@ -16782,7 +16838,7 @@ fn JobsPage() -> impl IntoView {
     let conversion_file_names = RwSignal::new(Vec::<String>::new());
     let conversion_busy = RwSignal::new(false);
     let conversion_progress = RwSignal::new(String::new());
-    let new_job_kind = session.new_job_kind;
+    let new_job_kind = session.job_store.new_kind;
     if let Some(launch_id) = query_parameter("launch") {
         launch_loading.set(true);
         let origin = session.origin.get_untracked();
@@ -16827,7 +16883,7 @@ fn JobsPage() -> impl IntoView {
         if matches!(new_job_kind.get().as_str(), "convert" | "beads")
             && output_root.get().is_empty()
         {
-            if let Some(root) = session.job_output_roots.get().first() {
+            if let Some(root) = session.job_store.output_roots.get().first() {
                 output_root.set(root.id.clone());
             }
         }
@@ -16847,12 +16903,12 @@ fn JobsPage() -> impl IntoView {
                         let kind = event_target_value(&ev);
                         new_job_kind.set(kind.clone());
                         if !kind.is_empty() {
-                            session.selected_job.set(None);
+                            session.job_store.selected.set(None);
                             session.stop_selected_job_poll();
                         }
                         if kind == "beads" {
                             if output_root.get_untracked().is_empty() {
-                                if let Some(root) = session.job_output_roots.get_untracked().first() {
+                                if let Some(root) = session.job_store.output_roots.get_untracked().first() {
                                     output_root.set(root.id.clone());
                                 }
                             }
@@ -16860,7 +16916,7 @@ fn JobsPage() -> impl IntoView {
                         }
                         if kind == "register" {
                             if output_root.get_untracked().is_empty() {
-                                if let Some(root) = session.job_output_roots.get_untracked().first() {
+                                if let Some(root) = session.job_store.output_roots.get_untracked().first() {
                                     output_root.set(root.id.clone());
                                 }
                             }
@@ -16870,7 +16926,7 @@ fn JobsPage() -> impl IntoView {
                         }
                         if kind == "collection" {
                             if output_root.get_untracked().is_empty() {
-                                if let Some(root) = session.job_output_roots.get_untracked().first() {
+                                if let Some(root) = session.job_store.output_roots.get_untracked().first() {
                                     output_root.set(root.id.clone());
                                 }
                             }
@@ -16878,7 +16934,7 @@ fn JobsPage() -> impl IntoView {
                         }
                         if kind == "convert" {
                             if output_root.get_untracked().is_empty() {
-                                if let Some(root) = session.job_output_roots.get_untracked().first() {
+                                if let Some(root) = session.job_store.output_roots.get_untracked().first() {
                                     output_root.set(root.id.clone());
                                 }
                             }
@@ -16886,21 +16942,21 @@ fn JobsPage() -> impl IntoView {
                         }
                     }>
                         <option value="">"Choose task…"</option>
-                        <option value="convert" disabled=move || !session.job_definitions.get().iter().any(|definition| definition.id == "image.convert-omezarr")>"Upload and convert image"</option>
-                        <option value="sam" disabled=move || !session.job_definitions.get().iter().any(|definition| definition.id == "sam.whole-image")>"Whole-image SAM"</option>
-                        <option value="cellpose" disabled=move || !session.job_definitions.get().iter().any(|definition| definition.id == "cellpose.segment")>"Cellpose"</option>
-                        <option value="stardist" disabled=move || !session.job_definitions.get().iter().any(|definition| definition.id == "stardist.segment")>"StarDist"</option>
-                        <option value="beads" disabled=move || !session.job_definitions.get().iter().any(|definition| definition.id == "analysis.bead-layer-distance")>"Bead to epithelium distance"</option>
-                        <option value="measure" disabled=move || !session.job_definitions.get().iter().any(|definition| definition.id == "labels.measure")>"Measure label objects"</option>
-                        <option value="register" disabled=move || !session.job_definitions.get().iter().any(|definition| definition.id == "dataset.register-merge")>"Register and merge rounds"</option>
-                        <option value="collection" disabled=move || !session.job_definitions.get().iter().any(|definition| definition.id == "analysis.build-collection")>"Build cross-dataset analysis"</option>
-                        <option value="train" disabled=move || !session.job_definitions.get().iter().any(|definition| matches!(definition.id.as_str(), "model.train-sam-decoder" | "model.train-sam2-decoder"))>"Train SAM decoder"</option>
+                        <option value="convert" disabled=move || !session.job_store.definitions.get().iter().any(|definition| definition.id == "image.convert-omezarr")>"Upload and convert image"</option>
+                        <option value="sam" disabled=move || !session.job_store.definitions.get().iter().any(|definition| definition.id == "sam.whole-image")>"Whole-image SAM"</option>
+                        <option value="cellpose" disabled=move || !session.job_store.definitions.get().iter().any(|definition| definition.id == "cellpose.segment")>"Cellpose"</option>
+                        <option value="stardist" disabled=move || !session.job_store.definitions.get().iter().any(|definition| definition.id == "stardist.segment")>"StarDist"</option>
+                        <option value="beads" disabled=move || !session.job_store.definitions.get().iter().any(|definition| definition.id == "analysis.bead-layer-distance")>"Bead to epithelium distance"</option>
+                        <option value="measure" disabled=move || !session.job_store.definitions.get().iter().any(|definition| definition.id == "labels.measure")>"Measure label objects"</option>
+                        <option value="register" disabled=move || !session.job_store.definitions.get().iter().any(|definition| definition.id == "dataset.register-merge")>"Register and merge rounds"</option>
+                        <option value="collection" disabled=move || !session.job_store.definitions.get().iter().any(|definition| definition.id == "analysis.build-collection")>"Build cross-dataset analysis"</option>
+                        <option value="train" disabled=move || !session.job_store.definitions.get().iter().any(|definition| matches!(definition.id.as_str(), "model.train-sam-decoder" | "model.train-sam2-decoder"))>"Train SAM decoder"</option>
                     </select>
                 </label>
-                <button class="plain-button" on:click=move |_| { new_job_kind.set("models".into()); session.selected_job.set(None); session.stop_selected_job_poll(); }>"Models"</button>
-                <button class="plain-button" on:click=move |_| { new_job_kind.set("review".into()); session.selected_job.set(None); session.stop_selected_job_poll(); }>"Review queue"</button>
+                <button class="plain-button" on:click=move |_| { new_job_kind.set("models".into()); session.job_store.selected.set(None); session.stop_selected_job_poll(); }>"Models"</button>
+                <button class="plain-button" on:click=move |_| { new_job_kind.set("review".into()); session.job_store.selected.set(None); session.stop_selected_job_poll(); }>"Review queue"</button>
                 <button class="plain-button" on:click=move |_| session.refresh_jobs()>"Refresh"</button>
-                <Show when=move || session.jobs.get().iter().any(|job| job.state.terminal())>
+                <Show when=move || session.job_store.jobs.get().iter().any(|job| job.state.terminal())>
                     <button class="plain-button danger"
                         title="Remove completed job records and logs; published outputs remain"
                         on:click=move |_| session.clear_completed_jobs()>"Clear completed"</button>
@@ -16908,8 +16964,8 @@ fn JobsPage() -> impl IntoView {
             </div>
             <div class="jobs-layout">
                 <div class="job-list">
-                    <Show when=move || session.pending_job_submission.get().is_some()>
-                        {move || session.pending_job_submission.get().map(|pending| view! {
+                    <Show when=move || session.job_store.pending_submission.get().is_some()>
+                        {move || session.job_store.pending_submission.get().map(|pending| view! {
                             <div class="job-row job-row-pending" aria-live="polite">
                                 <span class="job-main">
                                     <strong>{pending.display_name}</strong>
@@ -16921,10 +16977,10 @@ fn JobsPage() -> impl IntoView {
                             </div>
                         })}
                     </Show>
-                    <Show when=move || session.jobs.get().is_empty() && session.pending_job_submission.get().is_none()>
+                    <Show when=move || session.job_store.jobs.get().is_empty() && session.job_store.pending_submission.get().is_none()>
                         <div class="jobs-empty">"No jobs yet."</div>
                     </Show>
-                    <For each=move || session.jobs.get() key=|job| (
+                    <For each=move || session.job_store.jobs.get() key=|job| (
                         job.id.clone(),
                         job_state_name(job.state),
                         job.progress.completed,
@@ -16938,12 +16994,12 @@ fn JobsPage() -> impl IntoView {
                             // pane cannot display different revisions of one job.
                             let id = job.id.clone();
                             let row_job = Memo::new(move |_| {
-                                session.jobs.get().into_iter().find(|job| job.id == id)
+                                session.job_store.jobs.get().into_iter().find(|job| job.id == id)
                             });
                             let active_id = job.id.clone();
                             let select_id = job.id.clone();
                             view! {
-                                <button class="job-row" class:active=move || session.selected_job.get().as_ref().is_some_and(|detail| detail.summary.id == active_id) on:click={
+                                <button class="job-row" class:active=move || session.job_store.selected.get().as_ref().is_some_and(|detail| detail.summary.id == active_id) on:click={
                                     move |_| {
                                         new_job_kind.set(String::new());
                                         selected_job_phase.set(None);
@@ -17007,7 +17063,7 @@ fn JobsPage() -> impl IntoView {
                                     }
                                 }>
                                     <option value="" prop:selected=move || selected_dataset.get().is_empty()>"Select dataset…"</option>
-                                    <For each=move || image_dataset_choices(&session.dataset_entries.get()) key=|choice| choice.dataset_id.clone() children=move |choice| {
+                                    <For each=move || image_dataset_choices(&session.catalog.get().entries) key=|choice| choice.dataset_id.clone() children=move |choice| {
                                         let selected_name = choice.dataset_id.clone();
                                         view! { <option value=choice.dataset_id prop:selected=move || selected_dataset.get() == selected_name>{choice.label}</option> }
                                     }/>
@@ -17019,7 +17075,7 @@ fn JobsPage() -> impl IntoView {
                                         let dataset_id = StoredValue::new(dataset.clone());
                                         view! {
                                             <span class="job-input-chip">
-                                                {move || image_dataset_choices(&session.dataset_entries.get()).into_iter()
+                                                {move || image_dataset_choices(&session.catalog.get().entries).into_iter()
                                                     .find(|choice| choice.dataset_id == dataset_id.get_value())
                                                     .map(|choice| choice.label).unwrap_or_else(|| dataset_id.get_value())}
                                                 <button type="button" title="Remove input" on:click=move |_| {
@@ -17040,7 +17096,7 @@ fn JobsPage() -> impl IntoView {
                             </Show>
                         </fieldset>
                     </Show>
-                    <Show when=move || !session.job_output_roots.get().is_empty()
+                    <Show when=move || !session.job_store.output_roots.get().is_empty()
                         && matches!(new_job_kind.get().as_str(), "sam" | "cellpose" | "stardist" | "register" | "collection" | "convert")>
                         <fieldset class="job-form-section">
                             <legend>"Output"</legend>
@@ -17049,7 +17105,7 @@ fn JobsPage() -> impl IntoView {
                             <label>"Output"
                                 <select prop:value=move || output_root.get() on:change=move |ev| output_root.set(event_target_value(&ev))>
                                     <option value="" disabled=move || matches!(new_job_kind.get().as_str(), "register" | "collection" | "convert")>{move || if matches!(new_job_kind.get().as_str(), "register" | "collection" | "convert") { "Select output location…" } else { "Input dataset" }}</option>
-                                    <For each=move || session.job_output_roots.get() key=|root| root.id.clone() children=move |root| view! {
+                                    <For each=move || session.job_store.output_roots.get() key=|root| root.id.clone() children=move |root| view! {
                                         <option value=root.id.clone()>{root.display_name}</option>
                                     }/>
                                 </select>
@@ -17065,7 +17121,7 @@ fn JobsPage() -> impl IntoView {
                         </div>
                         </fieldset>
                     </Show>
-                    <Show when=move || session.job_definitions.get().iter().any(|definition| definition.id == "image.convert-omezarr")>
+                    <Show when=move || session.job_store.definitions.get().iter().any(|definition| definition.id == "image.convert-omezarr")>
                         <div class="job-submit-panel selected" class:hidden=move || new_job_kind.get() != "convert"><h2>"Upload and convert image"</h2>
                             <p class="job-form-intro">"Select one or more microscopy images. Each image is uploaded and queued as a separate OME-Zarr conversion job."</p>
                             <fieldset class="job-form-section">
@@ -17140,7 +17196,7 @@ fn JobsPage() -> impl IntoView {
                             <Show when=move || !conversion_progress.get().is_empty()><div class="job-upload-progress">{move || conversion_progress.get()}</div></Show>
                         </div>
                     </Show>
-                    <Show when=move || session.job_definitions.get().iter().any(|definition| definition.id == "analysis.build-collection")>
+                    <Show when=move || session.job_store.definitions.get().iter().any(|definition| definition.id == "analysis.build-collection")>
                         <div class="job-submit-panel selected" class:hidden=move || new_job_kind.get() != "collection"><h2>"Build cross-dataset analysis"</h2>
                             <p class="job-form-intro">"Materialize compatible object tables from several images into one analysis collection. Compute PCA or UMAP from shared numeric features, or import existing coordinates."</p>
                             <fieldset class="job-form-section">
@@ -17159,7 +17215,7 @@ fn JobsPage() -> impl IntoView {
                                         view! { <div class="job-round-row collection-source-row">
                                             <label>"Dataset"<select on:change=move |ev| collection_sources.update(|sources| if let Some(source) = sources.get_mut(index) { source.dataset = event_target_value(&ev); })>
                                                 <option value="">"Select dataset…"</option>
-                                                <For each=move || image_dataset_choices(&session.dataset_entries.get()) key=|choice| choice.dataset_id.clone() children={ let chosen=source.dataset.clone(); move |choice| { let selected=choice.dataset_id==chosen; view!{<option value=choice.dataset_id prop:selected=selected>{choice.label}</option>} } }/>
+                                                <For each=move || image_dataset_choices(&session.catalog.get().entries) key=|choice| choice.dataset_id.clone() children={ let chosen=source.dataset.clone(); move |choice| { let selected=choice.dataset_id==chosen; view!{<option value=choice.dataset_id prop:selected=selected>{choice.label}</option>} } }/>
                                             </select></label>
                                             <label>"Object table"<input placeholder="cells" prop:value=source.table.clone() on:input=move |ev| collection_sources.update(|sources| if let Some(source) = sources.get_mut(index) { source.table = event_target_value(&ev); })/></label>
                                             <label>"Identity domain"<input placeholder="labels/cells" prop:value=source.identity_domain.clone() on:input=move |ev| collection_sources.update(|sources| if let Some(source) = sources.get_mut(index) { source.identity_domain = event_target_value(&ev); })/></label>
@@ -17321,7 +17377,7 @@ fn JobsPage() -> impl IntoView {
                             }/>
                         </div>
                     </div>
-                    <Show when=move || session.job_definitions.get().iter().any(|definition| definition.id == "dataset.register-merge")>
+                    <Show when=move || session.job_store.definitions.get().iter().any(|definition| definition.id == "dataset.register-merge")>
                         <div class="job-submit-panel selected" class:hidden=move || new_job_kind.get() != "register"><h2>"Register and merge rounds"</h2>
                             <p class="job-form-intro">"Align each round to the preceding round from their shared stain, chain the transforms back to the reference, and combine all channels into one OME-Zarr. This is the workflow used for 2079_merged_registered."</p>
                             <fieldset class="job-form-section">
@@ -17344,7 +17400,7 @@ fn JobsPage() -> impl IntoView {
                                                     registration_channels, registration_channel, registration_channel_revision);
                                             }>
                                                 <option value="" prop:selected=selected.is_empty()>"Select dataset…"</option>
-                                                <For each=move || image_dataset_choices(&session.dataset_entries.get()) key=|choice| choice.dataset_id.clone() children={
+                                                <For each=move || image_dataset_choices(&session.catalog.get().entries) key=|choice| choice.dataset_id.clone() children={
                                                     let selected = selected.clone();
                                                     move |choice| { let chosen = choice.dataset_id == selected; view! { <option value=choice.dataset_id prop:selected=chosen>{choice.label}</option> } }
                                                 }/>
@@ -17443,7 +17499,7 @@ fn JobsPage() -> impl IntoView {
                             </div>
                         </Show>
                     </div>
-                    <Show when=move || session.job_definitions.get().iter().any(|definition| matches!(definition.id.as_str(), "model.train-sam-decoder" | "model.train-sam2-decoder"))>
+                    <Show when=move || session.job_store.definitions.get().iter().any(|definition| matches!(definition.id.as_str(), "model.train-sam-decoder" | "model.train-sam2-decoder"))>
                         <div class="job-submit-panel selected" class:hidden=move || new_job_kind.get() != "train"><h2>"Train SAM decoder"</h2>
                             <p class="job-form-intro">"Create a new model revision from an immutable set of corrected labels. The parent supplies the encoder and starting decoder weights."</p>
                             <div class="job-submit-grid">
@@ -17509,7 +17565,7 @@ fn JobsPage() -> impl IntoView {
                                 }>"Train model"</button>
                         </div>
                     </Show>
-                    <Show when=move || session.job_definitions.get().iter().any(|definition| definition.id == "sam.whole-image")>
+                    <Show when=move || session.job_store.definitions.get().iter().any(|definition| definition.id == "sam.whole-image")>
                         <div class="job-submit-panel selected" class:hidden=move || new_job_kind.get() != "sam"><h2>"Whole-image SAM"</h2>
                             <p class="job-form-intro">"Segment a channel across a Z range with overlapping windows. Review keeps the result private until it is accepted."</p>
                             <div class="job-submit-grid">
@@ -17547,7 +17603,7 @@ fn JobsPage() -> impl IntoView {
                                 }>"Run whole-image SAM"</button>
                         </div>
                     </Show>
-                    <Show when=move || session.job_definitions.get().iter().any(|definition| definition.id == "cellpose.segment")>
+                    <Show when=move || session.job_store.definitions.get().iter().any(|definition| definition.id == "cellpose.segment")>
                         <div class="job-submit-panel selected" class:hidden=move || new_job_kind.get() != "cellpose"><h2>"Cellpose"</h2>
                             <p class="job-form-intro">"Run the server-configured Cellpose model and save its instance labels and object table."</p>
                             <div class="job-submit-grid">
@@ -17570,7 +17626,7 @@ fn JobsPage() -> impl IntoView {
                                 }>"Run Cellpose"</button>
                         </div>
                     </Show>
-                    <Show when=move || session.job_definitions.get().iter().any(|definition| definition.id == "stardist.segment")>
+                    <Show when=move || session.job_store.definitions.get().iter().any(|definition| definition.id == "stardist.segment")>
                         <div class="job-submit-panel selected" class:hidden=move || new_job_kind.get() != "stardist"><h2>"StarDist"</h2>
                             <p class="job-form-intro">"Run the server-configured StarDist model and save its instance labels and object table."</p>
                             <div class="job-submit-grid">
@@ -17593,7 +17649,7 @@ fn JobsPage() -> impl IntoView {
                                 }>"Run StarDist"</button>
                         </div>
                     </Show>
-                    <Show when=move || session.job_definitions.get().iter().any(|definition| definition.id == "analysis.bead-layer-distance")>
+                    <Show when=move || session.job_store.definitions.get().iter().any(|definition| definition.id == "analysis.bead-layer-distance")>
                         <div class="job-submit-panel selected" class:hidden=move || new_job_kind.get() != "beads">
                             <h2>"Bead to epithelium distance"</h2>
                             <p class="job-form-intro">"Fit the mucus top and epithelium, detect fluorescent beads, and measure vertical and closest 3D distances. Use an image with C-Blue beads in channel 0, AF488 epithelium in channel 1, and AF594 mucus in channel 2. The first timepoint is analyzed."</p>
@@ -17605,7 +17661,7 @@ fn JobsPage() -> impl IntoView {
                                     on:change=move |ev| bead_stained.set(event_target_checked(&ev))/>" Also measure stained epithelium (experimental)"</label>
                             </div>
                             <p class="hint">"The fitted surface is the default reference. AF488 structures in mucus can distort the experimental stained distance. Labels, tables and reports are stored in the input image."</p>
-                            <button class="accent-button" disabled=move || { session.readonly() || session.pending_job_submission.get().is_some() || selected_inputs.get().is_empty()
+                            <button class="accent-button" disabled=move || { session.readonly() || session.job_store.pending_submission.get().is_some() || selected_inputs.get().is_empty()
                                 || !bead_distance_cap.get().is_finite() || bead_distance_cap.get() <= 0.0 || bead_distance_cap.get() > 100000.0 }
                                 on:click=move |_| {
                                     session.submit_job_batch(
@@ -17617,7 +17673,7 @@ fn JobsPage() -> impl IntoView {
                                 }>{move || format!("Analyze {} image{}", selected_inputs.get().len(), if selected_inputs.get().len() == 1 { "" } else { "s" })}</button>
                         </div>
                     </Show>
-                    <Show when=move || session.job_definitions.get().iter().any(|definition| definition.id == "labels.measure")>
+                    <Show when=move || session.job_store.definitions.get().iter().any(|definition| definition.id == "labels.measure")>
                         <div class="job-submit-panel selected" class:hidden=move || new_job_kind.get() != "measure"><h2>"Measure label objects"</h2>
                             <p class="job-form-intro">"Read an existing label image and create a spatial object table with per-object measurements from the chosen intensity channel."</p>
                             <div class="job-submit-grid">
@@ -17632,7 +17688,7 @@ fn JobsPage() -> impl IntoView {
                                 <label><input type="checkbox" prop:checked=move || measure_replace.get()
                                     on:change=move |ev| measure_replace.set(event_target_checked(&ev))/>" Replace existing table"</label>
                             </div>
-                            <button class="accent-button" disabled=move || session.readonly() || session.pending_job_submission.get().is_some() || selected_inputs.get().is_empty()
+                            <button class="accent-button" disabled=move || session.readonly() || session.job_store.pending_submission.get().is_some() || selected_inputs.get().is_empty()
                                 || measure_label.get().trim().is_empty() || measure_result.get().trim().is_empty()
                                 on:click=move |_| {
                                     let payload = MeasureLabelsJobPayload {
@@ -17640,19 +17696,22 @@ fn JobsPage() -> impl IntoView {
                                         channel: measure_channel.get_untracked(), timepoint: measure_timepoint.get_untracked(),
                                         replace: measure_replace.get_untracked(),
                                     };
-                                    session.submit_job_batch(
-                                        "labels.measure",
-                                        selected_inputs.get_untracked(),
-                                        serde_json::to_value(payload).unwrap_or_default(),
-                                        launch_draft.get_untracked(),
-                                    );
+                                    match serde_json::to_value(payload) {
+                                        Ok(payload) => session.submit_job_batch(
+                                            "labels.measure",
+                                            selected_inputs.get_untracked(),
+                                            payload,
+                                            launch_draft.get_untracked(),
+                                        ),
+                                        Err(error) => session.fail(format!("Could not serialize measurement job: {error}")),
+                                    }
                                 }>{move || format!("Measure labels in {} image{}", selected_inputs.get().len(), if selected_inputs.get().len() == 1 { "" } else { "s" })}</button>
                         </div>
                     </Show>
                         </div>
                     </Show>
                     <Show when=move || new_job_kind.get().is_empty()>
-                    {move || session.selected_job.get().map(|detail| {
+                    {move || session.job_store.selected.get().map(|detail| {
                         let id_cancel = detail.summary.id.clone();
                         let id_pause = detail.summary.id.clone();
                         let id_resume = detail.summary.id.clone();
@@ -17677,7 +17736,7 @@ fn JobsPage() -> impl IntoView {
                             <button class="accent-button" disabled=move || session.readonly() on:click=move |_| session.job_action(id_approve.clone(), "approve")>"Publish"</button>
                             <button class="plain-button danger" disabled=move || session.readonly() on:click=move |_| session.job_action(id_reject.clone(), "reject")>"Reject"</button>
                         });
-                        let supports_pause = session.job_definitions.get_untracked().iter().any(|definition|
+                        let supports_pause = session.job_store.definitions.get_untracked().iter().any(|definition|
                             definition.id == detail.summary.definition_id && definition.supports_pause);
                         let pause_button = (supports_pause && detail.summary.state == JobLifecycleState::Running).then(|| view! {
                             <button class="plain-button" disabled=move || session.readonly() on:click=move |_| session.job_action(id_pause.clone(), "pause")>"Pause"</button>
@@ -17820,7 +17879,7 @@ fn JobsPage() -> impl IntoView {
                                     <img src=preview alt="Most recently completed movie frame"/>
                                 </section>
                             })}
-                            {move || session.selected_job_progress.get().map(|progress| {
+                            {move || session.job_store.selected_progress.get().map(|progress| {
                                 let selected = selected_job_phase.get();
                                 // Plans list every future phase from the start. Showing the last
                                 // phase therefore produced a static "0/N" grid while earlier
@@ -17886,19 +17945,19 @@ fn JobsPage() -> impl IntoView {
                                 <div class="job-section-heading">
                                     <button class="plain-button" on:click=move |_| session.download_job_log(id_stdout.clone(), "stdout")>"Download"</button>
                                 </div>
-                                <pre>{move || session.selected_job_stdout.get()}</pre>
+                                <pre>{move || session.job_store.selected_stdout.get()}</pre>
                             </details>
                             <details class="job-log-section">
                                 <summary>"Standard error"</summary>
                                 <div class="job-section-heading">
                                     <button class="plain-button" on:click=move |_| session.download_job_log(id_stderr.clone(), "stderr")>"Download"</button>
                                 </div>
-                                <Show when=move || !session.selected_job_stderr.get().is_empty() fallback=|| view! { <div class="hint">"No error output."</div> }>
-                                    <pre class="error">{move || session.selected_job_stderr.get()}</pre>
+                                <Show when=move || !session.job_store.selected_stderr.get().is_empty() fallback=|| view! { <div class="hint">"No error output."</div> }>
+                                    <pre class="error">{move || session.job_store.selected_stderr.get()}</pre>
                                 </Show>
                             </details>
                             <details><summary>"Blockflow events"</summary>
-                                <ol class="job-event-list">{move || session.selected_job_events.get().into_iter().map(|event| {
+                                <ol class="job-event-list">{move || session.job_store.selected_events.get().into_iter().map(|event| {
                                     let kind = event.get("type").and_then(|value| value.as_str()).unwrap_or("event").to_owned();
                                     let detail = serde_json::to_string(&event).unwrap_or_default();
                                     view! { <li><strong>{kind}</strong><code>{detail}</code></li> }
@@ -18072,23 +18131,6 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct MetadataFilter {
-    key: String,
-    mode: String,
-    value: String,
-}
-
-impl MetadataFilter {
-    fn label(&self) -> String {
-        match self.mode.as_str() {
-            "equals" => format!("{} = {}", self.key, self.value),
-            "absent" => format!("{} is absent", self.key),
-            _ => format!("{} is present", self.key),
-        }
-    }
-}
-
 fn saved_metadata_columns() -> HashSet<String> {
     window()
         .local_storage()
@@ -18161,98 +18203,6 @@ fn save_metadata_columns(columns: &HashSet<String>) {
     }
 }
 
-fn sorted_metadata_columns(columns: &HashSet<String>) -> Vec<String> {
-    let mut columns = columns.iter().cloned().collect::<Vec<_>>();
-    columns.sort();
-    columns
-}
-
-fn metadata_columns_present_in_rows(
-    preferred: &HashSet<String>,
-    rows: &[DatasetBrowserRow],
-) -> Vec<String> {
-    sorted_metadata_columns(preferred)
-        .into_iter()
-        .filter(|key| {
-            rows.iter().any(|row| {
-                let DatasetBrowserRow::Dataset { entry, .. } = row else {
-                    return false;
-                };
-                entry
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.properties.get(key))
-                    .is_some_and(|property| !metadata_property_text(property).trim().is_empty())
-            })
-        })
-        .collect()
-}
-
-fn filtered_dataset_entries(
-    entries: &[DatasetListEntry],
-    search: &str,
-    filters: &[MetadataFilter],
-) -> Vec<DatasetListEntry> {
-    let search = search.trim().to_ascii_lowercase();
-    entries
-        .iter()
-        .filter(|entry| {
-            (search.is_empty()
-                || entry.name.to_ascii_lowercase().contains(&search)
-                || entry.path.join("/").to_ascii_lowercase().contains(&search))
-                && filters.iter().all(|filter| {
-                    if entry.overlay_of.is_some() {
-                        return false;
-                    }
-                    let property = entry
-                        .metadata
-                        .as_ref()
-                        .and_then(|metadata| metadata.properties.get(&filter.key));
-                    match filter.mode.as_str() {
-                        "absent" => property.is_none(),
-                        "equals" => property.is_some_and(|property| {
-                            metadata_property_equals(property, &filter.value)
-                        }),
-                        _ => property.is_some(),
-                    }
-                })
-        })
-        .cloned()
-        .collect()
-}
-
-fn metadata_property_equals(property: &ImageMetadataProperty, candidate: &str) -> bool {
-    match property {
-        ImageMetadataProperty::Categorical { value, .. }
-        | ImageMetadataProperty::String { value, .. } => value == candidate,
-        ImageMetadataProperty::Boolean { value, .. } => candidate
-            .parse::<bool>()
-            .is_ok_and(|candidate| candidate == *value),
-        ImageMetadataProperty::Integer { value, .. } => candidate
-            .parse::<i64>()
-            .is_ok_and(|candidate| candidate == *value),
-        ImageMetadataProperty::Float { value, .. } => candidate
-            .parse::<f64>()
-            .is_ok_and(|candidate| candidate == *value),
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum DatasetBrowserRow {
-    Folder {
-        name: String,
-        key: String,
-        depth: usize,
-        open: bool,
-        plate: Option<PlateListEntry>,
-        descendant_plate_count: usize,
-    },
-    Dataset {
-        entry: DatasetListEntry,
-        depth: usize,
-    },
-}
-
 /// Human-facing tab text and its unabridged catalog location. Dataset IDs remain the stable keys
 /// used by routes and caches; they are often flattened or prefixed and make poor tab labels.
 fn dataset_tab_identity(
@@ -18284,199 +18234,6 @@ fn dataset_tab_identity(
         format!("{source}/{path}")
     };
     (label, title)
-}
-
-fn dataset_browser_rows(
-    entries: Vec<DatasetListEntry>,
-    expanded: &HashSet<String>,
-    filter_collapsed: &HashSet<String>,
-    plates: &[PlateListEntry],
-    catalog_directories: &[Vec<String>],
-    expand_all: bool,
-) -> Vec<DatasetBrowserRow> {
-    // Overlay stores contain only derived labels/tables and point back to an image. Present that
-    // relationship directly instead of sorting the overlay by its physical output path, which
-    // made a compact overlay look like an unrelated second image.
-    let mut overlays_by_image = HashMap::<String, Vec<DatasetListEntry>>::new();
-    let mut image_entries = Vec::new();
-    for entry in entries {
-        if let Some(image) = entry.overlay_of.clone() {
-            overlays_by_image.entry(image).or_default().push(entry);
-        } else {
-            image_entries.push(entry);
-        }
-    }
-    for overlays in overlays_by_image.values_mut() {
-        overlays.sort_by(|left, right| left.path.cmp(&right.path));
-    }
-    // Preserve the distinction between "the parent was filtered out" and "the parent exists but
-    // is hidden below a collapsed folder". Only the former may produce a standalone search
-    // result. Previously every overlay left in this map was appended at root, so collapsing an
-    // image's folder made its overlay escape the folder.
-    let present_image_names = image_entries
-        .iter()
-        .map(|entry| entry.name.clone())
-        .collect::<HashSet<_>>();
-    let mut directories = HashSet::<Vec<String>>::new();
-    for entry in &image_entries {
-        let folders = &entry.path[..entry.path.len().saturating_sub(1)];
-        for depth in 0..folders.len() {
-            directories.insert(folders[..=depth].to_vec());
-        }
-    }
-    // During a search, show only paths leading to a result. In the ordinary tree, include empty
-    // physical directories too so a newly created destination is visible before anything moves.
-    if !expand_all {
-        directories.extend(
-            catalog_directories
-                .iter()
-                .filter(|path| !path.is_empty())
-                .cloned(),
-        );
-    }
-    enum Item {
-        Folder(Vec<String>),
-        Dataset(DatasetListEntry),
-    }
-    let mut items = directories
-        .into_iter()
-        .map(Item::Folder)
-        .chain(image_entries.into_iter().map(Item::Dataset))
-        .collect::<Vec<_>>();
-    items.sort_by(|left, right| {
-        let left_path = match left {
-            Item::Folder(path) => path,
-            Item::Dataset(entry) => &entry.path,
-        };
-        let right_path = match right {
-            Item::Folder(path) => path,
-            Item::Dataset(entry) => &entry.path,
-        };
-        left_path
-            .cmp(right_path)
-            .then_with(|| matches!(right, Item::Folder(_)).cmp(&matches!(left, Item::Folder(_))))
-    });
-    let mut rows = Vec::new();
-    for item in items {
-        match item {
-            Item::Folder(path) => {
-                let ancestors_open = if expand_all {
-                    (1..path.len())
-                        .all(|depth| !filter_collapsed.contains(&path[..depth].join("/")))
-                } else {
-                    (1..path.len()).all(|depth| expanded.contains(&path[..depth].join("/")))
-                };
-                if !ancestors_open {
-                    continue;
-                }
-                let key = path.join("/");
-                let open = if expand_all {
-                    !filter_collapsed.contains(&key)
-                } else {
-                    expanded.contains(&key)
-                };
-                let plate = plates.iter().find(|plate| plate.path == path).cloned();
-                let descendant_plate_count = plates
-                    .iter()
-                    .filter(|plate| plate.path.starts_with(&path))
-                    .count();
-                rows.push(DatasetBrowserRow::Folder {
-                    name: path.last().cloned().unwrap_or_default(),
-                    key,
-                    depth: path.len().saturating_sub(1),
-                    open,
-                    plate,
-                    descendant_plate_count,
-                });
-            }
-            Item::Dataset(entry) => {
-                let folders = &entry.path[..entry.path.len().saturating_sub(1)];
-                let visible = if expand_all {
-                    (1..=folders.len())
-                        .all(|depth| !filter_collapsed.contains(&folders[..depth].join("/")))
-                } else {
-                    (1..=folders.len()).all(|depth| expanded.contains(&folders[..depth].join("/")))
-                };
-                if visible {
-                    let overlay_depth = folders.len() + 1;
-                    let overlays = overlays_by_image.remove(&entry.name).unwrap_or_default();
-                    rows.push(DatasetBrowserRow::Dataset {
-                        depth: folders.len(),
-                        entry,
-                    });
-                    rows.extend(
-                        overlays
-                            .into_iter()
-                            .map(|entry| DatasetBrowserRow::Dataset {
-                                entry,
-                                depth: overlay_depth,
-                            }),
-                    );
-                }
-            }
-        }
-    }
-    // Search/filter results can contain an overlay whose source image did not match the filter.
-    // Keep only those true orphans visible. If its parent is present in `image_entries`, then the
-    // parent was merely hidden by tree expansion and the overlay must remain hidden with it.
-    let mut orphaned = overlays_by_image
-        .into_iter()
-        .filter(|(parent, _)| {
-            standalone_overlay_search_result(expand_all, &present_image_names, parent)
-        })
-        .flat_map(|(_, overlays)| overlays)
-        .collect::<Vec<_>>();
-    orphaned.sort_by(|left, right| left.path.cmp(&right.path));
-    rows.extend(orphaned.into_iter().map(|entry| {
-        let depth = entry.path.len().saturating_sub(1);
-        DatasetBrowserRow::Dataset { entry, depth }
-    }));
-    rows
-}
-
-#[cfg(test)]
-mod catalog_tree_tests {
-    use super::*;
-
-    fn catalog_entry(name: &str, path: &[&str], overlay_of: Option<&str>) -> DatasetListEntry {
-        DatasetListEntry {
-            name: name.into(),
-            source_id: "test".into(),
-            path: path.iter().map(|part| (*part).into()).collect(),
-            absolute_path: None,
-            overlay_of: overlay_of.map(str::to_owned),
-            overlays: Vec::new(),
-            metadata: None,
-        }
-    }
-
-    #[test]
-    fn collapsed_parent_hides_its_overlay_instead_of_leaking_it_to_root() {
-        let rows = dataset_browser_rows(
-            vec![
-                catalog_entry("image", &["tecan", "image"], None),
-                catalog_entry(
-                    "image-overlay",
-                    &["derived", "image-overlay"],
-                    Some("image"),
-                ),
-            ],
-            &HashSet::new(),
-            &HashSet::new(),
-            &[],
-            &[],
-            false,
-        );
-
-        assert!(rows.iter().any(|row| matches!(
-            row,
-            DatasetBrowserRow::Folder { key, open: false, .. } if key == "tecan"
-        )));
-        assert!(!rows.iter().any(|row| matches!(
-            row,
-            DatasetBrowserRow::Dataset { entry, .. } if entry.name == "image-overlay"
-        )));
-    }
 }
 
 #[component]
@@ -19273,18 +19030,8 @@ enum RawTextureValues {
     Label(Option<Arc<[u32]>>),
 }
 
-#[derive(Default)]
-struct RawChunkCacheInner {
-    values: HashMap<RawChunkKey, Arc<SourceChunkValues>>,
-    order: VecDeque<RawChunkKey>,
-    pinned: HashMap<RawChunkKey, u32>,
-    in_flight: HashSet<RawChunkKey>,
-    bytes: usize,
-    budget: usize,
-}
-
-#[derive(Clone, Default)]
-struct RawChunkCache(Rc<RefCell<RawChunkCacheInner>>);
+#[derive(Clone)]
+struct RawChunkCache(Rc<RefCell<ResourceCache<RawChunkKey, Arc<SourceChunkValues>>>>);
 
 #[derive(Clone)]
 struct RawChunkRequest {
@@ -19304,10 +19051,10 @@ struct RawChunkKey {
 
 impl RawChunkCache {
     fn new(budget: usize) -> Self {
-        Self(Rc::new(RefCell::new(RawChunkCacheInner {
+        Self(Rc::new(RefCell::new(ResourceCache::new(
             budget,
-            ..RawChunkCacheInner::default()
-        })))
+            |values| values.byte_len(),
+        ))))
     }
 
     fn key(request: &RawChunkRequest) -> RawChunkKey {
@@ -19318,85 +19065,40 @@ impl RawChunkCache {
         }
     }
 
-    fn touch(inner: &mut RawChunkCacheInner, key: &RawChunkKey) {
-        inner.order.retain(|candidate| candidate != key);
-        inner.order.push_back(key.clone());
-    }
-
     fn get(&self, request: &RawChunkRequest) -> Option<Arc<SourceChunkValues>> {
         let key = Self::key(request);
-        let mut inner = self.0.borrow_mut();
-        let value = inner.values.get(&key).cloned();
-        if value.is_some() {
-            Self::touch(&mut inner, &key);
-        }
-        value
+        self.0.borrow_mut().get_cloned(&key)
     }
 
     fn contains(&self, request: &RawChunkRequest) -> bool {
-        self.get(request).is_some()
+        let key = Self::key(request);
+        self.0.borrow().contains(&key)
     }
 
     fn claim_fetch(&self, request: &RawChunkRequest) -> bool {
         let key = Self::key(request);
-        let mut inner = self.0.borrow_mut();
-        !inner.values.contains_key(&key) && inner.in_flight.insert(key)
+        self.0.borrow_mut().claim_fetch(key)
     }
 
     fn abandon_fetch(&self, request: &RawChunkRequest) {
-        self.0.borrow_mut().in_flight.remove(&Self::key(request));
+        self.0.borrow_mut().release_fetch(&Self::key(request));
     }
 
     fn is_in_flight(&self, request: &RawChunkRequest) -> bool {
-        self.0.borrow().in_flight.contains(&Self::key(request))
+        self.0.borrow().is_in_flight(&Self::key(request))
     }
 
     fn insert(&self, request: &RawChunkRequest, values: SourceChunkValues) {
         let key = Self::key(request);
-        let mut inner = self.0.borrow_mut();
-        inner.in_flight.remove(&key);
-        if let Some(previous) = inner.values.remove(&key) {
-            inner.bytes = inner.bytes.saturating_sub(previous.byte_len());
-        }
-        inner.order.retain(|candidate| candidate != &key);
-        inner.bytes += values.byte_len();
-        inner.values.insert(key.clone(), Arc::new(values));
-        inner.order.push_back(key.clone());
-        while inner.bytes > inner.budget && inner.order.len() > 1 {
-            let Some(oldest) = inner.order.pop_front() else {
-                break;
-            };
-            if inner.pinned.contains_key(&oldest) {
-                inner.order.push_back(oldest);
-                if inner
-                    .order
-                    .iter()
-                    .all(|candidate| inner.pinned.contains_key(candidate))
-                {
-                    break;
-                }
-                continue;
-            }
-            if let Some(evicted) = inner.values.remove(&oldest) {
-                inner.bytes = inner.bytes.saturating_sub(evicted.byte_len());
-            }
-        }
+        self.0.borrow_mut().insert(key, Arc::new(values));
     }
 
     fn pin(&self, request: &RawChunkRequest) {
-        let mut inner = self.0.borrow_mut();
-        *inner.pinned.entry(Self::key(request)).or_default() += 1;
+        self.0.borrow_mut().pin(Self::key(request));
     }
 
     fn unpin(&self, request: &RawChunkRequest) {
-        let key = Self::key(request);
-        let mut inner = self.0.borrow_mut();
-        if let Some(count) = inner.pinned.get_mut(&key) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                inner.pinned.remove(&key);
-            }
-        }
+        self.0.borrow_mut().unpin(&Self::key(request));
     }
 }
 
@@ -19567,221 +19269,60 @@ fn CalibratedPlaneTiles(
 #[component]
 fn RawPlaneCanvas(plane: Plane, cut: Signal<u32>) -> impl IntoView {
     let session = expect_context::<Session>();
-    let canvas = NodeRef::<leptos::html::Canvas>::new();
-    let calibrated = RwSignal::new_local(None::<(RawPlaneState, u32)>);
-    let generation = StoredValue::new(0_u64);
-    let pinned = StoredValue::new(Vec::<RawChunkRequest>::new());
-    let last_presented = StoredValue::new_local(None::<PresentedRawPlane>);
-    let unsupported = RwSignal::new(None::<String>);
-    on_cleanup(move || {
-        let cache = session.raw_chunk_cache.get_value();
-        for request in pinned.get_value() {
-            cache.unpin(&request);
-        }
-    });
-    Effect::new(move |_| {
-        // These reads are the complete semantic generation. Camera and LUT changes redraw;
-        // immutable cache identity deliberately excludes the display recipe.
-        let _ = session.dataset.get();
-        let _ = session.source_revision.get();
-        let _ = session.layers.get();
+    let cache = session.raw_chunk_cache.get_value();
+    let source = Signal::derive_local(move || {
+        // This is the semantic render input. Presentation/fetch lifecycle is owned by the shared
+        // RawPlaneSurface used by both the main and analysis viewers.
+        let dataset = session.dataset.get()?;
+        let shape_xyz = session.voxel_shape.get()?;
         let current_label_layers = session.label_layers.get();
         let current_hovered_labels = session.hovered_labels.get();
-        let _ = session.slice_windows.get();
-        let _ = session.focus.get();
-        let _ = session.zoom_2d.get();
-        let _ = session.timepoint.get();
         let _ = session.layout_tick.get();
         let _ = session.tile_generation.get();
-        let wanted_cut = cut.get();
-        let Some(canvas_element) = canvas.get() else {
-            return;
-        };
-        let Some(dataset) = session.dataset.get_untracked() else {
-            return;
-        };
-        let Some(shape_xyz) = session.voxel_shape.get_untracked() else {
-            return;
-        };
-        let state = RawPlaneState {
-            origin: session.origin.get_untracked(),
-            dataset,
-            source_revision: session.source_revision.get_untracked(),
-            label_revision: session.feature_generation.get_untracked(),
-            shape_xyz,
-            pyramid_shapes_xyz: session.pyramid_shapes_xyz.get_untracked(),
-            spacing_xyz: session.voxel_spacing.get_untracked(),
-            layers: session.layers.get_untracked(),
-            windows: session.slice_windows.get_untracked(),
-            focus: session.focus.get_untracked(),
-            zoom: *session.zoom_2d.get_untracked().get(plane),
-            timepoint: session.timepoint.get_untracked(),
-            cache: session.raw_chunk_cache.get_value(),
-            labels: current_label_layers
-                .into_iter()
-                .filter(|layer| {
-                    layer.visible && label_supports_plane(layer.summary.shape_xyz, plane)
-                })
-                .map(|layer| RawLabelLayer {
-                    identity_generation: Session::identity_generation(&layer)
-                        .and_then(|value| serde_json::to_string(value).ok()),
-                    selected: layer.selections().map(|value| value.id).collect(),
-                    hovered: current_hovered_labels
-                        .iter()
-                        .filter(|(name, _)| name == &layer.summary.name && layer.hover_outline)
-                        .map(|(_, value)| value.id)
-                        .filter(|id| *id != 0)
-                        .collect(),
-                    summary: layer.summary,
-                    opacity: layer.opacity as f32,
-                    outline: layer.outline,
-                    isolate: layer.isolate,
-                    color_domain: layer.color_domain,
-                })
-                .collect(),
-            label_cache: session.label_tile_cache.get_value(),
-            source_plan_cache: session.source_plan_cache.get_value(),
-        };
-        if !raw_plane_source_grid_eligible(&state.layers) {
-            generation.update_value(|value| *value = value.wrapping_add(1));
-            calibrated.set(Some((state, wanted_cut)));
-            unsupported.set(None);
-            return;
-        }
-        calibrated.set(None);
-        let identity = RawPlaneIdentity {
-            dataset: state.dataset.clone(),
-            source_revision: state.source_revision.clone(),
-            timepoint: state.timepoint,
-            cut: wanted_cut,
-            display_key: raw_plane_display_key(&state),
-        };
-        let (fallback_width, fallback_height) = physical_size(&canvas_element.clone().into());
-        let mut progressive_fallback = None;
-        if let Some(mut fallback) = last_presented
-            .get_value()
-            .filter(|presented| presented.identity == identity)
-        {
-            reproject_raw_plane_tiles(
-                &state,
-                plane,
-                [fallback_width, fallback_height],
-                &mut fallback.tiles,
-            );
-            let _ = present_raw_plane_tiles(
-                &canvas_element,
-                fallback_width,
-                fallback_height,
-                &fallback.tiles,
-                false,
-            );
-            progressive_fallback = Some(fallback.tiles);
-        }
-        let current = generation.get_value().wrapping_add(1);
-        generation.set_value(current);
-        spawn_local(async move {
-            let canvas_element: web_sys::HtmlCanvasElement = canvas_element.clone();
-            let draw_cache = state.cache.clone();
-            if let Ok((width, height, tiles, desired, complete)) = build_raw_plane_tiles(
-                state.clone(),
-                plane,
-                wanted_cut,
-                &canvas_element,
-                false,
-                None,
-            )
-            .await
-            {
-                if generation.try_get_value() == Some(current) && complete {
-                    match present_raw_plane_tiles(&canvas_element, width, height, &tiles, true) {
-                        Ok(_) => {
-                            last_presented.set_value(Some(PresentedRawPlane {
-                                identity: identity.clone(),
-                                tiles,
-                            }));
-                            for request in &desired {
-                                draw_cache.pin(request);
-                            }
-                            let previous = pinned.try_get_value().unwrap_or_default();
-                            let _ = pinned.try_set_value(desired);
-                            for request in &previous {
-                                draw_cache.unpin(request);
-                            }
-                            unsupported.set(None);
-                        }
-                        Err(error) => unsupported.set(Some(error)),
-                    }
-                    // A warm redraw is complete. Do not rebuild and marshal every tile into JS a
-                    // second time merely because the fetch path would discover nothing missing.
-                    return;
-                }
-            }
-            if generation.try_get_value() != Some(current) {
-                return;
-            }
-            gloo_timers::future::TimeoutFuture::new(PLANE_FETCH_SETTLE_MS).await;
-            if generation.try_get_value() != Some(current) {
-                return;
-            }
-            let mut batch_chunks = RAW_FIRST_BATCH_CHUNKS;
-            loop {
-                let outcome = build_raw_plane_tiles(
-                    state.clone(),
-                    plane,
-                    wanted_cut,
-                    &canvas_element,
-                    true,
-                    Some(batch_chunks),
-                )
-                .await;
-                if generation.try_get_value() != Some(current) {
-                    return;
-                }
-                let (width, height, tiles, desired, complete) = match outcome {
-                    Ok(value) => value,
-                    Err(message) => {
-                        unsupported.set(Some(message));
-                        return;
-                    }
-                };
-                let draw_tiles =
-                    progressive_raw_plane_tiles(progressive_fallback.as_deref(), &tiles, complete);
-                if let Err(message) =
-                    present_raw_plane_tiles(&canvas_element, width, height, &draw_tiles, true)
-                {
-                    unsupported.set(Some(message));
-                    return;
-                }
-                unsupported.set(None);
-                if complete {
-                    last_presented.set_value(Some(PresentedRawPlane {
-                        identity: identity.clone(),
-                        tiles,
-                    }));
-                    for request in &desired {
-                        draw_cache.pin(request);
-                    }
-                    let previous = pinned.try_get_value().unwrap_or_default();
-                    let _ = pinned.try_set_value(desired);
-                    for request in &previous {
-                        draw_cache.unpin(request);
-                    }
-                    return;
-                }
-                batch_chunks = RAW_BULK_BATCH_CHUNKS;
-                // Let the browser present this refinement before scheduling the next fetch.
-                gloo_timers::future::TimeoutFuture::new(0).await;
-            }
-        });
+        Some((
+            RawPlaneState {
+                origin: session.origin.get(),
+                dataset,
+                source_revision: session.source_revision.get(),
+                label_revision: session.feature_generation.get(),
+                shape_xyz,
+                pyramid_shapes_xyz: session.pyramid_shapes_xyz.get(),
+                spacing_xyz: session.voxel_spacing.get(),
+                layers: session.layers.get(),
+                windows: session.slice_windows.get(),
+                focus: session.focus.get(),
+                zoom: *session.zoom_2d.get().get(plane),
+                timepoint: session.timepoint.get(),
+                cache: cache.clone(),
+                labels: current_label_layers
+                    .into_iter()
+                    .filter(|layer| {
+                        layer.visible && label_supports_plane(layer.summary.shape_xyz, plane)
+                    })
+                    .map(|layer| RawLabelLayer {
+                        identity_generation: Session::identity_generation(&layer)
+                            .and_then(|value| serde_json::to_string(value).ok()),
+                        selected: layer.selections().map(|value| value.id).collect(),
+                        hovered: current_hovered_labels
+                            .iter()
+                            .filter(|(name, _)| name == &layer.summary.name && layer.hover_outline)
+                            .map(|(_, value)| value.id)
+                            .filter(|id| *id != 0)
+                            .collect(),
+                        summary: layer.summary,
+                        opacity: layer.opacity as f32,
+                        outline: layer.outline,
+                        isolate: layer.isolate,
+                        color_domain: layer.color_domain,
+                    })
+                    .collect(),
+                label_cache: session.label_tile_cache.get_value(),
+                source_plan_cache: session.source_plan_cache.get_value(),
+            },
+            cut.get(),
+        ))
     });
-    view! {
-        <canvas class="raw-plane-canvas" node_ref=canvas
-            style:visibility=move || if calibrated.get().is_some() { "hidden" } else { "visible" }></canvas>
-        <CalibratedPlaneTiles plane=plane state=calibrated/>
-        {move || unsupported.get().map(|message| view! {
-            <div class="pane-empty raw-plane-error">{message}</div>
-        })}
-    }
+    view! { <RawPlaneSurface plane=plane source=source/> }
 }
 
 /// Until every preferred-level source chunk is ready, retain the previous complete intensity
@@ -23372,7 +22913,7 @@ fn VolumePane() -> impl IntoView {
                 .is_some_and(|frame| frame.presentation_key == wanted)
             {
                 session.repaint_cached_volume_frame();
-            } else if session.volume_inflight.get_value().is_none() {
+            } else if session.active_volume_request_id().is_none() {
                 session.request_volume();
             }
         });
@@ -24895,7 +24436,8 @@ fn BuildPyramidAction(dataset: String) -> impl IntoView {
     let dataset = StoredValue::new(dataset);
     let available = move || {
         session
-            .job_definitions
+            .job_store
+            .definitions
             .get()
             .iter()
             .any(|definition| definition.id == BUILD_PYRAMID_DEFINITION)
@@ -24904,7 +24446,7 @@ fn BuildPyramidAction(dataset: String) -> impl IntoView {
         <Show when=available>
             {move || {
                 let target = dataset.get_value();
-                let job = session.pyramid_job.get().filter(|job| job.dataset == target);
+                let job = session.job_store.pyramid.get().filter(|job| job.dataset == target);
                 let has_levels = session
                     .layers
                     .get()
@@ -25302,7 +24844,7 @@ fn BulkMetadataEditor(open: RwSignal<bool>, selected: RwSignal<HashSet<String>>)
                         let key = row.get().key.trim().to_owned();
                         if key.is_empty() { return "Choose a key to inspect the selection.".to_owned(); }
                         let selection = selected.get();
-                        let entries = session.dataset_entries.get();
+                        let entries = session.catalog.get().entries;
                         let targets = entries.iter().filter(|entry| selection.contains(&entry.name)).collect::<Vec<_>>();
                         let present = targets.iter().filter(|entry| entry.metadata.as_ref().is_some_and(|metadata| metadata.properties.contains_key(&key))).count();
                         let unavailable = targets.iter().filter(|entry| entry.metadata.as_ref().is_none_or(|metadata| !metadata.writable || metadata.error.is_some())).count();
@@ -25320,7 +24862,7 @@ fn BulkMetadataEditor(open: RwSignal<bool>, selected: RwSignal<HashSet<String>>)
                             };
                             let operation = match operation { Ok(operation) => operation, Err(error) => { message.set(Some(error)); return; } };
                             let ids = selected.get_untracked().into_iter().collect::<Vec<_>>();
-                            let entries = session.dataset_entries.get_untracked();
+                            let entries = session.catalog.get_untracked().entries;
                             let affected = entries.iter().filter(|entry| ids.contains(&entry.name)).filter(|entry| {
                                 let existing = entry.metadata.as_ref().and_then(|metadata| metadata.properties.get(draft.key.trim()));
                                 match &operation {

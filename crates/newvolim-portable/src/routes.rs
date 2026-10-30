@@ -12,7 +12,7 @@ use crate::session::{
     portable_scalar_type, LocalLayerRenderRequest, LocalSession, SpatialChunkRegion,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use newvolim_protocol::OrthogonalPlane;
+use newvolim_protocol::{Axis3, OrthogonalPlane, PlaneFrame, Xyz};
 use newvolim_render::{
     annotation_overlay, pick_annotation_overlays, project_annotation_overlays, AnnotationProjector,
     ColorEncoding, ColorFormat, DepthAttachment, FrameProgress, LayerRenderLimits, OverlayStyle,
@@ -1687,6 +1687,34 @@ pub enum RouteRenderer {
     Native,
 }
 
+/// Ownership of overlays after a route has produced its image attachment. Keep this decision
+/// beside the renderer identity: callers must not independently guess which annotations were
+/// already drawn or which physical surfaces were integrated into the ray march.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RouteOverlayPlan {
+    pub composite_annotations: bool,
+    pub physical_surfaces_are_integrated: bool,
+}
+
+impl RouteRenderer {
+    pub const fn overlay_plan(self) -> RouteOverlayPlan {
+        match self {
+            Self::Demand => RouteOverlayPlan {
+                composite_annotations: true,
+                physical_surfaces_are_integrated: true,
+            },
+            Self::Palace => RouteOverlayPlan {
+                composite_annotations: true,
+                physical_surfaces_are_integrated: false,
+            },
+            Self::Native => RouteOverlayPlan {
+                composite_annotations: false,
+                physical_surfaces_are_integrated: false,
+            },
+        }
+    }
+}
+
 /// The one frame a route displays for a request: colour, **physical** first-opacity distances,
 /// and the physical ray each pixel was marched along.
 ///
@@ -2079,14 +2107,19 @@ pub fn render_native_portable_scene_camera_draw_for_session(
     // demand first — the scene pass decides which chunks it needs, so the webview-supplied chunk
     // region is not consulted — then the region-based Palace scene, then the native recorder.
     let (attachments, renderer) = scene_route_frame_for_display(session, request)?;
-    let attachments = match renderer {
+    let overlay_plan = renderer.overlay_plan();
+    let attachments = if overlay_plan.composite_annotations {
         // A projected record Palace rejects is an error here rather than a quiet switch to the
         // native recorder: that switch would put a different surface on screen from the one the
         // pick command tests against.
-        RouteRenderer::Demand | RouteRenderer::Palace => {
-            composite_palace_scene_annotations(session, request, attachments)?
-        }
-        RouteRenderer::Native => attachments,
+        composite_palace_scene_annotations_inner(
+            session,
+            request,
+            attachments,
+            overlay_plan.physical_surfaces_are_integrated,
+        )?
+    } else {
+        attachments
     };
     FramePayload::portable_frame_attachments(attachments)
 }
@@ -4709,13 +4742,10 @@ pub fn layer_chunk_words(
     }
     // Raw source consumers composite in WebGL/WebGPU and are not constrained by Palace's
     // statically bound four-layer/four-channel shader interface.
-    let limits = LayerRenderLimits::new(usize::MAX, usize::MAX);
     let request = session
-        .local_layer_render_requests_at_level(limits, level)
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .find(|request| request.layer.layer_id.0 == layer_id)
-        .ok_or_else(|| format!("layer {layer_id} is not in the render plan"))?;
+        .local_layer_source_request_at_level(newvolim_scene::LayerId(layer_id), level, source_index)
+        .map_err(|error| error.to_string())?;
+    let limits = LayerRenderLimits::new(usize::MAX, usize::MAX);
     let counts: [u32; 3] = std::array::from_fn(|axis| {
         request
             .source
@@ -4754,13 +4784,10 @@ pub fn layer_chunk_native(
     if chunks_xyz.is_empty() {
         return Err("native chunk request is empty".into());
     }
-    let limits = LayerRenderLimits::new(usize::MAX, usize::MAX);
     let request = session
-        .local_layer_render_requests_at_level(limits, level)
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .find(|request| request.layer.layer_id.0 == layer_id)
-        .ok_or_else(|| format!("layer {layer_id} is not in the render plan"))?;
+        .local_layer_source_request_at_level(newvolim_scene::LayerId(layer_id), level, source_index)
+        .map_err(|error| error.to_string())?;
+    let limits = LayerRenderLimits::new(usize::MAX, usize::MAX);
     let counts: [u32; 3] = std::array::from_fn(|axis| {
         request
             .source
@@ -4801,44 +4828,33 @@ pub fn layer_chunk_native_plane(
     layer_id: u64,
     level: u32,
     source_index: u32,
-    chunks_xyz: &[[u32; 3]],
-    h_axis: usize,
-    v_axis: usize,
-    cut_axis: usize,
+    chunks_xyz: &[Xyz<u32>],
+    frame: PlaneFrame,
     cut: u32,
 ) -> Result<(crate::session::NativeChunkScalar, Vec<Vec<u8>>), String> {
-    let axes = [h_axis, v_axis, cut_axis];
-    if axes.iter().any(|axis| *axis >= 3)
-        || h_axis == v_axis
-        || h_axis == cut_axis
-        || v_axis == cut_axis
-    {
-        return Err("plane axes must be a permutation of XYZ".into());
-    }
-    let limits = LayerRenderLimits::new(usize::MAX, usize::MAX);
     let request = session
-        .local_layer_render_requests_at_level(limits, level)
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .find(|request| request.layer.layer_id.0 == layer_id)
-        .ok_or_else(|| format!("layer {layer_id} is not in the render plan"))?;
-    let dimensions =
-        std::array::from_fn::<_, 3, _>(|axis| request.source.spatial_shape(axis) as u32);
-    let chunk_shape =
-        std::array::from_fn::<_, 3, _>(|axis| request.source.spatial_chunk_shape(axis) as u32);
-    if cut >= dimensions[cut_axis] {
+        .local_layer_source_request_at_level(newvolim_scene::LayerId(layer_id), level, source_index)
+        .map_err(|error| error.to_string())?;
+    let limits = LayerRenderLimits::new(usize::MAX, usize::MAX);
+    let dimensions = Xyz::from_fn(|axis| request.source.spatial_shape(axis.index()) as u32);
+    let chunk_shape = Xyz::from_fn(|axis| request.source.spatial_chunk_shape(axis.index()) as u32);
+    if cut >= dimensions[frame.cut] {
         return Err(format!(
             "plane cut {cut} is outside source dimension {}",
-            dimensions[cut_axis]
+            dimensions[frame.cut]
         ));
     }
-    let counts =
-        std::array::from_fn::<_, 3, _>(|axis| dimensions[axis].div_ceil(chunk_shape[axis]));
+    let counts = Xyz::from_fn(|axis| dimensions[axis].div_ceil(chunk_shape[axis]));
     let chunk_indices = chunks_xyz
         .iter()
         .map(|chunk| {
-            (chunk[0] < counts[0] && chunk[1] < counts[1] && chunk[2] < counts[2])
-                .then(|| chunk[0] + counts[0] * (chunk[1] + counts[1] * chunk[2]))
+            (chunk[Axis3::X] < counts[Axis3::X]
+                && chunk[Axis3::Y] < counts[Axis3::Y]
+                && chunk[Axis3::Z] < counts[Axis3::Z])
+                .then(|| {
+                    chunk[Axis3::X]
+                        + counts[Axis3::X] * (chunk[Axis3::Y] + counts[Axis3::Y] * chunk[Axis3::Z])
+                })
                 .ok_or_else(|| format!("chunk {chunk:?} is outside the {counts:?} grid"))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -4856,16 +4872,17 @@ pub fn layer_chunk_native_plane(
         .iter()
         .zip(chunks)
         .map(|(chunk_xyz, bytes)| {
-            let origin = std::array::from_fn::<_, 3, _>(|axis| chunk_xyz[axis] * chunk_shape[axis]);
-            let extent = std::array::from_fn::<_, 3, _>(|axis| {
+            let origin = Xyz::from_fn(|axis| chunk_xyz[axis] * chunk_shape[axis]);
+            let extent = Xyz::from_fn(|axis| {
                 chunk_shape[axis].min(dimensions[axis].saturating_sub(origin[axis]))
             });
-            if cut < origin[cut_axis] || cut >= origin[cut_axis] + extent[cut_axis] {
+            if cut < origin[frame.cut] || cut >= origin[frame.cut] + extent[frame.cut] {
                 return Err(format!(
                     "chunk {chunk_xyz:?} does not intersect plane cut {cut}"
                 ));
             }
             let expected = extent
+                .0
                 .iter()
                 .try_fold(width, |bytes, extent| bytes.checked_mul(*extent as usize));
             if expected != Some(bytes.len()) {
@@ -4875,18 +4892,20 @@ pub fn layer_chunk_native_plane(
                     expected
                 ));
             }
-            let local_cut = cut - origin[cut_axis];
-            let mut output =
-                Vec::with_capacity(extent[h_axis] as usize * extent[v_axis] as usize * width);
-            for v in 0..extent[v_axis] {
-                for h in 0..extent[h_axis] {
-                    let mut local = [0_u32; 3];
-                    local[h_axis] = h;
-                    local[v_axis] = v;
-                    local[cut_axis] = local_cut;
-                    let index = local[0] as usize
-                        + extent[0] as usize
-                            * (local[1] as usize + extent[1] as usize * local[2] as usize);
+            let local_cut = cut - origin[frame.cut];
+            let mut output = Vec::with_capacity(
+                extent[frame.horizontal] as usize * extent[frame.vertical] as usize * width,
+            );
+            for v in 0..extent[frame.vertical] {
+                for h in 0..extent[frame.horizontal] {
+                    let mut local = Xyz([0_u32; 3]);
+                    local[frame.horizontal] = h;
+                    local[frame.vertical] = v;
+                    local[frame.cut] = local_cut;
+                    let index = local[Axis3::X] as usize
+                        + extent[Axis3::X] as usize
+                            * (local[Axis3::Y] as usize
+                                + extent[Axis3::Y] as usize * local[Axis3::Z] as usize);
                     output.extend_from_slice(&bytes[index * width..(index + 1) * width]);
                 }
             }
@@ -5848,6 +5867,46 @@ mod tests {
             layer_chunk_words(&session, layer_id.0, 1, 0, &[[2, 0, 0]]).is_err(),
             "outside the grid"
         );
+        let summary = session.layer_channels()[0].channels[0].clone();
+        session
+            .set_channel_state(
+                layer_id,
+                0,
+                ChannelState {
+                    enabled: false,
+                    color_srgb: summary.color_srgb,
+                    window: ChannelWindow::new(summary.window_start, summary.window_end).unwrap(),
+                    opacity: summary.opacity,
+                    inverted: summary.inverted,
+                    volume_mode: newvolim_scene::ChannelVolumeMode::Volume,
+                    isosurface_value: 0.0,
+                },
+            )
+            .unwrap();
+        assert!(session
+            .local_layer_render_requests(limits)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            layer_chunk_words(&session, layer_id.0, 1, 0, &[[1, 1, 0]]).unwrap()[0],
+            words[0],
+            "immutable source access must not depend on display enablement"
+        );
+        session
+            .set_channel_state(
+                layer_id,
+                0,
+                ChannelState {
+                    enabled: true,
+                    color_srgb: summary.color_srgb,
+                    window: ChannelWindow::new(summary.window_start, summary.window_end).unwrap(),
+                    opacity: summary.opacity,
+                    inverted: summary.inverted,
+                    volume_mode: newvolim_scene::ChannelVolumeMode::Volume,
+                    isosurface_value: 0.0,
+                },
+            )
+            .unwrap();
 
         // Level choice: the whole store seen at zoom 1 needs level 1; close to the volume the
         // camera's level 0 stands (a fraction of it may be the working set).

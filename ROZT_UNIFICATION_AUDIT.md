@@ -4,6 +4,25 @@ Status: audit and refactoring proposal, 2026-10-30. This document records eviden
 order; it does not authorize deleting compatibility paths without the stated characterization or
 migration checks.
 
+## Implementation update — 2026-10-30
+
+The first unification pass is implemented. `Session` now composes owned catalog, jobs, and tokened
+tab-workspace stores; catalog rows are a pure tested projection. Main and Analysis use one
+`RawPlaneSurface`, one generation/semantic-key lifecycle, and shared bounded cache coordination;
+the old canvases were removed. The 3-D server/WebGPU path uses the same lifecycle contract.
+
+The server now has a capability-checked render plan and refuses the old root-only Vulkan fallback
+when it cannot preserve the scientific display. Overlay ownership is explicit at the planner/
+executor boundary. Source-chunk routes share immutable validation/read coordination. Built-in jobs
+bind IDs, versions, and payloads through typed definitions, while catalog and core job HTTP types
+and endpoints live in `newvolim-protocol`.
+
+Every supported dataset publication has a persisted monotonic `DatasetVersion`. Versions are part
+of source/cache identities, job drafts pin concrete versions, in-place and separate job outputs
+bump them before becoming visible, and external publishers have an explicit invalidation endpoint.
+The remaining legacy/removal work described below is incremental scope, not a prerequisite for
+these invariants.
+
 ## Executive summary
 
 ROZT has strong low-level pieces—strict Rust payloads, versioned snapshots, a fail-closed access

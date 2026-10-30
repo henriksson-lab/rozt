@@ -11,6 +11,21 @@ placement is semantically unclear and visually disconnected from both job creati
 details; redesign them as explicit destinations within the Jobs page rather than leaving them in
 the toolbar.
 
+## 2026-10-30 — ownership, contracts, and cache correctness
+
+The eight-part unification pass in `ROZT_UNIFICATION_AUDIT.md` is implemented. The important
+operational invariant is that a displayed frame is accepted only for its current dataset version,
+semantic render key, and request generation. Main/Analysis 2-D rendering now shares one plane
+surface and resource cache; 3-D server/WebGPU rendering has the same typed lifecycle. Catalog,
+jobs, and tab restoration have independent owned stores instead of refresh-countdown coupling.
+
+Dataset versions are monotonic and persisted below the server state directory. ROZT job outputs
+bump them and evict sessions before publication; external writers must call
+`POST /v1/datasets/{dataset}/invalidate`. Job drafts pin concrete versions. The server refuses a
+renderer fallback that would lose a channel, LUT, transform, or overlay. Catalog and job wire
+contracts, built-in job definitions, endpoint descriptors, and source-chunk validation are shared
+Rust types rather than parallel JSON/string conventions.
+
 ## 2026-10-27 — graph-heavy Palace rotation path
 
 All six graph-rendering optimizations in `PALACE_RENDERING_OVERHAUL.md` are implemented. A socket
