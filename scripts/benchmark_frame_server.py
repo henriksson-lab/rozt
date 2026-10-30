@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measure a running newvolim frame server without trusting a successful HTTP status alone.
 
-The server's ``Server-Timing: render;dur=…`` value covers its blocking Palace/PNG interval.
+The server's ``Server-Timing: render;dur=…`` value covers its blocking render/encode interval.
 This client reports that separately from wall-clock request duration, which also includes queue
 wait, loopback/network transfer, and HTTP body read. It validates every response as a PNG before
 including it in summary statistics.
@@ -31,7 +31,7 @@ SERVER_TIMING_METRIC = re.compile(
 class Sample:
     end_to_end_ms: float
     render_ms: float
-    png_bytes: int
+    image_bytes: int
     route: str
     phases_ms: dict[str, float]
 
@@ -76,16 +76,23 @@ def frame_sample(
                 float(match.group(2)) if match.group(2) is not None else None,
                 match.group(3),
             )
-    if content_type != "image/png" or not body.startswith(PNG_SIGNATURE):
+    is_png = content_type == "image/png" and body.startswith(PNG_SIGNATURE)
+    is_webp = (
+        content_type == "image/webp"
+        and len(body) >= 12
+        and body[:4] == b"RIFF"
+        and body[8:12] == b"WEBP"
+    )
+    if not (is_png or is_webp):
         raise RuntimeError(
-            f"frame response is not a PNG (content type {content_type!r}, {len(body)} bytes)"
+            f"frame response is not a supported image (content type {content_type!r}, {len(body)} bytes)"
         )
     if "render" not in metrics or metrics["render"][0] is None:
         raise RuntimeError(f"frame response has no parseable render Server-Timing value: {timing!r}")
     return Sample(
         end_to_end_ms=elapsed_ms,
         render_ms=float(metrics["render"][0]),
-        png_bytes=len(body),
+        image_bytes=len(body),
         route=metrics.get("route", (None, "unknown"))[1] or "unknown",
         phases_ms={
             name: duration
@@ -109,7 +116,7 @@ def summary(samples: list[Sample]) -> dict[str, object]:
         "requests": len(samples),
         "endToEndMs": stats([sample.end_to_end_ms for sample in samples]),
         "renderMs": stats([sample.render_ms for sample in samples]),
-        "pngBytes": sorted({sample.png_bytes for sample in samples}),
+        "imageBytes": sorted({sample.image_bytes for sample in samples}),
         "routes": sorted({sample.route for sample in samples}),
         "phasesMs": {
             name: stats([sample.phases_ms[name] for sample in samples if name in sample.phases_ms])
@@ -150,6 +157,23 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--zoom", type=float, default=1.0)
     parser.add_argument(
+        "--isosurface-value",
+        type=float,
+        help="render source channel zero as an isosurface through a typed scene snapshot",
+    )
+    parser.add_argument(
+        "--single-channel",
+        action="store_true",
+        help="render only source channel zero through a typed volume scene snapshot",
+    )
+    parser.add_argument("--channel-window", default="0,65535")
+    parser.add_argument("--channel-opacity", type=float, default=1.0)
+    parser.add_argument(
+        "--lossy-interactive",
+        action="store_true",
+        help="request the browser's optional lossy WebP codec for moving frames",
+    )
+    parser.add_argument(
         "--view-scope",
         help="send the same tab-scoping header as the browser",
     )
@@ -171,6 +195,18 @@ def parse_args() -> argparse.Namespace:
         parser.error("--max-settle-requests must be positive")
     if arguments.timeout_seconds <= 0:
         parser.error("--timeout-seconds must be positive")
+    try:
+        arguments.channel_window = [float(value) for value in arguments.channel_window.split(",")]
+    except ValueError:
+        parser.error("--channel-window must contain two finite comma-separated numbers")
+    if (
+        len(arguments.channel_window) != 2
+        or not all(math.isfinite(value) for value in arguments.channel_window)
+        or arguments.channel_window[0] >= arguments.channel_window[1]
+    ):
+        parser.error("--channel-window must contain two increasing finite values")
+    if not 0.0 <= arguments.channel_opacity <= 1.0:
+        parser.error("--channel-opacity must be in 0..=1")
     if arguments.view_scope is not None and not re.fullmatch(
         r"[A-Za-z0-9_-]{1,96}", arguments.view_scope
     ):
@@ -187,7 +223,50 @@ def main() -> int:
         "orbitX": arguments.orbit_x,
         "orbitY": arguments.orbit_y,
         "zoom": arguments.zoom,
+        "lossyInteractive": arguments.lossy_interactive,
     }
+    if arguments.single_channel or arguments.isosurface_value is not None:
+        if arguments.isosurface_value is not None and not math.isfinite(
+            arguments.isosurface_value
+        ):
+            raise ValueError("--isosurface-value must be finite")
+        payload["movieScene"] = {
+            "camera": {
+                "orientation": [0.0, 0.0, 0.0, 1.0],
+                "focusXyz": [0.0, 0.0, 0.0],
+                "zoom": arguments.zoom,
+            },
+            "timepoint": 0,
+            "channels": [
+                {
+                    "datasetId": arguments.dataset,
+                    "layerKey": "image:primary",
+                    "sourceIndexFallback": 0,
+                    "enabled": True,
+                    "volumeEnabled": True,
+                    "color": [1.0, 1.0, 1.0],
+                    "window": arguments.channel_window,
+                    "opacity": arguments.channel_opacity,
+                    "renderingMode": (
+                        "isosurface" if arguments.isosurface_value is not None else "volume"
+                    ),
+                    "isosurfaceValue": (
+                        arguments.isosurface_value
+                        if arguments.isosurface_value is not None
+                        else 0.0
+                    ),
+                }
+            ],
+            "layers": [
+                {
+                    "stableKey": "image:primary",
+                    "kind": "image",
+                    "sourceDataset": arguments.dataset,
+                    "visible": True,
+                    "opacity": 1.0,
+                }
+            ],
+        }
     warmup_requests = 0
     for _ in range(arguments.warmup):
         frame_sample(

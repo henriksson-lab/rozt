@@ -3,7 +3,7 @@
 //! Coordinates are always ordered `[x, y, z]` in physical space.  In particular, `z` is not
 //! assumed to have the same scale as `x` and `y`.
 
-use std::fmt;
+use std::{collections::HashSet, fmt, sync::Arc};
 
 pub use newvolim_protocol::RigidPlacement;
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 pub mod qupath;
 /// Read and write QuPath's GeoJSON FeatureCollection dialect.
 pub mod qupath_geojson;
+pub mod trace_graph;
 
 /// Stable identifier for a layer within one viewing session.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -513,7 +514,7 @@ impl Layer {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Scene {
     layers: Vec<Layer>,
-    annotations: Vec<Annotation>,
+    annotations: Arc<Vec<Annotation>>,
 }
 
 impl Scene {
@@ -542,15 +543,43 @@ impl Scene {
         if self.annotation(annotation.id).is_some() {
             return Err(SceneError::DuplicateAnnotationId(annotation.id));
         }
-        self.annotations.push(annotation);
+        Arc::make_mut(&mut self.annotations).push(annotation);
         Ok(())
+    }
+
+    /// Replace the complete annotation lane after validating IDs in linear time.
+    ///
+    /// Frame-time binding can install thousands of graph paths at once. Calling
+    /// `insert_annotation` for each path would repeatedly scan the growing vector and turn a
+    /// valid graph into quadratic preparation work.
+    pub fn replace_annotations(&mut self, annotations: Vec<Annotation>) -> Result<(), SceneError> {
+        let mut ids = HashSet::with_capacity(annotations.len());
+        if let Some(duplicate) = annotations
+            .iter()
+            .map(|annotation| annotation.id)
+            .find(|id| !ids.insert(*id))
+        {
+            return Err(SceneError::DuplicateAnnotationId(duplicate));
+        }
+        self.annotations = Arc::new(annotations);
+        Ok(())
+    }
+
+    /// Install a previously validated immutable annotation lane in O(1). Untrusted documents
+    /// must pass through `replace_annotations` before entering a shared binding cache.
+    pub fn replace_annotations_shared(&mut self, annotations: Arc<Vec<Annotation>>) {
+        self.annotations = annotations;
+    }
+
+    pub fn shared_annotations(&self) -> Arc<Vec<Annotation>> {
+        self.annotations.clone()
     }
 
     pub fn remove_annotation(&mut self, id: AnnotationId) -> Option<Annotation> {
         self.annotations
             .iter()
             .position(|annotation| annotation.id == id)
-            .map(|index| self.annotations.remove(index))
+            .map(|index| Arc::make_mut(&mut self.annotations).remove(index))
     }
 
     pub fn insert_layer(&mut self, layer: Layer) -> Result<(), SceneError> {
@@ -643,6 +672,35 @@ impl std::error::Error for SceneError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bulk_annotation_replacement_is_atomic_and_rejects_duplicate_ids() {
+        let annotation = |id| {
+            Annotation::new(
+                AnnotationId(id),
+                format!("annotation-{id}"),
+                AnnotationGeometry::Point([id as f64, 0.0, 0.0]),
+                [255, 0, 0],
+            )
+            .unwrap()
+        };
+        let mut scene = Scene::default();
+        scene
+            .replace_annotations(vec![annotation(1), annotation(2)])
+            .unwrap();
+        assert_eq!(scene.annotations().len(), 2);
+        assert!(scene
+            .replace_annotations(vec![annotation(3), annotation(3)])
+            .is_err());
+        assert_eq!(
+            scene
+                .annotations()
+                .iter()
+                .map(|item| item.id.0)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+    }
 
     #[test]
     fn source_annotation_geometry_follows_instance_without_editing_original() {
@@ -926,3 +984,6 @@ mod tests {
         assert!(scene.remove_annotation(AnnotationId(9)).is_some());
     }
 }
+
+/// Explicit topology-preserving vessel trace edits.
+pub mod vessel_trace_edit;

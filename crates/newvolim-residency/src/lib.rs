@@ -15,7 +15,8 @@
 
 pub mod points;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use palace_core::gpu::{
     scene_dvr_dispatch, PortableChunkGrid, PortableDvrPageFrameInput, PortableDvrSceneChannel,
@@ -110,6 +111,36 @@ pub struct PlanChannel {
     pub isosurface_value: f32,
 }
 
+/// Display-neutral source metadata used by the raw 2D WebGL compositor. This is deliberately
+/// separate from [`ScenePlan`]: source tiles can be drawn in repeated passes and therefore do
+/// not have Palace residency tags, page owners, transfer tables, rays, or a four-channel bound.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourcePlan {
+    pub layers: Vec<SourcePlanLayer>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourcePlanLayer {
+    pub layer_id: u64,
+    pub source_key: String,
+    /// 0 = unsigned word, 1 = IEEE float32.
+    pub scalar_encoding: u32,
+    pub level: u32,
+    pub dimensions_xyz: [u32; 3],
+    pub chunk_shape_xyz: [u32; 3],
+    pub channels: Vec<SourcePlanChannel>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourcePlanChannel {
+    pub source_index: u32,
+    /// Stable within this source plan and used only as part of client cache identity.
+    pub ordinal: u32,
+}
+
 /// One chunk the client must fetch: enough for the server to read it.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -119,6 +150,10 @@ pub struct ChunkRequest {
     pub source_key: String,
     pub level: u32,
     pub source_index: u32,
+    /// Source scalar contract: 0 = unsigned word, 1 = IEEE float32. It is part of cache identity
+    /// so a source revision can never be reinterpreted through a different decoder.
+    #[serde(default)]
+    pub scalar_encoding: u32,
     pub ordinal: u32,
     pub chunk_index: u32,
     /// The chunk's grid coordinate, which is what the server's chunk planner takes.
@@ -137,76 +172,211 @@ pub enum StepOutcome {
     ExceedsPortableBound { required_pages: usize },
 }
 
-/// Chunk words that survive across frames, bounded in words, oldest out first.
-#[derive(Clone, Debug, Default)]
-pub struct ChunkCache {
-    words: HashMap<(String, u32, u32, u32), Vec<u32>>,
-    order: VecDeque<(String, u32, u32, u32)>,
+/// Complete immutable identity of one decoded source chunk. Display recipes are intentionally
+/// absent: LUT edits must reuse the same source values.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct ChunkKey {
+    pub source: String,
+    pub level: u32,
+    pub source_index: u32,
+    pub scalar_encoding: u32,
+    pub chunk_index: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ChunkCacheTelemetry {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub entries: usize,
+    pub bytes: usize,
+    pub pinned_bytes: usize,
+    pub in_flight: usize,
+}
+
+#[derive(Debug, Default)]
+struct ChunkCacheInner {
+    words: HashMap<ChunkKey, Arc<[u32]>>,
+    order: VecDeque<ChunkKey>,
+    pinned: HashMap<ChunkKey, u32>,
+    in_flight: HashSet<ChunkKey>,
     total_words: usize,
     budget_words: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+/// Decoded words shared by every pane and browser 3D frame. Cloning the handle does not clone
+/// chunk memory. Access refreshes true LRU order; visible callers may pin keys across redraws.
+#[derive(Clone, Debug, Default)]
+pub struct ChunkCache {
+    inner: Arc<Mutex<ChunkCacheInner>>,
 }
 
 impl ChunkCache {
     pub fn new(budget_words: usize) -> Self {
         Self {
-            budget_words,
-            ..Self::default()
+            inner: Arc::new(Mutex::new(ChunkCacheInner {
+                budget_words,
+                ..ChunkCacheInner::default()
+            })),
         }
     }
 
-    fn key(request: &ChunkRequest) -> (String, u32, u32, u32) {
+    pub fn key(request: &ChunkRequest) -> ChunkKey {
         let source = if request.source_key.is_empty() {
             format!("legacy-layer:{}", request.layer_id)
         } else {
             request.source_key.clone()
         };
-        (
+        ChunkKey {
             source,
-            request.level,
-            request.source_index,
-            request.chunk_index,
-        )
+            level: request.level,
+            source_index: request.source_index,
+            scalar_encoding: request.scalar_encoding,
+            chunk_index: request.chunk_index,
+        }
     }
 
     pub fn contains(&self, request: &ChunkRequest) -> bool {
-        self.words.contains_key(&Self::key(request))
+        let key = Self::key(request);
+        let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
+        if inner.words.contains_key(&key) {
+            touch(&mut inner.order, &key);
+            inner.hits = inner.hits.saturating_add(1);
+            true
+        } else {
+            inner.misses = inner.misses.saturating_add(1);
+            false
+        }
     }
 
-    pub fn get(&self, request: &ChunkRequest) -> Option<&[u32]> {
-        self.words.get(&Self::key(request)).map(Vec::as_slice)
+    pub fn get(&self, request: &ChunkRequest) -> Option<Arc<[u32]>> {
+        let key = Self::key(request);
+        let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
+        let result = inner.words.get(&key).cloned();
+        if result.is_some() {
+            touch(&mut inner.order, &key);
+            inner.hits = inner.hits.saturating_add(1);
+        } else {
+            inner.misses = inner.misses.saturating_add(1);
+        }
+        result
     }
 
     /// Insert one chunk, evicting the oldest until the budget holds (the new chunk always fits,
     /// even alone over budget, so a frame can never starve).
-    pub fn insert(&mut self, request: &ChunkRequest, words: Vec<u32>) {
+    pub fn insert(&self, request: &ChunkRequest, words: Vec<u32>) {
         let key = Self::key(request);
-        if let Some(previous) = self.words.insert(key.clone(), words) {
-            self.total_words -= previous.len();
-            self.order.retain(|k| *k != key);
+        let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
+        inner.in_flight.remove(&key);
+        if let Some(previous) = inner.words.insert(key.clone(), words.into()) {
+            inner.total_words -= previous.len();
+            inner.order.retain(|k| *k != key);
         }
-        self.total_words += self.words[&key].len();
-        self.order.push_back(key.clone());
-        while self.total_words > self.budget_words && self.order.len() > 1 {
-            let Some(oldest) = self.order.pop_front() else {
+        inner.total_words += inner.words[&key].len();
+        inner.order.push_back(key.clone());
+        while inner.total_words > inner.budget_words && inner.order.len() > 1 {
+            let Some(oldest) = inner.order.pop_front() else {
                 break;
             };
-            if let Some(evicted) = self.words.remove(&oldest) {
-                self.total_words -= evicted.len();
+            if inner.pinned.contains_key(&oldest) {
+                inner.order.push_back(oldest);
+                if inner.order.iter().all(|key| inner.pinned.contains_key(key)) {
+                    break;
+                }
+                continue;
+            }
+            if let Some(evicted) = inner.words.remove(&oldest) {
+                inner.total_words -= evicted.len();
+                inner.evictions = inner.evictions.saturating_add(1);
             }
         }
     }
 
+    /// Atomically claim responsibility for fetching a missing key. Exactly one concurrent pane
+    /// receives `true`; other panes wait for that owner to insert or abandon it.
+    pub fn claim_fetch(&self, request: &ChunkRequest) -> bool {
+        let key = Self::key(request);
+        let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
+        !inner.words.contains_key(&key) && inner.in_flight.insert(key)
+    }
+
+    pub fn abandon_fetch(&self, request: &ChunkRequest) {
+        self.inner
+            .lock()
+            .expect("chunk cache lock poisoned")
+            .in_flight
+            .remove(&Self::key(request));
+    }
+
+    pub fn is_in_flight(&self, request: &ChunkRequest) -> bool {
+        self.inner
+            .lock()
+            .expect("chunk cache lock poisoned")
+            .in_flight
+            .contains(&Self::key(request))
+    }
+
+    pub fn pin(&self, request: &ChunkRequest) {
+        let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
+        let count = inner.pinned.entry(Self::key(request)).or_default();
+        *count = count.saturating_add(1);
+    }
+
+    pub fn unpin(&self, request: &ChunkRequest) {
+        let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
+        let key = Self::key(request);
+        if let Some(count) = inner.pinned.get_mut(&key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                inner.pinned.remove(&key);
+            }
+        }
+    }
+
+    pub fn telemetry(&self) -> ChunkCacheTelemetry {
+        let inner = self.inner.lock().expect("chunk cache lock poisoned");
+        ChunkCacheTelemetry {
+            hits: inner.hits,
+            misses: inner.misses,
+            evictions: inner.evictions,
+            entries: inner.words.len(),
+            bytes: inner.total_words * 4,
+            pinned_bytes: inner
+                .pinned
+                .keys()
+                .filter_map(|key| inner.words.get(key))
+                .map(|words| words.len() * 4)
+                .sum(),
+            in_flight: inner.in_flight.len(),
+        }
+    }
+
     pub fn total_words(&self) -> usize {
-        self.total_words
+        self.inner
+            .lock()
+            .expect("chunk cache lock poisoned")
+            .total_words
     }
 
     pub fn len(&self) -> usize {
-        self.words.len()
+        self.inner
+            .lock()
+            .expect("chunk cache lock poisoned")
+            .words
+            .len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.words.is_empty()
+        self.len() == 0
     }
+}
+
+fn touch(order: &mut VecDeque<ChunkKey>, key: &ChunkKey) {
+    order.retain(|candidate| candidate != key);
+    order.push_back(key.clone());
 }
 
 struct ChannelLoop {
@@ -335,6 +505,7 @@ impl ClientResidency {
             source_key: layer.source_key.clone(),
             level: layer.level,
             source_index: channel.source_index,
+            scalar_encoding: layer.scalar_encoding,
             ordinal: channel.ordinal,
             chunk_index,
             chunk_xyz,
@@ -415,9 +586,19 @@ impl ClientResidency {
                 .map(|page| vec![page])
                 .ok_or_else(|| "placeholder page is invalid".to_owned());
         }
+        let chunks = plan
+            .chunks()
+            .iter()
+            .map(|chunk| {
+                let request = self.request_for(channel_loop, chunk.chunk_index);
+                self.cache
+                    .get(&request)
+                    .map(|words| (chunk.chunk_index, words))
+                    .ok_or_else(|| format!("decoded chunk {} is absent", chunk.chunk_index))
+            })
+            .collect::<Result<HashMap<_, _>, _>>()?;
         let pages = assemble_pages(plan, |chunk_index| {
-            let request = self.request_for(channel_loop, chunk_index);
-            self.cache.get(&request)
+            chunks.get(&chunk_index).map(|words| words.as_ref())
         })?;
         pages
             .into_iter()
@@ -835,12 +1016,13 @@ mod tests {
 
     #[test]
     fn source_cache_survives_instance_reorder_but_not_source_revision_or_timepoint_change() {
-        let mut cache = ChunkCache::new(64);
+        let cache = ChunkCache::new(64);
         let source = ChunkRequest {
             layer_id: 1,
             source_key: "source-A/rev1/t0".into(),
             level: 0,
             source_index: 2,
+            scalar_encoding: 0,
             ordinal: 0,
             chunk_index: 3,
             chunk_xyz: [3, 0, 0],
@@ -849,7 +1031,7 @@ mod tests {
         let mut copy = source.clone();
         copy.layer_id = 12;
         copy.ordinal = 3;
-        assert_eq!(cache.get(&copy), Some([17, 29].as_slice()));
+        assert_eq!(cache.get(&copy).as_deref(), Some([17, 29].as_slice()));
         for different in ["source-B/rev1/t0", "source-A/rev2/t0", "source-A/rev1/t1"] {
             copy.source_key = different.into();
             assert!(!cache.contains(&copy));
@@ -861,12 +1043,13 @@ mod tests {
 
     #[test]
     fn the_cache_evicts_oldest_first_within_its_budget_and_never_starves_the_newest() {
-        let mut cache = ChunkCache::new(10);
+        let cache = ChunkCache::new(10);
         let request = |chunk_index: u32| ChunkRequest {
             layer_id: 1,
             source_key: "fixture/rev1/t0".into(),
             level: 0,
             source_index: 0,
+            scalar_encoding: 0,
             ordinal: 0,
             chunk_index,
             chunk_xyz: [0; 3],
@@ -886,7 +1069,7 @@ mod tests {
             "an over-budget chunk still lands, alone"
         );
         // Re-inserting refreshes, not duplicates.
-        let mut cache = ChunkCache::new(100);
+        let cache = ChunkCache::new(100);
         cache.insert(&request(1), vec![0; 4]);
         cache.insert(&request(1), vec![0; 6]);
         assert_eq!((cache.len(), cache.total_words()), (1, 6));

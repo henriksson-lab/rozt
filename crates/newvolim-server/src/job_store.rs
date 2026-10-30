@@ -6,18 +6,20 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use newvolim_protocol::{
     BuildCollectionJobPayload, BuildPyramidJobPayload, CellposeJobPayload,
-    ConvertOmeZarrJobPayload, InspectDatasetJobPayload, JobArtifact, JobArtifactKind,
-    JobCleanupStatus, JobDefinitionSummary, JobDetail, JobEventPage, JobLifecycleState,
-    JobLogSlice, JobManifest, JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget,
-    JobPhaseProgress, JobProgress, JobProgressTile, JobResources, JobRunProgress, JobSubmission,
-    JobSummary, JobTileState, JobViewerLink, MeasureLabelsJobPayload, MovieRenderJobPayload,
+    ConvertOmeZarrJobPayload, CreateJobLaunchDraftRequest, InspectDatasetJobPayload, JobArtifact,
+    JobArtifactKind, JobBatchChild, JobBatchId, JobBatchMode, JobBatchSubmissionResult,
+    JobCleanupStatus, JobCompatibilityResult, JobDefinitionSummary, JobDetail, JobEventPage, JobId,
+    JobLaunchDraft, JobLaunchDraftId, JobLifecycleState, JobLogSlice, JobManifest,
+    JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget, JobPhaseProgress, JobProgress,
+    JobProgressTile, JobResources, JobRunProgress, JobSubmission, JobSummary, JobTileState,
+    JobViewerLink, MeasureLabelsJobPayload, MovieRenderJobPayload, PatchJobLaunchDraftRequest,
     RegisterMergeJobPayload, SamWholeImageJobPayload, StardistJobPayload,
     TrainSamDecoderJobPayload,
 };
@@ -45,9 +47,27 @@ const STARDIST_DEFINITION: &str = "stardist.segment";
 const BUILD_PYRAMID_DEFINITION: &str = "dataset.build-pyramid";
 pub const CONVERT_OMEZARR_DEFINITION: &str = "image.convert-omezarr";
 const REGISTER_MERGE_DEFINITION: &str = "dataset.register-merge";
+pub const BEAD_LAYER_DEFINITION: &str = rozt_bead_job::DEFINITION_ID;
 pub const BUILD_COLLECTION_DEFINITION: &str = "analysis.build-collection";
 pub const MOVIE_RENDER_DEFINITION: &str = "movie.render";
 const MEMORY_ADMISSION_UNIT: u64 = 1024 * 1024;
+const LAUNCH_DRAFT_LIFETIME_MS: u64 = 24 * 60 * 60 * 1_000;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PersistedLaunchDraft {
+    owner: String,
+    draft: JobLaunchDraft,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PersistedJobBatch {
+    owner: String,
+    definition_id: String,
+    definition_version: u32,
+    result: JobBatchSubmissionResult,
+}
 
 fn is_sam_training_definition(definition: &str) -> bool {
     matches!(
@@ -112,6 +132,7 @@ pub type DatasetChangeHook = Arc<dyn Fn(&str, &Path) + Send + Sync>;
 pub struct JobStore {
     root: Arc<PathBuf>,
     jobs: Arc<Mutex<HashMap<String, StoredJob>>>,
+    launch_state_lock: Arc<Mutex<()>>,
     profile: JobResources,
     backend: Arc<dyn BatchBackend>,
     local_backend: Arc<dyn BatchBackend>,
@@ -127,12 +148,24 @@ pub struct JobStore {
     cellpose: Option<Arc<ModelJobConfig>>,
     stardist: Option<Arc<ModelJobConfig>>,
     registration_executable: Option<Arc<PathBuf>>,
+    bead_executable: Option<Arc<PathBuf>>,
+    /// Pinned once at server start. Rehashing the large workflow binary while
+    /// populating every job menu made compatibility requests scale with the
+    /// number of definitions.
+    bead_artifact: Option<JobArtifact>,
+    definitions_cache: Arc<OnceLock<Vec<JobDefinitionSummary>>>,
     output_roots: Arc<HashMap<String, JobOutputRoot>>,
     server_artifact: JobArtifact,
     notifications: broadcast::Sender<u64>,
     notification_revision: Arc<AtomicU64>,
-    publications: broadcast::Sender<String>,
+    publications: broadcast::Sender<DatasetPublication>,
     dataset_change_hooks: Arc<Mutex<Vec<DatasetChangeHook>>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DatasetPublication {
+    pub dataset_name: String,
+    pub root: PathBuf,
 }
 
 #[derive(Clone)]
@@ -337,6 +370,7 @@ impl JobStore {
         cellpose: Option<ModelJobConfig>,
         stardist: Option<ModelJobConfig>,
         registration_executable: Option<PathBuf>,
+        bead_executable: Option<PathBuf>,
         slurm: Option<SlurmBackendConfig>,
         output_roots: Vec<JobOutputRoot>,
     ) -> Result<Self, String> {
@@ -387,6 +421,21 @@ impl JobStore {
         {
             return Err("configured registration executable is missing".into());
         }
+        let bead_executable = bead_executable
+            .map(|path| {
+                if !path.is_file() {
+                    return Err(format!(
+                        "configured bead workflow executable is missing: {}",
+                        path.display()
+                    ));
+                }
+                fs::canonicalize(&path).map_err(|error| format!("resolve bead executable: {error}"))
+            })
+            .transpose()?;
+        let bead_artifact = bead_executable
+            .as_deref()
+            .map(executable_artifact)
+            .transpose()?;
         let server_executable =
             std::env::current_exe().map_err(|error| format!("locate ROZT executable: {error}"))?;
         let mut server_artifact = executable_artifact(&server_executable)?;
@@ -432,6 +481,7 @@ impl JobStore {
         let store = Self {
             root: Arc::new(root),
             jobs: Arc::new(Mutex::new(HashMap::new())),
+            launch_state_lock: Arc::new(Mutex::new(())),
             profile: JobResources {
                 profile_id: "local-default".into(),
                 backend: backend_id,
@@ -457,6 +507,9 @@ impl JobStore {
             cellpose: cellpose.map(Arc::new),
             stardist: stardist.map(Arc::new),
             registration_executable: registration_executable.map(Arc::new),
+            bead_executable: bead_executable.map(Arc::new),
+            bead_artifact,
+            definitions_cache: Default::default(),
             output_roots: Arc::new(configured_output_roots),
             server_artifact,
             notifications,
@@ -464,6 +517,10 @@ impl JobStore {
             publications,
             dataset_change_hooks: Default::default(),
         };
+        // Definition artifacts are immutable for the life of the server. Hash
+        // configured executables once at startup, never once per menu item or
+        // compatibility request.
+        let _ = store.definitions();
         store.recover()?;
         Ok(store)
     }
@@ -481,6 +538,204 @@ impl JobStore {
         roots
     }
 
+    /// Persist a principal-scoped launch draft next to durable job state. Drafts deliberately
+    /// live outside job directories so recovery never mistakes them for executable work.
+    pub fn create_launch_draft(
+        &self,
+        owner: &str,
+        request: CreateJobLaunchDraftRequest,
+        compatibility: JobCompatibilityResult,
+    ) -> Result<JobLaunchDraft, String> {
+        let _guard = self
+            .launch_state_lock
+            .lock()
+            .map_err(|_| "launch state lock was poisoned".to_owned())?;
+        let id = JobLaunchDraftId(Uuid::new_v4().to_string());
+        let created_at_ms = now_ms();
+        let draft = JobLaunchDraft {
+            id: id.clone(),
+            revision: 1,
+            definition_id: request.definition_id,
+            definition_version: request.definition_version,
+            inputs: request.inputs,
+            source: request.source,
+            payload: request.payload,
+            output: request.output,
+            compatibility,
+            created_at_ms,
+            expires_at_ms: created_at_ms.saturating_add(LAUNCH_DRAFT_LIFETIME_MS),
+            submitted_batch_id: None,
+        };
+        self.write_launch_draft(owner, &draft)?;
+        Ok(draft)
+    }
+
+    pub fn launch_draft(&self, owner: &str, id: &str) -> Result<JobLaunchDraft, String> {
+        let stored = self.read_launch_draft(id)?;
+        if stored.owner != owner {
+            return Err("launch draft does not exist".into());
+        }
+        if stored.draft.expires_at_ms < now_ms() {
+            return Err("launch draft has expired".into());
+        }
+        Ok(stored.draft)
+    }
+
+    pub fn patch_launch_draft(
+        &self,
+        owner: &str,
+        id: &str,
+        patch: PatchJobLaunchDraftRequest,
+        compatibility: JobCompatibilityResult,
+    ) -> Result<JobLaunchDraft, String> {
+        let _guard = self
+            .launch_state_lock
+            .lock()
+            .map_err(|_| "launch state lock was poisoned".to_owned())?;
+        let mut draft = self.launch_draft(owner, id)?;
+        if draft.revision != patch.expected_revision {
+            return Err(format!(
+                "launch draft revision changed: expected {}, current {}",
+                patch.expected_revision, draft.revision
+            ));
+        }
+        if draft.submitted_batch_id.is_some() {
+            return Err("submitted launch drafts are immutable".into());
+        }
+        if let Some(inputs) = patch.inputs {
+            draft.inputs = inputs;
+        }
+        if let Some(payload) = patch.payload {
+            draft.payload = payload;
+        }
+        if let Some(output) = patch.output {
+            draft.output = Some(output);
+        }
+        draft.compatibility = compatibility;
+        draft.revision = draft.revision.saturating_add(1);
+        self.write_launch_draft(owner, &draft)?;
+        Ok(draft)
+    }
+
+    pub fn delete_launch_draft(&self, owner: &str, id: &str) -> Result<(), String> {
+        let _guard = self
+            .launch_state_lock
+            .lock()
+            .map_err(|_| "launch state lock was poisoned".to_owned())?;
+        let _ = self.launch_draft(owner, id)?;
+        let path = self.launch_draft_path(id)?;
+        fs::remove_file(&path).map_err(|error| format!("delete launch draft: {error}"))
+    }
+
+    pub fn mark_launch_draft_submitted(
+        &self,
+        owner: &str,
+        id: &str,
+        revision: u64,
+        batch_id: JobBatchId,
+    ) -> Result<(), String> {
+        let _guard = self
+            .launch_state_lock
+            .lock()
+            .map_err(|_| "launch state lock was poisoned".to_owned())?;
+        let mut draft = self.launch_draft(owner, id)?;
+        if draft.revision != revision {
+            return Err(format!(
+                "launch draft revision changed: expected {revision}, current {}",
+                draft.revision
+            ));
+        }
+        draft.submitted_batch_id = Some(batch_id);
+        draft.revision = draft.revision.saturating_add(1);
+        self.write_launch_draft(owner, &draft)
+    }
+
+    pub fn save_batch(
+        &self,
+        owner: &str,
+        definition_id: &str,
+        definition_version: u32,
+        mode: JobBatchMode,
+        children: Vec<(String, Option<String>)>,
+    ) -> Result<JobBatchSubmissionResult, String> {
+        let _guard = self
+            .launch_state_lock
+            .lock()
+            .map_err(|_| "launch state lock was poisoned".to_owned())?;
+        let batch_id = JobBatchId(Uuid::new_v4().to_string());
+        let result = JobBatchSubmissionResult {
+            batch_id: batch_id.clone(),
+            mode,
+            jobs: children
+                .into_iter()
+                .map(|(job_id, dataset_id)| JobBatchChild {
+                    job_id: JobId(job_id),
+                    input_dataset_id: dataset_id.map(newvolim_protocol::DatasetId),
+                })
+                .collect(),
+        };
+        let persisted = PersistedJobBatch {
+            owner: owner.to_owned(),
+            definition_id: definition_id.to_owned(),
+            definition_version,
+            result: result.clone(),
+        };
+        let directory = self.root.join("launch-batches");
+        fs::create_dir_all(&directory)
+            .map_err(|error| format!("create launch batch directory: {error}"))?;
+        write_json_atomic(&directory.join(format!("{}.json", batch_id.0)), &persisted)?;
+        Ok(result)
+    }
+
+    pub fn batch(&self, owner: &str, id: &str) -> Result<JobBatchSubmissionResult, String> {
+        self.batch_record(owner, id).map(|(_, _, result)| result)
+    }
+
+    pub fn batch_record(
+        &self,
+        owner: &str,
+        id: &str,
+    ) -> Result<(String, u32, JobBatchSubmissionResult), String> {
+        validate_store_id(id)?;
+        let path = self.root.join("launch-batches").join(format!("{id}.json"));
+        let bytes = fs::read(&path).map_err(|_| "job batch does not exist".to_owned())?;
+        let stored: PersistedJobBatch =
+            serde_json::from_slice(&bytes).map_err(|error| format!("decode job batch: {error}"))?;
+        if stored.owner != owner {
+            return Err("job batch does not exist".into());
+        }
+        Ok((
+            stored.definition_id,
+            stored.definition_version,
+            stored.result,
+        ))
+    }
+
+    fn write_launch_draft(&self, owner: &str, draft: &JobLaunchDraft) -> Result<(), String> {
+        let directory = self.root.join("launch-drafts");
+        fs::create_dir_all(&directory)
+            .map_err(|error| format!("create launch draft directory: {error}"))?;
+        let path = self.launch_draft_path(&draft.id.0)?;
+        write_json_atomic(
+            &path,
+            &PersistedLaunchDraft {
+                owner: owner.to_owned(),
+                draft: draft.clone(),
+            },
+        )
+    }
+
+    fn read_launch_draft(&self, id: &str) -> Result<PersistedLaunchDraft, String> {
+        let path = self.launch_draft_path(id)?;
+        let bytes = fs::read(&path).map_err(|_| "launch draft does not exist".to_owned())?;
+        serde_json::from_slice(&bytes).map_err(|error| format!("decode launch draft: {error}"))
+    }
+
+    fn launch_draft_path(&self, id: &str) -> Result<PathBuf, String> {
+        validate_store_id(id)?;
+        Ok(self.root.join("launch-drafts").join(format!("{id}.json")))
+    }
+
     pub fn model_registry_root(&self) -> PathBuf {
         self.model_registry_root.as_ref().clone()
     }
@@ -496,7 +751,7 @@ impl JobStore {
         }
     }
 
-    pub fn subscribe_publications(&self) -> broadcast::Receiver<String> {
+    pub fn subscribe_publications(&self) -> broadcast::Receiver<DatasetPublication> {
         self.publications.subscribe()
     }
 
@@ -526,6 +781,12 @@ impl JobStore {
     }
 
     pub fn definitions(&self) -> Vec<JobDefinitionSummary> {
+        self.definitions_cache
+            .get_or_init(|| self.compute_definitions())
+            .clone()
+    }
+
+    fn compute_definitions(&self) -> Vec<JobDefinitionSummary> {
         let inspect_schema = payload_schema::<InspectDatasetJobPayload>();
         let mut definitions = vec![JobDefinitionSummary {
             id: INSPECT_DEFINITION.into(),
@@ -591,6 +852,18 @@ impl JobStore {
             supports_pause: false,
             artifact: Some(self.server_artifact.clone()),
         });
+        if self.bead_executable.is_some() {
+            definitions.push(JobDefinitionSummary {
+                id: BEAD_LAYER_DEFINITION.into(),
+                version: rozt_bead_job::DEFINITION_VERSION,
+                name: "Bead to epithelium distance".into(),
+                description: "Fit mucus and epithelium surfaces, detect beads and publish labels, tables and reports into each input image.".into(),
+                payload_schema: rozt_bead_job::payload_schema(),
+                profile: self.resources_for_definition(BEAD_LAYER_DEFINITION),
+                supports_pause: true,
+                artifact: self.bead_artifact.clone(),
+            });
+        }
         if self.registration_executable.is_some() {
             definitions.push(JobDefinitionSummary {
                 id: REGISTER_MERGE_DEFINITION.into(),
@@ -678,6 +951,11 @@ impl JobStore {
             resources.gpus_per_node = 0;
             resources.gpu_kind = None;
         }
+        if definition == BEAD_LAYER_DEFINITION {
+            resources.profile_id = "bead-layer-cpu".into();
+            resources.gpus_per_node = 0;
+            resources.gpu_kind = None;
+        }
         resources
     }
 
@@ -717,6 +995,7 @@ impl JobStore {
         definition: &str,
     ) -> Result<Option<JobArtifact>, String> {
         match definition {
+            BEAD_LAYER_DEFINITION => Ok(self.bead_artifact.clone()),
             CELLPOSE_DEFINITION => self
                 .cellpose
                 .as_ref()
@@ -951,6 +1230,27 @@ impl JobStore {
             return Err("job artifact does not exist".into());
         }
         Ok(path)
+    }
+
+    /// Perform the durable store's validation and output admission checks without creating a
+    /// job. Batch submission uses this for every child before it admits the first child.
+    pub fn preflight_submission(
+        &self,
+        request: &JobSubmission,
+        input_root: &Path,
+    ) -> Result<(), String> {
+        validate_payload(&request.definition_id, request.payload.clone())?;
+        self.definitions()
+            .into_iter()
+            .find(|definition| definition.id == request.definition_id)
+            .ok_or_else(|| format!("unknown job definition {}", request.definition_id))?;
+        self.resolve_separate_output(
+            &request.definition_id,
+            &request.output,
+            "batch-preflight",
+            input_root,
+        )?;
+        Ok(())
     }
 
     pub fn submit(
@@ -1362,7 +1662,10 @@ impl JobStore {
                     )?;
                 }
             }
-            let _ = self.publications.send(output.dataset_name.clone());
+            let _ = self.publications.send(DatasetPublication {
+                dataset_name: output.dataset_name.clone(),
+                root: output.destination_root.clone(),
+            });
         }
         append_jsonl(
             &directory.join("lifecycle.jsonl"),
@@ -1527,17 +1830,35 @@ impl JobStore {
         Ok(())
     }
 
-    /// Clear every terminal job as one logical change. The returned details contain only the
-    /// fields needed for the durable audit tombstone; reading logs and lifecycle history here
-    /// made bulk clearing proportional to all retained diagnostic output.
-    pub fn clear_completed(&self) -> Result<Vec<JobDetail>, String> {
+    /// Retire every terminal job as one logical change. Job directories are atomically moved
+    /// aside, so the request does not wait for recursive deletion of potentially large logs and
+    /// staging trees. The caller owns the returned paths and may remove them in the background.
+    /// The returned details contain only the fields needed for the durable audit tombstone;
+    /// reading logs and lifecycle history here made bulk clearing proportional to all retained
+    /// diagnostic output.
+    pub fn clear_completed(&self) -> Result<(Vec<JobDetail>, Vec<PathBuf>), String> {
         let candidates = self
             .lock()?
             .values()
             .filter(|job| job.summary.state.terminal())
             .cloned()
             .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let retired_root = self.root.join(".cleared");
+        fs::create_dir_all(&retired_root)
+            .map_err(|error| format!("create retired job directory: {error}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&retired_root, fs::Permissions::from_mode(0o700))
+                .map_err(|error| format!("secure retired job directory: {error}"))?;
+        }
+
         let mut cleared = Vec::with_capacity(candidates.len());
+        let mut retired = Vec::with_capacity(candidates.len());
         for job in candidates {
             let id = job.summary.id.clone();
             let directory = self.root.join(&id);
@@ -1546,8 +1867,14 @@ impl JobStore {
                 .is_file()
                 .then(|| read_json(&result_path))
                 .transpose()?;
-            fs::remove_dir_all(&directory).map_err(|error| format!("clear job {id}: {error}"))?;
-            self.lock()?.remove(&id);
+            let retired_directory = retired_root.join(&id);
+            if let Err(error) = fs::rename(&directory, &retired_directory) {
+                for (original, staged) in retired.iter().rev() {
+                    let _ = fs::rename(staged, original);
+                }
+                return Err(format!("retire job {id}: {error}"));
+            }
+            retired.push((directory, retired_directory));
             cleared.push(JobDetail {
                 summary: job.summary,
                 manifest: job.manifest,
@@ -1559,10 +1886,18 @@ impl JobStore {
                 viewer_links: Vec::new(),
             });
         }
-        if !cleared.is_empty() {
-            self.notify();
+
+        {
+            let mut jobs = self.lock()?;
+            for detail in &cleared {
+                jobs.remove(&detail.summary.id);
+            }
         }
-        Ok(cleared)
+        self.notify();
+        Ok((
+            cleared,
+            retired.into_iter().map(|(_, staged)| staged).collect(),
+        ))
     }
 
     async fn run_job(&self, id: String, input: ResolvedJobInput) {
@@ -2034,6 +2369,20 @@ impl JobStore {
                 environment.push(("ROZT_MODEL_WEIGHTS".into(), weights.as_os_str().to_owned()));
             }
         }
+        if manifest.definition_id == BEAD_LAYER_DEFINITION {
+            let executable = self
+                .bead_executable
+                .as_ref()
+                .ok_or("bead workflow executable is not configured")?;
+            environment.push((
+                "ROZT_BEAD_EXECUTABLE".into(),
+                executable.as_os_str().to_owned(),
+            ));
+            environment.push((
+                "ROZT_SOURCE_DATASET_ROOT".into(),
+                input.input_root.as_os_str().to_owned(),
+            ));
+        }
         if manifest.definition_id == REGISTER_MERGE_DEFINITION {
             let executable = self
                 .registration_executable
@@ -2155,14 +2504,18 @@ impl JobStore {
             ],
             true,
         )?;
-        let definition = self
+        let manifest = self
             .lock()?
             .get(id)
-            .map(|job| job.manifest.definition_id.clone())
+            .map(|job| job.manifest.clone())
             .ok_or("job disappeared while preparing output")?;
+        let definition = manifest.definition_id.as_str();
         if matches!(
-            definition.as_str(),
-            REGISTER_MERGE_DEFINITION | BUILD_COLLECTION_DEFINITION | CONVERT_OMEZARR_DEFINITION
+            definition,
+            REGISTER_MERGE_DEFINITION
+                | BUILD_COLLECTION_DEFINITION
+                | CONVERT_OMEZARR_DEFINITION
+                | BEAD_LAYER_DEFINITION
         ) {
             fs::create_dir(&output.staging_root)
                 .map_err(|error| format!("create {}: {error}", output.staging_root.display()))?;
@@ -2170,6 +2523,15 @@ impl JobStore {
                 &output.staging_root.join(OUTPUT_OWNER_FILE),
                 &json!({"schema":"rozt.job-output-owner/v1","jobId":id}),
             )?;
+            if definition == BEAD_LAYER_DEFINITION {
+                prepare_bead_overlay(
+                    &output.staging_root,
+                    &input.input_root,
+                    &manifest.id,
+                    &manifest.input_dataset,
+                    manifest.definition_version,
+                )?;
+            }
             return Ok(output.staging_root.clone());
         }
         if let Err(error) =
@@ -2232,11 +2594,11 @@ impl JobStore {
             },
         };
         let changed_in_place = resolved.separate_output.is_none()
-            && result.get("addedLevels").is_some()
-            && self
-                .lock()?
-                .get(id)
-                .is_some_and(|job| job.manifest.definition_id == BUILD_PYRAMID_DEFINITION);
+            && self.lock()?.get(id).is_some_and(|job| {
+                (job.manifest.definition_id == BUILD_PYRAMID_DEFINITION
+                    && result.get("addedLevels").is_some())
+                    || job.manifest.definition_id == BEAD_LAYER_DEFINITION
+            });
         if changed_in_place {
             // Evict cached sessions before anyone can observe the success and reload.
             let dataset = self
@@ -2338,7 +2700,10 @@ impl JobStore {
             &json!({"atMs": now_ms(), "state": "succeeded", "phase": "complete", "message": message}),
         )?;
         if let Some(output) = resolved.separate_output {
-            let _ = self.publications.send(output.dataset_name);
+            let _ = self.publications.send(DatasetPublication {
+                dataset_name: output.dataset_name,
+                root: output.destination_root,
+            });
         }
         self.notify();
         Ok(())
@@ -2494,7 +2859,11 @@ impl JobStore {
                 OwnedArtifact::JobFile { relative_path } => Err(format!(
                     "cleanup ownership record contains unsupported job path {relative_path}"
                 )),
-                OwnedArtifact::JobDirectory { relative_path } if relative_path == "training" => {
+                OwnedArtifact::JobDirectory { relative_path }
+                    if relative_path == "training"
+                        || (relative_path == "artifacts"
+                            && manifest.definition_id == BEAD_LAYER_DEFINITION) =>
+                {
                     let path = directory.join(relative_path);
                     match fs::remove_dir_all(&path) {
                         Ok(()) => Ok(()),
@@ -2948,6 +3317,11 @@ fn owned_artifact_inventory(manifest: &JobManifest) -> Result<OwnedArtifactInven
             relative_path: "review/artifacts.tmp".into(),
         },
     ];
+    if manifest.definition_id == BEAD_LAYER_DEFINITION {
+        artifacts.push(OwnedArtifact::JobDirectory {
+            relative_path: "artifacts".into(),
+        });
+    }
     if let JobOutputTarget::SeparateDataset {
         configured_root_id, ..
     } = &manifest.output
@@ -3231,6 +3605,37 @@ fn cleanup_model_training_attempt(
         }
     }
     Ok(())
+}
+
+fn prepare_bead_overlay(
+    staging: &Path,
+    source: &Path,
+    job_id: &str,
+    input_dataset: &str,
+    definition_version: u32,
+) -> Result<(), String> {
+    verify_attempt_owner(staging, job_id)?;
+    write_json_atomic(
+        &staging.join("zarr.json"),
+        &json!({
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": {
+                "overlay": {"version": 1, "source": source},
+                "rozt": {
+                    "derivedOutput": {
+                        "version": 1,
+                        "baseDatasetId": input_dataset,
+                        "definitionId": BEAD_LAYER_DEFINITION,
+                        "definitionVersion": definition_version,
+                        "jobId": job_id,
+                        "generationId": job_id,
+                        "state": "complete"
+                    }
+                }
+            }
+        }),
+    )
 }
 
 fn clone_dataset_for_output(
@@ -3659,6 +4064,13 @@ fn memory_permits(bytes: u64) -> Result<u32, String> {
 
 fn validate_payload(definition: &str, value: Value) -> Result<Value, String> {
     match definition {
+        BEAD_LAYER_DEFINITION => {
+            let value = if value.is_null() { json!({}) } else { value };
+            let payload: rozt_bead_job::Payload = serde_json::from_value(value)
+                .map_err(|error| format!("invalid bead analysis payload: {error}"))?;
+            payload.validate()?;
+            serde_json::to_value(payload).map_err(|error| error.to_string())
+        }
         INSPECT_DEFINITION | INSPECT_PROCESS_DEFINITION => {
             let value = if value.is_null() { json!({}) } else { value };
             let payload: InspectDatasetJobPayload = serde_json::from_value(value)
@@ -4111,6 +4523,18 @@ fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<(), String> 
     fs::rename(&temporary, path).map_err(|error| format!("publish {}: {error}", path.display()))
 }
 
+fn validate_store_id(id: &str) -> Result<(), String> {
+    if !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        Ok(())
+    } else {
+        Err("invalid durable store id".into())
+    }
+}
+
 fn append_jsonl(path: &Path, value: &impl Serialize) -> Result<(), String> {
     let mut bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
     bytes.push(b'\n');
@@ -4185,6 +4609,208 @@ fn read_log_slice(path: &Path, offset: u64, maximum: usize) -> Result<JobLogSlic
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn bead_store(root: &Path, enabled: bool) -> JobStore {
+        JobStore::open(
+            root.join("jobs"),
+            128 * 1024 * 1024,
+            2,
+            1,
+            Some("test-gpu".into()),
+            3600,
+            0,
+            1,
+            128 * 1024 * 1024,
+            1,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            enabled.then(|| PathBuf::from("/bin/sh")),
+            None,
+            vec![JobOutputRoot {
+                id: "derived".into(),
+                path: root.to_owned(),
+                allow_symlinks: false,
+            }],
+        )
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bead_definition_requires_configuration_and_captures_cpu_profile_and_executable() {
+        let root = tempfile::tempdir().unwrap();
+        let disabled = bead_store(root.path(), false);
+        assert!(!disabled
+            .definitions()
+            .iter()
+            .any(|d| d.id == BEAD_LAYER_DEFINITION));
+        let enabled = bead_store(root.path(), true);
+        let definition = enabled
+            .definitions()
+            .into_iter()
+            .find(|d| d.id == BEAD_LAYER_DEFINITION)
+            .unwrap();
+        assert_eq!(definition.version, 1);
+        assert_eq!(definition.profile.cpus_per_node, 2);
+        assert_eq!(definition.profile.gpus_per_node, 0);
+        assert_eq!(definition.profile.gpu_kind, None);
+        assert!(definition.supports_pause);
+        assert!(definition.payload_schema["properties"]
+            .get("distanceCapUm")
+            .is_some());
+        let artifact = enabled
+            .implementation_artifact_for_definition(BEAD_LAYER_DEFINITION)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            artifact.sha256,
+            executable_artifact(&fs::canonicalize("/bin/sh").unwrap())
+                .unwrap()
+                .sha256
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bead_submission_refuses_in_place_output_before_starting_a_job() {
+        let root = tempfile::tempdir().unwrap();
+        let store = bead_store(root.path(), true);
+        let request = JobSubmission {
+            definition_id: BEAD_LAYER_DEFINITION.into(),
+            input_dataset: "source".into(),
+            payload: json!({}),
+            output: JobOutputTarget::default(),
+        };
+        let error = store
+            .submit(
+                request,
+                root.path().join("source.ome.zarr"),
+                root.path().join("source.ome.zarr"),
+                vec![],
+                None,
+                "test".into(),
+                None,
+            )
+            .unwrap_err();
+        assert!(error.contains("separate output"));
+        assert!(store.list().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_drafts_are_durable_revisioned_and_principal_scoped() {
+        let root = tempfile::tempdir().unwrap();
+        let store = bead_store(root.path(), false);
+        let compatibility = JobCompatibilityResult {
+            definition_id: "dataset.build-pyramid".into(),
+            definition_version: newvolim_protocol::JobDefinitionVersion(1),
+            compatible: true,
+            datasets: Vec::new(),
+            group_issues: Vec::new(),
+        };
+        let created = store
+            .create_launch_draft(
+                "alice",
+                CreateJobLaunchDraftRequest {
+                    definition_id: "dataset.build-pyramid".into(),
+                    definition_version: newvolim_protocol::JobDefinitionVersion(1),
+                    inputs: newvolim_protocol::JobInputSelection::None,
+                    source: newvolim_protocol::JobLaunchSource::CatalogSelection,
+                    payload: json!({}),
+                    output: None,
+                },
+                compatibility.clone(),
+            )
+            .unwrap();
+        assert_eq!(created.revision, 1);
+        assert!(store.launch_draft("bob", &created.id.0).is_err());
+        assert!(store
+            .patch_launch_draft(
+                "alice",
+                &created.id.0,
+                PatchJobLaunchDraftRequest {
+                    expected_revision: 0,
+                    inputs: None,
+                    payload: None,
+                    output: None,
+                },
+                compatibility.clone(),
+            )
+            .unwrap_err()
+            .contains("revision changed"));
+        let patched = store
+            .patch_launch_draft(
+                "alice",
+                &created.id.0,
+                PatchJobLaunchDraftRequest {
+                    expected_revision: 1,
+                    inputs: None,
+                    payload: Some(json!({"levels": 3})),
+                    output: None,
+                },
+                compatibility,
+            )
+            .unwrap();
+        assert_eq!(patched.revision, 2);
+        drop(store);
+        let reopened = bead_store(root.path(), false);
+        assert_eq!(
+            reopened
+                .launch_draft("alice", &created.id.0)
+                .unwrap()
+                .payload["levels"],
+            3
+        );
+    }
+
+    #[test]
+    fn bead_payload_validation_preserves_defaults_and_rejects_invalid_or_unknown_fields() {
+        let value = validate_payload(BEAD_LAYER_DEFINITION, json!({})).unwrap();
+        assert_eq!(value["distanceCapUm"], 600.0);
+        assert_eq!(value["stainedEpithelium"], false);
+        for value in [
+            json!({"distanceCapUm":0}),
+            json!({"zarr":"/source"}),
+            json!({"maxSamples":0}),
+        ] {
+            assert!(validate_payload(BEAD_LAYER_DEFINITION, value).is_err());
+        }
+    }
+
+    #[test]
+    fn bead_overlay_links_source_without_copying_or_changing_it() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.ome.zarr");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("zarr.json"), "source metadata").unwrap();
+        let stage = root.path().join("stage.ome.zarr");
+        fs::create_dir(&stage).unwrap();
+        write_json_atomic(
+            &stage.join(OUTPUT_OWNER_FILE),
+            &json!({"schema":"rozt.job-output-owner/v1","jobId":"bead-job"}),
+        )
+        .unwrap();
+        assert!(prepare_bead_overlay(&stage, &source, "other-job", "source", 2).is_err());
+        prepare_bead_overlay(&stage, &source, "bead-job", "source", 2).unwrap();
+        let metadata: Value = read_json(&stage.join("zarr.json")).unwrap();
+        assert_eq!(metadata["attributes"]["overlay"]["source"], json!(source));
+        assert_eq!(
+            metadata["attributes"]["rozt"]["derivedOutput"]["definitionVersion"],
+            2
+        );
+        assert_eq!(
+            fs::read_to_string(source.join("zarr.json")).unwrap(),
+            "source metadata"
+        );
+        assert_eq!(fs::read_dir(&stage).unwrap().count(), 2);
+    }
 
     #[test]
     fn cancelled_table_replacement_removes_attempt_and_restores_previous_table() {

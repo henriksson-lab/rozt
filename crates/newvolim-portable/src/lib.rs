@@ -7,3 +7,6 @@ pub mod routes;
 pub mod session;
 
 pub mod comparison_slice;
+
+#[cfg(test)]
+mod overlay_gpu_tests;

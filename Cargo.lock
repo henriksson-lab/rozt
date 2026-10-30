@@ -359,6 +359,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "async-compression"
+version = "0.4.43"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3976abdc8fe7d1133d43d304afd42abdf5bc3e1319d263d223bde07b5efc4be8"
+dependencies = [
+ "compression-codecs",
+ "compression-core",
+ "pin-project-lite",
+ "tokio",
+]
+
+[[package]]
 name = "async-lock"
 version = "3.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -996,6 +1008,7 @@ dependencies = [
 [[package]]
 name = "candle-core"
 version = "0.11.0"
+source = "git+https://github.com/mahogny/candle.git?rev=0998c8c655ae84330149ddbff509916254b887a1#0998c8c655ae84330149ddbff509916254b887a1"
 dependencies = [
  "byteorder",
  "candle-kernels",
@@ -1023,6 +1036,7 @@ dependencies = [
 [[package]]
 name = "candle-kernels"
 version = "0.11.0"
+source = "git+https://github.com/mahogny/candle.git?rev=0998c8c655ae84330149ddbff509916254b887a1#0998c8c655ae84330149ddbff509916254b887a1"
 dependencies = [
  "cudaforge",
 ]
@@ -1030,6 +1044,7 @@ dependencies = [
 [[package]]
 name = "candle-nn"
 version = "0.11.0"
+source = "git+https://github.com/mahogny/candle.git?rev=0998c8c655ae84330149ddbff509916254b887a1#0998c8c655ae84330149ddbff509916254b887a1"
 dependencies = [
  "candle-core",
  "gemm 0.19.0",
@@ -1045,6 +1060,7 @@ dependencies = [
 [[package]]
 name = "candle-transformers"
 version = "0.11.0"
+source = "git+https://github.com/mahogny/candle.git?rev=0998c8c655ae84330149ddbff509916254b887a1#0998c8c655ae84330149ddbff509916254b887a1"
 dependencies = [
  "byteorder",
  "candle-core",
@@ -1062,6 +1078,7 @@ dependencies = [
 [[package]]
 name = "candle-ug"
 version = "0.11.0"
+source = "git+https://github.com/mahogny/candle.git?rev=0998c8c655ae84330149ddbff509916254b887a1#0998c8c655ae84330149ddbff509916254b887a1"
 dependencies = [
  "ug",
  "ug-cuda",
@@ -1333,6 +1350,25 @@ dependencies = [
  "serde",
  "static_assertions",
 ]
+
+[[package]]
+name = "compression-codecs"
+version = "0.4.38"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce2548391e9c1929c21bf6aa2680af86fe4c1b33e6cea9ac1cfeec0bd11218cf"
+dependencies = [
+ "compression-core",
+ "flate2",
+ "memchr",
+ "zstd",
+ "zstd-safe",
+]
+
+[[package]]
+name = "compression-core"
+version = "0.4.32"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc14f565cf027a105f7a44ccf9e5b424348421a1d8952a8fc9d499d313107789"
 
 [[package]]
 name = "concurrent-queue"
@@ -2591,6 +2627,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fax"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "caf1079563223d5d59d83c85886a56e586cfd5c1a26292e971a0fa266531ac5a"
+
+[[package]]
 name = "fdeflate"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2928,6 +2970,7 @@ dependencies = [
 [[package]]
 name = "gemm"
 version = "0.19.0"
+source = "git+https://github.com/mahogny/gemm.git?rev=a9ea398a74911f4a0cc79261044cbdf4ce9efd91#a9ea398a74911f4a0cc79261044cbdf4ce9efd91"
 dependencies = [
  "dyn-stack",
  "gemm-c32 0.19.0",
@@ -2961,6 +3004,7 @@ dependencies = [
 [[package]]
 name = "gemm-c32"
 version = "0.19.0"
+source = "git+https://github.com/mahogny/gemm.git?rev=a9ea398a74911f4a0cc79261044cbdf4ce9efd91#a9ea398a74911f4a0cc79261044cbdf4ce9efd91"
 dependencies = [
  "dyn-stack",
  "gemm-common 0.19.0",
@@ -2989,6 +3033,7 @@ dependencies = [
 [[package]]
 name = "gemm-c64"
 version = "0.19.0"
+source = "git+https://github.com/mahogny/gemm.git?rev=a9ea398a74911f4a0cc79261044cbdf4ce9efd91#a9ea398a74911f4a0cc79261044cbdf4ce9efd91"
 dependencies = [
  "dyn-stack",
  "gemm-common 0.19.0",
@@ -3023,6 +3068,7 @@ dependencies = [
 [[package]]
 name = "gemm-common"
 version = "0.19.0"
+source = "git+https://github.com/mahogny/gemm.git?rev=a9ea398a74911f4a0cc79261044cbdf4ce9efd91#a9ea398a74911f4a0cc79261044cbdf4ce9efd91"
 dependencies = [
  "bytemuck",
  "dyn-stack",
@@ -3060,6 +3106,7 @@ dependencies = [
 [[package]]
 name = "gemm-f16"
 version = "0.19.0"
+source = "git+https://github.com/mahogny/gemm.git?rev=a9ea398a74911f4a0cc79261044cbdf4ce9efd91#a9ea398a74911f4a0cc79261044cbdf4ce9efd91"
 dependencies = [
  "dyn-stack",
  "gemm-common 0.19.0",
@@ -3091,6 +3138,7 @@ dependencies = [
 [[package]]
 name = "gemm-f32"
 version = "0.19.0"
+source = "git+https://github.com/mahogny/gemm.git?rev=a9ea398a74911f4a0cc79261044cbdf4ce9efd91#a9ea398a74911f4a0cc79261044cbdf4ce9efd91"
 dependencies = [
  "dyn-stack",
  "gemm-common 0.19.0",
@@ -3119,6 +3167,7 @@ dependencies = [
 [[package]]
 name = "gemm-f64"
 version = "0.19.0"
+source = "git+https://github.com/mahogny/gemm.git?rev=a9ea398a74911f4a0cc79261044cbdf4ce9efd91#a9ea398a74911f4a0cc79261044cbdf4ce9efd91"
 dependencies = [
  "dyn-stack",
  "gemm-common 0.19.0",
@@ -4000,6 +4049,7 @@ dependencies = [
  "moxcms",
  "num-traits",
  "png 0.18.1",
+ "tiff",
  "zune-core",
  "zune-jpeg",
 ]
@@ -4021,15 +4071,22 @@ dependencies = [
  "anyhow",
  "bioformats",
  "bytemuck",
+ "image",
  "ndarray 0.17.2",
  "num-traits",
  "rayon",
  "regex",
+ "roxmltree 0.21.1",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.20",
+ "tiff",
  "tracing",
  "zarrs 0.23.14",
+ "zip 2.6.1",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -4671,6 +4728,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "libwebp-sys"
+version = "0.9.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "54cd30df7c7165ce74a456e4ca9732c603e8dc5e60784558c1c6dc047f876733"
+dependencies = [
+ "cc",
+ "glob",
+]
+
+[[package]]
 name = "libz-sys"
 version = "1.1.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5244,6 +5311,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
+name = "newvolim-assistant-protocol"
+version = "0.1.0"
+dependencies = [
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "newvolim-decode-bench"
 version = "0.1.0"
 dependencies = [
@@ -5322,6 +5398,7 @@ version = "0.1.0"
 dependencies = [
  "blockflow-label-edit",
  "ngff-label-map",
+ "rmp-serde",
  "schemars 1.2.2",
  "serde",
  "serde_json",
@@ -5384,11 +5461,14 @@ dependencies = [
  "newvolim-scene",
  "ngff-label-map",
  "ngff-object-table",
+ "palace-core",
  "palace-frame",
  "palace-png",
  "palace-wgpu",
  "parquet",
  "pollster",
+ "rayon",
+ "rozt-bead-job",
  "rpassword",
  "rusqlite",
  "schemars 1.2.2",
@@ -5411,6 +5491,7 @@ name = "newvolim-ui"
 version = "0.1.0"
 dependencies = [
  "blockflow-label-edit",
+ "futures",
  "getrandom 0.3.4",
  "gloo-net",
  "gloo-timers",
@@ -6328,6 +6409,7 @@ dependencies = [
 name = "palace-frame"
 version = "0.1.0"
 dependencies = [
+ "id",
  "palace-core",
  "palace-io",
  "palace-png",
@@ -6348,8 +6430,10 @@ dependencies = [
  "ash",
  "bytemuck",
  "id",
+ "image-webp",
  "palace-core",
  "png 0.17.16",
+ "webp",
 ]
 
 [[package]]
@@ -7594,10 +7678,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "rmp"
+version = "0.8.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ba8be72d372b2c9b35542551678538b562e7cf86c3315773cae48dfbfe7790c"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
+name = "rmp-serde"
+version = "1.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72f81bee8c8ef9b577d1681a70ebbc962c232461e397b22c208c43c04b67a155"
+dependencies = [
+ "rmp",
+ "serde",
+]
+
+[[package]]
 name = "roxmltree"
 version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
+
+[[package]]
+name = "roxmltree"
+version = "0.21.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1964b10c76125c36f8afe190065a4bf9a87bf324842c05701330bba9f1cacbb"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
+name = "rozt-bead-job"
+version = "0.1.0"
+dependencies = [
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "rpassword"
@@ -7834,6 +7956,7 @@ dependencies = [
 [[package]]
 name = "sam2-rs"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/sam2-rs.git?rev=edb4cb76cfd85bdc69915893a9addea7ebe3bd62#edb4cb76cfd85bdc69915893a9addea7ebe3bd62"
 dependencies = [
  "candle-core",
  "candle-nn",
@@ -8359,7 +8482,7 @@ dependencies = [
  "libc",
  "link-cplusplus",
  "pkg-config",
- "roxmltree",
+ "roxmltree 0.20.0",
 ]
 
 [[package]]
@@ -9218,6 +9341,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tiff"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63feaf3343d35b6ca4d50483f94843803b0f51634937cc2ec519fc32232bc52"
+dependencies = [
+ "fax",
+ "flate2",
+ "half",
+ "quick-error",
+ "weezl 0.1.12",
+ "zune-jpeg",
+]
+
+[[package]]
 name = "time"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9554,6 +9691,7 @@ version = "0.6.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840"
 dependencies = [
+ "async-compression",
  "bitflags 2.13.2",
  "bytes",
  "futures-core",
@@ -10299,6 +10437,15 @@ dependencies = [
  "pkg-config",
  "soup3-sys",
  "system-deps",
+]
+
+[[package]]
+name = "webp"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c071456adef4aca59bf6a583c46b90ff5eb0b4f758fc347cea81290288f37ce1"
+dependencies = [
+ "libwebp-sys",
 ]
 
 [[package]]

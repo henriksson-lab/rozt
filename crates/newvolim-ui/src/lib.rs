@@ -10,6 +10,8 @@
 //! everything that touches the DOM is `wasm32`-only.
 
 pub mod api;
+pub mod catalog_choices;
+pub mod channel_groups;
 pub mod cube;
 pub mod overlay_colors;
 

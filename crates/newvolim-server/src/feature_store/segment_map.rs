@@ -60,6 +60,17 @@ impl SegmentMapCache {
         Ok(())
     }
 
+    pub(super) fn remove_roots(
+        &self,
+        roots: &std::collections::HashSet<PathBuf>,
+    ) -> Result<(), String> {
+        self.slots
+            .lock()
+            .map_err(|_| "segment map cache lock was poisoned")?
+            .retain(|(root, _), _| !roots.contains(root));
+        Ok(())
+    }
+
     fn slot(&self, root: &Path, name: &str) -> Result<Slot, String> {
         Ok(self
             .slots
@@ -120,6 +131,17 @@ pub(super) struct RegionGraphCache {
 }
 
 impl RegionGraphCache {
+    pub(super) fn remove_roots(
+        &self,
+        roots: &std::collections::HashSet<PathBuf>,
+    ) -> Result<(), String> {
+        self.slots
+            .lock()
+            .map_err(|_| "region graph cache lock was poisoned")?
+            .retain(|path, _| !roots.iter().any(|root| path.starts_with(root)));
+        Ok(())
+    }
+
     fn get(&self, path: &Path) -> Result<Arc<RegionGraph>, String> {
         let slot = self
             .slots
@@ -1093,7 +1115,7 @@ impl FeatureStore {
         self.datasets
             .lock()
             .map_err(|_| "feature cache lock was poisoned")?
-            .remove(root);
+            .remove(&root.to_owned());
         Ok((created, "dataset"))
     }
 }

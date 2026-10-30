@@ -13,8 +13,8 @@ use std::{
 
 use newvolim_portable::{
     routes::{
-        composite_scene_overlays, scene_route_frame_for_display, session_marker_camera,
-        NativePortableDrawRequest, RouteRenderer,
+        composite_scene_overlays, scene_route_frame_for_display_with_markers,
+        session_marker_camera, NativePortableDrawRequest, RouteRenderer,
     },
     session::LocalSession,
 };
@@ -167,7 +167,8 @@ pub fn run(context: MovieJobContext<'_>, payload: MovieRenderJobPayload) -> Resu
                 focus_xyz: Some(normalized_focus),
                 orientation: Some(scene.camera.orientation),
             };
-            let (attachments, route) = scene_route_frame_for_display(&session, request)?;
+            let (attachments, route) =
+                scene_route_frame_for_display_with_markers(&session, request, &markers)?;
             let attachments = composite_scene_overlays(
                 &session,
                 request,

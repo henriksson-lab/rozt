@@ -56,9 +56,9 @@ impl ProofTool {
             }
             Self::Merge => "Merge: click segment A, then segment B (M)",
             Self::Split => {
-                "Split: click seeds of part A and part B inside one segment, then Apply or Enter; Esc cancels (S)"
+                "Split: click seeds of part A and part B inside one segment, then Apply or Enter; Esc cancels"
             }
-            Self::Detach => "Detach: click a fragment to move it into a new segment (D)",
+            Self::Detach => "Detach: click a fragment to move it into a new segment",
         }
     }
 

@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""Measure ROZT's preview/refinement/final WebSocket protocol with no third-party packages."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import socket
+import struct
+import time
+import urllib.parse
+
+
+def send_frame(stream: socket.socket, opcode: int, payload: bytes) -> None:
+    mask = os.urandom(4)
+    length = len(payload)
+    header = bytearray([0x80 | opcode])
+    if length < 126:
+        header.append(0x80 | length)
+    elif length <= 0xFFFF:
+        header.append(0x80 | 126)
+        header.extend(struct.pack("!H", length))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack("!Q", length))
+    header.extend(mask)
+    stream.sendall(header + bytes(value ^ mask[index % 4] for index, value in enumerate(payload)))
+
+
+def read_exact(stream: socket.socket, length: int) -> bytes:
+    result = bytearray()
+    while len(result) < length:
+        chunk = stream.recv(length - len(result))
+        if not chunk:
+            raise RuntimeError("WebSocket closed while reading a frame")
+        result.extend(chunk)
+    return bytes(result)
+
+
+def read_frame(stream: socket.socket) -> tuple[int, bytes]:
+    first, second = read_exact(stream, 2)
+    opcode = first & 0x0F
+    length = second & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", read_exact(stream, 2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", read_exact(stream, 8))[0]
+    mask = read_exact(stream, 4) if second & 0x80 else None
+    payload = read_exact(stream, length)
+    if mask:
+        payload = bytes(value ^ mask[index % 4] for index, value in enumerate(payload))
+    return opcode, payload
+
+
+def connect(url: str, timeout: float) -> socket.socket:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "ws":
+        raise ValueError("this dependency-free benchmark supports ws:// URLs only")
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 80
+    stream = socket.create_connection((host, port), timeout=timeout)
+    stream.settimeout(timeout)
+    key = base64.b64encode(os.urandom(16)).decode()
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    request = (
+        f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\n"
+        f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    )
+    stream.sendall(request.encode())
+    response = bytearray()
+    while b"\r\n\r\n" not in response:
+        response.extend(stream.recv(4096))
+    header = response.decode("latin1")
+    expected = base64.b64encode(
+        hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+    ).decode()
+    if not header.startswith("HTTP/1.1 101") or expected.lower() not in header.lower():
+        raise RuntimeError(f"WebSocket upgrade failed: {header.splitlines()[0]}")
+    return stream
+
+
+VOLUME_HEADER = struct.Struct("<QQQII4BII24f4QIHHQQ")
+RENDER_VOLUME_HEADER = struct.Struct("<QQQIIf3f4fBBB5x")
+
+
+def decode_binary_volume(payload: bytes) -> tuple[dict[str, object], bytes]:
+    if len(payload) < 16 or payload[:4] != b"ROZT":
+        raise RuntimeError("invalid ROZT binary envelope")
+    version, kind, flags, header_len, payload_len = struct.unpack_from("<HBBII", payload, 4)
+    if version != 4 or kind != 1 or header_len != VOLUME_HEADER.size:
+        raise RuntimeError(
+            f"unsupported ROZT binary message version={version} kind={kind} header={header_len}"
+        )
+    if len(payload) != 16 + header_len + payload_len:
+        raise RuntimeError("ROZT binary message length does not match its envelope")
+    values = VOLUME_HEADER.unpack_from(payload, 16)
+    request_id, view_generation, scene_revision, width, height, codec, progress, renderer, _reserved, color_len, depth_len = values[:11]
+    timings = values[11:35]
+    chunk_hits, chunk_misses, page_hits, page_misses = values[35:39]
+    portable_passes, refinement_passes, _reserved, objects_shown, objects_total = values[39:44]
+    if color_len + depth_len != payload_len or bool(flags & 1) != bool(depth_len):
+        raise RuntimeError("ROZT binary attachment lengths are inconsistent")
+    image = payload[16 + header_len : 16 + header_len + color_len]
+    names = [
+        "renderMs", "sessionMs", "scenePrepareMs", "annotationProjectionMs", "queueMs", "gpuMs", "resolveMs", "sourceMs",
+        "frameGraphMs", "overlayPrepareMs", "annotationProjectBinGpuMs",
+        "annotationRasterGpuMs", "annotationResolveGpuMs", "routeMs", "overlayMs", "encodeMs", "refinementMs",
+        "refinementGpuMs", "refinementQueueMs", "packageMs", "portablePackMs",
+        "portablePrepareMs", "portableSubmitWaitMs", "portableDecodeMs",
+    ]
+    report: dict[str, object] = dict(zip(names, timings))
+    report.update(
+        {
+            "type": "frame",
+            "requestId": request_id,
+            "viewGeneration": view_generation,
+            "sceneRevision": scene_revision,
+            "width": width,
+            "height": height,
+            "mimeType": {1: "image/png", 2: "image/webp", 3: "image/webp"}.get(codec, f"codec-{codec}"),
+            "codec": {1: "png", 2: "lossless-webp", 3: "lossy-webp"}.get(codec, f"codec-{codec}"),
+            "progress": {1: "preview", 2: "refining", 3: "final"}.get(progress, f"state-{progress}"),
+            "renderer": {1: "palace-vulkan", 2: "portable", 3: "vulkan-fallback"}.get(renderer, f"renderer-{renderer}"),
+            "chunkCacheHits": chunk_hits,
+            "chunkCacheMisses": chunk_misses,
+            "pageCacheHits": page_hits,
+            "pageCacheMisses": page_misses,
+            "portablePasses": portable_passes,
+            "refinementPasses": refinement_passes,
+            "imageBytes": color_len,
+            "depthBytes": depth_len,
+            "transportBytes": len(payload),
+        }
+    )
+    if objects_shown != 2**64 - 1:
+        report["objectsShown"] = objects_shown
+    if objects_total != 2**64 - 1:
+        report["objectsTotal"] = objects_total
+    return report, image
+
+
+def receive_reply(stream: socket.socket) -> tuple[dict[str, object], bytes | None]:
+    while True:
+        opcode, payload = read_frame(stream)
+        if opcode == 1:
+            reply = json.loads(payload)
+            return reply, None
+        if opcode == 2:
+            return decode_binary_volume(payload)
+        if opcode == 8:
+            raise RuntimeError("server closed the WebSocket")
+        if opcode == 9:
+            send_frame(stream, 10, payload)
+
+
+def rozt_message(kind: int, flags: int, header: bytes, payload: bytes = b"") -> bytes:
+    return b"ROZT" + struct.pack("<HBBII", 4, kind, flags, len(header), len(payload)) + header + payload
+
+
+def msgpack_string(value: str) -> bytes:
+    data = value.encode()
+    if len(data) <= 31:
+        return bytes([0xA0 | len(data)]) + data
+    if len(data) <= 0xFF:
+        return b"\xD9" + bytes([len(data)]) + data
+    if len(data) <= 0xFFFF:
+        return b"\xDA" + struct.pack(">H", len(data)) + data
+    raise ValueError("benchmark dataset name is too long for its minimal MessagePack encoder")
+
+
+def msgpack_value(value: object) -> bytes:
+    """The small named-MessagePack subset used by the typed scene benchmark."""
+    if value is None:
+        return b"\xC0"
+    if value is False:
+        return b"\xC2"
+    if value is True:
+        return b"\xC3"
+    if isinstance(value, str):
+        return msgpack_string(value)
+    if isinstance(value, float):
+        return b"\xCB" + struct.pack(">d", value)
+    if isinstance(value, int):
+        if 0 <= value <= 0x7F:
+            return bytes([value])
+        if 0 <= value <= 0xFFFFFFFF:
+            return b"\xCE" + struct.pack(">I", value)
+        raise ValueError("benchmark MessagePack integer is outside u32")
+    if isinstance(value, (list, tuple)):
+        if len(value) > 15:
+            raise ValueError("benchmark MessagePack array is too long")
+        return bytes([0x90 | len(value)]) + b"".join(map(msgpack_value, value))
+    if isinstance(value, dict):
+        if len(value) > 15:
+            raise ValueError("benchmark MessagePack map is too large")
+        return bytes([0x80 | len(value)]) + b"".join(
+            msgpack_string(str(key)) + msgpack_value(item) for key, item in value.items()
+        )
+    raise TypeError(f"unsupported benchmark MessagePack value {type(value)!r}")
+
+
+def set_scene_message(dataset: str, revision: int = 1, label_3d: str | None = None,
+                      label_opacity: float = 0.7, label_surface: bool = False,
+                      single_channel: bool = False) -> bytes:
+    labels: list[dict[str, object]] = []
+    if label_3d:
+        labels.append({
+            "name": label_3d,
+            "all": True,
+            "selections": [],
+            "shaded": True,
+            "opacity": label_opacity,
+            "surfaceOnly": label_surface,
+            "excludeVolumeBoundary": False,
+            "t": 0,
+        })
+    movie_scene = None
+    if single_channel:
+        movie_scene = {
+            "camera": {"orientation": [0.0, 0.0, 0.0, 1.0], "focusXyz": [0.0, 0.0, 0.0], "zoom": 1.0},
+            "timepoint": 0,
+            "channels": [{
+                "datasetId": dataset, "layerKey": "image:primary", "sourceIndexFallback": 0,
+                "enabled": True, "volumeEnabled": True, "color": [1.0, 1.0, 1.0],
+                "window": [0.0, 65535.0], "opacity": 1.0, "renderingMode": "volume",
+                "isosurfaceValue": 0.0,
+            }],
+            "layers": [{"stableKey": "image:primary", "kind": "image",
+                        "sourceDataset": dataset, "visible": True, "opacity": 1.0}],
+        }
+    payload = msgpack_value({
+        "dataset": dataset,
+        "object_overlays": [],
+        "selected_label_overlays": labels,
+        "movie_scene": movie_scene,
+        "instance_overlays": [],
+    })
+    return rozt_message(2, 0, struct.pack("<Q", revision), payload)
+
+
+def render_message(request: dict[str, object], revision: int = 1) -> bytes:
+    request_id = int(request["requestId"])
+    intent = {"interactive": 0, "settled": 1, "final": 2}[str(request["renderIntent"])]
+    yaw = float(request.get("orbitX", 0)) * 0.01
+    pitch = float(request.get("orbitY", 0)) * 0.01
+    sy, cy = __import__("math").sin(yaw * 0.5), __import__("math").cos(yaw * 0.5)
+    sx, cx = __import__("math").sin(pitch * 0.5), __import__("math").cos(pitch * 0.5)
+    orientation = (sx * cy, cx * sy, -sx * sy, cx * cy)
+    header = RENDER_VOLUME_HEADER.pack(
+        request_id, request_id, revision, int(request["width"]), int(request["height"]),
+        float(request["zoom"]), 0.0, 0.0, 0.0, *orientation, intent, 0,
+        int(bool(request.get("lossyInteractive", False))),
+    )
+    return rozt_message(3, 0, header)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url", default="ws://127.0.0.1:9876/v1/frames")
+    parser.add_argument("--dataset", required=True)
+    parser.add_argument("--width", type=int, default=1000)
+    parser.add_argument("--height", type=int, default=700)
+    parser.add_argument("--preview-scale", type=float, default=0.5)
+    parser.add_argument("--preview-count", type=int, default=1)
+    parser.add_argument(
+        "--preview-only",
+        action="store_true",
+        help="stop after interactive frames instead of requesting full convergence",
+    )
+    parser.add_argument("--preview-orbit-step", type=int, default=0)
+    parser.add_argument("--lossy-preview", action="store_true")
+    parser.add_argument(
+        "--burst-previews",
+        action="store_true",
+        help="send all cameras without waiting, exercising bounded active-plus-latest admission",
+    )
+    parser.add_argument("--orbit-x", type=int, default=30)
+    parser.add_argument("--orbit-y", type=int, default=-20)
+    parser.add_argument("--zoom", type=float, default=1.0)
+    parser.add_argument("--isosurface-value", type=float)
+    parser.add_argument("--channel-window", default="0,65535")
+    parser.add_argument("--label-3d", help="render every nonzero identity from this label layer")
+    parser.add_argument("--label-opacity", type=float, default=0.7)
+    parser.add_argument("--label-surface", action="store_true")
+    parser.add_argument("--single-channel", action="store_true")
+    parser.add_argument("--timeout-seconds", type=float, default=120.0)
+    parser.add_argument(
+        "--output-image",
+        "--output-png",
+        dest="output_image",
+        help="write the last received encoded colour frame for codec measurements",
+    )
+    args = parser.parse_args()
+    stream = connect(args.url, args.timeout_seconds)
+    if args.isosurface_value is not None:
+        raise ValueError("the dependency-free benchmark supports the default typed scene only")
+    send_frame(stream, 2, set_scene_message(
+        args.dataset,
+        label_3d=args.label_3d,
+        label_opacity=args.label_opacity,
+        label_surface=args.label_surface,
+        single_channel=args.single_channel,
+    ))
+    common = {
+        "dataset": args.dataset,
+        "orbitX": args.orbit_x,
+        "orbitY": args.orbit_y,
+        "zoom": args.zoom,
+        "view": "volume",
+    }
+    requests = [
+        common
+        | {
+            "requestId": request_id,
+            "orbitX": args.orbit_x + (request_id - 1) * args.preview_orbit_step,
+            "width": max(1, round(args.width * args.preview_scale)),
+            "height": max(1, round(args.height * args.preview_scale)),
+            "renderIntent": "interactive",
+            "lossyInteractive": args.lossy_preview,
+        }
+        for request_id in range(1, args.preview_count + 1)
+    ] + ([] if args.preview_only else [
+        common
+        | {
+            "requestId": args.preview_count + 1,
+            "orbitX": args.orbit_x + args.preview_count * args.preview_orbit_step,
+            "width": args.width,
+            "height": args.height,
+            "renderIntent": "final",
+        },
+    ])
+    report: list[dict[str, object]] = []
+    image: bytes | None = None
+    preview_requests = requests if args.preview_only else requests[:-1]
+    final_request = None if args.preview_only else requests[-1]
+    if args.burst_previews and preview_requests:
+        started = time.perf_counter()
+        for request in preview_requests:
+            send_frame(stream, 2, render_message(request))
+        latest_id = int(preview_requests[-1]["requestId"])
+        while True:
+            reply, image = receive_reply(stream)
+            report.append(
+                {
+                    key: value
+                    for key, value in reply.items()
+                    if key not in {"dataBase64", "rayDistancePfmBase64"}
+                }
+                | {"burstWallMs": (time.perf_counter() - started) * 1000.0}
+            )
+            if int(reply.get("requestId") or -1) == latest_id:
+                break
+        pending_requests = [] if final_request is None else [final_request]
+    else:
+        pending_requests = requests
+    for request in pending_requests:
+        started = time.perf_counter()
+        send_frame(stream, 2, render_message(request))
+        while True:
+            reply, image = receive_reply(stream)
+            report.append(
+                {
+                    key: value
+                    for key, value in reply.items()
+                    if key not in {"dataBase64", "rayDistancePfmBase64"}
+                }
+                | {"wallMs": (time.perf_counter() - started) * 1000.0}
+            )
+            if request["renderIntent"] != "final" or reply.get("progress") == "final":
+                break
+    send_frame(stream, 8, b"")
+    if args.output_image:
+        with open(args.output_image, "wb") as output:
+            if image is None:
+                raise RuntimeError("last reply did not contain an image")
+            output.write(image)
+    print(json.dumps(report, indent=2, sort_keys=True))
+    visible = [entry for entry in report if entry.get("type") == "frame"]
+    if not visible or visible[0].get("progress") not in {"preview", "final"}:
+        raise RuntimeError("interactive request did not produce one visible frame")
+    if not args.preview_only and visible[-1].get("progress") != "final":
+        raise RuntimeError("final request did not converge to one final frame")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

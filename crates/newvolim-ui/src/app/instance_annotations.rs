@@ -43,7 +43,28 @@ impl Session {
         spawn_local(async move {
             match get_json::<Sources>(&url).await {
                 Ok(sources) if self.dataset.get_untracked().as_ref() == Some(&dataset) => {
-                    self.peer_annotations.set(sources.sources)
+                    self.peer_annotations.update(|held| {
+                        let mut incoming = sources.sources;
+                        for source in &mut incoming {
+                            if let Some(old) = held.iter().find(|h| {
+                                h.dataset_id == source.dataset_id
+                                    && h.source_revision == source.source_revision
+                            }) {
+                                for layer in old.layers.iter().filter(|l| l.dirty) {
+                                    if let Some(row) =
+                                        source.layers.iter_mut().find(|r| r.id == layer.id)
+                                    {
+                                        if !row.dirty {
+                                            *row = layer.clone();
+                                        }
+                                    } else {
+                                        source.layers.push(layer.clone());
+                                    }
+                                }
+                            }
+                        }
+                        *held = incoming;
+                    })
                 }
                 Ok(_) => {}
                 Err(e) => self.fail(e),
@@ -79,7 +100,18 @@ impl Session {
             .get_untracked()
             .into_iter()
             .find(|l| l.layer_id == 0)?;
-        if let Some(newvolim_protocol::AnnotationSemantic::Landmark(landmark)) =
+        if let Some(newvolim_protocol::AnnotationSemantic::Graph(graph)) = item.semantic.as_mut() {
+            if graph.coordinate_system.dataset_id != image.dataset_id
+                || graph.coordinate_system.source_revision != image.source_revision
+            {
+                return None;
+            }
+            *graph = graph.mapped_positions(|p| {
+                reference
+                    .transform
+                    .world_to_voxel(image.transform.voxel_to_world(p))
+            });
+        } else if let Some(newvolim_protocol::AnnotationSemantic::Landmark(landmark)) =
             item.semantic.as_mut()
         {
             if let LandmarkPosition::D2 { coordinates } = landmark.position {
@@ -105,7 +137,7 @@ impl Session {
     pub(super) fn annotation_display_copy(self, item: Annotation) -> Option<Annotation> {
         self.display_copy_for(item, &self.annotation_image()?)
     }
-    fn switch_annotation_image(self, instance: String) -> bool {
+    pub(super) fn switch_annotation_image(self, instance: String) -> bool {
         if self.annotation_create_inflight.get_value() {
             self.fail("Wait for the annotation layer to finish loading before switching source");
             return false;
@@ -113,15 +145,7 @@ impl Session {
         self.landmark_pick_generation
             .update_value(|g| *g = g.wrapping_add(1));
         self.landmark_pick_inflight.set(false);
-        if self
-            .annotation_layers
-            .get_untracked()
-            .iter()
-            .any(|l| l.dirty)
-        {
-            self.fail("Save annotation changes before switching their source image");
-            return false;
-        }
+        self.preserve_annotation_source();
         self.annotation_instance.set(instance.clone());
         let native = self
             .layers
@@ -155,14 +179,14 @@ impl Session {
 }
 
 #[component]
-pub(super) fn AnnotationSourceControl() -> impl IntoView {
+pub(super) fn AnnotationSourceControl(landmarks: bool) -> impl IntoView {
     let session = expect_context::<Session>();
     view! {
-        <label>"Landmark source image"
-            <select on:change=move |e| { session.switch_annotation_image(event_target_value(&e)); }>
+        <label>{if landmarks {"Landmark source image"} else {"Annotation source image"}}
+            <select aria-label=if landmarks {"Landmark source image"} else {"Annotation source image"} on:change=move |e| { if session.activate_annotation_editor(landmarks) { session.switch_annotation_image(event_target_value(&e)); } }>
                 {move || session.layers.get().into_iter().map(|l| {
                     let id = l.instance_id.clone();
-                    view! { <option value=l.instance_id prop:selected=move || session.annotation_instance.get() == id>{l.dataset_id}</option> }
+                    view! { <option value=l.instance_id prop:selected=move || session.editor_target(landmarks).instance == id>{l.dataset_id}</option> }
                 }).collect_view()}
             </select>
         </label>
@@ -170,7 +194,7 @@ pub(super) fn AnnotationSourceControl() -> impl IntoView {
 }
 
 #[component]
-pub(super) fn PeerLandmarks(plane: Plane, scale: f64) -> impl IntoView {
+pub(super) fn PeerAnnotations(plane: Plane, scale: f64) -> impl IntoView {
     let session = expect_context::<Session>();
     move || {
         let _ = session.annotation_visibility.get();
@@ -194,15 +218,24 @@ pub(super) fn PeerLandmarks(plane: Plane, scale: f64) -> impl IntoView {
                 .first()
                 .map(|c| c.color_srgb)
                 .unwrap_or([180, 200, 255]);
-            for layer in source.layers.iter().filter(|l| {
-                session.annotation_visible_for(&image.instance_id, l.id, l.visible)
-                    && l.kind == AnnotationLayerKind::Landmark
-            }) {
+            for layer in source
+                .layers
+                .iter()
+                .filter(|l| session.annotation_visible_for(&image.instance_id, l.id, l.visible))
+            {
                 for native in &layer.annotations {
+                    if native.semantic.is_none() {
+                        continue;
+                    }
+                    let is_graph = matches!(
+                        native.semantic,
+                        Some(newvolim_protocol::AnnotationSemantic::Graph(_))
+                    );
                     let Some(mut display) = session.display_copy_for(native.clone(), image) else {
                         continue;
                     };
-                    let Some(Geometry::Point(mut point)) = display.geometry_in_orthogonal_plane(
+                    let Some(geometry) = landmark_plane_geometry(
+                        &display,
                         plane,
                         cut,
                         time,
@@ -210,11 +243,15 @@ pub(super) fn PeerLandmarks(plane: Plane, scale: f64) -> impl IntoView {
                     ) else {
                         continue;
                     };
-                    point = point.map(|x| x + 0.5);
-                    display.geometry = Geometry::Point(point);
+                    display.geometry = geometry;
                     points.push((
                         annotation_svg_path(&display.geometry, 6.0 / scale),
-                        color,
+                        if is_graph {
+                            native.effective_color().unwrap_or(color)
+                        } else {
+                            color
+                        },
+                        is_graph,
                         native.name.clone().unwrap_or_else(|| native.id.to_string()),
                         image.instance_id.clone(),
                         layer.id,
@@ -223,15 +260,15 @@ pub(super) fn PeerLandmarks(plane: Plane, scale: f64) -> impl IntoView {
                 }
             }
         }
-        points.into_iter().map(|(path, color, name, instance, layer, id)| view! {
-            <g><title>{name}</title><path class="annotation-shape" style:pointer-events="stroke" d=path fill="none" stroke=format!("rgb({},{},{})", color[0],color[1],color[2]) stroke-width=(2.0/scale).to_string()
+        points.into_iter().map(|(path, color, is_graph, name, instance, layer, id)| view! {
+            <g><title>{name}</title><path class="annotation-shape" style:pointer-events="stroke" d=path fill="none" stroke=format!("rgb({},{},{})", color[0],color[1],color[2]) stroke-width=(2.0/scale).to_string() stroke-linecap="round" stroke-linejoin="round"
                 on:pointerdown=|e: web_sys::PointerEvent| e.stop_propagation()
                 on:click=move |e: web_sys::MouseEvent| {
                     e.stop_propagation();
-                    if session.switch_annotation_image(instance.clone()) {
+                    if session.activate_annotation_editor(!is_graph) && session.switch_annotation_image(instance.clone()) {
                         session.select_annotation_layer(Some(layer));
                         session.selected_annotation.set(Some(id));
-                        session.annotation_tool.set(AnnotationTool::LandmarkSelect);
+                        session.annotation_tool.set(if is_graph { AnnotationTool::Select } else { AnnotationTool::LandmarkSelect });
                     }
                 }/></g>
         }).collect_view()
@@ -245,7 +282,14 @@ pub(super) fn landmark_plane_geometry(
     time: i32,
     slab: f64,
 ) -> Option<Geometry> {
-    let geometry = item.geometry_in_orthogonal_plane(plane, cut, time, slab)?;
+    let mut geometry = item.geometry_in_orthogonal_plane(plane, cut, time, slab)?;
+    if matches!(
+        item.semantic,
+        Some(newvolim_protocol::AnnotationSemantic::Graph(_))
+    ) {
+        geometry.translate(0.5, 0.5);
+        return Some(geometry);
+    }
     if item.semantic.is_some() {
         match geometry {
             Geometry::Point(p) => Some(Geometry::Point(p.map(|x| x + 0.5))),

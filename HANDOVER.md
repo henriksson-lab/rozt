@@ -4,6 +4,30 @@ The viewer's public name is **ROZT — Rusty OmeZarr Tiles**. The GUI, browser
 title and root README use this name; `newvolim-*` crate and protocol identifiers
 remain internal names and have deliberately not been renamed.
 
+## Jobs-page UI follow-up
+
+`Models` and `Review queue` are currently miscellaneous buttons in the Jobs toolbar. Their
+placement is semantically unclear and visually disconnected from both job creation and job
+details; redesign them as explicit destinations within the Jobs page rather than leaving them in
+the toolbar.
+
+## 2026-10-27 — graph-heavy Palace rotation path
+
+All six graph-rendering optimizations in `PALACE_RENDERING_OVERHAUL.md` are implemented. A socket
+scene revision prepares annotation bindings and markers once; Palace retains a stable immutable
+graph buffer; camera projection/clipping and hybrid direct/16x16-tiled raster run on Vulkan; hidden
+volume-refinement passes do not redraw the graph; and binary render protocol v4 reports separate
+CPU preparation and GPU project/bin, raster and resolve timings. Tile-index overflow falls back to
+an exact scan rather than dropping paths.
+
+With all eight graph alternatives visible on
+`ahlgren-human-omezarr-BLAZE_pancreas_disc_align-d2ab78f1`, seven warm unseen 200x140 camera poses
+measure 23.05 ms median loopback and 21.01--22.78 ms server render. Prepared-scene lookup is about
+0.03 ms, project/bin/direct raster 0.68--0.77 ms, and tiled raster 0.031--0.037 ms. The same sequence
+on the tiled-only intermediate renderer was 57.1 ms median. Focused Vulkan, prepared-binding, and
+protocol regressions pass. The release server is bound publicly on `0.0.0.0:9876`; browser tabs
+holding protocol v3 must hard-refresh once.
+
 ## 2026-10-17 — scoped identity graphs and durable tracking edits
 
 `IDENTITY_MAPPING_DESIGN.md` is implemented in ROZT and Blockflow. The shared
@@ -1427,3 +1451,77 @@ The release browser and server build successfully. The server is running on `0.0
 `--allow-root /husky/otherdataset/teresa --dataset-dir /husky/otherdataset/teresa`, state in
 `/tmp/rozt-state`, and jobs in `/tmp/rozt-jobs`. Live XZ tile and profile requests against
 `newvol-test-cells3d-anisotropic` returned HTTP 200.
+
+## Future storage work: shard-aware reads
+
+ROZT must eventually support efficient Zarr `sharding_indexed` access rather than requiring
+re-encoding. S3/HTTP byte ranges can read an inner chunk without transferring its whole shard,
+provided the reader caches the shard index and addresses the independently compressed inner
+chunks. The intended design is one implementation across local files, HTTP, and S3: cache shard
+indexes separately from compressed/decoded inner chunks, coalesce nearby range requests, and let
+2D plane requests name source subregions rather than always materializing an outer logical chunk.
+Palace's native Zarr path also needs codec support; today it rejects `sharding_indexed` even though
+the portable `zarrs` path can decode it.
+
+## 2026-10-25 — native progressive 2D chunks
+
+The WebGL slice path now uses `/portable/source-chunks` (`RZC1`) instead of widening every source
+sample to `u32`. The server preserves U8/U16/U32/F32, decodes independent chunks on a bounded
+four-thread pool, and compression remains transport-only. The browser has a byte-budgeted native
+LRU and uploads R8UI/R16UI/R32UI/R32F textures. A preferred pyramid level arrives in four-chunk
+batches and is drawn after every batch over the reprojected last-complete level; latest-generation
+checks prevent an obsolete batch from committing.
+
+Live release measurements after restart: an Aftab uint16 chunk is 2,097,168 decoded bytes and
+1,904,305 zstd wire bytes (legacy widened: 4,194,308 and 2,408,106); its first/warm requests took
+84/45 ms. Four 2079_R4 uint8 chunks are 1,048,604 decoded bytes and 98 wire bytes (legacy widened:
+4,194,320 and 183); first/warm requests took 47/20 ms, versus roughly 280 ms for the earlier cold
+serial path. The focused `RZC1` test, WASM/server checks, release server build, `trunk build
+--release`, headless WebGL smoke load, public health check, and `git diff --check` pass. The release
+server is running at `0.0.0.0:9876` via `scripts/serve-teresa.sh`.
+
+## 2026-10-25 — catalog-wide rendering performance pass
+
+The browser's WebGL planes now request an exact XY/XZ/YZ fragment from each intersecting source
+chunk, rather than transferring a complete 3-D decoded chunk for one slice. Request and binary
+contracts live in `newvolim-protocol` (`SourcePlaneChunksRequest`, `RZC1`) with strict camel-case
+serde. Browser cache identity includes source revision, layer/level/channel/chunk, plane and exact
+source cut; presentation identity separately includes LUT/label state. Readers and decoded chunks
+are process-shared, while per-canvas GPU texture history is bounded to 128 MiB. Progressive loads
+fetch four centre-first tiles for first paint, then up to 64 per refinement. The server uses eight
+bounded decode workers, matching the serving profile.
+
+`scripts/benchmark_catalog.py` opened all 946 catalog entries: 945 real arrays succeeded and the
+only failure is the intentionally metadata-only `newvol-test/anisotropic.ome.zarr` fixture. The 945
+arrays form 23 storage classes; one representative of every class passed full-workset XY/XZ/YZ
+binary validation. On `nedal_data-ND_dTubulin_2_s1`, cold XZ/YZ worksets fell from about 2.3/2.6 s
+to 0.47/0.44 s after bounded parallel decode; warm worksets are 0.34/0.33 s for 264/240 source
+chunks. Ordinary warm fragments are generally 5–22 ms.
+
+Raw label ID tiles use fastest zstd/gzip transport and cached array readers. Segment-map identity
+resolution is batched under one refreshed map snapshot: the Devendra supervoxel tile fell from
+about 13.8 s warm to 70–82 ms. The same batching applies to `all` 3-D label volumes. Its first
+bounded Devendra surface preview now takes 3.6 s (3.4 s one-time mask construction) instead of
+timing out beyond 180 s; the next rotating preview is 17 ms and the final frame is 457 ms including
+three hidden refinements. Ordinary 2079 raw label tiles are ~4 ms source time warm and compress a
+2.1 MB decoded tile to ~19 KB on the wire.
+
+The session registry is now a 256-entry LRU instead of failing permanently after the 256th opened
+dataset; decoded pixels/readers remain in their independent bounded caches. A successful recursive
+scan atomically writes `/tmp/rozt-state/catalog-snapshot.json`; subsequent restarts expose all 946
+authorized paths on the first catalog response (~1.7 s here) while the authoritative rescan runs
+in the background. Source and label routes emit `Server-Timing` phase data. The current release
+server is public at `0.0.0.0:9876` via `scripts/serve-teresa.sh`.
+
+Object/measurement discovery and 3-D overlay retention are bounded as well: the process keeps an
+LRU working set of eight parsed feature datasets and eight built marker/mask sets, plus 128 opened
+label arrays. In-flight requests own `Arc` snapshots, so eviction cannot invalidate their work.
+Cold discovery is single-flight per dataset; four simultaneous requests for the 1.36-million-row
+`2079_merged_registered` feature set all completed together in about 2.9 s instead of parsing four
+copies. Ordinary 2-D object overlays no longer serialize every measurement column for every point;
+values are opt-in while gate highlighting needs them, and the route uses fastest zstd/gzip. A
+98,106-point YOLO viewport consequently fell from 20.98 MB of JSON to 1.64 MB on the wire and
+about 140 ms end to end. The full values response remains available and measured 5.32 MB compressed.
+The initial authoritative catalog walk also no longer clears feature entries loaded while that walk
+is running: `2079_merged_registered` stayed warm across scan completion (manifest 72 ms and first
+overlay 170 ms afterward), avoiding the previous apparent refetch shortly after server startup.

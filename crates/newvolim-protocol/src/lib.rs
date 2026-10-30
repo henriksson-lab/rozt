@@ -9,16 +9,49 @@ use serde::{Deserialize, Serialize};
 
 mod collection;
 mod image_metadata;
+mod job_launch;
 mod movie;
 mod placement;
+mod render_wire;
+mod trace_graph;
 mod view;
+pub use trace_graph::*;
 
 pub use blockflow_label_edit::ConflictPolicy as LabelPaintConflictPolicy;
 pub use collection::*;
 pub use image_metadata::*;
+pub use job_launch::*;
 pub use movie::*;
 pub use placement::*;
+pub use render_wire::*;
 pub use view::*;
+
+/// Browser-safe directory paths beneath one configured catalog source. Components are used
+/// instead of slash-delimited strings so server and browser cannot disagree about escaping.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CatalogDirectoryList {
+    pub source_id: String,
+    pub directories: Vec<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CatalogCreateDirectoryRequest {
+    pub source_id: String,
+    #[serde(default)]
+    pub parent: Vec<String>,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CatalogMoveDatasetsRequest {
+    pub source_id: String,
+    pub datasets: Vec<String>,
+    #[serde(default)]
+    pub destination: Vec<String>,
+}
 
 /// Why a client is requesting a volume frame. Interactive requests produce one bounded preview;
 /// settled requests let the server own progressive convergence and push a final frame unless a
@@ -409,7 +442,7 @@ impl Default for JobOutputTarget {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum JobOutputConflictPolicy {
     #[default]
@@ -1371,6 +1404,8 @@ const fn landmark_enabled() -> bool {
 )]
 pub enum AnnotationSemantic {
     Landmark(LandmarkData),
+    /// A connected or disconnected vessel/neuron trace, with explicit topology.
+    Graph(TraceGraphData),
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -1516,6 +1551,169 @@ impl OrthogonalPlane {
             _ => None,
         }
     }
+}
+
+/// One immutable source-plane request shared by browser and server. Unknown fields are rejected:
+/// cache identity fields may never be lost through a permissive JSON spelling mismatch.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SourcePlaneChunksRequest {
+    pub layer_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_key: Option<String>,
+    pub level: u32,
+    pub source_index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timepoint: Option<u32>,
+    pub plane: OrthogonalPlane,
+    pub cut: u32,
+    pub chunks: Vec<[u32; 3]>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum SourceChunkScalar {
+    U8 = 1,
+    U16 = 2,
+    U32 = 3,
+    F32 = 4,
+}
+
+impl SourceChunkScalar {
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::U8 => 1,
+            Self::U16 => 2,
+            Self::U32 | Self::F32 => 4,
+        }
+    }
+}
+
+impl TryFrom<u8> for SourceChunkScalar {
+    type Error = String;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::U8),
+            2 => Ok(Self::U16),
+            3 => Ok(Self::U32),
+            4 => Ok(Self::F32),
+            _ => Err(format!("source chunk reply has unknown scalar tag {value}")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SourceChunkValues {
+    U8(Vec<u8>),
+    U16(Vec<u16>),
+    U32(Vec<u32>),
+    F32(Vec<f32>),
+}
+
+impl SourceChunkValues {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::U8(values) => values.len(),
+            Self::U16(values) => values.len(),
+            Self::U32(values) => values.len(),
+            Self::F32(values) => values.len(),
+        }
+    }
+
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::U8(values) => values.len(),
+            Self::U16(values) => values.len() * 2,
+            Self::U32(values) => values.len() * 4,
+            Self::F32(values) => values.len() * 4,
+        }
+    }
+}
+
+pub fn encode_source_chunks_binary(
+    scalar: SourceChunkScalar,
+    chunks: &[Vec<u8>],
+) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"RZC1");
+    bytes.extend_from_slice(&[scalar as u8, 0, 0, 0]);
+    bytes.extend_from_slice(
+        &u32::try_from(chunks.len())
+            .map_err(|_| "too many source chunks for the wire")?
+            .to_le_bytes(),
+    );
+    for chunk in chunks {
+        if !chunk.len().is_multiple_of(scalar.bytes()) {
+            return Err(format!(
+                "source chunk has {} incomplete bytes for {scalar:?}",
+                chunk.len()
+            ));
+        }
+        let elements = u32::try_from(chunk.len() / scalar.bytes())
+            .map_err(|_| "source chunk is too large for the wire")?;
+        bytes.extend_from_slice(&elements.to_le_bytes());
+        bytes.extend_from_slice(chunk);
+    }
+    Ok(bytes)
+}
+
+pub fn decode_source_chunks_binary(
+    bytes: &[u8],
+    expected: usize,
+) -> Result<Vec<SourceChunkValues>, String> {
+    if bytes.len() < 12 || &bytes[..4] != b"RZC1" {
+        return Err("source chunk reply has no RZC1 header".into());
+    }
+    if bytes[5..8] != [0, 0, 0] {
+        return Err("source chunk reply uses unsupported header flags".into());
+    }
+    let scalar = SourceChunkScalar::try_from(bytes[4])?;
+    let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    if count != expected {
+        return Err(format!(
+            "source chunk reply has {count} chunks, expected {expected}"
+        ));
+    }
+    let mut at = 12;
+    let mut chunks = Vec::with_capacity(count);
+    for _ in 0..count {
+        let count_bytes = bytes
+            .get(at..at + 4)
+            .ok_or("source chunk reply ended before an element count")?;
+        let elements = u32::from_le_bytes(count_bytes.try_into().unwrap()) as usize;
+        at += 4;
+        let byte_count = elements
+            .checked_mul(scalar.bytes())
+            .ok_or("source chunk element count overflows")?;
+        let body = bytes
+            .get(at..at + byte_count)
+            .ok_or("source chunk reply ended inside a chunk")?;
+        let values = match scalar {
+            SourceChunkScalar::U8 => SourceChunkValues::U8(body.to_vec()),
+            SourceChunkScalar::U16 => SourceChunkValues::U16(
+                body.chunks_exact(2)
+                    .map(|value| u16::from_le_bytes([value[0], value[1]]))
+                    .collect(),
+            ),
+            SourceChunkScalar::U32 => SourceChunkValues::U32(
+                body.chunks_exact(4)
+                    .map(|value| u32::from_le_bytes(value.try_into().unwrap()))
+                    .collect(),
+            ),
+            SourceChunkScalar::F32 => SourceChunkValues::F32(
+                body.chunks_exact(4)
+                    .map(|value| f32::from_le_bytes(value.try_into().unwrap()))
+                    .collect(),
+            ),
+        };
+        chunks.push(values);
+        at += byte_count;
+    }
+    if at != bytes.len() {
+        return Err("source chunk reply has trailing bytes".into());
+    }
+    Ok(chunks)
 }
 
 /// Derived coordinate frame for an orthogonal plane. It is never serialized: the plane is the
@@ -2132,6 +2330,10 @@ pub struct ObjectsQuery {
     pub toggled_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<String>,
+    /// Include every measurement column in every returned point. Plane overlays normally need
+    /// only position/identity; gate highlighting opts in while its editor is open.
+    #[serde(default)]
+    pub include_values: bool,
     /// Timepoint: a timed table returns only that timepoint's objects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub t: Option<u32>,
@@ -2178,12 +2380,161 @@ pub struct TrackingEditResponse {
     pub edit: ngff_label_map::TrackingEdit,
 }
 
+/// A sparse, user-defined property attached to a track or a complete lineage. Keeping the
+/// value typed avoids turning later filtering into string parsing while still permitting new
+/// classifications without a schema migration.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "camelCase",
+    deny_unknown_fields
+)]
+pub enum LineagePropertyValue {
+    Boolean(bool),
+    Category(String),
+    Number(f64),
+    Text(String),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DaughterOutcome {
+    Present,
+    Absent,
+    Uncertain,
+    NotAssessable,
+}
+
+/// Derived from the outcomes of every daughter of a division. It is stored in responses, never
+/// accepted as input, so the summary cannot disagree with the individual daughter calls.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DivisionOutcome {
+    Both,
+    One,
+    Neither,
+    Uncertain,
+    Unreviewed,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DaughterOutcomeSuggestion {
+    pub outcome: DaughterOutcome,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f32>,
+}
+
+impl Default for DivisionOutcome {
+    fn default() -> Self {
+        Self::Unreviewed
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DivisionAnnotation {
+    pub parent_track_id: u64,
+    #[serde(default)]
+    pub daughters: std::collections::BTreeMap<u64, DaughterOutcome>,
+    #[serde(default)]
+    pub suggestions: std::collections::BTreeMap<u64, DaughterOutcomeSuggestion>,
+    pub outcome: DivisionOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_outcome: Option<DivisionOutcome>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LineageAnnotationSnapshot {
+    pub revision: u64,
+    #[serde(default)]
+    pub tracks:
+        std::collections::BTreeMap<u64, std::collections::BTreeMap<String, LineagePropertyValue>>,
+    #[serde(default)]
+    pub divisions: std::collections::BTreeMap<u64, DivisionAnnotation>,
+    #[serde(default)]
+    pub lineages:
+        std::collections::BTreeMap<u64, std::collections::BTreeMap<String, LineagePropertyValue>>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(
+    tag = "scope",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum LineagePropertyTarget {
+    Track { track_id: u64 },
+    Lineage { lineage_id: u64 },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(
+    tag = "operation",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum LineageAnnotationOperation {
+    SetProperty {
+        target: LineagePropertyTarget,
+        key: String,
+        value: LineagePropertyValue,
+    },
+    RemoveProperty {
+        target: LineagePropertyTarget,
+        key: String,
+    },
+    SetDaughterOutcome {
+        parent_track_id: u64,
+        daughter_track_id: u64,
+        outcome: DaughterOutcome,
+    },
+    ClearDaughterOutcome {
+        parent_track_id: u64,
+        daughter_track_id: u64,
+    },
+    SetDaughterSuggestion {
+        parent_track_id: u64,
+        daughter_track_id: u64,
+        suggestion: DaughterOutcomeSuggestion,
+    },
+    ClearDaughterSuggestion {
+        parent_track_id: u64,
+        daughter_track_id: u64,
+    },
+    ClearDivision {
+        parent_track_id: u64,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LineageAnnotationMutation {
+    pub expected_revision: u64,
+    pub change: LineageAnnotationOperation,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LabelTileQuery {
     /// Explicit browser cache generation. The renderer does not otherwise consume it.
     #[serde(default)]
     pub v: u64,
+    /// Immutable source identity carried by raw-ID tile URLs. The tile reader does not consume
+    /// it; keeping it in the typed query prevents a replaced dataset from sharing an HTTP/cache
+    /// key with older bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
+    /// Feature/edit generation for the same cache-key purpose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_revision: Option<u64>,
     #[serde(default)]
     pub outline: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2395,6 +2746,7 @@ mod tests {
             kind: AnnotationLayerKind::Landmark,
             coordinate_system: match &semantic {
                 AnnotationSemantic::Landmark(landmark) => Some(landmark.coordinate_system.clone()),
+                AnnotationSemantic::Graph(graph) => Some(graph.coordinate_system.clone()),
             },
         };
         let create_wire = serde_json::to_value(&create).unwrap();
@@ -2455,6 +2807,7 @@ mod tests {
             max: 50,
             toggled_only: true,
             gate: None,
+            include_values: false,
             t: Some(4),
         };
         let wire = serde_urlencoded::to_string(&query).unwrap();
@@ -2528,6 +2881,8 @@ mod tests {
     fn label_cache_fields_are_declared_contract_members() {
         let query = LabelTileQuery {
             v: 9,
+            source_revision: Some("source-r3".into()),
+            label_revision: Some(11),
             outline: true,
             selected: None,
             selected_entity: None,
@@ -2550,6 +2905,8 @@ mod tests {
         };
         let wire = serde_urlencoded::to_string(&query).unwrap();
         assert!(wire.contains("reviewRevision=7"));
+        assert!(wire.contains("sourceRevision=source-r3"));
+        assert!(wire.contains("labelRevision=11"));
         assert!(wire.contains("segmentMapRevision=4"));
         assert!(wire.contains("colorDomain=cells.tracks"));
         assert!(wire.contains("fragments=true"));
@@ -2593,6 +2950,63 @@ mod tests {
         assert_eq!(wire["expectedRevision"], 2);
         assert_eq!(wire["transactionId"], "tx-1");
         assert_eq!(wire["operation"]["op"], "unlink");
+    }
+
+    #[test]
+    fn lineage_annotation_contract_is_typed_and_strict() {
+        let mutation = LineageAnnotationMutation {
+            expected_revision: 4,
+            change: LineageAnnotationOperation::SetDaughterOutcome {
+                parent_track_id: 10,
+                daughter_track_id: 11,
+                outcome: DaughterOutcome::NotAssessable,
+            },
+        };
+        let wire = serde_json::to_value(&mutation).unwrap();
+        assert_eq!(wire["expectedRevision"], 4);
+        assert_eq!(wire["change"]["operation"], "setDaughterOutcome");
+        assert_eq!(wire["change"]["parentTrackId"], 10);
+        assert_eq!(wire["change"]["outcome"], "notAssessable");
+        assert_eq!(
+            serde_json::from_value::<LineageAnnotationMutation>(wire).unwrap(),
+            mutation
+        );
+        assert!(
+            serde_json::from_value::<LineageAnnotationMutation>(serde_json::json!({
+                "expected_revision": 4,
+                "change": {
+                    "operation": "setDaughterOutcome",
+                    "parentTrackId": 10,
+                    "daughterTrackId": 11,
+                    "outcome": "present"
+                }
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn catalog_filesystem_contract_uses_components_and_strict_camel_case() {
+        let request = CatalogMoveDatasetsRequest {
+            source_id: "teresa".into(),
+            datasets: vec!["image-a".into(), "image-b".into()],
+            destination: vec!["project".into(), "day-1".into()],
+        };
+        let wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(wire["sourceId"], "teresa");
+        assert_eq!(wire["destination"][1], "day-1");
+        assert_eq!(
+            serde_json::from_value::<CatalogMoveDatasetsRequest>(wire).unwrap(),
+            request
+        );
+        assert!(
+            serde_json::from_value::<CatalogMoveDatasetsRequest>(serde_json::json!({
+                "source_id": "teresa",
+                "datasets": ["image-a"],
+                "destination": []
+            }))
+            .is_err()
+        );
     }
 
     #[test]
@@ -2807,6 +3221,49 @@ mod tests {
             assert_ne!(vertical, cut_axis);
             assert_eq!(plane.index(), 2 - cut_axis);
         }
+    }
+
+    #[test]
+    fn source_plane_chunks_share_a_strict_request_and_binary_contract() {
+        let request = SourcePlaneChunksRequest {
+            layer_id: 7,
+            source_key: Some("immutable".into()),
+            level: 2,
+            source_index: 1,
+            timepoint: Some(3),
+            plane: OrthogonalPlane::Xz,
+            cut: 11,
+            chunks: vec![[2, 0, 1]],
+        };
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(value["sourceKey"], "immutable");
+        assert_eq!(value["plane"], "xz");
+        assert_eq!(
+            serde_json::from_value::<SourcePlaneChunksRequest>(value.clone()).unwrap(),
+            request
+        );
+        let mut misspelled = value.as_object().unwrap().clone();
+        let cut = misspelled.remove("cut").unwrap();
+        misspelled.insert("sourceCut".into(), cut);
+        assert!(serde_json::from_value::<SourcePlaneChunksRequest>(misspelled.into()).is_err());
+
+        let chunks = vec![
+            [7_u16, 500]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+            9_u16.to_le_bytes().to_vec(),
+        ];
+        let bytes = encode_source_chunks_binary(SourceChunkScalar::U16, &chunks).unwrap();
+        assert_eq!(
+            decode_source_chunks_binary(&bytes, 2).unwrap(),
+            vec![
+                SourceChunkValues::U16(vec![7, 500]),
+                SourceChunkValues::U16(vec![9])
+            ]
+        );
+        assert!(decode_source_chunks_binary(&bytes, 1).is_err());
+        assert!(decode_source_chunks_binary(&bytes[..bytes.len() - 1], 2).is_err());
     }
 
     #[test]

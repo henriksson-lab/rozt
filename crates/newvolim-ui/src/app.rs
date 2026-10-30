@@ -11,23 +11,33 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
 };
 
+use futures::StreamExt;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use newvolim_protocol::{BinaryRenderVolume, BinarySetVolumeScene, BinaryVolumeFrame, VolumeScene};
 use newvolim_scene::qupath::{self, Annotation, Geometry, ObjectType, Plane as AnnotationPlane};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::api::*;
+use crate::catalog_choices::{
+    catalog_job_definition, image_dataset_choices, job_kind_for_definition,
+    selected_image_dataset_ids, standalone_overlay_search_result,
+};
 use crate::cube::CubeView;
 
+mod image_group;
+use image_group::ImageGroupControls;
 mod instance_overlays;
 use instance_overlays::{InstanceOverlayPlane, InstanceOverlaysControl};
+mod annotation_editors;
 mod instance_annotations;
-use instance_annotations::{AnnotationSourceControl, PeerLandmarks};
+mod vessel_tracing;
+use instance_annotations::{AnnotationSourceControl, PeerAnnotations};
 mod placement;
 use placement::{effective_placement, PlacementControls};
 mod surface_controls;
@@ -39,15 +49,30 @@ use crate::overlay_colors::assign_distinct_colors;
 use proofread::{ProofContext, ProofreadState};
 use ribbon::Ribbon;
 use tracking_view::{
-    is_identity_column, GateScopeControls, LineagePanel, SeriesState, TimeSeriesPanel,
-    TrackSelection, TrackingControls, TrailSettings, TrailSpan,
+    is_identity_column, GateScopeControls, LineagePanel, SeriesState, TimeSeriesPanel, TrackScope,
+    TrackSelection, TrackingControls, TrailSettings,
 };
 
 const MAX_FRAME_SIDE: u32 = 4096;
-const ZOOM_RANGE: (f32, f32) = (0.25, 4.0);
-const INTERACTION_SETTLE_MS: u32 = 180;
-const INTERACTION_TARGET_MS: f64 = 60.0;
-const INTERACTION_SCALE_RANGE: (f64, f64) = (0.20, 0.50);
+const MIN_VOLUME_ZOOM: f32 = 0.25;
+// Continuous pointer movement keeps replacing the preview request. Once input stops, start the
+// sharp server frame promptly; 180 ms made an otherwise-fast Palace frame feel sluggish.
+const INTERACTION_SETTLE_MS: u32 = 110;
+// Keep moving-frame service below one 60 Hz browser interval. A 30 ms target let slow motion
+// increase preview resolution until fast pointer input crossed the renderer's service rate; most
+// replies were then superseded and rotation appeared to hit a sudden frame-rate cliff. Settled
+// frames restore full resolution 110 ms after input stops, so transient resolution is preferable
+// to camera lag.
+/// End-to-end service target for moving-camera frames. About 75 ms keeps interaction in the
+/// requested 10--15 fps band without forcing every dataset to the minimum resolution. The
+/// controller includes server, transport and browser presentation time; settled frames remain
+/// full resolution regardless of this profile.
+const INTERACTION_TARGET_MS: f64 = 75.0;
+const INTERACTION_SCALE_RANGE: (f64, f64) = (0.20, 0.75);
+const INTERACTION_SCALE_BUCKETS: [f64; 6] = [0.20, 0.25, 1.0 / 3.0, 0.50, 2.0 / 3.0, 0.75];
+/// One fifth of the old logarithmic 1.1× wheel step. Five detents now produce approximately the
+/// zoom change one detent produced before, while reciprocal in/out steps still cancel cleanly.
+const VOLUME_WHEEL_ZOOM_FACTOR: f32 = 1.019_244_9;
 
 #[wasm_bindgen]
 extern "C" {
@@ -71,12 +96,112 @@ extern "C" {
         width: u32,
         height: u32,
     ) -> Result<(), JsValue>;
+    /// `plane-webgl.js`: typed source tiles, LUT/compositing and persistent texture LRU.
+    #[wasm_bindgen(js_namespace = ["window", "newvolimPlaneWebGl"], js_name = draw, catch)]
+    fn plane_webgl_draw(
+        canvas: &web_sys::HtmlCanvasElement,
+        width: u32,
+        height: u32,
+        tiles: js_sys::Array,
+    ) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(js_namespace = ["window", "newvolimPlaneWebGl"], js_name = hasTexture)]
+    fn plane_webgl_has_texture(canvas: &web_sys::HtmlCanvasElement, key: &str) -> bool;
 }
 
 /// The chunk cache the browser renderer keeps across camera moves: 64 M words, 256 MiB.
 const CHUNK_CACHE_WORDS: usize = 64 * 1024 * 1024;
+const RAW_CHUNK_CACHE_BYTES: usize = 256 * 1024 * 1024;
+// Start with four centre-first fragments so a cold pane obtains useful pixels promptly, then
+// amortize HTTP/session/packing overhead over a larger bulk request. A fixed tiny batch made a
+// 50-chunk side plane pay the route overhead 13 times; a fixed large batch delayed first paint.
+const RAW_FIRST_BATCH_CHUNKS: usize = 4;
+const RAW_BULK_BATCH_CHUNKS: usize = 64;
 /// Chunks per request to the chunk route (the server's bound).
 const CHUNKS_PER_REQUEST: usize = 256;
+/// Coalesce wheel/pan bursts before starting immutable chunk I/O. Cached tiles are still drawn
+/// immediately; only a generation which remains current may create new server work.
+const PLANE_FETCH_SETTLE_MS: u32 = 12;
+const LABEL_TILE_CACHE_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Default)]
+struct RawSourcePlanCache {
+    entries: HashMap<String, Arc<newvolim_residency::SourcePlan>>,
+    lru: VecDeque<String>,
+}
+
+impl RawSourcePlanCache {
+    fn get(&mut self, key: &str) -> Option<Arc<newvolim_residency::SourcePlan>> {
+        let value = self.entries.get(key).cloned()?;
+        self.lru.retain(|candidate| candidate != key);
+        self.lru.push_back(key.to_owned());
+        Some(value)
+    }
+
+    fn insert(
+        &mut self,
+        key: String,
+        plan: newvolim_residency::SourcePlan,
+    ) -> Arc<newvolim_residency::SourcePlan> {
+        let plan = Arc::new(plan);
+        self.entries.insert(key.clone(), plan.clone());
+        self.lru.retain(|candidate| candidate != &key);
+        self.lru.push_back(key);
+        while self.entries.len() > 64 {
+            if let Some(oldest) = self.lru.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        plan
+    }
+}
+
+#[derive(Default)]
+struct RawLabelTileCache {
+    entries: HashMap<String, Arc<newvolim_protocol::BinaryLabelTile>>,
+    lru: VecDeque<String>,
+    bytes: usize,
+    in_flight: HashSet<String>,
+}
+
+impl RawLabelTileCache {
+    fn get(&mut self, key: &str) -> Option<Arc<newvolim_protocol::BinaryLabelTile>> {
+        let value = self.entries.get(key).cloned()?;
+        self.lru.retain(|candidate| candidate != key);
+        self.lru.push_back(key.to_owned());
+        Some(value)
+    }
+
+    fn insert(
+        &mut self,
+        key: String,
+        tile: newvolim_protocol::BinaryLabelTile,
+    ) -> Arc<newvolim_protocol::BinaryLabelTile> {
+        let tile = Arc::new(tile);
+        if let Some(previous) = self.entries.insert(key.clone(), tile.clone()) {
+            self.bytes = self.bytes.saturating_sub(previous.ids.len() * 8);
+            self.lru.retain(|candidate| candidate != &key);
+        }
+        self.bytes = self.bytes.saturating_add(tile.ids.len() * 8);
+        self.lru.push_back(key.clone());
+        while self.bytes > LABEL_TILE_CACHE_BYTES && self.lru.len() > 1 {
+            let Some(oldest) = self.lru.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(removed.ids.len() * 8);
+            }
+        }
+        tile
+    }
+
+    fn claim_fetch(&mut self, key: &str) -> bool {
+        !self.entries.contains_key(key) && self.in_flight.insert(key.to_owned())
+    }
+
+    fn abandon_fetch(&mut self, key: &str) {
+        self.in_flight.remove(key);
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ViewMode {
@@ -565,6 +690,44 @@ async fn write_browser_clipboard(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Compatibility path for plain-HTTP deployments where the modern Clipboard API is deliberately
+/// unavailable. The temporary textarea is selected only for the duration of `execCommand`; the
+/// user never has to select or copy the JSON manually.
+fn write_legacy_browser_clipboard(text: &str) -> Result<(), String> {
+    let document = web_sys::window()
+        .and_then(|window| window.document())
+        .ok_or_else(|| "browser document is unavailable".to_owned())?;
+    let textarea = document
+        .create_element("textarea")
+        .map_err(js_message)?
+        .dyn_into::<web_sys::HtmlTextAreaElement>()
+        .map_err(|_| "could not create clipboard field".to_owned())?;
+    textarea.set_value(text);
+    textarea.set_attribute("readonly", "").map_err(js_message)?;
+    textarea
+        .set_attribute(
+            "style",
+            "position:fixed;left:-10000px;top:0;width:1px;height:1px;opacity:0",
+        )
+        .map_err(js_message)?;
+    let body = document
+        .body()
+        .ok_or_else(|| "browser document has no body".to_owned())?;
+    body.append_child(&textarea).map_err(js_message)?;
+    textarea.select();
+    let copied = document
+        .dyn_into::<web_sys::HtmlDocument>()
+        .map_err(|_| "browser does not expose clipboard compatibility support".to_owned())?
+        .exec_command("copy")
+        .map_err(js_message);
+    textarea.remove();
+    match copied {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("browser refused clipboard access".into()),
+        Err(message) => Err(message),
+    }
+}
+
 async fn read_browser_clipboard() -> Result<String, String> {
     let window = web_sys::window().ok_or_else(|| "browser window is unavailable".to_owned())?;
     let navigator = js_sys::Reflect::get(window.as_ref(), &JsValue::from_str("navigator"))
@@ -630,13 +793,6 @@ fn rotate_xyz(quaternion: [f32; 4], vector: [f32; 3]) -> [f32; 3] {
     let first = cross([x, y, z], vector);
     let second = cross([x, y, z], first);
     std::array::from_fn(|axis| vector[axis] + 2.0 * (w * first[axis] + second[axis]))
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Slices {
-    pub images: PerPlane<String>,
-    pub viewport: bool,
-    pub capture: OrthogonalCapture,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -865,53 +1021,6 @@ pub struct MeasurementUiState {
     pub filter: Option<[f64; 2]>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct OrthogonalCapture {
-    pub focus_xyz: [f64; 3],
-    pub zooms: [f64; 3],
-    pub pane_size: [u32; 2],
-    pub crosshair_xyz: [u32; 3],
-    pub timepoint: u32,
-    pub tile_generation: u64,
-    /// Whether focus/crosshair came from an initialized client view. When false, the server
-    /// chooses the initial navigation coordinates and the reply becomes authoritative.
-    pub navigation_seeded: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct PendingOrthogonalRequest {
-    request_id: u64,
-    capture: OrthogonalCapture,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct SliceTilePlacement {
-    src: String,
-    source_x: u32,
-    source_y: u32,
-    source_width: u32,
-    source_height: u32,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct SliceTileSet {
-    /// Image identity excluding viewport and pyramid level, which may reuse old pixels.
-    content_key: TileContentKey,
-    level: usize,
-    tiles: Vec<SliceTilePlacement>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct LabelTileSet {
-    name: String,
-    key: String,
-    /// Label identity excluding viewport and pyramid level.
-    content_key: TileContentKey,
-    level: usize,
-    level_shape: [u32; 3],
-    tiles: Vec<SliceTilePlacement>,
-}
-
 /// Display choices for a label layer in the reduced Analysis image viewer. These are kept in a
 /// name-keyed map, separate from dataset metadata, so moving to another image carries the choices
 /// only to a label with the same semantic name.
@@ -1011,19 +1120,6 @@ fn label_tile_review_style(session: Session, layer: &LabelUiState) -> Option<Lab
         })
 }
 
-/// Semantic identity of pixels in a progressive plane-tile layer. Viewport bounds and pyramid
-/// level are deliberately absent because those transitions may reproject pixels. Every field
-/// that can change pixel values is mandatory.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct TileContentKey {
-    dataset: String,
-    source: String,
-    plane: Plane,
-    cut: u32,
-    timepoint: u32,
-    render_generation: u64,
-}
-
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct DatasetResourceKey {
     dataset_id: String,
@@ -1033,7 +1129,6 @@ struct DatasetResourceKey {
 #[derive(Clone)]
 struct DatasetResource {
     descriptor: DatasetImageDescriptor,
-    loaded_tiles: HashMap<String, u64>,
     last_used: u64,
 }
 
@@ -1072,7 +1167,6 @@ impl DatasetResourcePool {
             })
             .or_insert(DatasetResource {
                 descriptor,
-                loaded_tiles: HashMap::new(),
                 last_used: self.clock,
             });
         while self.resources.len() > 12 {
@@ -1099,30 +1193,6 @@ impl DatasetResourcePool {
         resource.last_used = self.clock;
         Some(resource.descriptor.clone())
     }
-
-    fn tile_loaded(&self, key: &DatasetResourceKey, url: &str) -> bool {
-        self.resources
-            .get(key)
-            .is_some_and(|resource| resource.loaded_tiles.contains_key(url))
-    }
-
-    fn mark_tile_loaded(&mut self, key: &DatasetResourceKey, url: String) {
-        self.clock = self.clock.wrapping_add(1);
-        if let Some(resource) = self.resources.get_mut(key) {
-            resource.last_used = self.clock;
-            resource.loaded_tiles.insert(url, self.clock);
-            if resource.loaded_tiles.len() > 8_192 {
-                if let Some(oldest) = resource
-                    .loaded_tiles
-                    .iter()
-                    .min_by_key(|(_, used)| **used)
-                    .map(|(url, _)| url.clone())
-                {
-                    resource.loaded_tiles.remove(&oldest);
-                }
-            }
-        }
-    }
 }
 
 /// UI name retained while the implementation migrates to the shared protocol vocabulary.
@@ -1141,7 +1211,7 @@ fn object_supports_cut(has_z: bool, plane: Plane) -> bool {
 struct Socket {
     ws: web_sys::WebSocket,
     open: bool,
-    queued: Vec<String>,
+    queued_binary: Vec<Vec<u8>>,
     _closures: Vec<Closure<dyn FnMut(JsValue)>>,
 }
 
@@ -1200,14 +1270,32 @@ pub struct PyramidJobView {
 
 pub const BUILD_PYRAMID_DEFINITION: &str = "dataset.build-pyramid";
 
+/// The last encoded server frame for a tab. The canvas DOM node is destroyed when the viewer is
+/// replaced by Jobs, Analysis, Plates, or another dataset, so pixels cannot be cached by merely
+/// retaining presentation state. Keeping the already-compressed frame makes remount repaint
+/// immediate while a fresh request validates the current scene.
+#[derive(Clone)]
+struct CachedVolumeFrame {
+    color: Arc<[u8]>,
+    codec: newvolim_protocol::FrameCodec,
+    width: u32,
+    height: u32,
+    presentation_key: String,
+    markers: Option<(u64, u64)>,
+}
+
+enum VolumeFramePresentation {
+    Drawn { decode_ms: f64, draw_ms: f64 },
+    Superseded,
+    CanvasPending,
+}
+
 /// The expensive, dataset-specific part of an inactive workspace tab. Durable bookmarks and
 /// tab switching deliberately share [`ViewerSnapshot`] for semantic state; this private cache
 /// also retains already rendered pixels and decoded browser chunks for an immediate repaint.
 struct DatasetTabCache {
     viewer: ViewerSnapshot,
     renderer: Renderer,
-    slices: Option<Slices>,
-    volume_png: Option<String>,
     voxel_shape: Option<[u32; 3]>,
     voxel_spacing: [f64; 3],
     spatial_units: [Option<String>; 3],
@@ -1215,6 +1303,7 @@ struct DatasetTabCache {
     layers: Vec<LayerChannelSummary>,
     annotation_layers: Vec<AnnotationLayer>,
     annotation_instance: String,
+    annotation_editors: annotation_editors::EditorWorkspace,
     annotation_visibility: HashMap<String, bool>,
     peer_annotations: Vec<instance_annotations::AnnotationDatasetSource>,
     annotation_layer: Option<u64>,
@@ -1227,12 +1316,15 @@ struct DatasetTabCache {
     tracking: Vec<TrackingSummary>,
     volume_focus: [f64; 3],
     volume_center_locked: bool,
+    volume_frame: Option<CachedVolumeFrame>,
     chunk_cache: Option<newvolim_residency::ChunkCache>,
 }
 
 #[derive(Clone, Debug)]
 struct VolumeRequestStart {
     request_id: u64,
+    /// Timestamp of the most recent input which selected this camera, before RAF coalescing.
+    input_started_ms: f64,
     started_ms: f64,
     interactive: bool,
     scale: f64,
@@ -1251,6 +1343,23 @@ struct VolumeInteractionTelemetry {
 struct VolumeInteractionProfile {
     scale: f64,
     telemetry: Option<VolumeInteractionTelemetry>,
+    /// End-to-end cost of the most recent full-quality convergence. Expensive scenes need a
+    /// longer quiet period before starting this work, otherwise short pauses while dragging
+    /// repeatedly launch refinements that the next pointer event immediately supersedes.
+    settled_ms: Option<f64>,
+}
+
+/// Interactive replies are a monotonic animation stream, even when a newer camera was queued
+/// while one Palace pass was already running. Settled refinement checkpoints are deliberately
+/// hidden after the first image; the final image must always replace that preview.
+fn should_present_server_volume_frame(
+    progress: newvolim_protocol::FrameProgress,
+    first_frame_for_key: bool,
+) -> bool {
+    matches!(
+        progress,
+        newvolim_protocol::FrameProgress::Preview | newvolim_protocol::FrameProgress::Final
+    ) || first_frame_for_key
 }
 
 fn default_sam_label_schema() -> AnnotationClassSchema {
@@ -1268,6 +1377,17 @@ fn default_sam_label_schema() -> AnnotationClassSchema {
             disabled: false,
         }],
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct PendingJobSubmission {
+    display_name: String,
+    message: String,
+    count: usize,
+    /// Empty until the server accepts a batch. Once populated, the pending row remains until
+    /// every child is present in the normal job list.
+    expected_job_ids: Vec<String>,
+    form_kind: String,
 }
 
 /// Everything the page knows, as signals; `Copy` so every component and closure can hold it.
@@ -1314,6 +1434,9 @@ pub struct Session {
     pub auth_session: RwSignal<Option<AuthSession>>,
     pub auth_checked: RwSignal<bool>,
     pub jobs: RwSignal<Vec<JobSummary>>,
+    /// Immediate acknowledgement while a job submission request is in flight. Batch
+    /// submissions keep this row until the authoritative list contains every returned child.
+    pending_job_submission: RwSignal<Option<PendingJobSubmission>>,
     pub movies: RwSignal<Vec<MovieProjectSummary>>,
     pub bookmarks: RwSignal<Vec<BookmarkSummary>>,
     pub shared_views: RwSignal<Vec<SharedViewSummary>>,
@@ -1333,6 +1456,8 @@ pub struct Session {
     pub new_job_kind: RwSignal<String>,
     pub selected_job: RwSignal<Option<JobDetail>>,
     pub selected_job_progress: RwSignal<Option<JobRunProgress>>,
+    selected_job_poll_generation: StoredValue<u64>,
+    selected_job_poll_target: StoredValue<Option<String>>,
     pub selected_job_events: RwSignal<Vec<serde_json::Value>>,
     pub selected_job_stdout: RwSignal<String>,
     pub selected_job_stderr: RwSignal<String>,
@@ -1342,6 +1467,8 @@ pub struct Session {
     pub pyramid_job: RwSignal<Option<PyramidJobView>>,
     job_outputs_seen: StoredValue<HashSet<String>>,
     jobs_refresh_inflight: StoredValue<bool>,
+    job_summaries_refresh_inflight: StoredValue<bool>,
+    job_summaries_refresh_queued: StoredValue<bool>,
     jobs_socket: StoredValue<Option<Rc<RefCell<Socket>>>, LocalStorage>,
     jobs_socket_generation: StoredValue<u64>,
     pub layers: RwSignal<Vec<LayerChannelSummary>>,
@@ -1355,8 +1482,12 @@ pub struct Session {
     image_resources: StoredValue<DatasetResourcePool>,
     next_pane_id: StoredValue<u8>,
     pending_image_view: StoredValue<Option<PendingImageView>>,
+    vessel_trace: RwSignal<vessel_tracing::TraceWorkspace>,
     pub annotation_layers: RwSignal<Vec<AnnotationLayer>>,
     annotation_instance: RwSignal<String>,
+    annotation_editor_active: RwSignal<usize>,
+    annotation_editor_targets: RwSignal<[annotation_editors::EditorTarget; 2]>,
+    annotation_editor_memories: StoredValue<[annotation_editors::EditorMemory; 2]>,
     annotation_visibility: RwSignal<HashMap<String, bool>>,
     peer_annotations: RwSignal<Vec<instance_annotations::AnnotationDatasetSource>>,
     pub annotation_loading: RwSignal<bool>,
@@ -1483,6 +1614,7 @@ pub struct Session {
     /// Branching lineages of the field, for the lineage pane's overview.
     pub lineage_overview: RwSignal<Vec<LineageComponent>>,
     pub trail_settings: RwSignal<TrailSettings>,
+    pub tracking_label_styles: StoredValue<Option<tracking_view::TrackingLabelStyles>>,
     /// Trails of each slice pane (XY, XZ, YZ), for the current timepoint and viewport.
     pub trails: RwSignal<PerPlane<PaneTrails>>,
     pub series: RwSignal<SeriesState>,
@@ -1532,9 +1664,8 @@ pub struct Session {
     pub volume_center_locked: RwSignal<bool>,
     /// Whether image intensity volumes participate in 3D rendering. Overlays remain visible.
     pub image_volume_visible: RwSignal<bool>,
+    pub lossy_interactive_volume: RwSignal<bool>,
     pub renderer: RwSignal<Renderer>,
-    pub slices: RwSignal<Option<Slices>>,
-    pub volume_png: RwSignal<Option<String>>,
     pub status: RwSignal<String>,
     pub error: RwSignal<Option<String>>,
     /// A sticky note in the status line (why the renderer fell back), cleared on the next
@@ -1553,18 +1684,39 @@ pub struct Session {
     /// newer camera may supersede it immediately even though its final reply is still pending.
     volume_server_refining: StoredValue<bool>,
     volume_request_start: StoredValue<Option<VolumeRequestStart>>,
+    volume_input_started_ms: StoredValue<Option<f64>>,
+    volume_last_presented_ms: StoredValue<Option<f64>>,
+    /// Highest camera request accepted for presentation on the current socket. Superseded GPU
+    /// work may still provide a useful intermediate animation frame, but can never move the
+    /// canvas backwards after a newer result has arrived.
+    volume_last_presented_request: StoredValue<u64>,
+    volume_superseded_frames: StoredValue<u64>,
     volume_interactive_scale: StoredValue<f64>,
     volume_interaction_telemetry: StoredValue<Option<VolumeInteractionTelemetry>>,
     volume_interaction_profiles: StoredValue<HashMap<String, VolumeInteractionProfile>>,
     volume_request_key: StoredValue<Option<String>>,
-    /// Camera/scene key of the most recently presented server frame. Palace may produce several
-    /// previews for one key; after the first useful preview, retain it until the final frame
+    /// Last immutable scene installed on the frame socket and its monotonic revision.
+    volume_wire_scene: StoredValue<Option<(u64, VolumeScene)>>,
+    next_volume_scene_revision: StoredValue<u64>,
+    /// Camera/scene key of the most recently presented server frame. Interactive previews are
+    /// always presented in monotonic request order. Settled refinement may produce several
+    /// checkpoints for one key; after the first useful image, retain it until the final frame
     /// instead of making refinement visibly flicker through every intermediate result.
-    volume_presented_key: StoredValue<Option<String>>,
+    /// This is reactive because the volume pane's waiting overlay is presentation state. Using a
+    /// `StoredValue` here left the overlay mounted after ImageBitmap had already drawn the frame.
+    volume_presented_key: RwSignal<Option<String>>,
+    /// Encoded pixels survive DOM canvas replacement and dataset-tab switching. This is bounded
+    /// to one compressed frame in the active session and one per explicitly open dataset tab.
+    volume_cached_frame: StoredValue<Option<CachedVolumeFrame>>,
+    /// Latest accepted encoded server frame. ImageBitmap decoding is asynchronous; only this
+    /// generation may draw into the persistent server canvas.
+    volume_decode_generation: StoredValue<u64>,
     volume_dirty: StoredValue<bool>,
     volume_preview: StoredValue<bool>,
     volume_preview_generation: StoredValue<u64>,
-    ortho_pending: StoredValue<Option<PendingOrthogonalRequest>>,
+    /// Coalesces high-rate pointer events to at most one interactive server request per browser
+    /// paint. The server independently keeps only this session's newest pending camera.
+    volume_interactive_raf_pending: StoredValue<bool>,
     ortho_dirty: StoredValue<bool>,
     browser_busy: StoredValue<bool>,
     browser_dirty: StoredValue<bool>,
@@ -1574,11 +1726,18 @@ pub struct Session {
     /// Scene-wide see-through depth (the server's `depthScale`), shown at once and sent
     /// latest-only.
     pub depth_scale: RwSignal<f32>,
+    pub time_selection_policy: RwSignal<TimeSelectionPolicy>,
     settings_inflight: StoredValue<bool>,
     settings_dirty: StoredValue<Option<SceneSettings>>,
     /// The browser renderer's chunk cache, kept across frames (taken during a frame).
     chunk_cache: StoredValue<Option<newvolim_residency::ChunkCache>>,
+    /// Native-width source values used only by the WebGL 2D compositor. The immutable source key
+    /// makes one shared cache safe across datasets, tabs and planes.
+    raw_chunk_cache: StoredValue<RawChunkCache, LocalStorage>,
+    label_tile_cache: StoredValue<Rc<RefCell<RawLabelTileCache>>, LocalStorage>,
+    source_plan_cache: StoredValue<Rc<RefCell<RawSourcePlanCache>>, LocalStorage>,
     volume_canvas: NodeRef<leptos::html::Canvas>,
+    volume_server_canvas: NodeRef<leptos::html::Canvas>,
     volume_pane: NodeRef<leptos::html::Div>,
     /// The XY, XZ and YZ panes; the first visible one sizes the orthogonal request.
     ortho_panes: PerPlane<NodeRef<leptos::html::Div>>,
@@ -1601,15 +1760,6 @@ impl Session {
         self.image_resources
             .try_update_value(|pool| pool.bind(descriptor))
             .expect("image resource pool is live")
-    }
-
-    fn image_tile_loaded(self, dataset: &str, revision: &str, url: &str) -> bool {
-        let key = DatasetResourceKey {
-            dataset_id: dataset.to_owned(),
-            source_revision: revision.to_owned(),
-        };
-        self.image_resources
-            .with_value(|pool| pool.tile_loaded(&key, url))
     }
 
     fn open_from_image_view(self, view: PendingImageView) {
@@ -1732,6 +1882,7 @@ impl Session {
             auth_session: RwSignal::new(None),
             auth_checked: RwSignal::new(false),
             jobs: RwSignal::new(Vec::new()),
+            pending_job_submission: RwSignal::new(None),
             movies: RwSignal::new(Vec::new()),
             bookmarks: RwSignal::new(Vec::new()),
             shared_views: RwSignal::new(Vec::new()),
@@ -1748,6 +1899,8 @@ impl Session {
             new_job_kind: RwSignal::new(String::new()),
             selected_job: RwSignal::new(None),
             selected_job_progress: RwSignal::new(None),
+            selected_job_poll_generation: StoredValue::new(0),
+            selected_job_poll_target: StoredValue::new(None),
             selected_job_events: RwSignal::new(Vec::new()),
             selected_job_stdout: RwSignal::new(String::new()),
             selected_job_stderr: RwSignal::new(String::new()),
@@ -1755,6 +1908,8 @@ impl Session {
             pyramid_job: RwSignal::new(None),
             job_outputs_seen: StoredValue::new(HashSet::new()),
             jobs_refresh_inflight: StoredValue::new(false),
+            job_summaries_refresh_inflight: StoredValue::new(false),
+            job_summaries_refresh_queued: StoredValue::new(false),
             jobs_socket: StoredValue::new_local(None),
             jobs_socket_generation: StoredValue::new(0),
             layers: RwSignal::new(Vec::new()),
@@ -1767,8 +1922,14 @@ impl Session {
             image_resources: StoredValue::new(DatasetResourcePool::default()),
             next_pane_id: StoredValue::new(128),
             pending_image_view: StoredValue::new(None),
+            vessel_trace: RwSignal::new(vessel_tracing::TraceWorkspace::default()),
             annotation_layers: RwSignal::new(Vec::new()),
             annotation_instance: RwSignal::new("primary".into()),
+            annotation_editor_active: RwSignal::new(1),
+            annotation_editor_targets: RwSignal::new(std::array::from_fn(|_| Default::default())),
+            annotation_editor_memories: StoredValue::new(std::array::from_fn(|_| {
+                Default::default()
+            })),
             annotation_visibility: RwSignal::new(HashMap::new()),
             peer_annotations: RwSignal::new(Vec::new()),
             annotation_loading: RwSignal::new(false),
@@ -1879,6 +2040,7 @@ impl Session {
             track_lineage: RwSignal::new(None),
             lineage_overview: RwSignal::new(Vec::new()),
             trail_settings: RwSignal::new(TrailSettings::default()),
+            tracking_label_styles: StoredValue::new(None),
             trails: RwSignal::new(PerPlane::from_fn(|_| PaneTrails::default())),
             series: RwSignal::new(SeriesState::default()),
             plates: RwSignal::new(Vec::new()),
@@ -1909,9 +2071,8 @@ impl Session {
             volume_focus: RwSignal::new([0.0; 3]),
             volume_center_locked: RwSignal::new(true),
             image_volume_visible: RwSignal::new(true),
+            lossy_interactive_volume: RwSignal::new(false),
             renderer: RwSignal::new(Renderer::Server),
-            slices: RwSignal::new(None),
-            volume_png: RwSignal::new(None),
             status: RwSignal::new("Not connected".into()),
             error: RwSignal::new(None),
             notice: RwSignal::new(None),
@@ -1924,15 +2085,23 @@ impl Session {
             volume_inflight: StoredValue::new(None),
             volume_server_refining: StoredValue::new(false),
             volume_request_start: StoredValue::new(None),
-            volume_interactive_scale: StoredValue::new(0.25),
+            volume_input_started_ms: StoredValue::new(None),
+            volume_last_presented_ms: StoredValue::new(None),
+            volume_last_presented_request: StoredValue::new(0),
+            volume_superseded_frames: StoredValue::new(0),
+            volume_interactive_scale: StoredValue::new(INTERACTION_SCALE_RANGE.0),
             volume_interaction_telemetry: StoredValue::new(None),
             volume_interaction_profiles: StoredValue::new(HashMap::new()),
             volume_request_key: StoredValue::new(None),
-            volume_presented_key: StoredValue::new(None),
+            volume_wire_scene: StoredValue::new(None),
+            next_volume_scene_revision: StoredValue::new(1),
+            volume_presented_key: RwSignal::new(None),
+            volume_cached_frame: StoredValue::new(None),
+            volume_decode_generation: StoredValue::new(0),
             volume_dirty: StoredValue::new(false),
             volume_preview: StoredValue::new(false),
             volume_preview_generation: StoredValue::new(0),
-            ortho_pending: StoredValue::new(None),
+            volume_interactive_raf_pending: StoredValue::new(false),
             ortho_dirty: StoredValue::new(false),
             browser_busy: StoredValue::new(false),
             browser_dirty: StoredValue::new(false),
@@ -1940,10 +2109,21 @@ impl Session {
             channel_dirty: StoredValue::new(None),
             channel_tile_dirty: StoredValue::new(false),
             depth_scale: RwSignal::new(1.0),
+            time_selection_policy: RwSignal::new(TimeSelectionPolicy::Nearest),
             settings_inflight: StoredValue::new(false),
             settings_dirty: StoredValue::new(None),
-            chunk_cache: StoredValue::new(None),
+            chunk_cache: StoredValue::new(Some(newvolim_residency::ChunkCache::new(
+                CHUNK_CACHE_WORDS,
+            ))),
+            raw_chunk_cache: StoredValue::new_local(RawChunkCache::new(RAW_CHUNK_CACHE_BYTES)),
+            label_tile_cache: StoredValue::new_local(Rc::new(RefCell::new(
+                RawLabelTileCache::default(),
+            ))),
+            source_plan_cache: StoredValue::new_local(Rc::new(RefCell::new(
+                RawSourcePlanCache::default(),
+            ))),
             volume_canvas: NodeRef::new(),
+            volume_server_canvas: NodeRef::new(),
             volume_pane: NodeRef::new(),
             ortho_panes: PerPlane::from_fn(|_| NodeRef::new()),
         }
@@ -1957,7 +2137,6 @@ impl Session {
 
     fn update_busy(self) {
         let busy = self.volume_inflight.get_value().is_some()
-            || self.ortho_pending.get_value().is_some()
             || self.browser_busy.get_value()
             || self.channel_inflight.get_value()
             || self.settings_inflight.get_value()
@@ -2115,12 +2294,6 @@ impl Session {
         self.auth_session.get().is_some_and(|auth| auth.readonly)
     }
 
-    fn readonly_untracked(self) -> bool {
-        self.auth_session
-            .get_untracked()
-            .is_some_and(|auth| auth.readonly)
-    }
-
     fn logout(self) {
         let origin = self.origin.get_untracked();
         spawn_local(async move {
@@ -2153,6 +2326,7 @@ impl Session {
                 capabilities: CatalogSourceCapabilities {
                     refresh: true,
                     write_metadata: true,
+                    organize: false,
                 },
                 error: None,
             });
@@ -2204,18 +2378,43 @@ impl Session {
         self.metadata_keys.set(list.metadata_keys);
     }
 
-    pub fn rescan_datasets(self) {
+    pub fn rescan_datasets(self, full: bool) {
         let origin = self.origin.get_untracked();
-        self.status.set("Rescanning datasets…".into());
+        self.status.set(if full {
+            "Starting full catalog audit…".into()
+        } else {
+            "Starting incremental catalog scan…".into()
+        });
         spawn_local(async move {
-            match post_json::<DatasetList, _>(&datasets_rescan_url(&origin), &()).await {
-                Ok(list) => {
-                    let count = list.datasets.len();
-                    self.apply_dataset_list(list);
-                    if self.dataset.get_untracked().is_some() {
-                        self.refresh_features();
+            match post_json::<CatalogScanStatus, _>(&datasets_rescan_url(&origin, full), &()).await
+            {
+                Ok(mut scan) => {
+                    while scan.running {
+                        self.status.set(format!("Catalog: {}…", scan.phase));
+                        gloo_timers::future::TimeoutFuture::new(250).await;
+                        match get_json::<CatalogScanStatus>(&datasets_rescan_url(&origin, false))
+                            .await
+                        {
+                            Ok(next) => scan = next,
+                            Err(message) => return self.fail(message),
+                        }
                     }
-                    self.status.set(format!("Found {count} datasets"));
+                    if let Some(message) = scan.error {
+                        return self.fail(message);
+                    }
+                    match get_json::<DatasetList>(&datasets_url(&origin)).await {
+                        Ok(list) => {
+                            let count = list.datasets.len();
+                            self.apply_dataset_list(list);
+                            self.status.set(format!(
+                                "Found {count} datasets in {:.2} s · {} metadata reused · {} read",
+                                scan.elapsed_ms.unwrap_or(0) as f64 / 1000.0,
+                                scan.metadata_reused,
+                                scan.metadata_loaded,
+                            ));
+                        }
+                        Err(message) => self.fail(message),
+                    }
                 }
                 Err(message) => self.fail(message),
             }
@@ -2240,14 +2439,12 @@ impl Session {
         let Some(dataset) = self.dataset.get_untracked() else {
             return;
         };
-        let mut chunk_cache = None;
-        self.chunk_cache
-            .update_value(|active| chunk_cache = active.take());
+        // Every tab keeps a handle to one shared decoded-source cache. Arc-backed cache clones
+        // are constant time and never duplicate chunk memory.
+        let chunk_cache = self.chunk_cache.get_value();
         let cached = DatasetTabCache {
             viewer: self.current_viewer_snapshot(),
             renderer: self.renderer.get_untracked(),
-            slices: self.slices.get_untracked(),
-            volume_png: self.volume_png.get_untracked(),
             voxel_shape: self.voxel_shape.get_untracked(),
             voxel_spacing: self.voxel_spacing.get_untracked(),
             spatial_units: self.spatial_units.get_untracked(),
@@ -2255,6 +2452,7 @@ impl Session {
             layers: self.layers.get_untracked(),
             annotation_layers: self.annotation_layers.get_untracked(),
             annotation_instance: self.annotation_instance.get_untracked(),
+            annotation_editors: self.capture_annotation_editors(),
             annotation_visibility: self.annotation_visibility.get_untracked(),
             peer_annotations: self.peer_annotations.get_untracked(),
             annotation_layer: self.annotation_layer.get_untracked(),
@@ -2267,6 +2465,7 @@ impl Session {
             tracking: self.tracking.get_untracked(),
             volume_focus: self.volume_focus.get_untracked(),
             volume_center_locked: self.volume_center_locked.get_untracked(),
+            volume_frame: self.volume_cached_frame.get_value(),
             chunk_cache,
         };
         self.tab_cache
@@ -2274,8 +2473,8 @@ impl Session {
     }
 
     /// Restore pixels and metadata synchronously, then return the semantic state which is also
-    /// reapplied after fresh metadata arrives. Moving the cache instead of cloning its chunk
-    /// words keeps tab switching cheap even with a large WebGPU residency cache.
+    /// reapplied after fresh metadata arrives. The cache handle is shared; tab switching neither
+    /// moves nor clones decoded words.
     fn restore_cached_tab(self, dataset: &str) -> Option<ViewerSnapshot> {
         let mut cached = None;
         self.tab_cache
@@ -2283,19 +2482,23 @@ impl Session {
         let cached = cached?;
         let viewer = cached.viewer.clone();
         self.renderer.set(cached.renderer);
-        self.slices.set(cached.slices);
-        self.volume_png.set(cached.volume_png);
         self.voxel_shape.set(cached.voxel_shape);
         self.voxel_spacing.set(cached.voxel_spacing);
         self.spatial_units.set(cached.spatial_units);
         self.pyramid_shapes_xyz.set(cached.pyramid_shapes_xyz);
         self.layers.set(cached.layers);
+        self.restore_annotation_editors(cached.annotation_editors);
         self.annotation_instance.set(cached.annotation_instance);
         self.annotation_visibility.set(cached.annotation_visibility);
         self.peer_annotations.set(cached.peer_annotations);
         self.annotation_layers.set(cached.annotation_layers);
         self.annotation_styles.set_value(cached.annotation_styles);
         self.select_annotation_layer(cached.annotation_layer);
+        self.selected_annotation.set(
+            self.annotation_editor_targets.get_untracked()
+                [self.annotation_editor_active.get_untracked()]
+            .selected,
+        );
         self.annotation_tool.set(cached.annotation_tool);
         self.label_layers.set(cached.label_layers);
         self.object_layers.set(cached.object_layers);
@@ -2304,6 +2507,7 @@ impl Session {
         self.tracking.set(cached.tracking);
         self.volume_focus.set(cached.volume_focus);
         self.volume_center_locked.set(cached.volume_center_locked);
+        self.volume_cached_frame.set_value(cached.volume_frame);
         self.chunk_cache.set_value(cached.chunk_cache);
         self.dataset_layout_ready
             .set(self.voxel_shape.get_untracked().is_some());
@@ -2314,8 +2518,19 @@ impl Session {
 
     pub fn open(self, name: String) {
         if self.dataset.get_untracked().as_ref() == Some(&name) {
+            let remount = self.workspace_page.get_untracked() != WorkspacePage::Dataset;
             self.workspace_page.set(WorkspacePage::Dataset);
             update_workspace_url(WorkspacePage::Dataset, Some(&name), None);
+            if remount {
+                // `<Show>` replaces the complete viewer subtree on workspace-page changes. Its
+                // new canvas has no pixels even though semantic presentation state survived.
+                self.volume_presented_key.set(None);
+                request_animation_frame(move || {
+                    self.repaint_cached_volume_frame();
+                    self.request_orthogonal();
+                    self.request_volume();
+                });
+            }
             return;
         }
         if !self.close_preserving_tab() {
@@ -2366,6 +2581,10 @@ impl Session {
         // first orthogonal reply brings the voxel shape and a centred crosshair.
         request_animation_frame(move || {
             self.request_orthogonal();
+            if had_cached {
+                self.repaint_cached_volume_frame();
+                self.request_volume();
+            }
         });
     }
 
@@ -2416,6 +2635,10 @@ impl Session {
             let _ = socket.borrow().ws.close();
         }
         self.socket.set_value(None);
+        // Scene revisions are socket-local. A close caused by switching tabs increments the
+        // socket generation first, so the old socket's onclose callback deliberately cannot do
+        // this cleanup for the new session.
+        self.volume_wire_scene.set_value(None);
         self.dataset.set(None);
         self.job_label_preview.set(None);
         self.movies.set(Vec::new());
@@ -2433,6 +2656,7 @@ impl Session {
         self.annotation_styles.set_value(HashMap::new());
         self.annotation_layers.set(Vec::new());
         self.annotation_instance.set("primary".into());
+        self.restore_annotation_editors(Default::default());
         self.annotation_visibility.set(HashMap::new());
         self.peer_annotations.set(Vec::new());
         self.instance_overlay_states.set(HashMap::new());
@@ -2515,19 +2739,21 @@ impl Session {
             .update_value(|value| *value = value.wrapping_add(1));
         self.dataset_layout_ready.set(false);
         self.navigation_seeded.set_value(false);
-        self.slices.set(None);
-        self.volume_png.set(None);
         self.camera.set(Camera::default());
         self.volume_focus.set([0.0; 3]);
         self.volume_center_locked.set(true);
         self.volume_inflight.set_value(None);
         self.volume_server_refining.set_value(false);
         self.volume_request_start.set_value(None);
+        self.volume_last_presented_request.set_value(0);
+        self.volume_input_started_ms.set_value(None);
+        self.volume_last_presented_ms.set_value(None);
+        self.volume_superseded_frames.set_value(0);
         self.volume_interactive_scale.set_value(0.25);
         self.volume_interaction_telemetry.set_value(None);
         self.volume_interaction_profiles.set_value(HashMap::new());
-        self.volume_presented_key.set_value(None);
-        self.ortho_pending.set_value(None);
+        self.volume_presented_key.set(None);
+        self.volume_cached_frame.set_value(None);
         self.volume_dirty.set_value(false);
         self.ortho_dirty.set_value(false);
         self.channel_tile_dirty.set_value(false);
@@ -2561,11 +2787,19 @@ impl Session {
         self.workspace_page.set(WorkspacePage::Jobs);
         update_workspace_url(WorkspacePage::Jobs, None, None);
         self.refresh_jobs();
+        if let Some(id) = self
+            .selected_job
+            .get_untracked()
+            .map(|detail| detail.summary.id)
+        {
+            self.select_job(id);
+        }
     }
 
     fn show_upload(self) {
         self.new_job_kind.set("convert".into());
         self.selected_job.set(None);
+        self.stop_selected_job_poll();
         self.workspace_page.set(WorkspacePage::Jobs);
         update_workspace_url(WorkspacePage::Jobs, None, None);
         self.refresh_jobs();
@@ -3128,18 +3362,16 @@ impl Session {
         }
         self.jobs_refresh_inflight.set_value(true);
         let origin = self.origin.get_untracked();
-        let selected_id = self
-            .selected_job
-            .get_untracked()
-            .map(|detail| detail.summary.id);
         spawn_local(async move {
-            let jobs = get_json::<Vec<JobSummary>>(&jobs_url(&origin)).await;
             let definitions =
                 get_json::<Vec<JobDefinitionSummary>>(&job_definitions_url(&origin)).await;
             let output_roots =
                 get_json::<Vec<JobOutputRootSummary>>(&job_output_roots_url(&origin)).await;
             let datasets = get_json::<DatasetList>(&datasets_url(&origin)).await;
             let models = get_json::<Vec<SegmentationModelRevision>>(&models_url(&origin)).await;
+            // Fetch volatile summaries last. Definitions, the catalog and models can take much
+            // longer, and an early job snapshot must not overwrite newer websocket state.
+            let jobs = get_json::<Vec<JobSummary>>(&jobs_url(&origin)).await;
             match (jobs, definitions, output_roots, datasets, models) {
                 (Ok(jobs), Ok(definitions), Ok(output_roots), Ok(datasets), Ok(models)) => {
                     let active_preview = self
@@ -3149,24 +3381,21 @@ impl Session {
                     let active_preview_state = active_preview
                         .as_ref()
                         .and_then(|id| jobs.iter().find(|job| &job.id == id).map(|job| job.state));
-                    let newly_published = jobs
-                        .iter()
-                        .filter(|job| {
-                            job.state == JobLifecycleState::Succeeded
-                                && job.definition_id == "sam.whole-image"
+                    if self
+                        .pending_job_submission
+                        .get_untracked()
+                        .is_some_and(|pending| {
+                            !pending.expected_job_ids.is_empty()
+                                && pending
+                                    .expected_job_ids
+                                    .iter()
+                                    .all(|id| jobs.iter().any(|job| &job.id == id))
                         })
-                        .filter_map(|job| {
-                            if self.job_outputs_seen.get_value().contains(&job.id) {
-                                None
-                            } else {
-                                self.job_outputs_seen.update_value(|seen| {
-                                    seen.insert(job.id.clone());
-                                });
-                                Some(job.input_dataset.clone())
-                            }
-                        })
-                        .collect::<Vec<_>>();
+                    {
+                        self.pending_job_submission.set(None);
+                    }
                     self.track_pyramid_job(&jobs);
+                    self.refresh_completed_in_place_job_outputs(&jobs);
                     self.jobs.set(jobs);
                     self.job_definitions.set(definitions);
                     self.job_output_roots.set(output_roots);
@@ -3197,14 +3426,8 @@ impl Session {
                             self.job_label_preview.set(None);
                         }
                     }
-                    if self.dataset.get_untracked().as_ref().is_some_and(|active| {
-                        newly_published.iter().any(|dataset| dataset == active)
-                    }) {
-                        self.refresh_features();
-                    }
-                    if let Some(id) = selected_id {
-                        self.select_job(id);
-                    }
+                    // A selected job has its own lightweight progress/detail poll. Re-selecting it
+                    // here would restart that poll and re-download its logs on every notification.
                 }
                 (Err(message), _, _, _, _)
                 | (_, Err(message), _, _, _)
@@ -3213,6 +3436,82 @@ impl Session {
                 | (_, _, _, _, Err(message)) => self.fail(message),
             }
             self.jobs_refresh_inflight.set_value(false);
+        });
+    }
+
+    /// Refresh only volatile job summaries. Job websocket notifications can arrive faster than a
+    /// catalog/model refresh; coalesce them instead of dropping the last state transition.
+    fn refresh_job_summaries(self) {
+        if self.job_summaries_refresh_inflight.get_value() {
+            self.job_summaries_refresh_queued.set_value(true);
+            return;
+        }
+        self.job_summaries_refresh_inflight.set_value(true);
+        let origin = self.origin.get_untracked();
+        spawn_local(async move {
+            match get_json::<Vec<JobSummary>>(&jobs_url(&origin)).await {
+                Ok(jobs) => {
+                    if self
+                        .pending_job_submission
+                        .get_untracked()
+                        .is_some_and(|pending| {
+                            !pending.expected_job_ids.is_empty()
+                                && pending
+                                    .expected_job_ids
+                                    .iter()
+                                    .all(|id| jobs.iter().any(|job| &job.id == id))
+                        })
+                    {
+                        self.pending_job_submission.set(None);
+                    }
+                    self.track_pyramid_job(&jobs);
+                    self.refresh_completed_in_place_job_outputs(&jobs);
+                    self.jobs.set(jobs);
+                }
+                Err(message) => self.fail(message),
+            }
+            self.job_summaries_refresh_inflight.set_value(false);
+            if self.job_summaries_refresh_queued.get_value() {
+                self.job_summaries_refresh_queued.set_value(false);
+                self.refresh_job_summaries();
+            }
+        });
+    }
+
+    /// Reconcile an active dataset after any job which mutates it in place. Output placement is
+    /// the contract; enumerating definition IDs here made new producers silently miss refreshes.
+    fn refresh_completed_in_place_job_outputs(self, jobs: &[JobSummary]) {
+        let Some(active) = self.dataset.get_untracked() else {
+            return;
+        };
+        let mut refresh = false;
+        for job in jobs {
+            if job.state != JobLifecycleState::Succeeded
+                || job.input_dataset != active
+                || !matches!(job.output, JobOutputTarget::InInputDataset { .. })
+                || self.job_outputs_seen.get_value().contains(&job.id)
+            {
+                continue;
+            }
+            self.job_outputs_seen.update_value(|seen| {
+                seen.insert(job.id.clone());
+            });
+            refresh = true;
+        }
+        if !refresh {
+            return;
+        }
+        self.refresh_layers();
+        self.refresh_features();
+
+        // Publication and cache invalidation are ordered on the server, but a proxy or an older
+        // server can briefly return the prior manifest. One bounded reconciliation pass avoids
+        // leaving the tab stale without introducing an ongoing poll.
+        spawn_local(async move {
+            gloo_timers::future::TimeoutFuture::new(750).await;
+            if self.dataset.get_untracked().as_deref() == Some(active.as_str()) {
+                self.refresh_features();
+            }
         });
     }
 
@@ -3261,7 +3560,7 @@ impl Session {
         let socket = Rc::new(RefCell::new(Socket {
             ws: ws.clone(),
             open: false,
-            queued: Vec::new(),
+            queued_binary: Vec::new(),
             _closures: Vec::new(),
         }));
         let mut closures = Vec::new();
@@ -3280,7 +3579,7 @@ impl Session {
                 .and_then(|text| serde_json::from_str::<JobNotification>(&text).ok())
                 .is_some()
             {
-                self.refresh_jobs();
+                self.refresh_job_summaries();
             }
         });
         ws.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
@@ -3306,6 +3605,133 @@ impl Session {
         closures.push(on_close);
         socket.borrow_mut()._closures = closures;
         self.jobs_socket.set_value(Some(socket));
+    }
+
+    fn stop_selected_job_poll(self) {
+        self.selected_job_poll_target.set_value(None);
+        self.selected_job_poll_generation
+            .update_value(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    /// Close the editor synchronously and put an acknowledgement in the job list before the
+    /// network request starts. Returning false makes repeated clicks harmless even if a browser
+    /// delivers two click events before it redraws the disabled button.
+    fn begin_job_submission(self, definition_id: &str, count: usize) -> bool {
+        if self.pending_job_submission.get_untracked().is_some() {
+            return false;
+        }
+        let display_name = self
+            .job_definitions
+            .get_untracked()
+            .into_iter()
+            .find(|definition| definition.id == definition_id)
+            .map(|definition| definition.name)
+            .unwrap_or_else(|| definition_id.to_owned());
+        let form_kind = job_kind_for_definition(definition_id)
+            .unwrap_or_default()
+            .to_owned();
+        self.pending_job_submission.set(Some(PendingJobSubmission {
+            display_name,
+            message: format!(
+                "Submitting {count} job{}…",
+                if count == 1 { "" } else { "s" }
+            ),
+            count,
+            expected_job_ids: Vec::new(),
+            form_kind,
+        }));
+        self.new_job_kind.set(String::new());
+        self.selected_job.set(None);
+        self.stop_selected_job_poll();
+        self.error.set(None);
+        true
+    }
+
+    fn job_submission_failed(self, message: String) {
+        if let Some(pending) = self.pending_job_submission.get_untracked() {
+            self.new_job_kind.set(pending.form_kind);
+        }
+        self.pending_job_submission.set(None);
+        self.fail(message);
+    }
+
+    fn job_submission_accepted(self, summary: JobSummary) {
+        self.jobs.update(|jobs| {
+            if !jobs.iter().any(|job| job.id == summary.id) {
+                jobs.insert(0, summary);
+            }
+        });
+        self.pending_job_submission.set(None);
+        self.refresh_job_summaries();
+    }
+
+    /// Submit one homogeneous map job per selected image. Catalog handoffs, direct Jobs-page
+    /// selection, immutable definition versions, draft revisions, and optimistic UI state all go
+    /// through this path so bulk-capable forms cannot drift apart.
+    fn submit_job_batch(
+        self,
+        definition_id: &'static str,
+        ids: Vec<String>,
+        payload: serde_json::Value,
+        draft: Option<JobLaunchDraft>,
+    ) {
+        let Some(definition) = self
+            .job_definitions
+            .get_untracked()
+            .into_iter()
+            .find(|definition| definition.id == definition_id)
+        else {
+            self.fail(format!("Job definition {definition_id} is unavailable."));
+            return;
+        };
+        if ids.is_empty() || !self.begin_job_submission(definition_id, ids.len()) {
+            return;
+        }
+        let draft_matches = draft.as_ref().is_some_and(|draft| {
+            draft.definition_id.0 == definition_id && dataset_ids_from_inputs(&draft.inputs) == ids
+        });
+        let request = JobBatchSubmission {
+            definition_id: JobDefinitionId(definition.id),
+            definition_version: JobDefinitionVersion(definition.version),
+            launch_draft_id: draft_matches.then(|| draft.as_ref().unwrap().id.clone()),
+            launch_draft_revision: draft_matches.then(|| draft.as_ref().unwrap().revision),
+            inputs: job_dataset_inputs(definition_id, &ids),
+            payload,
+            output: if definition_id == "analysis.bead-layer-distance" {
+                RequestedOutputPlacement::InputDataset {
+                    namespace: String::new(),
+                    conflict_policy: JobOutputConflictPolicy::Replace,
+                }
+            } else {
+                RequestedOutputPlacement::DefinitionDefault
+            },
+            resources: RequestedJobResources {
+                profile_id: definition.profile.profile_id,
+                maximum_memory_per_node: Some(definition.profile.maximum_memory_per_node),
+            },
+        };
+        let origin = self.origin.get_untracked();
+        spawn_local(async move {
+            match post_json::<JobBatchSubmissionResult, _>(&job_batches_url(&origin), &request)
+                .await
+            {
+                Ok(batch) => {
+                    self.pending_job_submission.update(|pending| {
+                        if let Some(pending) = pending {
+                            pending.expected_job_ids =
+                                batch.jobs.iter().map(|job| job.job_id.0.clone()).collect();
+                            pending.message = format!(
+                                "Accepted {} job{}; loading status…",
+                                batch.jobs.len(),
+                                if batch.jobs.len() == 1 { "" } else { "s" }
+                            );
+                        }
+                    });
+                    self.refresh_job_summaries();
+                }
+                Err(message) => self.job_submission_failed(message),
+            }
+        });
     }
 
     /// Submit `dataset.build-pyramid` for `dataset` and follow it from the viewer.
@@ -3404,19 +3830,7 @@ impl Session {
         payload: SamWholeImageJobPayload,
         output: JobOutputTarget,
     ) {
-        let origin = self.origin.get_untracked();
-        let request = JobSubmission {
-            definition_id: "sam.whole-image".into(),
-            input_dataset: dataset,
-            payload: serde_json::to_value(payload).unwrap_or_default(),
-            output,
-        };
-        spawn_local(async move {
-            match post_json::<JobSummary, _>(&jobs_url(&origin), &request).await {
-                Ok(_) => self.refresh_jobs(),
-                Err(message) => self.fail(message),
-            }
-        });
+        self.submit_model_job("sam.whole-image", dataset, payload, output);
     }
 
     fn train_sam_decoder_job(self, dataset: String, payload: TrainSamDecoderJobPayload) {
@@ -3426,27 +3840,6 @@ impl Session {
             payload,
             JobOutputTarget::default(),
         );
-    }
-
-    fn measure_labels_job(
-        self,
-        dataset: String,
-        payload: MeasureLabelsJobPayload,
-        output: JobOutputTarget,
-    ) {
-        let origin = self.origin.get_untracked();
-        let request = JobSubmission {
-            definition_id: "labels.measure".into(),
-            input_dataset: dataset,
-            payload: serde_json::to_value(payload).unwrap_or_default(),
-            output,
-        };
-        spawn_local(async move {
-            match post_json::<JobSummary, _>(&jobs_url(&origin), &request).await {
-                Ok(_) => self.refresh_jobs(),
-                Err(message) => self.fail(message),
-            }
-        });
     }
 
     fn cellpose_job(self, dataset: String, payload: CellposeJobPayload, output: JobOutputTarget) {
@@ -3482,6 +3875,9 @@ impl Session {
         payload: impl serde::Serialize,
         output: JobOutputTarget,
     ) {
+        if !self.begin_job_submission(definition, 1) {
+            return;
+        }
         let origin = self.origin.get_untracked();
         let request = JobSubmission {
             definition_id: definition.into(),
@@ -3491,36 +3887,140 @@ impl Session {
         };
         spawn_local(async move {
             match post_json::<JobSummary, _>(&jobs_url(&origin), &request).await {
-                Ok(_) => self.refresh_jobs(),
-                Err(message) => self.fail(message),
+                Ok(summary) => self.job_submission_accepted(summary),
+                Err(message) => self.job_submission_failed(message),
             }
         });
     }
 
     fn select_job(self, id: String) {
         update_workspace_url(WorkspacePage::Jobs, None, Some(&id));
+        close_job_diagnostic_sections();
+        self.selected_job_poll_target.set_value(Some(id.clone()));
+        let generation = self
+            .selected_job_poll_generation
+            .try_update_value(|generation| {
+                *generation = generation.wrapping_add(1);
+                *generation
+            })
+            .unwrap_or_default();
+        self.selected_job.set(None);
+        self.selected_job_progress.set(None);
         let origin = self.origin.get_untracked();
+        let detail_origin = origin.clone();
+        let detail_id = id.clone();
         spawn_local(async move {
-            let detail = get_json::<JobDetail>(&job_url(&origin, &id)).await;
-            let progress =
-                get_json::<Option<JobRunProgress>>(&job_progress_url(&origin, &id)).await;
-            let events = get_json::<JobEventPage>(&job_events_url(&origin, &id, 0, 200)).await;
-            let stdout =
-                get_json::<JobLogSlice>(&job_log_url(&origin, &id, "stdout", 0, 1024 * 1024)).await;
-            let stderr =
-                get_json::<JobLogSlice>(&job_log_url(&origin, &id, "stderr", 0, 1024 * 1024)).await;
-            match detail {
-                Ok(detail) => {
+            match get_json::<JobDetail>(&job_url(&detail_origin, &detail_id)).await {
+                Ok(detail)
+                    if self.selected_job_poll_generation.get_value() == generation
+                        && self.selected_job_poll_target.get_value().as_deref()
+                            == Some(detail_id.as_str()) =>
+                {
                     self.selected_job.set(Some(detail));
-                    self.selected_job_progress.set(progress.unwrap_or(None));
-                    self.selected_job_events
-                        .set(events.map(|page| page.events).unwrap_or_default());
-                    self.selected_job_stdout
-                        .set(stdout.map(|slice| slice.text).unwrap_or_default());
-                    self.selected_job_stderr
-                        .set(stderr.map(|slice| slice.text).unwrap_or_default());
+                    request_animation_frame(close_job_diagnostic_sections);
                 }
-                Err(message) => self.fail(message),
+                Err(message) if self.selected_job_poll_generation.get_value() == generation => {
+                    self.fail(message)
+                }
+                _ => {}
+            }
+        });
+
+        // Diagnostic material is deliberately independent of the detail/progress request. A
+        // large log must never delay the first useful job state appearing in the UI.
+        let logs_origin = origin.clone();
+        let logs_id = id.clone();
+        spawn_local(async move {
+            let events =
+                get_json::<JobEventPage>(&job_events_url(&logs_origin, &logs_id, 0, 200)).await;
+            let stdout = get_json::<JobLogSlice>(&job_log_url(
+                &logs_origin,
+                &logs_id,
+                "stdout",
+                0,
+                1024 * 1024,
+            ))
+            .await;
+            let stderr = get_json::<JobLogSlice>(&job_log_url(
+                &logs_origin,
+                &logs_id,
+                "stderr",
+                0,
+                1024 * 1024,
+            ))
+            .await;
+            if self.selected_job_poll_generation.get_value() == generation {
+                self.selected_job_events
+                    .set(events.map(|page| page.events).unwrap_or_default());
+                self.selected_job_stdout
+                    .set(stdout.map(|slice| slice.text).unwrap_or_default());
+                self.selected_job_stderr
+                    .set(stderr.map(|slice| slice.text).unwrap_or_default());
+            }
+        });
+
+        // Poll the selected job directly. The websocket remains useful as an invalidation signal
+        // for the full list, but block-level progress changes more often than durable summaries.
+        spawn_local(async move {
+            loop {
+                if self.selected_job_poll_generation.get_value() != generation
+                    || self.selected_job_poll_target.get_value().as_deref() != Some(id.as_str())
+                    || self.workspace_page.get_untracked() != WorkspacePage::Jobs
+                    || !self.new_job_kind.get_untracked().is_empty()
+                {
+                    break;
+                }
+                let terminal = match get_json::<JobDetail>(&job_url(&origin, &id)).await {
+                    Ok(detail) => {
+                        let summary = detail.summary.clone();
+                        let terminal = summary.state.terminal();
+                        self.jobs.update(|jobs| {
+                            if let Some(job) = jobs.iter_mut().find(|job| job.id == summary.id) {
+                                *job = summary.clone();
+                            }
+                        });
+                        if terminal {
+                            self.refresh_completed_in_place_job_outputs(std::slice::from_ref(
+                                &summary,
+                            ));
+                        }
+                        self.selected_job.set(Some(detail));
+                        terminal
+                    }
+                    Err(_) => false,
+                };
+                if terminal {
+                    // Blockflow's last persisted phase can legitimately be incomplete when the
+                    // runner has already assembled and published the final result. The durable
+                    // job state is authoritative after termination.
+                    self.selected_job_progress.set(None);
+                    self.refresh_job_summaries();
+                    break;
+                }
+                // Apply high-frequency Blockflow progress after the durable summary so the latter
+                // cannot overwrite the fresher percentage in the left-hand row.
+                if let Ok(Some(progress)) =
+                    get_json::<Option<JobRunProgress>>(&job_progress_url(&origin, &id)).await
+                {
+                    self.selected_job_progress.set(Some(progress.clone()));
+                    self.jobs.update(|jobs| {
+                        if let Some(job) = jobs.iter_mut().find(|job| job.id == id) {
+                            if job_progress_has_activity(&progress)
+                                && matches!(
+                                    job.state,
+                                    JobLifecycleState::Accepted | JobLifecycleState::Starting
+                                )
+                            {
+                                job.state = JobLifecycleState::Running;
+                            }
+                            job.progress.completed = (progress.percent * 10_000.0).round() as u64;
+                            job.progress.total = 10_000;
+                            job.progress.message =
+                                format!("{:.1}% complete", progress.percent * 100.0);
+                        }
+                    });
+                }
+                gloo_timers::future::TimeoutFuture::new(1_000).await;
             }
         });
     }
@@ -3584,6 +4084,7 @@ impl Session {
                     }
                     self.selected_job.set(None);
                     self.selected_job_progress.set(None);
+                    self.stop_selected_job_poll();
                     self.refresh_jobs();
                 }
                 Err(message) => self.fail(message),
@@ -3598,6 +4099,7 @@ impl Session {
                 Ok(()) => {
                     self.selected_job.set(None);
                     self.selected_job_progress.set(None);
+                    self.stop_selected_job_poll();
                     self.refresh_jobs();
                 }
                 Err(message) => self.fail(message),
@@ -3607,22 +4109,63 @@ impl Session {
 
     fn clear_completed_jobs(self) {
         let origin = self.origin.get_untracked();
-        if !self
+        let completed = self
             .jobs
             .get_untracked()
             .iter()
-            .any(|job| job.state.terminal())
-        {
+            .filter(|job| job.state.terminal())
+            .map(|job| job.id.clone())
+            .collect::<HashSet<_>>();
+        if completed.is_empty() {
             return;
         }
+
+        // Clearing job directories can involve substantial diagnostic output. Reflect the
+        // requested state immediately; the DELETE response is authoritative and carries the IDs
+        // that were actually retired, so a second broad jobs/datasets/models refresh is needless.
+        self.jobs
+            .update(|jobs| jobs.retain(|job| !completed.contains(&job.id)));
+        let selected_was_cleared = self
+            .selected_job
+            .get_untracked()
+            .as_ref()
+            .is_some_and(|detail| completed.contains(&detail.summary.id));
+        if selected_was_cleared {
+            self.selected_job.set(None);
+            self.selected_job_progress.set(None);
+            self.stop_selected_job_poll();
+            self.selected_job_events.set(Vec::new());
+            self.selected_job_stdout.set(String::new());
+            self.selected_job_stderr.set(String::new());
+        }
+        let preview_was_cleared = self
+            .job_label_preview
+            .get_untracked()
+            .as_ref()
+            .is_some_and(|preview| completed.contains(&preview.job_id));
+        if preview_was_cleared {
+            self.job_label_preview.set(None);
+            self.tile_generation
+                .update(|value| *value = value.wrapping_add(1));
+        }
+        self.error.set(None);
+        self.status
+            .set(format!("Clearing {} completed jobs…", completed.len()));
         spawn_local(async move {
             match delete_json::<Vec<String>>(&completed_jobs_url(&origin)).await {
-                Ok(_) => {
-                    self.selected_job.set(None);
-                    self.selected_job_progress.set(None);
+                Ok(cleared) => {
+                    let cleared = cleared.into_iter().collect::<HashSet<_>>();
+                    self.jobs
+                        .update(|jobs| jobs.retain(|job| !cleared.contains(&job.id)));
+                    self.status
+                        .set(format!("Cleared {} completed jobs", cleared.len()));
+                }
+                Err(message) => {
+                    // The request may have failed after a partial server-side change. Re-read
+                    // authoritative state instead of restoring a stale optimistic snapshot.
+                    self.fail(message);
                     self.refresh_jobs();
                 }
-                Err(message) => self.fail(message),
             }
         });
     }
@@ -4389,6 +4932,29 @@ impl Session {
                     self.pyramid_shapes_xyz
                         .set(descriptor.pyramid_shapes_xyz.clone());
                     self.timepoint_count.set(descriptor.timepoint_count.max(1));
+                    if !self.navigation_seeded.get_value() {
+                        let center = descriptor
+                            .voxel_shape_xyz
+                            .map(|extent| (f64::from(extent.saturating_sub(1))) * 0.5);
+                        self.focus.set(center);
+                        self.crosshair.set(center.map(|value| value.floor() as u32));
+                        self.zoom_2d.set(PerPlane::from_fn(|_| 1.0));
+                        self.navigation_seeded.set_value(true);
+                        let z = self.crosshair.get_untracked()[2];
+                        self.sam_z_start.set(z.saturating_sub(16));
+                        self.sam_z_end.set(
+                            z.saturating_add(16)
+                                .min(descriptor.voxel_shape_xyz[2].saturating_sub(1)),
+                        );
+                        if descriptor.voxel_shape_xyz[2] > 1 {
+                            self.pane_preset.set(PanePreset::VolumeReview);
+                        }
+                        request_animation_frame(move || {
+                            self.layout_tick.update(|tick| *tick = tick.wrapping_add(1));
+                            self.dataset_layout_ready.set(true);
+                            self.request_volume();
+                        });
+                    }
                     self.cache_image_descriptor(descriptor);
                     self.slice_windows.set(
                         layers
@@ -6715,6 +7281,7 @@ impl Session {
                     }
                     self.segmentations.set(manifest.segmentations.clone());
                     let tracking = manifest.tracking.clone();
+                    self.set_tracking_isolation(false);
                     self.tracking.set(tracking.clone());
                     self.selected_track.set(None);
                     self.track_lineage.set(None);
@@ -6967,8 +7534,15 @@ impl Session {
                         .get_untracked()
                         .iter()
                         .find(|layer| layer.summary.name == name)
-                        .and_then(|layer| layer.review.as_ref())
-                        .is_some_and(|old| old.revision != review.revision);
+                        .is_some_and(|layer| {
+                            layer
+                                .review
+                                .as_ref()
+                                .is_none_or(|old| old.revision != review.revision)
+                        });
+                    if !changed {
+                        return;
+                    }
                     self.label_layers.update(|layers| {
                         if let Some(layer) =
                             layers.iter_mut().find(|layer| layer.summary.name == name)
@@ -6976,10 +7550,8 @@ impl Session {
                             layer.review = Some(review);
                         }
                     });
-                    if changed {
-                        self.tile_generation
-                            .update(|value| *value = value.wrapping_add(1));
-                    }
+                    self.tile_generation
+                        .update(|value| *value = value.wrapping_add(1));
                 }
             });
         }
@@ -7894,8 +8466,22 @@ impl Session {
                 return;
             }
             match get_json::<ObjectQueryResult>(&url).await {
-                Ok(result) if current() => self.object_layers.update(|layers| {
+                Ok(mut result) if current() => self.object_layers.update(|layers| {
                     if let Some(layer) = layers.iter_mut().find(|v| v.summary.name == name) {
+                        if let Some((index, ids)) =
+                            self.tracking_point_filter(&name, &layer.summary.columns)
+                        {
+                            result.points.retain(|p| {
+                                p.values
+                                    .get(index)
+                                    .copied()
+                                    .flatten()
+                                    .is_some_and(|v| ids.contains(&(v as u64)))
+                            });
+                        }
+                        if self.trail_settings.get_untracked().selected_only {
+                            result.total = result.points.len();
+                        }
                         *layer.plane_points.get_mut(plane) = result.points;
                         *layer.plane_totals.get_mut(plane) = result.total;
                         *layer.plane_too_dense.get_mut(plane) = result.too_dense;
@@ -8242,7 +8828,9 @@ impl Session {
                         .collect::<HashMap<_, _>>();
                     for layer in &mut layers {
                         if let Some(local) = dirty.remove(&layer.id) {
-                            *layer = local;
+                            if !layer.dirty {
+                                *layer = local;
+                            }
                         }
                     }
                     layers.extend(dirty.into_values());
@@ -8285,8 +8873,22 @@ impl Session {
                     });
                     self.select_annotation_layer(
                         active
-                            .filter(|id| layers.iter().any(|layer| layer.id == *id))
-                            .or_else(|| layers.first().map(|layer| layer.id)),
+                            .filter(|id| {
+                                layers.iter().any(|layer| {
+                                    layer.id == *id
+                                        && (layer.kind == AnnotationLayerKind::Landmark)
+                                            == (self.annotation_editor_active.get_untracked() == 0)
+                                })
+                            })
+                            .or_else(|| {
+                                layers
+                                    .iter()
+                                    .find(|layer| {
+                                        (layer.kind == AnnotationLayerKind::Landmark)
+                                            == (self.annotation_editor_active.get_untracked() == 0)
+                                    })
+                                    .map(|layer| layer.id)
+                            }),
                     );
                     self.annotation_layers.set(layers);
                     self.annotation_loading_count.set(Some(annotation_count));
@@ -9003,6 +9605,14 @@ impl Session {
         spawn_local(async move {
             match delete_request(&url).await {
                 Ok(()) => {
+                    self.peer_annotations.update(|sources| {
+                        if let Some(source) = sources
+                            .iter_mut()
+                            .find(|source| source.dataset_id == dataset)
+                        {
+                            source.layers.retain(|layer| layer.id != id);
+                        }
+                    });
                     self.refresh_peer_annotations();
                     if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
                         return;
@@ -9012,7 +9622,11 @@ impl Session {
                     self.select_annotation_layer(
                         self.annotation_layers
                             .get_untracked()
-                            .first()
+                            .iter()
+                            .find(|layer| {
+                                (layer.kind == AnnotationLayerKind::Landmark)
+                                    == (self.annotation_editor_active.get_untracked() == 0)
+                            })
                             .map(|layer| layer.id),
                     );
                     self.annotation_styles.update_value(|styles| {
@@ -9371,6 +9985,8 @@ impl Session {
                         self.depth_scale.set(settings.depth_scale);
                         self.timepoint.set(settings.timepoint);
                         self.timepoint_count.set(settings.timepoint_count.max(1));
+                        self.time_selection_policy
+                            .set(settings.time_selection_policy);
                     }
                 }
                 Err(message) => {
@@ -9396,13 +10012,22 @@ impl Session {
         self.timepoint.set(timepoint);
         self.tile_generation
             .update(|generation| *generation = generation.wrapping_add(1));
-        self.chunk_cache.set_value(None);
+        // Decoded chunks are immutable and keyed by source revision + timepoint. Retaining them
+        // is safe and makes returning to a timepoint or another tab immediate.
         self.close_line_profile();
         self.profile_generation
             .update_value(|generation| *generation = generation.wrapping_add(1));
         self.queue_settings();
         self.reload_timed_objects();
         self.on_tracking_timepoint();
+    }
+
+    pub fn set_time_selection_policy(self, policy: TimeSelectionPolicy) {
+        if policy == self.time_selection_policy.get_untracked() {
+            return;
+        }
+        self.time_selection_policy.set(policy);
+        self.queue_settings();
     }
 
     /// Re-query every visible timed object layer for the current timepoint, in the XY, XZ and
@@ -9432,6 +10057,7 @@ impl Session {
             depth_scale: self.depth_scale.get_untracked(),
             timepoint: self.timepoint.get_untracked(),
             timepoint_count: self.timepoint_count.get_untracked(),
+            time_selection_policy: self.time_selection_policy.get_untracked(),
         }
     }
 
@@ -9458,6 +10084,8 @@ impl Session {
                         self.depth_scale.set(settings.depth_scale);
                         self.timepoint.set(settings.timepoint);
                         self.timepoint_count.set(settings.timepoint_count.max(1));
+                        self.time_selection_policy
+                            .set(settings.time_selection_policy);
                     }
                     self.error.set(None);
                 }
@@ -9480,15 +10108,21 @@ impl Session {
     fn open_socket(self) {
         let generation = self.socket_generation.get_value().wrapping_add(1);
         self.socket_generation.set_value(generation);
+        self.volume_last_presented_request.set_value(0);
+        // The server's immutable scene map belongs to one WebSocket connection. Never carry the
+        // client's "installed" memo across a replacement socket, even when the dataset and scene
+        // happen to be byte-for-byte identical.
+        self.volume_wire_scene.set_value(None);
         let url = frames_socket_url(&self.origin.get());
         let ws = match web_sys::WebSocket::new(&url) {
             Ok(ws) => ws,
             Err(error) => return self.fail(format!("frame socket {url}: {error:?}")),
         };
+        ws.set_binary_type(web_sys::BinaryType::Arraybuffer);
         let socket = Rc::new(RefCell::new(Socket {
             ws: ws.clone(),
             open: false,
-            queued: Vec::new(),
+            queued_binary: Vec::new(),
             _closures: Vec::new(),
         }));
         let mut closures = Vec::new();
@@ -9499,13 +10133,10 @@ impl Session {
                 if self.socket_generation.get_value() != generation {
                     return;
                 }
-                let queued: Vec<String> = {
-                    let mut inner = socket.borrow_mut();
-                    inner.open = true;
-                    std::mem::take(&mut inner.queued)
-                };
-                for text in queued {
-                    let _ = socket.borrow().ws.send_with_str(&text);
+                socket.borrow_mut().open = true;
+                let queued_binary = std::mem::take(&mut socket.borrow_mut().queued_binary);
+                for bytes in queued_binary {
+                    let _ = socket.borrow().ws.send_with_u8_array(&bytes);
                 }
             })
         };
@@ -9519,12 +10150,20 @@ impl Session {
             let Ok(event) = event.dyn_into::<web_sys::MessageEvent>() else {
                 return;
             };
-            let Some(text) = event.data().as_string() else {
-                return;
-            };
-            match serde_json::from_str::<SocketReply>(&text) {
-                Ok(reply) => self.handle_reply(reply),
-                Err(error) => self.fail(format!("frame socket sent invalid JSON: {error}")),
+            let data = event.data();
+            if let Some(text) = data.as_string() {
+                match serde_json::from_str::<SocketReply>(&text) {
+                    Ok(reply) => self.handle_reply(reply),
+                    Err(error) => self.fail(format!("frame socket sent invalid JSON: {error}")),
+                }
+            } else if let Ok(buffer) = data.dyn_into::<js_sys::ArrayBuffer>() {
+                let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+                match BinaryVolumeFrame::decode(&bytes) {
+                    Ok(frame) => self.handle_binary_volume_frame(frame),
+                    Err(error) => {
+                        self.fail(format!("frame socket sent invalid binary data: {error}"))
+                    }
+                }
             }
         });
         ws.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
@@ -9535,10 +10174,11 @@ impl Session {
                 return;
             }
             self.socket.set_value(None);
+            self.volume_wire_scene.set_value(None);
             self.volume_inflight.set_value(None);
             self.volume_server_refining.set_value(false);
             self.volume_request_start.set_value(None);
-            self.ortho_pending.set_value(None);
+            self.volume_last_presented_request.set_value(0);
             self.update_busy();
             if self.dataset.get_untracked().is_none() {
                 return;
@@ -9572,18 +10212,18 @@ impl Session {
         self.socket.set_value(Some(socket));
     }
 
-    fn socket_send(self, text: String) {
+    fn socket_send_binary(self, bytes: Vec<u8>) {
         let Some(socket) = self.socket.get_value() else {
             return;
         };
         let mut inner = socket.borrow_mut();
         if inner.open {
-            if let Err(error) = inner.ws.send_with_str(&text) {
+            if let Err(error) = inner.ws.send_with_u8_array(&bytes) {
                 drop(inner);
-                self.fail(format!("frame socket send: {error:?}"));
+                self.fail(format!("frame socket binary send: {error:?}"));
             }
         } else {
-            inner.queued.push(text);
+            inner.queued_binary.push(bytes);
         }
     }
 
@@ -9593,84 +10233,12 @@ impl Session {
         id
     }
 
-    /// The three slices at the visible slice pane's physical size, for the current crosshair.
-    /// Nothing is requested while no slice pane is on screen.
+    /// Plane canvases react directly to navigation and fetch raw source chunks. Kept as a narrow
+    /// invalidation hook while callers are migrated away from the old socket-frame vocabulary.
     pub fn request_orthogonal(self) {
-        let Some(dataset) = self.dataset.get_untracked() else {
-            return;
-        };
-        let mode = self.view_mode.get_untracked();
-        if self.uses_plane_tile_cache() && self.slices.get_untracked().is_some() {
-            self.ortho_dirty.set_value(false);
-            return;
-        }
-        let zooms = self.zoom_2d.get_untracked();
-        let Some((plane, _)) = zooms
-            .iter()
-            .filter(|(plane, _)| mode.shows_plane(*plane))
-            .max_by(|(_, left), (_, right)| left.total_cmp(right))
-        else {
-            return;
-        };
-        let zoom_values = [zooms.xy, zooms.xz, zooms.yz];
-        if self.ortho_pending.get_value().is_some() {
-            self.ortho_dirty.set_value(true);
-            return;
-        }
-        let (width, height) = self
-            .ortho_panes
-            .get(plane)
-            .get_untracked()
-            .map(|pane| physical_size(&pane))
-            .unwrap_or((256, 256));
-        let navigation_seeded = self.navigation_seeded.get_value();
-        let crosshair = navigation_seeded.then(|| self.crosshair.get_untracked());
-        let focus_xyz = navigation_seeded.then(|| {
-            normalized_focus_xyz(
-                self.focus.get_untracked(),
-                self.voxel_shape
-                    .get_untracked()
-                    .expect("seeded navigation has a dataset shape"),
-            )
-        });
-        let request_id = self.next_request_id();
-        self.ortho_pending.set_value(Some(PendingOrthogonalRequest {
-            request_id,
-            capture: OrthogonalCapture {
-                focus_xyz: self.focus.get_untracked(),
-                zooms: zoom_values,
-                pane_size: [width, height],
-                crosshair_xyz: self.crosshair.get_untracked(),
-                timepoint: self.timepoint.get_untracked(),
-                tile_generation: self.tile_generation.get_untracked(),
-                navigation_seeded,
-            },
-        }));
         self.ortho_dirty.set_value(false);
-        self.update_busy();
-        let request = FrameRequest {
-            dataset,
-            width,
-            height,
-            orbit_x: 0,
-            orbit_y: 0,
-            zoom: *zooms.get(plane) as f32,
-            focus_xyz,
-            orientation: None,
-            request_id,
-            view: RenderView::Orthogonal,
-            render_intent: newvolim_protocol::VolumeRenderIntent::Settled,
-            x: crosshair.map(|c| c[0]),
-            y: crosshair.map(|c| c[1]),
-            z: crosshair.map(|c| c[2]),
-            slice_axis: plane.axes().2 as u32,
-            slice_zooms: Some(zoom_values),
-            object_overlays: Vec::new(),
-            selected_label_overlays: Vec::new(),
-            instance_overlays: Vec::new(),
-            movie_scene: self.frame_movie_scene(),
-        };
-        self.socket_send(serde_json::to_string(&request).expect("FrameRequest serializes"));
+        self.tile_generation
+            .update(|generation| *generation = generation.wrapping_add(1));
     }
 
     /// The volume frame for the current camera: from the server over the socket, or rendered
@@ -9748,11 +10316,19 @@ impl Session {
         if self.renderer.get_untracked() == Renderer::Browser {
             return self.render_in_browser(dataset);
         }
-        if self.volume_inflight.get_value().is_some() && !self.volume_server_refining.get_value() {
+        let interactive = self.volume_preview.get_value();
+        let in_flight_interactive = self
+            .volume_request_start
+            .get_value()
+            .is_some_and(|request| request.interactive);
+        if self.volume_inflight.get_value().is_some()
+            && !self.volume_server_refining.get_value()
+            && !interactive
+            && !in_flight_interactive
+        {
             self.volume_dirty.set_value(true);
             return;
         }
-        let interactive = self.volume_preview.get_value();
         let profile_key = self.volume_interaction_profile_key();
         let profile = self
             .volume_interaction_profiles
@@ -9760,18 +10336,30 @@ impl Session {
             .get(&profile_key)
             .copied()
             .unwrap_or(VolumeInteractionProfile {
-                scale: 0.25,
+                scale: INTERACTION_SCALE_RANGE.0,
                 telemetry: None,
+                settled_ms: None,
             });
-        let interactive_scale = profile.scale;
-        self.volume_interactive_scale.set_value(profile.scale);
+        let interactive_scale = if interactive {
+            nearest_interaction_scale_bucket(profile.scale)
+        } else {
+            1.0
+        };
+        self.volume_interactive_scale.set_value(interactive_scale);
         self.volume_interaction_telemetry
             .set_value(profile.telemetry);
         let (width, height) = self
             .volume_pane
             .get_untracked()
             .map(|pane| {
-                let size = physical_size(&pane);
+                // A server image is displayed by CSS and gains no additional information from
+                // device-pixel oversampling. On a 2× display the old policy rendered, encoded,
+                // transferred and decoded four times as many pixels. Browser WebGPU still needs
+                // the physical backing-store extent.
+                let size = match self.renderer.get_untracked() {
+                    Renderer::Server => css_display_size(&pane),
+                    Renderer::Browser => physical_size(&pane),
+                };
                 let size = self.movie.get_untracked().map_or(size, |movie| {
                     fit_size_to_aspect(
                         size,
@@ -9794,12 +10382,21 @@ impl Session {
         let request_id = self.next_request_id();
         let presentation_key = self.frame_presentation_key();
         let preview_already_presented =
-            self.volume_presented_key.get_value().as_deref() == Some(presentation_key.as_str());
+            self.volume_presented_key.get_untracked().as_deref() == Some(presentation_key.as_str());
+        let started_ms = js_sys::Date::now();
+        let input_started_ms = self
+            .volume_input_started_ms
+            .get_value()
+            .unwrap_or(started_ms);
+        if !interactive {
+            self.volume_input_started_ms.set_value(None);
+        }
         self.volume_inflight.set_value(Some(request_id));
         self.volume_request_start
             .set_value(Some(VolumeRequestStart {
                 request_id,
-                started_ms: js_sys::Date::now(),
+                input_started_ms,
+                started_ms,
                 interactive,
                 scale: if interactive { interactive_scale } else { 1.0 },
                 profile_key,
@@ -9808,35 +10405,69 @@ impl Session {
         self.volume_request_key.set_value(Some(presentation_key));
         self.volume_dirty.set_value(false);
         self.update_busy();
-        let request = FrameRequest {
+        let mut movie_scene = self.frame_volume_scene();
+        // Camera is carried by the fixed render message. Keeping it out of scene identity is what
+        // makes pointer motion a 88-byte binary request instead of a repeated scene document.
+        if let Some(scene) = &mut movie_scene {
+            scene.camera.orientation = [0.0, 0.0, 0.0, 1.0];
+            scene.camera.focus_xyz = [0.0; 3];
+            scene.camera.zoom = 1.0;
+        }
+        let scene = VolumeScene {
             dataset,
-            width,
-            height,
-            orbit_x: 0,
-            orbit_y: 0,
-            zoom: camera.zoom,
-            focus_xyz,
-            orientation: Some(camera.orientation),
-            request_id,
-            view: RenderView::Volume,
-            render_intent: if interactive {
-                newvolim_protocol::VolumeRenderIntent::Interactive
-            } else if preview_already_presented {
-                newvolim_protocol::VolumeRenderIntent::Final
-            } else {
-                newvolim_protocol::VolumeRenderIntent::Settled
-            },
-            x: None,
-            y: None,
-            z: None,
-            slice_axis: 2,
-            slice_zooms: None,
             object_overlays: self.object_overlay_requests(),
             selected_label_overlays: self.selected_label_overlay_requests(),
             instance_overlays: self.instance_overlay_requests(),
-            movie_scene: self.frame_volume_scene(),
+            movie_scene,
         };
-        self.socket_send(serde_json::to_string(&request).expect("FrameRequest serializes"));
+        let scene_revision = match self.volume_wire_scene.get_value() {
+            Some((revision, installed)) if installed == scene => revision,
+            _ => {
+                let revision = self.next_volume_scene_revision.get_value().max(1);
+                self.next_volume_scene_revision
+                    .set_value(revision.wrapping_add(1).max(1));
+                let message = BinarySetVolumeScene {
+                    scene_revision: revision,
+                    scene: scene.clone(),
+                };
+                match message.encode() {
+                    Ok(bytes) => self.socket_send_binary(bytes),
+                    Err(error) => {
+                        self.volume_inflight.set_value(None);
+                        return self.fail(error);
+                    }
+                }
+                self.volume_wire_scene.set_value(Some((revision, scene)));
+                revision
+            }
+        };
+        let render_intent = if interactive {
+            newvolim_protocol::VolumeRenderIntent::Interactive
+        } else if preview_already_presented {
+            newvolim_protocol::VolumeRenderIntent::Final
+        } else {
+            newvolim_protocol::VolumeRenderIntent::Settled
+        };
+        let request = BinaryRenderVolume {
+            request_id,
+            view_generation: request_id,
+            scene_revision,
+            width,
+            height,
+            zoom: camera.zoom,
+            focus_xyz,
+            orientation: camera.orientation,
+            render_intent,
+            depth: false,
+            lossy_interactive: interactive && self.lossy_interactive_volume.get_untracked(),
+        };
+        match request.encode() {
+            Ok(bytes) => self.socket_send_binary(bytes),
+            Err(error) => {
+                self.volume_inflight.set_value(None);
+                self.fail(error);
+            }
+        }
     }
 
     /// The 3D object overlays: every visible object layer over the whole dataset extent (the
@@ -9931,6 +10562,7 @@ impl Session {
                     }),
                 }
             })
+            .flat_map(|request| self.restrict_tracking_overlay(request))
             .collect()
     }
 
@@ -10135,7 +10767,6 @@ impl Session {
             .chunk_cache
             .get_value()
             .unwrap_or_else(|| ChunkCache::new(CHUNK_CACHE_WORDS));
-        self.chunk_cache.set_value(None);
         let mut client = ClientResidency::new(plan, &ray_words, cache)?;
         // Filled imported surfaces belong in the ray march: volume in front attenuates them and
         // they attenuate volume behind. Other primitives remain screen overlays.
@@ -10166,7 +10797,6 @@ impl Session {
         let (mut passes, mut fetched, mut coarsened) = (0_usize, 0_usize, 0_usize);
         let summary = loop {
             if passes > newvolim_residency::MAX_ITERATIONS + 8 {
-                self.chunk_cache.set_value(Some(client.into_cache()));
                 return Err("the residency loop did not converge".into());
             }
             let dispatch = client.dispatch()?;
@@ -10224,7 +10854,14 @@ impl Session {
                         "Browser residency: pass {passes}, fetching {} chunks…",
                         missing.len()
                     ));
-                    fetch_chunks(origin, dataset, &mut client, &missing).await?;
+                    fetch_chunks(
+                        origin,
+                        dataset,
+                        &mut client,
+                        &missing,
+                        self.timepoint.get_untracked(),
+                    )
+                    .await?;
                 }
                 StepOutcome::ExceedsPortableBound { required_pages } => {
                     let plan = client.plan();
@@ -10261,7 +10898,6 @@ impl Session {
                 }
             }
         };
-        self.chunk_cache.set_value(Some(client.into_cache()));
         Ok(summary)
     }
 
@@ -10413,264 +11049,402 @@ impl Session {
         Ok(status)
     }
 
+    /// Repaint the last valid compressed server frame after a viewer canvas is remounted. A fresh
+    /// request is still sent by the caller; decode generations ensure that whichever completes
+    /// last cannot overwrite a newer accepted reply.
+    fn repaint_cached_volume_frame(self) {
+        // Browser rendering owns a different canvas and redraw lifecycle. A server frame may
+        // remain cached after changing renderer, but must never be painted over that canvas.
+        if self.renderer.get_untracked() != Renderer::Server {
+            return;
+        }
+        let Some(frame) = self.volume_cached_frame.get_value() else {
+            return;
+        };
+        self.present_binary_volume_frame(
+            frame.color.clone(),
+            frame.codec,
+            frame.width,
+            frame.height,
+            frame.presentation_key.clone(),
+            frame.markers,
+            None,
+            js_sys::Date::now(),
+            0.0,
+        );
+    }
+
+    fn present_binary_volume_frame(
+        self,
+        color: Arc<[u8]>,
+        codec: newvolim_protocol::FrameCodec,
+        width: u32,
+        height: u32,
+        presentation_key: String,
+        markers: Option<(u64, u64)>,
+        request_start: Option<VolumeRequestStart>,
+        received_ms: f64,
+        server_ms: f64,
+    ) {
+        let generation = self.volume_decode_generation.get_value().wrapping_add(1);
+        self.volume_decode_generation.set_value(generation);
+        let frame = CachedVolumeFrame {
+            color,
+            codec,
+            width,
+            height,
+            presentation_key,
+            markers,
+        };
+        spawn_local(async move {
+            let encoded = js_sys::Uint8Array::from(frame.color.as_ref());
+            let parts = js_sys::Array::new();
+            parts.push(&encoded.buffer());
+            let options = web_sys::BlobPropertyBag::new();
+            options.set_type(frame.codec.mime_type());
+            let decode_started_ms = js_sys::Date::now();
+            let result = async {
+                let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &options)
+                    .map_err(js_error)?;
+                let bitmap = wasm_bindgen_futures::JsFuture::from(
+                    window()
+                        .create_image_bitmap_with_blob(&blob)
+                        .map_err(js_error)?,
+                )
+                .await
+                .map_err(js_error)?
+                .dyn_into::<web_sys::ImageBitmap>()
+                .map_err(js_error)?;
+                let decoded_ms = js_sys::Date::now();
+                if self.volume_decode_generation.get_value() != generation
+                    || self.frame_presentation_key() != frame.presentation_key
+                {
+                    bitmap.close();
+                    return Ok::<VolumeFramePresentation, String>(
+                        VolumeFramePresentation::Superseded,
+                    );
+                }
+                let Some(canvas) = self.volume_server_canvas.get_untracked() else {
+                    // A fast first frame can beat the reactive pane mount (or arrive while a
+                    // layout change remounts it). Keep the valid frame; VolumePane observes its
+                    // own canvas mount and repaints it. Treating this as an error used to leave
+                    // the pane blank until camera input happened to issue another request.
+                    bitmap.close();
+                    return Ok(VolumeFramePresentation::CanvasPending);
+                };
+                let context = canvas
+                    .get_context("2d")
+                    .map_err(js_error)?
+                    .ok_or("server volume canvas has no 2D context")?
+                    .dyn_into::<web_sys::CanvasRenderingContext2d>()
+                    .map_err(|error| js_error(error.into()))?;
+                // Resizing and drawing happen in one browser task after decode, so the previous
+                // correct canvas remains visible throughout network transfer and image decode.
+                canvas.set_width(width);
+                canvas.set_height(height);
+                let draw_started_ms = js_sys::Date::now();
+                context
+                    .draw_image_with_image_bitmap(&bitmap, 0.0, 0.0)
+                    .map_err(js_error)?;
+                bitmap.close();
+                Ok(VolumeFramePresentation::Drawn {
+                    decode_ms: (decoded_ms - decode_started_ms).max(0.0),
+                    draw_ms: (js_sys::Date::now() - draw_started_ms).max(0.0),
+                })
+            }
+            .await;
+            match result {
+                Ok(VolumeFramePresentation::Drawn { decode_ms, draw_ms }) => {
+                    self.volume_presented_key
+                        .set(Some(frame.presentation_key.clone()));
+                    self.object_marker_stats.set(frame.markers);
+                    self.volume_cached_frame.set_value(Some(frame.clone()));
+                    self.error.set(None);
+                    let presented_ms = js_sys::Date::now();
+                    let present_fps = self
+                        .volume_last_presented_ms
+                        .get_value()
+                        .map(|previous| 1_000.0 / (presented_ms - previous).max(1.0));
+                    self.volume_last_presented_ms.set_value(Some(presented_ms));
+                    let (visible_ms, delivery_ms) = request_start
+                        .as_ref()
+                        .map(|start| {
+                            (
+                                (presented_ms - start.input_started_ms).max(0.0),
+                                (received_ms - start.started_ms - server_ms).max(0.0),
+                            )
+                        })
+                        .unwrap_or((decode_ms + draw_ms, 0.0));
+                    let fps = present_fps
+                        .map(|fps| format!("; presented {fps:.0} fps"))
+                        .unwrap_or_default();
+                    let dropped = self.volume_superseded_frames.get_value();
+                    let dropped = (dropped > 0)
+                        .then(|| format!("; {dropped} superseded"))
+                        .unwrap_or_default();
+                    self.status.update(|status| {
+                        *status = format!(
+                            "{status}; visible {visible_ms:.0} ms (delivery {delivery_ms:.0}, decode {decode_ms:.1}, draw {draw_ms:.1}){fps}{dropped}"
+                        );
+                    });
+                }
+                Ok(VolumeFramePresentation::Superseded) => self
+                    .volume_superseded_frames
+                    .update_value(|count| *count = count.saturating_add(1)),
+                Ok(VolumeFramePresentation::CanvasPending) => {
+                    self.volume_cached_frame.set_value(Some(frame));
+                }
+                Err(error) => self.fail(format!("server frame presentation failed: {error}")),
+            }
+        });
+    }
+
+    fn handle_binary_volume_frame(self, frame: BinaryVolumeFrame) {
+        let received_ms = js_sys::Date::now();
+        let request_id = frame.request_id;
+        let expected_scene = self
+            .volume_wire_scene
+            .get_value()
+            .map(|(revision, _)| revision);
+        let latest_request = self.volume_inflight.get_value() == Some(request_id);
+        if frame.view_generation != request_id
+            || expected_scene != Some(frame.scene_revision)
+            || request_id <= self.volume_last_presented_request.get_value()
+        {
+            self.volume_superseded_frames
+                .update_value(|count| *count = count.saturating_add(1));
+            return;
+        }
+        self.volume_last_presented_request.set_value(request_id);
+        let timings = frame.timings;
+        let render_ms = f64::from(timings.render_ms);
+        let refinement_ms = f64::from(timings.refinement_ms);
+        let queue_ms = f64::from(timings.queue_ms);
+        let request_start = self
+            .volume_request_start
+            .get_value()
+            .filter(|start| start.request_id == request_id);
+        let server_ms = (render_ms + refinement_ms + queue_ms).max(0.0);
+        // A rapid drag can supersede the request whose start record is retained by the UI. Those
+        // older interactive frames are still the most important overload samples: ignoring them
+        // left the preview scale at the high-quality slow-motion value precisely when the queue
+        // crossed its service-rate limit. Matched replies include end-to-end delivery time;
+        // monotonic superseded previews conservatively adapt from server time alone.
+        let interaction_sample = request_start
+            .as_ref()
+            .filter(|start| start.interactive)
+            .map(|start| {
+                let wall_ms = (received_ms - start.started_ms).max(0.1);
+                (
+                    start.profile_key.clone(),
+                    start.scale,
+                    wall_ms,
+                    (wall_ms - server_ms).max(0.0),
+                )
+            })
+            .or_else(|| {
+                (frame.progress == newvolim_protocol::FrameProgress::Preview).then(|| {
+                    let profile_key = self.volume_interaction_profile_key();
+                    let scale = self
+                        .volume_interaction_profiles
+                        .get_value()
+                        .get(&profile_key)
+                        .map_or(INTERACTION_SCALE_RANGE.0, |profile| profile.scale);
+                    (profile_key, scale, server_ms.max(0.1), 0.0)
+                })
+            });
+        if let Some((profile_key, sample_scale, wall_ms, delivery_ms)) = interaction_sample {
+            let old_profile = self
+                .volume_interaction_profiles
+                .get_value()
+                .get(&profile_key)
+                .copied();
+            let smoothed_wall = old_profile
+                .and_then(|profile| profile.telemetry)
+                .map(|old| old.wall_ms * 0.65 + wall_ms * 0.35)
+                .unwrap_or(wall_ms);
+            let adjustment = (INTERACTION_TARGET_MS / smoothed_wall)
+                .sqrt()
+                .clamp(0.75, 1.25);
+            let scale = (sample_scale * adjustment)
+                .clamp(INTERACTION_SCALE_RANGE.0, INTERACTION_SCALE_RANGE.1);
+            let telemetry = VolumeInteractionTelemetry {
+                wall_ms: smoothed_wall,
+                server_ms,
+                delivery_ms,
+                scale: sample_scale,
+            };
+            self.volume_interaction_profiles.update_value(|profiles| {
+                profiles.insert(
+                    profile_key,
+                    VolumeInteractionProfile {
+                        scale,
+                        telemetry: Some(telemetry),
+                        settled_ms: old_profile.and_then(|profile| profile.settled_ms),
+                    },
+                );
+            });
+            self.volume_interactive_scale.set_value(scale);
+            self.volume_interaction_telemetry.set_value(Some(telemetry));
+        }
+        let server_refining =
+            latest_request && frame.progress == newvolim_protocol::FrameProgress::Refining;
+        if frame.progress == newvolim_protocol::FrameProgress::Final {
+            if let Some(start) = request_start.as_ref().filter(|start| !start.interactive) {
+                let wall_ms = (received_ms - start.started_ms).max(server_ms).max(0.1);
+                self.volume_interaction_profiles.update_value(|profiles| {
+                    let profile = profiles.entry(start.profile_key.clone()).or_insert(
+                        VolumeInteractionProfile {
+                            scale: INTERACTION_SCALE_RANGE.0,
+                            telemetry: None,
+                            settled_ms: None,
+                        },
+                    );
+                    profile.settled_ms = Some(
+                        profile
+                            .settled_ms
+                            .map_or(wall_ms, |old| old * 0.7 + wall_ms * 0.3),
+                    );
+                });
+            }
+        }
+        if latest_request {
+            if !server_refining {
+                self.volume_inflight.set_value(None);
+                self.volume_request_start.set_value(None);
+            }
+            self.volume_server_refining.set_value(server_refining);
+        }
+        let presentation_key = self.frame_presentation_key();
+        if self.volume_request_key.get_value().as_deref() != Some(presentation_key.as_str()) {
+            self.update_busy();
+            self.request_volume();
+            return;
+        }
+        let markers = frame.objects_shown.zip(frame.objects_total);
+        let first_frame_for_key =
+            self.volume_presented_key.get_untracked().as_deref() != Some(presentation_key.as_str());
+        let transport_bytes = frame.color.len()
+            + frame.depth.as_ref().map_or(0, Vec::len)
+            + newvolim_protocol::VOLUME_HEADER_BYTES;
+        let server_total_ms = (render_ms + refinement_ms + queue_ms).max(0.0);
+        let codec_label = match frame.codec {
+            newvolim_protocol::FrameCodec::Png => "PNG",
+            newvolim_protocol::FrameCodec::LosslessWebp => "lossless WebP",
+            newvolim_protocol::FrameCodec::LossyWebp => "lossy WebP",
+        };
+        // An interactive frame which was already on the GPU can arrive after a newer camera was
+        // submitted. The server deliberately publishes that completed frame to keep continuous
+        // motion alive, and the request-id guard above guarantees it cannot move backwards. Do
+        // not let this older frame mark the current presentation key and suppress the newer
+        // preview: that caused an abrupt frame-rate cliff exactly when input first exceeded the
+        // renderer's service rate. Refinement checkpoints are still held after the first image.
+        if should_present_server_volume_frame(frame.progress, first_frame_for_key) {
+            self.present_binary_volume_frame(
+                Arc::from(frame.color.clone()),
+                frame.codec,
+                frame.width,
+                frame.height,
+                presentation_key,
+                markers,
+                request_start,
+                received_ms,
+                server_total_ms,
+            );
+            let interaction = self
+                .volume_interaction_telemetry
+                .get_value()
+                .map(|value| {
+                    format!(
+                        "; interaction {:.0} ms ({:.0} fps) at {:.0}% · server {:.0} ms, delivery {:.0} ms",
+                        value.wall_ms,
+                        1_000.0 / value.wall_ms.max(1.0),
+                        value.scale * 100.0,
+                        value.server_ms,
+                        value.delivery_ms,
+                    )
+                })
+                .unwrap_or_default();
+            let cache = frame.cache;
+            self.status.set(format!(
+                "Server volume {} via {} ({}) in {:.0} ms{}{}{}{}{}{}{}",
+                match frame.progress {
+                    newvolim_protocol::FrameProgress::Preview => "preview",
+                    newvolim_protocol::FrameProgress::Refining => "preview; refining",
+                    newvolim_protocol::FrameProgress::Final => "final",
+                },
+                frame.renderer.as_str(),
+                codec_label,
+                render_ms + refinement_ms,
+                markers
+                    .map(|(shown, total)| if shown < total {
+                        format!("; {shown} of {total} detections (sampled)")
+                    } else {
+                        format!("; {shown} detections")
+                    })
+                    .unwrap_or_default(),
+                (frame.portable_passes > 0)
+                    .then(|| format!(
+                        "; portable {} pass{}: pack {:.0} ms, prepare {:.0} ms, submit/wait {:.0} ms, decode {:.0} ms",
+                        frame.portable_passes,
+                        if frame.portable_passes == 1 { "" } else { "es" },
+                        timings.portable_pack_ms,
+                        timings.portable_prepare_ms,
+                        timings.portable_submit_wait_ms,
+                        timings.portable_decode_ms,
+                    ))
+                    .unwrap_or_default(),
+                (queue_ms >= 1.0)
+                    .then(|| format!("; queued {queue_ms:.0} ms"))
+                    .unwrap_or_default(),
+                (timings.gpu_ms
+                    + timings.resolve_ms
+                    + timings.source_ms
+                    + timings.frame_graph_ms
+                    + timings.annotation_projection_ms
+                    + timings.route_ms
+                    + timings.overlay_ms
+                    + timings.encode_ms
+                    >= 1.0)
+                    .then(|| format!(
+                        "; prepare {:.0} ms, annotation projection {:.0} ms, GPU {:.0} ms, source {:.0} ms, graph {:.0} ms, route {:.0} ms, resolve/readback {:.0} ms, overlays {:.0} ms, encode {:.0} ms",
+                        timings.scene_prepare_ms,
+                        timings.annotation_projection_ms,
+                        timings.gpu_ms,
+                        timings.source_ms,
+                        timings.frame_graph_ms,
+                        timings.route_ms,
+                        timings.resolve_ms,
+                        timings.overlay_ms,
+                        timings.encode_ms,
+                    ))
+                    .unwrap_or_default(),
+                (cache.chunk_hits + cache.chunk_misses + cache.page_hits + cache.page_misses > 0)
+                    .then(|| format!(
+                        "; cache chunks {} hit/{} miss, pages {} hit/{} miss",
+                        cache.chunk_hits, cache.chunk_misses, cache.page_hits, cache.page_misses,
+                    ))
+                    .unwrap_or_default(),
+                (frame.refinement_passes > 0)
+                    .then(|| format!(
+                        "; {} hidden GPU refinement pass{} in {:.0} ms + {render_ms:.0} ms presentation; {:.1} MB wire",
+                        frame.refinement_passes,
+                        if frame.refinement_passes == 1 { "" } else { "es" },
+                        refinement_ms,
+                        transport_bytes as f64 / 1_000_000.0,
+                    ))
+                    .unwrap_or_default(),
+                interaction,
+            ));
+        }
+        self.update_busy();
+        if latest_request && self.volume_dirty.get_value() {
+            self.request_volume();
+        }
+    }
+
     fn handle_reply(self, reply: SocketReply) {
         match reply {
-            SocketReply::Frame {
-                request_id,
-                render_ms,
-                queue_ms,
-                refinement_passes,
-                refinement_ms,
-                transport_bytes,
-                gpu_ms,
-                overlay_ms,
-                encode_ms,
-                chunk_cache_hits,
-                chunk_cache_misses,
-                page_cache_hits,
-                page_cache_misses,
-                progress,
-                data_base64,
-                objects_shown,
-                objects_total,
-                ..
-            } => {
-                if self.volume_inflight.get_value() == Some(request_id) {
-                    if let Some(start) = self
-                        .volume_request_start
-                        .get_value()
-                        .filter(|start| start.request_id == request_id && start.interactive)
-                    {
-                        let wall_ms = (js_sys::Date::now() - start.started_ms).max(0.1);
-                        let server_ms = (render_ms + refinement_ms + queue_ms).max(0.0);
-                        let delivery_ms = (wall_ms - server_ms).max(0.0);
-                        let old_profile = self
-                            .volume_interaction_profiles
-                            .get_value()
-                            .get(&start.profile_key)
-                            .copied();
-                        let smoothed_wall = old_profile
-                            .and_then(|profile| profile.telemetry)
-                            .map(|old| old.wall_ms * 0.65 + wall_ms * 0.35)
-                            .unwrap_or(wall_ms);
-                        let adjustment = (INTERACTION_TARGET_MS / smoothed_wall)
-                            .sqrt()
-                            .clamp(0.75, 1.25);
-                        let scale = (start.scale * adjustment)
-                            .clamp(INTERACTION_SCALE_RANGE.0, INTERACTION_SCALE_RANGE.1);
-                        let telemetry = VolumeInteractionTelemetry {
-                            wall_ms: smoothed_wall,
-                            server_ms,
-                            delivery_ms,
-                            scale: start.scale,
-                        };
-                        self.volume_interaction_profiles.update_value(|profiles| {
-                            profiles.insert(
-                                start.profile_key,
-                                VolumeInteractionProfile {
-                                    scale,
-                                    telemetry: Some(telemetry),
-                                },
-                            );
-                        });
-                        self.volume_interactive_scale.set_value(scale);
-                        self.volume_interaction_telemetry.set_value(Some(telemetry));
-                    }
-                    let server_refining = progress == "refining";
-                    if !server_refining {
-                        self.volume_inflight.set_value(None);
-                        self.volume_request_start.set_value(None);
-                    }
-                    self.volume_server_refining.set_value(server_refining);
-                    let presentation_key = self.frame_presentation_key();
-                    if self.volume_request_key.get_value().as_deref()
-                        != Some(presentation_key.as_str())
-                    {
-                        self.update_busy();
-                        self.request_volume();
-                        return;
-                    }
-                    let markers = objects_shown.zip(objects_total);
-                    let first_frame_for_key = self.volume_presented_key.get_value().as_deref()
-                        != Some(presentation_key.as_str());
-                    if progress != "preview" || first_frame_for_key {
-                        self.volume_png
-                            .set(Some(format!("data:image/png;base64,{data_base64}")));
-                        self.volume_presented_key.set_value(Some(presentation_key));
-                        self.error.set(None);
-                        self.object_marker_stats.set(markers);
-                        let interaction = self
-                            .volume_interaction_telemetry
-                            .get_value()
-                            .map(|value| {
-                                format!(
-                                    "; interaction {:.0} ms ({:.0} fps) at {:.0}% · server {:.0} ms, delivery {:.0} ms",
-                                    value.wall_ms,
-                                    1_000.0 / value.wall_ms.max(1.0),
-                                    value.scale * 100.0,
-                                    value.server_ms,
-                                    value.delivery_ms,
-                                )
-                            })
-                            .unwrap_or_default();
-                        self.status.set(format!(
-                            "Server volume {} in {:.0} ms{}{}{}{}{}{}",
-                            match progress.as_str() {
-                                "preview" => "preview",
-                                "refining" => "preview; refining",
-                                _ => "final",
-                            },
-                            render_ms + refinement_ms,
-                            markers
-                                .map(|(shown, total)| if shown < total {
-                                    format!("; {shown} of {total} detections (sampled)")
-                                } else {
-                                    format!("; {shown} detections")
-                                })
-                                .unwrap_or_default(),
-                            (queue_ms >= 1.0)
-                                .then(|| format!("; queued {queue_ms:.0} ms"))
-                                .unwrap_or_default(),
-                            (gpu_ms + overlay_ms + encode_ms >= 1.0)
-                                .then(|| format!(
-                                    "; core {gpu_ms:.0} ms, overlays {overlay_ms:.0} ms, PNG {encode_ms:.0} ms"
-                                ))
-                                .unwrap_or_default(),
-                            (chunk_cache_hits
-                                + chunk_cache_misses
-                                + page_cache_hits
-                                + page_cache_misses
-                                > 0)
-                                .then(|| format!(
-                                    "; cache chunks {chunk_cache_hits} hit/{chunk_cache_misses} miss, pages {page_cache_hits} hit/{page_cache_misses} miss"
-                                ))
-                                .unwrap_or_default(),
-                            (refinement_passes > 0)
-                                .then(|| format!(
-                                    "; {refinement_passes} hidden GPU refinement pass{} in {refinement_ms:.0} ms + {render_ms:.0} ms presentation; {:.1} MB wire",
-                                    if refinement_passes == 1 { "" } else { "es" },
-                                    transport_bytes as f64 / 1_000_000.0,
-                                ))
-                                .unwrap_or_default(),
-                            interaction,
-                        ));
-                    }
-                    self.update_busy();
-                    // Palace owns convergence after `refining`; the client sends another request
-                    // only when its scientific scene/camera became dirty in the meantime.
-                    if self.volume_dirty.get_value() {
-                        self.request_volume();
-                    }
-                }
-            }
-            SocketReply::Orthogonal {
-                request_id,
-                render_ms,
-                xy_base64,
-                xz_base64,
-                yz_base64,
-                voxel_shape_xyz,
-                crosshair_xyz,
-                pyramid_levels,
-                viewport,
-                pyramid_shapes_xyz,
-                voxel_spacing_xyz,
-                spatial_units_xyz,
-                timepoint,
-                timepoint_count,
-                ..
-            } => {
-                if let Some(pending) = self
-                    .ortho_pending
-                    .get_value()
-                    .filter(|pending| pending.request_id == request_id)
-                {
-                    self.ortho_pending.set_value(None);
-                    let first_artifact = !self.dataset_layout_ready.get_untracked();
-                    let explicit_navigation = self.navigation_seeded.get_value();
-                    let desired_cut = self.crosshair.get_untracked().map(|v| v);
-                    let desired_cut = std::array::from_fn::<_, 3, _>(|i| {
-                        desired_cut[i].min(voxel_shape_xyz[i].saturating_sub(1))
-                    });
-                    let stale_bootstrap = first_artifact
-                        && explicit_navigation
-                        && (!pending.capture.navigation_seeded
-                            || pending.capture.crosshair_xyz != desired_cut);
-                    self.voxel_shape.set(Some(voxel_shape_xyz));
-                    self.constrain_layout_to_shape(voxel_shape_xyz);
-                    self.pyramid_shapes_xyz.set(pyramid_shapes_xyz);
-                    self.voxel_spacing.set(voxel_spacing_xyz);
-                    self.spatial_units.set(spatial_units_xyz);
-                    self.timepoint.set(timepoint);
-                    self.timepoint_count.set(timepoint_count.max(1));
-                    let mut capture = pending.capture;
-                    // Until navigation is initialized, the request sends no crosshair and the
-                    // server chooses one. The returned image is registered to that authoritative
-                    // cut, not to the placeholder crosshair captured before the request. The same
-                    // assignment records any server-side clamping later.
-                    capture.crosshair_xyz = crosshair_xyz;
-                    capture.timepoint = timepoint;
-                    if first_artifact {
-                        if !explicit_navigation {
-                            self.crosshair.set(crosshair_xyz);
-                        }
-                        if !explicit_navigation && !capture.navigation_seeded {
-                            capture.focus_xyz = crosshair_xyz.map(|value| value as f64 + 0.5);
-                            capture.zooms = [1.0; 3];
-                            self.focus.set(capture.focus_xyz);
-                            self.zoom_2d.set(PerPlane::from_fn(|_| 1.0));
-                        }
-                        self.navigation_seeded.set_value(true);
-                        let z_radius = 16_u32;
-                        self.sam_z_start
-                            .set(crosshair_xyz[2].saturating_sub(z_radius));
-                        self.sam_z_end.set(
-                            crosshair_xyz[2]
-                                .saturating_add(z_radius)
-                                .min(voxel_shape_xyz[2].saturating_sub(1)),
-                        );
-                        if !explicit_navigation {
-                            if voxel_shape_xyz[2] != 1 {
-                                self.pane_preset.set(PanePreset::VolumeReview);
-                                self.request_volume();
-                            }
-                        }
-                        // Keep the provisional grid hidden until its final pane visibility and
-                        // control set have reached layout. This also remeasures tile geometry.
-                        request_animation_frame(move || {
-                            self.layout_tick.update(|tick| *tick += 1);
-                            self.dataset_layout_ready.set(true);
-                        });
-                    }
-                    if stale_bootstrap {
-                        // Its metadata is useful, but its auto-centred pixels must
-                        // not replace an explicit shared/bookmarked navigation.
-                        self.update_busy();
-                        self.request_orthogonal();
-                        return;
-                    }
-                    self.slices.set(Some(Slices {
-                        images: PerPlane {
-                            xy: format!("data:image/png;base64,{xy_base64}"),
-                            xz: format!("data:image/png;base64,{xz_base64}"),
-                            yz: format!("data:image/png;base64,{yz_base64}"),
-                        },
-                        viewport,
-                        capture,
-                    }));
-                    self.error.set(None);
-                    self.status.set(match pyramid_levels {
-                        Some([xy, xz, yz]) => {
-                            format!("Slices XY L{xy}, XZ L{xz}, YZ L{yz} in {render_ms:.0} ms")
-                        }
-                        None => format!("Slices in {render_ms:.0} ms"),
-                    });
-                    self.update_busy();
-                    if self.ortho_dirty.get_value() {
-                        self.request_orthogonal();
-                    }
-                }
-            }
             SocketReply::Channels { layers, .. } => self.layers.set(layers),
             SocketReply::Error {
                 request_id,
@@ -10678,30 +11452,20 @@ impl Session {
                 message,
                 code,
             } => {
+                if code.as_deref() == Some("superseded") {
+                    self.volume_superseded_frames
+                        .update_value(|count| *count = count.saturating_add(1));
+                    return;
+                }
                 let volume = request_id.is_some() && self.volume_inflight.get_value() == request_id;
                 if volume {
                     self.volume_inflight.set_value(None);
                     self.volume_server_refining.set_value(false);
                     self.volume_request_start.set_value(None);
                 }
-                if request_id.is_some()
-                    && self
-                        .ortho_pending
-                        .get_value()
-                        .map(|pending| pending.request_id)
-                        == request_id
-                {
-                    self.ortho_pending.set_value(None);
-                }
                 self.update_busy();
-                if code.as_deref() == Some("unrenderable") {
-                    // The dataset's storage rules this view out; the message says what to
-                    // change. A 3D refusal lives in the volume pane, where 2D frames do not
-                    // clear it.
-                    if volume {
-                        self.volume_png.set(None);
-                        self.volume_unrenderable.set(Some(message.clone()));
-                    }
+                if code.as_deref() == Some("unrenderable") && volume {
+                    self.volume_unrenderable.set(Some(message.clone()));
                     self.fail(message);
                 } else {
                     self.fail(format!("server {status}: {message}"));
@@ -10905,13 +11669,18 @@ impl Session {
                 self.fail("browser window is unavailable");
                 return;
             };
-            match window.prompt_with_message_and_default("Copy this one-line ROZT view JSON", &text)
-            {
-                Ok(_) => {
-                    self.status.set("View JSON shown for manual copying".into());
+            match write_legacy_browser_clipboard(&text) {
+                Ok(()) => {
+                    self.status.set("View position copied".into());
                     self.error.set(None);
+                    let _ = window.alert_with_message("View position copied to the clipboard.");
                 }
-                Err(error) => self.fail(js_message(error)),
+                Err(message) => {
+                    self.fail(format!("Could not copy view position: {message}"));
+                    let _ = window.alert_with_message(
+                        "The browser refused clipboard access. Use HTTPS or allow clipboard access and try again.",
+                    );
+                }
             }
         });
     }
@@ -10982,7 +11751,7 @@ impl Session {
                     self.volume_center_locked.set(false);
                     self.camera.set(Camera {
                         orientation: orientation.map(|value| value / norm),
-                        zoom: zoom.clamp(ZOOM_RANGE.0, ZOOM_RANGE.1),
+                        zoom: zoom.max(MIN_VOLUME_ZOOM),
                         roll_degrees: roll_degrees.clamp(-180.0, 180.0),
                     });
                     self.request_volume();
@@ -11006,19 +11775,37 @@ impl Session {
     }
 
     pub fn zoom_by(self, factor: f32) {
-        self.camera.update(|camera| {
-            camera.zoom = (camera.zoom * factor).clamp(ZOOM_RANGE.0, ZOOM_RANGE.1)
-        });
+        self.camera
+            .update(|camera| camera.zoom = (camera.zoom * factor).max(MIN_VOLUME_ZOOM));
         self.request_interactive_volume();
     }
 
     fn request_interactive_volume(self) {
+        self.volume_input_started_ms
+            .set_value(Some(js_sys::Date::now()));
         self.volume_preview.set_value(true);
         let generation = self.volume_preview_generation.get_value().wrapping_add(1);
         self.volume_preview_generation.set_value(generation);
-        self.request_volume();
+        // Do not serialize camera updates behind replies. Over a remote connection that inserted
+        // one complete network round trip between every frame even though the renderer itself can
+        // sustain interactive rates. Pointer events are coalesced per browser paint; the socket
+        // and global render queue then discard superseded poses and retain the newest one.
+        if !self.volume_interactive_raf_pending.get_value() {
+            self.volume_interactive_raf_pending.set_value(true);
+            request_animation_frame(move || {
+                self.volume_interactive_raf_pending.set_value(false);
+                self.request_volume();
+            });
+        }
+        let profile_key = self.volume_interaction_profile_key();
+        let settle_ms = self
+            .volume_interaction_profiles
+            .get_value()
+            .get(&profile_key)
+            .and_then(|profile| profile.settled_ms);
+        let settle_ms = interaction_settle_delay_ms(settle_ms);
         spawn_local(async move {
-            gloo_timers::future::TimeoutFuture::new(INTERACTION_SETTLE_MS).await;
+            gloo_timers::future::TimeoutFuture::new(settle_ms).await;
             if self.volume_preview_generation.get_value() == generation {
                 self.volume_preview.set_value(false);
                 self.request_volume();
@@ -11040,7 +11827,7 @@ impl Session {
         if self.gate_editor.get_untracked().is_none()
             && self.pane_preset.get_untracked() != PanePreset::TwoDProfile
         {
-            if mode == ViewMode::Grid {
+            if matches!(mode, ViewMode::Grid | ViewMode::Volume) {
                 self.pane_preset.set(PanePreset::VolumeReview);
             } else if mode == ViewMode::Xy
                 && self
@@ -11370,12 +12157,7 @@ impl Session {
             .await
             {
                 Ok(layers) => {
-                    self.layers.set(layers);
-                    self.error.set(None);
-                    self.status.set("Layer added".into());
-                    self.refresh_peer_annotations();
-                    self.request_orthogonal();
-                    self.request_volume();
+                    self.image_layers_changed(layers, "Layer added");
                 }
                 Err(message) => self.fail(message),
             }
@@ -11514,39 +12296,15 @@ async fn dispatch_on_gpu(
     Ok((output, requests))
 }
 
-/// Fetch the missing chunks grouped by (layer, level, channel), in batches, and insert them.
+/// Browser 3D joins the same in-flight fetches and decoded cache as every 2D pane.
 async fn fetch_chunks(
     origin: &str,
     dataset: &str,
     client: &mut newvolim_residency::ClientResidency,
     missing: &[newvolim_residency::ChunkRequest],
+    timepoint: u32,
 ) -> Result<(), String> {
-    let mut groups: Vec<((u64, u32, u32), Vec<newvolim_residency::ChunkRequest>)> = Vec::new();
-    for request in missing {
-        let key = (request.layer_id, request.level, request.source_index);
-        match groups.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, list)) => list.push(request.clone()),
-            None => groups.push((key, vec![request.clone()])),
-        }
-    }
-    let url = scene_chunks_url(origin, dataset);
-    for ((layer_id, level, source_index), requests) in groups {
-        for batch in requests.chunks(CHUNKS_PER_REQUEST) {
-            let body = SceneChunksRequest {
-                source_key: batch.first().map(|r| r.source_key.clone()),
-                layer_id,
-                level,
-                source_index,
-                chunks: batch.iter().map(|r| r.chunk_xyz).collect(),
-            };
-            let bytes = post_bytes(&url, &body).await?;
-            let chunks = chunks_from_le_bytes(&bytes, batch.len())?;
-            for (request, words) in batch.iter().zip(chunks) {
-                client.insert_chunk(request, words);
-            }
-        }
-    }
-    Ok(())
+    fetch_chunk_requests(origin, dataset, client.cache(), missing, timepoint).await
 }
 
 /// The server's storage refusals (`newvolim_portable::render_budget`) start with these; an HTTP
@@ -12222,10 +12980,36 @@ fn update_workspace_url(page: WorkspacePage, dataset: Option<&str>, job: Option<
     }
 }
 
+fn open_jobs_launch_url(launch_id: &str) {
+    let location = window().location();
+    let Ok(pathname) = location.pathname() else {
+        return;
+    };
+    let encoded = js_sys::encode_uri_component(launch_id)
+        .as_string()
+        .unwrap_or_default();
+    let url = format!("{pathname}?page=jobs&launch={encoded}");
+    if let Ok(history) = window().history() {
+        let _ = history.replace_state_with_url(&JsValue::NULL, "", Some(&url));
+    }
+}
+
 /// A pane's size in physical pixels: the renderer's targets are sized in device pixels.
 fn physical_size(element: &web_sys::Element) -> (u32, u32) {
     let scale = window().device_pixel_ratio().max(0.5);
     let size = |css: i32| ((css.max(1) as f64 * scale).floor() as u32).clamp(1, MAX_FRAME_SIDE);
+    (size(element.client_width()), size(element.client_height()))
+}
+
+/// Pixel extent for a server image painted into an HTML pane. CSS stretches the returned image
+/// over exactly this box, so multiplying by device pixel ratio only increases server and wire
+/// work; it does not change layout or picking coordinates.
+fn css_display_size(element: &web_sys::Element) -> (u32, u32) {
+    let size = |css: i32| {
+        u32::try_from(css.max(1))
+            .unwrap_or(1)
+            .clamp(1, MAX_FRAME_SIDE)
+    };
     (size(element.client_width()), size(element.client_height()))
 }
 
@@ -12235,6 +13019,22 @@ fn scaled_preview_size(size: (u32, u32), scale: f64) -> (u32, u32) {
         (f64::from(size.0) * scale).ceil().max(1.0) as u32,
         (f64::from(size.1) * scale).ceil().max(1.0) as u32,
     )
+}
+
+fn nearest_interaction_scale_bucket(scale: f64) -> f64 {
+    INTERACTION_SCALE_BUCKETS
+        .into_iter()
+        .min_by(|left, right| (scale - left).abs().total_cmp(&(scale - right).abs()))
+        .unwrap_or(INTERACTION_SCALE_BUCKETS[0])
+}
+
+fn interaction_settle_delay_ms(last_settled_ms: Option<f64>) -> u32 {
+    // About one third of the last convergence prevents a costly final request during a natural
+    // hand pause without making the sharp frame feel detached from interaction.
+    last_settled_ms
+        .filter(|milliseconds| milliseconds.is_finite() && *milliseconds >= 0.0)
+        .map(|milliseconds| (110.0 + milliseconds * 0.35).clamp(110.0, 450.0) as u32)
+        .unwrap_or(INTERACTION_SETTLE_MS)
 }
 
 fn fit_size_to_aspect(size: (u32, u32), aspect_width: u32, aspect_height: u32) -> (u32, u32) {
@@ -12252,6 +13052,23 @@ fn fit_size_to_aspect(size: (u32, u32), aspect_width: u32, aspect_height: u32) -
             (u64::from(width) * aspect_height / aspect_width).max(1) as u32,
         )
     }
+}
+
+fn keyboard_event_edits_field(ev: &web_sys::KeyboardEvent) -> bool {
+    let Some(element) = ev
+        .target()
+        .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+    else {
+        return false;
+    };
+    if matches!(element.tag_name().as_str(), "INPUT" | "TEXTAREA" | "SELECT") {
+        return true;
+    }
+    element
+        .closest("[contenteditable]:not([contenteditable=\"false\"])")
+        .ok()
+        .flatten()
+        .is_some()
 }
 
 // ---- components ---------------------------------------------------------------------------
@@ -12305,12 +13122,39 @@ pub fn App() -> impl IntoView {
         }
     });
     window_event_listener(leptos::ev::keydown, move |ev| {
-        let tag = ev
-            .target()
-            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
-            .map(|element| element.tag_name())
-            .unwrap_or_default();
-        if matches!(tag.as_str(), "INPUT" | "TEXTAREA" | "SELECT") {
+        if keyboard_event_edits_field(&ev) {
+            return;
+        }
+        if session.workspace_page.get_untracked() == WorkspacePage::Dataset
+            && session.dataset.get_untracked().is_some()
+            && !(ev.ctrl_key() || ev.meta_key() || ev.alt_key())
+            && matches!(
+                ev.key().to_ascii_lowercase().as_str(),
+                "a" | "d" | "w" | "s"
+            )
+        {
+            ev.prevent_default();
+            match ev.key().to_ascii_lowercase().as_str() {
+                "a" => session.set_timepoint(session.timepoint.get_untracked().saturating_sub(1)),
+                "d" => session.set_timepoint(
+                    session
+                        .timepoint
+                        .get_untracked()
+                        .saturating_add(1)
+                        .min(session.timepoint_count.get_untracked().saturating_sub(1)),
+                ),
+                "w" => {
+                    let mut next = session.crosshair.get_untracked();
+                    next[2] = next[2].saturating_add(1);
+                    session.move_crosshair(next);
+                }
+                "s" => {
+                    let mut next = session.crosshair.get_untracked();
+                    next[2] = next[2].saturating_sub(1);
+                    session.move_crosshair(next);
+                }
+                _ => unreachable!(),
+            }
             return;
         }
         if session.workspace_page.get_untracked() != WorkspacePage::Plates
@@ -13516,119 +14360,6 @@ fn EmbeddingCanvas() -> impl IntoView {
     }
 }
 
-#[component]
-fn ProgressiveImageLayer(
-    resource_key: Callback<(), DatasetResourceKey>,
-    active: RwSignal<Option<SliceTileSet>>,
-    committed: RwSignal<Option<SliceTileSet>>,
-    pending: RwSignal<HashSet<String>>,
-    epoch: RwSignal<u64>,
-    progressive: RwSignal<bool>,
-    tile_transform: Callback<usize, String>,
-) -> impl IntoView {
-    let session = expect_context::<Session>();
-    // Keep the prop while both image-pane implementations still calculate whether navigation
-    // retained the same semantic content. Loaded active tiles are safe to reveal in either case:
-    // every URL identifies its cut and recipe, and the previous complete layer remains below
-    // uncovered positions until the new set is complete.
-    let _ = progressive;
-    view! {
-        <div class="slice-tile-layer previous" style:transform=move || committed.get()
-            .map(|set| tile_transform.run(set.level)).unwrap_or_default()
-            style:opacity=move || if pending.get().is_empty() { "0" } else { "1" }>
-            <For each=move || committed.get().map(|set| set.tiles).unwrap_or_default()
-                key=|tile| tile.src.clone() children=|tile| view! {
-                <img class="slice-tile loaded" src=tile.src draggable="false"
-                    style:left=format!("{}px", tile.source_x) style:top=format!("{}px", tile.source_y)
-                    style:width=format!("{}px", tile.source_width) style:height=format!("{}px", tile.source_height)/>
-            }/>
-        </div>
-        <div class="slice-tile-layer active" style:transform=move || active.get()
-            .map(|set| tile_transform.run(set.level)).unwrap_or_default()
-            style:opacity="1">
-            <For each=move || { let current = epoch.get(); active.get().map(|set| set.tiles.into_iter().map(|tile| (current, tile)).collect::<Vec<_>>()).unwrap_or_default() }
-                key=|(tile_epoch, tile): &(u64, SliceTilePlacement)| (*tile_epoch, tile.src.clone()) children=move |(tile_epoch, tile)| {
-                let src = tile.src.clone();
-                let key = resource_key.run(());
-                let loaded = RwSignal::new(session.image_resources.with_value(|pool| pool.tile_loaded(&key, &src)));
-                view! { <img class="slice-tile" class:loaded=move || loaded.get() src=tile.src draggable="false"
-                    on:load=move |_| {
-                        loaded.set(true);
-                        session.image_resources.update_value(|pool| pool.mark_tile_loaded(&key, src.clone()));
-                        if epoch.get_untracked() != tile_epoch { return; }
-                        let mut complete = false;
-                        pending.update(|missing| if missing.remove(&src) { complete = missing.is_empty(); });
-                        if complete { committed.set(active.get_untracked()); }
-                    }
-                    style:left=format!("{}px", tile.source_x) style:top=format!("{}px", tile.source_y)
-                    style:width=format!("{}px", tile.source_width) style:height=format!("{}px", tile.source_height)/> }
-            }/>
-        </div>
-    }
-}
-
-/// The Analysis pane's label equivalent of [`ProgressiveImageLayer`]. It uses the same tile
-/// placement and shared resource pool, while allowing several independently opaque label layers.
-#[component]
-fn ProgressiveAnalysisLabelLayers(
-    resource_key: Callback<(), DatasetResourceKey>,
-    active: RwSignal<Vec<LabelTileSet>>,
-    committed: RwSignal<Vec<LabelTileSet>>,
-    pending: RwSignal<HashSet<String>>,
-    epoch: RwSignal<u64>,
-    progressive: RwSignal<bool>,
-    tile_transform: Callback<[u32; 3], String>,
-    opacity: Callback<String, f64>,
-) -> impl IntoView {
-    let session = expect_context::<Session>();
-    view! {
-        {move || committed.get().into_iter().map(|set| {
-            let layer_name = set.name.clone();
-            view! {
-                <div class="slice-tile-layer label-tiles previous" data-layer=set.key
-                    style:transform=tile_transform.run(set.level_shape)
-                    style:opacity=move || if pending.get().is_empty() { "0".to_owned() } else { opacity.run(layer_name.clone()).to_string() }>
-                    {set.tiles.into_iter().map(|tile| view! {
-                        <img class="slice-tile loaded" src=tile.src draggable="false"
-                            style:left=format!("{}px", tile.source_x) style:top=format!("{}px", tile.source_y)
-                            style:width=format!("{}px", tile.source_width) style:height=format!("{}px", tile.source_height)/>
-                    }).collect_view()}
-                </div>
-            }
-        }).collect_view()}
-        {move || {
-            let current_epoch = epoch.get();
-            active.get().into_iter().map(|set| {
-                let layer_name = set.name.clone();
-                view! {
-                    <div class="slice-tile-layer label-tiles active" data-layer=set.key
-                        style:transform=tile_transform.run(set.level_shape)
-                        style:opacity=move || if progressive.get() || pending.get().is_empty() { opacity.run(layer_name.clone()).to_string() } else { "0".to_owned() }>
-                        {set.tiles.into_iter().map(|tile| {
-                            let src = tile.src.clone();
-                            let key = resource_key.run(());
-                            let loaded = RwSignal::new(session.image_resources.with_value(|pool| pool.tile_loaded(&key, &src)));
-                            view! {
-                                <img class="slice-tile" class:loaded=move || loaded.get() src=tile.src draggable="false"
-                                    on:load=move |_| {
-                                        loaded.set(true);
-                                        session.image_resources.update_value(|pool| pool.mark_tile_loaded(&key, src.clone()));
-                                        if epoch.get_untracked() != current_epoch { return; }
-                                        let mut complete = false;
-                                        pending.update(|missing| if missing.remove(&src) { complete = missing.is_empty(); });
-                                        if complete { committed.set(active.get_untracked()); }
-                                    }
-                                    style:left=format!("{}px", tile.source_x) style:top=format!("{}px", tile.source_y)
-                                    style:width=format!("{}px", tile.source_width) style:height=format!("{}px", tile.source_height)/>
-                            }
-                        }).collect_view()}
-                    </div>
-                }
-            }).collect_view()
-        }}
-    }
-}
-
 fn analysis_channel_key(channel: &ChannelSummary) -> Option<String> {
     channel
         .label
@@ -13743,6 +14474,56 @@ fn set_analysis_descriptor_display(
 #[cfg(test)]
 mod analysis_display_tests {
     use super::*;
+
+    #[test]
+    fn xy_lineage_pan_tool_reserves_clicks_for_cell_inspection() {
+        assert!(implicitly_inspects_lineage(
+            PanePreset::TwoDLineage,
+            Plane::Xy,
+            AnnotationTool::Pan,
+            false,
+        ));
+        assert!(!implicitly_inspects_lineage(
+            PanePreset::TwoDLineage,
+            Plane::Xz,
+            AnnotationTool::Pan,
+            false,
+        ));
+        assert!(!implicitly_inspects_lineage(
+            PanePreset::TwoDLineage,
+            Plane::Xy,
+            AnnotationTool::Rectangle,
+            false,
+        ));
+        assert!(!implicitly_inspects_lineage(
+            PanePreset::TwoDLineage,
+            Plane::Xy,
+            AnnotationTool::Pan,
+            true,
+        ));
+    }
+
+    #[test]
+    fn interactive_previews_remain_visible_after_renderer_service_rate_is_exceeded() {
+        use newvolim_protocol::FrameProgress;
+
+        assert!(should_present_server_volume_frame(
+            FrameProgress::Preview,
+            false
+        ));
+        assert!(should_present_server_volume_frame(
+            FrameProgress::Refining,
+            true
+        ));
+        assert!(!should_present_server_volume_frame(
+            FrameProgress::Refining,
+            false
+        ));
+        assert!(should_present_server_volume_frame(
+            FrameProgress::Final,
+            false
+        ));
+    }
 
     fn channel(
         index: usize,
@@ -13875,6 +14656,219 @@ fn AnalysisChannelRow(
 }
 
 #[component]
+fn AnalysisRawPlaneCanvas(
+    descriptor: DatasetImageDescriptor,
+    layers: RwSignal<Vec<LayerChannelSummary>>,
+    windows: RwSignal<HashMap<(u64, usize), [f64; 2]>>,
+    focus: RwSignal<[f64; 3]>,
+    zoom: RwSignal<f64>,
+    cut: RwSignal<u32>,
+    timepoint: RwSignal<u32>,
+    label_summaries: RwSignal<Vec<LabelSummary>>,
+    label_preferences: RwSignal<HashMap<String, AnalysisLabelPreference>>,
+) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let descriptor = StoredValue::new(descriptor);
+    let canvas = NodeRef::<leptos::html::Canvas>::new();
+    let calibrated = RwSignal::new_local(None::<(RawPlaneState, u32)>);
+    let generation = StoredValue::new(0_u64);
+    let pinned = StoredValue::new(Vec::<RawChunkRequest>::new());
+    let last_presented = StoredValue::new_local(None::<PresentedRawPlane>);
+    let error = RwSignal::new(None::<String>);
+    on_cleanup(move || {
+        let cache = session.raw_chunk_cache.get_value();
+        for request in pinned.get_value() {
+            cache.unpin(&request);
+        }
+    });
+    Effect::new(move |_| {
+        let current_layers = layers.get();
+        let current_windows = windows.get();
+        let current_focus = focus.get();
+        let current_zoom = zoom.get();
+        let current_cut = cut.get();
+        let current_timepoint = timepoint.get();
+        let preferences = label_preferences.get();
+        let labels = label_summaries
+            .get()
+            .into_iter()
+            .filter_map(|summary| {
+                let preference = preferences.get(&summary.name).copied().unwrap_or_default();
+                preference.visible.then_some(RawLabelLayer {
+                    summary,
+                    opacity: preference.opacity as f32,
+                    outline: preference.outline,
+                    isolate: false,
+                    selected: HashSet::new(),
+                    hovered: HashSet::new(),
+                    color_domain: None,
+                    identity_generation: None,
+                })
+            })
+            .collect();
+        let _ = session.layout_tick.get();
+        let Some(canvas_element) = canvas.get() else {
+            return;
+        };
+        let descriptor = descriptor.get_value();
+        let state = RawPlaneState {
+            origin: session.origin.get_untracked(),
+            dataset: descriptor.dataset_id.clone(),
+            source_revision: descriptor.source_revision.clone(),
+            label_revision: 0,
+            shape_xyz: descriptor.voxel_shape_xyz,
+            pyramid_shapes_xyz: descriptor.pyramid_shapes_xyz,
+            spacing_xyz: descriptor.voxel_spacing_xyz,
+            layers: current_layers,
+            windows: current_windows,
+            focus: current_focus,
+            zoom: current_zoom,
+            timepoint: current_timepoint,
+            cache: session.raw_chunk_cache.get_value(),
+            labels,
+            label_cache: session.label_tile_cache.get_value(),
+            source_plan_cache: session.source_plan_cache.get_value(),
+        };
+        if !raw_plane_source_grid_eligible(&state.layers) {
+            generation.update_value(|value| *value = value.wrapping_add(1));
+            calibrated.set(Some((state, current_cut)));
+            error.set(None);
+            return;
+        }
+        calibrated.set(None);
+        let identity = RawPlaneIdentity {
+            dataset: state.dataset.clone(),
+            source_revision: state.source_revision.clone(),
+            timepoint: state.timepoint,
+            cut: current_cut,
+            display_key: raw_plane_display_key(&state),
+        };
+        let (fallback_width, fallback_height) = physical_size(&canvas_element.clone().into());
+        let mut progressive_fallback = None;
+        if let Some(mut fallback) = last_presented
+            .get_value()
+            .filter(|presented| presented.identity == identity)
+        {
+            reproject_raw_plane_tiles(
+                &state,
+                Plane::Xy,
+                [fallback_width, fallback_height],
+                &mut fallback.tiles,
+            );
+            let _ = present_raw_plane_tiles(
+                &canvas_element,
+                fallback_width,
+                fallback_height,
+                &fallback.tiles,
+                false,
+            );
+            progressive_fallback = Some(fallback.tiles);
+        }
+        let current = generation.get_value().wrapping_add(1);
+        generation.set_value(current);
+        spawn_local(async move {
+            let canvas_element: web_sys::HtmlCanvasElement = canvas_element.clone();
+            let draw_cache = state.cache.clone();
+            if let Ok((width, height, tiles, desired, complete)) = build_raw_plane_tiles(
+                state.clone(),
+                Plane::Xy,
+                current_cut,
+                &canvas_element,
+                false,
+                None,
+            )
+            .await
+            {
+                if generation.try_get_value() == Some(current) && complete {
+                    match present_raw_plane_tiles(&canvas_element, width, height, &tiles, true) {
+                        Ok(_) => {
+                            last_presented.set_value(Some(PresentedRawPlane {
+                                identity: identity.clone(),
+                                tiles,
+                            }));
+                            for request in &desired {
+                                draw_cache.pin(request);
+                            }
+                            let previous = pinned.try_get_value().unwrap_or_default();
+                            let _ = pinned.try_set_value(desired);
+                            for request in &previous {
+                                draw_cache.unpin(request);
+                            }
+                            error.set(None);
+                        }
+                        Err(message) => error.set(Some(message)),
+                    }
+                    return;
+                }
+            }
+            if generation.try_get_value() != Some(current) {
+                return;
+            }
+            gloo_timers::future::TimeoutFuture::new(PLANE_FETCH_SETTLE_MS).await;
+            if generation.try_get_value() != Some(current) {
+                return;
+            }
+            let mut batch_chunks = RAW_FIRST_BATCH_CHUNKS;
+            loop {
+                let result = build_raw_plane_tiles(
+                    state.clone(),
+                    Plane::Xy,
+                    current_cut,
+                    &canvas_element,
+                    true,
+                    Some(batch_chunks),
+                )
+                .await;
+                if generation.try_get_value() != Some(current) {
+                    return;
+                }
+                let (width, height, tiles, desired, complete) = match result {
+                    Ok(value) => value,
+                    Err(message) => {
+                        error.set(Some(message));
+                        return;
+                    }
+                };
+                let draw_tiles =
+                    progressive_raw_plane_tiles(progressive_fallback.as_deref(), &tiles, complete);
+                if let Err(message) =
+                    present_raw_plane_tiles(&canvas_element, width, height, &draw_tiles, true)
+                {
+                    error.set(Some(message));
+                    return;
+                }
+                error.set(None);
+                if complete {
+                    last_presented.set_value(Some(PresentedRawPlane {
+                        identity: identity.clone(),
+                        tiles,
+                    }));
+                    for request in &desired {
+                        draw_cache.pin(request);
+                    }
+                    let previous = pinned.try_get_value().unwrap_or_default();
+                    let _ = pinned.try_set_value(desired);
+                    for request in &previous {
+                        draw_cache.unpin(request);
+                    }
+                    return;
+                }
+                batch_chunks = RAW_BULK_BATCH_CHUNKS;
+                gloo_timers::future::TimeoutFuture::new(0).await;
+            }
+        });
+    });
+    view! {
+        <canvas class="raw-plane-canvas" node_ref=canvas
+            style:visibility=move || if calibrated.get().is_some() { "hidden" } else { "visible" }></canvas>
+        <CalibratedPlaneTiles plane=Plane::Xy state=calibrated/>
+        {move || error.get().map(|message| view! {
+            <div class="pane-empty raw-plane-error">{message}</div>
+        })}
+    }
+}
+
+#[component]
 fn ImagePaneCore(
     pane_id: PaneId,
     descriptor: DatasetImageDescriptor,
@@ -13889,10 +14883,7 @@ fn ImagePaneCore(
 ) -> impl IntoView {
     let session = expect_context::<Session>();
     let descriptor = StoredValue::new(descriptor);
-    let resource_key = StoredValue::new(DatasetResourceKey {
-        dataset_id: descriptor.get_value().dataset_id.clone(),
-        source_revision: descriptor.get_value().source_revision.clone(),
-    });
+    let raw_descriptor = descriptor.get_value();
     let node_ref = NodeRef::<leptos::html::Div>::new();
     let layout_tick = RwSignal::new(0_u32);
     spawn_local(async move {
@@ -13916,333 +14907,6 @@ fn ImagePaneCore(
             [fit * spacing[0], fit * spacing[1]],
         ))
     };
-    let visible_tiles = move || -> Option<SliceTileSet> {
-        let descriptor = descriptor.get_value();
-        let pane = node_ref.get()?;
-        let [physical_width, physical_height] = {
-            let (width, height) = physical_size(&pane);
-            [width, height]
-        };
-        let (width, height, base_scale) = geometry()?;
-        let level = plane_tile_level(
-            Plane::Xy,
-            descriptor.voxel_shape_xyz,
-            &descriptor.pyramid_shapes_xyz,
-            [physical_width, physical_height],
-            zoom.get(),
-            descriptor.voxel_spacing_xyz,
-        );
-        let level_shape = *descriptor.pyramid_shapes_xyz.get(level)?;
-        let scale = base_scale.map(|value| value * zoom.get());
-        let centre = focus.get();
-        let bounds = [
-            (centre[0] - width * 0.5 / scale[0]).max(0.0),
-            (centre[1] - height * 0.5 / scale[1]).max(0.0),
-            (centre[0] + width * 0.5 / scale[0]).min(f64::from(descriptor.voxel_shape_xyz[0])),
-            (centre[1] + height * 0.5 / scale[1]).min(f64::from(descriptor.voxel_shape_xyz[1])),
-        ];
-        if bounds[2] <= bounds[0] || bounds[3] <= bounds[1] {
-            return None;
-        }
-        let tile_edge = adaptive_plane_tile_edge([
-            base_scale[0] * zoom.get() * f64::from(descriptor.voxel_shape_xyz[0])
-                / f64::from(level_shape[0].max(1))
-                * f64::from(physical_width)
-                / width.max(1.0),
-            base_scale[1] * zoom.get() * f64::from(descriptor.voxel_shape_xyz[1])
-                / f64::from(level_shape[1].max(1))
-                * f64::from(physical_height)
-                / height.max(1.0),
-        ]);
-        let source_bounds = [
-            (bounds[0] * f64::from(level_shape[0])
-                / f64::from(descriptor.voxel_shape_xyz[0].max(1)))
-            .floor() as u32,
-            (bounds[1] * f64::from(level_shape[1])
-                / f64::from(descriptor.voxel_shape_xyz[1].max(1)))
-            .floor() as u32,
-            (bounds[2] * f64::from(level_shape[0])
-                / f64::from(descriptor.voxel_shape_xyz[0].max(1)))
-            .ceil() as u32,
-            (bounds[3] * f64::from(level_shape[1])
-                / f64::from(descriptor.voxel_shape_xyz[1].max(1)))
-            .ceil() as u32,
-        ];
-        let recipe = TileDisplayRecipe::from_layers(&layers.get(), &windows.get());
-        let mut tiles = Vec::new();
-        for tile_y in source_bounds[1] / tile_edge..=source_bounds[3].saturating_sub(1) / tile_edge
-        {
-            for tile_x in
-                source_bounds[0] / tile_edge..=source_bounds[2].saturating_sub(1) / tile_edge
-            {
-                let source_x = tile_x * tile_edge;
-                let source_y = tile_y * tile_edge;
-                tiles.push(SliceTilePlacement {
-                    src: plane_tile_url(
-                        &session.origin.get(),
-                        &descriptor.dataset_id,
-                        Plane::Xy,
-                        level as u32,
-                        cut.get(),
-                        tile_x,
-                        tile_y,
-                        tile_edge,
-                        timepoint.get(),
-                        &descriptor.source_revision,
-                        &recipe,
-                    ),
-                    source_x,
-                    source_y,
-                    source_width: tile_edge.min(level_shape[0].saturating_sub(source_x)),
-                    source_height: tile_edge.min(level_shape[1].saturating_sub(source_y)),
-                });
-            }
-        }
-        Some(SliceTileSet {
-            content_key: TileContentKey {
-                dataset: descriptor.dataset_id,
-                source: format!("image:{}", descriptor.source_revision),
-                plane: Plane::Xy,
-                cut: cut.get(),
-                timepoint: timepoint.get(),
-                render_generation: 0,
-            },
-            level,
-            tiles,
-        })
-    };
-    let tile_transform = move |level: usize| -> String {
-        let descriptor = descriptor.get_value();
-        let Some(level_shape) = descriptor.pyramid_shapes_xyz.get(level) else {
-            return String::new();
-        };
-        let Some((width, height, base_scale)) = geometry() else {
-            return String::new();
-        };
-        let centre = focus.get();
-        let scale = base_scale.map(|value| value * zoom.get());
-        let x_scale =
-            scale[0] * f64::from(descriptor.voxel_shape_xyz[0]) / f64::from(level_shape[0].max(1));
-        let y_scale =
-            scale[1] * f64::from(descriptor.voxel_shape_xyz[1]) / f64::from(level_shape[1].max(1));
-        format!(
-            "matrix({x_scale},0,0,{y_scale},{},{})",
-            width * 0.5 - centre[0] * scale[0],
-            height * 0.5 - centre[1] * scale[1]
-        )
-    };
-    let active = RwSignal::new(None::<SliceTileSet>);
-    let committed = RwSignal::new(None::<SliceTileSet>);
-    let pending = RwSignal::new(HashSet::<String>::new());
-    let epoch = RwSignal::new(0_u64);
-    let progressive = RwSignal::new(false);
-    Effect::new(move |_| {
-        let desired = visible_tiles();
-        if active.get_untracked() == desired {
-            return;
-        }
-        progressive.set(
-            committed
-                .get_untracked()
-                .zip(desired.clone())
-                .is_some_and(|(old, next)| old.content_key == next.content_key),
-        );
-        epoch.update(|value| *value = value.wrapping_add(1));
-        let key = resource_key.get_value();
-        let missing = desired
-            .as_ref()
-            .map(|set| {
-                set.tiles
-                    .iter()
-                    .map(|tile| tile.src.clone())
-                    .filter(|url| {
-                        !session
-                            .image_resources
-                            .with_value(|pool| pool.tile_loaded(&key, url))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        pending.set(missing);
-        active.set(desired.clone());
-        if pending.get_untracked().is_empty() {
-            committed.set(desired);
-        }
-    });
-    let visible_label_tiles = move || -> Vec<LabelTileSet> {
-        let descriptor = descriptor.get_value();
-        let Some(pane) = node_ref.get() else {
-            return Vec::new();
-        };
-        let (physical_width, physical_height) = physical_size(&pane.into());
-        let Some((width, height, base_scale)) = geometry() else {
-            return Vec::new();
-        };
-        let scale = base_scale.map(|value| value * zoom.get());
-        let centre = focus.get();
-        let bounds = [
-            (centre[0] - width * 0.5 / scale[0]).max(0.0),
-            (centre[1] - height * 0.5 / scale[1]).max(0.0),
-            (centre[0] + width * 0.5 / scale[0]).min(f64::from(descriptor.voxel_shape_xyz[0])),
-            (centre[1] + height * 0.5 / scale[1]).min(f64::from(descriptor.voxel_shape_xyz[1])),
-        ];
-        if bounds[2] <= bounds[0] || bounds[3] <= bounds[1] {
-            return Vec::new();
-        }
-        let origin = session.origin.get();
-        let preferences = label_preferences.get();
-        label_summaries
-            .get()
-            .into_iter()
-            .filter_map(|summary| {
-                let preference = preferences.get(&summary.name).copied().unwrap_or_default();
-                if !preference.visible || !label_supports_plane(summary.shape_xyz, Plane::Xy) {
-                    return None;
-                }
-                let level = plane_tile_level(
-                    Plane::Xy,
-                    summary.shape_xyz,
-                    &summary.levels,
-                    [physical_width, physical_height],
-                    zoom.get(),
-                    descriptor.voxel_spacing_xyz,
-                );
-                let level_shape = *summary.levels.get(level)?;
-                let source = [
-                    (bounds[0] * f64::from(level_shape[0])
-                        / f64::from(descriptor.voxel_shape_xyz[0].max(1)))
-                    .floor() as u32,
-                    (bounds[1] * f64::from(level_shape[1])
-                        / f64::from(descriptor.voxel_shape_xyz[1].max(1)))
-                    .floor() as u32,
-                    (bounds[2] * f64::from(level_shape[0])
-                        / f64::from(descriptor.voxel_shape_xyz[0].max(1)))
-                    .ceil()
-                    .min(f64::from(level_shape[0])) as u32,
-                    (bounds[3] * f64::from(level_shape[1])
-                        / f64::from(descriptor.voxel_shape_xyz[1].max(1)))
-                    .ceil()
-                    .min(f64::from(level_shape[1])) as u32,
-                ];
-                if source[2] <= source[0] || source[3] <= source[1] {
-                    return None;
-                }
-                const TILE: u32 = 512;
-                let minimum = [source[0] / TILE, source[1] / TILE];
-                let maximum = [
-                    source[2].saturating_sub(1) / TILE,
-                    source[3].saturating_sub(1) / TILE,
-                ];
-                let mut tiles = Vec::new();
-                for tile_y in minimum[1]..=maximum[1] {
-                    for tile_x in minimum[0]..=maximum[0] {
-                        let source_x = tile_x * TILE;
-                        let source_y = tile_y * TILE;
-                        tiles.push(SliceTilePlacement {
-                            src: label_plane_tile_url(
-                                &origin,
-                                &descriptor.dataset_id,
-                                &summary.name,
-                                OrthogonalPlane::Xy,
-                                level as u32,
-                                tile_x,
-                                tile_y,
-                                0,
-                                preference.outline,
-                                None,
-                                None,
-                                1.0,
-                                cut.get(),
-                                timepoint.get(),
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
-                                false,
-                            ),
-                            source_x,
-                            source_y,
-                            source_width: TILE.min(level_shape[0].saturating_sub(source_x)),
-                            source_height: TILE.min(level_shape[1].saturating_sub(source_y)),
-                        });
-                    }
-                }
-                Some(LabelTileSet {
-                    name: summary.name.clone(),
-                    key: format!(
-                        "analysis:{}:{}:{level}:{}:{}",
-                        summary.name,
-                        descriptor.dataset_id,
-                        cut.get(),
-                        preference.outline
-                    ),
-                    content_key: TileContentKey {
-                        dataset: descriptor.dataset_id.clone(),
-                        source: format!("label:{}", summary.name),
-                        plane: Plane::Xy,
-                        cut: cut.get(),
-                        timepoint: timepoint.get(),
-                        render_generation: u64::from(preference.outline),
-                    },
-                    level,
-                    level_shape,
-                    tiles,
-                })
-            })
-            .collect()
-    };
-    let label_transform = move |level_shape: [u32; 3]| -> String {
-        let descriptor = descriptor.get_value();
-        let Some((width, height, base_scale)) = geometry() else {
-            return String::new();
-        };
-        let centre = focus.get();
-        let scale = base_scale.map(|value| value * zoom.get());
-        format!(
-            "matrix({},0,0,{},{},{})",
-            scale[0] * f64::from(descriptor.voxel_shape_xyz[0]) / f64::from(level_shape[0].max(1)),
-            scale[1] * f64::from(descriptor.voxel_shape_xyz[1]) / f64::from(level_shape[1].max(1)),
-            width * 0.5 - centre[0] * scale[0],
-            height * 0.5 - centre[1] * scale[1]
-        )
-    };
-    let active_label_tiles = RwSignal::new(Vec::<LabelTileSet>::new());
-    let committed_label_tiles = RwSignal::new(Vec::<LabelTileSet>::new());
-    let pending_label_tiles = RwSignal::new(HashSet::<String>::new());
-    let label_epoch = RwSignal::new(0_u64);
-    let label_progressive = RwSignal::new(false);
-    Effect::new(move |_| {
-        let desired = visible_label_tiles();
-        if active_label_tiles.get_untracked() == desired {
-            return;
-        }
-        let committed = committed_label_tiles.get_untracked();
-        label_progressive.set(
-            !desired.is_empty()
-                && desired.iter().all(|next| {
-                    committed
-                        .iter()
-                        .any(|old| old.content_key == next.content_key)
-                }),
-        );
-        label_epoch.update(|value| *value = value.wrapping_add(1));
-        let key = resource_key.get_value();
-        let missing = desired
-            .iter()
-            .flat_map(|set| set.tiles.iter().map(|tile| tile.src.clone()))
-            .filter(|url| {
-                !session
-                    .image_resources
-                    .with_value(|pool| pool.tile_loaded(&key, url))
-            })
-            .collect::<HashSet<_>>();
-        pending_label_tiles.set(missing.clone());
-        active_label_tiles.set(desired.clone());
-        if missing.is_empty() {
-            committed_label_tiles.set(desired);
-        }
-    });
     let drag = StoredValue::new(None::<(i32, i32, [f64; 3])>);
     let on_down = move |ev: web_sys::PointerEvent| {
         if ev.button() != 0 {
@@ -14292,28 +14956,14 @@ fn ImagePaneCore(
             on:pointerdown=on_down on:pointermove=on_move
             on:pointerup=move |_| drag.set_value(None) on:pointercancel=move |_| drag.set_value(None)
             on:dragstart=move |ev: web_sys::DragEvent| ev.prevent_default() on:wheel=on_wheel>
-            <ProgressiveImageLayer resource_key=Callback::new(move |_| resource_key.get_value()) active=active committed=committed
-                pending=pending epoch=epoch progressive=progressive
-                tile_transform=Callback::new(move |level| tile_transform(level))/>
-            <ProgressiveAnalysisLabelLayers
-                resource_key=Callback::new(move |_| resource_key.get_value())
-                active=active_label_tiles committed=committed_label_tiles pending=pending_label_tiles
-                epoch=label_epoch progressive=label_progressive
-                tile_transform=Callback::new(label_transform)
-                opacity=Callback::new(move |name: String| label_preferences.get().get(&name).copied().unwrap_or_default().opacity)/>
+            <AnalysisRawPlaneCanvas descriptor=raw_descriptor.clone() layers=layers windows=windows
+                focus=focus zoom=zoom cut=cut timepoint=timepoint
+                label_summaries=label_summaries label_preferences=label_preferences/>
             <div class="image-pane-status">{move || {
-                let image_left = pending.get().len();
-                let label_left = pending_label_tiles.get().len();
-                let plane = if descriptor.get_value().voxel_shape_xyz[2] > 1 {
+                if descriptor.get_value().voxel_shape_xyz[2] > 1 {
                     format!("XY · Z {}", cut.get())
                 } else {
                     "XY".to_owned()
-                };
-                match (image_left, label_left) {
-                    (0, 0) => plane,
-                    (images, 0) => format!("Loading {images} image tile{} · {plane}", if images == 1 { "" } else { "s" }),
-                    (0, labels) => format!("Loading {labels} label tile{} · {plane}", if labels == 1 { "" } else { "s" }),
-                    (images, labels) => format!("Loading {images} image + {labels} label tiles · {plane}"),
                 }
             }}</div>
             <div class="scale-bar-row">
@@ -14724,6 +15374,70 @@ fn FrontPage() -> impl IntoView {
     let metadata_open = RwSignal::new(false);
     let bulk_open = RwSignal::new(false);
     let bulk_selected = RwSignal::new(HashSet::<String>::new());
+    let catalog_directories = RwSignal::new(Vec::<Vec<String>>::new());
+    // Search/filter results auto-expand their paths, but an explicit user collapse must still
+    // win. Keep that transient override separate from the persisted ordinary expansion state.
+    let catalog_filter_collapsed_paths = RwSignal::new(HashMap::<String, HashSet<String>>::new());
+    let directories_loading = RwSignal::new(false);
+    let create_directory_open = RwSignal::new(false);
+    let create_directory_parent = RwSignal::new(String::new());
+    let create_directory_name = RwSignal::new(String::new());
+    let move_open = RwSignal::new(false);
+    let move_destination = RwSignal::new(String::new());
+    let organizing = RwSignal::new(false);
+    let compatible_jobs = RwSignal::new(Vec::<JobDefinitionContractSummary>::new());
+    let compatible_jobs_loading = RwSignal::new(false);
+    let launch_status = RwSignal::new(None::<String>);
+    let compatibility_generation = RwSignal::new(0_u64);
+    let active_selection_count = Memo::new(move |_| {
+        let source = active_source.get();
+        session
+            .dataset_entries
+            .get()
+            .iter()
+            .filter(|entry| {
+                Some(&entry.source_id) == source.as_ref() && selected.get().contains(&entry.name)
+            })
+            .count()
+    });
+    // Build hierarchy and row visibility once. The table header and body must consume the same
+    // projection; otherwise metadata from a closed branch can reserve blank columns.
+    let catalog_rows = Memo::new(move |_| {
+        let source = active_source.get();
+        let all_entries = session
+            .dataset_entries
+            .get()
+            .into_iter()
+            .filter(|entry| Some(&entry.source_id) == source.as_ref())
+            .collect::<Vec<_>>();
+        let entries = filtered_dataset_entries(&all_entries, &search.get(), &filters.get());
+        let plates = session
+            .plates
+            .get()
+            .into_iter()
+            .filter(|plate| Some(&plate.source_id) == source.as_ref())
+            .collect::<Vec<_>>();
+        let filtering = !search.get().trim().is_empty() || !filters.get().is_empty();
+        let expanded = source
+            .as_ref()
+            .and_then(|source| session.catalog_expanded_paths.get().get(source).cloned())
+            .unwrap_or_default();
+        let filter_collapsed = source
+            .as_ref()
+            .and_then(|source| catalog_filter_collapsed_paths.get().get(source).cloned())
+            .unwrap_or_default();
+        dataset_browser_rows(
+            entries,
+            &expanded,
+            &filter_collapsed,
+            &plates,
+            &catalog_directories.get(),
+            filtering,
+        )
+    });
+    let displayed_metadata_columns = Memo::new(move |_| {
+        metadata_columns_present_in_rows(&visible_columns.get(), &catalog_rows.get())
+    });
     Effect::new(move |_| {
         let sources = session.catalog_sources.get();
         let current = active_source.get();
@@ -14743,6 +15457,47 @@ fn FrontPage() -> impl IntoView {
         }
     });
     Effect::new(move |_| {
+        let source = active_source.get();
+        let origin = session.origin.get();
+        catalog_directories.set(Vec::new());
+        let Some(source) = source else {
+            directories_loading.set(false);
+            return;
+        };
+        if !session
+            .catalog_sources
+            .get()
+            .into_iter()
+            .find(|catalog| catalog.id == source)
+            .is_some_and(|catalog| catalog.capabilities.organize)
+        {
+            directories_loading.set(false);
+            return;
+        }
+        directories_loading.set(true);
+        let url = catalog_directories_url(&origin, &source);
+        spawn_local(async move {
+            let result = get_json::<CatalogDirectoryList>(&url).await;
+            // The front page can unmount while its catalog request is in flight.
+            let Some(current_source) = active_source.try_get_untracked() else {
+                return;
+            };
+            match result {
+                Ok(list) if current_source.as_ref() == Some(&list.source_id) => {
+                    catalog_directories.set(list.directories);
+                    directories_loading.set(false);
+                }
+                Ok(_) => {}
+                Err(message) => {
+                    if current_source.as_ref() == Some(&source) {
+                        session.fail(message);
+                        directories_loading.set(false);
+                    }
+                }
+            }
+        });
+    });
+    Effect::new(move |_| {
         if visible_columns.get().is_empty() {
             let defaults = session
                 .metadata_keys
@@ -14755,6 +15510,57 @@ fn FrontPage() -> impl IntoView {
                 visible_columns.set(defaults);
             }
         }
+    });
+    Effect::new(move |_| {
+        let source = active_source.get();
+        let selected_now = selected.get();
+        let entries = session
+            .dataset_entries
+            .get()
+            .into_iter()
+            .filter(|entry| Some(&entry.source_id) == source.as_ref())
+            .collect::<Vec<_>>();
+        let dataset_ids = selected_image_dataset_ids(&entries, &selected_now);
+        // Refresh when the installed definition registry changes; the compatibility endpoint is
+        // authoritative for contracts and catalog advertising.
+        let _definitions_revision = session.job_definitions.get();
+        compatibility_generation.update(|generation| *generation += 1);
+        let generation = compatibility_generation.get_untracked();
+        compatible_jobs.set(Vec::new());
+        launch_status.set(None);
+        if dataset_ids.is_empty() || session.readonly() {
+            compatible_jobs_loading.set(false);
+            return;
+        }
+        compatible_jobs_loading.set(true);
+        let origin = session.origin.get_untracked();
+        spawn_local(async move {
+            let request = CompatibleJobDefinitionsRequest {
+                inputs: job_dataset_inputs("", &dataset_ids),
+            };
+            let compatible = post_json::<CompatibleJobDefinitions, _>(
+                &compatible_job_definitions_url(&origin),
+                &request,
+            )
+            .await
+            .map(|response| {
+                response
+                    .definitions
+                    .into_iter()
+                    .filter(|candidate| {
+                        candidate.compatible
+                            && candidate.definition.catalog_advertised
+                            && catalog_job_definition(&candidate.definition.id.0)
+                    })
+                    .map(|candidate| candidate.definition)
+                    .collect()
+            })
+            .unwrap_or_default();
+            if compatibility_generation.try_get_untracked() == Some(generation) {
+                compatible_jobs.set(compatible);
+                compatible_jobs_loading.set(false);
+            }
+        });
     });
     view! {
         <div class="front-page">
@@ -14834,56 +15640,114 @@ fn FrontPage() -> impl IntoView {
                         let visible = filtered_dataset_entries(&source_entries, &search.get_untracked(), &filters.get_untracked());
                         selected.update(|selection| selection.extend(visible.into_iter().map(|entry| entry.name)));
                     }>"Select visible"</button>
+                    <Show when=move || { active_selection_count.get() > 0 }>
+                        <button class="plain-button" on:click=move |_| {
+                            let source = active_source.get_untracked();
+                            let names = session.dataset_entries.get_untracked().into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref()).map(|entry| entry.name).collect::<HashSet<_>>();
+                            selected.update(|selection| selection.retain(|name| !names.contains(name)));
+                        }>"Clear selection"</button>
+                    </Show>
+                    <Show when=move || { active_selection_count.get() > 0 }>
+                        <select class="catalog-run-job" aria-label="Run a job on selected images"
+                        disabled=move || session.readonly() || compatible_jobs_loading.get() || compatible_jobs.get().is_empty()
+                        on:change=move |event| {
+                            let definition_id = event_target_value(&event);
+                            if definition_id.is_empty() { return; }
+                            let Some(definition) = compatible_jobs.get_untracked().into_iter().find(|definition| definition.id.0 == definition_id) else { return; };
+                            let source = active_source.get_untracked();
+                            let entries = session.dataset_entries.get_untracked().into_iter()
+                                .filter(|entry| Some(&entry.source_id) == source.as_ref()).collect::<Vec<_>>();
+                            let dataset_ids = selected_image_dataset_ids(&entries, &selected.get_untracked());
+                            if dataset_ids.is_empty() { return; }
+                            launch_status.set(Some("Preparing job…".into()));
+                            let origin = session.origin.get_untracked();
+                            let request = CreateJobLaunchDraftRequest {
+                                definition_id: definition.id.clone(),
+                                definition_version: definition.version,
+                                inputs: job_dataset_inputs(&definition.id.0, &dataset_ids),
+                                source: JobLaunchSource::CatalogSelection,
+                                payload: serde_json::Value::Null,
+                                output: None,
+                            };
+                            spawn_local(async move {
+                                match post_json::<JobLaunchDraft, _>(&job_launch_drafts_url(&origin), &request).await {
+                                    Ok(draft) => {
+                                        if let Some(kind) = job_kind_for_definition(&draft.definition_id.0) {
+                                            session.new_job_kind.set(kind.to_owned());
+                                            session.selected_job.set(None);
+                                            open_jobs_launch_url(&draft.id.0);
+                                            session.workspace_page.set(WorkspacePage::Jobs);
+                                            session.refresh_jobs();
+                                        } else {
+                                            launch_status.set(Some("This job does not have a Jobs-page form.".into()));
+                                        }
+                                    }
+                                    Err(message) => launch_status.set(Some(message)),
+                                }
+                            });
+                        }>
+                        <option value="">{move || if compatible_jobs_loading.get() { "Checking jobs…" } else if compatible_jobs.get().is_empty() { "No compatible jobs" } else { "Run job…" }}</option>
+                        <For each=move || compatible_jobs.get() key=|definition| definition.id.clone() children=move |definition| {
+                            view! { <option value=definition.id.0>{definition.name}</option> }
+                        }/>
+                        </select>
+                    </Show>
+                    <Show when=move || { active_selection_count.get() > 0 && launch_status.get().is_some() }>
+                        <span class="hint">{move || launch_status.get().unwrap_or_default()}</span>
+                    </Show>
+                    <Show when=move || { active_selection_count.get() > 0 }>
+                        <button class="accent-button catalog-metadata-action" disabled=move || session.readonly() on:click=move |_| {
+                            let source = active_source.get_untracked();
+                            let active = session.dataset_entries.get_untracked().into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref() && selected.get_untracked().contains(&entry.name)).map(|entry| entry.name).collect();
+                            bulk_selected.set(active);
+                            bulk_open.set(true);
+                        }>{move || format!("Edit metadata ({})", active_selection_count.get())}</button>
+                    </Show>
                     <button class="plain-button" disabled=move || {
-                        let source = active_source.get();
-                        !session.dataset_entries.get().iter().any(|entry| Some(&entry.source_id) == source.as_ref() && selected.get().contains(&entry.name))
+                        session.readonly() || organizing.get() || !active_source.get().and_then(|id|session.catalog_sources.get().into_iter().find(|source|source.id==id)).is_some_and(|source|source.capabilities.organize)
                     } on:click=move |_| {
-                        let source = active_source.get_untracked();
-                        let names = session.dataset_entries.get_untracked().into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref()).map(|entry| entry.name).collect::<HashSet<_>>();
-                        selected.update(|selection| selection.retain(|name| !names.contains(name)));
-                    }>"Clear selection"</button>
-                    <button class="accent-button" disabled=move || {
-                        let source = active_source.get();
-                        session.readonly() || !session.dataset_entries.get().iter().any(|entry| Some(&entry.source_id) == source.as_ref() && selected.get().contains(&entry.name))
-                    } on:click=move |_| {
-                        let source = active_source.get_untracked();
-                        let active = session.dataset_entries.get_untracked().into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref() && selected.get_untracked().contains(&entry.name)).map(|entry| entry.name).collect();
-                        bulk_selected.set(active);
-                        bulk_open.set(true);
-                    }>{move || {
-                        let source = active_source.get();
-                        let count = session.dataset_entries.get().iter().filter(|entry| Some(&entry.source_id) == source.as_ref() && selected.get().contains(&entry.name)).count();
-                        format!("Edit metadata ({count})")
-                    }}</button>
+                        create_directory_parent.set(String::new());
+                        create_directory_name.set(String::new());
+                        create_directory_open.set(true);
+                    }>{move || if directories_loading.get() {"Loading folders…"} else {"New folder"}}</button>
+                    <Show when=move || { active_selection_count.get() > 0 }>
+                        <button class="plain-button" disabled=move || {
+                            let source=active_source.get();
+                            session.readonly() || organizing.get()
+                                || !source.as_ref().and_then(|id|session.catalog_sources.get().into_iter().find(|catalog|&catalog.id==id)).is_some_and(|catalog|catalog.capabilities.organize)
+                        } on:click=move |_| {
+                            move_destination.set(String::new());
+                            move_open.set(true);
+                        }>{move || format!("Move ({})…", active_selection_count.get())}</button>
+                    </Show>
                 </div>
                 <div class="browser-list catalog-table">
-                    <div class="catalog-header" style=move || format!("--metadata-columns:{}", visible_columns.get().len())>
+                    <div class="catalog-header"
+                        class:no-metadata=move || displayed_metadata_columns.get().is_empty()
+                        style=move || format!("--metadata-columns:{}", displayed_metadata_columns.get().len())>
                         <span></span><span>"Name"</span><span>"Kind"</span>
-                        {move || sorted_metadata_columns(&visible_columns.get()).into_iter().map(|key| view! { <span>{key}</span> }).collect_view()}
+                        {move || displayed_metadata_columns.get().into_iter().map(|key| view! { <span>{key}</span> }).collect_view()}
                         <span></span>
                     </div>
                     {move || {
                         let source = active_source.get();
-                        let all_entries = session.dataset_entries.get().into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref()).collect::<Vec<_>>();
-                        let entries = filtered_dataset_entries(&all_entries, &search.get(), &filters.get());
-                        if entries.is_empty() {
+                        let rows = catalog_rows.get();
+                        if rows.is_empty() {
                             view! { <div class="hint">"No datasets match."</div> }.into_any()
                         } else {
-                            let plates = session.plates.get().into_iter().filter(|plate| Some(&plate.source_id) == source.as_ref()).collect::<Vec<_>>();
-                            let filtering = !search.get().trim().is_empty() || !filters.get().is_empty();
-                            let columns = sorted_metadata_columns(&visible_columns.get());
-                            let expanded = source.as_ref().and_then(|source| session.catalog_expanded_paths.get().get(source).cloned()).unwrap_or_default();
-                            dataset_browser_rows(entries, &expanded, &plates, filtering).into_iter().map(|row| match row {
+                            let columns = displayed_metadata_columns.get();
+                            rows.into_iter().map(|row| match row {
                                 DatasetBrowserRow::Folder { name, key, depth, open, plate, descendant_plate_count } => {
                                     let plate_id = StoredValue::new(plate.as_ref().map(|plate| plate.id.clone()));
                                     let action = plate.as_ref().map(|_| "Open plate".to_owned()).or_else(||
                                         (descendant_plate_count > 0).then(|| format!("{descendant_plate_count} plate{}", if descendant_plate_count == 1 { "" } else { "s" })));
                                     let has_action = action.is_some();
                                     let action_label = StoredValue::new(action.unwrap_or_default());
+                                    let direct_plate = plate.is_some();
                                     let folder_key = StoredValue::new(key.clone());
                                     let folder_source = StoredValue::new(source.clone().unwrap_or_default());
                                     view! {
-                                    <div class="browser-folder catalog-row" style=format!("--tree-indent:{}px;--metadata-columns:{}", depth * 14, columns.len())>
+                                    <div class="browser-folder catalog-row" class:plate-catalog-folder=direct_plate class:no-metadata=columns.is_empty() style=format!("--tree-indent:{}px;--metadata-columns:{}", depth * 14, columns.len())>
                                         <input type="checkbox" title="Select all images in folder" prop:checked=move || {
                                             let prefix = format!("{}/", folder_key.get_value());
                                             let source = active_source.get();
@@ -14897,11 +15761,29 @@ fn FrontPage() -> impl IntoView {
                                             selected.update(|selection| for name in descendants { if checked { selection.insert(name); } else { selection.remove(&name); } });
                                         }/>
                                         <button class="browser-folder-main" on:click=move |_| {
-                                            session.catalog_expanded_paths.update(|sources| {
-                                                let folders = sources.entry(folder_source.get_value()).or_default();
-                                                if !folders.remove(&key) { folders.insert(key.clone()); }
-                                            });
-                                            save_catalog_expanded_paths(&session.catalog_expanded_paths.get_untracked());
+                                            let source = folder_source.get_value();
+                                            if !search.get_untracked().trim().is_empty() || !filters.get_untracked().is_empty() {
+                                                catalog_filter_collapsed_paths.update(|sources| {
+                                                    let folders = sources.entry(source).or_default();
+                                                    if !folders.remove(&key) {
+                                                        folders.insert(key.clone());
+                                                    }
+                                                });
+                                            } else {
+                                                session.catalog_expanded_paths.update(|sources| {
+                                                    let folders = sources.entry(source).or_default();
+                                                    if folders.remove(&key) {
+                                                        // A closed directory owns no visible open
+                                                        // descendants. Removing them prevents
+                                                        // stale child state surviving a refresh.
+                                                        let prefix = format!("{key}/");
+                                                        folders.retain(|path| !path.starts_with(&prefix));
+                                                    } else {
+                                                        folders.insert(key.clone());
+                                                    }
+                                                });
+                                                save_catalog_expanded_paths(&session.catalog_expanded_paths.get_untracked());
+                                            }
                                         }>
                                             <span class="icon">{if open { "▾" } else { "▸" }}</span>
                                             <span class="name">{name}</span>
@@ -14933,7 +15815,7 @@ fn FrontPage() -> impl IntoView {
                                     let values = columns.iter().map(|key| entry.metadata.as_ref().and_then(|metadata| metadata.properties.get(key)).map(metadata_property_text).unwrap_or_default()).collect::<Vec<_>>();
                                     let selectable = entry.overlay_of.is_none() && entry.metadata.as_ref().is_some_and(|metadata| metadata.error.is_none());
                                     view! {
-                                        <div class="browser-dataset-row catalog-row" style=format!("--tree-indent:{}px;--metadata-columns:{}", depth * 14, columns.len())>
+                                        <div class="browser-dataset-row catalog-row" class:no-metadata=columns.is_empty() style=format!("--tree-indent:{}px;--metadata-columns:{}", depth * 14, columns.len())>
                                             <input type="checkbox" disabled=!selectable prop:checked=move || selected.get().contains(&select_name.get_value()) on:change=move |event| {
                                                 let name = select_name.get_value();
                                                 selected.update(|selection| { if event_target_checked(&event) { selection.insert(name); } else { selection.remove(&name); } });
@@ -14964,7 +15846,8 @@ fn FrontPage() -> impl IntoView {
                         on:input=move |ev| session.origin_entry.set(event_target_value(&ev))
                         on:keydown=move |ev: web_sys::KeyboardEvent| if ev.key() == "Enter" { session.connect() }
                     />
-                    <button class="plain-button" title="Scan configured directories again" on:click=move |_| session.rescan_datasets()>"Rescan"</button>
+                    <button class="plain-button" title="Reuse unchanged indexed subtrees and metadata" on:click=move |_| session.rescan_datasets(false)>"Rescan"</button>
+                    <button class="plain-button" title="Ignore the index and audit every configured directory" on:click=move |_| session.rescan_datasets(true)>"Full audit"</button>
                     <button class="plain-button" title="Reload image metadata without scanning for datasets" on:click=move |_| session.refresh_catalog_metadata()>"Refresh metadata"</button>
                 </div>
                 <div class="hint">{move || session.status.get()}</div>
@@ -14972,6 +15855,82 @@ fn FrontPage() -> impl IntoView {
                     <div class="error">{move || session.error.get().unwrap_or_default()}</div>
                 </Show>
             </div>
+            <Show when=move || create_directory_open.get()>
+                <div class="modal-backdrop" on:pointerdown=move |_| create_directory_open.set(false)>
+                    <form class="metadata-dialog catalog-organize-dialog" on:pointerdown=|event: web_sys::PointerEvent| event.stop_propagation()
+                        on:submit=move |event| {
+                            event.prevent_default();
+                            let Some(source_id)=active_source.get_untracked() else {return};
+                            let name=create_directory_name.get_untracked().trim().to_owned();
+                            if name.is_empty(){return;}
+                            let parent=create_directory_parent.get_untracked().split('/').filter(|part|!part.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+                            let mut created_components=parent.clone();
+                            created_components.push(name.clone());
+                            let origin=session.origin.get_untracked();
+                            organizing.set(true);
+                            session.error.set(None);
+                            spawn_local(async move {
+                                let result=post_json::<CatalogDirectoryList,_>(&catalog_create_directory_url(&origin),&CatalogCreateDirectoryRequest{source_id:source_id.clone(),parent,name:name.clone()}).await;
+                                match result {
+                                    Ok(list)=>{
+                                        let path=Some(created_components.join("/"));
+                                        catalog_directories.set(list.directories);
+                                        if let Some(path)=path {session.catalog_expanded_paths.update(|sources|{let folders=sources.entry(source_id).or_default();let mut parts=Vec::new();for part in path.split('/'){parts.push(part);folders.insert(parts.join("/"));}});save_catalog_expanded_paths(&session.catalog_expanded_paths.get_untracked());}
+                                        create_directory_open.set(false);
+                                        session.status.set(format!("Created folder {name}"));
+                                    }
+                                    Err(message)=>session.fail(message),
+                                }
+                                organizing.set(false);
+                            });
+                        }>
+                        <header><h3>"New folder"</h3></header>
+                        <label>"Parent folder"<select prop:value=move||create_directory_parent.get() on:change=move|event|create_directory_parent.set(event_target_value(&event))>
+                            <option value="">"/ (source root)"</option>
+                            {move||catalog_directories.get().into_iter().map(|path|{let value=path.join("/");view!{<option value=value.clone()>{value.clone()}</option>}}).collect_view()}
+                        </select></label>
+                        <label>"Folder name"<input autofocus type="text" maxlength="255" prop:value=move||create_directory_name.get() on:input=move|event|create_directory_name.set(event_target_value(&event))/></label>
+                        <footer><button type="button" class="plain-button" disabled=move||organizing.get() on:click=move |_|create_directory_open.set(false)>"Cancel"</button><button type="submit" class="accent-button" disabled=move||organizing.get()||create_directory_name.get().trim().is_empty()>{move||if organizing.get(){"Creating…"}else{"Create"}}</button></footer>
+                    </form>
+                </div>
+            </Show>
+            <Show when=move || move_open.get()>
+                <div class="modal-backdrop" on:pointerdown=move |_| move_open.set(false)>
+                    <form class="metadata-dialog catalog-organize-dialog" on:pointerdown=|event: web_sys::PointerEvent| event.stop_propagation()
+                        on:submit=move |event| {
+                            event.prevent_default();
+                            let Some(source_id)=active_source.get_untracked() else {return};
+                            let datasets=session.dataset_entries.get_untracked().into_iter().filter(|entry|entry.source_id==source_id&&selected.get_untracked().contains(&entry.name)&&entry.overlay_of.is_none()).map(|entry|entry.name).collect::<Vec<_>>();
+                            if datasets.is_empty(){return;}
+                            let destination=move_destination.get_untracked().split('/').filter(|part|!part.is_empty()).map(str::to_owned).collect();
+                            let origin=session.origin.get_untracked();
+                            organizing.set(true);
+                            session.error.set(None);
+                            session.status.set(format!("Moving {} image{}…",datasets.len(),if datasets.len()==1{""}else{"s"}));
+                            spawn_local(async move {
+                                match post_json::<DatasetList,_>(&catalog_move_url(&origin),&CatalogMoveDatasetsRequest{source_id:source_id.clone(),datasets,destination}).await {
+                                    Ok(list)=>{
+                                        session.apply_dataset_list(list);
+                                        selected.set(HashSet::new());
+                                        move_open.set(false);
+                                        session.status.set("Images moved".into());
+                                        if let Ok(list)=get_json::<CatalogDirectoryList>(&catalog_directories_url(&origin,&source_id)).await {catalog_directories.set(list.directories);}
+                                    }
+                                    Err(message)=>session.fail(message),
+                                }
+                                organizing.set(false);
+                            });
+                        }>
+                        <header><h3>{move||{let source=active_source.get();let count=session.dataset_entries.get().iter().filter(|entry|Some(&entry.source_id)==source.as_ref()&&selected.get().contains(&entry.name)).count();format!("Move {count} image{}",if count==1{""}else{"s"})}}</h3></header>
+                        <label>"Destination folder"<select prop:value=move||move_destination.get() on:change=move|event|move_destination.set(event_target_value(&event))>
+                            <option value="">"/ (source root)"</option>
+                            {move||catalog_directories.get().into_iter().map(|path|{let value=path.join("/");view!{<option value=value.clone()>{value.clone()}</option>}}).collect_view()}
+                        </select></label>
+                        <div class="hint">"The complete OME-Zarr dataset directory, including labels, tables and metadata stored inside it, will be moved."</div>
+                        <footer><button type="button" class="plain-button" disabled=move||organizing.get() on:click=move |_|move_open.set(false)>"Cancel"</button><button type="submit" class="accent-button" disabled=move||organizing.get()>{move||if organizing.get(){"Moving…"}else{"Move"}}</button></footer>
+                    </form>
+                </div>
+            </Show>
             {move || metadata_dataset.get().map(|dataset| view! { <ImageMetadataEditor dataset=dataset open=metadata_open/> })}
             <BulkMetadataEditor open=bulk_open selected=bulk_selected/>
         </div>
@@ -15694,16 +16653,72 @@ struct CollectionSourceDraft {
     radius_column: String,
 }
 
+fn job_dataset_inputs(definition_id: &str, dataset_ids: &[String]) -> JobInputSelection {
+    let datasets = dataset_ids
+        .iter()
+        .enumerate()
+        .map(|(ordinal, dataset_id)| DatasetInputRef {
+            dataset_id: DatasetId(dataset_id.clone()),
+            // Zero asks the server to pin the current catalog revision. The returned draft carries
+            // the authoritative version and submission revalidates it.
+            expected_version: DatasetVersion(0),
+            role: InputRole(
+                if definition_id == "dataset.register-merge" {
+                    if ordinal == 0 {
+                        "fixed"
+                    } else {
+                        "moving"
+                    }
+                } else {
+                    "source"
+                }
+                .to_owned(),
+            ),
+            ordinal: ordinal as u32,
+        })
+        .collect();
+    JobInputSelection::Datasets { datasets }
+}
+
+fn dataset_ids_from_inputs(inputs: &JobInputSelection) -> Vec<String> {
+    let JobInputSelection::Datasets { datasets } = inputs else {
+        return Vec::new();
+    };
+    let mut datasets = datasets.clone();
+    datasets.sort_by_key(|input| input.ordinal);
+    datasets
+        .into_iter()
+        .map(|input| input.dataset_id.0)
+        .collect()
+}
+
 #[component]
 fn JobsPage() -> impl IntoView {
     let session = expect_context::<Session>();
     let selected_job_phase = RwSignal::new(None::<usize>);
-    let initial_dataset = session
-        .dataset
-        .get_untracked()
-        .or_else(|| session.datasets.get_untracked().into_iter().next())
+    let initial_choices = image_dataset_choices(&session.dataset_entries.get_untracked());
+    let current_dataset = session.dataset.get_untracked();
+    let initial_dataset = current_dataset
+        .filter(|current| {
+            initial_choices
+                .iter()
+                .any(|choice| &choice.dataset_id == current)
+        })
+        .or_else(|| {
+            initial_choices
+                .first()
+                .map(|choice| choice.dataset_id.clone())
+        })
         .unwrap_or_default();
     let selected_dataset = RwSignal::new(initial_dataset.clone());
+    let selected_inputs = RwSignal::new(if initial_dataset.is_empty() {
+        Vec::new()
+    } else {
+        vec![initial_dataset.clone()]
+    });
+    let launch_draft = RwSignal::new(None::<JobLaunchDraft>);
+    let launch_error = RwSignal::new(None::<String>);
+    let launch_loading = RwSignal::new(false);
     if !initial_dataset.is_empty() {
         session.refresh_annotation_snapshots(initial_dataset.clone());
     }
@@ -15717,6 +16732,8 @@ fn JobsPage() -> impl IntoView {
     let sam_z_start = RwSignal::new(String::new());
     let sam_z_end = RwSignal::new(String::new());
     let sam_review_before_publish = RwSignal::new(true);
+    let bead_distance_cap = RwSignal::new(600.0_f64);
+    let bead_stained = RwSignal::new(false);
     let measure_label = RwSignal::new(String::new());
     let measure_result = RwSignal::new(String::new());
     let measure_channel = RwSignal::new(0_u32);
@@ -15766,8 +16783,50 @@ fn JobsPage() -> impl IntoView {
     let conversion_busy = RwSignal::new(false);
     let conversion_progress = RwSignal::new(String::new());
     let new_job_kind = session.new_job_kind;
+    if let Some(launch_id) = query_parameter("launch") {
+        launch_loading.set(true);
+        let origin = session.origin.get_untracked();
+        spawn_local(async move {
+            match get_json::<JobLaunchDraft>(&job_launch_draft_url(&origin, &launch_id)).await {
+                Ok(draft) => {
+                    let dataset_ids = dataset_ids_from_inputs(&draft.inputs);
+                    if let Some(kind) = job_kind_for_definition(&draft.definition_id.0) {
+                        new_job_kind.set(kind.to_owned());
+                    } else {
+                        launch_error.set(Some(format!(
+                            "Job definition {} has no form in this viewer.",
+                            draft.definition_id.0
+                        )));
+                    }
+                    selected_inputs.set(dataset_ids.clone());
+                    if let Some(first) = dataset_ids.first() {
+                        selected_dataset.set(first.clone());
+                        session.refresh_annotation_snapshots(first.clone());
+                    }
+                    if draft.definition_id.0 == "dataset.register-merge" {
+                        registration_moving.set(dataset_ids.iter().skip(1).cloned().collect());
+                        refresh_registration_channels(
+                            origin.clone(),
+                            dataset_ids,
+                            registration_channels,
+                            registration_channel,
+                            registration_channel_revision,
+                        );
+                    }
+                    launch_draft.set(Some(draft));
+                    launch_loading.set(false);
+                }
+                Err(message) => {
+                    launch_error.set(Some(message));
+                    launch_loading.set(false);
+                }
+            }
+        });
+    }
     Effect::new(move |_| {
-        if new_job_kind.get() == "convert" && output_root.get().is_empty() {
+        if matches!(new_job_kind.get().as_str(), "convert" | "beads")
+            && output_root.get().is_empty()
+        {
             if let Some(root) = session.job_output_roots.get().first() {
                 output_root.set(root.id.clone());
             }
@@ -15789,6 +16848,15 @@ fn JobsPage() -> impl IntoView {
                         new_job_kind.set(kind.clone());
                         if !kind.is_empty() {
                             session.selected_job.set(None);
+                            session.stop_selected_job_poll();
+                        }
+                        if kind == "beads" {
+                            if output_root.get_untracked().is_empty() {
+                                if let Some(root) = session.job_output_roots.get_untracked().first() {
+                                    output_root.set(root.id.clone());
+                                }
+                            }
+                            output_name.set("bead-analysis.ome.zarr".into());
                         }
                         if kind == "register" {
                             if output_root.get_untracked().is_empty() {
@@ -15822,61 +16890,109 @@ fn JobsPage() -> impl IntoView {
                         <option value="sam" disabled=move || !session.job_definitions.get().iter().any(|definition| definition.id == "sam.whole-image")>"Whole-image SAM"</option>
                         <option value="cellpose" disabled=move || !session.job_definitions.get().iter().any(|definition| definition.id == "cellpose.segment")>"Cellpose"</option>
                         <option value="stardist" disabled=move || !session.job_definitions.get().iter().any(|definition| definition.id == "stardist.segment")>"StarDist"</option>
+                        <option value="beads" disabled=move || !session.job_definitions.get().iter().any(|definition| definition.id == "analysis.bead-layer-distance")>"Bead to epithelium distance"</option>
                         <option value="measure" disabled=move || !session.job_definitions.get().iter().any(|definition| definition.id == "labels.measure")>"Measure label objects"</option>
                         <option value="register" disabled=move || !session.job_definitions.get().iter().any(|definition| definition.id == "dataset.register-merge")>"Register and merge rounds"</option>
                         <option value="collection" disabled=move || !session.job_definitions.get().iter().any(|definition| definition.id == "analysis.build-collection")>"Build cross-dataset analysis"</option>
                         <option value="train" disabled=move || !session.job_definitions.get().iter().any(|definition| matches!(definition.id.as_str(), "model.train-sam-decoder" | "model.train-sam2-decoder"))>"Train SAM decoder"</option>
                     </select>
                 </label>
-                <button class="plain-button" on:click=move |_| { new_job_kind.set("models".into()); session.selected_job.set(None); }>"Models"</button>
-                <button class="plain-button" on:click=move |_| { new_job_kind.set("review".into()); session.selected_job.set(None); }>"Review queue"</button>
+                <button class="plain-button" on:click=move |_| { new_job_kind.set("models".into()); session.selected_job.set(None); session.stop_selected_job_poll(); }>"Models"</button>
+                <button class="plain-button" on:click=move |_| { new_job_kind.set("review".into()); session.selected_job.set(None); session.stop_selected_job_poll(); }>"Review queue"</button>
                 <button class="plain-button" on:click=move |_| session.refresh_jobs()>"Refresh"</button>
-                <button class="plain-button danger" disabled=move || !session.jobs.get().iter().any(|job| job.state.terminal())
-                    title="Remove completed job records and logs; published outputs remain"
-                    on:click=move |_| session.clear_completed_jobs()>"Clear completed"</button>
+                <Show when=move || session.jobs.get().iter().any(|job| job.state.terminal())>
+                    <button class="plain-button danger"
+                        title="Remove completed job records and logs; published outputs remain"
+                        on:click=move |_| session.clear_completed_jobs()>"Clear completed"</button>
+                </Show>
             </div>
             <div class="jobs-layout">
                 <div class="job-list">
-                    <Show when=move || !session.jobs.get().is_empty() fallback=|| view! { <div class="jobs-empty">"No jobs yet."</div> }>
-                        <For each=move || session.jobs.get() key=|job| job.id.clone() children=move |job| {
+                    <Show when=move || session.pending_job_submission.get().is_some()>
+                        {move || session.pending_job_submission.get().map(|pending| view! {
+                            <div class="job-row job-row-pending" aria-live="polite">
+                                <span class="job-main">
+                                    <strong>{pending.display_name}</strong>
+                                    <span class="job-meta">{format!("{} image{}", pending.count, if pending.count == 1 { "" } else { "s" })}</span>
+                                    <span class="job-message">{pending.message}</span>
+                                </span>
+                                <span class="job-state starting">{if pending.expected_job_ids.is_empty() { "submitting" } else { "accepted" }}</span>
+                                <progress max="100"></progress>
+                            </div>
+                        })}
+                    </Show>
+                    <Show when=move || session.jobs.get().is_empty() && session.pending_job_submission.get().is_none()>
+                        <div class="jobs-empty">"No jobs yet."</div>
+                    </Show>
+                    <For each=move || session.jobs.get() key=|job| (
+                        job.id.clone(),
+                        job_state_name(job.state),
+                        job.progress.completed,
+                        job.progress.total,
+                        job.progress.message.clone(),
+                    ) children=move |job| {
+                            // `For` preserves a child whose key is unchanged. Never capture the
+                            // summary supplied when that child was first created: lifecycle and
+                            // progress updates deliberately retain the same job ID. Resolve the
+                            // row from the canonical jobs signal instead, so the list and detail
+                            // pane cannot display different revisions of one job.
                             let id = job.id.clone();
-                            let percent = if job.progress.total == 0 { 0 } else { (100 * job.progress.completed / job.progress.total).min(100) };
-                            let timing = job_timing_summary(&job);
+                            let row_job = Memo::new(move |_| {
+                                session.jobs.get().into_iter().find(|job| job.id == id)
+                            });
+                            let active_id = job.id.clone();
+                            let select_id = job.id.clone();
                             view! {
-                                <button class="job-row" class:active=move || session.selected_job.get().as_ref().is_some_and(|detail| detail.summary.id == id) on:click={
-                                    let id = job.id.clone();
+                                <button class="job-row" class:active=move || session.selected_job.get().as_ref().is_some_and(|detail| detail.summary.id == active_id) on:click={
                                     move |_| {
                                         new_job_kind.set(String::new());
                                         selected_job_phase.set(None);
-                                        session.select_job(id.clone());
+                                        session.select_job(select_id.clone());
                                     }
                                 }>
                                     <span class="job-main">
-                                        <strong>{job.display_name.clone()}</strong>
-                                        <span class="job-meta">{format!("{} · {} · {} · {} → {}", job.definition_id, job.backend, job.submitter,
-                                            job.input_dataset, job_output_name(&job.output))}</span>
-                                        <span class="job-message">{job.progress.message.clone()}</span>
-                                        <span class="job-meta">{format!("{}{}", timing,
-                                            job.last_heartbeat_at_ms.map(|at| format!(" · heartbeat {}", format_job_timestamp(at))).unwrap_or_default())}</span>
+                                        <strong>{move || row_job.get().map(|job| job.display_name).unwrap_or_default()}</strong>
+                                        <span class="job-meta">{move || row_job.get().map(|job| format!("{} · {} · {} · {} → {}", job.definition_id, job.backend, job.submitter,
+                                            job.input_dataset, job_output_name(&job.output))).unwrap_or_default()}</span>
+                                        <span class="job-message">{move || row_job.get().map(|job| job.progress.message).unwrap_or_default()}</span>
+                                        <span class="job-meta">{move || row_job.get().map(|job| format!("{}{}", job_timing_summary(&job),
+                                            job.last_heartbeat_at_ms.map(|at| format!(" · heartbeat {}", format_job_timestamp(at))).unwrap_or_default())).unwrap_or_default()}</span>
                                     </span>
-                                    <span class=format!("job-state {}", job_state_name(job.state))>{job_state_name(job.state)}</span>
-                                    <progress max="100" value=percent.to_string()></progress>
+                                    <span class=move || row_job.get().map(|job| format!("job-state {}", job_state_name(job.state))).unwrap_or_else(|| "job-state".into())>
+                                        {move || row_job.get().map(|job| job_state_name(job.state)).unwrap_or_default()}
+                                    </span>
+                                    <progress max="100" value=move || row_job.get().map(|job| {
+                                        if job.progress.total == 0 { 0 } else { (100 * job.progress.completed / job.progress.total).min(100) }
+                                    }).unwrap_or_default().to_string()></progress>
                                 </button>
                             }
-                        }/>
-                    </Show>
+                    }/>
                 </div>
                 <div class="job-detail">
+                    <Show when=move || launch_loading.get()>
+                        <div class="job-new-detail"><p class="hint">"Loading selected images…"</p></div>
+                    </Show>
+                    <Show when=move || launch_error.get().is_some()>
+                        <div class="error">{move || launch_error.get().unwrap_or_default()}</div>
+                    </Show>
+                    <Show when=move || session.error.get().is_some()>
+                        <div class="error job-submission-error" role="alert">
+                            {move || session.error.get().unwrap_or_default()}
+                        </div>
+                    </Show>
                     <Show when=move || !new_job_kind.get().is_empty()>
                         <div class="job-new-detail">
-                    <Show when=move || matches!(new_job_kind.get().as_str(), "sam" | "cellpose" | "stardist" | "measure" | "train" | "register" | "collection")>
+                    <Show when=move || matches!(new_job_kind.get().as_str(), "sam" | "cellpose" | "stardist" | "measure" | "train" | "register" | "collection" | "beads")>
                         <fieldset class="job-form-section">
                             <legend>"Input"</legend>
                             <p>"Choose the image this job reads. Registration uses this as the fixed reference round."</p>
-                            <label class="job-wide-field">"Dataset"
+                            <label class="job-wide-field">{move || if matches!(new_job_kind.get().as_str(), "beads" | "measure") { "Add image" } else { "Dataset" }}
                                 <select on:change=move |ev| {
                                     let dataset = event_target_value(&ev);
                                     selected_dataset.set(dataset.clone());
+                                    if matches!(new_job_kind.get_untracked().as_str(), "beads" | "measure") && !dataset.is_empty() {
+                                        selected_inputs.update(|inputs| if !inputs.contains(&dataset) { inputs.push(dataset.clone()); });
+                                    }
                                     if new_job_kind.get_untracked() == "collection" {
                                         collection_sources.update(|sources| {
                                             if let Some(first) = sources.first_mut() { first.dataset = dataset.clone(); }
@@ -15891,22 +17007,47 @@ fn JobsPage() -> impl IntoView {
                                     }
                                 }>
                                     <option value="" prop:selected=move || selected_dataset.get().is_empty()>"Select dataset…"</option>
-                                    <For each=move || session.datasets.get() key=|name| name.clone() children=move |name| {
-                                        let selected_name = name.clone();
-                                        view! { <option value=name.clone() prop:selected=move || selected_dataset.get() == selected_name>{name.clone()}</option> }
+                                    <For each=move || image_dataset_choices(&session.dataset_entries.get()) key=|choice| choice.dataset_id.clone() children=move |choice| {
+                                        let selected_name = choice.dataset_id.clone();
+                                        view! { <option value=choice.dataset_id prop:selected=move || selected_dataset.get() == selected_name>{choice.label}</option> }
                                     }/>
                                 </select>
                             </label>
+                            <Show when=move || matches!(new_job_kind.get().as_str(), "beads" | "measure")>
+                                <div class="job-input-list">
+                                    <For each=move || selected_inputs.get() key=|dataset| dataset.clone() children=move |dataset| {
+                                        let dataset_id = StoredValue::new(dataset.clone());
+                                        view! {
+                                            <span class="job-input-chip">
+                                                {move || image_dataset_choices(&session.dataset_entries.get()).into_iter()
+                                                    .find(|choice| choice.dataset_id == dataset_id.get_value())
+                                                    .map(|choice| choice.label).unwrap_or_else(|| dataset_id.get_value())}
+                                                <button type="button" title="Remove input" on:click=move |_| {
+                                                    let id = dataset_id.get_value();
+                                                    selected_inputs.update(|inputs| inputs.retain(|dataset| dataset != &id));
+                                                    if selected_dataset.get_untracked() == id {
+                                                        selected_dataset.set(selected_inputs.get_untracked().first().cloned().unwrap_or_default());
+                                                    }
+                                                }>"×"</button>
+                                            </span>
+                                        }
+                                    }/>
+                                </div>
+                                <p class="hint">{move || {
+                                    let count = selected_inputs.get().len();
+                                    format!("{count} independent job{} will be submitted as one batch.", if count == 1 { "" } else { "s" })
+                                }}</p>
+                            </Show>
                         </fieldset>
                     </Show>
                     <Show when=move || !session.job_output_roots.get().is_empty()
-                        && matches!(new_job_kind.get().as_str(), "sam" | "cellpose" | "stardist" | "measure" | "register" | "collection" | "convert")>
+                        && matches!(new_job_kind.get().as_str(), "sam" | "cellpose" | "stardist" | "register" | "collection" | "convert")>
                         <fieldset class="job-form-section">
                             <legend>"Output"</legend>
                             <p>{move || match new_job_kind.get().as_str() { "register" => "A merged image is always written as a new dataset.", "collection" => "The analysis is published as a separate portable collection.", "convert" => "The converted image is atomically published as a new OME-Zarr dataset.", _ => "Store the result with the input image, or create a separate dataset copy." }}</p>
                         <div class="job-output-target">
                             <label>"Output"
-                                <select on:change=move |ev| output_root.set(event_target_value(&ev))>
+                                <select prop:value=move || output_root.get() on:change=move |ev| output_root.set(event_target_value(&ev))>
                                     <option value="" disabled=move || matches!(new_job_kind.get().as_str(), "register" | "collection" | "convert")>{move || if matches!(new_job_kind.get().as_str(), "register" | "collection" | "convert") { "Select output location…" } else { "Input dataset" }}</option>
                                     <For each=move || session.job_output_roots.get() key=|root| root.id.clone() children=move |root| view! {
                                         <option value=root.id.clone()>{root.display_name}</option>
@@ -16018,7 +17159,7 @@ fn JobsPage() -> impl IntoView {
                                         view! { <div class="job-round-row collection-source-row">
                                             <label>"Dataset"<select on:change=move |ev| collection_sources.update(|sources| if let Some(source) = sources.get_mut(index) { source.dataset = event_target_value(&ev); })>
                                                 <option value="">"Select dataset…"</option>
-                                                <For each=move || session.datasets.get() key=|name| name.clone() children={ let chosen=source.dataset.clone(); move |name| { let selected=name==chosen; view!{<option value=name.clone() prop:selected=selected>{name.clone()}</option>} } }/>
+                                                <For each=move || image_dataset_choices(&session.dataset_entries.get()) key=|choice| choice.dataset_id.clone() children={ let chosen=source.dataset.clone(); move |choice| { let selected=choice.dataset_id==chosen; view!{<option value=choice.dataset_id prop:selected=selected>{choice.label}</option>} } }/>
                                             </select></label>
                                             <label>"Object table"<input placeholder="cells" prop:value=source.table.clone() on:input=move |ev| collection_sources.update(|sources| if let Some(source) = sources.get_mut(index) { source.table = event_target_value(&ev); })/></label>
                                             <label>"Identity domain"<input placeholder="labels/cells" prop:value=source.identity_domain.clone() on:input=move |ev| collection_sources.update(|sources| if let Some(source) = sources.get_mut(index) { source.identity_domain = event_target_value(&ev); })/></label>
@@ -16186,6 +17327,10 @@ fn JobsPage() -> impl IntoView {
                             <fieldset class="job-form-section">
                                 <legend>"Rounds to align"</legend>
                                 <p>"Add any number of moving rounds in acquisition order. Each round is registered to the preceding one."</p>
+                                <p class="hint">{move || {
+                                    let count = 1 + registration_moving.get().iter().filter(|dataset| !dataset.is_empty()).count();
+                                    format!("{count} ordered inputs → one registered dataset")
+                                }}</p>
                                 <div class="job-round-list">
                                     <For each=move || indexed_strings(registration_moving.get())
                                         key=|(index, selected): &(usize, String)| (*index, selected.clone()) children=move |(index, selected)| {
@@ -16199,9 +17344,9 @@ fn JobsPage() -> impl IntoView {
                                                     registration_channels, registration_channel, registration_channel_revision);
                                             }>
                                                 <option value="" prop:selected=selected.is_empty()>"Select dataset…"</option>
-                                                <For each=move || session.datasets.get() key=|name| name.clone() children={
+                                                <For each=move || image_dataset_choices(&session.dataset_entries.get()) key=|choice| choice.dataset_id.clone() children={
                                                     let selected = selected.clone();
-                                                    move |name| { let chosen = name == selected; view! { <option value=name.clone() prop:selected=chosen>{name.clone()}</option> } }
+                                                    move |choice| { let chosen = choice.dataset_id == selected; view! { <option value=choice.dataset_id prop:selected=chosen>{choice.label}</option> } }
                                                 }/>
                                             </select></label>
                                             <button class="plain-button" disabled=move || registration_moving.get().len() == 1 on:click=move |_| {
@@ -16448,6 +17593,30 @@ fn JobsPage() -> impl IntoView {
                                 }>"Run StarDist"</button>
                         </div>
                     </Show>
+                    <Show when=move || session.job_definitions.get().iter().any(|definition| definition.id == "analysis.bead-layer-distance")>
+                        <div class="job-submit-panel selected" class:hidden=move || new_job_kind.get() != "beads">
+                            <h2>"Bead to epithelium distance"</h2>
+                            <p class="job-form-intro">"Fit the mucus top and epithelium, detect fluorescent beads, and measure vertical and closest 3D distances. Use an image with C-Blue beads in channel 0, AF488 epithelium in channel 1, and AF594 mucus in channel 2. The first timepoint is analyzed."</p>
+                            <div class="job-form-grid">
+                                <label>"Distance limit (µm)"<input type="number" min="1" max="100000" step="1"
+                                    prop:value=move || bead_distance_cap.get().to_string()
+                                    on:change=move |ev| { if let Ok(value) = event_target_value(&ev).parse::<f64>() { bead_distance_cap.set(value); } }/></label>
+                                <label><input type="checkbox" prop:checked=move || bead_stained.get()
+                                    on:change=move |ev| bead_stained.set(event_target_checked(&ev))/>" Also measure stained epithelium (experimental)"</label>
+                            </div>
+                            <p class="hint">"The fitted surface is the default reference. AF488 structures in mucus can distort the experimental stained distance. Labels, tables and reports are stored in the input image."</p>
+                            <button class="accent-button" disabled=move || { session.readonly() || session.pending_job_submission.get().is_some() || selected_inputs.get().is_empty()
+                                || !bead_distance_cap.get().is_finite() || bead_distance_cap.get() <= 0.0 || bead_distance_cap.get() > 100000.0 }
+                                on:click=move |_| {
+                                    session.submit_job_batch(
+                                        "analysis.bead-layer-distance",
+                                        selected_inputs.get_untracked(),
+                                        serde_json::json!({"distanceCapUm":bead_distance_cap.get_untracked(), "stainedEpithelium":bead_stained.get_untracked()}),
+                                        launch_draft.get_untracked(),
+                                    );
+                                }>{move || format!("Analyze {} image{}", selected_inputs.get().len(), if selected_inputs.get().len() == 1 { "" } else { "s" })}</button>
+                        </div>
+                    </Show>
                     <Show when=move || session.job_definitions.get().iter().any(|definition| definition.id == "labels.measure")>
                         <div class="job-submit-panel selected" class:hidden=move || new_job_kind.get() != "measure"><h2>"Measure label objects"</h2>
                             <p class="job-form-intro">"Read an existing label image and create a spatial object table with per-object measurements from the chosen intensity channel."</p>
@@ -16463,20 +17632,21 @@ fn JobsPage() -> impl IntoView {
                                 <label><input type="checkbox" prop:checked=move || measure_replace.get()
                                     on:change=move |ev| measure_replace.set(event_target_checked(&ev))/>" Replace existing table"</label>
                             </div>
-                            <button class="accent-button" disabled=move || session.datasets.get().is_empty()
+                            <button class="accent-button" disabled=move || session.readonly() || session.pending_job_submission.get().is_some() || selected_inputs.get().is_empty()
                                 || measure_label.get().trim().is_empty() || measure_result.get().trim().is_empty()
-                                || (!output_root.get().is_empty() && output_name.get().trim().is_empty())
                                 on:click=move |_| {
-                                    let dataset = match selected_dataset.get_untracked() {
-                                        value if !value.is_empty() => value,
-                                        _ => session.datasets.get_untracked().into_iter().next().unwrap_or_default(),
-                                    };
-                                    if !dataset.is_empty() { session.measure_labels_job(dataset, MeasureLabelsJobPayload {
+                                    let payload = MeasureLabelsJobPayload {
                                         label_name: measure_label.get_untracked(), result_name: measure_result.get_untracked(),
                                         channel: measure_channel.get_untracked(), timepoint: measure_timepoint.get_untracked(),
                                         replace: measure_replace.get_untracked(),
-                                    }, selected_job_output(output_root, output_name, output_replace)); }
-                                }>"Measure labels"</button>
+                                    };
+                                    session.submit_job_batch(
+                                        "labels.measure",
+                                        selected_inputs.get_untracked(),
+                                        serde_json::to_value(payload).unwrap_or_default(),
+                                        launch_draft.get_untracked(),
+                                    );
+                                }>{move || format!("Measure labels in {} image{}", selected_inputs.get().len(), if selected_inputs.get().len() == 1 { "" } else { "s" })}</button>
                         </div>
                     </Show>
                         </div>
@@ -16525,14 +17695,25 @@ fn JobsPage() -> impl IntoView {
                         let cancelling = matches!(detail.summary.state,
                             JobLifecycleState::Cancelling | JobLifecycleState::Cleaning | JobLifecycleState::CleanupFailed);
                         let succeeded = detail.summary.state == JobLifecycleState::Succeeded;
-                        let cancel_button = (!terminal && !cancelling).then(|| view! {
-                            <button class="plain-button" disabled=move || session.readonly() on:click=move |_| session.job_action(id_cancel.clone(), "cancel")>"Cancel"</button>
+                        let kill_button = (!terminal && !cancelling).then(|| view! {
+                            <button class="plain-button danger"
+                                title="Stop the job and remove partial output created by it"
+                                disabled=move || session.readonly()
+                                on:click=move |_| session.job_action(id_cancel.clone(), "cancel")>"Kill job"</button>
                         });
                         let retry_button = (terminal && !succeeded).then(|| view! {
                             <button class="plain-button" title=if training_retry { "Continues from the latest completed epoch when a checkpoint is available" } else { "Submit this job again" } disabled=move || session.readonly() on:click=move |_| session.job_action(id_retry.clone(), "retry")>{retry_label}</button>
                         });
+                        let clear_button = terminal.then(|| view! {
+                            <button class="plain-button danger" disabled=move || session.readonly()
+                                on:click=move |_| session.clear_job(id_clear.clone())>"Clear"</button>
+                        });
                         let has_result = detail.result.is_some();
                         let can_open_result = has_result && detail.summary.state == JobLifecycleState::Succeeded && detail.summary.definition_id != "movie.render";
+                        let bead_downloads = (succeeded && detail.summary.definition_id == "analysis.bead-layer-distance").then(|| {
+                            ["beads.csv", "distance_summary.csv", "large_af488_objects.csv", "qc_xz.png", "qc_xz_objects.png", "job-provenance.json"]
+                                .into_iter().map(|name| (name, job_artifact_url(&session.origin.get_untracked(), &detail.summary.id, name))).collect::<Vec<_>>()
+                        });
                         let movie_artifact = (detail.summary.definition_id == "movie.render" && detail.summary.state == JobLifecycleState::Succeeded)
                             .then(|| detail.result.as_ref()?.get("artifact")?.as_str()?.strip_prefix("artifacts/").map(str::to_owned)).flatten();
                         let movie_download = movie_artifact.as_ref().map(|name| job_artifact_url(&session.origin.get_untracked(), &detail.summary.id, name));
@@ -16596,10 +17777,10 @@ fn JobsPage() -> impl IntoView {
                                 {review_buttons}
                                 {pause_button}
                                 {resume_button}
-                                {cancel_button}
+                                {kill_button}
                                 {retry_cleanup_button}
                                 {retry_button}
-                                <button class="plain-button danger" disabled=!terminal || session.readonly_untracked() on:click=move |_| session.clear_job(id_clear.clone())>"Clear"</button>
+                                {clear_button}
                             </div>
                             <dl class="job-facts">
                                 <dt>"State"</dt><dd>{job_state_name(detail.summary.state)}</dd>
@@ -16619,6 +17800,13 @@ fn JobsPage() -> impl IntoView {
                             </dl>
                             {viewer_links_view}
                             {cleanup_view}
+                            {bead_downloads.map(|downloads| view! {
+                                <section><h3>"Bead measurements and QC"</h3>
+                                    <div class="row">{downloads.into_iter().map(|(name, url)| view! {
+                                        <a class="plain-button" href=url download>{name}</a>
+                                    }).collect_view()}</div>
+                                </section>
+                            })}
                             {movie_download.map(|download| view! {
                                 <section class="job-movie-result">
                                     <h3>"Rendered movie"</h3>
@@ -16633,18 +17821,27 @@ fn JobsPage() -> impl IntoView {
                                 </section>
                             })}
                             {move || session.selected_job_progress.get().map(|progress| {
-                                let eta = progress.eta_ms.map(|ms| format!(" · ETA {}", format_duration_ms(ms))).unwrap_or_default();
                                 let selected = selected_job_phase.get();
+                                // Plans list every future phase from the start. Showing the last
+                                // phase therefore produced a static "0/N" grid while earlier
+                                // phases were actually running. Prefer the latest phase with
+                                // unfinished admitted work, then the latest phase with activity.
+                                let default_phase = progress.phases.iter().rev()
+                                    .find(|phase| phase.admitted > phase.completed)
+                                    .or_else(|| progress.phases.iter().rev().find(|phase|
+                                        phase.admitted > 0 || phase.completed > 0 || !phase.tiles.is_empty()))
+                                    .or_else(|| progress.phases.first())
+                                    .map(|phase| phase.phase);
                                 let phase = selected
                                     .and_then(|wanted| progress.phases.iter().find(|phase| phase.phase == wanted).cloned())
-                                    .or_else(|| progress.phases.last().cloned());
+                                    .or_else(|| default_phase.and_then(|wanted|
+                                        progress.phases.iter().find(|phase| phase.phase == wanted).cloned()));
                                 let phase_options = progress.phases.iter().map(|phase| phase.phase).collect::<Vec<_>>();
-                                let default_phase = phase_options.last().copied();
                                 let has_multiple_phases = phase_options.len() > 1;
                                 view! {
                                     <section class="job-progress-detail">
                                         <div class="job-section-heading">
-                                            <h3>{format!("Blockflow progress · {:.1}% · elapsed {}{eta}", progress.percent * 100.0, format_duration_ms(progress.elapsed_ms))}</h3>
+                                            <h3>{format!("Blockflow progress · {:.1}% · elapsed {}", progress.percent * 100.0, format_duration_ms(progress.elapsed_ms))}</h3>
                                             <Show when=move || has_multiple_phases>
                                                 <label>"Phase "
                                                     <select on:change=move |event| selected_job_phase.set(event_target_value(&event).parse().ok())>
@@ -16656,9 +17853,9 @@ fn JobsPage() -> impl IntoView {
                                             </Show>
                                         </div>
                                         {phase.map(|phase| {
-                                            let (columns, tiles) = aggregate_job_tiles(&phase);
+                                            let (columns, rows, tiles) = aggregate_job_tiles(&phase);
                                             view! {
-                                                <div class="job-chunk-grid" style=format!("--job-grid-columns:{columns}")>
+                                                <div class="job-chunk-grid" style=format!("--job-grid-columns:{columns};--job-grid-rows:{rows}")>
                                                     {tiles.into_iter().map(|(index,state)| view! {
                                                         <span class=format!("job-chunk {}", job_tile_state_name(state))
                                                             style=format!("grid-column:{};grid-row:{}",index[0]+1,index[1]+1)
@@ -16669,6 +17866,9 @@ fn JobsPage() -> impl IntoView {
                                                     if progress.detail_complete { "" } else { " · detail truncated" })}</div>
                                             }.into_any()
                                         })}
+                                        <Show when=move || !progress.detail_complete>
+                                            <div class="hint">"Some detailed block events were dropped; totals remain authoritative."</div>
+                                        </Show>
                                     </section>
                                 }.into_any()
                             })}
@@ -16697,14 +17897,14 @@ fn JobsPage() -> impl IntoView {
                                     <pre class="error">{move || session.selected_job_stderr.get()}</pre>
                                 </Show>
                             </details>
-                            <details open><summary>"Blockflow events"</summary>
+                            <details><summary>"Blockflow events"</summary>
                                 <ol class="job-event-list">{move || session.selected_job_events.get().into_iter().map(|event| {
                                     let kind = event.get("type").and_then(|value| value.as_str()).unwrap_or("event").to_owned();
                                     let detail = serde_json::to_string(&event).unwrap_or_default();
                                     view! { <li><strong>{kind}</strong><code>{detail}</code></li> }
                                 }).collect_view()}</ol>
                             </details>
-                            <details open><summary>"Timeline"</summary>
+                            <details><summary>"Timeline"</summary>
                                 <ol class="job-timeline">{lifecycle.into_iter().map(|event| {
                                     let at = event.get("atMs").and_then(|value| value.as_u64()).map(|value| value.to_string()).unwrap_or_default();
                                     let state = event.get("state").and_then(|value| value.as_str()).unwrap_or("event").to_owned();
@@ -16799,6 +17999,23 @@ fn job_state_name(state: JobLifecycleState) -> &'static str {
     }
 }
 
+fn job_progress_has_activity(progress: &JobRunProgress) -> bool {
+    progress.elapsed_ms > 0
+        || progress
+            .phases
+            .iter()
+            .any(|phase| phase.admitted > 0 || phase.completed > 0 || !phase.tiles.is_empty())
+}
+
+/// Native `<details>` elements retain their open property when Leptos reuses the detail subtree
+/// for another selected job. Reset diagnostics after selection; subsequent user clicks still
+/// control the elements normally.
+fn close_job_diagnostic_sections() {
+    while let Ok(Some(element)) = document().query_selector(".job-detail details[open]") {
+        let _ = element.remove_attribute("open");
+    }
+}
+
 fn job_tile_state_name(state: JobTileState) -> &'static str {
     match state {
         JobTileState::Pending => "pending",
@@ -16808,7 +18025,9 @@ fn job_tile_state_name(state: JobTileState) -> &'static str {
     }
 }
 
-fn aggregate_job_tiles(phase: &JobPhaseProgress) -> (usize, Vec<([usize; 2], JobTileState)>) {
+fn aggregate_job_tiles(
+    phase: &JobPhaseProgress,
+) -> (usize, usize, Vec<([usize; 2], JobTileState)>) {
     use std::collections::BTreeMap;
     let rank = |state| match state {
         JobTileState::Pending => 0,
@@ -16835,7 +18054,12 @@ fn aggregate_job_tiles(phase: &JobPhaseProgress) -> (usize, Vec<([usize; 2], Job
         .map(|index| index[0] + 1)
         .max()
         .unwrap_or(1);
-    (columns, aggregate.into_iter().collect())
+    let rows = aggregate
+        .keys()
+        .map(|index| index[1] + 1)
+        .max()
+        .unwrap_or(1);
+    (columns, rows, aggregate.into_iter().collect())
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -16943,6 +18167,27 @@ fn sorted_metadata_columns(columns: &HashSet<String>) -> Vec<String> {
     columns
 }
 
+fn metadata_columns_present_in_rows(
+    preferred: &HashSet<String>,
+    rows: &[DatasetBrowserRow],
+) -> Vec<String> {
+    sorted_metadata_columns(preferred)
+        .into_iter()
+        .filter(|key| {
+            rows.iter().any(|row| {
+                let DatasetBrowserRow::Dataset { entry, .. } = row else {
+                    return false;
+                };
+                entry
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.properties.get(key))
+                    .is_some_and(|property| !metadata_property_text(property).trim().is_empty())
+            })
+        })
+        .collect()
+}
+
 fn filtered_dataset_entries(
     entries: &[DatasetListEntry],
     search: &str,
@@ -16992,6 +18237,7 @@ fn metadata_property_equals(property: &ImageMetadataProperty, candidate: &str) -
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
 enum DatasetBrowserRow {
     Folder {
         name: String,
@@ -17041,49 +18287,196 @@ fn dataset_tab_identity(
 }
 
 fn dataset_browser_rows(
-    mut entries: Vec<DatasetListEntry>,
+    entries: Vec<DatasetListEntry>,
     expanded: &HashSet<String>,
+    filter_collapsed: &HashSet<String>,
     plates: &[PlateListEntry],
+    catalog_directories: &[Vec<String>],
     expand_all: bool,
 ) -> Vec<DatasetBrowserRow> {
-    entries.sort_by(|left, right| left.path.cmp(&right.path).then(left.name.cmp(&right.name)));
-    let mut rows = Vec::new();
-    let mut emitted = HashSet::new();
+    // Overlay stores contain only derived labels/tables and point back to an image. Present that
+    // relationship directly instead of sorting the overlay by its physical output path, which
+    // made a compact overlay look like an unrelated second image.
+    let mut overlays_by_image = HashMap::<String, Vec<DatasetListEntry>>::new();
+    let mut image_entries = Vec::new();
     for entry in entries {
-        let folders = entry.path[..entry.path.len().saturating_sub(1)].to_vec();
-        let mut visible = true;
-        for (depth, name) in folders.iter().enumerate() {
-            let key = folders[..=depth].join("/");
-            let open = expand_all || expanded.contains(&key);
-            if visible && emitted.insert(key.clone()) {
-                let folder_path = &folders[..=depth];
-                let plate = plates
-                    .iter()
-                    .find(|plate| plate.path.as_slice() == folder_path)
-                    .cloned();
+        if let Some(image) = entry.overlay_of.clone() {
+            overlays_by_image.entry(image).or_default().push(entry);
+        } else {
+            image_entries.push(entry);
+        }
+    }
+    for overlays in overlays_by_image.values_mut() {
+        overlays.sort_by(|left, right| left.path.cmp(&right.path));
+    }
+    // Preserve the distinction between "the parent was filtered out" and "the parent exists but
+    // is hidden below a collapsed folder". Only the former may produce a standalone search
+    // result. Previously every overlay left in this map was appended at root, so collapsing an
+    // image's folder made its overlay escape the folder.
+    let present_image_names = image_entries
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect::<HashSet<_>>();
+    let mut directories = HashSet::<Vec<String>>::new();
+    for entry in &image_entries {
+        let folders = &entry.path[..entry.path.len().saturating_sub(1)];
+        for depth in 0..folders.len() {
+            directories.insert(folders[..=depth].to_vec());
+        }
+    }
+    // During a search, show only paths leading to a result. In the ordinary tree, include empty
+    // physical directories too so a newly created destination is visible before anything moves.
+    if !expand_all {
+        directories.extend(
+            catalog_directories
+                .iter()
+                .filter(|path| !path.is_empty())
+                .cloned(),
+        );
+    }
+    enum Item {
+        Folder(Vec<String>),
+        Dataset(DatasetListEntry),
+    }
+    let mut items = directories
+        .into_iter()
+        .map(Item::Folder)
+        .chain(image_entries.into_iter().map(Item::Dataset))
+        .collect::<Vec<_>>();
+    items.sort_by(|left, right| {
+        let left_path = match left {
+            Item::Folder(path) => path,
+            Item::Dataset(entry) => &entry.path,
+        };
+        let right_path = match right {
+            Item::Folder(path) => path,
+            Item::Dataset(entry) => &entry.path,
+        };
+        left_path
+            .cmp(right_path)
+            .then_with(|| matches!(right, Item::Folder(_)).cmp(&matches!(left, Item::Folder(_))))
+    });
+    let mut rows = Vec::new();
+    for item in items {
+        match item {
+            Item::Folder(path) => {
+                let ancestors_open = if expand_all {
+                    (1..path.len())
+                        .all(|depth| !filter_collapsed.contains(&path[..depth].join("/")))
+                } else {
+                    (1..path.len()).all(|depth| expanded.contains(&path[..depth].join("/")))
+                };
+                if !ancestors_open {
+                    continue;
+                }
+                let key = path.join("/");
+                let open = if expand_all {
+                    !filter_collapsed.contains(&key)
+                } else {
+                    expanded.contains(&key)
+                };
+                let plate = plates.iter().find(|plate| plate.path == path).cloned();
                 let descendant_plate_count = plates
                     .iter()
-                    .filter(|plate| plate.path.starts_with(folder_path))
+                    .filter(|plate| plate.path.starts_with(&path))
                     .count();
                 rows.push(DatasetBrowserRow::Folder {
-                    name: name.clone(),
+                    name: path.last().cloned().unwrap_or_default(),
                     key,
-                    depth,
+                    depth: path.len().saturating_sub(1),
                     open,
                     plate,
                     descendant_plate_count,
                 });
             }
-            visible &= open;
-        }
-        if visible {
-            rows.push(DatasetBrowserRow::Dataset {
-                depth: folders.len(),
-                entry,
-            });
+            Item::Dataset(entry) => {
+                let folders = &entry.path[..entry.path.len().saturating_sub(1)];
+                let visible = if expand_all {
+                    (1..=folders.len())
+                        .all(|depth| !filter_collapsed.contains(&folders[..depth].join("/")))
+                } else {
+                    (1..=folders.len()).all(|depth| expanded.contains(&folders[..depth].join("/")))
+                };
+                if visible {
+                    let overlay_depth = folders.len() + 1;
+                    let overlays = overlays_by_image.remove(&entry.name).unwrap_or_default();
+                    rows.push(DatasetBrowserRow::Dataset {
+                        depth: folders.len(),
+                        entry,
+                    });
+                    rows.extend(
+                        overlays
+                            .into_iter()
+                            .map(|entry| DatasetBrowserRow::Dataset {
+                                entry,
+                                depth: overlay_depth,
+                            }),
+                    );
+                }
+            }
         }
     }
+    // Search/filter results can contain an overlay whose source image did not match the filter.
+    // Keep only those true orphans visible. If its parent is present in `image_entries`, then the
+    // parent was merely hidden by tree expansion and the overlay must remain hidden with it.
+    let mut orphaned = overlays_by_image
+        .into_iter()
+        .filter(|(parent, _)| {
+            standalone_overlay_search_result(expand_all, &present_image_names, parent)
+        })
+        .flat_map(|(_, overlays)| overlays)
+        .collect::<Vec<_>>();
+    orphaned.sort_by(|left, right| left.path.cmp(&right.path));
+    rows.extend(orphaned.into_iter().map(|entry| {
+        let depth = entry.path.len().saturating_sub(1);
+        DatasetBrowserRow::Dataset { entry, depth }
+    }));
     rows
+}
+
+#[cfg(test)]
+mod catalog_tree_tests {
+    use super::*;
+
+    fn catalog_entry(name: &str, path: &[&str], overlay_of: Option<&str>) -> DatasetListEntry {
+        DatasetListEntry {
+            name: name.into(),
+            source_id: "test".into(),
+            path: path.iter().map(|part| (*part).into()).collect(),
+            absolute_path: None,
+            overlay_of: overlay_of.map(str::to_owned),
+            overlays: Vec::new(),
+            metadata: None,
+        }
+    }
+
+    #[test]
+    fn collapsed_parent_hides_its_overlay_instead_of_leaking_it_to_root() {
+        let rows = dataset_browser_rows(
+            vec![
+                catalog_entry("image", &["tecan", "image"], None),
+                catalog_entry(
+                    "image-overlay",
+                    &["derived", "image-overlay"],
+                    Some("image"),
+                ),
+            ],
+            &HashSet::new(),
+            &HashSet::new(),
+            &[],
+            &[],
+            false,
+        );
+
+        assert!(rows.iter().any(|row| matches!(
+            row,
+            DatasetBrowserRow::Folder { key, open: false, .. } if key == "tecan"
+        )));
+        assert!(!rows.iter().any(|row| matches!(
+            row,
+            DatasetBrowserRow::Dataset { entry, .. } if entry.name == "image-overlay"
+        )));
+    }
 }
 
 #[component]
@@ -17765,6 +19158,22 @@ struct ClickPanGesture {
     annotation_layer: Option<u64>,
 }
 
+/// The lineage layout treats the normal Pan tool as a click-or-pan gesture: a stationary click
+/// inspects the cell beneath it, while crossing the existing drag threshold pans the XY view.
+/// Explicit drawing/editing tools keep ownership of their clicks, and Space remains an
+/// unconditional temporary pan modifier.
+fn implicitly_inspects_lineage(
+    preset: PanePreset,
+    plane: Plane,
+    tool: AnnotationTool,
+    temporary_pan: bool,
+) -> bool {
+    preset == PanePreset::TwoDLineage
+        && plane == Plane::Xy
+        && tool == AnnotationTool::Pan
+        && !temporary_pan
+}
+
 fn selected_handle(annotation: &Annotation, at: [f64; 2], pad: f64) -> AnnotationHandle {
     if annotation.is_ellipse || is_rectangle_annotation(annotation) {
         if let Some([x0, y0, x1, y1]) = annotation.bounds() {
@@ -17858,6 +19267,1360 @@ fn move_annotation_drag(drag: &AnnotationDrag, at: [f64; 2]) -> Annotation {
     next
 }
 
+#[derive(Clone)]
+enum RawTextureValues {
+    Source(Arc<SourceChunkValues>),
+    Label(Option<Arc<[u32]>>),
+}
+
+#[derive(Default)]
+struct RawChunkCacheInner {
+    values: HashMap<RawChunkKey, Arc<SourceChunkValues>>,
+    order: VecDeque<RawChunkKey>,
+    pinned: HashMap<RawChunkKey, u32>,
+    in_flight: HashSet<RawChunkKey>,
+    bytes: usize,
+    budget: usize,
+}
+
+#[derive(Clone, Default)]
+struct RawChunkCache(Rc<RefCell<RawChunkCacheInner>>);
+
+#[derive(Clone)]
+struct RawChunkRequest {
+    source: newvolim_residency::ChunkRequest,
+    plane: Plane,
+    source_cut: u32,
+    /// Squared screen-plane distance from the view focus, used only for progressive scheduling.
+    priority: f64,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct RawChunkKey {
+    source: newvolim_residency::ChunkKey,
+    plane: u8,
+    source_cut: u32,
+}
+
+impl RawChunkCache {
+    fn new(budget: usize) -> Self {
+        Self(Rc::new(RefCell::new(RawChunkCacheInner {
+            budget,
+            ..RawChunkCacheInner::default()
+        })))
+    }
+
+    fn key(request: &RawChunkRequest) -> RawChunkKey {
+        RawChunkKey {
+            source: newvolim_residency::ChunkCache::key(&request.source),
+            plane: request.plane.index() as u8,
+            source_cut: request.source_cut,
+        }
+    }
+
+    fn touch(inner: &mut RawChunkCacheInner, key: &RawChunkKey) {
+        inner.order.retain(|candidate| candidate != key);
+        inner.order.push_back(key.clone());
+    }
+
+    fn get(&self, request: &RawChunkRequest) -> Option<Arc<SourceChunkValues>> {
+        let key = Self::key(request);
+        let mut inner = self.0.borrow_mut();
+        let value = inner.values.get(&key).cloned();
+        if value.is_some() {
+            Self::touch(&mut inner, &key);
+        }
+        value
+    }
+
+    fn contains(&self, request: &RawChunkRequest) -> bool {
+        self.get(request).is_some()
+    }
+
+    fn claim_fetch(&self, request: &RawChunkRequest) -> bool {
+        let key = Self::key(request);
+        let mut inner = self.0.borrow_mut();
+        !inner.values.contains_key(&key) && inner.in_flight.insert(key)
+    }
+
+    fn abandon_fetch(&self, request: &RawChunkRequest) {
+        self.0.borrow_mut().in_flight.remove(&Self::key(request));
+    }
+
+    fn is_in_flight(&self, request: &RawChunkRequest) -> bool {
+        self.0.borrow().in_flight.contains(&Self::key(request))
+    }
+
+    fn insert(&self, request: &RawChunkRequest, values: SourceChunkValues) {
+        let key = Self::key(request);
+        let mut inner = self.0.borrow_mut();
+        inner.in_flight.remove(&key);
+        if let Some(previous) = inner.values.remove(&key) {
+            inner.bytes = inner.bytes.saturating_sub(previous.byte_len());
+        }
+        inner.order.retain(|candidate| candidate != &key);
+        inner.bytes += values.byte_len();
+        inner.values.insert(key.clone(), Arc::new(values));
+        inner.order.push_back(key.clone());
+        while inner.bytes > inner.budget && inner.order.len() > 1 {
+            let Some(oldest) = inner.order.pop_front() else {
+                break;
+            };
+            if inner.pinned.contains_key(&oldest) {
+                inner.order.push_back(oldest);
+                if inner
+                    .order
+                    .iter()
+                    .all(|candidate| inner.pinned.contains_key(candidate))
+                {
+                    break;
+                }
+                continue;
+            }
+            if let Some(evicted) = inner.values.remove(&oldest) {
+                inner.bytes = inner.bytes.saturating_sub(evicted.byte_len());
+            }
+        }
+    }
+
+    fn pin(&self, request: &RawChunkRequest) {
+        let mut inner = self.0.borrow_mut();
+        *inner.pinned.entry(Self::key(request)).or_default() += 1;
+    }
+
+    fn unpin(&self, request: &RawChunkRequest) {
+        let key = Self::key(request);
+        let mut inner = self.0.borrow_mut();
+        if let Some(count) = inner.pinned.get_mut(&key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                inner.pinned.remove(&key);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RawPlaneTile {
+    key: String,
+    values: RawTextureValues,
+    width: u32,
+    height: u32,
+    /// Level-zero voxel bounds in the plane's horizontal/vertical axes. Keeping geometry apart
+    /// from texture identity lets a cached adjacent pyramid level follow the camera immediately.
+    world_rect: [f64; 4],
+    rect: [f32; 4],
+    window: [f32; 2],
+    color: [f32; 3],
+    opacity: f32,
+    inverted: bool,
+    uv_rect: [f32; 4],
+    outline: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RawPlaneIdentity {
+    dataset: String,
+    source_revision: String,
+    timepoint: u32,
+    cut: u32,
+    display_key: String,
+}
+
+#[derive(Clone)]
+struct PresentedRawPlane {
+    identity: RawPlaneIdentity,
+    tiles: Vec<RawPlaneTile>,
+}
+
+#[derive(Clone)]
+struct RawPlaneState {
+    origin: String,
+    dataset: String,
+    source_revision: String,
+    label_revision: u64,
+    shape_xyz: [u32; 3],
+    pyramid_shapes_xyz: Vec<[u32; 3]>,
+    spacing_xyz: [f64; 3],
+    layers: Vec<LayerChannelSummary>,
+    windows: HashMap<(u64, usize), [f64; 2]>,
+    focus: [f64; 3],
+    zoom: f64,
+    timepoint: u32,
+    cache: RawChunkCache,
+    labels: Vec<RawLabelLayer>,
+    label_cache: Rc<RefCell<RawLabelTileCache>>,
+    source_plan_cache: Rc<RefCell<RawSourcePlanCache>>,
+}
+
+#[derive(Clone)]
+struct RawLabelLayer {
+    summary: LabelSummary,
+    opacity: f32,
+    outline: bool,
+    isolate: bool,
+    selected: HashSet<u64>,
+    hovered: HashSet<u64>,
+    color_domain: Option<ngff_label_map::DomainId>,
+    identity_generation: Option<String>,
+}
+
+fn raw_plane_display_key(state: &RawPlaneState) -> String {
+    let labels = state
+        .labels
+        .iter()
+        .map(|layer| {
+            let mut selected = layer.selected.iter().copied().collect::<Vec<_>>();
+            selected.sort_unstable();
+            let mut hovered = layer.hovered.iter().copied().collect::<Vec<_>>();
+            hovered.sort_unstable();
+            (
+                &layer.summary.name,
+                layer.opacity.to_bits(),
+                layer.outline,
+                layer.isolate,
+                selected,
+                hovered,
+                &layer.color_domain,
+                &layer.identity_generation,
+            )
+        })
+        .collect::<Vec<_>>();
+    serde_json::to_string(&(
+        TileDisplayRecipe::from_layers(&state.layers, &state.windows),
+        state.label_revision,
+        labels,
+    ))
+    .expect("raw plane presentation identity is serializable")
+}
+
+/// Physical comparison pixels come from the existing calibrated server plane route.
+/// Keep native chunk caching for unchanged single-image grids; never stretch a peer
+/// array into the reference dimensions. This fallback is image-only: source-owned
+/// categorical rasters need their own calibrated sampling before being composited.
+#[component]
+fn CalibratedPlaneTiles(
+    plane: Plane,
+    state: RwSignal<Option<(RawPlaneState, u32)>, LocalStorage>,
+) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let container = NodeRef::<leptos::html::Div>::new();
+    view! {
+        <div class="raw-plane-canvas" node_ref=container
+            style="overflow:hidden">
+            {move || {
+                let _ = session.layout_tick.get();
+                let Some((state, cut)) = state.get() else { return Vec::new(); };
+                let Some(container) = container.get() else { return Vec::new(); };
+                let rect = container.get_bounding_client_rect();
+                let shape = state.shape_xyz;
+                let (h, v, _) = plane.axes();
+                let spacing = state.spacing_xyz;
+                let fit = (rect.width() / (shape[h].max(1) as f64 * spacing[h]))
+                    .min(rect.height() / (shape[v].max(1) as f64 * spacing[v]));
+                let scale = [fit * spacing[h] * state.zoom, fit * spacing[v] * state.zoom];
+                if !scale.iter().all(|s| s.is_finite() && *s > 0.) { return Vec::new(); }
+                // Shapes alone do not define pyramid calibration (e.g. 866/217 != 4).
+                // Use the exact reference level-zero grid until per-level scale/origin
+                // is exposed here. Large comparison grids pay a performance cost;
+                // unchanged single-image views retain their native raw-chunk LOD.
+                let level = 0_usize;
+                let level_shape = shape;
+                let ratio = [1.0_f64, 1.0_f64];
+                let edge = adaptive_plane_tile_edge([scale[0] * ratio[0], scale[1] * ratio[1]]);
+                let bounds = [
+                    (state.focus[h] - rect.width() * 0.5 / scale[0]).max(0.),
+                    (state.focus[v] - rect.height() * 0.5 / scale[1]).max(0.),
+                    (state.focus[h] + rect.width() * 0.5 / scale[0]).min(shape[h] as f64),
+                    (state.focus[v] + rect.height() * 0.5 / scale[1]).min(shape[v] as f64),
+                ];
+                if bounds[2] <= bounds[0] || bounds[3] <= bounds[1] { return Vec::new(); }
+                let minimum = [(bounds[0] / ratio[0] / edge as f64).floor() as u32,
+                               (bounds[1] / ratio[1] / edge as f64).floor() as u32];
+                let maximum = [((bounds[2] / ratio[0]).ceil().max(1.) as u32 - 1) / edge,
+                               ((bounds[3] / ratio[1]).ceil().max(1.) as u32 - 1) / edge];
+                let recipe = TileDisplayRecipe::from_layers(&state.layers, &state.windows);
+                let mut tiles = Vec::new();
+                for tv in minimum[1]..=maximum[1] {
+                    for tu in minimum[0]..=maximum[0] {
+                        let start = [tu * edge, tv * edge];
+                        let extent = [edge.min(level_shape[h].saturating_sub(start[0])),
+                                      edge.min(level_shape[v].saturating_sub(start[1]))];
+                        if extent.contains(&0) { continue; }
+                        let left = rect.width() * 0.5 + (start[0] as f64 * ratio[0] - state.focus[h]) * scale[0];
+                        let top = rect.height() * 0.5 + (start[1] as f64 * ratio[1] - state.focus[v]) * scale[1];
+                        let width = extent[0] as f64 * ratio[0] * scale[0];
+                        let height = extent[1] as f64 * ratio[1] * scale[1];
+                        let url = plane_tile_url(&state.origin, &state.dataset, plane, level as u32,
+                            cut, tu, tv, edge, state.timepoint, &state.source_revision, &recipe);
+                        tiles.push((url, format!("position:absolute;left:{left}px;top:{top}px;width:{width}px;height:{height}px;max-width:none;image-rendering:pixelated")));
+                    }
+                }
+                tiles.into_iter().map(|(url, style)| view! {
+                    <img src=url style=style alt="" draggable="false"/>
+                }).collect::<Vec<_>>()
+            }}
+        </div>
+    }
+}
+
+#[component]
+fn RawPlaneCanvas(plane: Plane, cut: Signal<u32>) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let canvas = NodeRef::<leptos::html::Canvas>::new();
+    let calibrated = RwSignal::new_local(None::<(RawPlaneState, u32)>);
+    let generation = StoredValue::new(0_u64);
+    let pinned = StoredValue::new(Vec::<RawChunkRequest>::new());
+    let last_presented = StoredValue::new_local(None::<PresentedRawPlane>);
+    let unsupported = RwSignal::new(None::<String>);
+    on_cleanup(move || {
+        let cache = session.raw_chunk_cache.get_value();
+        for request in pinned.get_value() {
+            cache.unpin(&request);
+        }
+    });
+    Effect::new(move |_| {
+        // These reads are the complete semantic generation. Camera and LUT changes redraw;
+        // immutable cache identity deliberately excludes the display recipe.
+        let _ = session.dataset.get();
+        let _ = session.source_revision.get();
+        let _ = session.layers.get();
+        let current_label_layers = session.label_layers.get();
+        let current_hovered_labels = session.hovered_labels.get();
+        let _ = session.slice_windows.get();
+        let _ = session.focus.get();
+        let _ = session.zoom_2d.get();
+        let _ = session.timepoint.get();
+        let _ = session.layout_tick.get();
+        let _ = session.tile_generation.get();
+        let wanted_cut = cut.get();
+        let Some(canvas_element) = canvas.get() else {
+            return;
+        };
+        let Some(dataset) = session.dataset.get_untracked() else {
+            return;
+        };
+        let Some(shape_xyz) = session.voxel_shape.get_untracked() else {
+            return;
+        };
+        let state = RawPlaneState {
+            origin: session.origin.get_untracked(),
+            dataset,
+            source_revision: session.source_revision.get_untracked(),
+            label_revision: session.feature_generation.get_untracked(),
+            shape_xyz,
+            pyramid_shapes_xyz: session.pyramid_shapes_xyz.get_untracked(),
+            spacing_xyz: session.voxel_spacing.get_untracked(),
+            layers: session.layers.get_untracked(),
+            windows: session.slice_windows.get_untracked(),
+            focus: session.focus.get_untracked(),
+            zoom: *session.zoom_2d.get_untracked().get(plane),
+            timepoint: session.timepoint.get_untracked(),
+            cache: session.raw_chunk_cache.get_value(),
+            labels: current_label_layers
+                .into_iter()
+                .filter(|layer| {
+                    layer.visible && label_supports_plane(layer.summary.shape_xyz, plane)
+                })
+                .map(|layer| RawLabelLayer {
+                    identity_generation: Session::identity_generation(&layer)
+                        .and_then(|value| serde_json::to_string(value).ok()),
+                    selected: layer.selections().map(|value| value.id).collect(),
+                    hovered: current_hovered_labels
+                        .iter()
+                        .filter(|(name, _)| name == &layer.summary.name && layer.hover_outline)
+                        .map(|(_, value)| value.id)
+                        .filter(|id| *id != 0)
+                        .collect(),
+                    summary: layer.summary,
+                    opacity: layer.opacity as f32,
+                    outline: layer.outline,
+                    isolate: layer.isolate,
+                    color_domain: layer.color_domain,
+                })
+                .collect(),
+            label_cache: session.label_tile_cache.get_value(),
+            source_plan_cache: session.source_plan_cache.get_value(),
+        };
+        if !raw_plane_source_grid_eligible(&state.layers) {
+            generation.update_value(|value| *value = value.wrapping_add(1));
+            calibrated.set(Some((state, wanted_cut)));
+            unsupported.set(None);
+            return;
+        }
+        calibrated.set(None);
+        let identity = RawPlaneIdentity {
+            dataset: state.dataset.clone(),
+            source_revision: state.source_revision.clone(),
+            timepoint: state.timepoint,
+            cut: wanted_cut,
+            display_key: raw_plane_display_key(&state),
+        };
+        let (fallback_width, fallback_height) = physical_size(&canvas_element.clone().into());
+        let mut progressive_fallback = None;
+        if let Some(mut fallback) = last_presented
+            .get_value()
+            .filter(|presented| presented.identity == identity)
+        {
+            reproject_raw_plane_tiles(
+                &state,
+                plane,
+                [fallback_width, fallback_height],
+                &mut fallback.tiles,
+            );
+            let _ = present_raw_plane_tiles(
+                &canvas_element,
+                fallback_width,
+                fallback_height,
+                &fallback.tiles,
+                false,
+            );
+            progressive_fallback = Some(fallback.tiles);
+        }
+        let current = generation.get_value().wrapping_add(1);
+        generation.set_value(current);
+        spawn_local(async move {
+            let canvas_element: web_sys::HtmlCanvasElement = canvas_element.clone();
+            let draw_cache = state.cache.clone();
+            if let Ok((width, height, tiles, desired, complete)) = build_raw_plane_tiles(
+                state.clone(),
+                plane,
+                wanted_cut,
+                &canvas_element,
+                false,
+                None,
+            )
+            .await
+            {
+                if generation.try_get_value() == Some(current) && complete {
+                    match present_raw_plane_tiles(&canvas_element, width, height, &tiles, true) {
+                        Ok(_) => {
+                            last_presented.set_value(Some(PresentedRawPlane {
+                                identity: identity.clone(),
+                                tiles,
+                            }));
+                            for request in &desired {
+                                draw_cache.pin(request);
+                            }
+                            let previous = pinned.try_get_value().unwrap_or_default();
+                            let _ = pinned.try_set_value(desired);
+                            for request in &previous {
+                                draw_cache.unpin(request);
+                            }
+                            unsupported.set(None);
+                        }
+                        Err(error) => unsupported.set(Some(error)),
+                    }
+                    // A warm redraw is complete. Do not rebuild and marshal every tile into JS a
+                    // second time merely because the fetch path would discover nothing missing.
+                    return;
+                }
+            }
+            if generation.try_get_value() != Some(current) {
+                return;
+            }
+            gloo_timers::future::TimeoutFuture::new(PLANE_FETCH_SETTLE_MS).await;
+            if generation.try_get_value() != Some(current) {
+                return;
+            }
+            let mut batch_chunks = RAW_FIRST_BATCH_CHUNKS;
+            loop {
+                let outcome = build_raw_plane_tiles(
+                    state.clone(),
+                    plane,
+                    wanted_cut,
+                    &canvas_element,
+                    true,
+                    Some(batch_chunks),
+                )
+                .await;
+                if generation.try_get_value() != Some(current) {
+                    return;
+                }
+                let (width, height, tiles, desired, complete) = match outcome {
+                    Ok(value) => value,
+                    Err(message) => {
+                        unsupported.set(Some(message));
+                        return;
+                    }
+                };
+                let draw_tiles =
+                    progressive_raw_plane_tiles(progressive_fallback.as_deref(), &tiles, complete);
+                if let Err(message) =
+                    present_raw_plane_tiles(&canvas_element, width, height, &draw_tiles, true)
+                {
+                    unsupported.set(Some(message));
+                    return;
+                }
+                unsupported.set(None);
+                if complete {
+                    last_presented.set_value(Some(PresentedRawPlane {
+                        identity: identity.clone(),
+                        tiles,
+                    }));
+                    for request in &desired {
+                        draw_cache.pin(request);
+                    }
+                    let previous = pinned.try_get_value().unwrap_or_default();
+                    let _ = pinned.try_set_value(desired);
+                    for request in &previous {
+                        draw_cache.unpin(request);
+                    }
+                    return;
+                }
+                batch_chunks = RAW_BULK_BATCH_CHUNKS;
+                // Let the browser present this refinement before scheduling the next fetch.
+                gloo_timers::future::TimeoutFuture::new(0).await;
+            }
+        });
+    });
+    view! {
+        <canvas class="raw-plane-canvas" node_ref=canvas
+            style:visibility=move || if calibrated.get().is_some() { "hidden" } else { "visible" }></canvas>
+        <CalibratedPlaneTiles plane=plane state=calibrated/>
+        {move || unsupported.get().map(|message| view! {
+            <div class="pane-empty raw-plane-error">{message}</div>
+        })}
+    }
+}
+
+/// Until every preferred-level source chunk is ready, retain the previous complete intensity
+/// image underneath the native tiles that have arrived. Labels are emitted only from the current
+/// build so their alpha is never applied twice.
+fn progressive_raw_plane_tiles(
+    fallback: Option<&[RawPlaneTile]>,
+    preferred: &[RawPlaneTile],
+    complete: bool,
+) -> Vec<RawPlaneTile> {
+    if complete || fallback.is_none() {
+        return preferred.to_vec();
+    }
+    let mut output = fallback
+        .unwrap()
+        .iter()
+        .filter(|tile| !matches!(tile.values, RawTextureValues::Label(_)))
+        .cloned()
+        .collect::<Vec<_>>();
+    output.extend_from_slice(preferred);
+    output
+}
+
+fn present_raw_plane_tiles(
+    canvas: &web_sys::HtmlCanvasElement,
+    width: u32,
+    height: u32,
+    tiles: &[RawPlaneTile],
+    upload: bool,
+) -> Result<(), String> {
+    let js_tiles = js_sys::Array::new();
+    for tile in tiles {
+        let object = js_sys::Object::new();
+        let set = |name: &str, value: &JsValue| {
+            js_sys::Reflect::set(&object, &JsValue::from_str(name), value)
+                .expect("plain WebGL tile property is writable");
+        };
+        set("key", &JsValue::from_str(&tile.key));
+        let needs_upload = upload && !plane_webgl_has_texture(canvas, &tile.key);
+        match &tile.values {
+            RawTextureValues::Source(values) => match values.as_ref() {
+                SourceChunkValues::U8(values) => {
+                    set("kind", &JsValue::from_str("intensity-u8"));
+                    if needs_upload {
+                        set("data", &js_sys::Uint8Array::from(values.as_slice()).into());
+                    }
+                }
+                SourceChunkValues::U16(values) => {
+                    set("kind", &JsValue::from_str("intensity-u16"));
+                    if needs_upload {
+                        set("data", &js_sys::Uint16Array::from(values.as_slice()).into());
+                    }
+                }
+                SourceChunkValues::U32(values) => {
+                    set("kind", &JsValue::from_str("intensity-u32"));
+                    if needs_upload {
+                        set("data", &js_sys::Uint32Array::from(values.as_slice()).into());
+                    }
+                }
+                SourceChunkValues::F32(values) => {
+                    set("kind", &JsValue::from_str("intensity-float"));
+                    if needs_upload {
+                        set(
+                            "data",
+                            &js_sys::Float32Array::from(values.as_slice()).into(),
+                        );
+                    }
+                }
+            },
+            RawTextureValues::Label(values) => {
+                set("kind", &JsValue::from_str("label"));
+                if needs_upload {
+                    if let Some(values) = values {
+                        set("data", &js_sys::Uint32Array::from(values.as_ref()).into());
+                    }
+                }
+            }
+        }
+        set("width", &JsValue::from_f64(f64::from(tile.width)));
+        set("height", &JsValue::from_f64(f64::from(tile.height)));
+        for (name, value) in ["left", "top", "right", "bottom"]
+            .into_iter()
+            .zip(tile.rect)
+        {
+            set(name, &JsValue::from_f64(f64::from(value)));
+        }
+        set("black", &JsValue::from_f64(f64::from(tile.window[0])));
+        set("white", &JsValue::from_f64(f64::from(tile.window[1])));
+        for (name, value) in ["red", "green", "blue"].into_iter().zip(tile.color) {
+            set(name, &JsValue::from_f64(f64::from(value)));
+        }
+        set("opacity", &JsValue::from_f64(f64::from(tile.opacity)));
+        set("inverted", &JsValue::from_bool(tile.inverted));
+        set("outline", &JsValue::from_bool(tile.outline));
+        set(
+            "uvRect",
+            &js_sys::Float32Array::from(tile.uv_rect.as_slice()).into(),
+        );
+        js_tiles.push(&object);
+    }
+    plane_webgl_draw(canvas, width, height, js_tiles)
+        .map(|_| ())
+        .map_err(js_error)
+}
+
+fn reproject_raw_plane_tiles(
+    state: &RawPlaneState,
+    plane: Plane,
+    pane_size: [u32; 2],
+    tiles: &mut [RawPlaneTile],
+) {
+    let (h_axis, v_axis, _) = plane.axes();
+    let spacing = state.spacing_xyz;
+    let fit = (f64::from(pane_size[0])
+        / (f64::from(state.shape_xyz[h_axis].max(1)) * spacing[h_axis]))
+        .min(
+            f64::from(pane_size[1]) / (f64::from(state.shape_xyz[v_axis].max(1)) * spacing[v_axis]),
+        );
+    let scale = [
+        fit * spacing[h_axis] * state.zoom,
+        fit * spacing[v_axis] * state.zoom,
+    ];
+    for tile in tiles {
+        tile.rect = [
+            f64::from(pane_size[0]) * 0.5 + (tile.world_rect[0] - state.focus[h_axis]) * scale[0],
+            f64::from(pane_size[1]) * 0.5 + (tile.world_rect[1] - state.focus[v_axis]) * scale[1],
+            f64::from(pane_size[0]) * 0.5 + (tile.world_rect[2] - state.focus[h_axis]) * scale[0],
+            f64::from(pane_size[1]) * 0.5 + (tile.world_rect[3] - state.focus[v_axis]) * scale[1],
+        ]
+        .map(|value| value as f32);
+    }
+}
+
+async fn build_raw_plane_tiles(
+    state: RawPlaneState,
+    plane: Plane,
+    cut: u32,
+    canvas: &web_sys::HtmlCanvasElement,
+    fetch_missing: bool,
+    fetch_limit: Option<usize>,
+) -> Result<(u32, u32, Vec<RawPlaneTile>, Vec<RawChunkRequest>, bool), String> {
+    let dataset = state.dataset.clone();
+    let shape0 = state.shape_xyz;
+    let pyramid = state.pyramid_shapes_xyz.clone();
+    if pyramid.is_empty() {
+        return Err("image pyramid metadata is not loaded".into());
+    }
+    let (width, height) = physical_size(&canvas.clone().into());
+    if width == 0 || height == 0 {
+        return Err("image pane has no drawable extent".into());
+    }
+    let layers = state.layers.clone();
+    let visible = layers
+        .iter()
+        .filter(|layer| layer.visible)
+        .collect::<Vec<_>>();
+    if visible.is_empty() {
+        return Ok((width, height, Vec::new(), Vec::new(), true));
+    }
+    let zoom = state.zoom;
+    let level = plane_tile_level(
+        plane,
+        shape0,
+        &pyramid,
+        [width, height],
+        zoom,
+        state.spacing_xyz,
+    );
+    let levels = visible
+        .iter()
+        .map(|layer| {
+            level.min(
+                layer
+                    .storage
+                    .as_ref()
+                    .map_or(level, |value| value.levels.saturating_sub(1) as usize),
+            ) as u32
+        })
+        .collect::<Vec<_>>();
+    let source_selection = visible
+        .iter()
+        .map(|layer| {
+            (
+                layer.layer_id,
+                &layer.dataset_id,
+                &layer.source_revision,
+                layer
+                    .channels
+                    .iter()
+                    .map(|channel| channel.source_index)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let plan_key = serde_json::to_string(&(
+        &dataset,
+        &state.source_revision,
+        state.timepoint,
+        &levels,
+        source_selection,
+    ))
+    .map_err(|error| error.to_string())?;
+    // End the RefCell borrow before a cache miss awaits the network. The three plane effects
+    // start together; retaining the match scrutinee's temporary borrow across this `await` makes
+    // the other panes panic even though JavaScript executes them on one thread.
+    let cached_plan = {
+        let mut cache = state.source_plan_cache.borrow_mut();
+        cache.get(&plan_key)
+    };
+    let plan = match cached_plan {
+        Some(plan) => plan,
+        None => {
+            let recipe = TileDisplayRecipe::from_layers(&layers, &state.windows);
+            let fetched: newvolim_residency::SourcePlan = get_json(&with_image_recipe(
+                source_plan_url(
+                    &state.origin,
+                    &dataset,
+                    width,
+                    height,
+                    &levels,
+                    state.timepoint,
+                ),
+                &recipe,
+            ))
+            .await?;
+            state
+                .source_plan_cache
+                .borrow_mut()
+                .insert(plan_key, fetched)
+        }
+    };
+    let (h_axis, v_axis, cut_axis) = plane.axes();
+    let spacing = state.spacing_xyz;
+    let fit = (f64::from(width) / (f64::from(shape0[h_axis].max(1)) * spacing[h_axis]))
+        .min(f64::from(height) / (f64::from(shape0[v_axis].max(1)) * spacing[v_axis]));
+    let scale = [fit * spacing[h_axis] * zoom, fit * spacing[v_axis] * zoom];
+    let focus = state.focus;
+    let world_bounds = [
+        (focus[h_axis] - f64::from(width) * 0.5 / scale[0]).max(0.0),
+        (focus[v_axis] - f64::from(height) * 0.5 / scale[1]).max(0.0),
+        (focus[h_axis] + f64::from(width) * 0.5 / scale[0]).min(f64::from(shape0[h_axis])),
+        (focus[v_axis] + f64::from(height) * 0.5 / scale[1]).min(f64::from(shape0[v_axis])),
+    ];
+    let cache = state.cache.clone();
+    let mut desired = Vec::<RawChunkRequest>::new();
+    let mut needed = Vec::<RawChunkRequest>::new();
+    for layer in &plan.layers {
+        let dims = layer.dimensions_xyz;
+        let chunks = layer.chunk_shape_xyz;
+        let source_cut = ((f64::from(cut) + 0.5) * f64::from(dims[cut_axis])
+            / f64::from(shape0[cut_axis].max(1)))
+        .floor()
+        .clamp(0.0, f64::from(dims[cut_axis].saturating_sub(1))) as u32;
+        let source_bounds = [
+            (world_bounds[0] * f64::from(dims[h_axis]) / f64::from(shape0[h_axis].max(1)))
+                .floor()
+                .max(0.0) as u32,
+            (world_bounds[1] * f64::from(dims[v_axis]) / f64::from(shape0[v_axis].max(1)))
+                .floor()
+                .max(0.0) as u32,
+            (world_bounds[2] * f64::from(dims[h_axis]) / f64::from(shape0[h_axis].max(1)))
+                .ceil()
+                .min(f64::from(dims[h_axis])) as u32,
+            (world_bounds[3] * f64::from(dims[v_axis]) / f64::from(shape0[v_axis].max(1)))
+                .ceil()
+                .min(f64::from(dims[v_axis])) as u32,
+        ];
+        if source_bounds[2] <= source_bounds[0] || source_bounds[3] <= source_bounds[1] {
+            continue;
+        }
+        let mut minimum = [0_u32; 3];
+        let mut maximum = [0_u32; 3];
+        minimum[h_axis] = source_bounds[0] / chunks[h_axis];
+        minimum[v_axis] = source_bounds[1] / chunks[v_axis];
+        minimum[cut_axis] = source_cut / chunks[cut_axis];
+        maximum[h_axis] = source_bounds[2].saturating_sub(1) / chunks[h_axis];
+        maximum[v_axis] = source_bounds[3].saturating_sub(1) / chunks[v_axis];
+        maximum[cut_axis] = minimum[cut_axis];
+        let counts = std::array::from_fn::<_, 3, _>(|axis| dims[axis].div_ceil(chunks[axis]));
+        for z in minimum[2]..=maximum[2] {
+            for y in minimum[1]..=maximum[1] {
+                for x in minimum[0]..=maximum[0] {
+                    let xyz = [x, y, z];
+                    let chunk_index = x + counts[0] * (y + counts[1] * z);
+                    for channel in &layer.channels {
+                        if !raw_plane_channel_enabled(&layers, layer.layer_id, channel.source_index)
+                        {
+                            continue;
+                        }
+                        let request = RawChunkRequest {
+                            source: newvolim_residency::ChunkRequest {
+                                layer_id: layer.layer_id,
+                                source_key: layer.source_key.clone(),
+                                level: layer.level,
+                                source_index: channel.source_index,
+                                scalar_encoding: layer.scalar_encoding,
+                                ordinal: channel.ordinal,
+                                chunk_index,
+                                chunk_xyz: xyz,
+                            },
+                            plane,
+                            source_cut,
+                            priority: {
+                                let center_h = f64::from(xyz[h_axis] * chunks[h_axis])
+                                    + f64::from(chunks[h_axis].min(
+                                        dims[h_axis].saturating_sub(xyz[h_axis] * chunks[h_axis]),
+                                    )) * 0.5;
+                                let center_v = f64::from(xyz[v_axis] * chunks[v_axis])
+                                    + f64::from(chunks[v_axis].min(
+                                        dims[v_axis].saturating_sub(xyz[v_axis] * chunks[v_axis]),
+                                    )) * 0.5;
+                                let focus_h = focus[h_axis] * f64::from(dims[h_axis])
+                                    / f64::from(shape0[h_axis].max(1));
+                                let focus_v = focus[v_axis] * f64::from(dims[v_axis])
+                                    / f64::from(shape0[v_axis].max(1));
+                                ((center_h - focus_h) / f64::from(chunks[h_axis].max(1))).powi(2)
+                                    + ((center_v - focus_v) / f64::from(chunks[v_axis].max(1)))
+                                        .powi(2)
+                            },
+                        };
+                        desired.push(request.clone());
+                        if !cache.contains(&request) {
+                            needed.push(request);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    needed.sort_by(|left, right| left.priority.total_cmp(&right.priority));
+    let intensity_complete = needed.is_empty();
+    if fetch_missing {
+        let count = fetch_limit.unwrap_or(needed.len()).min(needed.len());
+        fetch_source_chunk_requests(
+            &state.origin,
+            &dataset,
+            &cache,
+            &needed[..count],
+            state.timepoint,
+        )
+        .await?;
+    }
+    let windows = &state.windows;
+    let mut output = Vec::new();
+    for layer in &plan.layers {
+        let Some(display_layer) = layers.iter().find(|value| value.layer_id == layer.layer_id)
+        else {
+            continue;
+        };
+        let dims = layer.dimensions_xyz;
+        let chunks = layer.chunk_shape_xyz;
+        let source_cut = ((f64::from(cut) + 0.5) * f64::from(dims[cut_axis])
+            / f64::from(shape0[cut_axis].max(1)))
+        .floor()
+        .clamp(0.0, f64::from(dims[cut_axis].saturating_sub(1))) as u32;
+        for channel in &layer.channels {
+            let Some(display) = display_layer
+                .channels
+                .iter()
+                .find(|value| value.source_index as u32 == channel.source_index && value.enabled)
+            else {
+                continue;
+            };
+            for request in desired.iter().filter(|request| {
+                request.source.layer_id == layer.layer_id
+                    && request.source.source_index == channel.source_index
+                    && request.source.level == layer.level
+            }) {
+                let xyz = request.source.chunk_xyz;
+                let origin = std::array::from_fn::<_, 3, _>(|axis| xyz[axis] * chunks[axis]);
+                let extent = std::array::from_fn::<_, 3, _>(|axis| {
+                    chunks[axis].min(dims[axis].saturating_sub(origin[axis]))
+                });
+                let base_h0 = f64::from(origin[h_axis]) * f64::from(shape0[h_axis])
+                    / f64::from(dims[h_axis].max(1));
+                let base_h1 = f64::from(origin[h_axis] + extent[h_axis])
+                    * f64::from(shape0[h_axis])
+                    / f64::from(dims[h_axis].max(1));
+                let base_v0 = f64::from(origin[v_axis]) * f64::from(shape0[v_axis])
+                    / f64::from(dims[v_axis].max(1));
+                let base_v1 = f64::from(origin[v_axis] + extent[v_axis])
+                    * f64::from(shape0[v_axis])
+                    / f64::from(dims[v_axis].max(1));
+                let rect = [
+                    f64::from(width) * 0.5 + (base_h0 - focus[h_axis]) * scale[0],
+                    f64::from(height) * 0.5 + (base_v0 - focus[v_axis]) * scale[1],
+                    f64::from(width) * 0.5 + (base_h1 - focus[h_axis]) * scale[0],
+                    f64::from(height) * 0.5 + (base_v1 - focus[v_axis]) * scale[1],
+                ];
+                if rect[2] <= 0.0
+                    || rect[3] <= 0.0
+                    || rect[0] >= f64::from(width)
+                    || rect[1] >= f64::from(height)
+                {
+                    continue;
+                }
+                let Some(source_values) = cache.get(&request) else {
+                    continue;
+                };
+                let chunk_index = request.source.chunk_index;
+                let local_cut = source_cut - origin[cut_axis];
+                let expected = extent[h_axis] as usize * extent[v_axis] as usize;
+                if source_values.len() != expected {
+                    return Err(format!(
+                        "decoded plane chunk {chunk_index} has {} values, expected {expected}",
+                        source_values.len()
+                    ));
+                }
+                let values = RawTextureValues::Source(source_values);
+                let window = windows
+                    .get(&(layer.layer_id, display.source_index))
+                    .copied()
+                    .unwrap_or([display.window_start, display.window_end]);
+                output.push(RawPlaneTile {
+                    key: format!(
+                        "{}:{}:{}:{}:{}:{}:{local_cut}",
+                        layer.source_key,
+                        layer.level,
+                        channel.source_index,
+                        layer.scalar_encoding,
+                        chunk_index,
+                        plane.route_token()
+                    ),
+                    values,
+                    width: extent[h_axis],
+                    height: extent[v_axis],
+                    world_rect: [base_h0, base_v0, base_h1, base_v1],
+                    rect: rect.map(|value| value as f32),
+                    window: [window[0] as f32, window[1] as f32],
+                    color: display.color_srgb.map(|value| f32::from(value) / 255.0),
+                    opacity: display.opacity,
+                    inverted: display.inverted,
+                    uv_rect: [0.0, 0.0, 1.0, 1.0],
+                    outline: false,
+                });
+            }
+        }
+    }
+    let (label_tiles, labels_complete) = build_raw_label_tiles(
+        &state,
+        plane,
+        cut,
+        [width, height],
+        scale,
+        focus,
+        world_bounds,
+        fetch_missing,
+        canvas,
+    )
+    .await?;
+    output.extend(label_tiles);
+    Ok((
+        width,
+        height,
+        output,
+        desired,
+        (intensity_complete || needed.iter().all(|request| cache.contains(request)))
+            && labels_complete,
+    ))
+}
+
+async fn build_raw_label_tiles(
+    state: &RawPlaneState,
+    plane: Plane,
+    cut: u32,
+    pane_size: [u32; 2],
+    scale: [f64; 2],
+    focus: [f64; 3],
+    world_bounds: [f64; 4],
+    fetch_missing: bool,
+    canvas: &web_sys::HtmlCanvasElement,
+) -> Result<(Vec<RawPlaneTile>, bool), String> {
+    const EDGE: u32 = 512;
+    let (h_axis, v_axis, _) = plane.axes();
+    let mut output = Vec::new();
+    let mut complete = true;
+    for layer in &state.labels {
+        if !label_supports_plane(layer.summary.shape_xyz, plane) || layer.summary.levels.is_empty()
+        {
+            continue;
+        }
+        let level = plane_tile_level(
+            plane,
+            layer.summary.shape_xyz,
+            &layer.summary.levels,
+            pane_size,
+            state.zoom,
+            state.spacing_xyz,
+        );
+        let level_shape = layer.summary.levels[level];
+        let source_bounds = [
+            (world_bounds[0] * f64::from(level_shape[h_axis])
+                / f64::from(state.shape_xyz[h_axis].max(1)))
+            .floor()
+            .max(0.0) as u32,
+            (world_bounds[1] * f64::from(level_shape[v_axis])
+                / f64::from(state.shape_xyz[v_axis].max(1)))
+            .floor()
+            .max(0.0) as u32,
+            (world_bounds[2] * f64::from(level_shape[h_axis])
+                / f64::from(state.shape_xyz[h_axis].max(1)))
+            .ceil()
+            .min(f64::from(level_shape[h_axis])) as u32,
+            (world_bounds[3] * f64::from(level_shape[v_axis])
+                / f64::from(state.shape_xyz[v_axis].max(1)))
+            .ceil()
+            .min(f64::from(level_shape[v_axis])) as u32,
+        ];
+        if source_bounds[2] <= source_bounds[0] || source_bounds[3] <= source_bounds[1] {
+            continue;
+        }
+        let minimum = [source_bounds[0] / EDGE, source_bounds[1] / EDGE];
+        let maximum = [
+            source_bounds[2].saturating_sub(1) / EDGE,
+            source_bounds[3].saturating_sub(1) / EDGE,
+        ];
+        let mut selected = layer.selected.iter().copied().collect::<Vec<_>>();
+        selected.sort_unstable();
+        let selection_key = selected
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut hovered = layer.hovered.iter().copied().collect::<Vec<_>>();
+        hovered.sort_unstable();
+        let hover_key = hovered
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        for tile_v in minimum[1]..=maximum[1] {
+            for tile_u in minimum[0]..=maximum[0] {
+                let url = raw_label_plane_tile_url(
+                    &state.origin,
+                    &state.dataset,
+                    &layer.summary.name,
+                    plane,
+                    level as u32,
+                    cut,
+                    tile_u,
+                    tile_v,
+                    state.timepoint,
+                    &state.source_revision,
+                    state.label_revision,
+                    layer.color_domain.as_ref(),
+                    layer.identity_generation.as_deref(),
+                );
+                let cached = state.label_cache.borrow_mut().get(&url);
+                let tile = match cached {
+                    Some(tile) => tile,
+                    None if !fetch_missing => {
+                        complete = false;
+                        continue;
+                    }
+                    None => {
+                        let owner = state.label_cache.borrow_mut().claim_fetch(&url);
+                        if owner {
+                            let bytes = match get_bytes(&url).await {
+                                Ok(bytes) => bytes,
+                                Err(error) => {
+                                    state.label_cache.borrow_mut().abandon_fetch(&url);
+                                    return Err(error);
+                                }
+                            };
+                            let tile = match newvolim_protocol::BinaryLabelTile::decode(&bytes) {
+                                Ok(tile) => tile,
+                                Err(error) => {
+                                    state.label_cache.borrow_mut().abandon_fetch(&url);
+                                    return Err(error);
+                                }
+                            };
+                            let tile = state.label_cache.borrow_mut().insert(url.clone(), tile);
+                            state.label_cache.borrow_mut().abandon_fetch(&url);
+                            tile
+                        } else {
+                            let mut ready = None;
+                            for _ in 0..1_000 {
+                                if let Some(tile) = state.label_cache.borrow_mut().get(&url) {
+                                    ready = Some(tile);
+                                    break;
+                                }
+                                gloo_timers::future::TimeoutFuture::new(10).await;
+                            }
+                            ready.ok_or_else(|| {
+                                format!("timed out waiting for shared label tile {url}")
+                            })?
+                        }
+                    }
+                };
+                let texture_key = format!(
+                    "{url}:selected={selection_key}:hovered={hover_key}:isolate={}",
+                    layer.isolate
+                );
+                let words = if plane_webgl_has_texture(canvas, &texture_key) {
+                    None
+                } else {
+                    let mut words = Vec::with_capacity(tile.ids.len() * 4);
+                    for id in &tile.ids {
+                        let visible_id = if layer.isolate && !layer.selected.contains(id) {
+                            0
+                        } else {
+                            *id
+                        };
+                        words.push(visible_id as u32);
+                        words.push((visible_id >> 32) as u32);
+                        words.push(
+                            u32::from(layer.selected.contains(id))
+                                | (u32::from(layer.hovered.contains(id)) << 1),
+                        );
+                        words.push(0);
+                    }
+                    Some(words.into())
+                };
+                let source_x = tile_u * EDGE;
+                let source_y = tile_v * EDGE;
+                let base_h0 = f64::from(source_x) * f64::from(state.shape_xyz[h_axis])
+                    / f64::from(level_shape[h_axis].max(1));
+                let base_h1 = f64::from(source_x + tile.interior_width)
+                    * f64::from(state.shape_xyz[h_axis])
+                    / f64::from(level_shape[h_axis].max(1));
+                let base_v0 = f64::from(source_y) * f64::from(state.shape_xyz[v_axis])
+                    / f64::from(level_shape[v_axis].max(1));
+                let base_v1 = f64::from(source_y + tile.interior_height)
+                    * f64::from(state.shape_xyz[v_axis])
+                    / f64::from(level_shape[v_axis].max(1));
+                let rect = [
+                    f64::from(pane_size[0]) * 0.5 + (base_h0 - focus[h_axis]) * scale[0],
+                    f64::from(pane_size[1]) * 0.5 + (base_v0 - focus[v_axis]) * scale[1],
+                    f64::from(pane_size[0]) * 0.5 + (base_h1 - focus[h_axis]) * scale[0],
+                    f64::from(pane_size[1]) * 0.5 + (base_v1 - focus[v_axis]) * scale[1],
+                ];
+                let tw = tile.texture_width as f32;
+                let th = tile.texture_height as f32;
+                output.push(RawPlaneTile {
+                    key: texture_key,
+                    values: RawTextureValues::Label(words),
+                    width: tile.texture_width,
+                    height: tile.texture_height,
+                    world_rect: [base_h0, base_v0, base_h1, base_v1],
+                    rect: rect.map(|value| value as f32),
+                    window: [0.0, 1.0],
+                    color: [1.0; 3],
+                    opacity: layer.opacity,
+                    inverted: false,
+                    uv_rect: [
+                        tile.interior_x as f32 / tw,
+                        tile.interior_y as f32 / th,
+                        (tile.interior_x + tile.interior_width) as f32 / tw,
+                        (tile.interior_y + tile.interior_height) as f32 / th,
+                    ],
+                    outline: layer.outline,
+                });
+            }
+        }
+    }
+    Ok((output, complete))
+}
+
+async fn fetch_source_chunk_requests(
+    origin: &str,
+    dataset: &str,
+    cache: &RawChunkCache,
+    missing: &[RawChunkRequest],
+    timepoint: u32,
+) -> Result<(), String> {
+    let mut owners = Vec::new();
+    let mut waiters = Vec::new();
+    for request in missing {
+        if cache.get(request).is_some() {
+            continue;
+        }
+        if cache.claim_fetch(request) {
+            owners.push(request.clone());
+        } else {
+            waiters.push(request.clone());
+        }
+    }
+    let mut groups = HashMap::<(u64, u32, u32, String, Plane, u32), Vec<_>>::new();
+    for request in &owners {
+        groups
+            .entry((
+                request.source.layer_id,
+                request.source.level,
+                request.source.source_index,
+                request.source.source_key.clone(),
+                request.plane,
+                request.source_cut,
+            ))
+            .or_default()
+            .push(request.clone());
+    }
+    let url = source_chunks_url(origin, dataset);
+    let fetches = groups.into_iter().map(
+        |((layer_id, level, source_index, source_key, plane, cut), requests)| {
+            let url = url.clone();
+            let cache = cache.clone();
+            async move {
+                for batch in requests.chunks(CHUNKS_PER_REQUEST) {
+                    let body = SourcePlaneChunksRequest {
+                        source_key: Some(source_key.clone()),
+                        layer_id,
+                        level,
+                        source_index,
+                        timepoint: Some(timepoint),
+                        plane,
+                        cut,
+                        chunks: batch
+                            .iter()
+                            .map(|request| request.source.chunk_xyz)
+                            .collect(),
+                    };
+                    let bytes = post_bytes(&url, &body).await?;
+                    let chunks = source_chunks_from_le_bytes(&bytes, batch.len())?;
+                    for (request, values) in batch.iter().zip(chunks) {
+                        cache.insert(request, values);
+                    }
+                }
+                Ok::<(), String>(())
+            }
+        },
+    );
+    let outcomes = futures::stream::iter(fetches)
+        .buffer_unordered(4)
+        .collect::<Vec<_>>()
+        .await;
+    if let Some(error) = outcomes.into_iter().find_map(Result::err) {
+        for request in &owners {
+            cache.abandon_fetch(request);
+        }
+        return Err(error);
+    }
+    for _ in 0..3_000 {
+        waiters.retain(|request| cache.get(request).is_none());
+        if waiters.is_empty() {
+            return Ok(());
+        }
+        if let Some(failed) = waiters.iter().find(|request| !cache.is_in_flight(request)) {
+            return Err(format!(
+                "shared source chunk fetch ended without inserting chunk {}",
+                failed.source.chunk_index
+            ));
+        }
+        gloo_timers::future::TimeoutFuture::new(10).await;
+    }
+    Err("timed out waiting for a shared source chunk fetch".into())
+}
+
+async fn fetch_chunk_requests(
+    origin: &str,
+    dataset: &str,
+    cache: &newvolim_residency::ChunkCache,
+    missing: &[newvolim_residency::ChunkRequest],
+    timepoint: u32,
+) -> Result<(), String> {
+    let mut owners = Vec::new();
+    let mut waiters = Vec::new();
+    for request in missing {
+        if cache.get(request).is_some() {
+            continue;
+        }
+        if cache.claim_fetch(request) {
+            owners.push(request.clone());
+        } else {
+            waiters.push(request.clone());
+        }
+    }
+    let mut groups = HashMap::<(u64, u32, u32, String), Vec<_>>::new();
+    for request in &owners {
+        groups
+            .entry((
+                request.layer_id,
+                request.level,
+                request.source_index,
+                request.source_key.clone(),
+            ))
+            .or_default()
+            .push(request.clone());
+    }
+    let url = scene_chunks_url(origin, dataset);
+    let fetches =
+        groups
+            .into_iter()
+            .map(|((layer_id, level, source_index, source_key), requests)| {
+                let url = url.clone();
+                let cache = cache.clone();
+                async move {
+                    for batch in requests.chunks(CHUNKS_PER_REQUEST) {
+                        let body = SceneChunksRequest {
+                            source_key: Some(source_key.clone()),
+                            layer_id,
+                            level,
+                            source_index,
+                            timepoint: Some(timepoint),
+                            chunks: batch.iter().map(|request| request.chunk_xyz).collect(),
+                        };
+                        let bytes = post_bytes(&url, &body).await?;
+                        let chunks = chunks_from_le_bytes(&bytes, batch.len())?;
+                        for (request, words) in batch.iter().zip(chunks) {
+                            cache.insert(request, words);
+                        }
+                    }
+                    Ok::<(), String>(())
+                }
+            });
+    // Distinct channels and image layers have no cache dependency. Fetch a few together so a
+    // three-colour image takes one network/decode round rather than three, without letting an
+    // unusually large composite fan out unbounded work on the server.
+    let outcomes = futures::stream::iter(fetches)
+        .buffer_unordered(4)
+        .collect::<Vec<_>>()
+        .await;
+    if let Some(error) = outcomes.into_iter().find_map(Result::err) {
+        for request in &owners {
+            cache.abandon_fetch(request);
+        }
+        return Err(error);
+    }
+    // Another visible pane owns these exact immutable fetches. Yield instead of duplicating the
+    // network request; insertion wakes us through the shared cache on the next short poll.
+    for _ in 0..3_000 {
+        waiters.retain(|request| cache.get(request).is_none());
+        if waiters.is_empty() {
+            return Ok(());
+        }
+        if let Some(failed) = waiters.iter().find(|request| !cache.is_in_flight(request)) {
+            return Err(format!(
+                "shared chunk fetch ended without inserting chunk {}",
+                failed.chunk_index
+            ));
+        }
+        gloo_timers::future::TimeoutFuture::new(10).await;
+    }
+    if waiters.is_empty() {
+        Ok(())
+    } else {
+        Err("timed out waiting for a shared chunk fetch".into())
+    }
+}
+
 #[component]
 fn OrthoPane(plane: Plane) -> impl IntoView {
     let session = expect_context::<Session>();
@@ -17867,13 +20630,6 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
     let object_canvas = NodeRef::<leptos::html::Canvas>::new();
     let sam_preview_canvas = NodeRef::<leptos::html::Canvas>::new();
     let hidden = move || !session.view_mode.get().shows_plane(plane);
-    let image = move || {
-        session
-            .slices
-            .get()
-            .map(|slices| slices.images.get(plane).clone())
-    };
-    let is_viewport = move || session.slices.get().is_some_and(|slices| slices.viewport);
     // The pane size and independent pixels-per-voxel scales at zoom 1. Using the NGFF spacing
     // here keeps anisotropic side views physically registered instead of treating Z as square.
     let geometry = move || -> Option<(f64, f64, [f64; 2])> {
@@ -17972,746 +20728,6 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
     };
     // A completed viewport remains a correctly registered fallback while focus and zoom move.
     // Reproject it immediately; source-aligned tiles below progressively replace it.
-    let cached_view_placement = move || -> Option<(f64, f64, f64, f64)> {
-        let slices = session.slices.get()?;
-        let capture = slices.capture;
-        let cut_axis = plane.axes().2;
-        if capture.crosshair_xyz[cut_axis] != session.crosshair.get()[cut_axis]
-            || capture.timepoint != session.timepoint.get()
-            || capture.tile_generation != session.tile_generation.get()
-        {
-            return None;
-        }
-        let (width, height, base_scale) = geometry()?;
-        let shape = session.voxel_shape.get()?;
-        let spacing = session.voxel_spacing.get();
-        let old_fit = (capture.pane_size[0] as f64
-            / (shape[h_axis].max(1) as f64 * spacing[h_axis].max(f64::EPSILON)))
-        .min(
-            capture.pane_size[1] as f64
-                / (shape[v_axis].max(1) as f64 * spacing[v_axis].max(f64::EPSILON)),
-        );
-        let old_scale = [
-            old_fit * spacing[h_axis] * capture.zooms[pane_index],
-            old_fit * spacing[v_axis] * capture.zooms[pane_index],
-        ];
-        if old_scale
-            .iter()
-            .any(|scale| !scale.is_finite() || *scale <= 0.0)
-        {
-            return None;
-        }
-        let zoom = *session.zoom_2d.get().get(plane);
-        let current_scale = base_scale.map(|value| value * zoom);
-        let current_focus = session.focus.get();
-        let world_width = capture.pane_size[0] as f64 / old_scale[0];
-        let world_height = capture.pane_size[1] as f64 / old_scale[1];
-        let drawn_width = world_width * current_scale[0];
-        let drawn_height = world_height * current_scale[1];
-        Some((
-            width * 0.5 + (capture.focus_xyz[h_axis] - current_focus[h_axis]) * current_scale[0]
-                - drawn_width * 0.5,
-            height * 0.5 + (capture.focus_xyz[v_axis] - current_focus[v_axis]) * current_scale[1]
-                - drawn_height * 0.5,
-            drawn_width,
-            drawn_height,
-        ))
-    };
-    let visible_tiles = move || -> Option<SliceTileSet> {
-        if !session.any_image_visible() {
-            return None;
-        }
-        let shape0 = session.voxel_shape.get()?;
-        let levels = session.pyramid_shapes_xyz.get();
-        if levels.is_empty() {
-            return None;
-        }
-        let dataset = session.dataset.get()?;
-        let pane = node_ref.get()?;
-        let [physical_width, physical_height] = {
-            let (width, height) = physical_size(&pane);
-            [width, height]
-        };
-        let (width, height, base_scale) = geometry()?;
-        let zoom = *session.zoom_2d.get().get(plane);
-        let level = plane_tile_level(
-            plane,
-            shape0,
-            &levels,
-            [physical_width, physical_height],
-            zoom,
-            session.voxel_spacing.get(),
-        );
-        let level_shape = levels[level];
-        let scale = base_scale.map(|value| value * zoom);
-        let focus = session.focus.get();
-        let world_bounds = [
-            (focus[h_axis] - width * 0.5 / scale[0]).max(0.0),
-            (focus[v_axis] - height * 0.5 / scale[1]).max(0.0),
-            (focus[h_axis] + width * 0.5 / scale[0]).min(shape0[h_axis] as f64),
-            (focus[v_axis] + height * 0.5 / scale[1]).min(shape0[v_axis] as f64),
-        ];
-        if world_bounds[2] <= world_bounds[0] || world_bounds[3] <= world_bounds[1] {
-            return None;
-        }
-        let tile_edge = adaptive_plane_tile_edge([
-            base_scale[0] * zoom * shape0[h_axis] as f64 / level_shape[h_axis].max(1) as f64
-                * physical_width as f64
-                / width.max(1.0),
-            base_scale[1] * zoom * shape0[v_axis] as f64 / level_shape[v_axis].max(1) as f64
-                * physical_height as f64
-                / height.max(1.0),
-        ]);
-        let source_bounds = [
-            (world_bounds[0] * level_shape[h_axis] as f64 / shape0[h_axis] as f64).floor() as u32,
-            (world_bounds[1] * level_shape[v_axis] as f64 / shape0[v_axis] as f64).floor() as u32,
-            (world_bounds[2] * level_shape[h_axis] as f64 / shape0[h_axis] as f64).ceil() as u32,
-            (world_bounds[3] * level_shape[v_axis] as f64 / shape0[v_axis] as f64).ceil() as u32,
-        ];
-        let tile_min = [source_bounds[0] / tile_edge, source_bounds[1] / tile_edge];
-        let tile_max = [
-            source_bounds[2].saturating_sub(1) / tile_edge,
-            source_bounds[3].saturating_sub(1) / tile_edge,
-        ];
-        let origin = session.origin.get();
-        let source_revision = session.source_revision.get();
-        if source_revision.is_empty() {
-            return None;
-        }
-        let layers = session.layers.get();
-        let slice_windows = session.slice_windows.get();
-        let recipe = TileDisplayRecipe::from_layers(&layers, &slice_windows);
-        let mut tiles = Vec::new();
-        for tile_y in tile_min[1]..=tile_max[1] {
-            for tile_x in tile_min[0]..=tile_max[0] {
-                let source_x = tile_x * tile_edge;
-                let source_y = tile_y * tile_edge;
-                let source_width = tile_edge.min(level_shape[h_axis].saturating_sub(source_x));
-                let source_height = tile_edge.min(level_shape[v_axis].saturating_sub(source_y));
-                tiles.push(SliceTilePlacement {
-                    src: plane_tile_url(
-                        &origin,
-                        &dataset,
-                        plane,
-                        level as u32,
-                        render_cut.get(),
-                        tile_x,
-                        tile_y,
-                        tile_edge,
-                        session.timepoint.get(),
-                        &source_revision,
-                        &recipe,
-                    ),
-                    source_x,
-                    source_y,
-                    source_width,
-                    source_height,
-                });
-            }
-        }
-        let centre = [
-            (focus[h_axis] * level_shape[h_axis] as f64 / shape0[h_axis].max(1) as f64) as i64,
-            (focus[v_axis] * level_shape[v_axis] as f64 / shape0[v_axis].max(1) as f64) as i64,
-        ];
-        tiles.sort_by_key(|tile| {
-            let dx = i64::from(tile.source_x) * 2 + i64::from(tile.source_width) - centre[0] * 2;
-            let dy = i64::from(tile.source_y) * 2 + i64::from(tile.source_height) - centre[1] * 2;
-            dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
-        });
-        Some(SliceTileSet {
-            content_key: TileContentKey {
-                dataset,
-                source: format!("image:{source_revision}"),
-                plane,
-                cut: render_cut.get(),
-                timepoint: session.timepoint.get(),
-                render_generation: session.tile_generation.get(),
-            },
-            level,
-            tiles,
-        })
-    };
-    // Tile images keep source-level coordinates. One reactive parent transform moves them during
-    // pan/zoom, so keyed tile nodes survive while their URL is valid. At a pyramid transition the
-    // level in the URL changes and <For> removes the old bitmap instead of stretching it into the
-    // new tile's position while the replacement image decodes.
-    let tile_layer_transform = move |level: usize| -> String {
-        let Some(shape0) = session.voxel_shape.get() else {
-            return String::new();
-        };
-        let levels = session.pyramid_shapes_xyz.get();
-        let Some((width, height, base_scale)) = geometry() else {
-            return String::new();
-        };
-        let zoom = *session.zoom_2d.get().get(plane);
-        let Some(level_shape) = levels.get(level).copied() else {
-            return String::new();
-        };
-        let focus = session.focus.get();
-        let scale = base_scale.map(|value| value * zoom);
-        let scale_x = scale[0] * shape0[h_axis] as f64 / level_shape[h_axis].max(1) as f64;
-        let scale_y = scale[1] * shape0[v_axis] as f64 / level_shape[v_axis].max(1) as f64;
-        let translate_x = width * 0.5 - focus[h_axis] * scale[0];
-        let translate_y = height * 0.5 - focus[v_axis] * scale[1];
-        format!("matrix({scale_x},0,0,{scale_y},{translate_x},{translate_y})")
-    };
-    let label_tile_sets = move || -> Vec<LabelTileSet> {
-        let Some(base_shape) = session.voxel_shape.get() else {
-            return Vec::new();
-        };
-        let Some((width, height, base_scale)) = geometry() else {
-            return Vec::new();
-        };
-        let Some(dataset) = session.dataset.get() else {
-            return Vec::new();
-        };
-        let zoom = *session.zoom_2d.get().get(plane);
-        let scale = base_scale.map(|value| value * zoom);
-        let focus = session.focus.get();
-        let bounds = [
-            (focus[h_axis] - width * 0.5 / scale[0]).max(0.0),
-            (focus[v_axis] - height * 0.5 / scale[1]).max(0.0),
-            (focus[h_axis] + width * 0.5 / scale[0]).min(base_shape[h_axis] as f64),
-            (focus[v_axis] + height * 0.5 / scale[1]).min(base_shape[v_axis] as f64),
-        ];
-        let origin = session.origin.get();
-        let generation = session.feature_generation.get();
-        let cut = render_cut.get();
-        let mut sets = session
-            .label_layers
-            .get()
-            .into_iter()
-            .filter(|layer| layer.visible)
-            .flat_map(|layer| {
-                if layer.isolate {
-                    layer.selection_variants()
-                } else {
-                    vec![layer]
-                }
-            })
-            .filter_map(|layer| {
-                let pane: web_sys::Element = node_ref.get()?.into();
-                let physical = physical_size(&pane);
-                if !label_supports_plane(layer.summary.shape_xyz, plane) {
-                    return None;
-                }
-                let level = plane_tile_level(
-                    plane,
-                    layer.summary.shape_xyz,
-                    &layer.summary.levels,
-                    [physical.0, physical.1],
-                    zoom,
-                    session.voxel_spacing.get(),
-                );
-                let level_shape = *layer.summary.levels.get(level)?;
-                let source = [
-                    (bounds[0] * level_shape[h_axis] as f64 / base_shape[h_axis].max(1) as f64)
-                        .floor() as u32,
-                    (bounds[1] * level_shape[v_axis] as f64 / base_shape[v_axis].max(1) as f64)
-                        .floor() as u32,
-                    (bounds[2] * level_shape[h_axis] as f64 / base_shape[h_axis].max(1) as f64)
-                        .ceil()
-                        .min(level_shape[h_axis] as f64) as u32,
-                    (bounds[3] * level_shape[v_axis] as f64 / base_shape[v_axis].max(1) as f64)
-                        .ceil()
-                        .min(level_shape[v_axis] as f64) as u32,
-                ];
-                if source[2] <= source[0] || source[3] <= source[1] {
-                    return None;
-                }
-                const TILE: u32 = 512;
-                let min = [source[0] / TILE, source[1] / TILE];
-                let max = [
-                    source[2].saturating_sub(1) / TILE,
-                    source[3].saturating_sub(1) / TILE,
-                ];
-                let selected = layer
-                    .isolate
-                    .then_some(layer.selected.as_ref().map(|v| v.id).unwrap_or(0));
-                let selected_entity = layer
-                    .isolate
-                    .then(|| {
-                        layer
-                            .selected
-                            .as_ref()
-                            .and_then(|v| v.display_entity.as_ref())
-                    })
-                    .flatten();
-                let measurement = label_tile_measurement_style(session, &layer);
-                let review = label_tile_review_style(session, &layer);
-                let color_key = layer
-                    .color_domain
-                    .as_ref()
-                    .map_or("display", ngff_label_map::DomainId::as_str);
-                let selection_key = selected.map_or_else(|| "all".to_owned(), |id| id.to_string());
-                let mut tiles = Vec::new();
-                for ty in min[1]..=max[1] {
-                    for tx in min[0]..=max[0] {
-                        let sx = tx * TILE;
-                        let sy = ty * TILE;
-                        tiles.push(SliceTilePlacement {
-                            src: label_plane_tile_url(
-                                &origin,
-                                &dataset,
-                                &layer.summary.name,
-                                plane,
-                                level as u32,
-                                tx,
-                                ty,
-                                generation,
-                                layer.outline,
-                                selected,
-                                selected_entity,
-                                1.0,
-                                cut,
-                                session.timepoint.get(),
-                                measurement
-                                    .as_ref()
-                                    .map(|(name, column, range)| (name.as_str(), *column, *range)),
-                                review.as_ref().map(|style| {
-                                    (
-                                        style.objects.as_str(),
-                                        style.toggled_only,
-                                        style.revision,
-                                        style.gate.as_ref(),
-                                        style.highlight_gate.as_ref(),
-                                    )
-                                }),
-                                Session::segment_map_revision(&layer),
-                                layer.color_domain.as_ref(),
-                                Session::identity_generation(&layer),
-                                session.shows_fragments(&layer.summary.name),
-                            ),
-                            source_x: sx,
-                            source_y: sy,
-                            source_width: TILE.min(level_shape[h_axis] - sx),
-                            source_height: TILE.min(level_shape[v_axis] - sy),
-                        })
-                    }
-                }
-                Some(LabelTileSet {
-                    name: layer.summary.name.clone(),
-                    key: format!(
-                        "{}:{}:{color_key}:{selection_key}:{cut}:{level}:{generation}",
-                        layer.summary.name,
-                        plane.route_token()
-                    ),
-                    content_key: TileContentKey {
-                        dataset: dataset.clone(),
-                        source: format!("label:{}:{selection_key}", layer.summary.name),
-                        plane,
-                        cut,
-                        timepoint: session.timepoint.get(),
-                        render_generation: generation,
-                    },
-                    level,
-                    level_shape,
-                    tiles,
-                })
-            })
-            .collect::<Vec<_>>();
-        if let Some(preview) = session.job_label_preview.get().filter(|preview| {
-            preview.input_dataset == dataset && label_supports_plane(preview.shape_xyz, plane)
-        }) {
-            if let Some(pane) = node_ref
-                .get()
-                .map(|element| Into::<web_sys::Element>::into(element))
-            {
-                let physical = physical_size(&pane);
-                let level = plane_tile_level(
-                    plane,
-                    preview.shape_xyz,
-                    &preview.levels,
-                    [physical.0, physical.1],
-                    zoom,
-                    session.voxel_spacing.get(),
-                );
-                if let Some(level_shape) = preview.levels.get(level).copied() {
-                    let source = [
-                        (bounds[0] * level_shape[h_axis] as f64 / base_shape[h_axis].max(1) as f64)
-                            .floor() as u32,
-                        (bounds[1] * level_shape[v_axis] as f64 / base_shape[v_axis].max(1) as f64)
-                            .floor() as u32,
-                        (bounds[2] * level_shape[h_axis] as f64 / base_shape[h_axis].max(1) as f64)
-                            .ceil()
-                            .min(level_shape[h_axis] as f64) as u32,
-                        (bounds[3] * level_shape[v_axis] as f64 / base_shape[v_axis].max(1) as f64)
-                            .ceil()
-                            .min(level_shape[v_axis] as f64) as u32,
-                    ];
-                    if source[2] > source[0] && source[3] > source[1] {
-                        const TILE: u32 = 512;
-                        let min = [source[0] / TILE, source[1] / TILE];
-                        let max = [
-                            source[2].saturating_sub(1) / TILE,
-                            source[3].saturating_sub(1) / TILE,
-                        ];
-                        let tile_count =
-                            (max[0] - min[0] + 1) as u64 * (max[1] - min[1] + 1) as u64;
-                        if tile_count > 64 {
-                            return sets;
-                        }
-                        let mut tiles = Vec::new();
-                        for ty in min[1]..=max[1] {
-                            for tx in min[0]..=max[0] {
-                                let sx = tx * TILE;
-                                let sy = ty * TILE;
-                                tiles.push(SliceTilePlacement {
-                                    src: job_label_preview_plane_tile_url(
-                                        &origin,
-                                        &preview.job_id,
-                                        plane,
-                                        level as u32,
-                                        cut,
-                                        tx,
-                                        ty,
-                                        session.tile_generation.get(),
-                                    ),
-                                    source_x: sx,
-                                    source_y: sy,
-                                    source_width: TILE.min(level_shape[h_axis] - sx),
-                                    source_height: TILE.min(level_shape[v_axis] - sy),
-                                });
-                            }
-                        }
-                        sets.push(LabelTileSet {
-                            name: format!("@job-preview:{}", preview.job_id),
-                            key: format!(
-                                "@job-preview:{}:{}:{cut}:{level}:{generation}",
-                                preview.job_id,
-                                plane.route_token()
-                            ),
-                            content_key: TileContentKey {
-                                dataset: dataset.clone(),
-                                source: format!("job-preview:{}", preview.job_id),
-                                plane,
-                                cut,
-                                timepoint: session.timepoint.get(),
-                                render_generation: session.tile_generation.get(),
-                            },
-                            level,
-                            level_shape,
-                            tiles,
-                        });
-                    }
-                }
-            }
-        }
-        sets
-    };
-    // Selection and hover feedback are separate transparent overlays, so changing an ID never
-    // replaces or blanks the committed label tiles. Selection covers the viewport and persists;
-    // hover remains limited to nearby tiles to avoid re-rendering the viewport on every move.
-    let hover_label_tile_sets = move || -> Vec<LabelTileSet> {
-        let hovered_position = session
-            .hovered_label_position
-            .get()
-            .filter(|(hover_plane, _)| *hover_plane == plane)
-            .map(|(_, xyz)| xyz);
-        let Some(base_shape) = session.voxel_shape.get() else {
-            return Vec::new();
-        };
-        let Some((width, height, base_scale)) = geometry() else {
-            return Vec::new();
-        };
-        let Some(dataset) = session.dataset.get() else {
-            return Vec::new();
-        };
-        let pane: web_sys::Element = match node_ref.get() {
-            Some(pane) => pane.into(),
-            None => return Vec::new(),
-        };
-        let physical = physical_size(&pane);
-        let zoom = *session.zoom_2d.get().get(plane);
-        let scale = base_scale.map(|value| value * zoom);
-        let focus = session.focus.get();
-        let bounds = [
-            (focus[h_axis] - width * 0.5 / scale[0]).max(0.0),
-            (focus[v_axis] - height * 0.5 / scale[1]).max(0.0),
-            (focus[h_axis] + width * 0.5 / scale[0]).min(base_shape[h_axis] as f64),
-            (focus[v_axis] + height * 0.5 / scale[1]).min(base_shape[v_axis] as f64),
-        ];
-        let hovered = session.hovered_labels.get();
-        let origin = session.origin.get();
-        let generation = session.feature_generation.get();
-        let cut = render_cut.get();
-        session
-            .label_layers
-            .get()
-            .into_iter()
-            .filter(|layer| layer.visible && label_supports_plane(layer.summary.shape_xyz, plane))
-            .flat_map(|layer| {
-                let variants = layer.selection_variants();
-                if variants.is_empty() {
-                    vec![layer]
-                } else {
-                    variants
-                }
-            })
-            .filter_map(|layer| {
-                let selected_id = layer
-                    .selected
-                    .as_ref()
-                    .map(|selected| selected.id)
-                    .filter(|id| *id != 0);
-                let hovered_id = layer
-                    .hover_outline
-                    .then(|| {
-                        hovered
-                            .iter()
-                            .find(|(name, _)| name == &layer.summary.name)
-                            .map(|(_, value)| value.id)
-                    })
-                    .flatten()
-                    .filter(|id| *id != 0);
-                let selected_highlight = selected_id.is_some();
-                let id = selected_id.or(hovered_id)?;
-                if id == 0
-                    || (layer.isolate
-                        && layer
-                            .selected
-                            .as_ref()
-                            .is_none_or(|selected| selected.id != id))
-                {
-                    return None;
-                }
-                let level = plane_tile_level(
-                    plane,
-                    layer.summary.shape_xyz,
-                    &layer.summary.levels,
-                    [physical.0, physical.1],
-                    zoom,
-                    session.voxel_spacing.get(),
-                );
-                let level_shape = *layer.summary.levels.get(level)?;
-                const TILE: u32 = 512;
-                let source = [
-                    (bounds[0] * level_shape[h_axis] as f64 / base_shape[h_axis].max(1) as f64)
-                        .floor() as u32,
-                    (bounds[1] * level_shape[v_axis] as f64 / base_shape[v_axis].max(1) as f64)
-                        .floor() as u32,
-                    (bounds[2] * level_shape[h_axis] as f64 / base_shape[h_axis].max(1) as f64)
-                        .ceil()
-                        .min(level_shape[h_axis] as f64) as u32,
-                    (bounds[3] * level_shape[v_axis] as f64 / base_shape[v_axis].max(1) as f64)
-                        .ceil()
-                        .min(level_shape[v_axis] as f64) as u32,
-                ];
-                if source[2] <= source[0] || source[3] <= source[1] {
-                    return None;
-                }
-                let visible_min = [source[0] / TILE, source[1] / TILE];
-                let visible_max = [
-                    source[2].saturating_sub(1) / TILE,
-                    source[3].saturating_sub(1) / TILE,
-                ];
-                let (min, max, position_key) = if selected_highlight {
-                    (visible_min, visible_max, "viewport".to_owned())
-                } else {
-                    let xyz = hovered_position?;
-                    let level_u = ((u64::from(xyz[h_axis]) * u64::from(level_shape[h_axis]))
-                        / u64::from(base_shape[h_axis].max(1)))
-                    .min(u64::from(level_shape[h_axis].saturating_sub(1)))
-                        as u32;
-                    let level_v = ((u64::from(xyz[v_axis]) * u64::from(level_shape[v_axis]))
-                        / u64::from(base_shape[v_axis].max(1)))
-                    .min(u64::from(level_shape[v_axis].saturating_sub(1)))
-                        as u32;
-                    let centre = [level_u / TILE, level_v / TILE];
-                    (
-                        [
-                            centre[0].saturating_sub(1).max(visible_min[0]),
-                            centre[1].saturating_sub(1).max(visible_min[1]),
-                        ],
-                        [
-                            centre[0].saturating_add(1).min(visible_max[0]),
-                            centre[1].saturating_add(1).min(visible_max[1]),
-                        ],
-                        format!("{}:{}", centre[0], centre[1]),
-                    )
-                };
-                let measurement = label_tile_measurement_style(session, &layer);
-                let review = label_tile_review_style(session, &layer);
-                let color_key = layer
-                    .color_domain
-                    .as_ref()
-                    .map_or("display", ngff_label_map::DomainId::as_str);
-                let mut tiles = Vec::new();
-                for ty in min[1]..=max[1] {
-                    for tx in min[0]..=max[0] {
-                        let sx = tx * TILE;
-                        let sy = ty * TILE;
-                        tiles.push(SliceTilePlacement {
-                            src: label_plane_tile_url(
-                                &origin,
-                                &dataset,
-                                &layer.summary.name,
-                                plane,
-                                level as u32,
-                                tx,
-                                ty,
-                                generation,
-                                true,
-                                Some(id),
-                                layer
-                                    .selected
-                                    .as_ref()
-                                    .filter(|selected| selected.id == id)
-                                    .and_then(|selected| selected.display_entity.as_ref()),
-                                1.0,
-                                cut,
-                                session.timepoint.get(),
-                                measurement
-                                    .as_ref()
-                                    .map(|(name, column, range)| (name.as_str(), *column, *range)),
-                                review.as_ref().map(|style| {
-                                    (
-                                        style.objects.as_str(),
-                                        style.toggled_only,
-                                        style.revision,
-                                        style.gate.as_ref(),
-                                        style.highlight_gate.as_ref(),
-                                    )
-                                }),
-                                Session::segment_map_revision(&layer),
-                                layer.color_domain.as_ref(),
-                                Session::identity_generation(&layer),
-                                false,
-                            ),
-                            source_x: sx,
-                            source_y: sy,
-                            source_width: TILE.min(level_shape[h_axis] - sx),
-                            source_height: TILE.min(level_shape[v_axis] - sy),
-                        });
-                    }
-                }
-                Some(LabelTileSet {
-                    name: layer.summary.name.clone(),
-                    key: format!(
-                        "{}:{}:{id}:{color_key}:{}:{cut}:{level}:{generation}:{position_key}",
-                        if selected_highlight {
-                            "selected"
-                        } else {
-                            "hover"
-                        },
-                        layer.summary.name,
-                        plane.route_token()
-                    ),
-                    content_key: TileContentKey {
-                        dataset: dataset.clone(),
-                        source: format!(
-                            "label-{}:{}:{id}",
-                            if selected_highlight {
-                                "selected"
-                            } else {
-                                "hover"
-                            },
-                            layer.summary.name
-                        ),
-                        plane,
-                        cut,
-                        timepoint: session.timepoint.get(),
-                        render_generation: generation,
-                    },
-                    level,
-                    level_shape,
-                    tiles,
-                })
-            })
-            .collect()
-    };
-    let label_transform = move |level_shape: [u32; 3]| -> String {
-        let Some(shape0) = session.voxel_shape.get() else {
-            return String::new();
-        };
-        let Some((width, height, base_scale)) = geometry() else {
-            return String::new();
-        };
-        let zoom = *session.zoom_2d.get().get(plane);
-        let scale = base_scale.map(|value| value * zoom);
-        let focus = session.focus.get();
-        format!(
-            "matrix({},0,0,{},{},{})",
-            scale[0] * shape0[h_axis] as f64 / level_shape[h_axis].max(1) as f64,
-            scale[1] * shape0[v_axis] as f64 / level_shape[v_axis].max(1) as f64,
-            width * 0.5 - focus[h_axis] * scale[0],
-            height * 0.5 - focus[v_axis] * scale[1]
-        )
-    };
-    let active_label_tiles = RwSignal::new(Vec::<LabelTileSet>::new());
-    let committed_label_tiles = RwSignal::new(Vec::<LabelTileSet>::new());
-    // Full tile URLs are immutable content addresses: dataset, plane, cut, timepoint, render
-    // generation and style are all encoded in them. DOM nodes can survive a keyed transition,
-    // so readiness must outlive an individual `onload` closure as well.
-    let loaded_label_tiles = StoredValue::new(HashSet::<String>::new());
-    let pending_label_tiles = RwSignal::new(HashSet::<String>::new());
-    let label_tile_epoch = RwSignal::new(0_u64);
-    let label_progressive = RwSignal::new(false);
-    Effect::new(move |_| {
-        let desired = label_tile_sets();
-        if active_label_tiles.get_untracked() == desired {
-            return;
-        }
-        let committed = committed_label_tiles.get_untracked();
-        label_progressive.set(
-            !desired.is_empty()
-                && desired.iter().all(|next| {
-                    committed
-                        .iter()
-                        .any(|old| old.content_key == next.content_key)
-                }),
-        );
-        label_tile_epoch.update(|epoch| *epoch = epoch.wrapping_add(1));
-        let pending = desired
-            .iter()
-            .flat_map(|set| set.tiles.iter().map(|tile| tile.src.clone()))
-            .filter(|url| !loaded_label_tiles.with_value(|loaded| loaded.contains(url)))
-            .collect::<HashSet<_>>();
-        pending_label_tiles.set(pending.clone());
-        active_label_tiles.set(desired.clone());
-        if pending.is_empty() {
-            committed_label_tiles.set(desired);
-        }
-    });
-    let active_tiles = RwSignal::new(None::<SliceTileSet>);
-    let committed_tiles = RwSignal::new(None::<SliceTileSet>);
-    let pending_tiles = RwSignal::new(HashSet::<String>::new());
-    let tile_epoch = RwSignal::new(0_u64);
-    let tile_progressive = RwSignal::new(false);
-    Effect::new(move |_| {
-        let desired = visible_tiles();
-        if active_tiles.get_untracked() == desired {
-            return;
-        }
-        tile_progressive.set(
-            committed_tiles
-                .get_untracked()
-                .zip(desired.clone())
-                .is_some_and(|(old, next)| old.content_key == next.content_key),
-        );
-        tile_epoch.update(|epoch| *epoch = epoch.wrapping_add(1));
-        let pending = desired
-            .as_ref()
-            .map(|set| {
-                set.tiles
-                    .iter()
-                    .map(|tile| tile.src.clone())
-                    .filter(|url| {
-                        !session.image_tile_loaded(
-                            &session.dataset.get_untracked().unwrap_or_default(),
-                            &session.source_revision.get_untracked(),
-                            url,
-                        )
-                    })
-                    .collect::<HashSet<_>>()
-            })
-            .unwrap_or_default();
-        pending_tiles.set(pending.clone());
-        active_tiles.set(desired.clone());
-        if pending.is_empty() {
-            committed_tiles.set(desired);
-        }
-    });
     Effect::new(move |_| {
         let _ = session.feature_generation.get();
         if hidden()
@@ -18903,6 +20919,33 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                 "The selected segmentation model does not support {} prompts",
                 plane.label()
             ));
+            return;
+        }
+        if implicitly_inspects_lineage(
+            session.pane_preset.get_untracked(),
+            plane,
+            tool,
+            session.temporary_pan.get_untracked(),
+        ) {
+            let Some((at, _)) = world_at(&ev) else {
+                return;
+            };
+            if let Some(target) = ev
+                .current_target()
+                .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+            {
+                let _ = target.set_pointer_capture(ev.pointer_id());
+            }
+            pan_drag.set_value(false);
+            click_pan.set_value(Some(ClickPanGesture {
+                tool: AnnotationTool::Select,
+                at,
+                client: [ev.client_x(), ev.client_y()],
+                additive: ev.shift_key(),
+                annotation: None,
+                annotation_layer: None,
+            }));
+            last.set_value(Some((ev.client_x(), ev.client_y())));
             return;
         }
         let panning = tool == AnnotationTool::Pan || session.temporary_pan.get_untracked();
@@ -19775,88 +21818,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
             on:wheel=on_wheel
             on:contextmenu=on_context
         >
-            {move || match (image(), is_viewport(), cached_view_placement(), placement(), active_tiles.get().is_some() && pending_tiles.get().is_empty()) {
-                // Once the requested source tiles are complete they are the only authoritative
-                // pixels. Keeping the server viewport underneath exposes its old fitted extent
-                // around narrow XZ/YZ images until the next navigation invalidates it.
-                (Some(_), true, _, _, true) => view! { <span></span> }.into_any(),
-                (Some(src), true, Some((left, top, width, height)), _, false) => view! {
-                    <img class="slice-image cached-slice" src=src alt=plane.label() draggable="false"
-                        style:left=format!("{left}px") style:top=format!("{top}px")
-                        style:width=format!("{width}px") style:height=format!("{height}px")/>
-                }.into_any(),
-                // A viewport frame from another cut/timepoint/recipe is not a useful fallback.
-                // Source tiles will progressively fill this pane with the requested content.
-                (Some(_), true, None, _, false) => view! { <span></span> }.into_any(),
-                (Some(src), false, _, Some((left, top, width, height)), _) => view! {
-                    <img class="slice-image" src=src alt=plane.label() draggable="false"
-                        style:left=format!("{left}px") style:top=format!("{top}px")
-                        style:width=format!("{width}px") style:height=format!("{height}px")/>
-                }.into_any(),
-                (Some(src), _, _, _, _) => view! { <img class="pane-image" src=src alt=plane.label() draggable="false"/> }.into_any(),
-                (None, _, _, _, _) if active_tiles.get().is_some() || committed_tiles.get().is_some() =>
-                    view! { <span></span> }.into_any(),
-                (None, _, _, _, _) => view! { <div class="pane-empty">"waiting for slices…"</div> }.into_any(),
-            }}
-            <ProgressiveImageLayer
-                resource_key=Callback::new(move |_| DatasetResourceKey {
-                    dataset_id: session.dataset.get_untracked().unwrap_or_default(),
-                    source_revision: session.source_revision.get_untracked(),
-                })
-                active=active_tiles committed=committed_tiles pending=pending_tiles epoch=tile_epoch
-                progressive=tile_progressive tile_transform=Callback::new(move |level| tile_layer_transform(level))/>
-            {move||committed_label_tiles.get().into_iter().map(|set|{
-                let opacity_name=set.name.clone();
-                view!{
-                <div class="slice-tile-layer label-tiles" data-layer=set.key style:transform=label_transform(set.level_shape)
-                    style:opacity=move || if pending_label_tiles.get().is_empty(){"0".into()}else if opacity_name.starts_with("@job-preview:") {"0.72".into()} else {session.label_layers.get().iter().find(|layer|layer.summary.name==opacity_name).map(|layer|layer.opacity).unwrap_or(0.0).to_string()}>
-                    {set.tiles.into_iter().map(|tile|view!{<img class="slice-tile loaded" src=tile.src draggable="false" style:left=format!("{}px",tile.source_x) style:top=format!("{}px",tile.source_y) style:width=format!("{}px",tile.source_width) style:height=format!("{}px",tile.source_height)/>}).collect_view()}
-                </div>
-            }}).collect_view()}
-            {move||active_label_tiles.get().into_iter().map(|set|{
-                let opacity_name=set.name.clone();
-                let epoch=label_tile_epoch.get();
-                view!{
-                <div class="slice-tile-layer label-tiles" data-layer=set.key
-                    style:transform=label_transform(set.level_shape)
-                    style:opacity=move || if !label_progressive.get()&&!pending_label_tiles.get().is_empty(){"0".into()}else if opacity_name.starts_with("@job-preview:") {"0.72".into()} else {session.label_layers.get().iter().find(|layer|layer.summary.name==opacity_name).map(|layer|layer.opacity).unwrap_or(0.0).to_string()}>
-                    {set.tiles.into_iter().map(|tile|{
-                        let src=tile.src.clone();
-                        let loaded=RwSignal::new(loaded_label_tiles.with_value(|urls|urls.contains(&src)));
-                        view!{<img class="slice-tile" class:loaded=move||loaded.get() src=tile.src draggable="false"
-                            on:load=move |_| {
-                                loaded.set(true);
-                                loaded_label_tiles.update_value(|urls|{urls.insert(src.clone());});
-                                if label_tile_epoch.get_untracked()!=epoch{return;}
-                                let mut complete=false;
-                                pending_label_tiles.update(|pending|if pending.remove(&src){complete=pending.is_empty()});
-                                if complete{
-                                    committed_label_tiles.set(active_label_tiles.get_untracked());
-                                }
-                            }
-                            style:left=format!("{}px",tile.source_x) style:top=format!("{}px",tile.source_y)
-                            style:width=format!("{}px",tile.source_width) style:height=format!("{}px",tile.source_height)/>}
-                    }).collect_view()}
-                </div>
-            }}).collect_view()}
-            <For
-                each=hover_label_tile_sets
-                key=|set|set.key.clone()
-                children=move|set|{
-                    let level_shape=set.level_shape;
-                    let selected=set.key.starts_with("selected:");
-                    view!{
-                        <div class="slice-tile-layer label-hover-border" class:selected-label-border=selected data-layer=set.key
-                            style:transform=move||label_transform(level_shape)>
-                            {set.tiles.into_iter().map(|tile|view!{
-                                <img class="slice-tile loaded" src=tile.src draggable="false"
-                                    style:left=format!("{}px",tile.source_x) style:top=format!("{}px",tile.source_y)
-                                    style:width=format!("{}px",tile.source_width) style:height=format!("{}px",tile.source_height)/>
-                            }).collect_view()}
-                        </div>
-                    }
-                }
-            />
+            <RawPlaneCanvas plane=plane cut=Signal::derive(move || render_cut.get())/>
             <canvas class="object-overlay" node_ref=object_canvas></canvas>
             <InstanceOverlayPlane plane=plane bounds=Signal::derive(move || placement().map(|(l,t,w,h)| [l,t,w,h]))/>
 
@@ -20035,19 +21997,17 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                     <svg class="annotation-overlay" style:left=format!("{left}px") style:top=format!("{top}px")
                         style:width=format!("{width}px") style:height=format!("{height}px")
                         viewBox=format!("0 0 {} {}", shape[h_axis], shape[plane.axes().1]) preserveAspectRatio="none">
-                        <PeerLandmarks plane=plane scale=scale/>
+                        <PeerAnnotations plane=plane scale=scale/>
+                        <vessel_tracing::TracePreview plane=plane scale=scale/>
                         {visible.into_iter().map(|(active, item, style, owning_plane)| {
                             // A typed landmark has one authoritative spatial position and is
                             // projected into every orthogonal pane.  Its compatibility GeoJSON
                             // plane is therefore not allowed to decide whether the projection is
                             // selected (or it would appear selected only in the pane where it was
                             // originally created).
-                            let is_landmark = matches!(
-                                item.semantic,
-                                Some(newvolim_protocol::AnnotationSemantic::Landmark(_))
-                            );
+                            let is_spatial = item.semantic.is_some();
                             let is_selected = active && selected == Some(item.id)
-                                && (is_landmark
+                                && (is_spatial
                                     || (owning_plane
                                         && item.at_orthogonal_plane(plane, cut, timepoint)));
                             let color = item.effective_color().unwrap_or_else(|| if style.color_by_class && !item.label.is_empty() { qupath::class_color(&item.label) } else { style.class_color });
@@ -20059,7 +22019,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                             let d = annotation_svg_path(&item.geometry, radius);
                             let nucleus_path = item.nucleus.as_ref().map(|nucleus| annotation_svg_path(nucleus, radius)).unwrap_or_default();
                             let alpha = style.opacity * if owning_plane { annotation_z_fade(&item, cut, style.slab) } else { 1.0 };
-                            let handles = if is_selected && session.annotation_tool.get_untracked() == AnnotationTool::Select {
+                            let handles = if is_selected && item.semantic.is_none() && session.annotation_tool.get_untracked() == AnnotationTool::Select {
                                 if item.is_ellipse || is_rectangle_annotation(&item) {
                                     item.bounds().map(|[x0,y0,x1,y1]| vec![[x0,y0],[x1,y0],[x1,y1],[x0,y1]]).unwrap_or_default()
                                 } else { item.geometry.outlines().into_iter().flatten().collect() }
@@ -20068,7 +22028,7 @@ fn OrthoPane(plane: Plane) -> impl IntoView {
                                 <g>
                                     <path class="annotation-shape" class:selected=is_selected d=d stroke=stroke.clone()
                                         stroke-width=stroke_width.to_string() fill=fill_color fill-opacity="0.19" fill-rule="evenodd"
-                                        opacity=alpha.to_string()/>
+                                        opacity=alpha.to_string() stroke-linecap="round" stroke-linejoin="round"/>
                                     <path class="annotation-shape" class:selected=is_selected d=nucleus_path stroke=stroke
                                         stroke-width=stroke_width.to_string() fill="none" opacity=alpha.to_string()/>
                                     {handles.into_iter().map(|point| view! {
@@ -21388,6 +23348,35 @@ fn VolumePane() -> impl IntoView {
     let session = expect_context::<Session>();
     let hidden = move || !session.view_mode.get().shows_volume();
     let panning = RwSignal::new(false);
+    // Rendering and DOM mounting are independent asynchronous state machines. Whenever this pane
+    // becomes a real server canvas, converge them: repaint a matching frame that arrived early,
+    // or ensure a request exists. Camera interaction must never be the recovery mechanism.
+    Effect::new(move |_| {
+        let dataset = session.dataset.get();
+        let shows_volume = session.view_mode.get().shows_volume();
+        let renderer = session.renderer.get();
+        let _ = session.layers.get();
+        let _ = session.layout_tick.get();
+        let canvas_mounted = session.volume_server_canvas.get().is_some();
+        if dataset.is_none() || !shows_volume || renderer != Renderer::Server || !canvas_mounted {
+            return;
+        }
+        request_animation_frame(move || {
+            let wanted = session.frame_presentation_key();
+            if session.volume_presented_key.get_untracked().as_deref() == Some(wanted.as_str()) {
+                return;
+            }
+            if session
+                .volume_cached_frame
+                .get_value()
+                .is_some_and(|frame| frame.presentation_key == wanted)
+            {
+                session.repaint_cached_volume_frame();
+            } else if session.volume_inflight.get_value().is_none() {
+                session.request_volume();
+            }
+        });
+    });
     // The boolean records whether this drag began with Shift held: modifiers are sampled at
     // pointer-down so changing keys halfway through a gesture cannot switch orbit into pan.
     let last = StoredValue::new(None::<(i32, i32, bool, i32, i32, bool)>);
@@ -21460,7 +23449,10 @@ fn VolumePane() -> impl IntoView {
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
             return;
         }
-        let (width, height) = physical_size(&pane);
+        let (width, height) = match session.renderer.get_untracked() {
+            Renderer::Server => css_display_size(&pane),
+            Renderer::Browser => physical_size(&pane),
+        };
         let x = ((ev.client_x() as f64 - rect.left()) * f64::from(width) / rect.width())
             .floor()
             .clamp(0.0, f64::from(width.saturating_sub(1))) as u32;
@@ -21476,7 +23468,11 @@ fn VolumePane() -> impl IntoView {
     let on_wheel = move |ev: web_sys::WheelEvent| {
         ev.prevent_default();
         // Camera zoom scales eye distance: smaller values bring the volume closer.
-        session.zoom_by(if ev.delta_y() < 0.0 { 1.0 / 1.1 } else { 1.1 });
+        session.zoom_by(if ev.delta_y() < 0.0 {
+            1.0 / VOLUME_WHEEL_ZOOM_FACTOR
+        } else {
+            VOLUME_WHEEL_ZOOM_FACTOR
+        });
     };
     view! {
         <div
@@ -21492,14 +23488,15 @@ fn VolumePane() -> impl IntoView {
             on:wheel=on_wheel
         >
             <canvas class="pane-canvas" node_ref=session.volume_canvas hidden=move || session.renderer.get() != Renderer::Browser || session.volume_unrenderable.get().is_some()></canvas>
-            {move || match (session.renderer.get(), session.volume_png.get()) {
+            <canvas class="pane-canvas" node_ref=session.volume_server_canvas hidden=move || session.renderer.get() != Renderer::Server || session.volume_unrenderable.get().is_some()></canvas>
+            {move || match (session.renderer.get(), session.volume_presented_key.get()) {
                 _ if session.volume_unrenderable.get().is_some() => view! {
                     <div class="pane-empty pane-unrenderable">
                         <div class="error">{session.volume_unrenderable.get().unwrap_or_default()}</div>
                         {session.dataset.get().map(|dataset| view! { <BuildPyramidAction dataset=dataset/> })}
                     </div>
                 }.into_any(),
-                (Renderer::Server, Some(src)) => view! { <img class="pane-image" src=src alt="volume" draggable="false"/> }.into_any(),
+                (Renderer::Server, Some(_)) => view! { <span></span> }.into_any(),
                 (Renderer::Server, None) => view! { <div class="pane-empty">"waiting for the volume frame…"</div> }.into_any(),
                 (Renderer::Browser, _) => view! { <span></span> }.into_any(),
             }}
@@ -21575,6 +23572,11 @@ fn VolumePane() -> impl IntoView {
                                 session.request_volume();
                             }/>
                         " Show image volumes"
+                    </label>
+                    <label title="Use smaller lossy WebP frames only while the camera is moving. This can help on slow links but costs more server CPU; settled frames remain lossless.">
+                        <input type="checkbox" prop:checked=move || session.lossy_interactive_volume.get()
+                            on:change=move |ev| session.lossy_interactive_volume.set(event_target_checked(&ev))/>
+                        " Lossy motion frames"
                     </label>
                     <label class="volume-depth-control"
                         title="How far rays see into the volume before accumulated opacity hides deeper voxels. Larger values see deeper.">
@@ -21665,7 +23667,7 @@ fn CubePane() -> impl IntoView {
             session.voxel_shape.get(),
             hover.get(),
             session.view_mode.get(),
-            session.volume_png.get(),
+            session.volume_presented_key.get(),
         );
         let Some(canvas) = canvas_ref.get() else {
             return;
@@ -21897,6 +23899,27 @@ fn AxisSliders() -> impl IntoView {
                         }
                     />
                     <span class="slider-value">{move || format!("{} / {}", session.timepoint.get(), session.timepoint_count.get().saturating_sub(1))}</span>
+                    <select
+                        aria-label="Layer time selection"
+                        title="How each image layer chooses an acquired stack at the scene time"
+                        prop:value=move || match session.time_selection_policy.get() {
+                            TimeSelectionPolicy::Nearest => "nearest",
+                            TimeSelectionPolicy::HoldPrevious => "holdPrevious",
+                            TimeSelectionPolicy::ExactOrHide => "exactOrHide",
+                        }
+                        on:change=move |ev| {
+                            let policy = match event_target_value(&ev).as_str() {
+                                "holdPrevious" => TimeSelectionPolicy::HoldPrevious,
+                                "exactOrHide" => TimeSelectionPolicy::ExactOrHide,
+                                _ => TimeSelectionPolicy::Nearest,
+                            };
+                            session.set_time_selection_policy(policy);
+                        }
+                    >
+                        <option value="nearest">"Nearest acquisition"</option>
+                        <option value="holdPrevious">"Hold previous"</option>
+                        <option value="exactOrHide">"Exact or hide"</option>
+                    </select>
                 </div>
             </Show>
             <Show when=move || !uses_pane_sliders()>
@@ -21917,16 +23940,10 @@ fn Sidebar() -> impl IntoView {
         <aside class="control-panel" class:hidden=move || !session.panel_open.get()>
             <div class="layer-block layer-block-first">
                 <h3>"Layers"</h3>
-                {move || {
-                    let layers = session.layers.get();
-                    let count = layers.len();
-                    layers.into_iter().enumerate().map(|(index, layer)| view! {
-                        <LayerCard layer=layer can_move_up={index > 0} can_move_down={index + 1 < count}/>
-                    }).collect_view()
-                }}
                 <Show when=move || session.layers.get().is_empty()>
                     <div class="hint">"No image layers yet."</div>
                 </Show>
+                <ImageGroupControls/>
                 <div class="row add-image-instance">
                     <select aria-label="Dataset to superimpose" on:change=move |ev| add_choice.set(event_target_value(&ev))>
                         <option value="">"Add image…"</option>
@@ -22409,7 +24426,7 @@ fn FeatureControls() -> impl IntoView {
                     </div>
                     <div class="card-content" class:hidden=!label.expanded>
                         <label class="compact-control">"Opacity" <input type="range" min="0" max="1" step="0.05" prop:value=label.opacity.to_string() on:input=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==opacity_name){v.opacity=value});session.object_marker_cache.set_value(None);session.request_volume();}/></label>
-                        {(!color_domains.is_empty()).then(||view!{<label class="compact-control">"Color by "<select on:change=move|ev|{let value=event_target_value(&ev);let target=if value.is_empty(){None}else{ngff_label_map::DomainId::new(value).ok()};session.label_layers.update(|layers|if let Some(layer)=layers.iter_mut().find(|layer|layer.summary.name==color_name){layer.color_domain=target});session.tile_generation.update(|v|*v=v.wrapping_add(1));session.object_marker_cache.set_value(None);session.request_volume();}><option value="" prop:selected=label.color_domain.is_none()>"Object ID"</option>{color_domains.into_iter().map(|(domain,role)|{let value=domain.as_str().to_owned();let selected=label.color_domain.as_ref()==Some(&domain);let title=match role.as_str(){"track"=>"Track ID","lineage"=>"Lineage","class"=>"Class",_=>role.as_str()}.to_owned();view!{<option value=value prop:selected=selected>{title}</option>}}).collect_view()}</select></label>})}
+                        {(!color_domains.is_empty()).then(||view!{<label class="compact-control">"Color by "<select disabled=move||session.trail_settings.get().selected_only title="Track colours are kept while isolating the selected track or lineage" on:change=move|ev|{let value=event_target_value(&ev);let target=if value.is_empty(){None}else{ngff_label_map::DomainId::new(value).ok()};session.label_layers.update(|layers|if let Some(layer)=layers.iter_mut().find(|layer|layer.summary.name==color_name){layer.color_domain=target});session.tile_generation.update(|v|*v=v.wrapping_add(1));session.object_marker_cache.set_value(None);session.request_volume();}><option value="" prop:selected=label.color_domain.is_none()>"Object ID"</option>{color_domains.into_iter().map(|(domain,role)|{let value=domain.as_str().to_owned();let selected=label.color_domain.as_ref()==Some(&domain);let title=match role.as_str(){"track"=>"Track ID","lineage"=>"Lineage","class"=>"Class",_=>role.as_str()}.to_owned();view!{<option value=value prop:selected=selected>{title}</option>}}).collect_view()}</select></label>})}
                         <div class="row"><label><input type="checkbox" prop:checked=label.outline on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==outline_name){v.outline=checked});session.feature_generation.update(|v|*v=v.wrapping_add(1));}/>" Outlines"</label><label title="Highlight only the boundary of the label under the mouse"><input type="checkbox" prop:checked=label.hover_outline on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==hover_outline_name){v.hover_outline=checked});}/>" Hovered border"</label></div>
                         <div class="row label-visualization-controls">
                             <label title="Tint individual source fragments and show seams inside mapped objects"><input type="checkbox" disabled=!can_edit_map prop:checked=label.show_fragments on:change=move|ev|{let checked=event_target_checked(&ev);session.label_layers.update(|layers|if let Some(v)=layers.iter_mut().find(|v|v.summary.name==fragment_name){v.show_fragments=checked});session.tile_generation.update(|v|*v=v.wrapping_add(1));}/>" Fragment structure"</label>
@@ -22501,15 +24518,15 @@ fn LandmarkControls() -> impl IntoView {
     let session = expect_context::<Session>();
     let expanded = RwSignal::new(false);
     let active = move || {
-        session.annotation_layers.get().into_iter().find(|layer| {
+        session.editor_layers(true).into_iter().find(|layer| {
             layer.kind == AnnotationLayerKind::Landmark
-                && Some(layer.id) == session.annotation_layer.get()
+                && Some(layer.id) == session.editor_target(true).layer
         })
     };
     let selected = move || {
         active().and_then(|layer| {
             layer.annotations.into_iter().find(|item| {
-                Some(item.id) == session.selected_annotation.get()
+                Some(item.id) == session.editor_target(true).selected
                     && matches!(
                         item.semantic,
                         Some(newvolim_protocol::AnnotationSemantic::Landmark(_))
@@ -22518,6 +24535,7 @@ fn LandmarkControls() -> impl IntoView {
         })
     };
     view! {
+        <div class="annotation-editor-panel" on:pointerdown=move |_|{session.activate_annotation_editor(true);} on:focusin=move |_|{session.activate_annotation_editor(true);}>
         <div class="card-header section-card-header">
             <button class="card-disclosure" aria-label="Show or hide landmark settings"
                 aria-expanded=move || expanded.get().to_string()
@@ -22537,18 +24555,18 @@ fn LandmarkControls() -> impl IntoView {
             </Show>
         </div>
         <Show when=move || expanded.get()>
-            <AnnotationSourceControl/>
+            <AnnotationSourceControl landmarks=true/>
             <div class="row">
                 <select aria-label="Active landmark layer" on:change=move |ev| {
                     session.select_annotation_layer(event_target_value(&ev).parse().ok());
                     session.annotation_tool.set(AnnotationTool::LandmarkSelect);
                 }>
                     <option value="">"Select landmark layer…"</option>
-                    {move || session.annotation_layers.get().into_iter()
+                    {move || session.editor_layers(true).into_iter()
                         .filter(|layer| layer.kind == AnnotationLayerKind::Landmark)
                         .map(|layer| view! {
                             <option value=layer.id.to_string()
-                                prop:selected=move || session.annotation_layer.get() == Some(layer.id)>{layer.name}</option>
+                                prop:selected=move || session.editor_target(true).layer == Some(layer.id)>{layer.name}</option>
                         }).collect_view()}
                 </select>
             </div>
@@ -22583,7 +24601,7 @@ fn LandmarkControls() -> impl IntoView {
                         let label = item.name.clone().unwrap_or_else(|| landmark.landmark_id.clone());
                         let kind = landmark.landmark_type.clone().unwrap_or_default();
                         Some(view! { <button class="annotation-row"
-                            class:active=move || session.selected_annotation.get() == Some(id)
+                            class:active=move || session.editor_target(true).selected == Some(id)
                             title=format!("{} {}", landmark.landmark_id, kind)
                             on:click=move |_| {
                                 session.selected_annotation.set(Some(id));
@@ -22624,6 +24642,7 @@ fn LandmarkControls() -> impl IntoView {
                 </Show>
             </Show>
         </Show>
+        </div>
     }
 }
 
@@ -22634,9 +24653,9 @@ fn AnnotationControls() -> impl IntoView {
     let import_text = RwSignal::new(String::new());
     let roi_choice = RwSignal::new(String::new());
     let active = move || {
-        session.annotation_layers.get().into_iter().find(|layer| {
+        session.editor_layers(false).into_iter().find(|layer| {
             layer.kind == AnnotationLayerKind::Annotation
-                && Some(layer.id) == session.annotation_layer.get()
+                && Some(layer.id) == session.editor_target(false).layer
         })
     };
     let selected = move || {
@@ -22644,10 +24663,11 @@ fn AnnotationControls() -> impl IntoView {
             layer
                 .annotations
                 .into_iter()
-                .find(|item| Some(item.id) == session.selected_annotation.get())
+                .find(|item| Some(item.id) == session.editor_target(false).selected)
         })
     };
     view! {
+        <div class="annotation-editor-panel" on:pointerdown=move |_|{session.activate_annotation_editor(false);} on:focusin=move |_|{session.activate_annotation_editor(false);}>
         <div class="card-header section-card-header">
             <button class="card-disclosure" aria-label="Show or hide annotation settings" aria-expanded=move||expanded.get().to_string() on:click=move|_|expanded.update(|value|*value=!*value)>{move||if expanded.get(){"▼"}else{"▶"}}</button>
             <h3>"Annotations"</h3>
@@ -22660,11 +24680,12 @@ fn AnnotationControls() -> impl IntoView {
                     if !name.is_empty() { session.create_annotation_layer(name.to_string()); }
                 }
             }>"New layer"</button>
-            <Show when=move||session.annotation_layer.get().is_some()>
+            <Show when=move||session.editor_target(false).layer.is_some()>
                 <CardMenu on_delete=Callback::new(move |_|session.remove_annotation_layer())/>
             </Show>
         </div>
         <Show when=move||expanded.get()>
+        <AnnotationSourceControl landmarks=false/>
         <Show when=move || !session.annotation_roi_tables.get().is_empty()>
             <div class="row">
                 <select aria-label="Stored ROI table" on:change=move |ev| roi_choice.set(event_target_value(&ev))>
@@ -22677,13 +24698,13 @@ fn AnnotationControls() -> impl IntoView {
                     on:click=move |_| session.import_annotation_roi(roi_choice.get_untracked())>"Import"</button>
             </div>
         </Show>
-        <Show when=move || session.annotation_layers.get().iter().any(|layer| layer.kind == AnnotationLayerKind::Annotation)>
+        <Show when=move || session.editor_layers(false).iter().any(|layer| layer.kind == AnnotationLayerKind::Annotation)>
             <div class="row">
                 <select aria-label="Active annotation layer" on:change=move |ev| {
                     session.select_annotation_layer(event_target_value(&ev).parse().ok());
                 }>
-                    {move || session.annotation_layers.get().into_iter().filter(|layer| layer.kind == AnnotationLayerKind::Annotation).map(|layer| view! {
-                        <option value=layer.id.to_string() prop:selected=move || session.annotation_layer.get() == Some(layer.id)>{layer.name}</option>
+                    {move || session.editor_layers(false).into_iter().filter(|layer| layer.kind == AnnotationLayerKind::Annotation).map(|layer| view! {
+                        <option value=layer.id.to_string() prop:selected=move || session.editor_target(false).layer == Some(layer.id)>{layer.name}</option>
                     }).collect_view()}
                 </select>
             </div>
@@ -22701,7 +24722,7 @@ fn AnnotationControls() -> impl IntoView {
                 on:change=move |ev| session.set_annotation_visibility(event_target_checked(&ev)) />" Show layer"</label>
             <div class="hint">{move || active().map(|layer| format!("{} shapes{}", layer.annotations.len(), if layer.dirty { " • unsaved" } else { "" })).unwrap_or_default()}</div>
             <div class="row">
-                <label>"Class" <input type="text" aria-label="Class for new annotations" prop:value=move || session.annotation_class.get()
+                <label>"Class" <input type="text" aria-label="Class for new annotations" prop:value=move || session.editor_style(false).class
                     on:input=move |ev| session.annotation_class.set(event_target_value(&ev)) /></label>
             </div>
             <div class="row">
@@ -22709,40 +24730,40 @@ fn AnnotationControls() -> impl IntoView {
                     <option value="annotation">"annotation"</option><option value="detection">"detection"</option>
                     <option value="cell">"cell"</option><option value="tile">"tile"</option><option value="tmaCore">"TMA core"</option>
                 </select></label>
-                <label><input type="checkbox" prop:checked=move || session.annotation_filled.get()
+                <label><input type="checkbox" prop:checked=move || session.editor_style(false).filled
                     on:change=move |ev| session.annotation_filled.set(event_target_checked(&ev)) />" Fill"</label>
-                <label><input type="checkbox" prop:checked=move || session.annotation_color_by_class.get()
+                <label><input type="checkbox" prop:checked=move || session.editor_style(false).color_by_class
                     on:change=move |ev| session.annotation_color_by_class.set(event_target_checked(&ev)) />" Color by class"</label>
             </div>
             <div class="row">
                 <label>"Opacity" <input type="number" min="0" max="1" step="0.05" aria-label="Annotation opacity"
-                    prop:value=move || session.annotation_opacity.get().to_string()
+                    prop:value=move || session.editor_style(false).opacity.to_string()
                     on:change=move |ev| { if let Ok(value) = event_target_value(&ev).parse::<f64>() { session.annotation_opacity.set(value.clamp(0.0, 1.0)); } } /></label>
                 <label>"Point size" <input type="number" min="2" max="40" step="1" aria-label="Annotation point size"
-                    prop:value=move || session.annotation_point_size.get().to_string()
+                    prop:value=move || session.editor_style(false).point_size.to_string()
                     on:change=move |ev| { if let Ok(value) = event_target_value(&ev).parse::<f64>() { session.annotation_point_size.set(value.clamp(2.0, 40.0)); } } /></label>
                 <label>"Z slab" <input type="number" min="0" max="64" step="1" aria-label="Annotation Z slab"
-                    prop:value=move || session.annotation_slab.get().to_string()
+                    prop:value=move || session.editor_style(false).slab.to_string()
                     on:change=move |ev| { if let Ok(value) = event_target_value(&ev).parse::<f64>() { session.annotation_slab.set(value.clamp(0.0, 64.0)); } } /></label>
             </div>
             <div class="row">
-                <label>"Layer color" <input type="color" aria-label="Annotation layer color" prop:value=move || color_hex(session.annotation_class_color.get())
+                <label>"Layer color" <input type="color" aria-label="Annotation layer color" prop:value=move || color_hex(session.editor_style(false).class_color)
                     on:input=move |ev| if let Some(color) = parse_color_hex(&event_target_value(&ev)) { session.annotation_class_color.set(color); } /></label>
-                <label><input type="checkbox" prop:checked=move || session.annotation_dense_region.get()
+                <label><input type="checkbox" prop:checked=move || session.editor_style(false).dense_region
                     on:change=move |ev| session.annotation_dense_region.set(event_target_checked(&ev)) />" Dense region"</label>
             </div>
             <div class="row">
                 <label>"Line width" <input type="number" min="0" step="0.5" aria-label="Width for new lines"
-                    placeholder="geometric" prop:value=move || session.annotation_stroke_width.get().map(|value| value.to_string()).unwrap_or_default()
+                    placeholder="geometric" prop:value=move || session.editor_style(false).stroke_width.map(|value| value.to_string()).unwrap_or_default()
                     on:change=move |ev| session.annotation_stroke_width.set(event_target_value(&ev).parse::<f64>().ok().filter(|value| *value > 0.0)) /></label>
             </div>
             <div class="row">
-                <label><input type="checkbox" prop:checked=move || session.annotation_world_radius.get()
+                <label><input type="checkbox" prop:checked=move || session.editor_style(false).world_radius
                     on:change=move |ev| session.annotation_world_radius.set(event_target_checked(&ev)) />" World radius"</label>
-                <input type="number" min="0.1" step="1" aria-label="Point radius in world pixels" disabled=move || !session.annotation_world_radius.get()
+                <input type="number" min="0.1" step="1" aria-label="Point radius in world pixels" disabled=move || !session.editor_style(false).world_radius
                     prop:value=move || {
-                        let class = session.annotation_class.get();
-                        session.annotation_class_radii.get().get(&class).copied().unwrap_or(session.annotation_radius.get()).to_string()
+                        let class = session.editor_style(false).class;
+                        session.editor_style(false).class_radii.get(&class).copied().unwrap_or(session.editor_style(false).radius).to_string()
                     }
                     on:change=move |ev| { if let Ok(radius) = event_target_value(&ev).parse::<f64>() {
                         let radius = radius.clamp(0.1, 10000.0);
@@ -22774,13 +24795,32 @@ fn AnnotationControls() -> impl IntoView {
                     let label = format!("#{} {}{}{}{}", id, item.display_name(),
                         if children > 0 { format!(" ({children} inside)") } else { String::new() },
                         if item.dense_region { " ▨ dense" } else { "" }, if item.locked { " 🔒" } else { "" });
-                    view! { <button class="annotation-row" class:active=move || session.selected_annotation.get() == Some(id)
+                    view! { <button class="annotation-row" class:active=move || session.editor_target(false).selected == Some(id)
                         style:padding-left=format!("{}px", 8 + depth * 12)
                         on:click=move |_| { session.selected_annotation.set(Some(id)); session.annotation_tool.set(AnnotationTool::Select); }>{label}</button> }
                 }).collect_view()).unwrap_or_default()}
             </div>
             <Show when=move || selected().is_some()>
                 <div class="annotation-edit">
+                    <div class="hint">{move || selected().and_then(|item| match item.semantic {
+                        Some(newvolim_protocol::AnnotationSemantic::Graph(graph)) => Some(format!(
+                            "Graph: {} nodes · {} edges · {}. Radii: {}. Line width is a display style.",
+                            graph.nodes.len(), graph.edges.len(), if graph.directed { "directed" } else { "undirected" },
+                            graph.radius_unit.as_deref().unwrap_or("unknown"))),
+                        _ => None,
+                    }).unwrap_or_default()}</div>
+                    <Show when=move || selected().is_some_and(|item| matches!(item.semantic, Some(newvolim_protocol::AnnotationSemantic::Graph(_))))>
+                        <label><input type="checkbox" aria-label="Show graph nodes"
+                            prop:checked=move || selected().is_some_and(|item| matches!(item.semantic, Some(newvolim_protocol::AnnotationSemantic::Graph(g)) if g.show_nodes))
+                            on:change=move |ev| { let show=event_target_checked(&ev);session.edit_selected_annotation(|item| {
+                                if let Some(newvolim_protocol::AnnotationSemantic::Graph(g))=item.semantic.as_mut(){g.show_nodes=show;}
+                            }); }/>" Show graph nodes"</label>
+                        <label><input type="checkbox" aria-label="Show graph through volume"
+                            prop:checked=move || selected().is_some_and(|item| matches!(item.semantic, Some(newvolim_protocol::AnnotationSemantic::Graph(g)) if g.show_through_volume))
+                            on:change=move |ev| { let show=event_target_checked(&ev);session.edit_selected_annotation(|item| {
+                                if let Some(newvolim_protocol::AnnotationSemantic::Graph(g))=item.semantic.as_mut(){g.show_through_volume=show;}
+                            }); }/>" Show through volume"</label>
+                    </Show>
                     <label>"Name" <input type="text" aria-label="Selected annotation name" prop:value=move || selected().and_then(|item| item.name).unwrap_or_default()
                         on:change=move |ev| { let name = event_target_value(&ev); session.edit_selected_annotation(|item| item.name = (!name.is_empty()).then_some(name)); } /></label>
                     <label>"Class" <input type="text" aria-label="Selected annotation class" prop:value=move || selected().map(|item| item.label).unwrap_or_default()
@@ -22794,7 +24834,7 @@ fn AnnotationControls() -> impl IntoView {
                     </select></label>
                     <label>"Color" <input type="color" aria-label="Selected annotation color" prop:value=move || color_hex(selected().and_then(|item| item.color).unwrap_or([255, 216, 72]))
                         on:change=move |ev| { if let Some(color) = parse_color_hex(&event_target_value(&ev)) { session.edit_selected_annotation(|item| item.color = Some(color)); } } /></label>
-                    <label>"Stroke width" <input type="number" min="0" step="0.5" aria-label="Selected stroke width" placeholder="geometric"
+                    <label>"Stroke width" <input type="number" min="0" step="0.5" aria-label="Selected stroke width" placeholder="geometric" disabled=move || selected().is_some_and(|item| item.semantic.is_some())
                         prop:value=move || selected().and_then(|item| item.stroke_width).map(|value| value.to_string()).unwrap_or_default()
                         on:change=move |ev| { let width = event_target_value(&ev).parse::<f64>().ok().filter(|value| *value > 0.0); session.edit_selected_annotation(|item| item.stroke_width = width); } /></label>
                     <label>"Z start" <input type="number" min="0" step="1" aria-label="Selected Z plane" prop:value=move || selected().map(|item| item.plane.z.to_string()).unwrap_or_default()
@@ -22803,7 +24843,7 @@ fn AnnotationControls() -> impl IntoView {
                         on:change=move |ev| { if let Ok(span) = event_target_value(&ev).parse::<u32>() { session.edit_selected_annotation(|item| item.z_extent = span); } } /></label>
                     <label>"T span" <input type="number" min="0" step="1" aria-label="Selected time extent" prop:value=move || selected().map(|item| item.t_extent.to_string()).unwrap_or_default()
                         on:change=move |ev| { if let Ok(span) = event_target_value(&ev).parse::<u32>() { session.edit_selected_annotation(|item| item.t_extent = span); } } /></label>
-                    <label><input type="checkbox" prop:checked=move || selected().is_some_and(|item| item.dense_region)
+                    <label><input type="checkbox" disabled=move || selected().is_some_and(|item| item.semantic.is_some()) prop:checked=move || selected().is_some_and(|item| item.dense_region)
                         on:change=move |ev| { let dense = event_target_checked(&ev); session.edit_selected_annotation(|item| item.dense_region = dense); } />" Dense region"</label>
                     <div class="row">
                         <button class="plain-button" on:click=move |_| if let Some(id) = session.selected_annotation.get_untracked() { session.annotation_action(format!("{id}/detach")); }>"Detach"</button>
@@ -22814,7 +24854,7 @@ fn AnnotationControls() -> impl IntoView {
             <div class="row">
                 <button class="plain-button" on:click=move |_| session.annotation_action("renest".into())>"Renest"</button>
                 <a class="plain-button" href=move || {
-                    let (Some(dataset), Some(layer)) = (session.annotation_dataset_id(), session.annotation_layer.get()) else { return "#".into() };
+                    let (Some(dataset), Some(layer)) = (session.annotation_dataset_id(), session.editor_target(false).layer) else { return "#".into() };
                     format!("{}/geojson", annotation_layer_url(&session.origin.get(), &dataset, layer))
                 } download="annotations.geojson">"Export GeoJSON"</a>
             </div>
@@ -22841,6 +24881,7 @@ fn AnnotationControls() -> impl IntoView {
             </details>
         </Show>
         </Show>
+        </div>
     }
 }
 
@@ -22925,10 +24966,10 @@ fn LayerCard(layer: LayerChannelSummary, can_move_up: bool, can_move_down: bool)
     let session = expect_context::<Session>();
     let layer_id = layer.layer_id;
     let dataset = layer.dataset_id.clone();
-    let display_name = if dataset.is_empty() {
-        layer.name.clone()
-    } else {
+    let display_name = if layer.name.trim().is_empty() {
         dataset.clone()
+    } else {
+        layer.name.clone()
     };
     let source_path = layer.source_path.clone();
     let source_revision = layer.source_revision.clone();

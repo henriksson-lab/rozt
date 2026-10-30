@@ -2,6 +2,7 @@
 //! demand-driven scene rendering, picking and the payload contract.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -364,16 +365,28 @@ impl AnnotationProjector for DesktopAnnotationProjector<'_> {
     }
 }
 
-struct FittedAnnotationProjector<'a> {
-    session: &'a LocalSession,
+struct FittedAnnotationProjector {
+    calibration: newvolim_scene::LayerTransform,
+    shape: [u64; 3],
     basis: palace_frame::CameraRayBasis,
     spacing_zyx: [f32; 3],
     size: FrameSize,
 }
 
-impl FittedAnnotationProjector<'_> {
+impl FittedAnnotationProjector {
     fn projection(&self, position: [f64; 3]) -> Option<ProjectedAnnotationVertex> {
-        let [x, y, z] = self.session.physical_point_voxel_xyz_f64(position).ok()?;
+        // Calibration is camera-independent. Resolve it once per projection pass rather than
+        // rebuilding/inverting the NGFF affine and allocating axis vectors for each of the
+        // seven projection queries per graph segment.
+        let xyz = self.calibration.world_to_voxel(position);
+        if xyz
+            .iter()
+            .zip(self.shape)
+            .any(|(v, n)| !v.is_finite() || *v < 0.0 || *v > n as f64)
+        {
+            return None;
+        }
+        let [x, y, z] = xyz;
         let projection = palace_frame::project_point_with_basis(
             self.basis,
             self.size,
@@ -390,7 +403,7 @@ impl FittedAnnotationProjector<'_> {
     }
 }
 
-impl AnnotationProjector for FittedAnnotationProjector<'_> {
+impl AnnotationProjector for FittedAnnotationProjector {
     fn project(&self, position: [f64; 3]) -> Option<ProjectedAnnotationVertex> {
         self.projection(position)
     }
@@ -421,17 +434,13 @@ pub fn project_session_annotation_words(
     size: FrameSize,
     controls: CameraControls,
 ) -> Result<Vec<u32>, String> {
+    let opacities = annotation_opacities(session);
     Ok(
         project_session_annotation_records(session, root, size, controls)?
             .into_iter()
             .flat_map(|record| {
                 let mut words = record.words();
-                let opacity = session
-                    .annotations()
-                    .iter()
-                    .find(|a| a.id.0 + 1 == u64::from(record.annotation_id))
-                    .map(|a| a.opacity)
-                    .unwrap_or(1.0);
+                let opacity = opacities.get(&record.annotation_id).copied().unwrap_or(1.0);
                 words[2] |= (((1.0 - opacity) * 255.0).round() as u32) << 24;
                 words
             })
@@ -450,53 +459,99 @@ pub fn palace_annotation_primitives(
     size: FrameSize,
     controls: CameraControls,
 ) -> Result<Vec<palace_core::gpu::ProjectedAnnotationPrimitive>, String> {
-    project_session_annotation_records(session, root, size, controls)?
-        .into_iter()
-        .map(|record| {
-            let vertex = |index: usize| {
-                let vertex = record.vertices[index];
-                [vertex.pixel[0], vertex.pixel[1], vertex.ray_distance]
-            };
-            let id = u64::from(record.annotation_id);
-            match record.kind {
-                newvolim_render::PortableAnnotationPrimitiveKind::Point => {
-                    palace_core::gpu::ProjectedAnnotationPrimitive::point(
-                        id,
-                        record.color_srgb,
-                        record.radius,
-                        vertex(0),
-                    )
-                }
-                newvolim_render::PortableAnnotationPrimitiveKind::Segment => {
-                    palace_core::gpu::ProjectedAnnotationPrimitive::segment(
-                        id,
-                        record.color_srgb,
-                        record.radius,
-                        vertex(0),
-                        vertex(1),
-                    )
-                }
-                newvolim_render::PortableAnnotationPrimitiveKind::Triangle => {
-                    palace_core::gpu::ProjectedAnnotationPrimitive::triangle(
-                        id,
-                        record.color_srgb,
-                        [vertex(0), vertex(1), vertex(2)],
-                    )
-                }
-            }
-            .and_then(|primitive| {
-                primitive.with_opacity(
-                    session
-                        .annotations()
-                        .iter()
-                        .find(|a| a.id.0 + 1 == id)
-                        .map(|a| a.opacity)
-                        .unwrap_or(1.0),
+    palace_annotation_primitives_for_route(session, root, size, controls, true)
+}
+
+// The native Vulkan route consumes a world graph packet separately. Portable
+// fallback routes do not, so their compositor must retain projected graph paths.
+fn palace_annotation_primitives_for_route(
+    session: &LocalSession,
+    root: &Path,
+    size: FrameSize,
+    controls: CameraControls,
+    native_world_graphs: bool,
+) -> Result<Vec<palace_core::gpu::ProjectedAnnotationPrimitive>, String> {
+    if native_world_graphs
+        && session.world_graph_annotations().is_some()
+        && !session.has_projected_annotation_fallback()
+    {
+        return Ok(Vec::new());
+    }
+    // Palace rasterizes variable-width segments directly on the GPU. Keep graph paths as one
+    // record per segment here; ribbon triangles are only needed by the portable ray-surface lane
+    // and double both the packet size and host preparation work.
+    let opacities = annotation_opacities(session);
+    project_session_annotation_records_impl(
+        session,
+        root,
+        size,
+        controls,
+        false,
+        !native_world_graphs || session.world_graph_annotations().is_none(),
+    )?
+    .into_iter()
+    .map(|record| {
+        let vertex = |index: usize| {
+            let vertex = record.vertices[index];
+            [vertex.pixel[0], vertex.pixel[1], vertex.ray_distance]
+        };
+        let id = u64::from(record.annotation_id);
+        match record.kind {
+            newvolim_render::PortableAnnotationPrimitiveKind::Point => {
+                palace_core::gpu::ProjectedAnnotationPrimitive::point(
+                    id,
+                    record.color_srgb,
+                    record.radius,
+                    vertex(0),
                 )
-            })
-            .ok_or_else(|| "projected annotation record is not admitted by Palace".to_owned())
+            }
+            newvolim_render::PortableAnnotationPrimitiveKind::Segment => {
+                palace_core::gpu::ProjectedAnnotationPrimitive::segment(
+                    id,
+                    record.color_srgb,
+                    record.radius,
+                    vertex(0),
+                    vertex(1),
+                )
+            }
+            newvolim_render::PortableAnnotationPrimitiveKind::Triangle => {
+                palace_core::gpu::ProjectedAnnotationPrimitive::triangle(
+                    id,
+                    record.color_srgb,
+                    [vertex(0), vertex(1), vertex(2)],
+                )
+            }
+        }
+        .and_then(|primitive| {
+            primitive.with_opacity(opacities.get(&(id as u32)).copied().unwrap_or(1.0))
         })
-        .collect()
+        .ok_or_else(|| "projected annotation record is not admitted by Palace".to_owned())
+    })
+    .collect()
+}
+
+/// Resolve renderer IDs to style in one linear pass. Projected graph ribbons reserve the high
+/// bit while retaining the source annotation's low bits, so both IDs are indexed here. Keeping
+/// this lookup outside the primitive loop is important: a trace graph can contain tens of
+/// thousands of segments, and rescanning all annotations for every segment made camera rotation
+/// accidentally quadratic.
+fn annotation_opacities(session: &LocalSession) -> HashMap<u32, f32> {
+    let mut opacities = HashMap::with_capacity(session.annotations().len() * 2);
+    for annotation in session.annotations() {
+        let Some(renderer_id) = annotation
+            .id
+            .0
+            .checked_add(1)
+            .and_then(|id| u32::try_from(id).ok())
+        else {
+            continue;
+        };
+        opacities.insert(renderer_id, annotation.opacity);
+        if session.graph_volume_mode(annotation.id) == Some(false) {
+            opacities.insert(renderer_id | (1_u32 << 31), annotation.opacity);
+        }
+    }
+    opacities
 }
 
 /// The fitted camera for the session's level-zero geometry and the level-zero XYZ spacing it
@@ -604,27 +659,59 @@ fn hidden_scene_plan(
 
 pub fn project_session_annotation_records(
     session: &LocalSession,
-    _root: &Path,
+    root: &Path,
     size: FrameSize,
     controls: CameraControls,
 ) -> Result<Vec<newvolim_render::PortableAnnotationPrimitive>, String> {
-    let overlays = session
-        .annotations()
-        .iter()
-        .map(|annotation| annotation_overlay(annotation, ANNOTATION_PICK_STYLE))
-        .collect::<Vec<_>>();
+    project_session_annotation_records_impl(session, root, size, controls, true, true)
+}
+
+fn project_session_annotation_records_impl(
+    session: &LocalSession,
+    _root: &Path,
+    size: FrameSize,
+    controls: CameraControls,
+    graph_ribbons: bool,
+    include_graphs: bool,
+) -> Result<Vec<newvolim_render::PortableAnnotationPrimitive>, String> {
+    let overlays = session.annotation_overlays();
     let (basis, spacing) = fitted_session_basis(session, controls)?;
     let projector = FittedAnnotationProjector {
-        session,
+        calibration: session
+            .portable_level_transform(0)
+            .map_err(|e| e.to_string())?,
+        shape: session
+            .summary()
+            .voxel_shape_xyz
+            .ok_or("annotation projection needs level-zero shape")?,
         basis,
         spacing_zyx: [spacing[2], spacing[1], spacing[0]],
         size,
     };
     let extent = PhysicalExtent::new(size.width, size.height).map_err(|error| error.to_string())?;
     let mut records = Vec::new();
-    for (annotation, overlay) in session.annotations().iter().zip(&overlays) {
+    for (annotation, overlay) in session.annotations().iter().zip(overlays) {
+        if !include_graphs && session.graph_volume_mode(annotation.id).is_some() {
+            continue;
+        }
         match project_annotation_overlays(std::slice::from_ref(overlay), extent, &projector) {
             Ok(mut projected) => {
+                // Annotation strokes are navigation glyphs. A source calibrated in micrometres
+                // otherwise reduces the default 0.25-world-unit line to a few hundredths of
+                // a pixel, making a continuous graph appear as disconnected raster dots.
+                // This screen-space readability floor does not change source coordinates or
+                // any stored vessel/neuron radius.
+                for primitive in &mut projected {
+                    match primitive.kind {
+                        newvolim_render::PortableAnnotationPrimitiveKind::Segment => {
+                            primitive.radius = primitive.radius.max(1.0)
+                        }
+                        newvolim_render::PortableAnnotationPrimitiveKind::Point => {
+                            primitive.radius = primitive.radius.max(1.5)
+                        }
+                        _ => {}
+                    }
+                }
                 if session.is_landmark_annotation(annotation.id) {
                     for primitive in &mut projected {
                         if primitive.kind == newvolim_render::PortableAnnotationPrimitiveKind::Point
@@ -633,14 +720,20 @@ pub fn project_session_annotation_records(
                         }
                     }
                 }
-                if annotation.label.starts_with("\0rozt-object:") {
+                if session.graph_volume_mode(annotation.id) == Some(true)
+                    || annotation.label.starts_with("\0rozt-object:")
+                {
                     for primitive in &mut projected {
                         for vertex in &mut primitive.vertices {
                             vertex.ray_distance = 0.0;
                         }
                     }
                 }
-                records.append(&mut projected)
+                if graph_ribbons && session.graph_volume_mode(annotation.id) == Some(false) {
+                    records.extend(embedded_graph_ribbons(&projected));
+                } else {
+                    records.append(&mut projected);
+                }
             }
             // When a close camera crosses an annotation plane, a vertex can lie behind the
             // eye. The volume frame remains valid; only that overlay is unavailable.
@@ -652,6 +745,59 @@ pub fn project_session_annotation_records(
         }
     }
     Ok(records)
+}
+
+/// Camera-facing display ribbons at true graph depth, admitted as volume surface events.
+/// Width is a screen-space style, not an estimate of vessel caliber.
+fn embedded_graph_ribbons(
+    records: &[newvolim_render::PortableAnnotationPrimitive],
+) -> Vec<newvolim_render::PortableAnnotationPrimitive> {
+    use newvolim_render::{PortableAnnotationPrimitiveKind as Kind, ProjectedAnnotationVertex};
+    let mut output = Vec::with_capacity(records.len() * 2);
+    for record in records {
+        let a = record.vertices[0];
+        let b = if record.kind == Kind::Point {
+            a
+        } else {
+            record.vertices[1]
+        };
+        let dx = b.pixel[0] - a.pixel[0];
+        let dy = b.pixel[1] - a.pixel[1];
+        let length = dx.hypot(dy);
+        let radius = record.radius.max(1.0);
+        let offset = if length > 0.0001 {
+            [-dy / length * radius, dx / length * radius]
+        } else {
+            [radius, 0.0]
+        };
+        let shift = |v: ProjectedAnnotationVertex, x: f32, y: f32| ProjectedAnnotationVertex {
+            pixel: [v.pixel[0] + x, v.pixel[1] + y],
+            ray_distance: v.ray_distance,
+        };
+        let corners = if length > 0.0001 {
+            [
+                shift(a, offset[0], offset[1]),
+                shift(a, -offset[0], -offset[1]),
+                shift(b, -offset[0], -offset[1]),
+                shift(b, offset[0], offset[1]),
+            ]
+        } else {
+            [
+                shift(a, -radius, -radius),
+                shift(a, radius, -radius),
+                shift(a, radius, radius),
+                shift(a, -radius, radius),
+            ]
+        };
+        for indices in [[0, 1, 2], [0, 2, 3]] {
+            let mut triangle = *record;
+            triangle.kind = Kind::Triangle;
+            triangle.annotation_id |= 1_u32 << 31;
+            triangle.vertices = indices.map(|i| corners[i]);
+            output.push(triangle);
+        }
+    }
+    output
 }
 
 pub fn depth_aware_annotation_pick(
@@ -1672,6 +1818,42 @@ pub fn scene_route_frame_for_display(
     Ok((frame.attachments, frame.renderer))
 }
 
+/// Prepare detection geometry independently of the image attachments, then resolve it
+/// on the resident DVR output before vector annotations and the final readback.
+pub fn scene_route_frame_for_display_with_markers(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    markers: &newvolim_residency::points::MarkerSet,
+) -> Result<(palace_core::gpu::PortableFrameAttachments, RouteRenderer), String> {
+    if markers.points.is_empty() && markers.segments.is_empty() && markers.masks.is_empty() {
+        return scene_route_frame_for_display(session, request);
+    }
+    if session.portable_recorder().is_some() {
+        let controls = overlay_camera_controls(request)?;
+        let camera = session_marker_camera(session, controls)?;
+        let packet = newvolim_residency::points::prepare_scene_overlay_fragments(
+            request.width,
+            request.height,
+            &camera,
+            markers,
+        )?;
+        scene_route_frame_for_display(&session.with_prepared_scene_overlay(packet), request)
+    } else {
+        scene_route_frame_for_display(&session.with_deferred_portable_annotations(), request)
+    }
+}
+
+fn overlay_camera_controls(request: NativePortableDrawRequest) -> Result<CameraControls, String> {
+    CameraControls {
+        focus_xyz: request.focus_xyz,
+        orientation: request.orientation,
+        orbit_delta: [request.orbit_x, request.orbit_y],
+        zoom: request.zoom,
+    }
+    .validate()
+    .map_err(|e| e.to_string())
+}
+
 fn scene_route_frame_inner(
     session: &LocalSession,
     request: NativePortableDrawRequest,
@@ -1722,7 +1904,9 @@ fn scene_route_frame_inner(
         Vec::new()
     };
     if let Ok(scene) = palace_dvr_scene_from_native_camera(&packet) {
-        if let Ok(attachments) = render_palace_portable_scene_camera_draw(session, &scene) {
+        if let Ok((attachments, _, _)) =
+            palace_annotated_scene_on_adapter(session, request, &scene, None)
+        {
             return Ok(RouteFrame {
                 attachments,
                 rays,
@@ -1929,6 +2113,19 @@ fn composite_palace_scene_annotations_inner(
     if session.annotations().is_empty() {
         return Ok(frame);
     }
+    if let Some(packet) = session.portable_world_annotations() {
+        if frame.annotation_revision == Some(packet.cache_id()) {
+            return Ok(frame);
+        }
+        if let Some(recorder) = session.portable_recorder() {
+            return recorder.record_world_annotation_composite(
+                &frame,
+                packet,
+                portable_world_camera(session, request)?,
+                physical_surfaces_are_integrated,
+            );
+        }
+    }
     let size = desktop_frame_size(request.width, request.height, 1)?;
     let controls = CameraControls {
         focus_xyz: request.focus_xyz,
@@ -1941,11 +2138,23 @@ fn composite_palace_scene_annotations_inner(
     let root = session
         .dataset_root()
         .ok_or_else(|| "open a local OME-Zarr dataset before compositing annotations".to_owned())?;
-    let mut primitives = palace_annotation_primitives(session, &root, size, controls)?;
+    let mut primitives =
+        palace_annotation_primitives_for_route(session, &root, size, controls, false)?;
     if physical_surfaces_are_integrated {
         primitives.retain(|primitive| {
             primitive.kind() != palace_core::gpu::ProjectedPrimitiveKind::Triangle
                 || primitive.annotation_id() <= (1_u32 << 31)
+        });
+    }
+    // Hidden image volumes use an empty frame rather than the native world-graph pass.
+    // Large graph polylines can exceed the static GPU packet even when their raster work is
+    // small. Keep every segment and composite them with one global private-depth buffer.
+    if primitives.len() > palace_core::gpu::PortableAnnotationCompositeInput::MAX_PRIMITIVES {
+        return palace_core::gpu::PortableAnnotationCompositeInput::composite_sparse_cpu(
+            frame, primitives, 32_000_000,
+        )
+        .ok_or_else(|| {
+            "projected annotation overlay exceeds the sparse CPU work budget".to_owned()
         });
     }
     let input = palace_core::gpu::PortableAnnotationCompositeInput::new(frame, primitives)
@@ -1986,15 +2195,59 @@ pub fn composite_scene_overlays(
             Ok(frame)
         };
     }
-    let controls = CameraControls {
-        focus_xyz: request.focus_xyz,
-        orientation: request.orientation,
-        orbit_delta: [request.orbit_x, request.orbit_y],
-        zoom: request.zoom,
+    if frame.scene_overlay_revision.is_some() {
+        return if annotations {
+            composite_palace_scene_annotations_inner(
+                session,
+                request,
+                frame,
+                physical_surfaces_are_integrated,
+            )
+        } else {
+            Ok(frame)
+        };
     }
-    .validate()
-    .map_err(|error| error.to_string())?;
+    let controls = overlay_camera_controls(request)?;
     let camera = session_marker_camera(session, controls)?;
+    if let Some(recorder) = session.portable_recorder() {
+        if frame.annotation_revision.is_none() {
+            let overlay = newvolim_residency::points::prepare_scene_overlay_fragments(
+                request.width,
+                request.height,
+                &camera,
+                markers,
+            )?;
+            let vectors = if annotations {
+                session
+                    .portable_world_annotations()
+                    .map(|p| {
+                        Ok::<_, String>((
+                            p,
+                            portable_world_camera(session, request)?,
+                            physical_surfaces_are_integrated,
+                        ))
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
+            let frame =
+                recorder.composite_scene_overlays_and_world(&frame, Some(&overlay), vectors)?;
+            return if annotations {
+                composite_palace_scene_annotations_inner(
+                    session,
+                    request,
+                    frame,
+                    physical_surfaces_are_integrated,
+                )
+            } else {
+                Ok(frame)
+            };
+        }
+    }
+    if frame.annotation_revision.is_some() {
+        return Err("detection overlays must precede vector annotations".into());
+    }
     newvolim_residency::points::overlay_marker_set_with_volume_depth(
         &mut frame.rgba,
         &frame.first_opacity_distance,
@@ -2278,7 +2531,7 @@ pub fn prepare_demand_scene(
     request: NativePortableDrawRequest,
     levels: &[u32],
 ) -> Result<PreparedDemandScene, String> {
-    prepare_demand_scene_inner(session, request, levels, true)
+    prepare_demand_scene_inner(session, request, levels, true, LayerRenderLimits::new(4, 4))
 }
 
 fn prepare_demand_scene_inner(
@@ -2286,6 +2539,7 @@ fn prepare_demand_scene_inner(
     request: NativePortableDrawRequest,
     levels: &[u32],
     include_rays: bool,
+    limits: LayerRenderLimits,
 ) -> Result<PreparedDemandScene, String> {
     let size = desktop_frame_size(request.width, request.height, 1)?;
     let controls = CameraControls {
@@ -2299,7 +2553,6 @@ fn prepare_demand_scene_inner(
     session
         .dataset_root()
         .ok_or_else(|| "open a local OME-Zarr dataset before rendering".to_owned())?;
-    let limits = LayerRenderLimits::new(4, 4);
     // The plan's requests, one per visible image layer in scene order, each at its own level.
     let requests = session
         .local_layer_render_requests_at_levels(limits, levels)
@@ -2385,12 +2638,18 @@ fn prepare_demand_scene_inner(
                     && primitive.annotation_id() > (1_u32 << 31)
             })
             .collect::<Vec<_>>();
-        palace_core::gpu::projected_triangle_surface_events(
-            size.width,
-            size.height,
-            &physical_surfaces,
-        )
-        .ok_or("physical surface projection exceeds the frame extent")?
+        if physical_surfaces.is_empty() {
+            // An empty event table is the scene contract's compact "no surfaces" form. Building
+            // and then cloning one `None` per pixel cost several MiB on every ordinary frame.
+            Vec::new()
+        } else {
+            palace_core::gpu::projected_triangle_surface_events(
+                size.width,
+                size.height,
+                &physical_surfaces,
+            )
+            .ok_or("physical surface projection exceeds the frame extent")?
+        }
     } else {
         Vec::new()
     };
@@ -2616,8 +2875,8 @@ pub fn demand_driven_scene_camera_draw_with_rays_at_levels(
     if request.zoom >= 1.0 || demand_scene_whole_level_may_fit(session, levels)? {
         match full_level_scene_inputs(session, request, levels) {
             Ok((input, table, rays)) => {
-                let (frame, _, requests) = palace_demand_scene_on_adapter(session, &input, &table)
-                    .ok_or("full-level scene render needs an eligible WGPU adapter")?;
+                let (frame, _, requests) =
+                    palace_annotated_scene_on_adapter(session, request, &input, Some(&table))?;
                 if requests.iter().any(|word| *word != u32::MAX) {
                     return Err("full-level scene render reported a missing chunk".into());
                 }
@@ -2710,8 +2969,7 @@ fn demand_scene_feedback_at_levels(
             // Feedback passes intentionally never map their frame-sized output. Once residency
             // is complete, execute exactly one presentation pass and read its colour/depth.
             let (frame, _, final_requests) =
-                palace_demand_scene_on_adapter(session, &input, &table)
-                    .ok_or("demand-driven scene presentation needs an eligible WGPU adapter")?;
+                palace_annotated_scene_on_adapter(session, request, &input, Some(&table))?;
             if final_requests.iter().any(|word| *word != u32::MAX) {
                 return Err("complete residency changed before presentation".into());
             }
@@ -2796,6 +3054,12 @@ pub fn full_level_scene_inputs(
 > {
     let mut scene = prepare_demand_scene(session, request, levels)?;
     for (layer_index, _, tag, residency) in scene.loops.iter_mut() {
+        // `prepare_demand_scene` may seed an exact recent working set so camera-local demand can
+        // converge in one validation pass. Full-level planning is different: the complete set is
+        // authoritative, not feedback. Rebuild that plan from empty so feeding the already-seeded
+        // keys cannot be mistaken for a shader requesting resident chunks (Desynchronized).
+        // Page assembly below still finds and reuses the cached pages by the resulting exact plan.
+        residency.reset();
         let grid = scene.layers[*layer_index].grid;
         let counts = grid.counts_xyz();
         let keys = (0..counts[0] * counts[1] * counts[2])
@@ -4177,7 +4441,7 @@ pub fn demand_scene_plan(
     ),
     String,
 > {
-    demand_scene_plan_inner(session, request, levels, true)
+    demand_scene_plan_inner(session, request, levels, true, true)
 }
 
 /// The small plan sent to the browser. Its fitted camera replaces the per-pixel ray response.
@@ -4186,7 +4450,108 @@ pub fn demand_scene_plan_only(
     request: NativePortableDrawRequest,
     levels: Option<&[u32]>,
 ) -> Result<newvolim_residency::ScenePlan, String> {
-    demand_scene_plan_inner(session, request, levels, false).map(|(plan, _)| plan)
+    demand_scene_plan_inner(session, request, levels, false, true).map(|(plan, _)| plan)
+}
+
+/// Source metadata for 2D WebGL assembly. Unlike a 3D render plan this remains available when a
+/// store exceeds Palace's four-page volume bound; the browser requests only plane-intersecting
+/// chunks and therefore does not inherit that unrelated admission failure.
+pub fn source_chunk_plan_only(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    levels: &[u32],
+) -> Result<newvolim_residency::SourcePlan, String> {
+    // A 2D source manifest is display-neutral: all channels of every visible image layer are
+    // listed even when a channel is currently hidden. WebGL can therefore toggle visibility,
+    // colour and windows without asking the server to rebuild a pixel/metadata recipe.
+    let mut source_session = session.clone();
+    for layer in session
+        .layer_channels()
+        .into_iter()
+        .filter(|layer| layer.visible)
+    {
+        for (channel_index, channel) in layer.channels.into_iter().enumerate() {
+            let state = ChannelState {
+                enabled: true,
+                color_srgb: channel.color_srgb,
+                window: ChannelWindow::new(channel.window_start, channel.window_end)
+                    .map_err(|error| format!("channel window: {error:?}"))?,
+                opacity: channel.opacity,
+                inverted: channel.inverted,
+                volume_mode: newvolim_scene::ChannelVolumeMode::Volume,
+                isosurface_value: ((channel.window_start + channel.window_end) * 0.5) as f32,
+            };
+            source_session
+                .set_source_manifest_channel_state(
+                    newvolim_scene::LayerId(layer.layer_id),
+                    channel_index,
+                    state,
+                )
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    // Validate the public extent contract even though a source manifest contains no camera.
+    desktop_frame_size(request.width, request.height, 1)?;
+    let requests = source_session
+        .local_layer_render_requests_at_levels(
+            LayerRenderLimits::new(usize::MAX, usize::MAX),
+            levels,
+        )
+        .map_err(|error| error.to_string())?;
+    let sources = source_session.layer_channels();
+    let mut ordinal = 0_u32;
+    let layers = requests
+        .into_iter()
+        .zip(levels.iter().copied())
+        .map(|(request, level)| {
+            let identity = sources
+                .iter()
+                .find(|source| source.layer_id == request.layer.layer_id.0)
+                .ok_or_else(|| {
+                    format!(
+                        "image layer {} has no source identity",
+                        request.layer.layer_id.0
+                    )
+                })?;
+            let channels = request
+                .layer
+                .channels
+                .into_iter()
+                .map(|channel| {
+                    let current = ordinal;
+                    ordinal = ordinal
+                        .checked_add(1)
+                        .ok_or_else(|| "source plan channel ordinal overflow".to_owned())?;
+                    Ok(newvolim_residency::SourcePlanChannel {
+                        source_index: channel.source_index,
+                        ordinal: current,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Ok(newvolim_residency::SourcePlanLayer {
+                layer_id: request.layer.layer_id.0,
+                source_key: serde_json::to_string(&(
+                    &identity.dataset_id,
+                    &identity.source_revision,
+                    source_session.timepoint(),
+                ))
+                .map_err(|error| error.to_string())?,
+                scalar_encoding: palace_scalar_encoding(
+                    portable_scalar_type(&request.source.dtype)
+                        .map_err(|error| error.to_string())?,
+                ) as u32,
+                level,
+                dimensions_xyz: std::array::from_fn(|axis| {
+                    request.source.spatial_shape(axis) as u32
+                }),
+                chunk_shape_xyz: std::array::from_fn(|axis| {
+                    request.source.spatial_chunk_shape(axis) as u32
+                }),
+                channels,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(newvolim_residency::SourcePlan { layers })
 }
 
 fn demand_scene_plan_inner(
@@ -4194,6 +4559,7 @@ fn demand_scene_plan_inner(
     request: NativePortableDrawRequest,
     levels: Option<&[u32]>,
     include_rays: bool,
+    enforce_three_d_admission: bool,
 ) -> Result<
     (
         newvolim_residency::ScenePlan,
@@ -4201,8 +4567,10 @@ fn demand_scene_plan_inner(
     ),
     String,
 > {
-    if let Some(reason) = session.three_d_unrenderable() {
-        return Err(reason);
+    if enforce_three_d_admission {
+        if let Some(reason) = session.three_d_unrenderable() {
+            return Err(reason);
+        }
     }
     if !session.has_visible_image_layer() {
         return hidden_scene_plan(session, request).map(|plan| (plan, Vec::new()));
@@ -4220,7 +4588,14 @@ fn demand_scene_plan_inner(
         Some(levels) => levels.to_vec(),
         None => demand_scene_levels_fitting(session, size, controls)?,
     };
-    let scene = prepare_demand_scene_inner(session, request, &levels, include_rays)?;
+    let limits = if enforce_three_d_admission {
+        LayerRenderLimits::new(4, 4)
+    } else {
+        // WebGL2 composites layers and channels in repeated draw calls; it does not inherit the
+        // statically-bound four-by-four Palace pipeline limit.
+        LayerRenderLimits::new(usize::MAX, usize::MAX)
+    };
+    let scene = prepare_demand_scene_inner(session, request, &levels, include_rays, limits)?;
     let level_counts = demand_scene_level_counts(session)?;
     let (reference_transform, reference_dimensions) = fixed_reference_geometry(session)?;
     let dimensions_zyx = [
@@ -4332,7 +4707,9 @@ pub fn layer_chunk_words(
     if chunks_xyz.is_empty() {
         return Ok(Vec::new());
     }
-    let limits = LayerRenderLimits::new(4, 4);
+    // Raw source consumers composite in WebGL/WebGPU and are not constrained by Palace's
+    // statically bound four-layer/four-channel shader interface.
+    let limits = LayerRenderLimits::new(usize::MAX, usize::MAX);
     let request = session
         .local_layer_render_requests_at_level(limits, level)
         .map_err(|error| error.to_string())?
@@ -4363,6 +4740,160 @@ pub fn layer_chunk_words(
         )
         .map(|words| words.iter().map(|words| words.as_ref().clone()).collect())
         .map_err(|error| error.to_string())
+}
+
+/// Native-width X-fastest XYZ chunks for the raw 2D WebGL compositor. This shares the same
+/// source planning and decoded cache as [`layer_chunk_words`] but avoids widening u8/u16 pixels.
+pub fn layer_chunk_native(
+    session: &LocalSession,
+    layer_id: u64,
+    level: u32,
+    source_index: u32,
+    chunks_xyz: &[[u32; 3]],
+) -> Result<(crate::session::NativeChunkScalar, Vec<Vec<u8>>), String> {
+    if chunks_xyz.is_empty() {
+        return Err("native chunk request is empty".into());
+    }
+    let limits = LayerRenderLimits::new(usize::MAX, usize::MAX);
+    let request = session
+        .local_layer_render_requests_at_level(limits, level)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|request| request.layer.layer_id.0 == layer_id)
+        .ok_or_else(|| format!("layer {layer_id} is not in the render plan"))?;
+    let counts: [u32; 3] = std::array::from_fn(|axis| {
+        request
+            .source
+            .spatial_shape(axis)
+            .div_ceil(request.source.spatial_chunk_shape(axis).max(1)) as u32
+    });
+    let indices = chunks_xyz
+        .iter()
+        .map(|chunk| {
+            (chunk[0] < counts[0] && chunk[1] < counts[1] && chunk[2] < counts[2])
+                .then(|| chunk[0] + counts[0] * (chunk[1] + counts[1] * chunk[2]))
+                .ok_or_else(|| format!("chunk {chunk:?} is outside the {counts:?} grid"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    session
+        .layer_chunk_native_cached(
+            limits,
+            newvolim_scene::LayerId(layer_id),
+            level,
+            source_index,
+            &indices,
+        )
+        .map(|(scalar, chunks)| {
+            (
+                scalar,
+                chunks.iter().map(|bytes| bytes.as_ref().clone()).collect(),
+            )
+        })
+        .map_err(|error| error.to_string())
+}
+
+/// Native-width pixels for one orthogonal plane through each requested XYZ chunk. The decoded
+/// source cache remains three-dimensional, but the browser receives only values it can display.
+/// `cut` is a source-level voxel coordinate on `cut_axis`; `h_axis` and `v_axis` define output
+/// row order, with the horizontal coordinate fastest.
+pub fn layer_chunk_native_plane(
+    session: &LocalSession,
+    layer_id: u64,
+    level: u32,
+    source_index: u32,
+    chunks_xyz: &[[u32; 3]],
+    h_axis: usize,
+    v_axis: usize,
+    cut_axis: usize,
+    cut: u32,
+) -> Result<(crate::session::NativeChunkScalar, Vec<Vec<u8>>), String> {
+    let axes = [h_axis, v_axis, cut_axis];
+    if axes.iter().any(|axis| *axis >= 3)
+        || h_axis == v_axis
+        || h_axis == cut_axis
+        || v_axis == cut_axis
+    {
+        return Err("plane axes must be a permutation of XYZ".into());
+    }
+    let limits = LayerRenderLimits::new(usize::MAX, usize::MAX);
+    let request = session
+        .local_layer_render_requests_at_level(limits, level)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|request| request.layer.layer_id.0 == layer_id)
+        .ok_or_else(|| format!("layer {layer_id} is not in the render plan"))?;
+    let dimensions =
+        std::array::from_fn::<_, 3, _>(|axis| request.source.spatial_shape(axis) as u32);
+    let chunk_shape =
+        std::array::from_fn::<_, 3, _>(|axis| request.source.spatial_chunk_shape(axis) as u32);
+    if cut >= dimensions[cut_axis] {
+        return Err(format!(
+            "plane cut {cut} is outside source dimension {}",
+            dimensions[cut_axis]
+        ));
+    }
+    let counts =
+        std::array::from_fn::<_, 3, _>(|axis| dimensions[axis].div_ceil(chunk_shape[axis]));
+    let chunk_indices = chunks_xyz
+        .iter()
+        .map(|chunk| {
+            (chunk[0] < counts[0] && chunk[1] < counts[1] && chunk[2] < counts[2])
+                .then(|| chunk[0] + counts[0] * (chunk[1] + counts[1] * chunk[2]))
+                .ok_or_else(|| format!("chunk {chunk:?} is outside the {counts:?} grid"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let (scalar, chunks) = session
+        .layer_chunk_native_cached(
+            limits,
+            newvolim_scene::LayerId(layer_id),
+            level,
+            source_index,
+            &chunk_indices,
+        )
+        .map_err(|error| error.to_string())?;
+    let width = scalar.bytes();
+    let planes = chunks_xyz
+        .iter()
+        .zip(chunks)
+        .map(|(chunk_xyz, bytes)| {
+            let origin = std::array::from_fn::<_, 3, _>(|axis| chunk_xyz[axis] * chunk_shape[axis]);
+            let extent = std::array::from_fn::<_, 3, _>(|axis| {
+                chunk_shape[axis].min(dimensions[axis].saturating_sub(origin[axis]))
+            });
+            if cut < origin[cut_axis] || cut >= origin[cut_axis] + extent[cut_axis] {
+                return Err(format!(
+                    "chunk {chunk_xyz:?} does not intersect plane cut {cut}"
+                ));
+            }
+            let expected = extent
+                .iter()
+                .try_fold(width, |bytes, extent| bytes.checked_mul(*extent as usize));
+            if expected != Some(bytes.len()) {
+                return Err(format!(
+                    "chunk {chunk_xyz:?} has {} native bytes, expected {:?}",
+                    bytes.len(),
+                    expected
+                ));
+            }
+            let local_cut = cut - origin[cut_axis];
+            let mut output =
+                Vec::with_capacity(extent[h_axis] as usize * extent[v_axis] as usize * width);
+            for v in 0..extent[v_axis] {
+                for h in 0..extent[h_axis] {
+                    let mut local = [0_u32; 3];
+                    local[h_axis] = h;
+                    local[v_axis] = v;
+                    local[cut_axis] = local_cut;
+                    let index = local[0] as usize
+                        + extent[0] as usize
+                            * (local[1] as usize + extent[1] as usize * local[2] as usize);
+                    output.extend_from_slice(&bytes[index * width..(index + 1) * width]);
+                }
+            }
+            Ok(output)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok((scalar, planes))
 }
 
 /// Owner identifiers reserved per channel, so two channels' planned pages can never alias.
@@ -4610,6 +5141,76 @@ fn demand_scene_step_fitting_rays(
     // Leave a few ulps of headroom: `ceil(span / step)` is the admission check and division can
     // otherwise round just above the integer limit on a boundary case.
     nominal_step.max(bounded * (1.0 + 4.0 * f32::EPSILON))
+}
+
+fn portable_world_camera(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+) -> Result<palace_core::gpu::world_annotation::WorldAnnotationCamera, String> {
+    let controls = CameraControls {
+        focus_xyz: request.focus_xyz,
+        orientation: request.orientation,
+        orbit_delta: [request.orbit_x, request.orbit_y],
+        zoom: request.zoom,
+    }
+    .validate()
+    .map_err(|e| e.to_string())?;
+    let (basis, spacing) = fitted_session_basis(session, controls)?;
+    let calibration = session
+        .portable_level_transform(0)
+        .map_err(|e| e.to_string())?;
+    let origin = calibration.world_to_voxel([0.; 3]);
+    let radius_axes_zyx = std::array::from_fn(|k| {
+        let mut axis = [0.; 3];
+        axis[k] = 1.;
+        let point = calibration.world_to_voxel(axis);
+        std::array::from_fn(|j| (point[2 - j] - origin[2 - j]) as f32 * spacing[2 - j])
+    });
+    let camera = palace_core::gpu::world_annotation::WorldAnnotationCamera {
+        origin_zyx: basis.origin,
+        forward_zyx: basis.forward,
+        right_zyx: basis.right,
+        up_zyx: basis.up,
+        focal_scale: basis.focal_scale,
+        radius_axes_zyx,
+    };
+    camera.validate()?;
+    Ok(camera)
+}
+
+fn palace_annotated_scene_on_adapter(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    scene: &palace_core::gpu::PortableDvrSceneFrameInput,
+    table: Option<&palace_core::gpu::PortablePageTable>,
+) -> Result<
+    (
+        palace_core::gpu::PortableFrameAttachments,
+        Vec<u32>,
+        Vec<u32>,
+    ),
+    String,
+> {
+    let recorder = session
+        .portable_recorder()
+        .ok_or("scene presentation needs an eligible WGPU adapter")?;
+    let vectors = session
+        .portable_world_annotations()
+        .filter(|_| session.portable_annotation_fusion_enabled())
+        .map(|p| Ok::<_, String>((p, portable_world_camera(session, request)?, table.is_some())))
+        .transpose()?;
+    if vectors.is_some() || session.prepared_scene_overlay().is_some() {
+        recorder.record_dvr_scene_with_overlays(
+            scene,
+            table,
+            4096,
+            16,
+            vectors,
+            session.prepared_scene_overlay(),
+        )
+    } else {
+        recorder.record_dvr_scene_frame_with_residency(scene, table, 4096, 16)
+    }
 }
 
 pub fn palace_demand_scene_on_adapter(
@@ -5061,6 +5662,82 @@ mod tests {
         assert_eq!(
             rgba_over_black_rgb(&[255, 255, 255, 144, 200, 100, 50, 128, 7, 8, 9, 0]),
             vec![144, 144, 144, 100, 50, 25, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn source_chunk_plan_lists_more_than_four_channels_without_relaxing_volume_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("six-channel.zarr");
+        crate::session::write_placement_test_store(&root, 6, 1, [1.0; 3]);
+        // Match a normal many-channel microscopy image: all channels exist, but only one is in
+        // the initial display recipe. The source manifest must still enumerate the other five.
+        let metadata_path = root.join("zarr.json");
+        let mut metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&metadata_path).unwrap()).unwrap();
+        for (index, channel) in metadata["attributes"]["omero"]["channels"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            channel["active"] = serde_json::json!(index == 0);
+        }
+        std::fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+        let mut session = LocalSession::default();
+        session.open_local_omezarr(&root).unwrap();
+        session.prepare_default_portable_image_layer().unwrap();
+        let request = NativePortableDrawRequest {
+            focus_xyz: None,
+            orientation: None,
+            origin_xyz: [0; 3],
+            extent_xyz: [1; 3],
+            width: 32,
+            height: 24,
+            orbit_x: 0,
+            orbit_y: 0,
+            zoom: 1.0,
+        };
+
+        let plan = source_chunk_plan_only(&session, request, &[0]).unwrap();
+        assert_eq!(plan.layers.len(), 1);
+        assert_eq!(plan.layers[0].channels.len(), 6);
+        assert_eq!(
+            session.layer_channels()[0]
+                .channels
+                .iter()
+                .filter(|channel| channel.enabled)
+                .count(),
+            1,
+            "building a display-neutral source plan must not mutate renderer state"
+        );
+        let layer = newvolim_scene::LayerId(plan.layers[0].layer_id);
+        for index in 1..4 {
+            let channel = session.layer_channels()[0].channels[index].clone();
+            let state = ChannelState {
+                enabled: true,
+                color_srgb: channel.color_srgb,
+                window: ChannelWindow::new(channel.window_start, channel.window_end).unwrap(),
+                opacity: channel.opacity,
+                inverted: channel.inverted,
+                volume_mode: newvolim_scene::ChannelVolumeMode::Volume,
+                isosurface_value: ((channel.window_start + channel.window_end) * 0.5) as f32,
+            };
+            session.set_channel_state(layer, index, state).unwrap();
+        }
+        let channel = session.layer_channels()[0].channels[4].clone();
+        let fifth = ChannelState {
+            enabled: true,
+            color_srgb: channel.color_srgb,
+            window: ChannelWindow::new(channel.window_start, channel.window_end).unwrap(),
+            opacity: channel.opacity,
+            inverted: channel.inverted,
+            volume_mode: newvolim_scene::ChannelVolumeMode::Volume,
+            isosurface_value: ((channel.window_start + channel.window_end) * 0.5) as f32,
+        };
+        assert!(
+            session.set_channel_state(layer, 4, fifth).is_err(),
+            "the source manifest must not relax Palace's volume channel limit"
         );
     }
 
@@ -6509,6 +7186,12 @@ mod tests {
         let (_, _, rays, levels) = full_level_scene_inputs_fitting(&session, request).unwrap();
         assert_eq!(levels, vec![1]);
         assert_eq!(rays.len(), 640 * 480);
+        // The first assembly cached the exact full-level plan. Repeating it must reuse those
+        // pages rather than feeding resident keys back to the feedback loop as fresh misses.
+        let (_, _, repeated_rays, repeated_levels) =
+            full_level_scene_inputs_fitting(&session, request).unwrap();
+        assert_eq!(repeated_levels, levels);
+        assert_eq!(repeated_rays.len(), rays.len());
     }
 
     /// At a pane-sized frame the camera picks level zero, whose working set exceeds the four
@@ -7040,6 +7723,61 @@ mod tests {
     }
 
     #[test]
+    fn cached_annotation_calibration_matches_ngff_projection() {
+        let dir = tempfile::tempdir().unwrap();
+        let root =
+            chunked_two_level_store(dir.path(), [(32, 32, 16), (16, 16, 8)], [1, 16, 16, 16]);
+        let file = root.join("zarr.json");
+        let mut metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        metadata["attributes"]["multiscales"][0]["datasets"][0]["coordinateTransformations"] = serde_json::json!([
+            {"type":"scale","scale":[1.,0.7,1.3,2.1]},
+            {"type":"translation","translation":[0.,-5.,7.,-11.]}
+        ]);
+        std::fs::write(&file, serde_json::to_vec(&metadata).unwrap()).unwrap();
+        let mut session = LocalSession::default();
+        session.open_local_omezarr(&root).unwrap();
+        session.prepare_default_portable_image_layer().unwrap();
+        let controls = CameraControls::default();
+        let (basis, spacing) = fitted_session_basis(&session, controls).unwrap();
+        let fast = FittedAnnotationProjector {
+            calibration: session.portable_level_transform(0).unwrap(),
+            shape: session.summary().voxel_shape_xyz.unwrap(),
+            basis,
+            spacing_zyx: [spacing[2], spacing[1], spacing[0]],
+            size: FrameSize::new(320, 240).unwrap(),
+        };
+        for i in 0..257 {
+            let voxel = [
+                1. + (i * 17 % 29) as f64,
+                1. + (i * 13 % 29) as f64,
+                1. + (i * 7 % 13) as f64,
+            ];
+            let world = fast.calibration.voxel_to_world(voxel);
+            let old = session.physical_point_voxel_xyz_f64(world).unwrap();
+            let expected = palace_frame::project_point_with_basis(
+                basis,
+                fast.size,
+                [
+                    old[2] as f32 * spacing[2],
+                    old[1] as f32 * spacing[1],
+                    old[0] as f32 * spacing[0],
+                ],
+            );
+            let actual = fast.projection(world);
+            assert_eq!(actual.is_some(), expected.is_some());
+            if let (Some(a), Some(b)) = (actual, expected) {
+                assert!((a.pixel[0] - b.pixel[0]).abs() < 0.0001);
+                assert!((a.pixel[1] - b.pixel[1]).abs() < 0.0001);
+                assert!((a.ray_distance - b.ray_distance).abs() < 0.0001);
+            }
+        }
+        let outside = fast.calibration.voxel_to_world([-1., 5., 5.]);
+        assert!(fast.projection(outside).is_none());
+        assert!(session.physical_point_voxel_xyz_f64(outside).is_err());
+    }
+
+    #[test]
     fn native_annotation_pick_respects_the_renderer_depth_bound() {
         let visible = Annotation::new(
             newvolim_scene::AnnotationId(4),
@@ -7066,6 +7804,397 @@ mod tests {
         assert_eq!(
             depth_aware_annotation_pick(&[visible], ray, 0.9).unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn portable_fallback_composites_world_graphs_without_changing_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let root =
+            chunked_two_level_store(dir.path(), [(32, 32, 16), (16, 16, 8)], [1, 16, 16, 16]);
+        let mut session = LocalSession::default();
+        session.open_local_omezarr(&root).unwrap();
+        session.prepare_default_portable_image_layer().unwrap();
+        let mut graph: newvolim_protocol::TraceGraphData = serde_json::from_value(serde_json::json!({
+            "graphId":"fallback", "coordinateSystem":{"id":"test","datasetId":"test","sourceRevision":"r","axes":["x","y","z"],"units":[null,null,null],"space":"levelZeroVoxelCenter"},
+            "showThroughVolume":true,
+            "nodes":[{"id":"a","position":[8.,16.,8.]},{"id":"b","position":[24.,16.,8.]}],
+            "edges":[{"id":"ab","source":"a","target":"b"}]
+        })).unwrap();
+        let item = |g| newvolim_scene::qupath::Annotation {
+            semantic: Some(newvolim_protocol::AnnotationSemantic::Graph(g)),
+            ..Default::default()
+        };
+        session
+            .set_qupath_annotations(&[item(graph.clone())])
+            .unwrap();
+        assert!(session.world_graph_annotations().is_some());
+        let request = NativePortableDrawRequest {
+            focus_xyz: None,
+            orientation: None,
+            origin_xyz: [0; 3],
+            extent_xyz: [1; 3],
+            width: 64,
+            height: 48,
+            orbit_x: 0,
+            orbit_y: 0,
+            zoom: 1.,
+        };
+        let size = FrameSize::new(64, 48).unwrap();
+        let controls = CameraControls {
+            focus_xyz: None,
+            orientation: None,
+            orbit_delta: [0, 0],
+            zoom: 1.,
+        }
+        .validate()
+        .unwrap();
+        // The optimized native path still omits graphs from its projected copy.
+        assert!(
+            palace_annotation_primitives(&session, &root, size, controls)
+                .unwrap()
+                .is_empty()
+        );
+        let frame = palace_core::gpu::PortableFrameAttachments::new(
+            64,
+            48,
+            [0, 0, 0, 255].repeat(64 * 48),
+            vec![0.001; 64 * 48],
+        )
+        .unwrap();
+        let output = composite_palace_scene_annotations(&session, request, frame.clone()).unwrap();
+        assert_ne!(
+            output.rgba, frame.rgba,
+            "portable fallback must draw its graph"
+        );
+        assert_eq!(output.first_opacity_distance, frame.first_opacity_distance);
+        graph.show_through_volume = false;
+        session.set_qupath_annotations(&[item(graph)]).unwrap();
+        let hidden = composite_palace_scene_annotations(&session, request, frame.clone()).unwrap();
+        assert_eq!(
+            hidden.rgba, frame.rgba,
+            "embedded graph respects opaque foreground depth"
+        );
+        assert_eq!(hidden.first_opacity_distance, frame.first_opacity_distance);
+    }
+
+    #[test]
+    #[ignore = "requires a local WGPU adapter"]
+    fn fused_detection_overlays_precede_complete_graphs_with_one_final_frame() {
+        use newvolim_residency::points::{
+            overlay_marker_set_with_volume_depth, MarkerPoint, MarkerSet, MaskVolume,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root =
+            chunked_two_level_store(dir.path(), [(32, 32, 16), (16, 16, 8)], [1, 16, 16, 16]);
+        let mut session = LocalSession::default();
+        session.open_local_omezarr(&root).unwrap();
+        session.prepare_default_portable_image_layer().unwrap();
+        let points: Vec<_> = (0..=5000)
+            .map(|i| {
+                let t = i as f64 / 5000.;
+                [8. + 16. * t, 16. + 3. * (t * 10.).sin(), 8.]
+            })
+            .collect();
+        let graph:newvolim_protocol::TraceGraphData=serde_json::from_value(serde_json::json!({"graphId":"overlay-order","coordinateSystem":{"id":"test","datasetId":"test","sourceRevision":"r","axes":["x","y","z"],"units":[null,null,null],"space":"levelZeroVoxelCenter"},"showThroughVolume":true,"nodes":[{"id":"a","position":points[0]},{"id":"b","position":points[5000]}],"edges":[{"id":"ab","source":"a","target":"b","points":points}]})).unwrap();
+        session
+            .set_qupath_annotations(&[newvolim_scene::qupath::Annotation {
+                semantic: Some(newvolim_protocol::AnnotationSemantic::Graph(graph)),
+                ..Default::default()
+            }])
+            .unwrap();
+        let request = NativePortableDrawRequest {
+            focus_xyz: None,
+            orientation: None,
+            origin_xyz: [0; 3],
+            extent_xyz: [1; 3],
+            width: 64,
+            height: 48,
+            orbit_x: 0,
+            orbit_y: 0,
+            zoom: 1.,
+        };
+        let markers = MarkerSet {
+            points: vec![MarkerPoint {
+                position_zyx: [8., 16., 16.],
+                radius_world: 3.,
+                radius_pixels: 4.,
+                rgba: [20, 50, 230, 255],
+            }],
+            masks: vec![MaskVolume {
+                cache_id: 30,
+                placement: newvolim_protocol::RigidPlacement::IDENTITY,
+                dimensions_xyz: [32, 32, 16],
+                occupied_min_xyz: [0; 3],
+                occupied_max_xyz: [32, 32, 16],
+                voxel_size_xyz: [1.; 3],
+                occupancy: vec![255; 2048].into(),
+                palette_indices: Vec::new().into(),
+                palette: Vec::new().into(),
+                rgba: [90, 220, 40, 140],
+                shaded: true,
+                surface_only: false,
+                exclude_volume_boundary: false,
+            }],
+            ..Default::default()
+        };
+        let controls = overlay_camera_controls(request).unwrap();
+        let camera = session_marker_camera(&session, controls).unwrap();
+        let primitives = palace_annotation_primitives_for_route(
+            &session,
+            &root,
+            FrameSize::new(64, 48).unwrap(),
+            controls,
+            false,
+        )
+        .unwrap();
+        assert!(primitives.len() > 4096);
+        let deferred = session.with_deferred_portable_annotations();
+        let (base, _) =
+            demand_driven_scene_camera_draw_with_rays_at_levels(&deferred, request, &[0]).unwrap();
+        for hidden in [false, true] {
+            let base = if hidden {
+                empty_scene_frame(request).unwrap()
+            } else {
+                base.clone()
+            };
+            let mut expected = base.clone();
+            overlay_marker_set_with_volume_depth(
+                &mut expected.rgba,
+                &expected.first_opacity_distance,
+                64,
+                48,
+                &camera,
+                &markers,
+            )
+            .unwrap();
+            let expected =
+                palace_core::gpu::PortableAnnotationCompositeInput::composite_sparse_cpu(
+                    expected,
+                    primitives.clone(),
+                    32_000_000,
+                )
+                .unwrap();
+            let actual = if hidden {
+                composite_scene_overlays(&session, request, base.clone(), &markers, true, false)
+                    .unwrap()
+            } else {
+                let (frame, route) =
+                    scene_route_frame_for_display_with_markers(&session, request, &markers)
+                        .unwrap();
+                assert!(frame.scene_overlay_revision.is_some());
+                assert!(frame.annotation_revision.is_some());
+                composite_scene_overlays(
+                    &session,
+                    request,
+                    frame,
+                    &markers,
+                    true,
+                    matches!(route, RouteRenderer::Demand),
+                )
+                .unwrap()
+            };
+            assert!(actual.scene_overlay_revision.is_some());
+            assert!(actual.annotation_revision.is_some());
+            assert_eq!(actual.first_opacity_distance, base.first_opacity_distance);
+            let mismatch = actual
+                .rgba
+                .iter()
+                .zip(&expected.rgba)
+                .enumerate()
+                .find(|(_, (a, b))| a.abs_diff(**b) > 1);
+            assert!(mismatch.is_none(), "hidden={hidden}, mismatch={mismatch:?}");
+            let repeat =
+                composite_scene_overlays(&session, request, actual.clone(), &markers, true, false)
+                    .unwrap();
+            assert_eq!(
+                actual, repeat,
+                "the GPU receipts must prevent duplicate overlays"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a local WGPU adapter"]
+    fn fused_annotation_outside_reference_image_remains_pickable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root =
+            chunked_two_level_store(dir.path(), [(32, 32, 16), (16, 16, 8)], [1, 16, 16, 16]);
+        let mut session = LocalSession::default();
+        session.open_local_omezarr(&root).unwrap();
+        session.prepare_default_portable_image_layer().unwrap();
+        let request = NativePortableDrawRequest {
+            focus_xyz: None,
+            orientation: None,
+            origin_xyz: [0; 3],
+            extent_xyz: [1; 3],
+            width: 64,
+            height: 48,
+            orbit_x: 0,
+            orbit_y: 0,
+            zoom: 1.,
+        };
+        let controls = CameraControls::default();
+        let (basis, spacing) = fitted_session_basis(&session, controls).unwrap();
+        let size = FrameSize::new(64, 48).unwrap();
+        let voxel = [-2., 16., 8.];
+        let physical = session
+            .portable_level_transform(0)
+            .unwrap()
+            .voxel_to_world(voxel);
+        let projection = palace_frame::project_point_with_basis(
+            basis,
+            size,
+            [
+                voxel[2] as f32 * spacing[2],
+                voxel[1] as f32 * spacing[1],
+                voxel[0] as f32 * spacing[0],
+            ],
+        )
+        .unwrap();
+        let x = projection.pixel[0].round() as usize;
+        let y = projection.pixel[1].round() as usize;
+        assert!(x < 64 && y < 48);
+        let index = y * 64 + x;
+        let initial = scene_route_frame(&session, request).unwrap();
+        let ray = initial.rays[index];
+        let distance = (0..3)
+            .map(|k| (physical[k] - ray.origin[k]) * ray.direction[k])
+            .sum();
+        let id = place_on_ray(
+            &mut session,
+            "outside-reference",
+            ray.origin,
+            ray.direction,
+            distance,
+        );
+        let point = std::array::from_fn(|k| ray.origin[k] + ray.direction[k] * distance);
+        assert!(
+            session.physical_point_voxel_xyz_f64(point).is_err(),
+            "the case must be outside image sampling bounds"
+        );
+        let frame = scene_route_frame(&session, request).unwrap();
+        assert!(frame.attachments.annotation_revision.is_some());
+        assert_eq!(
+            &frame.attachments.rgba[index * 4..index * 4 + 4],
+            &[255, 216, 72, 255]
+        );
+        assert_eq!(
+            pick_in_route_frame(&frame, index, session.annotations())
+                .unwrap()
+                .unwrap()
+                .annotation_id,
+            id
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a local WGPU adapter"]
+    fn fused_world_graph_route_matches_deferred_composite_and_keeps_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let root =
+            chunked_two_level_store(dir.path(), [(32, 32, 16), (16, 16, 8)], [1, 16, 16, 16]);
+        let mut session = LocalSession::default();
+        session.open_local_omezarr(&root).unwrap();
+        session.prepare_default_portable_image_layer().unwrap();
+        session
+            .add_point_annotation("visible point", [16, 16, 8])
+            .unwrap();
+        let request = NativePortableDrawRequest {
+            focus_xyz: None,
+            orientation: None,
+            origin_xyz: [0; 3],
+            extent_xyz: [1; 3],
+            width: 64,
+            height: 48,
+            orbit_x: 0,
+            orbit_y: 0,
+            zoom: 1.,
+        };
+        let (fused, _) =
+            demand_driven_scene_camera_draw_with_rays_at_levels(&session, request, &[0]).unwrap();
+        let revision = session.portable_world_annotations().unwrap().cache_id();
+        assert_eq!(fused.annotation_revision, Some(revision));
+        let deferred = session.with_deferred_portable_annotations();
+        let (base, _) =
+            demand_driven_scene_camera_draw_with_rays_at_levels(&deferred, request, &[0]).unwrap();
+        assert_eq!(base.annotation_revision, None);
+        let expected =
+            composite_palace_scene_annotations(&deferred, request, base.clone()).unwrap();
+        assert_eq!(fused.rgba, expected.rgba);
+        assert_eq!(fused.first_opacity_distance, base.first_opacity_distance);
+        let repeated =
+            composite_palace_scene_annotations(&session, request, fused.clone()).unwrap();
+        assert_eq!(fused, repeated, "fused annotations must not be drawn twice");
+    }
+
+    #[test]
+    fn hidden_image_large_graph_updates_with_camera_without_changing_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let root =
+            chunked_two_level_store(dir.path(), [(32, 32, 16), (16, 16, 8)], [1, 16, 16, 16]);
+        let mut session = LocalSession::default();
+        session.open_local_omezarr(&root).unwrap();
+        session.prepare_default_portable_image_layer().unwrap();
+        let layer = newvolim_scene::LayerId(session.layer_channels()[0].layer_id);
+        session.set_layer_visible(layer, false).unwrap();
+        let points: Vec<_> = (0..=5000)
+            .map(|i| {
+                let t = f64::from(i) / 5000.;
+                [8. + 16. * t, 12. + 6. * (t * 10.).sin(), 5. + 5. * t]
+            })
+            .collect();
+        let graph: newvolim_protocol::TraceGraphData = serde_json::from_value(serde_json::json!({
+            "graphId":"large-hidden", "coordinateSystem":{"id":"test","datasetId":"test","sourceRevision":"r","axes":["x","y","z"],"units":[null,null,null],"space":"levelZeroVoxelCenter"},
+            "nodes":[{"id":"a","position":points[0]},{"id":"b","position":points[5000]}],
+            "edges":[{"id":"ab","source":"a","target":"b","points":points}]
+        })).unwrap();
+        session
+            .set_qupath_annotations(&[newvolim_scene::qupath::Annotation {
+                semantic: Some(newvolim_protocol::AnnotationSemantic::Graph(graph)),
+                ..Default::default()
+            }])
+            .unwrap();
+        let mut request = NativePortableDrawRequest {
+            focus_xyz: None,
+            orientation: None,
+            origin_xyz: [0; 3],
+            extent_xyz: [1; 3],
+            width: 64,
+            height: 48,
+            orbit_x: 0,
+            orbit_y: 0,
+            zoom: 1.,
+        };
+        let primitives = palace_annotation_primitives_for_route(
+            &session,
+            &root,
+            FrameSize::new(64, 48).unwrap(),
+            CameraControls::default(),
+            false,
+        )
+        .unwrap();
+        assert!(
+            primitives.len() > palace_core::gpu::PortableAnnotationCompositeInput::MAX_PRIMITIVES
+        );
+        let background = empty_scene_frame(request).unwrap();
+        let first =
+            composite_palace_scene_annotations(&session, request, background.clone()).unwrap();
+        assert_ne!(first.rgba, background.rgba);
+        assert_eq!(
+            first.first_opacity_distance,
+            background.first_opacity_distance
+        );
+        request.orbit_x = 90;
+        let second =
+            composite_palace_scene_annotations(&session, request, background.clone()).unwrap();
+        assert_ne!(
+            first.rgba, second.rgba,
+            "graph-only frames must respond to orbit changes"
+        );
+        assert_eq!(
+            second.first_opacity_distance,
+            background.first_opacity_distance
         );
     }
 
@@ -8051,6 +9180,7 @@ mod tests {
                 shading: palace_frame::Shading::None,
                 transfer,
                 lod_coarseness: 0.0,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -9585,5 +10715,79 @@ mod tests {
             .unwrap()
             .layers
             .is_empty());
+    }
+}
+
+#[cfg(test)]
+mod embedded_graph_tests {
+    use super::*;
+    use newvolim_render::{
+        PortableAnnotationPrimitive, PortableAnnotationPrimitiveKind as Kind,
+        ProjectedAnnotationVertex as Vertex,
+    };
+    #[test]
+    fn graph_ribbons_enter_the_surface_lane_at_real_depth() {
+        let point = |x, y, d| Vertex {
+            pixel: [x, y],
+            ray_distance: d,
+        };
+        let record = PortableAnnotationPrimitive {
+            kind: Kind::Segment,
+            annotation_id: 12,
+            color_srgb: [51, 230, 255],
+            radius: 1.0,
+            vertices: [
+                point(10., 20., 30.),
+                point(50., 20., 70.),
+                point(0., 0., 0.),
+            ],
+        };
+        let triangles = embedded_graph_ribbons(&[record]);
+        assert_eq!(triangles.len(), 2);
+        for triangle in &triangles {
+            assert_eq!(triangle.kind, Kind::Triangle);
+            assert_eq!(triangle.annotation_id, 12 | (1 << 31));
+            assert_eq!(triangle.color_srgb, record.color_srgb);
+            for v in triangle.vertices {
+                assert_eq!(v.ray_distance, if v.pixel[0] == 10. { 30. } else { 70. });
+            }
+        }
+        let primitives = triangles
+            .iter()
+            .map(|r| {
+                palace_core::gpu::ProjectedAnnotationPrimitive::triangle(
+                    u64::from(r.annotation_id),
+                    r.color_srgb,
+                    r.vertices.map(|v| [v.pixel[0], v.pixel[1], v.ray_distance]),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let events =
+            palace_core::gpu::projected_triangle_surface_events(64, 64, &primitives).unwrap();
+        let crossing = events[20 * 64 + 20].expect("graph must enter the volume ray at its depth");
+        assert!((40.0..42.0).contains(&crossing.distance));
+        assert_eq!(crossing.color_srgb, record.color_srgb);
+    }
+    #[test]
+    fn isolated_graph_node_has_a_nonzero_area_at_its_real_depth() {
+        let v = Vertex {
+            pixel: [10., 20.],
+            ray_distance: 30.,
+        };
+        let record = PortableAnnotationPrimitive {
+            kind: Kind::Point,
+            annotation_id: 1,
+            color_srgb: [0, 255, 255],
+            radius: 1.5,
+            vertices: [v; 3],
+        };
+        let triangles = embedded_graph_ribbons(&[record]);
+        assert_eq!(triangles.len(), 2);
+        for triangle in triangles {
+            for v in triangle.vertices {
+                assert_eq!(v.ray_distance, 30.);
+            }
+        }
     }
 }

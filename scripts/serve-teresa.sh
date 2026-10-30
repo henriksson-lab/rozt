@@ -4,7 +4,7 @@ set -euo pipefail
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repo_root"
 
-exec target/release/newvolim-server \
+server_args=(
   --bind 0.0.0.0:9876 \
   --allow-root /husky/otherdataset/teresa \
   --catalog-source teresa=/husky/otherdataset/teresa \
@@ -16,9 +16,30 @@ exec target/release/newvolim-server \
   --job-max-memory-per-node 34359738368 \
   --palace-cpu-cache-bytes 4294967296 \
   --palace-gpu-cache-bytes 4294967296 \
-  --palace-device 0 \
-  --sam-checkpoint /home/mahogny/github/em/found/sam2-rs/checkpoints/sam2.1_hiera_tiny.safetensors \
-  --sam2-small-checkpoint /home/mahogny/github/em/found/sam2-rs/checkpoints/sam2.1_hiera_small.safetensors \
-  --sam2-base-plus-checkpoint /home/mahogny/github/em/found/sam2-rs/checkpoints/sam2.1_hiera_base_plus.safetensors \
-  --sam2-large-checkpoint /home/mahogny/github/em/found/sam2-rs/checkpoints/sam2.1_hiera_large.safetensors \
-  --sam1-checkpoint /home/mahogny/github/em/found/micro-sam-rs/checkpoints/vit_b_em_organelles.pt
+  --palace-device 0
+)
+
+bead_executable=${ROZT_BEAD_EXECUTABLE:-"$repo_root/../blockflow/target/release/bead-layer-distance"}
+if [[ -x "$bead_executable" ]]; then
+  server_args+=(--bead-job-executable "$bead_executable")
+fi
+
+# Model repositories can be moved independently of ROZT. A missing optional checkpoint must not
+# take down the image server; the server supplies its inspectable development predictor whenever
+# no native checkpoint is configured.
+optional_checkpoints=(
+  "--sam-checkpoint:/home/mahogny/github/em/found/sam2-rs/checkpoints/sam2.1_hiera_tiny.safetensors"
+  "--sam2-small-checkpoint:/home/mahogny/github/em/found/sam2-rs/checkpoints/sam2.1_hiera_small.safetensors"
+  "--sam2-base-plus-checkpoint:/home/mahogny/github/em/found/sam2-rs/checkpoints/sam2.1_hiera_base_plus.safetensors"
+  "--sam2-large-checkpoint:/home/mahogny/github/em/found/sam2-rs/checkpoints/sam2.1_hiera_large.safetensors"
+  "--sam1-checkpoint:/home/mahogny/github/em/found/micro-sam-rs/checkpoints/vit_b_em_organelles.pt"
+)
+for checkpoint in "${optional_checkpoints[@]}"; do
+  option=${checkpoint%%:*}
+  path=${checkpoint#*:}
+  if [[ -f "$path" ]]; then
+    server_args+=("$option" "$path")
+  fi
+done
+
+exec target/release/newvolim-server "${server_args[@]}"

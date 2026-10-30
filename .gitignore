@@ -2,5 +2,6 @@
 /.tools/
 /crates/newvolim-ui/dist/
 /test-data/
+__pycache__/
 # Nested repository (henriksson-lab/palace-dev); referenced by path, versioned separately.
 /palace-dev/

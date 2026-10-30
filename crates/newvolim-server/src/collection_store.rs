@@ -184,29 +184,51 @@ impl CollectionCatalog {
     }
 
     pub fn replace_from_roots(&self, roots: &[PathBuf]) -> Result<(), String> {
+        let manifests = roots
+            .iter()
+            .map(|root| discover_manifests(root))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        self.replace_from_manifests(&manifests)
+    }
+
+    /// Install manifests found by the server's unified catalog walk. Parsing and validation stay
+    /// here so collection semantics retain one owner; only redundant directory traversal moves
+    /// out of this module.
+    pub fn replace_from_manifests(&self, manifests: &[PathBuf]) -> Result<(), String> {
         let mut records = HashMap::new();
-        for root in roots {
-            for manifest_path in discover_manifests(root)? {
-                let file = File::open(&manifest_path)
-                    .map_err(|error| format!("open {}: {error}", manifest_path.display()))?;
-                let manifest: CollectionManifest = serde_json::from_reader(BufReader::new(file))
-                    .map_err(|error| format!("parse {}: {error}", manifest_path.display()))?;
-                manifest
-                    .validate()
-                    .map_err(|error| format!("validate {}: {error}", manifest_path.display()))?;
-                if records
-                    .insert(
-                        manifest.id.clone(),
-                        CollectionRecord {
-                            manifest_path,
-                            manifest,
-                        },
-                    )
-                    .is_some()
-                {
-                    return Err("duplicate collection ID across configured analysis roots".into());
-                }
+        for manifest_path in manifests {
+            let record = load_collection_record(manifest_path)?;
+            if records.insert(record.manifest.id.clone(), record).is_some() {
+                return Err("duplicate collection ID across configured analysis roots".into());
             }
+        }
+        self.persist_records(&records)?;
+        *self
+            .records
+            .write()
+            .map_err(|_| "collection catalog lock was poisoned".to_owned())? = records;
+        self.locators
+            .write()
+            .map_err(|_| "collection locator cache lock was poisoned".to_owned())?
+            .clear();
+        Ok(())
+    }
+
+    pub fn upsert_manifests(&self, manifests: &[PathBuf]) -> Result<(), String> {
+        let additions = manifests
+            .iter()
+            .map(|path| load_collection_record(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut records = self
+            .records
+            .read()
+            .map_err(|_| "collection catalog lock was poisoned".to_owned())?
+            .clone();
+        for record in additions {
+            records.insert(record.manifest.id.clone(), record);
         }
         self.persist_records(&records)?;
         *self
@@ -561,6 +583,20 @@ impl CollectionCatalog {
         }
         Err("object is absent from its collection partition".into())
     }
+}
+
+fn load_collection_record(manifest_path: &Path) -> Result<CollectionRecord, String> {
+    let file = File::open(manifest_path)
+        .map_err(|error| format!("open {}: {error}", manifest_path.display()))?;
+    let manifest: CollectionManifest = serde_json::from_reader(BufReader::new(file))
+        .map_err(|error| format!("parse {}: {error}", manifest_path.display()))?;
+    manifest
+        .validate()
+        .map_err(|error| format!("validate {}: {error}", manifest_path.display()))?;
+    Ok(CollectionRecord {
+        manifest_path: manifest_path.to_owned(),
+        manifest,
+    })
 }
 
 impl CollectionQueryEngine for CollectionCatalog {

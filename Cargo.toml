@@ -11,6 +11,7 @@ members = [
     "crates/newvolim-wgpu-frame",
     "crates/newvolim-residency",
     "crates/newvolim-protocol",
+    "crates/newvolim-assistant-protocol",
 ]
 resolver = "2"
 exclude = ["palace-dev"]

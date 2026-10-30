@@ -23,6 +23,7 @@ remain internal implementation identifiers.
 - Calibrated scale bars from NGFF voxel spacing and spatial units
 - Editable point, rectangle, ellipse, polygon, freehand, and line annotations in every orthogonal
   plane, with read-only cross-sections in the other planes
+- Topology-preserving vessel/neuron graph annotations with 3D paths, slice-clipped overlays, source-image placement, optional radii and native SWC import ([format](docs/trace-graphs-v1.md))
 - Exact integer label overlays with hashed or NGFF colors, outlines, isolation, and ID inspection
 - Mask editing through an editable fragment -> segment map (`ngff-label-map`):
   segment-level colors, outlines and inspection, two-click merge, undo, and revision-checked edits
@@ -75,6 +76,11 @@ page. The older `--dataset-dir DIR` form remains available and derives a tab nam
 directory. Server connection controls are shown below the source tabs. S3 and remote catalog
 servers are represented in the catalog API design but are not configured by this release.
 
+Dataset discovery is persisted under `--state-dir`. **Rescan** reuses signed, unchanged source
+subtrees and parsed image metadata while keeping the current browser usable; **Full audit** walks
+the complete tree to reconcile deep changes made by external tools. See
+[INCREMENTAL_CATALOG_DESIGN.md](INCREMENTAL_CATALOG_DESIGN.md) for the consistency model and API.
+
 Use `--dataset example=/path/to/data/example.ome.zarr` to add a stable alias or register one
 dataset explicitly. Both options may be repeated and combined. Discovery recognizes groups that
 declare NGFF multiscales, including converter stores whose image group is below `example.ome.zarr/0`.
@@ -117,6 +123,36 @@ target/release/newvolim-server \
   --stardist-weights /path/to/stardist-model/weights_best.h5
 ```
 
+Enable the bead/mucus/epithelium workflow with
+`--bead-job-executable /absolute/path/to/blockflow/target/release/bead-layer-distance`.
+Build it in the adjacent blockflow checkout using
+`cargo build --release -p blockflow-bead-layer-distance`.
+In **Jobs → New job → Bead to epithelium distance**, choose the input image and a
+separate output dataset name, then select **Analyze beads**. The workflow uses
+timepoint 0 with C-Blue beads in channel 0, AF488 epithelium in channel 1, and
+AF594 mucus in channel 2. Fitted-surface distance is the default; stained
+AF488 distance is experimental and opt-in. CPU/memory allocations, executable
+provenance, live block progress, logs, pause/resume, cancellation and retry use
+the existing durable job backend. The input stays unchanged; results include
+`bjorn-*` labels/tables and `bjorn-report/` with CSVs and QC images. The completed
+job also offers report downloads and an **Open output in ROZT** link.
+
+The API definition is `analysis.bead-layer-distance@1`; for example:
+
+```json
+{
+  "definitionId": "analysis.bead-layer-distance",
+  "inputDataset": "<dataset registry ID>",
+  "payload": {"distanceCapUm": 600, "stainedEpithelium": false},
+  "output": {"kind": "separateDataset", "configuredRootId": "teresa",
+    "relativeName": "bjorn/bead-analysis.ome.zarr", "conflictPolicy": "fail"}
+}
+```
+
+`serve-teresa.sh` enables this job when the adjacent release binary exists;
+`ROZT_BEAD_EXECUTABLE` can override that executable path. The server depends on
+the workflow adapter in `../imaging_bjorn/crates/rozt-bead-job`.
+
 Probe the same ROZT plane composition and Blockflow SAM adapter without starting the server:
 
 ```bash
@@ -140,3 +176,21 @@ There is no surface file picker. Producers register a version-2 physical-object 
 matching XYZ units, mesh geometry and rendering budget, and assigns stable entity IDs.
 `PATCH /v1/datasets/{dataset}/physical-objects/{id}` accepts `label`, `color_srgb`, `visible`
 and `wireframe`, plus `opacity` (0–1), `color_override_srgb` and `reset_color`; `DELETE` on that entity removes only it. `GET` on the collection exports it.
+
+## Images with different pixel types
+
+Same-field image groups appear as ordinary channels in one **Channels** card. Opening an
+Incucyte fluorescence image automatically makes its matching site's **Phase** and **Cell-by-Cell
+Seed** available beside Green and Red, initially unchecked. All use the same checkbox, contrast,
+color and opacity controls. Sources retain their native pixel types, arrays and pyramids.
+Other sites remain separate images under **Other images…**.
+
+Association requires a shared field identity and matching non-channel shapes, units and physical
+transforms. ROZT recognizes the Incucyte reader's exact `Vessel … … Site …` names. Other writers
+can set the same `attributes.rozt.channelGroup` string on sibling image groups; this is a ROZT
+convention, not OME-Zarr metadata. Equal image sizes alone never establish channel membership.
+Images explicitly placed differently or hidden independently remain separate in the GUI.
+
+`GET /v1/datasets/{dataset}/image-group` returns registered siblings with `sameField` and
+`defaultEnabled` flags. The existing image-layer and channel APIs retain each source's own ID;
+the unified channel list does not renumber or rewrite the stored channels.

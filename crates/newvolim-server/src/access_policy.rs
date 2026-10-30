@@ -53,6 +53,13 @@ const fn unaudited(operation: Operation) -> Operation {
 }
 
 pub const OPERATIONS: &[Operation] = &[
+    // Pure bounded image computation; preview performs no annotation mutation.
+    op(
+        "POST",
+        "/v1/datasets/{dataset}/vessel-tracing/preview",
+        "vessel_tracing.preview",
+        Read,
+    ),
     op(
         "PUT",
         "/v1/datasets/{dataset}/layers/{layer}/placement",
@@ -116,7 +123,21 @@ pub const OPERATIONS: &[Operation] = &[
     op("GET", "/v1/frames", "frame.socket", Read),
     // Dataset discovery.
     op("GET", "/v1/datasets", "datasets.list", Read),
+    op("GET", "/v1/datasets/rescan", "datasets.scan_status", Read),
     op("POST", "/v1/datasets/rescan", "datasets.rescan", Write),
+    op(
+        "GET",
+        "/v1/catalog/sources/{source}/directories",
+        "catalog.directories.list",
+        Read,
+    ),
+    op(
+        "POST",
+        "/v1/catalog/directories",
+        "catalog.directories.create",
+        Write,
+    ),
+    op("POST", "/v1/catalog/move", "catalog.datasets.move", Write),
     op(
         "POST",
         "/v1/datasets/metadata/refresh",
@@ -189,6 +210,12 @@ pub const OPERATIONS: &[Operation] = &[
     ),
     op(
         "GET",
+        "/v1/datasets/{dataset}/image-group",
+        "dataset.image_group",
+        Read,
+    ),
+    op(
+        "GET",
         "/v1/datasets/{dataset}/metadata",
         "dataset.metadata.get",
         Read,
@@ -201,6 +228,41 @@ pub const OPERATIONS: &[Operation] = &[
     ),
     // Jobs.
     op("GET", "/v1/job-definitions", "jobs.definitions", Read),
+    op("GET", "/v2/job-definitions", "jobs.definitions_v2", Read),
+    op(
+        "POST",
+        "/v2/job-definitions/compatibility",
+        "jobs.compatibility",
+        Read,
+    ),
+    op(
+        "POST",
+        "/v2/job-definitions/compatible",
+        "jobs.compatible_definitions",
+        Read,
+    ),
+    op("POST", "/v2/job-launch-drafts", "jobs.drafts.create", Jobs),
+    op("GET", "/v2/job-launch-drafts/{id}", "jobs.drafts.get", Read),
+    op(
+        "PATCH",
+        "/v2/job-launch-drafts/{id}",
+        "jobs.drafts.patch",
+        Jobs,
+    ),
+    op(
+        "DELETE",
+        "/v2/job-launch-drafts/{id}",
+        "jobs.drafts.delete",
+        Jobs,
+    ),
+    op("POST", "/v2/job-batches", "jobs.batch.submit", Jobs),
+    op("GET", "/v2/job-batches/{id}", "jobs.batch.get", Read),
+    op(
+        "POST",
+        "/v2/job-batches/{id}/cancel",
+        "jobs.batch.cancel",
+        Jobs,
+    ),
     op("GET", "/v1/job-output-roots", "jobs.output_roots", Read),
     op("POST", "/v1/uploads", "uploads.create", Jobs),
     op("GET", "/v1/uploads/{id}", "uploads.status", Read),
@@ -529,6 +591,12 @@ pub const OPERATIONS: &[Operation] = &[
     ),
     op(
         "GET",
+        "/v1/datasets/{dataset}/labels/{label}/raw/{plane}/{level}/{cut}/{tile_u}/{tile_v}",
+        "labels.raw_plane_tile",
+        Read,
+    ),
+    op(
+        "GET",
         "/v1/datasets/{dataset}/labels/{label}/value",
         "labels.value",
         Read,
@@ -692,6 +760,18 @@ pub const OPERATIONS: &[Operation] = &[
     ),
     op(
         "GET",
+        "/v1/datasets/{dataset}/tracking/{objects}/annotations",
+        "tracking.annotations.read",
+        Read,
+    ),
+    op(
+        "PATCH",
+        "/v1/datasets/{dataset}/tracking/{objects}/annotations",
+        "tracking.annotations.write",
+        Write,
+    ),
+    op(
+        "GET",
         "/v1/datasets/{dataset}/tracking/{objects}/resolve/{id}",
         "tracking.resolve",
         Read,
@@ -706,6 +786,12 @@ pub const OPERATIONS: &[Operation] = &[
         "GET",
         "/v1/datasets/{dataset}/tracking/{objects}/series",
         "tracking.series",
+        Read,
+    ),
+    op(
+        "POST",
+        "/v1/datasets/{dataset}/tracking/{objects}/series-batch",
+        "tracking.series_batch",
         Read,
     ),
     op(
@@ -942,6 +1028,12 @@ pub const OPERATIONS: &[Operation] = &[
     ),
     op(
         "GET",
+        "/v1/datasets/{dataset}/portable/source-plan",
+        "portable.source_plan",
+        Read,
+    ),
+    op(
+        "GET",
         "/v1/datasets/{dataset}/portable/rays",
         "portable.rays",
         Read,
@@ -950,6 +1042,12 @@ pub const OPERATIONS: &[Operation] = &[
         "POST",
         "/v1/datasets/{dataset}/portable/chunks",
         "portable.chunks",
+        Read,
+    ),
+    op(
+        "POST",
+        "/v1/datasets/{dataset}/portable/source-chunks",
+        "portable.source_chunks",
         Read,
     ),
 ];

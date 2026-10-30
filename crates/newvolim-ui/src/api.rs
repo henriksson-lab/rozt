@@ -1,44 +1,50 @@
-//! The server's wire vocabulary as the page speaks it, and nothing else.
-//!
-//! Every struct here mirrors one in `newvolim-server` (`FrameRequest`, `SocketFrame`,
-//! `SocketOrthogonal`, `SocketChannels`, `SocketError`, `ChannelEdit`, `LayerRequest`) or
-//! `newvolim-portable` (`LayerChannelSummary`, `ChannelSummary`, `ChannelStateInput`). The
-//! server's JSON is camelCase; a snake_case key is silently ignored by it, which is why the
-//! key spelling is pinned by tests here. This module is plain `serde` and compiles natively so
-//! those tests run with the workspace.
+//! Low-frequency HTTP/JSON contracts used by the browser. High-frequency 3D scene, camera and
+//! frame traffic lives in `newvolim-protocol::render_wire`, so native and WASM code cannot drift
+//! through hand-maintained field names or Base64 envelopes. The remaining JSON is camelCase and
+//! its spelling is pinned by native tests.
 
+pub use newvolim_protocol::decode_source_chunks_binary as source_chunks_from_le_bytes;
 pub use newvolim_protocol::{
     decode_sam_preview_binary, encode_sam_mask_patch, AnalysisView, AnnotationClassDefinition,
     AnnotationClassSchema, AnnotationDataSplit, AnnotationLayerCreateRequest, AnnotationLayerKind,
     AnnotationSnapshotCreate, AnnotationSnapshotSelection, AnnotationSnapshotSummary, AuthSession,
     Axis3, Bookmark, BookmarkCreate, BookmarkSummary, BookmarkUpdate, BoundsColumnNames,
     BuildCollectionJobPayload, BulkImageMetadataPatchRequest, BulkImageMetadataPatchResponse,
+    CatalogCreateDirectoryRequest, CatalogDirectoryList, CatalogMoveDatasetsRequest,
     CellposeJobPayload, CollectionColorEncoding, CollectionColumnRole, CollectionColumnScope,
     CollectionColumnType, CollectionEmbeddingComputation, CollectionEmbeddingQuery,
     CollectionHistogram, CollectionHistogramRequest, CollectionId, CollectionJobEmbedding,
     CollectionJobSource, CollectionManifest, CollectionRangePredicate, CollectionSummary,
-    ConversionCompression, ConversionDownsampling, ConvertOmeZarrJobPayload,
-    DatasetCatalogMetadata, DatasetId, DatasetImageMetadata, EmbeddingId, EmbeddingPoint,
-    EmbeddingSample, ImageChannelDisplayState, ImageInstanceAddRequest, ImageInstanceDisplayState,
-    ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit, ImageInstanceOverlays,
-    ImageInstancePlacementEdit, ImageInstanceTransformEdit, ImageMetadataDocument,
-    ImageMetadataKeySummary, ImageMetadataPatchOperation, ImageMetadataPatchStatus,
-    ImageMetadataProperty, JobDefinitionSummary, JobDetail, JobEventPage, JobLabelPreviewSummary,
-    JobLifecycleState, JobLogSlice, JobNotification, JobOutputConflictPolicy, JobOutputRootSummary,
-    JobOutputTarget, JobPhaseProgress, JobRunProgress, JobSubmission, JobSummary, JobTileState,
-    JobViewerLink, LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintResponse,
-    LabelPaintTarget, LandmarkCoordinateSpace, LandmarkCoordinateSystem, LandmarkData,
-    LandmarkPosition, LandmarkSurfacePickRequest, LandmarkSurfacePickResponse,
-    LandmarkSurfaceTarget, LocatedObject, LocatorCoordinateSpace, LoginRequest,
-    MeasureLabelsJobPayload, ModelAliasRequest, ModelArchiveRequest, ModelTrainingScope,
-    MovieCamera, MovieChannelState, MovieEasing, MovieLabelState, MovieLayerKind, MovieLayerState,
-    MovieOutputFormat, MovieOverlayState, MovieProject, MovieProjectCreate, MovieProjectSummary,
-    MovieProjectUpdate, MovieProjection, MovieRenderJobPayload, MovieRenderQuality,
-    MovieRenderSettings, MovieSceneKeyframe, MovieSelectedLabel3dMode, MovieTrack, ObjectLocator,
-    ObjectOverlayRequest, ObjectRef, ObservationLookupRequest, OrthogonalPlane, PerPlane,
-    PlaneFrame, QuaternionKeyframe, RegisterMergeJobPayload, ReplaceImageMetadataRequest,
-    ReviewMutation, ReviewOperation, RigidPlacement, SamAcceptMode, SamAcceptRequest,
-    SamAcceptResponse, SamBoxPrompt, SamMaskCandidate, SamMaskMode, SamMaskPatch,
+    CompatibleJobDefinitions, CompatibleJobDefinitionsRequest, ConversionCompression,
+    ConversionDownsampling, ConvertOmeZarrJobPayload, CreateJobLaunchDraftRequest,
+    DatasetCatalogMetadata, DatasetId, DatasetImageMetadata, DatasetInputRef, DatasetVersion,
+    DaughterOutcome, DaughterOutcomeSuggestion, DivisionAnnotation, DivisionOutcome, EmbeddingId,
+    EmbeddingPoint, EmbeddingSample, ImageChannelDisplayState, ImageInstanceAddRequest,
+    ImageInstanceDisplayState, ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit,
+    ImageInstanceOverlays, ImageInstancePlacementEdit, ImageInstanceTransformEdit,
+    ImageMetadataDocument, ImageMetadataKeySummary, ImageMetadataPatchOperation,
+    ImageMetadataPatchStatus, ImageMetadataProperty, InputRole, JobBatchSubmission,
+    JobBatchSubmissionResult, JobCompatibilityRequest, JobCompatibilityResult,
+    JobDefinitionContractSummary, JobDefinitionId, JobDefinitionSummary, JobDefinitionVersion,
+    JobDetail, JobEventPage, JobInputSelection, JobLabelPreviewSummary, JobLaunchDraft,
+    JobLaunchDraftId, JobLaunchSource, JobLifecycleState, JobLogSlice, JobNotification,
+    JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget, JobPhaseProgress,
+    JobRunProgress, JobSubmission, JobSummary, JobTileState, JobViewerLink,
+    LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintResponse, LabelPaintTarget,
+    LandmarkCoordinateSpace, LandmarkCoordinateSystem, LandmarkData, LandmarkPosition,
+    LandmarkSurfacePickRequest, LandmarkSurfacePickResponse, LandmarkSurfaceTarget,
+    LineageAnnotationMutation, LineageAnnotationOperation, LineageAnnotationSnapshot,
+    LineagePropertyTarget, LineagePropertyValue, LocatedObject, LocatorCoordinateSpace,
+    LoginRequest, MeasureLabelsJobPayload, ModelAliasRequest, ModelArchiveRequest,
+    ModelTrainingScope, MovieCamera, MovieChannelState, MovieEasing, MovieLabelState,
+    MovieLayerKind, MovieLayerState, MovieOutputFormat, MovieOverlayState, MovieProject,
+    MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate, MovieProjection,
+    MovieRenderJobPayload, MovieRenderQuality, MovieRenderSettings, MovieSceneKeyframe,
+    MovieSelectedLabel3dMode, MovieTrack, ObjectLocator, ObjectOverlayRequest, ObjectRef,
+    ObservationLookupRequest, OrthogonalPlane, PerPlane, PlaneFrame, QuaternionKeyframe,
+    RegisterMergeJobPayload, ReplaceImageMetadataRequest, RequestedJobResources,
+    RequestedOutputPlacement, ReviewMutation, ReviewOperation, RigidPlacement, SamAcceptMode,
+    SamAcceptRequest, SamAcceptResponse, SamBoxPrompt, SamMaskCandidate, SamMaskMode, SamMaskPatch,
     SamMaskPatchHeader, SamMaskSessionCreate, SamMaskSessionRef, SamMaskSessionState, SamMaskShape,
     SamMaskStroke, SamMaskTileDescriptor, SamMaskTilePlanes, SamPointPrompt, SamPreviewRequest,
     SamPreviewResponse, SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection,
@@ -48,10 +54,11 @@ pub use newvolim_protocol::{
     SavedGateDefinition, SavedGatePlot, SavedImageInstance, SavedPanePreset, ScalarKeyframe,
     SceneSnapshot, SegmentationModelRevision, SegmentationPromptCapability, SelectedLabel3dRequest,
     SelectedLabel3dSelection, ShareCurrentView, ShareLink, SharedView, SharedViewSummary,
-    StardistJobPayload, TrackingEditRequest, TrackingEditResponse, TrainSamDecoderJobPayload,
-    U32Keyframe, UploadCreateRequest, UploadFileSpec, UploadSessionSummary, Vec3Keyframe,
-    ViewerSnapshot, WorkspaceView, COLLECTION_MANIFEST_VERSION, MOVIE_SCHEMA_VERSION,
-    SAM_MASK_PATCH_CONTENT_TYPE, SAM_MASK_TILE_SIDE, VIEWER_SNAPSHOT_VERSION,
+    SourceChunkValues, SourcePlaneChunksRequest, StardistJobPayload, TrackingEditRequest,
+    TrackingEditResponse, TrainSamDecoderJobPayload, U32Keyframe, UploadCreateRequest,
+    UploadFileSpec, UploadSessionSummary, Vec3Keyframe, ViewerSnapshot, WorkspaceView,
+    COLLECTION_MANIFEST_VERSION, MOVIE_SCHEMA_VERSION, SAM_MASK_PATCH_CONTENT_TYPE,
+    SAM_MASK_TILE_SIDE, VIEWER_SNAPSHOT_VERSION,
 };
 use newvolim_protocol::{LabelTileQuery, ObjectsQuery};
 use newvolim_scene::qupath::Annotation;
@@ -275,6 +282,26 @@ pub fn job_log_url(origin: &str, id: &str, stream: &str, offset: u64, limit: usi
 
 pub fn job_definitions_url(origin: &str) -> String {
     format!("{origin}/v1/job-definitions")
+}
+
+pub fn job_compatibility_url(origin: &str) -> String {
+    format!("{origin}/v2/job-definitions/compatibility")
+}
+
+pub fn compatible_job_definitions_url(origin: &str) -> String {
+    format!("{origin}/v2/job-definitions/compatible")
+}
+
+pub fn job_launch_drafts_url(origin: &str) -> String {
+    format!("{origin}/v2/job-launch-drafts")
+}
+
+pub fn job_launch_draft_url(origin: &str, id: &str) -> String {
+    format!("{}/{}", job_launch_drafts_url(origin), encode_path(id))
+}
+
+pub fn job_batches_url(origin: &str) -> String {
+    format!("{origin}/v2/job-batches")
 }
 
 pub fn job_output_roots_url(origin: &str) -> String {
@@ -603,6 +630,17 @@ impl LayerChannelSummary {
             .expect("valid source placement")
     }
 }
+/// Raw plane chunks have source-local pixel addresses. They can be drawn directly only
+/// when one primary image is the complete, unchanged reference grid. Comparison images
+/// must be sampled through their physical calibration and placement by the server.
+pub fn raw_plane_source_grid_eligible(layers: &[LayerChannelSummary]) -> bool {
+    layers.len() == 1
+        && layers[0].layer_id == 0
+        && layers[0].instance_id == "primary"
+        && layers[0].transform == layers[0].source_transform
+        && layers[0].transform.placement.is_identity()
+}
+
 pub fn with_annotation_visibility(url: String, layers: &[MovieLayerState]) -> String {
     let layers = layers
         .iter()
@@ -779,6 +817,26 @@ impl TileDisplayRecipe {
     }
 }
 
+/// The source manifest deliberately lists hidden channels so toggling one does not require a
+/// metadata round trip. Pixel I/O is different: only channels which contribute to this frame may
+/// enter the desired chunk set. Keeping this predicate shared with drawing prevents a hidden
+/// channel from being downloaded and then discarded.
+pub fn raw_plane_channel_enabled(
+    layers: &[LayerChannelSummary],
+    layer_id: u64,
+    source_index: u32,
+) -> bool {
+    layers
+        .iter()
+        .find(|layer| layer.layer_id == layer_id && layer.visible)
+        .is_some_and(|layer| {
+            layer
+                .channels
+                .iter()
+                .any(|channel| channel.source_index as u32 == source_index && channel.enabled)
+        })
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelEdit {
@@ -798,6 +856,36 @@ pub struct DatasetList {
     pub metadata_keys: Vec<ImageMetadataKeySummary>,
     #[serde(default)]
     pub plates: Vec<PlateListEntry>,
+    #[serde(default, rename = "catalogRevision")]
+    pub catalog_revision: u64,
+    #[serde(default)]
+    pub scan: CatalogScanStatus,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CatalogScanMode {
+    #[default]
+    Incremental,
+    FullAudit,
+    Publication,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogScanStatus {
+    pub catalog_revision: u64,
+    pub running: bool,
+    pub mode: CatalogScanMode,
+    pub phase: String,
+    pub started_at_ms: Option<u64>,
+    pub completed_at_ms: Option<u64>,
+    pub elapsed_ms: Option<u64>,
+    pub datasets: usize,
+    pub metadata_reused: usize,
+    pub metadata_loaded: usize,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -824,6 +912,8 @@ pub enum CatalogSourceKind {
 pub struct CatalogSourceCapabilities {
     pub refresh: bool,
     pub write_metadata: bool,
+    #[serde(default)]
+    pub organize: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -932,6 +1022,9 @@ pub struct TrackDetail {
     pub parents: Vec<TrackEdge>,
     pub children: Vec<TrackEdge>,
     pub detections: Vec<DetectionPoint>,
+    /// Display name (e.g. a cell name), when the tracks table declares one.
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -946,11 +1039,14 @@ pub struct LineageTrack {
     pub children: Vec<TrackEdge>,
     pub start_reason: Option<u8>,
     pub end_reason: Option<u8>,
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct LineageResponse {
+    pub lineage_id: u64,
     pub root: u64,
     pub tracks: Vec<LineageTrack>,
     pub truncated: bool,
@@ -960,11 +1056,27 @@ pub struct LineageResponse {
 #[serde(rename_all = "camelCase")]
 pub struct LineageComponent {
     pub root: u64,
+    #[serde(default)]
+    pub root_name: Option<String>,
     pub tracks: usize,
     pub branch_events: usize,
+    #[serde(default)]
+    pub division_events: usize,
     pub bubbles: usize,
     pub t_start: u32,
     pub t_end: u32,
+    #[serde(default)]
+    pub annotated_divisions: usize,
+    #[serde(default)]
+    pub both: usize,
+    #[serde(default)]
+    pub one: usize,
+    #[serde(default)]
+    pub neither: usize,
+    #[serde(default)]
+    pub uncertain: usize,
+    #[serde(default)]
+    pub properties: std::collections::BTreeMap<String, LineagePropertyValue>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -1193,7 +1305,25 @@ pub fn default_size_column(summary: &ObjectSummary) -> Option<usize> {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct FeatureMetadata {
+    pub label: String,
+    pub unit: String,
+    pub source: String,
+    pub statistic: String,
+    pub producer: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct FeatureSeries {
+    pub column: String,
+    pub lines: Vec<TrackSeries>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct ObjectColumn {
+    #[serde(default)]
+    pub feature: Option<FeatureMetadata>,
     pub name: String,
     pub numeric: bool,
     pub range: Option<[f64; 2]>,
@@ -1589,6 +1719,8 @@ pub fn label_plane_tile_url(
         .unwrap_or((None, false, None, None, None));
     let query = serde_urlencoded::to_string(LabelTileQuery {
         v: generation,
+        source_revision: None,
+        label_revision: None,
         outline,
         selected,
         selected_entity: selected_entity.and_then(|value| serde_json::to_string(value).ok()),
@@ -1616,6 +1748,41 @@ pub fn label_plane_tile_url(
         encode_path(dataset),
         encode_path(label),
         plane.route_token()
+    )
+}
+
+pub fn raw_label_plane_tile_url(
+    origin: &str,
+    dataset: &str,
+    label: &str,
+    plane: OrthogonalPlane,
+    level: u32,
+    cut: u32,
+    tile_u: u32,
+    tile_v: u32,
+    timepoint: u32,
+    source_revision: &str,
+    label_revision: u64,
+    color_domain: Option<&ngff_label_map::DomainId>,
+    identity_generation: Option<&str>,
+) -> String {
+    let mut query = vec![
+        ("t", timepoint.to_string()),
+        ("sourceRevision", source_revision.to_owned()),
+        ("labelRevision", label_revision.to_string()),
+    ];
+    if let Some(domain) = color_domain {
+        query.push(("colorDomain", domain.as_str().to_owned()));
+    }
+    if let Some(generation) = identity_generation {
+        query.push(("identityGeneration", generation.to_owned()));
+    }
+    let query = serde_urlencoded::to_string(query).expect("raw label query is scalar");
+    format!(
+        "{origin}/v1/datasets/{}/labels/{}/raw/{}/{level}/{cut}/{tile_u}/{tile_v}?{query}",
+        encode_path(dataset),
+        encode_path(label),
+        plane.route_token(),
     )
 }
 pub fn label_value_url(
@@ -1652,6 +1819,7 @@ pub fn objects_url(
         max: newvolim_protocol::DEFAULT_OBJECT_LIMIT,
         toggled_only,
         gate: gate.and_then(|gate| serde_json::to_string(gate).ok()),
+        include_values: gate.is_some(),
         t,
     })
     .expect("object query contains only serializable scalar values");
@@ -1810,85 +1978,6 @@ pub struct ChannelRequest {
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum SocketReply {
     #[serde(rename_all = "camelCase")]
-    Frame {
-        request_id: u64,
-        width: u32,
-        height: u32,
-        render_ms: f64,
-        #[serde(default)]
-        session_ms: f64,
-        #[serde(default)]
-        queue_ms: f64,
-        #[serde(default)]
-        gpu_ms: f64,
-        #[serde(default)]
-        overlay_ms: f64,
-        #[serde(default)]
-        encode_ms: f64,
-        #[serde(default)]
-        chunk_cache_hits: u64,
-        #[serde(default)]
-        chunk_cache_misses: u64,
-        #[serde(default)]
-        page_cache_hits: u64,
-        #[serde(default)]
-        page_cache_misses: u64,
-        #[serde(default)]
-        png_bytes: usize,
-        #[serde(default)]
-        transport_bytes: usize,
-        #[serde(default)]
-        refinement_passes: u16,
-        #[serde(default)]
-        refinement_ms: f64,
-        #[serde(default)]
-        refinement_gpu_ms: f64,
-        #[serde(default)]
-        refinement_queue_ms: f64,
-        #[serde(default)]
-        package_ms: f64,
-        #[serde(default = "final_progress")]
-        progress: String,
-        data_base64: String,
-        #[serde(default)]
-        ray_distance_pfm_base64: Option<String>,
-        /// Detection markers drawn and objects matched (absent without object overlays).
-        #[serde(default)]
-        objects_shown: Option<u64>,
-        #[serde(default)]
-        objects_total: Option<u64>,
-    },
-    #[serde(rename_all = "camelCase")]
-    Orthogonal {
-        request_id: u64,
-        width: u32,
-        height: u32,
-        render_ms: f64,
-        #[serde(default)]
-        session_ms: f64,
-        #[serde(default)]
-        queue_ms: f64,
-        xy_base64: String,
-        xz_base64: String,
-        yz_base64: String,
-        voxel_shape_xyz: [u32; 3],
-        crosshair_xyz: [u32; 3],
-        #[serde(default)]
-        pyramid_levels: Option<[u32; 3]>,
-        #[serde(default)]
-        viewport: bool,
-        #[serde(default)]
-        pyramid_shapes_xyz: Vec<[u32; 3]>,
-        #[serde(default = "unit_spacing")]
-        voxel_spacing_xyz: [f64; 3],
-        #[serde(default)]
-        spatial_units_xyz: [Option<String>; 3],
-        #[serde(default)]
-        timepoint: u32,
-        #[serde(default = "one_timepoint")]
-        timepoint_count: u32,
-    },
-    #[serde(rename_all = "camelCase")]
     Channels {
         request_id: u64,
         dataset: String,
@@ -1906,13 +1995,6 @@ pub enum SocketReply {
     },
 }
 
-fn final_progress() -> String {
-    "final".into()
-}
-
-fn unit_spacing() -> [f64; 3] {
-    [1.0; 3]
-}
 fn one_timepoint() -> u32 {
     1
 }
@@ -1960,12 +2042,47 @@ pub fn datasets_url(origin: &str) -> String {
     format!("{origin}/v1/datasets")
 }
 
-pub fn datasets_rescan_url(origin: &str) -> String {
-    format!("{origin}/v1/datasets/rescan")
+pub fn datasets_rescan_url(origin: &str, full: bool) -> String {
+    format!(
+        "{origin}/v1/datasets/rescan{}",
+        if full { "?full=true" } else { "" }
+    )
+}
+
+pub fn catalog_directories_url(origin: &str, source: &str) -> String {
+    format!(
+        "{origin}/v1/catalog/sources/{}/directories",
+        encode_path(source)
+    )
+}
+
+pub fn catalog_create_directory_url(origin: &str) -> String {
+    format!("{origin}/v1/catalog/directories")
+}
+
+pub fn catalog_move_url(origin: &str) -> String {
+    format!("{origin}/v1/catalog/move")
 }
 
 pub fn channels_url(origin: &str, dataset: &str) -> String {
     format!("{origin}/v1/datasets/{}/channels", encode_path(dataset))
+}
+
+/// Other registered image groups in the current image's container (for example a well).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupImage {
+    pub dataset_id: String,
+    pub name: String,
+    pub channels: Vec<String>,
+    #[serde(default)]
+    pub same_field: bool,
+    #[serde(default)]
+    pub default_enabled: bool,
+}
+
+pub fn image_group_url(origin: &str, dataset: &str) -> String {
+    format!("{origin}/v1/datasets/{}/image-group", encode_path(dataset))
 }
 
 pub fn dataset_image_url(origin: &str, dataset: &str) -> String {
@@ -2188,6 +2305,17 @@ pub struct SceneSettings {
     pub depth_scale: f32,
     pub timepoint: u32,
     pub timepoint_count: u32,
+    #[serde(default)]
+    pub time_selection_policy: TimeSelectionPolicy,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TimeSelectionPolicy {
+    #[default]
+    Nearest,
+    HoldPrevious,
+    ExactOrHide,
 }
 
 pub fn settings_url(origin: &str, dataset: &str) -> String {
@@ -2318,6 +2446,25 @@ pub fn scene_plan_url(
     url
 }
 
+pub fn source_plan_url(
+    origin: &str,
+    dataset: &str,
+    width: u32,
+    height: u32,
+    levels: &[u32],
+    timepoint: u32,
+) -> String {
+    format!(
+        "{origin}/v1/datasets/{}/portable/source-plan?width={width}&height={height}&levels={}&timepoint={timepoint}",
+        encode_path(dataset),
+        levels
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
 /// The 2D panes keep a continuous voxel-space focus; the 3D camera expects the same point as
 /// a fraction of the reference layer's physical extent.
 pub fn normalized_focus_xyz(focus: [f64; 3], shape: [u32; 3]) -> [f32; 3] {
@@ -2386,6 +2533,13 @@ pub fn scene_chunks_url(origin: &str, dataset: &str) -> String {
     )
 }
 
+pub fn source_chunks_url(origin: &str, dataset: &str) -> String {
+    format!(
+        "{origin}/v1/datasets/{}/portable/source-chunks",
+        encode_path(dataset)
+    )
+}
+
 /// The body of a chunk request, as the server reads it.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2395,6 +2549,8 @@ pub struct SceneChunksRequest {
     pub source_key: Option<String>,
     pub level: u32,
     pub source_index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timepoint: Option<u32>,
     pub chunks: Vec<[u32; 3]>,
 }
 
@@ -2497,6 +2653,20 @@ mod tests {
             segment_map_url("http://h", "em", "frag"),
             "http://h/v1/datasets/em/labels/frag/segment-map"
         );
+    }
+
+    #[test]
+    fn raw_plane_requests_only_enabled_channels_of_visible_layers() {
+        let mut layers: Vec<LayerChannelSummary> = serde_json::from_str(
+            r#"[{"layerId":7,"instanceId":"primary","datasetId":"many","sourceRevision":"r1","sourcePath":"/many.zarr","name":"image","visible":true,"transform":{"scale":[1,1,1],"translation":[0,0,0]},"sourceTransform":{"scale":[1,1,1],"translation":[0,0,0]},"channels":[{"sourceIndex":0,"enabled":false,"colorSrgb":[255,0,0],"windowStart":0.0,"windowEnd":1.0,"opacity":1.0},{"sourceIndex":10,"enabled":true,"colorSrgb":[0,255,0],"windowStart":0.0,"windowEnd":1.0,"opacity":1.0}]}]"#,
+        )
+        .unwrap();
+        assert!(!raw_plane_channel_enabled(&layers, 7, 0));
+        assert!(raw_plane_channel_enabled(&layers, 7, 10));
+        assert!(!raw_plane_channel_enabled(&layers, 7, 9));
+
+        layers[0].visible = false;
+        assert!(!raw_plane_channel_enabled(&layers, 7, 10));
     }
 
     #[test]
@@ -2655,17 +2825,9 @@ mod tests {
         );
     }
 
-    /// The samples are what `newvolim-server` sent over `/v1/frames` on 2026-09-20 (payloads
-    /// shortened), not what this crate would like it to send: the discriminator is `type`.
+    /// Rendering frames are binary; JSON is limited to low-rate control replies.
     #[test]
     fn socket_replies_are_told_apart_by_type_as_the_server_sends_them() {
-        let reply: SocketReply = serde_json::from_str(
-            r#"{"type":"frame","requestId":2,"width":200,"height":150,"mimeType":"image/png","target":{"extent":{"width":200,"height":150},"colorFormat":"rgba8Unorm","colorEncoding":"srgb","depth":"rayDistanceF32"},"progress":"final","renderMs":147.854285,"dataBase64":"iVBORw0K","rayDistancePfmBase64":"UEYK"}"#,
-        )
-        .unwrap();
-        assert!(
-            matches!(reply, SocketReply::Frame { request_id: 2, ref data_base64, ref ray_distance_pfm_base64, .. } if data_base64 == "iVBORw0K" && ray_distance_pfm_base64.as_deref() == Some("UEYK"))
-        );
         let reply: SocketReply = serde_json::from_str(
             r#"{"type":"error","requestId":1,"status":500,"message":"Palace frame rendering failed: array metadata is missing"}"#,
         )
@@ -2686,18 +2848,6 @@ mod tests {
         assert!(
             matches!(reply, SocketReply::Error { status: 422, ref code, .. } if code.as_deref() == Some("unrenderable"))
         );
-        let reply: SocketReply = serde_json::from_str(
-            r#"{"type":"orthogonal","requestId":4,"width":2,"height":1,"mimeType":"image/png","target":{"extent":{"width":2,"height":1},"colorFormat":"rgba8Unorm","colorEncoding":"srgb","depth":"none"},"progress":"final","renderMs":1.5,"xyBase64":"a","xzBase64":"b","yzBase64":"c","voxelShapeXyz":[128,128,32],"crosshairXyz":[64,64,16]}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            reply,
-            SocketReply::Orthogonal {
-                voxel_shape_xyz: [128, 128, 32],
-                crosshair_xyz: [64, 64, 16],
-                ..
-            }
-        ));
         let reply: SocketReply = serde_json::from_str(
             r#"{"type":"channels","requestId":6,"dataset":"demo","layers":[{"layerId":1,"instanceId":"peer","datasetId":"demo","sourceRevision":"rev1","sourcePath":"/fixture/demo.zarr","transform":{"scale":[1,1,1],"translation":[0,0,0]},"sourceTransform":{"scale":[1,1,1],"translation":[0,0,0]},"name":"image","visible":true,"channels":[{"sourceIndex":0,"enabled":true,"colorSrgb":[1,2,3],"windowStart":0.0,"windowEnd":1.0,"opacity":1.0}]}]}"#,
         )
@@ -2920,6 +3070,7 @@ mod tests {
             layer_id: 1,
             level: 2,
             source_index: 0,
+            timepoint: None,
             chunks: vec![[0, 0, 5]],
         })
         .unwrap();
@@ -2939,6 +3090,22 @@ mod tests {
         );
         assert!(chunks_from_le_bytes(&bytes, 3).is_err());
         assert!(chunks_from_le_bytes(&bytes[..7], 1).is_err());
+
+        let mut native = b"RZC1\x02\0\0\0\x02\0\0\0".to_vec();
+        native.extend_from_slice(&2_u32.to_le_bytes());
+        native.extend_from_slice(&7_u16.to_le_bytes());
+        native.extend_from_slice(&500_u16.to_le_bytes());
+        native.extend_from_slice(&1_u32.to_le_bytes());
+        native.extend_from_slice(&9_u16.to_le_bytes());
+        assert_eq!(
+            source_chunks_from_le_bytes(&native, 2).unwrap(),
+            vec![
+                SourceChunkValues::U16(vec![7, 500]),
+                SourceChunkValues::U16(vec![9])
+            ]
+        );
+        assert!(source_chunks_from_le_bytes(&native, 1).is_err());
+        assert!(source_chunks_from_le_bytes(&native[..native.len() - 1], 2).is_err());
     }
 
     #[test]
@@ -2987,9 +3154,10 @@ mod tests {
                 depth_scale: 2.5,
                 timepoint: 3,
                 timepoint_count: 8,
+                time_selection_policy: TimeSelectionPolicy::HoldPrevious,
             })
             .unwrap(),
-            serde_json::json!({"depthScale": 2.5, "timepoint": 3, "timepointCount": 8})
+            serde_json::json!({"depthScale": 2.5, "timepoint": 3, "timepointCount": 8, "timeSelectionPolicy":"holdPrevious"})
         );
         assert!((depth_scale_from_slider(0.0) - 1.0).abs() < 1e-6);
         assert!((depth_scale_from_slider(1.0) - 10.0).abs() < 1e-5);
@@ -3045,7 +3213,7 @@ mod tests {
     }
 }
 
-fn tracking_base(origin: &str, dataset: &str, objects: &str) -> String {
+pub fn tracking_base(origin: &str, dataset: &str, objects: &str) -> String {
     format!(
         "{origin}/v1/datasets/{}/tracking/{}",
         encode_path(dataset),
@@ -3055,6 +3223,10 @@ fn tracking_base(origin: &str, dataset: &str, objects: &str) -> String {
 
 pub fn tracking_track_url(origin: &str, dataset: &str, objects: &str, track: u64) -> String {
     format!("{}/tracks/{track}", tracking_base(origin, dataset, objects))
+}
+
+pub fn tracking_annotations_url(origin: &str, dataset: &str, objects: &str) -> String {
+    format!("{}/annotations", tracking_base(origin, dataset, objects))
 }
 
 pub fn tracking_lineage_url(
@@ -3088,7 +3260,7 @@ pub fn tracking_overview_url(
     bubble_frames: u32,
 ) -> String {
     format!(
-        "{}/overview?minBranches={min_branches}&bubbles={bubbles}&bubbleFrames={bubble_frames}&limit=500",
+        "{}/overview?minBranches={min_branches}&bubbles={bubbles}&bubbleFrames={bubble_frames}&limit=2000",
         tracking_base(origin, dataset, objects)
     )
 }
@@ -3258,5 +3430,70 @@ mod listing_tests {
             physical_objects_url("http://localhost:9876/", "ahlgren/pancreas left?#"),
             "http://localhost:9876/v1/datasets/ahlgren%2Fpancreas%20left%3F%23/physical-objects"
         );
+    }
+}
+
+#[cfg(test)]
+mod calibrated_plane_dispatch_tests {
+    use super::*;
+    fn layer(id: u64, instance: &str, scale: [f64; 3], origin: [f64; 3]) -> LayerChannelSummary {
+        serde_json::from_value(serde_json::json!({
+            "layerId": id, "instanceId": instance, "datasetId": instance,
+            "sourceRevision": "r1", "sourcePath": "/fixture", "name": instance,
+            "visible": true, "transform": {"scale": scale, "translation": origin},
+            "sourceTransform": {"scale": scale, "translation": origin}, "channels": []
+        }))
+        .unwrap()
+    }
+    #[test]
+    fn raw_dispatch_rejects_different_grid_rotation_and_translation() {
+        let reference = layer(0, "primary", [40.; 3], [-7600., -1120., -494.4132368604092]);
+        let mut moving = layer(
+            1,
+            "moving",
+            [39.445506993, 39.393887122, 40.],
+            [2090.611870629, 1142.42272655, -2560.],
+        );
+        moving.transform.placement = RigidPlacement::new(
+            [0., 0., -0.8401049604669293, 0.542423870602003],
+            [1888.6253286684203, 32494.650845240536, 3265.586763139591],
+        )
+        .unwrap();
+        assert!(raw_plane_source_grid_eligible(std::slice::from_ref(
+            &reference
+        )));
+        assert!(!raw_plane_source_grid_eligible(&[
+            reference.clone(),
+            moving.clone()
+        ]));
+        let source = [116.895, 150.974, 85.];
+        let root = reference
+            .transform
+            .world_to_voxel(moving.transform.voxel_to_world(source));
+        let sampled = moving
+            .transform
+            .world_to_voxel(reference.transform.voxel_to_world(root));
+        for axis in 0..3 {
+            assert!((sampled[axis] - source[axis]).abs() < 1e-9);
+        }
+        // The previous raw path stretched 588x619x192 into 866x785x225 and ignored pose.
+        let source_shape = [588., 619., 192.];
+        let root_shape = [866., 785., 225.];
+        assert!(
+            (0..3).any(|d| (root[d] * source_shape[d] / root_shape[d] - source[d]).abs() > 100.)
+        );
+        moving.layer_id = 0;
+        moving.instance_id = "primary".into();
+        assert!(!raw_plane_source_grid_eligible(&[moving]));
+    }
+    #[test]
+    fn raw_dispatch_rejects_legacy_origin_edits_and_hidden_peers() {
+        let mut primary = layer(0, "primary", [1., 2., 3.], [10., 20., 30.]);
+        primary.transform.translation[0] += 5.;
+        assert!(!raw_plane_source_grid_eligible(&[primary.clone()]));
+        primary.transform = primary.source_transform;
+        let mut peer = layer(1, "peer", [1.; 3], [0.; 3]);
+        peer.visible = false;
+        assert!(!raw_plane_source_grid_eligible(&[primary, peer]));
     }
 }

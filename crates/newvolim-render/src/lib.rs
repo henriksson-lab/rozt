@@ -759,11 +759,10 @@ pub struct PortableCameraControls {
 impl PortableCameraControls {
     pub const MAX_ORBIT_DELTA: i32 = 10_000;
     pub const MIN_ZOOM: f32 = 0.25;
-    pub const MAX_ZOOM: f32 = 4.0;
 
     pub fn new(orbit_delta: [i32; 2], zoom: f32) -> Result<Self, LayerRenderError> {
         if !zoom.is_finite()
-            || !(Self::MIN_ZOOM..=Self::MAX_ZOOM).contains(&zoom)
+            || zoom < Self::MIN_ZOOM
             || orbit_delta
                 .iter()
                 .any(|delta| delta.unsigned_abs() > Self::MAX_ORBIT_DELTA as u32)

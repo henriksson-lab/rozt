@@ -3,18 +3,26 @@
 //! The image renderer treats intensities as floats. Labels deliberately use a separate path so
 //! an id above 2^24 is never rounded on its way to picking, outlining, or an atlas lookup.
 
+use std::hash::Hash;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use fs2::FileExt;
-use newvolim_io::{read_array_info, read_array_region, read_dataset_metadata};
+use newvolim_io::{
+    read_array_info, read_array_region, read_dataset_metadata, ArrayInfo, LocalArrayReader,
+};
 use newvolim_protocol::{
+    DaughterOutcome, DivisionAnnotation, DivisionOutcome, LineageAnnotationMutation,
+    LineageAnnotationOperation, LineageAnnotationSnapshot, LineagePropertyTarget,
     ObjectOverlayRequest, OrthogonalPlane, ReviewMutation, ReviewOperation, SelectedLabel3dRequest,
     TrackingEditRequest, TrackingEditResponse,
 };
@@ -23,14 +31,20 @@ use newvolim_residency::points::{
 };
 use ngff_label_map::{
     DomainId, EntityKey, Error as IdentityError, Generation, IdScope, IdentityDomain,
-    IdentityGraph, IdentityGraphMetadata, IdentityResolver, RelationDescriptor, RelationKind,
-    ScopedId, ScopedRelation, TrackingIdentityState, UnmappedBehavior,
+    IdentityGraph, IdentityGraphMetadata, IdentityResolver, LoadedSegmentMap, RelationDescriptor,
+    RelationKind, RelationPath, ScopedId, ScopedRelation, TrackingIdentityState, UnmappedBehavior,
 };
 use ngff_object_table::{DType as NativeDType, TableReader as NativeTableReader};
 use serde::{Deserialize, Serialize};
 
 mod dense_label_edits;
+mod measured_features;
+pub use measured_features::{FeatureMetadata, FeatureSeries};
 mod segment_map;
+
+/// Stable only for this server process, exactly matching the lifetime of Palace's GPU caches.
+/// Zero remains reserved for masks decoded from an external wire payload without cache identity.
+static NEXT_MASK_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 #[cfg(test)]
 pub(crate) use segment_map::fixture as segment_map_fixture;
 #[cfg(test)]
@@ -121,6 +135,8 @@ pub struct ObjectSummary {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ObjectColumn {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feature: Option<FeatureMetadata>,
     pub name: String,
     pub numeric: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -451,6 +467,7 @@ struct DatasetFeatures {
     objects: Vec<ObjectTable>,
     tables: Vec<MeasurementTable>,
     atlas: HashMap<u64, AtlasEntry>,
+    feature_metadata: HashMap<(String, String), FeatureMetadata>,
     /// Tracking results, one per detections table (which also carries it).
     tracking: Vec<Arc<crate::tracking::TrackingSet>>,
 }
@@ -548,6 +565,88 @@ impl LabelIdentityResolver<'_> {
                 timepoint: source.timepoint,
             },
         }
+    }
+
+    fn resolve_tile_ids_with_map(
+        &self,
+        ids: &mut [u64],
+        timepoint: u32,
+        path: &RelationPath,
+        segment_map: Option<&LoadedSegmentMap>,
+    ) -> Result<(), String> {
+        let stored = &self.graph().metadata().stored_domain;
+        let scope = self.graph().metadata().domains[stored].scope;
+        let mut mapped = HashMap::<u64, u64>::new();
+        for id in ids {
+            if *id == 0 {
+                continue;
+            }
+            let original = *id;
+            *id = if let Some(value) = mapped.get(&original) {
+                *value
+            } else {
+                let source = EntityKey {
+                    domain: stored.clone(),
+                    id: match scope {
+                        IdScope::Dataset => ScopedId::dataset(original),
+                        IdScope::Timepoint => ScopedId::at_time(timepoint, original),
+                    },
+                };
+                let value = self
+                    .graph()
+                    .resolve(path, source, |relation, source| {
+                        if relation.kind == RelationKind::Partition
+                            && !self.label.scoped_relations.contains_key(&relation.name)
+                        {
+                            // The segment-map cache was refreshed once for this complete tile.
+                            // Calling `apply_relation` here would stat the same map once for every
+                            // distinct fragment (seconds on network filesystems).
+                            let local_id = segment_map.map_or(source.local_id, |loaded| {
+                                loaded.map().get(source.local_id)
+                            });
+                            Ok(Some(self.in_target_scope(relation, source, local_id)))
+                        } else {
+                            self.apply_relation(relation, source)
+                        }
+                    })
+                    .map_err(|error| error.to_string())?
+                    .map_or(0, |entity| entity.id.local_id);
+                mapped.insert(original, value);
+                value
+            };
+        }
+        Ok(())
+    }
+
+    fn resolve_tile_ids(
+        &self,
+        ids: &mut [u64],
+        target: &DomainId,
+        timepoint: u32,
+    ) -> Result<(), String> {
+        let stored = &self.graph().metadata().stored_domain;
+        let path = self
+            .graph()
+            .path(stored, target)
+            .map_err(|error| error.to_string())?;
+        let needs_map = path.relations.iter().any(|index| {
+            self.graph().metadata().relations[*index].kind == RelationKind::Partition
+                && !self
+                    .label
+                    .scoped_relations
+                    .contains_key(&self.graph().metadata().relations[*index].name)
+        });
+        if needs_map {
+            if let Some(result) = self
+                .store
+                .with_segment_map(self.root, self.label, |loaded| {
+                    self.resolve_tile_ids_with_map(ids, timepoint, &path, Some(loaded))
+                })?
+            {
+                return result;
+            }
+        }
+        self.resolve_tile_ids_with_map(ids, timepoint, &path, None)
     }
 }
 
@@ -891,21 +990,111 @@ struct EvaluatedGate {
     expires: Instant,
 }
 
-#[derive(Clone, Default)]
+struct CachedLabelArray {
+    info: ArrayInfo,
+    reader: LocalArrayReader,
+}
+
+type DatasetFeatureSlot = Arc<Mutex<Option<Arc<DatasetFeatures>>>>;
+
+/// Small exact LRU used for caches whose values may retain complete object tables or 3D masks.
+/// Values are generally `Arc`s: eviction only removes the cache's ownership, while requests that
+/// already cloned a value remain valid. Keeping this implementation local also makes the limits
+/// visible beside the data they protect instead of hiding policy in a general cache dependency.
+struct BoundedLru<K, V> {
+    entries: HashMap<K, V>,
+    order: VecDeque<K>,
+    capacity: usize,
+}
+
+impl<K: Clone + Eq + Hash, V> BoundedLru<K, V> {
+    fn new(capacity: usize) -> Self {
+        assert!(capacity > 0);
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            capacity,
+        }
+    }
+
+    fn get_cloned(&mut self, key: &K) -> Option<V>
+    where
+        V: Clone,
+    {
+        let value = self.entries.get(key).cloned()?;
+        self.order.retain(|held| held != key);
+        self.order.push_back(key.clone());
+        Some(value)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if self.entries.remove(&key).is_some() {
+            self.order.retain(|held| held != &key);
+        }
+        while self.entries.len() >= self.capacity {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+
+    fn remove(&mut self, key: &K) {
+        self.entries.remove(key);
+        self.order.retain(|held| held != key);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        self.entries.retain(|key, _| keep(key));
+        self.order.retain(|key| self.entries.contains_key(key));
+    }
+}
+
+#[derive(Clone)]
 pub struct FeatureStore {
-    datasets: Arc<Mutex<HashMap<PathBuf, Arc<DatasetFeatures>>>>,
+    /// Complete parsed object/measurement tables can be hundreds of MiB per dataset. Retain a
+    /// modest active working set rather than every dataset visited since server start.
+    datasets: Arc<Mutex<BoundedLru<PathBuf, DatasetFeatureSlot>>>,
     reviews: Arc<Mutex<HashMap<(PathBuf, String), ReviewDisk>>>,
+    lineage_annotations: Arc<Mutex<HashMap<(PathBuf, String), LineageAnnotationSnapshot>>>,
     gates: Arc<Mutex<HashMap<String, EvaluatedGate>>>,
+    /// Parsed array metadata and codec pipelines for interactive label tiles. The old free
+    /// helper reopened the same Zarr array for every 512-pixel tile.
+    label_arrays: Arc<Mutex<BoundedLru<(PathBuf, String), Arc<CachedLabelArray>>>>,
     state_root: Option<Arc<PathBuf>>,
     /// The last 3D marker set per dataset, keyed by everything it was built from: a camera
     /// move re-renders with the same overlays, so only the first frame pays for the build.
-    markers: Arc<Mutex<HashMap<PathBuf, (String, Arc<MarkerSet>)>>>,
+    markers: Arc<Mutex<BoundedLru<PathBuf, (String, Arc<MarkerSet>)>>>,
     /// Loaded segment maps, refreshed from disk on use.
     segment_maps: segment_map::SegmentMapCache,
     /// Region graphs of label layers, loaded once (they can be gigabytes) and kept.
     region_graphs: segment_map::RegionGraphCache,
     /// Sparse level-zero corrections for ordinary dense label images.
     dense_label_edits: dense_label_edits::DenseLabelEdits,
+}
+
+impl Default for FeatureStore {
+    fn default() -> Self {
+        Self {
+            datasets: Arc::new(Mutex::new(BoundedLru::new(8))),
+            reviews: Arc::default(),
+            lineage_annotations: Arc::default(),
+            gates: Arc::default(),
+            label_arrays: Arc::new(Mutex::new(BoundedLru::new(128))),
+            state_root: None,
+            markers: Arc::new(Mutex::new(BoundedLru::new(8))),
+            segment_maps: Default::default(),
+            region_graphs: Default::default(),
+            dense_label_edits: Default::default(),
+        }
+    }
 }
 
 impl FeatureStore {
@@ -922,7 +1111,39 @@ impl FeatureStore {
             .lock()
             .map_err(|_| "gate cache lock was poisoned")?
             .clear();
+        self.label_arrays
+            .lock()
+            .map_err(|_| "label array cache lock was poisoned")?
+            .clear();
         self.segment_maps.clear()?;
+        Ok(())
+    }
+
+    /// Invalidate only datasets whose catalog identity or feature root changed. An ordinary
+    /// no-change rescan must not evict gigabyte-scale tables, marker sets, or label readers for
+    /// unrelated open images.
+    pub fn invalidate_roots(&self, roots: &HashSet<PathBuf>) -> Result<(), String> {
+        if roots.is_empty() {
+            return Ok(());
+        }
+        self.datasets
+            .lock()
+            .map_err(|_| "feature cache lock was poisoned")?
+            .retain(|root| !roots.contains(root));
+        self.markers
+            .lock()
+            .map_err(|_| "marker cache lock was poisoned")?
+            .retain(|root| !roots.contains(root));
+        self.gates
+            .lock()
+            .map_err(|_| "gate cache lock was poisoned")?
+            .retain(|_, gate| !roots.contains(&gate.dataset));
+        self.label_arrays
+            .lock()
+            .map_err(|_| "label array cache lock was poisoned")?
+            .retain(|(root, _)| !roots.contains(root));
+        self.segment_maps.remove_roots(roots)?;
+        self.region_graphs.remove_roots(roots)?;
         Ok(())
     }
 
@@ -977,10 +1198,10 @@ impl FeatureStore {
             .markers
             .lock()
             .map_err(|_| "marker cache lock was poisoned")?
-            .get(root)
+            .get_cloned(&root.to_owned())
         {
-            if *cached_key == key {
-                return Ok(set.clone());
+            if cached_key == key {
+                return Ok(set);
             }
         }
         let mut set = MarkerSet::default();
@@ -1123,7 +1344,7 @@ impl FeatureStore {
         let mut occupied_max_xyz = [0_u32; 3];
         for z in 0..shape[2] {
             let (mut ids, width, height) =
-                read_label_region(label, level, 0, 0, shape[0], shape[1], z, request.t)?;
+                self.read_label_region(label, level, 0, 0, shape[0], shape[1], z, request.t)?;
             if width != shape[0] || height != shape[1] || ids.len() != plane_len {
                 return Err("selected label plane has an unexpected shape".into());
             }
@@ -1141,39 +1362,41 @@ impl FeatureStore {
                     &mut ids,
                 )?;
             }
+            // Resolve the complete plane against one refreshed segment-map snapshot. The old
+            // per-new-ID path re-statted the map for every distinct supervoxel and could spend
+            // minutes preparing an otherwise bounded 3-D preview.
+            let display_ids = if request.all && &metadata.stored_domain != display_domain {
+                let mut display = ids.clone();
+                resolver.resolve_tile_ids(&mut display, display_domain, request.t)?;
+                Some(display)
+            } else {
+                None
+            };
             let start = z as usize * plane_len;
             for (offset, id) in ids.into_iter().enumerate() {
                 let palette_index = if request.all && id != 0 {
                     if let Some(index) = stored_to_palette.get(&id) {
                         *index
                     } else {
-                        let stored = EntityKey {
-                            domain: metadata.stored_domain.clone(),
-                            id: match metadata.domains[&metadata.stored_domain].scope {
-                                IdScope::Dataset => ScopedId::dataset(id),
-                                IdScope::Timepoint => ScopedId::at_time(request.t, id),
-                            },
-                        };
-                        let display = if stored.domain == *display_domain {
-                            Some(stored)
-                        } else {
-                            resolver
-                                .resolve(stored, display_domain)
-                                .map_err(|error| error.to_string())?
-                        };
-                        let index = if let Some(display) = display {
-                            if let Some(index) = display_to_palette.get(&display.id.local_id) {
+                        let display_id = display_ids.as_ref().map_or(id, |display| display[offset]);
+                        let index = if display_id != 0 {
+                            if let Some(index) = display_to_palette.get(&display_id) {
                                 *index
                             } else {
                                 let color = if color_domain == display_domain {
-                                    label
-                                        .colors
-                                        .get(&display.id.local_id)
-                                        .copied()
-                                        .unwrap_or_else(|| {
-                                            hashed_domain_color(display_domain, display.id.local_id)
-                                        })
+                                    label.colors.get(&display_id).copied().unwrap_or_else(|| {
+                                        hashed_domain_color(display_domain, display_id)
+                                    })
                                 } else {
+                                    let display = EntityKey {
+                                        domain: display_domain.clone(),
+                                        id: match metadata.domains[display_domain].scope {
+                                            IdScope::Dataset => ScopedId::dataset(display_id),
+                                            IdScope::Timepoint => {
+                                                ScopedId::at_time(request.t, display_id)
+                                            }
+                                        },
+                                    };
                                     resolver
                                         .resolve(display.clone(), color_domain)
                                         .map_err(|error| error.to_string())?
@@ -1181,19 +1404,18 @@ impl FeatureStore {
                                             hashed_domain_color(color_domain, colored.id.local_id)
                                         })
                                         .unwrap_or_else(|| {
-                                            hashed_domain_color(display_domain, display.id.local_id)
+                                            hashed_domain_color(display_domain, display_id)
                                         })
                                 };
                                 let index = u32::try_from(palette.len() + 1)
                                     .map_err(|_| "label palette exceeds u32")?;
                                 palette.push([color[0], color[1], color[2], alpha]);
-                                display_to_palette.insert(display.id.local_id, index);
+                                display_to_palette.insert(display_id, index);
                                 index
                             }
                         } else {
                             0
                         };
-                        stored_to_palette.insert(id, index);
                         index
                     }
                 } else {
@@ -1215,6 +1437,7 @@ impl FeatureStore {
             label.levels[0][2] as f64 / shape[2].max(1) as f64,
         ];
         set.masks.push(MaskVolume {
+            cache_id: NEXT_MASK_CACHE_ID.fetch_add(1, Ordering::Relaxed).max(1),
             placement: newvolim_protocol::RigidPlacement::new(
                 [0., 0., 0., 1.],
                 std::array::from_fn(|d| -0.5 * scale_xyz[d] * spacing_xyz[d]),
@@ -1225,10 +1448,10 @@ impl FeatureStore {
             voxel_size_xyz: std::array::from_fn(|axis| {
                 (scale_xyz[axis] * spacing_xyz[axis]) as f32
             }),
-            occupancy: Vec::new(),
-            palette_indices,
+            occupancy: Vec::new().into(),
+            palette_indices: palette_indices.into(),
             rgba: palette.first().copied().unwrap_or([255, 255, 255, 220]),
-            palette,
+            palette: palette.into(),
             shaded: request.shaded,
             surface_only: request.surface_only,
             exclude_volume_boundary: request.exclude_volume_boundary,
@@ -1689,22 +1912,33 @@ impl FeatureStore {
     }
 
     fn dataset(&self, root: &Path) -> Result<Arc<DatasetFeatures>, String> {
-        if let Some(found) = self
-            .datasets
+        let key = root.to_owned();
+        let slot = {
+            let mut datasets = self
+                .datasets
+                .lock()
+                .map_err(|_| "feature cache lock was poisoned")?;
+            if let Some(slot) = datasets.get_cloned(&key) {
+                slot
+            } else {
+                let slot = Arc::new(Mutex::new(None));
+                datasets.insert(key, slot.clone());
+                slot
+            }
+        };
+        // Discovery parses complete measurement tables. Serialize only callers for this exact
+        // dataset; unrelated datasets continue on their own slots. The Arc snapshot remains
+        // valid if its LRU entry is evicted while an in-flight request uses it.
+        let mut state = slot
             .lock()
-            .map_err(|_| "feature cache lock was poisoned")?
-            .get(root)
-            .cloned()
-        {
-            return Ok(found);
+            .map_err(|_| "dataset feature slot was poisoned")?;
+        if let Some(found) = state.as_ref() {
+            return Ok(found.clone());
         }
         let mut loaded = discover(root)?;
         self.apply_tracking_identity_overlays(root, &mut loaded)?;
         let loaded = Arc::new(loaded);
-        self.datasets
-            .lock()
-            .map_err(|_| "feature cache lock was poisoned")?
-            .insert(root.to_owned(), loaded.clone());
+        *state = Some(loaded.clone());
         Ok(loaded)
     }
 
@@ -1914,7 +2148,20 @@ impl FeatureStore {
             .collect::<Result<Vec<_>, String>>()?;
         Ok(FeatureManifest {
             labels,
-            objects: data.objects.iter().map(ObjectTable::summary).collect(),
+            objects: data
+                .objects
+                .iter()
+                .map(|table| {
+                    let mut summary = table.summary();
+                    for column in &mut summary.columns {
+                        column.feature = data
+                            .feature_metadata
+                            .get(&(table.name.clone(), column.name.clone()))
+                            .cloned();
+                    }
+                    summary
+                })
+                .collect(),
             tables: data.tables.iter().map(MeasurementTable::summary).collect(),
             segmentations,
             tracking: data.tracking.iter().map(|set| set.summary()).collect(),
@@ -2263,11 +2510,11 @@ impl FeatureStore {
         self.datasets
             .lock()
             .map_err(|_| "feature cache lock was poisoned")?
-            .remove(root);
+            .remove(&root.to_owned());
         self.markers
             .lock()
             .map_err(|_| "marker cache lock was poisoned")?
-            .remove(root);
+            .remove(&root.to_owned());
         self.reviews
             .lock()
             .map_err(|_| "review lock was poisoned")?
@@ -3261,6 +3508,94 @@ impl FeatureStore {
         Ok(palace_png::encode_rgba(&frame))
     }
 
+    /// Raw identity tile for the WebGL renderer. A one-pixel halo is retained around the
+    /// requested interior so outlines are correct at tile boundaries. IDs are resolved into the
+    /// requested colour domain (the label's default display domain when omitted), but no colour,
+    /// opacity, outline or selection recipe is applied here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn label_plane_id_tile_at(
+        &self,
+        root: &Path,
+        name: &str,
+        plane: OrthogonalPlane,
+        level: usize,
+        cut: u32,
+        tile_u: u32,
+        tile_v: u32,
+        edge: u32,
+        t: u32,
+        color_domain: Option<&DomainId>,
+    ) -> Result<newvolim_protocol::BinaryLabelTile, String> {
+        let data = self.dataset(root)?;
+        let label = data
+            .labels
+            .iter()
+            .find(|item| item.name == name)
+            .ok_or("unknown label layer")?;
+        let level = level.min(label.paths.len().saturating_sub(1));
+        let shape = label.levels[level];
+        let (h_axis, v_axis, cut_axis) = plane.axes();
+        let x0 = tile_u.saturating_mul(edge);
+        let y0 = tile_v.saturating_mul(edge);
+        if x0 >= shape[h_axis] || y0 >= shape[v_axis] {
+            return Err("label tile lies outside the array".into());
+        }
+        let width = edge.min(shape[h_axis] - x0);
+        let height = edge.min(shape[v_axis] - y0);
+        let halo_x0 = x0.saturating_sub(1);
+        let halo_y0 = y0.saturating_sub(1);
+        let halo_x1 = (x0 + width + 1).min(shape[h_axis]);
+        let halo_y1 = (y0 + height + 1).min(shape[v_axis]);
+        let scaled_cut = ((cut as u64 * shape[cut_axis] as u64)
+            / label.levels[0][cut_axis].max(1) as u64) as u32;
+        let (mut ids, texture_width, texture_height) = self.read_label_plane_region(
+            label,
+            level,
+            plane,
+            halo_x0,
+            halo_y0,
+            halo_x1 - halo_x0,
+            halo_y1 - halo_y0,
+            scaled_cut,
+            t,
+        )?;
+        if label.segment_map.is_none() && label.region_graph.is_none() {
+            self.dense_label_edits.apply_plane(
+                self,
+                root,
+                label,
+                plane,
+                level,
+                [halo_x0, halo_y0],
+                [texture_width, texture_height],
+                scaled_cut,
+                t,
+                &mut ids,
+            )?;
+        }
+        let resolver = LabelIdentityResolver {
+            store: self,
+            root,
+            data: &data,
+            label,
+        };
+        let metadata = resolver.graph().metadata();
+        let target = color_domain.unwrap_or(&metadata.default_display_domain);
+        let stored = &metadata.stored_domain;
+        if stored != target {
+            resolver.resolve_tile_ids(&mut ids, target, t)?;
+        }
+        Ok(newvolim_protocol::BinaryLabelTile {
+            texture_width,
+            texture_height,
+            interior_x: x0 - halo_x0,
+            interior_y: y0 - halo_y0,
+            interior_width: width,
+            interior_height: height,
+            ids,
+        })
+    }
+
     /// [`Self::label_plane_tile_at`] before PNG encoding.
     ///
     /// When the label has a segment map, the tile's ids (including the one-pixel halo) are
@@ -3341,7 +3676,7 @@ impl FeatureStore {
         let halo_y1 = (y0 + height + 1).min(shape[v_axis]);
         let scaled_cut = ((cut as u64 * label.levels[level][cut_axis] as u64)
             / label.levels[0][cut_axis].max(1) as u64) as u32;
-        let (mut ids, halo_w, _halo_h) = read_label_plane_region(
+        let (mut ids, halo_w, _halo_h) = self.read_label_plane_region(
             label,
             level,
             plane,
@@ -3675,7 +4010,7 @@ impl FeatureStore {
             .iter()
             .find(|item| item.name == name)
             .ok_or("unknown label layer")?;
-        let (values, _, _) = read_label_region(label, 0, x, y, 1, 1, z, t)?;
+        let (values, _, _) = self.read_label_region(label, 0, x, y, 1, 1, z, t)?;
         let fragment = if label.segment_map.is_none() && label.region_graph.is_none() {
             self.dense_label_edits
                 .value(self, root, label, t, [x, y, z], values[0])?
@@ -3751,7 +4086,7 @@ impl FeatureStore {
         bounds: [f64; 6],
         max: usize,
     ) -> Result<ObjectQueryResult, String> {
-        self.query_objects_filtered(root, name, bounds, max, false, None, None)
+        self.query_objects_filtered(root, name, bounds, max, false, None, true, None)
     }
 
     /// Objects of one table inside `bounds`; `time` restricts a timed table to that timepoint.
@@ -3764,6 +4099,7 @@ impl FeatureStore {
         max: usize,
         toggled_only: bool,
         gate: Option<&GateDefinition>,
+        include_values: bool,
         time: Option<u32>,
     ) -> Result<ObjectQueryResult, String> {
         let data = self.dataset(root)?;
@@ -3790,14 +4126,18 @@ impl FeatureStore {
                 x: table.positions[row][2],
                 y: table.positions[row][1],
                 z: table.positions[row][0],
-                values: table
-                    .columns
-                    .iter()
-                    .map(|(_, values)| match values {
-                        ColumnValues::Number(v) => v[row].is_finite().then_some(v[row]),
-                        ColumnValues::Text(_) => None,
-                    })
-                    .collect(),
+                values: if include_values {
+                    table
+                        .columns
+                        .iter()
+                        .map(|(_, values)| match values {
+                            ColumnValues::Number(v) => v[row].is_finite().then_some(v[row]),
+                            ColumnValues::Text(_) => None,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
                 toggled: logical_review_flags(table, &review, row).0,
             })
             .collect();
@@ -3874,6 +4214,7 @@ impl FeatureStore {
                 .iter()
                 .map(|&row| Self::detection_point(table, &set, row))
                 .collect(),
+            name: set.names.get(&track).cloned(),
         })
     }
 
@@ -3892,6 +4233,307 @@ impl FeatureStore {
         Ok(set.lineage(track, up, down, 2_000))
     }
 
+    fn lineage_annotation_path(&self, root: &Path, name: &str) -> PathBuf {
+        let mut hash = 0xcbf29ce484222325_u64;
+        for byte in name.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        self.state_dataset_dir(root)
+            .unwrap_or_else(|| root.join(".rozt-state"))
+            .join("lineage-annotations")
+            .join(format!("{hash:016x}.json"))
+    }
+
+    fn read_lineage_annotations(
+        &self,
+        root: &Path,
+        name: &str,
+    ) -> Result<LineageAnnotationSnapshot, String> {
+        let key = (root.to_owned(), name.to_owned());
+        let mut cache = self
+            .lineage_annotations
+            .lock()
+            .map_err(|_| "lineage annotation cache lock was poisoned")?;
+        if let Some(snapshot) = cache.get(&key) {
+            return Ok(snapshot.clone());
+        }
+        let path = self.lineage_annotation_path(root, name);
+        let snapshot = if path.is_file() {
+            serde_json::from_slice(&fs::read(&path).map_err(|error| error.to_string())?)
+                .map_err(|error| format!("read {}: {error}", path.display()))?
+        } else {
+            LineageAnnotationSnapshot::default()
+        };
+        cache.insert(key, snapshot.clone());
+        Ok(snapshot)
+    }
+
+    fn write_lineage_annotations(
+        &self,
+        root: &Path,
+        name: &str,
+        snapshot: &LineageAnnotationSnapshot,
+    ) -> Result<(), String> {
+        let path = self.lineage_annotation_path(root, name);
+        let parent = path
+            .parent()
+            .ok_or("lineage annotation path has no parent")?;
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        let temporary = path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec_pretty(snapshot).map_err(|error| error.to_string())?;
+        fs::write(&temporary, bytes).map_err(|error| error.to_string())?;
+        fs::rename(&temporary, &path).map_err(|error| error.to_string())
+    }
+
+    pub fn lineage_annotations(
+        &self,
+        root: &Path,
+        name: &str,
+    ) -> Result<LineageAnnotationSnapshot, String> {
+        // Validate the table name before looking up a sidecar. This also prevents creating
+        // annotation state for an arbitrary route component.
+        let _ = self.tracked(root, name)?;
+        self.read_lineage_annotations(root, name)
+    }
+
+    fn division_outcome(
+        daughters: &[u64],
+        calls: &BTreeMap<u64, DaughterOutcome>,
+    ) -> DivisionOutcome {
+        if daughters
+            .iter()
+            .any(|daughter| !calls.contains_key(daughter))
+        {
+            return DivisionOutcome::Unreviewed;
+        }
+        if daughters.iter().any(|daughter| {
+            matches!(
+                calls[daughter],
+                DaughterOutcome::Uncertain | DaughterOutcome::NotAssessable
+            )
+        }) {
+            return DivisionOutcome::Uncertain;
+        }
+        let present = daughters
+            .iter()
+            .filter(|daughter| calls[daughter] == DaughterOutcome::Present)
+            .count();
+        if present == daughters.len() {
+            DivisionOutcome::Both
+        } else if present == 0 {
+            DivisionOutcome::Neither
+        } else {
+            DivisionOutcome::One
+        }
+    }
+
+    pub fn mutate_lineage_annotations(
+        &self,
+        root: &Path,
+        name: &str,
+        mutation: LineageAnnotationMutation,
+    ) -> Result<LineageAnnotationSnapshot, String> {
+        let (_, _, tracking) = self.tracked(root, name)?;
+        let key = (root.to_owned(), name.to_owned());
+        let mut cache = self
+            .lineage_annotations
+            .lock()
+            .map_err(|_| "lineage annotation cache lock was poisoned")?;
+        if !cache.contains_key(&key) {
+            let path = self.lineage_annotation_path(root, name);
+            let snapshot = if path.is_file() {
+                serde_json::from_slice(&fs::read(&path).map_err(|error| error.to_string())?)
+                    .map_err(|error| format!("read {}: {error}", path.display()))?
+            } else {
+                LineageAnnotationSnapshot::default()
+            };
+            cache.insert(key.clone(), snapshot);
+        }
+        let current = cache.get(&key).expect("inserted annotation snapshot");
+        if current.revision != mutation.expected_revision {
+            return Err(format!(
+                "revision conflict: expected {}, current {}",
+                mutation.expected_revision, current.revision
+            ));
+        }
+        let mut next = current.clone();
+        let validate_key = |key: &str| -> Result<String, String> {
+            let key = key.trim();
+            if key.is_empty() || key.len() > 128 {
+                Err("property key must contain 1–128 bytes".into())
+            } else {
+                Ok(key.to_owned())
+            }
+        };
+        match mutation.change {
+            LineageAnnotationOperation::SetProperty { target, key, value } => {
+                let key = validate_key(&key)?;
+                match target {
+                    LineagePropertyTarget::Track { track_id } => {
+                        if !tracking.tracks.contains_key(&track_id) {
+                            return Err("unknown track".into());
+                        }
+                        next.tracks.entry(track_id).or_default().insert(key, value);
+                    }
+                    LineagePropertyTarget::Lineage { lineage_id } => {
+                        if !tracking
+                            .lineage_of_track
+                            .values()
+                            .any(|id| *id == lineage_id)
+                        {
+                            return Err("unknown lineage".into());
+                        }
+                        next.lineages
+                            .entry(lineage_id)
+                            .or_default()
+                            .insert(key, value);
+                    }
+                }
+            }
+            LineageAnnotationOperation::RemoveProperty { target, key } => {
+                let key = validate_key(&key)?;
+                let properties = match target {
+                    LineagePropertyTarget::Track { track_id } => next.tracks.get_mut(&track_id),
+                    LineagePropertyTarget::Lineage { lineage_id } => {
+                        next.lineages.get_mut(&lineage_id)
+                    }
+                };
+                if let Some(properties) = properties {
+                    properties.remove(&key);
+                }
+                next.tracks.retain(|_, properties| !properties.is_empty());
+                next.lineages.retain(|_, properties| !properties.is_empty());
+            }
+            LineageAnnotationOperation::SetDaughterOutcome {
+                parent_track_id,
+                daughter_track_id,
+                outcome,
+            } => {
+                let parent = tracking
+                    .tracks
+                    .get(&parent_track_id)
+                    .ok_or("unknown parent track")?;
+                let daughters: Vec<u64> = parent.children.iter().map(|edge| edge.track).collect();
+                if daughters.len() < 2 {
+                    return Err("selected track is not a division event".into());
+                }
+                if !daughters.contains(&daughter_track_id) {
+                    return Err("selected daughter does not belong to this division".into());
+                }
+                let division =
+                    next.divisions
+                        .entry(parent_track_id)
+                        .or_insert_with(|| DivisionAnnotation {
+                            parent_track_id,
+                            daughters: BTreeMap::new(),
+                            suggestions: BTreeMap::new(),
+                            outcome: DivisionOutcome::Unreviewed,
+                            suggested_outcome: None,
+                        });
+                division.daughters.insert(daughter_track_id, outcome);
+                division
+                    .daughters
+                    .retain(|daughter, _| daughters.contains(daughter));
+                division.outcome = Self::division_outcome(&daughters, &division.daughters);
+            }
+            LineageAnnotationOperation::ClearDaughterOutcome {
+                parent_track_id,
+                daughter_track_id,
+            } => {
+                let parent = tracking
+                    .tracks
+                    .get(&parent_track_id)
+                    .ok_or("unknown parent track")?;
+                let daughters: Vec<u64> = parent.children.iter().map(|edge| edge.track).collect();
+                if !daughters.contains(&daughter_track_id) {
+                    return Err("selected daughter does not belong to this division".into());
+                }
+                if let Some(division) = next.divisions.get_mut(&parent_track_id) {
+                    division.daughters.remove(&daughter_track_id);
+                    division.outcome = Self::division_outcome(&daughters, &division.daughters);
+                    if division.daughters.is_empty() {
+                        next.divisions.remove(&parent_track_id);
+                    }
+                }
+            }
+            LineageAnnotationOperation::SetDaughterSuggestion {
+                parent_track_id,
+                daughter_track_id,
+                suggestion,
+            } => {
+                let parent = tracking
+                    .tracks
+                    .get(&parent_track_id)
+                    .ok_or("unknown parent track")?;
+                let daughters: Vec<u64> = parent.children.iter().map(|edge| edge.track).collect();
+                if daughters.len() < 2 || !daughters.contains(&daughter_track_id) {
+                    return Err("suggested daughter does not belong to this division".into());
+                }
+                if suggestion.model.trim().is_empty() || suggestion.model.len() > 256 {
+                    return Err("suggestion model must contain 1–256 bytes".into());
+                }
+                if suggestion
+                    .confidence
+                    .is_some_and(|confidence| !(0.0..=1.0).contains(&confidence))
+                {
+                    return Err("suggestion confidence must be between zero and one".into());
+                }
+                let division =
+                    next.divisions
+                        .entry(parent_track_id)
+                        .or_insert_with(|| DivisionAnnotation {
+                            parent_track_id,
+                            daughters: BTreeMap::new(),
+                            suggestions: BTreeMap::new(),
+                            outcome: DivisionOutcome::Unreviewed,
+                            suggested_outcome: None,
+                        });
+                division.suggestions.insert(daughter_track_id, suggestion);
+                let suggested_calls = division
+                    .suggestions
+                    .iter()
+                    .map(|(daughter, suggestion)| (*daughter, suggestion.outcome))
+                    .collect();
+                division.suggested_outcome =
+                    Some(Self::division_outcome(&daughters, &suggested_calls));
+            }
+            LineageAnnotationOperation::ClearDaughterSuggestion {
+                parent_track_id,
+                daughter_track_id,
+            } => {
+                let parent = tracking
+                    .tracks
+                    .get(&parent_track_id)
+                    .ok_or("unknown parent track")?;
+                let daughters: Vec<u64> = parent.children.iter().map(|edge| edge.track).collect();
+                if let Some(division) = next.divisions.get_mut(&parent_track_id) {
+                    division.suggestions.remove(&daughter_track_id);
+                    let suggested_calls: BTreeMap<_, _> = division
+                        .suggestions
+                        .iter()
+                        .map(|(daughter, suggestion)| (*daughter, suggestion.outcome))
+                        .collect();
+                    division.suggested_outcome = (!division.suggestions.is_empty())
+                        .then(|| Self::division_outcome(&daughters, &suggested_calls));
+                    if division.suggestions.is_empty() && division.daughters.is_empty() {
+                        next.divisions.remove(&parent_track_id);
+                    }
+                }
+            }
+            LineageAnnotationOperation::ClearDivision { parent_track_id } => {
+                if !tracking.tracks.contains_key(&parent_track_id) {
+                    return Err("unknown parent track".into());
+                }
+                next.divisions.remove(&parent_track_id);
+            }
+        }
+        next.revision = next.revision.wrapping_add(1);
+        self.write_lineage_annotations(root, name, &next)?;
+        cache.insert(key, next.clone());
+        Ok(next)
+    }
+
     pub fn tracking_overview(
         &self,
         root: &Path,
@@ -3902,7 +4544,32 @@ impl FeatureStore {
         limit: usize,
     ) -> Result<Vec<crate::tracking::LineageComponent>, String> {
         let (_, _, set) = self.tracked(root, name)?;
-        Ok(set.overview(min_branch_events, bubbles_only, bubble_frames, limit))
+        let annotations = self.read_lineage_annotations(root, name)?;
+        let mut overview = set.overview(min_branch_events, bubbles_only, bubble_frames, limit);
+        for component in &mut overview {
+            let lineage_id = set.lineage_of(component.root).unwrap_or(component.root);
+            component.properties = annotations
+                .lineages
+                .get(&lineage_id)
+                .cloned()
+                .unwrap_or_default();
+            for (parent, annotation) in &annotations.divisions {
+                if set.lineage_of(*parent) != Some(lineage_id) {
+                    continue;
+                }
+                if annotation.outcome != DivisionOutcome::Unreviewed {
+                    component.annotated_divisions += 1;
+                }
+                match annotation.outcome {
+                    DivisionOutcome::Both => component.both += 1,
+                    DivisionOutcome::One => component.one += 1,
+                    DivisionOutcome::Neither => component.neither += 1,
+                    DivisionOutcome::Uncertain => component.uncertain += 1,
+                    DivisionOutcome::Unreviewed => {}
+                }
+            }
+        }
+        Ok(overview)
     }
 
     /// The track and timepoint of a detection id (an object row or a label pixel value).
@@ -4264,7 +4931,7 @@ impl FeatureStore {
                 let y0 = key.1 * EDGE;
                 let w = EDGE.min(shape[0] - x0);
                 let h = EDGE.min(shape[1] - y0);
-                let (ids, _, _) = read_label_region(label, 0, x0, y0, w, h, z, 0)?;
+                let (ids, _, _) = self.read_label_region(label, 0, x0, y0, w, h, z, 0)?;
                 tiles.insert(key, (ids, w));
             }
             let (ids, w) = &tiles[&key];
@@ -4285,6 +4952,94 @@ impl FeatureStore {
             .collect::<Vec<_>>();
         result.sort_by(|a, b| b.count.cmp(&a.count).then(a.id.cmp(&b.id)));
         Ok(result)
+    }
+
+    fn label_array(
+        &self,
+        label: &LabelLayer,
+        level: usize,
+    ) -> Result<Arc<CachedLabelArray>, String> {
+        let path = label.paths[level].clone();
+        let key = (label.root.clone(), path.clone());
+        if let Some(array) = self
+            .label_arrays
+            .lock()
+            .map_err(|_| "label array cache lock was poisoned")?
+            .get_cloned(&key)
+        {
+            return Ok(array);
+        }
+        let opened = Arc::new(CachedLabelArray {
+            info: read_array_info(&label.root, &path).map_err(|error| error.to_string())?,
+            reader: LocalArrayReader::open(&label.root, &path)?,
+        });
+        let mut arrays = self
+            .label_arrays
+            .lock()
+            .map_err(|_| "label array cache lock was poisoned")?;
+        if let Some(existing) = arrays.get_cloned(&key) {
+            return Ok(existing);
+        }
+        arrays.insert(key, opened.clone());
+        Ok(opened)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_label_plane_region(
+        &self,
+        label: &LabelLayer,
+        level: usize,
+        plane: OrthogonalPlane,
+        u: u32,
+        v: u32,
+        width: u32,
+        height: u32,
+        cut: u32,
+        t: u32,
+    ) -> Result<(Vec<u64>, u32, u32), String> {
+        let array = self.label_array(label, level)?;
+        let mut start = vec![0; array.info.shape.len()];
+        let mut shape = vec![1; array.info.shape.len()];
+        let (h_axis, v_axis, cut_axis) = plane.axes();
+        for (i, axis) in label.axes.iter().enumerate() {
+            let spatial_axis = match axis.as_str() {
+                "x" => Some(0),
+                "y" => Some(1),
+                "z" => Some(2),
+                "t" => {
+                    start[i] = t.min(label.timepoints.saturating_sub(1)) as u64;
+                    None
+                }
+                _ => None,
+            };
+            if spatial_axis == Some(h_axis) {
+                start[i] = u as u64;
+                shape[i] = width as u64;
+            } else if spatial_axis == Some(v_axis) {
+                start[i] = v as u64;
+                shape[i] = height as u64;
+            } else if spatial_axis == Some(cut_axis) {
+                start[i] = cut.min(label.levels[level][cut_axis].saturating_sub(1)) as u64;
+            }
+        }
+        let bytes = array.reader.read_region(&start, &shape)?;
+        let values = decode_ids(&bytes, &array.info.dtype)?;
+        Ok((values, width, height))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_label_region(
+        &self,
+        label: &LabelLayer,
+        level: usize,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        z: u32,
+        t: u32,
+    ) -> Result<(Vec<u64>, u32, u32), String> {
+        self.read_label_plane_region(label, level, OrthogonalPlane::Xy, x, y, width, height, z, t)
     }
 }
 
@@ -4494,12 +5249,14 @@ impl ObjectTable {
                             hi = hi.max(*n)
                         }
                         ObjectColumn {
+                            feature: None,
                             name: name.clone(),
                             numeric: true,
                             range: (lo <= hi).then_some([lo, hi]),
                         }
                     }
                     ColumnValues::Text(_) => ObjectColumn {
+                        feature: None,
                         name: name.clone(),
                         numeric: false,
                         range: None,
@@ -4527,6 +5284,7 @@ impl MeasurementTable {
                         hi = hi.max(*v)
                     }
                     ObjectColumn {
+                        feature: None,
                         name: name.clone(),
                         numeric: true,
                         range: (lo <= hi).then_some([lo, hi]),
@@ -4697,6 +5455,15 @@ fn discover(root: &Path) -> Result<DatasetFeatures, String> {
                 path.clone()
             };
             let parquet = path.join("table.parquet");
+            if measured_features::binding(&path)?.is_some() {
+                let table = if parquet.is_file() {
+                    read_measurement_parquet(&parquet, name, &path)?
+                } else {
+                    read_measurement_csv(&csv, name, &path)?
+                };
+                out.tables.push(table);
+                continue;
+            }
             let identity_hint = table_identity_hint(&path);
             if path.join("zarr.json").is_file() {
                 if let Ok(table) = read_native_object_table(&path, name.clone()) {
@@ -4743,6 +5510,7 @@ fn discover(root: &Path) -> Result<DatasetFeatures, String> {
             break;
         }
     }
+    measured_features::attach(root, &mut out)?;
     attach_tracking(root, &mut out);
     attach_identity_graphs(&mut out);
     out.labels.sort_by(|a, b| a.name.cmp(&b.name));
@@ -5133,10 +5901,18 @@ fn build_tracking(
     }
     let mut reasons = HashMap::new();
     let mut declared_lineages = BTreeMap::new();
+    let mut names = BTreeMap::new();
     if let Some(tracks_table) = tracks_name
         .as_ref()
         .and_then(|n| out.objects.iter().find(|t| &t.name == n))
     {
+        if let Some(declared) = tracks_table.extension.as_ref().map(|e| &e.names) {
+            names.extend(
+                declared
+                    .iter()
+                    .filter_map(|(track, name)| Some((track.parse::<u64>().ok()?, name.clone()))),
+            );
+        }
         if let (Some(id), Some(start), Some(end)) = (
             numbers(tracks_table, "track_id"),
             numbers(tracks_table, "start_reason"),
@@ -5220,6 +5996,7 @@ fn build_tracking(
         }
         set.lineage_of_track = declared_lineages;
     }
+    set.names = names;
     Ok((set, tracks_name, links_name))
 }
 
@@ -5317,32 +6094,9 @@ fn level0_physical_transform(root: &Path) -> Result<([f64; 3], [f64; 3], [f64; 3
         .multiscales
         .first()
         .ok_or("dataset has no multiscales")?;
-    let dataset = multiscale.datasets.first().ok_or("dataset has no levels")?;
     let rank = multiscale.axes.len();
-    let mut scale = vec![1.0; rank];
-    let mut translation = vec![0.0; rank];
-    for transform in dataset
-        .coordinate_transformations
-        .iter()
-        .chain(&multiscale.coordinate_transformations)
-    {
-        match transform {
-            newvolim_io::CoordinateTransformation::Scale { scale: s } if s.len() == rank => {
-                for axis in 0..rank {
-                    scale[axis] *= s[axis];
-                    translation[axis] *= s[axis];
-                }
-            }
-            newvolim_io::CoordinateTransformation::Translation { translation: t }
-                if t.len() == rank =>
-            {
-                for axis in 0..rank {
-                    translation[axis] += t[axis];
-                }
-            }
-            _ => return Err("only scale/translation transforms convert physical tables".into()),
-        }
-    }
+    let transform = newvolim_io::level_transform(multiscale, 0).map_err(|e| e.to_string())?;
+    let matrix = transform.matrix();
     let mut out_scale = [1.0; 3];
     let mut out_translation = [0.0; 3];
     let mut unit_meters = [1e-6; 3];
@@ -5352,8 +6106,13 @@ fn level0_physical_transform(root: &Path) -> Result<([f64; 3], [f64; 3], [f64; 3
             .iter()
             .position(|item| item.name.eq_ignore_ascii_case(name))
         {
-            out_scale[axis] = scale[index];
-            out_translation[axis] = translation[index];
+            if (0..rank).any(|other| other != index && matrix[index][other].abs() > 1e-12) {
+                return Err(
+                    "rotated/sheared transforms cannot convert axis-aligned physical tables".into(),
+                );
+            }
+            out_scale[axis] = matrix[index][index];
+            out_translation[axis] = matrix[index][rank];
             unit_meters[axis] = multiscale.axes[index]
                 .unit
                 .as_deref()
@@ -6298,18 +7057,30 @@ fn read_measurement_bytes(
     let key = headers
         .iter()
         .position(|h| {
-            ["label", "label_id", "instance_id", "id"]
-                .iter()
-                .any(|n| h.eq_ignore_ascii_case(n))
+            [
+                "label",
+                "label_id",
+                "instance_id",
+                "id",
+                "detection_id",
+                "phase_detection_id",
+            ]
+            .iter()
+            .any(|n| h.eq_ignore_ascii_case(n))
         })
         .ok_or("measurement table has no label ID column")?;
     let mut ids = Vec::new();
+    let mut seen = BTreeSet::new();
+    let bound = measured_features::binding(group)?.is_some();
     let mut raw = vec![Vec::<Option<f64>>::new(); headers.len()];
     for record in reader.records() {
         let record = record.map_err(|e| e.to_string())?;
         let Some(id) = record.get(key).and_then(|v| v.trim().parse::<u64>().ok()) else {
-            continue;
+            return Err(format!("invalid measurement identity in {name}"));
         };
+        if !seen.insert(id) {
+            return Err(format!("duplicate measurement identity {id} in {name}"));
+        }
         ids.push(id);
         for (i, column) in raw.iter_mut().enumerate() {
             column.push(record.get(i).and_then(|v| v.trim().parse().ok()))
@@ -6318,7 +7089,7 @@ fn read_measurement_bytes(
     let columns = headers
         .into_iter()
         .enumerate()
-        .filter(|(i, _)| *i != key && raw[*i].iter().any(Option::is_some))
+        .filter(|(i, _)| *i != key && (bound || raw[*i].iter().any(Option::is_some)))
         .map(|(i, name)| (name, raw[i].clone()))
         .collect();
     let region = table_region(group);
@@ -6759,6 +7530,7 @@ mod tests {
                     100,
                     false,
                     None,
+                    true,
                     time,
                 )
                 .unwrap()
@@ -6793,6 +7565,7 @@ mod tests {
                 100,
                 false,
                 None,
+                true,
                 Some(1),
             )
             .unwrap();
@@ -6852,6 +7625,7 @@ mod tests {
                 10,
                 false,
                 None,
+                true,
                 Some(1),
             )
             .unwrap();
@@ -6900,7 +7674,7 @@ mod tests {
     /// A tracking result as an older tracker wrote it: CSV detections, tracks and links, and a
     /// `tracking/cells/tracking-summary.json`, no declared roles. Track 1 (t 0-1) divides into
     /// 2 and 3 (t 2); track 9 lives alone at t 0-2. The stage drifts 2 voxels in x per frame.
-    fn tracking_fixture() -> tempfile::TempDir {
+    pub(super) fn tracking_fixture() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
         let label = root.path().join("labels/cells");
         fs::create_dir_all(label.join("0")).unwrap();
@@ -7361,6 +8135,96 @@ mod tests {
     }
 
     #[test]
+    fn lineage_classifications_are_validated_revisioned_and_persisted() {
+        let root = tracking_fixture();
+        let state = tempfile::tempdir().unwrap();
+        let store = FeatureStore::with_state_root(Some(state.path().to_owned()));
+        let set = |store: &FeatureStore, revision, daughter, outcome| {
+            store.mutate_lineage_annotations(
+                root.path(),
+                "cells",
+                LineageAnnotationMutation {
+                    expected_revision: revision,
+                    change: LineageAnnotationOperation::SetDaughterOutcome {
+                        parent_track_id: 1,
+                        daughter_track_id: daughter,
+                        outcome,
+                    },
+                },
+            )
+        };
+        let first = set(&store, 0, 3, DaughterOutcome::Present).unwrap();
+        assert_eq!(first.divisions[&1].outcome, DivisionOutcome::Unreviewed);
+        let second = set(&store, 1, 4, DaughterOutcome::Absent).unwrap();
+        assert_eq!(second.divisions[&1].outcome, DivisionOutcome::One);
+        assert!(set(&store, 1, 4, DaughterOutcome::Present)
+            .unwrap_err()
+            .starts_with("revision conflict:"));
+        assert!(set(&store, 2, 99, DaughterOutcome::Present)
+            .unwrap_err()
+            .contains("does not belong"));
+
+        let tagged = store
+            .mutate_lineage_annotations(
+                root.path(),
+                "cells",
+                LineageAnnotationMutation {
+                    expected_revision: 2,
+                    change: LineageAnnotationOperation::SetProperty {
+                        target: LineagePropertyTarget::Lineage { lineage_id: 1 },
+                        key: "phenotype".into(),
+                        value: newvolim_protocol::LineagePropertyValue::Category("mixed".into()),
+                    },
+                },
+            )
+            .unwrap();
+        assert_eq!(tagged.revision, 3);
+        let overview = store
+            .tracking_overview(root.path(), "cells", 1, false, 3, 10)
+            .unwrap();
+        assert_eq!((overview[0].annotated_divisions, overview[0].one), (1, 1));
+        assert_eq!(
+            overview[0].properties["phenotype"],
+            newvolim_protocol::LineagePropertyValue::Category("mixed".into())
+        );
+
+        let suggested = store
+            .mutate_lineage_annotations(
+                root.path(),
+                "cells",
+                LineageAnnotationMutation {
+                    expected_revision: 3,
+                    change: LineageAnnotationOperation::SetDaughterSuggestion {
+                        parent_track_id: 1,
+                        daughter_track_id: 3,
+                        suggestion: newvolim_protocol::DaughterOutcomeSuggestion {
+                            outcome: DaughterOutcome::Absent,
+                            model: "inheritance-detector".into(),
+                            model_revision: Some("sha256:1234".into()),
+                            confidence: Some(0.8),
+                        },
+                    },
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            suggested.divisions[&1].daughters[&3],
+            DaughterOutcome::Present,
+            "a model suggestion must not overwrite adjudication"
+        );
+        assert_eq!(
+            suggested.divisions[&1].suggestions[&3].outcome,
+            DaughterOutcome::Absent
+        );
+
+        let reopened = FeatureStore::with_state_root(Some(state.path().to_owned()));
+        assert_eq!(
+            reopened.lineage_annotations(root.path(), "cells").unwrap(),
+            suggested
+        );
+    }
+
+    #[test]
     fn categorical_marker_colours_are_the_label_palette() {
         // Pinned; `newvolim-ui`'s `hashed_color` asserts the same values.
         assert_eq!(hashed_color(42), [185, 162, 187, 255]);
@@ -7585,6 +8449,7 @@ mod tests {
                 10,
                 true,
                 None,
+                true,
                 None,
             )
             .unwrap();
@@ -7985,6 +8850,7 @@ mod tests {
                 10,
                 true,
                 None,
+                true,
                 None,
             )
             .unwrap();

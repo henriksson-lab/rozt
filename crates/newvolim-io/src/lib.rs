@@ -19,14 +19,23 @@ use opendal::{services, Operator};
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DatasetMetadata {
     #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
     pub multiscales: Vec<Multiscale>,
     #[serde(default)]
     pub omero: Option<OmeroMetadata>,
+    #[serde(default)]
+    pub scene: Option<SceneMetadata>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Multiscale {
+    /// Legacy 0.4/0.5 axes. For 0.6 documents this is populated from the
+    /// intrinsic coordinate system while parsing root metadata.
+    #[serde(default)]
     pub axes: Vec<Axis>,
+    #[serde(default, rename = "coordinateSystems")]
+    pub coordinate_systems: Vec<CoordinateSystem>,
     pub datasets: Vec<MultiscaleDataset>,
     #[serde(default)]
     pub name: Option<String>,
@@ -41,6 +50,39 @@ pub struct Axis {
     pub kind: Option<String>,
     #[serde(default)]
     pub unit: Option<String>,
+    #[serde(default)]
+    pub discrete: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CoordinateSystem {
+    pub name: String,
+    pub axes: Vec<Axis>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CoordinateSystemRef {
+    pub name: String,
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SceneMetadata {
+    #[serde(default, rename = "coordinateSystems")]
+    pub coordinate_systems: Vec<CoordinateSystem>,
+    #[serde(default, rename = "coordinateTransformations")]
+    pub coordinate_transformations: Vec<SceneTransformation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SceneTransformation {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub input: CoordinateSystemRef,
+    pub output: CoordinateSystemRef,
+    #[serde(flatten)]
+    pub parameters: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -55,12 +97,33 @@ pub struct MultiscaleDataset {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum CoordinateTransformation {
+    #[serde(rename = "identity")]
+    Identity,
     #[serde(rename = "scale")]
     Scale { scale: Vec<f64> },
     #[serde(rename = "translation")]
     Translation { translation: Vec<f64> },
     #[serde(rename = "affine")]
     Affine { matrix: Vec<Vec<f64>> },
+    #[serde(rename = "sequence")]
+    Sequence {
+        transformations: Vec<CoordinateTransformation>,
+    },
+    #[serde(rename = "coordinates")]
+    Coordinates { path: String },
+    #[serde(rename = "byDimension")]
+    ByDimension {
+        transformations: Vec<DimensionTransformation>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DimensionTransformation {
+    pub transformation: Box<CoordinateTransformation>,
+    #[serde(rename = "inputAxes")]
+    pub input_axes: Vec<usize>,
+    #[serde(rename = "outputAxes")]
+    pub output_axes: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -381,7 +444,9 @@ pub fn read_remote_dataset_metadata(
         Ok(bytes) => {
             let document: ZarrV3Root =
                 serde_json::from_slice(&bytes).map_err(RemoteMetadataError::Json)?;
-            Ok(document.attributes.into_dataset_metadata())
+            Ok(normalize_dataset_metadata(
+                document.attributes.into_dataset_metadata(),
+            ))
         }
         Err(RemoteFetchError::NotFound) => {
             let v2 = root.join(".zattrs").map_err(RemoteMetadataError::Url)?;
@@ -1297,22 +1362,44 @@ pub fn read_array_region(
     start: &[u64],
     shape: &[u64],
 ) -> Result<Vec<u8>, String> {
-    let store = std::sync::Arc::new(
-        zarrs::filesystem::FilesystemStore::new(root.as_ref())
-            .map_err(|error| format!("opening the Zarr store: {error}"))?,
-    );
-    let node = format!("/{}", array_path.trim_matches('/'));
-    let array = zarrs::array::Array::open(store, &node)
-        .map_err(|error| format!("opening array {node}: {error}"))?;
-    let subset =
-        zarrs::array_subset::ArraySubset::new_with_start_shape(start.to_vec(), shape.to_vec())
-            .map_err(|error| format!("array region {start:?}+{shape:?}: {error}"))?;
-    let bytes = array
-        .retrieve_array_subset(&subset)
-        .map_err(|error| format!("reading array {node} region {start:?}+{shape:?}: {error}"))?
-        .into_fixed()
-        .map_err(|error| format!("array {node} is not a fixed-size element array: {error}"))?;
-    Ok(bytes.into_owned())
+    LocalArrayReader::open(root, array_path)?.read_region(start, shape)
+}
+
+/// An opened local Zarr array for repeated region reads.
+///
+/// Opening an array parses its metadata and constructs its codec pipeline. Interactive tile
+/// batches commonly request 4–20 chunks from the same array, so keeping this object in the
+/// cache fetcher avoids repeating that setup once per chunk.
+pub struct LocalArrayReader {
+    array: zarrs::array::Array<zarrs::filesystem::FilesystemStore>,
+    node: String,
+}
+
+impl LocalArrayReader {
+    pub fn open(root: impl AsRef<Path>, array_path: &str) -> Result<Self, String> {
+        let store = std::sync::Arc::new(
+            zarrs::filesystem::FilesystemStore::new(root.as_ref())
+                .map_err(|error| format!("opening the Zarr store: {error}"))?,
+        );
+        let node = format!("/{}", array_path.trim_matches('/'));
+        let array = zarrs::array::Array::open(store, &node)
+            .map_err(|error| format!("opening array {node}: {error}"))?;
+        Ok(Self { array, node })
+    }
+
+    pub fn read_region(&self, start: &[u64], shape: &[u64]) -> Result<Vec<u8>, String> {
+        let node = &self.node;
+        let subset =
+            zarrs::array_subset::ArraySubset::new_with_start_shape(start.to_vec(), shape.to_vec())
+                .map_err(|error| format!("array region {start:?}+{shape:?}: {error}"))?;
+        let bytes = self
+            .array
+            .retrieve_array_subset(&subset)
+            .map_err(|error| format!("reading array {node} region {start:?}+{shape:?}: {error}"))?
+            .into_fixed()
+            .map_err(|error| format!("array {node} is not a fixed-size element array: {error}"))?;
+        Ok(bytes.into_owned())
+    }
 }
 
 /// Read one raw Zarr asset below a local root under a caller-selected byte cap. The asset must
@@ -1427,7 +1514,13 @@ struct ZarrV3RootAttributes {
 impl ZarrV3RootAttributes {
     fn into_dataset_metadata(self) -> DatasetMetadata {
         match self.ome {
-            Some(ome) if !ome.multiscales.is_empty() => ome,
+            Some(ome)
+                if !ome.multiscales.is_empty()
+                    || ome.scene.is_some()
+                    || ome.version.as_deref() == Some("0.6") =>
+            {
+                ome
+            }
             _ => self.legacy,
         }
     }
@@ -1491,7 +1584,24 @@ struct ZarrV3ChunkGridConfiguration {
 /// therefore agree on the exact supported Zarr v3 metadata subset.
 fn parse_v3_root_metadata(bytes: &[u8]) -> Result<DatasetMetadata, serde_json::Error> {
     let document: ZarrV3Root = serde_json::from_slice(bytes)?;
-    Ok(document.attributes.into_dataset_metadata())
+    Ok(normalize_dataset_metadata(
+        document.attributes.into_dataset_metadata(),
+    ))
+}
+
+fn normalize_dataset_metadata(mut metadata: DatasetMetadata) -> DatasetMetadata {
+    // 0.6 replaces `axes` with named coordinate systems. The first system is
+    // the specified default/common system; keep the established `axes` view
+    // populated so older renderers cannot silently mistake a 0.6 image for a
+    // zero-dimensional array.
+    for multiscale in &mut metadata.multiscales {
+        if multiscale.axes.is_empty() {
+            if let Some(system) = multiscale.coordinate_systems.first() {
+                multiscale.axes = system.axes.clone();
+            }
+        }
+    }
+    metadata
 }
 
 fn parse_v3_array_info(bytes: &[u8]) -> Result<ArrayInfo, serde_json::Error> {
@@ -1690,13 +1800,65 @@ impl AffineTransform {
         let mut result = Self::identity(dimensions);
         for operation in operations {
             let operation = match operation {
+                CoordinateTransformation::Identity => Self::identity(dimensions),
                 CoordinateTransformation::Scale { scale } => Self::scale(dimensions, scale)?,
                 CoordinateTransformation::Translation { translation } => {
                     Self::translation(dimensions, translation)?
                 }
                 CoordinateTransformation::Affine { matrix } => Self::from_matrix(matrix.clone())?,
+                CoordinateTransformation::Sequence { transformations } => {
+                    Self::from_operations(dimensions, transformations)?
+                }
+                CoordinateTransformation::Coordinates { .. } => {
+                    return Err(TransformError::CoordinateFieldRequiresSampling)
+                }
+                CoordinateTransformation::ByDimension { transformations } => {
+                    Self::from_dimension_operations(dimensions, transformations)?
+                }
             };
             result = result.then(&operation)?;
+        }
+        Ok(result)
+    }
+
+    fn from_dimension_operations(
+        dimensions: usize,
+        operations: &[DimensionTransformation],
+    ) -> Result<Self, TransformError> {
+        let mut result = Self::identity(dimensions);
+        let mut outputs = HashSet::new();
+        for operation in operations {
+            if operation.input_axes.len() != operation.output_axes.len()
+                || operation.input_axes.iter().any(|&axis| axis >= dimensions)
+                || operation.output_axes.iter().any(|&axis| axis >= dimensions)
+                || operation
+                    .output_axes
+                    .iter()
+                    .any(|axis| !outputs.insert(*axis))
+            {
+                return Err(TransformError::InvalidDimensionMapping);
+            }
+            let n = operation.input_axes.len();
+            let local = match operation.transformation.as_ref() {
+                // A coordinate field on a time subspace is deliberately left
+                // out of the affine matrix. Its exact samples are resolved by
+                // the timeline reader; spatial consumers still receive the
+                // correct affine part of the same byDimension transform.
+                CoordinateTransformation::Coordinates { .. } => Self::identity(n),
+                other => Self::from_operations(n, std::slice::from_ref(other))?,
+            };
+            for (out_local, &out_global) in operation.output_axes.iter().enumerate() {
+                for cell in &mut result.matrix[out_global] {
+                    *cell = 0.0;
+                }
+                for (in_local, &in_global) in operation.input_axes.iter().enumerate() {
+                    result.matrix[out_global][in_global] = local.matrix[out_local][in_local];
+                }
+                result.matrix[out_global][dimensions] = local.matrix[out_local][n];
+            }
+        }
+        if outputs.len() != dimensions {
+            return Err(TransformError::InvalidDimensionMapping);
         }
         Ok(result)
     }
@@ -1820,6 +1982,217 @@ pub fn level_transform(
         AffineTransform::from_operations(dimensions, &multiscale.coordinate_transformations)?;
     local.then(&shared)
 }
+
+/// The exact acquired times represented by an NGFF image, in the physical
+/// time unit declared by its intrinsic coordinate system.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExactTimeline {
+    pub values: Vec<f64>,
+    pub unit: Option<String>,
+}
+
+/// Policy for mapping one scene time onto a layer with a non-coincident
+/// acquisition timeline. There is intentionally no implicit index matching.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TimeSelectionPolicy {
+    /// Closest acquisition; exact ties choose the earlier acquisition.
+    Nearest,
+    /// Most recent acquisition at or before the scene time.
+    HoldPrevious,
+    /// Show only an exact acquisition time.
+    ExactOrHide,
+}
+
+impl Default for TimeSelectionPolicy {
+    fn default() -> Self {
+        Self::Nearest
+    }
+}
+
+pub fn select_timeline_index(
+    timeline: &[f64],
+    scene_time: f64,
+    policy: TimeSelectionPolicy,
+) -> Option<usize> {
+    if timeline.is_empty() || !scene_time.is_finite() {
+        return None;
+    }
+    let insertion = timeline.partition_point(|value| *value < scene_time);
+    if insertion < timeline.len() && timeline[insertion] == scene_time {
+        return Some(insertion);
+    }
+    match policy {
+        TimeSelectionPolicy::ExactOrHide => None,
+        TimeSelectionPolicy::HoldPrevious => insertion.checked_sub(1),
+        TimeSelectionPolicy::Nearest => match insertion {
+            0 => Some(0),
+            n if n == timeline.len() => Some(n - 1),
+            n => {
+                let before = scene_time - timeline[n - 1];
+                let after = timeline[n] - scene_time;
+                Some(if before <= after { n - 1 } else { n })
+            }
+        },
+    }
+}
+
+/// Find the coordinate-field group that defines the time output of a 0.6
+/// dataset-level `byDimension` transform.
+pub fn time_coordinate_path(multiscale: &Multiscale, level: usize) -> Option<&str> {
+    let time_axis = multiscale.axes.iter().position(|axis| axis.name == "t")?;
+    let dataset = multiscale.datasets.get(level)?;
+    dataset
+        .coordinate_transformations
+        .iter()
+        .find_map(|transform| time_coordinate_path_in(transform, time_axis))
+        .or_else(|| {
+            multiscale
+                .coordinate_transformations
+                .iter()
+                .find_map(|transform| time_coordinate_path_in(transform, time_axis))
+        })
+}
+
+fn time_coordinate_path_in(transform: &CoordinateTransformation, time_axis: usize) -> Option<&str> {
+    match transform {
+        CoordinateTransformation::ByDimension { transformations } => {
+            transformations.iter().find_map(|part| {
+                if part.output_axes == [time_axis] {
+                    match part.transformation.as_ref() {
+                        CoordinateTransformation::Coordinates { path } => Some(path.as_str()),
+                        nested => time_coordinate_path_in(nested, 0),
+                    }
+                } else {
+                    None
+                }
+            })
+        }
+        CoordinateTransformation::Sequence { transformations } => transformations
+            .iter()
+            .find_map(|nested| time_coordinate_path_in(nested, time_axis)),
+        _ => None,
+    }
+}
+
+/// Read an exact 0.6 coordinate-array timeline from a local image root.
+/// Malformed authoritative metadata is an error; callers must not silently
+/// replace it with a median-step approximation.
+pub fn read_local_exact_timeline(
+    image_root: impl AsRef<Path>,
+    multiscale: &Multiscale,
+    level: usize,
+    expected_len: usize,
+) -> Result<Option<ExactTimeline>, TimelineError> {
+    let Some(path) = time_coordinate_path(multiscale, level) else {
+        return Ok(None);
+    };
+    let path = Path::new(path);
+    if path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(TimelineError::InvalidCoordinatePath(path.to_path_buf()));
+    }
+    let coordinate_root = image_root.as_ref().join(path);
+    let metadata = read_dataset_metadata(&coordinate_root).map_err(TimelineError::Metadata)?;
+    let coordinate_multiscale = metadata
+        .multiscales
+        .first()
+        .ok_or(TimelineError::MissingCoordinateMultiscale)?;
+    let dataset = coordinate_multiscale
+        .datasets
+        .first()
+        .ok_or(TimelineError::MissingCoordinateDataset)?;
+    let info = read_array_info(&coordinate_root, &dataset.path).map_err(TimelineError::Metadata)?;
+    if info.shape != [expected_len as u64, 1] {
+        return Err(TimelineError::InvalidShape {
+            expected: vec![expected_len as u64, 1],
+            actual: info.shape,
+        });
+    }
+    if !matches!(info.dtype.as_str(), "float64" | "<f8" | "f8") {
+        return Err(TimelineError::InvalidDtype(info.dtype));
+    }
+    let bytes = read_array_region(
+        &coordinate_root,
+        &dataset.path,
+        &[0, 0],
+        &[expected_len as u64, 1],
+    )
+    .map_err(TimelineError::Read)?;
+    if bytes.len() != expected_len.saturating_mul(8) {
+        return Err(TimelineError::InvalidByteLength(bytes.len()));
+    }
+    let values: Vec<f64> = bytes
+        .chunks_exact(8)
+        .map(|chunk| f64::from_le_bytes(chunk.try_into().expect("eight-byte chunk")))
+        .collect();
+    if values.iter().any(|value| !value.is_finite())
+        || values.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return Err(TimelineError::NonMonotonicOrNonFinite);
+    }
+    let unit = multiscale
+        .axes
+        .iter()
+        .find(|axis| axis.name == "t")
+        .and_then(|axis| axis.unit.clone());
+    Ok(Some(ExactTimeline { values, unit }))
+}
+
+#[derive(Debug)]
+pub enum TimelineError {
+    InvalidByteLength(usize),
+    InvalidCoordinatePath(PathBuf),
+    InvalidDtype(String),
+    InvalidShape {
+        expected: Vec<u64>,
+        actual: Vec<u64>,
+    },
+    Metadata(MetadataError),
+    MissingCoordinateDataset,
+    MissingCoordinateMultiscale,
+    NonMonotonicOrNonFinite,
+    Read(String),
+}
+
+impl fmt::Display for TimelineError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidByteLength(length) => {
+                write!(formatter, "coordinate array decoded to {length} bytes")
+            }
+            Self::InvalidCoordinatePath(path) => write!(
+                formatter,
+                "coordinate path is not image-relative: {}",
+                path.display()
+            ),
+            Self::InvalidDtype(dtype) => {
+                write!(formatter, "coordinate array must be float64, not {dtype}")
+            }
+            Self::InvalidShape { expected, actual } => write!(
+                formatter,
+                "coordinate array shape {actual:?}, expected {expected:?}"
+            ),
+            Self::Metadata(error) => write!(formatter, "coordinate metadata: {error}"),
+            Self::MissingCoordinateDataset => {
+                write!(formatter, "coordinate multiscale has no dataset")
+            }
+            Self::MissingCoordinateMultiscale => {
+                write!(formatter, "coordinate group has no multiscale")
+            }
+            Self::NonMonotonicOrNonFinite => write!(
+                formatter,
+                "timeline must contain finite, strictly increasing times"
+            ),
+            Self::Read(error) => write!(formatter, "reading coordinate array: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for TimelineError {}
 
 /// One resolution level in an anisotropic multiscale pyramid.
 ///
@@ -2265,10 +2638,12 @@ impl std::error::Error for PyramidError {}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TransformError {
+    CoordinateFieldRequiresSampling,
     DimensionMismatch { expected: usize, actual: usize },
     DimensionUnknown,
     EmptyCoordinateSystem,
     InvalidAffineShape,
+    InvalidDimensionMapping,
     NoTransformPath { from: String, to: String },
     NonFiniteValue,
     NonInvertible,
@@ -2279,6 +2654,10 @@ pub enum TransformError {
 impl fmt::Display for TransformError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::CoordinateFieldRequiresSampling => write!(
+                formatter,
+                "coordinate-field transform requires sampling its referenced array"
+            ),
             Self::DimensionMismatch { expected, actual } => {
                 write!(
                     formatter,
@@ -2294,6 +2673,10 @@ impl fmt::Display for TransformError {
             Self::InvalidAffineShape => {
                 write!(formatter, "affine matrix must be finite and square")
             }
+            Self::InvalidDimensionMapping => write!(
+                formatter,
+                "byDimension axes must be in range and cover every output exactly once"
+            ),
             Self::NoTransformPath { from, to } => {
                 write!(formatter, "no transform path from {from} to {to}")
             }
@@ -2319,18 +2702,22 @@ mod tests {
                     name: "z".into(),
                     kind: None,
                     unit: None,
+                    discrete: None,
                 },
                 Axis {
                     name: "y".into(),
                     kind: None,
                     unit: None,
+                    discrete: None,
                 },
                 Axis {
                     name: "x".into(),
                     kind: None,
                     unit: None,
+                    discrete: None,
                 },
             ],
+            coordinate_systems: Vec::new(),
             datasets: vec![MultiscaleDataset {
                 path: "0".into(),
                 coordinate_transformations: vec![
@@ -2354,6 +2741,111 @@ mod tests {
                 .apply(&[1.0, 2.0, 3.0])
                 .unwrap(),
             [30.0, 42.0, 63.0]
+        );
+    }
+
+    #[test]
+    fn ngff_06_axes_and_irregular_time_transform_are_not_lost() {
+        let metadata = parse_v3_root_metadata(
+            br#"{
+              "attributes":{"ome":{"version":"0.6","multiscales":[{
+                "coordinateSystems":[{"name":"physical","axes":[
+                  {"name":"t","type":"time","unit":"second","discrete":false},
+                  {"name":"y","type":"space","unit":"micrometer","discrete":false},
+                  {"name":"x","type":"space","unit":"micrometer","discrete":false}
+                ]},{"name":"native","axes":[
+                  {"name":"t","type":"time","unit":"second","discrete":false},
+                  {"name":"y","type":"space","unit":"micrometer","discrete":false},
+                  {"name":"x","type":"space","unit":"micrometer","discrete":false}
+                ]}],
+                "datasets":[{"path":"0","coordinateTransformations":[{
+                  "type":"sequence","input":{"path":"0"},"output":{"name":"native"},
+                  "transformations":[
+                    {"type":"scale","scale":[1.0,0.5,0.25]},
+                    {"type":"translation","translation":[0.0,2.0,3.0]}
+                  ]
+                }]}],
+                "coordinateTransformations":[{
+                  "type":"byDimension","input":{"name":"native"},"output":{"name":"physical"},
+                  "transformations":[
+                    {"transformation":{"type":"coordinates","path":"coordinateTransformations/time"},"inputAxes":[0],"outputAxes":[0]},
+                    {"transformation":{"type":"identity"},"inputAxes":[1,2],"outputAxes":[1,2]}
+                  ]
+                }]
+              }]}}
+            }"#,
+        )
+        .unwrap();
+        let multiscale = &metadata.multiscales[0];
+        assert_eq!(metadata.version.as_deref(), Some("0.6"));
+        assert_eq!(
+            multiscale
+                .axes
+                .iter()
+                .map(|axis| axis.name.as_str())
+                .collect::<Vec<_>>(),
+            ["t", "y", "x"]
+        );
+        assert_eq!(
+            time_coordinate_path(multiscale, 0),
+            Some("coordinateTransformations/time")
+        );
+        assert_eq!(
+            level_transform(multiscale, 0)
+                .unwrap()
+                .apply(&[7.0, 4.0, 8.0])
+                .unwrap(),
+            [7.0, 4.0, 5.0]
+        );
+    }
+
+    #[test]
+    fn physical_time_selection_has_explicit_boundaries_and_ties() {
+        let times = [0.0, 2.0, 9.0];
+        assert_eq!(
+            select_timeline_index(&times, -1.0, TimeSelectionPolicy::Nearest),
+            Some(0)
+        );
+        assert_eq!(
+            select_timeline_index(&times, 5.5, TimeSelectionPolicy::Nearest),
+            Some(1)
+        );
+        assert_eq!(
+            select_timeline_index(&times, 8.0, TimeSelectionPolicy::Nearest),
+            Some(2)
+        );
+        assert_eq!(
+            select_timeline_index(&times, 1.0, TimeSelectionPolicy::Nearest),
+            Some(0)
+        );
+        assert_eq!(
+            select_timeline_index(&times, 1.0, TimeSelectionPolicy::HoldPrevious),
+            Some(0)
+        );
+        assert_eq!(
+            select_timeline_index(&times, -1.0, TimeSelectionPolicy::HoldPrevious),
+            None
+        );
+        assert_eq!(
+            select_timeline_index(&times, 2.0, TimeSelectionPolicy::ExactOrHide),
+            Some(1)
+        );
+        assert_eq!(
+            select_timeline_index(&times, 2.1, TimeSelectionPolicy::ExactOrHide),
+            None
+        );
+        let single = [4.0];
+        assert_eq!(
+            select_timeline_index(&single, -100.0, TimeSelectionPolicy::Nearest),
+            Some(0)
+        );
+        assert_eq!(
+            select_timeline_index(&single, 100.0, TimeSelectionPolicy::HoldPrevious),
+            Some(0)
+        );
+        assert_eq!(
+            select_timeline_index(&single, 4.1, TimeSelectionPolicy::ExactOrHide),
+            None
         );
     }
 

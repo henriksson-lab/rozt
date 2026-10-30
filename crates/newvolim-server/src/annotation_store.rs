@@ -13,6 +13,7 @@ use newvolim_scene::{
     qupath::{containing_parent, Annotation},
     qupath_geojson, Annotation as SceneAnnotation,
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 mod anndata;
@@ -25,7 +26,9 @@ pub struct AnnotationLayer {
     pub id: u64,
     pub name: String,
     pub visible: bool,
-    pub annotations: Vec<Annotation>,
+    /// Immutable annotation revision shared by API snapshots and render bindings. Edits use
+    /// `Arc::make_mut`, so an ordinary read of a large trace graph never clones its topology.
+    pub annotations: Arc<Vec<Annotation>>,
     pub dirty: bool,
     pub save_target: String,
     #[serde(default)]
@@ -89,6 +92,7 @@ impl AnnotationLayer {
             .iter()
             .map(|item| {
                 item.semantic.as_ref().and_then(|semantic| match semantic {
+                    newvolim_protocol::AnnotationSemantic::Graph(_) => None,
                     newvolim_protocol::AnnotationSemantic::Landmark(landmark) => landmark
                         .landmark_id
                         .strip_prefix("landmark-")
@@ -129,13 +133,13 @@ impl AnnotationLayer {
                 item.id = assigned[index];
                 item
             })
-            .collect();
+            .collect::<Vec<_>>();
         let save_target = format!("annotations/{name}");
         Self {
             id,
             name,
             visible: true,
-            annotations,
+            annotations: Arc::new(annotations),
             dirty: false,
             save_target,
             kind: AnnotationLayerKind::Annotation,
@@ -175,15 +179,14 @@ impl AnnotationLayer {
             .next_id
             .checked_add(1)
             .ok_or("annotation IDs exhausted")?;
-        self.annotations.push(item.clone());
+        Arc::make_mut(&mut self.annotations).push(item.clone());
         self.dirty = true;
         Ok(item)
     }
 
     pub(crate) fn update(&mut self, id: u64, mut item: Annotation) -> Result<Annotation, String> {
         self.validate_item(&item)?;
-        let slot = self
-            .annotations
+        let slot = Arc::make_mut(&mut self.annotations)
             .iter_mut()
             .find(|old| old.id == id)
             .ok_or("annotation not found")?;
@@ -201,8 +204,9 @@ impl AnnotationLayer {
             .find(|item| item.id == id)
             .ok_or("annotation not found")?
             .parent;
-        self.annotations.retain(|item| item.id != id);
-        for item in &mut self.annotations {
+        let annotations = Arc::make_mut(&mut self.annotations);
+        annotations.retain(|item| item.id != id);
+        for item in annotations {
             if item.parent == Some(id) {
                 item.parent = parent;
             }
@@ -212,8 +216,7 @@ impl AnnotationLayer {
     }
 
     pub(crate) fn detach(&mut self, id: u64) -> Result<(), String> {
-        let item = self
-            .annotations
+        let item = Arc::make_mut(&mut self.annotations)
             .iter_mut()
             .find(|item| item.id == id)
             .ok_or("annotation not found")?;
@@ -223,8 +226,8 @@ impl AnnotationLayer {
     }
 
     pub(crate) fn renest(&mut self) {
-        let original = self.annotations.clone();
-        for item in &mut self.annotations {
+        let original = self.annotations.as_ref().clone();
+        for item in Arc::make_mut(&mut self.annotations) {
             let mut without = original.clone();
             without.retain(|other| {
                 other.id != item.id && !is_descendant(&original, other.id, item.id)
@@ -258,7 +261,7 @@ impl AnnotationLayer {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or("annotation IDs exhausted")?;
-        self.annotations = items;
+        self.annotations = Arc::new(items);
         self.dirty = true;
         Ok(())
     }
@@ -272,6 +275,18 @@ impl AnnotationLayer {
             ) => validate_landmark(landmark, self.coordinate_system.as_ref()),
             (AnnotationLayerKind::Landmark, _) => {
                 Err("landmark layers accept only typed landmark observations".into())
+            }
+            (
+                AnnotationLayerKind::Annotation,
+                Some(newvolim_protocol::AnnotationSemantic::Graph(graph)),
+            ) => {
+                graph.validate()?;
+                if graph.coordinate_system.dataset_id != self.dataset_id
+                    || graph.coordinate_system.source_revision != self.source_revision
+                {
+                    return Err("trace graph coordinate system does not identify its source dataset revision".into());
+                }
+                Ok(())
             }
             (AnnotationLayerKind::Annotation, Some(_)) => {
                 Err("typed landmark observations require a landmark layer".into())
@@ -298,14 +313,33 @@ fn is_descendant(items: &[Annotation], child: u64, ancestor: u64) -> bool {
 }
 
 fn validate_annotation(item: &Annotation) -> Result<(), String> {
+    if let Some(newvolim_protocol::AnnotationSemantic::Graph(graph)) = &item.semantic {
+        graph.validate()?;
+        if item.dense_region || item.stroke_width.is_some() {
+            return Err(
+                "trace graphs are network geometry, not dense regions or pixel-supervision strokes"
+                    .into(),
+            );
+        }
+    }
     let mut count = 0;
     let mut valid = true;
     item.geometry.for_each_point(&mut |point| {
         count += 1;
         valid &= point.iter().all(|coordinate| coordinate.is_finite());
     });
-    if !valid || count == 0 || count > 65_536 {
-        return Err("annotation coordinates must be finite and contain 1–65,536 points".into());
+    let limit = if matches!(
+        item.semantic,
+        Some(newvolim_protocol::AnnotationSemantic::Graph(_))
+    ) {
+        2_000_000
+    } else {
+        65_536
+    };
+    if !valid || count == 0 || count > limit {
+        return Err(
+            "annotation coordinates must be finite and within the annotation point budget".into(),
+        );
     }
     if item
         .stroke_width
@@ -377,6 +411,7 @@ struct AnnotationDataset {
 pub(crate) type AnnotationDisplayItem = (
     SceneAnnotation,
     bool,
+    Option<bool>,
     newvolim_protocol::ImageAnnotationOwner,
 );
 
@@ -432,6 +467,7 @@ impl AnnotationBindingCache {
 pub struct AnnotationStore {
     datasets: Arc<Mutex<HashMap<String, AnnotationDataset>>>,
     bindings: Arc<Mutex<AnnotationBindingCache>>,
+    prepared_bindings: Arc<Mutex<HashMap<Vec<u8>, LocalSession>>>,
 }
 
 impl AnnotationStore {
@@ -465,6 +501,9 @@ impl AnnotationStore {
         if let Ok(mut bindings) = self.bindings.lock() {
             bindings.clear();
         }
+        if let Ok(mut bindings) = self.prepared_bindings.lock() {
+            bindings.clear();
+        }
         Ok(result)
     }
 
@@ -478,6 +517,21 @@ impl AnnotationStore {
 
     pub(crate) fn cache_binding(&self, key: Vec<u8>, value: Arc<Vec<AnnotationDisplayItem>>) {
         if let Ok(mut bindings) = self.bindings.lock() {
+            bindings.insert(key, value);
+        }
+    }
+
+    pub(crate) fn cached_prepared_binding(&self, key: &[u8]) -> Option<LocalSession> {
+        self.prepared_bindings.lock().ok()?.get(key).cloned()
+    }
+
+    pub(crate) fn cache_prepared_binding(&self, key: Vec<u8>, value: LocalSession) {
+        if let Ok(mut bindings) = self.prepared_bindings.lock() {
+            // The ordinary display cache has the same small working-set intent. Avoid retaining
+            // full scene recipes for an unbounded sequence of movie visibility combinations.
+            if bindings.len() >= 32 && !bindings.contains_key(&key) {
+                bindings.clear();
+            }
             bindings.insert(key, value);
         }
     }
@@ -624,6 +678,16 @@ impl AnnotationStore {
     ) -> Result<RoiSaveReport, String> {
         let name = safe_name(name)?;
         self.edit(dataset, root, id, |layer| {
+            if layer.annotations.iter().any(|a| {
+                matches!(
+                    a.semantic,
+                    Some(newvolim_protocol::AnnotationSemantic::Graph(_))
+                )
+            }) {
+                return Err(
+                    "ROI boxes cannot preserve graph topology; export graph GeoJSON instead".into(),
+                );
+            }
             let path = prepare_child_directory(root, "tables", &name)?;
             let mut writer = csv::Writer::from_writer(Vec::new());
             writer
@@ -641,7 +705,7 @@ impl AnnotationStore {
                 ])
                 .map_err(|error| error.to_string())?;
             let mut flattened = 0;
-            for item in &layer.annotations {
+            for item in layer.annotations.iter() {
                 let Some([x0, y0, x1, y1]) = item.bounds() else {
                     continue;
                 };
@@ -741,6 +805,9 @@ impl AnnotationStore {
             next.dataset_id = layer.dataset_id.clone();
             next.source_revision = layer.source_revision.clone();
             next.coordinate_system = layer.coordinate_system.clone();
+            for item in next.annotations.iter() {
+                next.validate_item(item)?;
+            }
             *layer = next.clone();
             Ok(next)
         })
@@ -1316,70 +1383,128 @@ fn load_dataset(root: &Path) -> Result<AnnotationDataset, String> {
     if !dir.exists() {
         return Ok(state);
     }
-    let mut entries = fs::read_dir(dir)
+    let mut entries = fs::read_dir(&dir)
         .map_err(|error| error.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
+    // NGFF lists annotation groups in save/creation order. Shared views bind their
+    // numeric layer slots in that order; alphabetic directory order reattached those
+    // slots to unrelated layers after restart (for example vessels -> landmark tracks).
+    // Unlisted legacy groups retain a deterministic alphabetical fallback.
+    let metadata_file = dir.join(if root.join("zarr.json").is_file() {
+        "zarr.json"
+    } else {
+        ".zattrs"
+    });
+    let declared = if metadata_file.is_file() {
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&fs::read(&metadata_file).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        let list = if metadata.get("attributes").is_some() {
+            &metadata["attributes"]["annotations"]
+        } else {
+            &metadata["annotations"]
+        };
+        list.as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    entries.sort_by_key(|entry| {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if safe_name(&name).is_err()
-            || !entry
-                .file_type()
-                .map_err(|error| error.to_string())?
-                .is_dir()
-        {
-            continue;
-        }
-        let file = entry.path().join("annotations.geojson");
-        if !file.is_file() {
-            continue;
-        }
-        if !file
-            .canonicalize()
-            .map_err(|error| error.to_string())?
-            .starts_with(root.canonicalize().map_err(|error| error.to_string())?)
-        {
-            return Err(format!("{} escapes the configured dataset", file.display()));
-        }
-        if fs::metadata(&file)
-            .map_err(|error| error.to_string())?
-            .len()
-            > MAX_ANNOTATION_BYTES as u64
-        {
-            return Err(format!("{} exceeds 128 MiB", file.display()));
-        }
-        let bytes = fs::read(&file).map_err(|error| error.to_string())?;
-        let rows = qupath_geojson::parse(&bytes)
-            .map_err(|error| format!("{}: {error}", file.display()))?;
-        let id = state.next_layer_id;
-        state.next_layer_id += 1;
-        let mut layer = AnnotationLayer::new(id, name, rows);
-        let descriptor_file = entry.path().join("rozt-layer.json");
-        if descriptor_file.is_file() {
-            if !descriptor_file
-                .canonicalize()
-                .map_err(|error| error.to_string())?
-                .starts_with(root.canonicalize().map_err(|error| error.to_string())?)
-            {
-                return Err(format!(
-                    "{} escapes the configured dataset",
-                    descriptor_file.display()
-                ));
+        (
+            declared
+                .iter()
+                .position(|n| n == &name)
+                .unwrap_or(usize::MAX),
+            name,
+        )
+    });
+    let root = root.canonicalize().map_err(|error| error.to_string())?;
+    let candidates = entries
+        .into_iter()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            match entry.file_type() {
+                Ok(kind) if safe_name(&name).is_ok() && kind.is_dir() => {
+                    Some(Ok((name, entry.path())))
+                }
+                Ok(_) => None,
+                Err(error) => Some(Err(error.to_string())),
             }
-            let descriptor: AnnotationLayerDescriptor = serde_json::from_slice(
-                &fs::read(&descriptor_file).map_err(|error| error.to_string())?,
-            )
-            .map_err(|error| format!("{}: {error}", descriptor_file.display()))?;
-            layer.kind = descriptor.kind;
-            layer.schema_version = descriptor.schema_version;
-            layer.dataset_id = descriptor.dataset_id;
-            layer.source_revision = descriptor.source_revision;
-            layer.coordinate_system = descriptor.coordinate_system;
-        }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    // Each layer is an independent file. Large datasets commonly contain several alternative
+    // graph results; parsing their GeoJSON serially made the first viewer request wait for the
+    // sum of every parser. Rayon preserves the sorted candidate order while using the server's
+    // bounded worker pool, and IDs are assigned deterministically afterward.
+    let loaded = candidates
+        .par_iter()
+        .map(|(name, path)| load_annotation_layer(&root, name, path))
+        .collect::<Vec<_>>();
+    for layer in loaded {
+        let Some(mut layer) = layer? else { continue };
+        layer.id = state.next_layer_id;
+        state.next_layer_id += 1;
         state.layers.push(layer);
     }
     Ok(state)
+}
+
+fn load_annotation_layer(
+    canonical_root: &Path,
+    name: &str,
+    directory: &Path,
+) -> Result<Option<AnnotationLayer>, String> {
+    let file = directory.join("annotations.geojson");
+    if !file.is_file() {
+        return Ok(None);
+    }
+    if !file
+        .canonicalize()
+        .map_err(|error| error.to_string())?
+        .starts_with(canonical_root)
+    {
+        return Err(format!("{} escapes the configured dataset", file.display()));
+    }
+    if fs::metadata(&file)
+        .map_err(|error| error.to_string())?
+        .len()
+        > MAX_ANNOTATION_BYTES as u64
+    {
+        return Err(format!("{} exceeds 128 MiB", file.display()));
+    }
+    let bytes = fs::read(&file).map_err(|error| error.to_string())?;
+    let rows =
+        qupath_geojson::parse(&bytes).map_err(|error| format!("{}: {error}", file.display()))?;
+    let mut layer = AnnotationLayer::new(0, name.to_owned(), rows);
+    let descriptor_file = directory.join("rozt-layer.json");
+    if descriptor_file.is_file() {
+        if !descriptor_file
+            .canonicalize()
+            .map_err(|error| error.to_string())?
+            .starts_with(canonical_root)
+        {
+            return Err(format!(
+                "{} escapes the configured dataset",
+                descriptor_file.display()
+            ));
+        }
+        let descriptor: AnnotationLayerDescriptor =
+            serde_json::from_slice(&fs::read(&descriptor_file).map_err(|error| error.to_string())?)
+                .map_err(|error| format!("{}: {error}", descriptor_file.display()))?;
+        layer.kind = descriptor.kind;
+        layer.schema_version = descriptor.schema_version;
+        layer.dataset_id = descriptor.dataset_id;
+        layer.source_revision = descriptor.source_revision;
+        layer.coordinate_system = descriptor.coordinate_system;
+    }
+    Ok(Some(layer))
 }
 
 #[cfg(test)]
@@ -1387,7 +1512,101 @@ mod tests {
     use super::*;
     use newvolim_scene::qupath::{Geometry, Plane};
 
+    #[test]
+    fn annotation_reload_preserves_declared_layer_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(
+            root.join("zarr.json"),
+            br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#,
+        )
+        .unwrap();
+        let parent = root.join("annotations");
+        fs::create_dir(&parent).unwrap();
+        fs::write(parent.join("zarr.json"), br#"{"zarr_format":3,"node_type":"group","attributes":{"annotations":["z_vessels","a_landmarks"]}}"#).unwrap();
+        for name in ["a_landmarks", "z_vessels"] {
+            let path = parent.join(name);
+            fs::create_dir(&path).unwrap();
+            fs::write(
+                path.join("annotations.geojson"),
+                br#"{"type":"FeatureCollection","features":[]}"#,
+            )
+            .unwrap();
+        }
+        let loaded = load_dataset(root).unwrap();
+        assert_eq!(loaded.layers[0].name, "z_vessels");
+        assert_eq!(loaded.layers[0].id, 0);
+        assert_eq!(loaded.layers[1].name, "a_landmarks");
+        assert_eq!(loaded.layers[1].id, 1);
+        let second = load_dataset(root).unwrap();
+        assert_eq!(
+            second
+                .layers
+                .iter()
+                .map(|l| (&l.name, l.id))
+                .collect::<Vec<_>>(),
+            loaded
+                .layers
+                .iter()
+                .map(|l| (&l.name, l.id))
+                .collect::<Vec<_>>()
+        );
+    }
+
     #[cfg(unix)]
+    #[test]
+    fn trace_graph_persistence_preserves_topology_and_rejects_wrong_source() {
+        use newvolim_protocol::AnnotationSemantic;
+        let root = tempfile::tempdir().unwrap();
+        let store = AnnotationStore::default();
+        let layer = store
+            .create(
+                "sample",
+                root.path(),
+                "traces".into(),
+                AnnotationLayerKind::Annotation,
+                "rev-1".into(),
+                None,
+            )
+            .unwrap();
+        let semantic:AnnotationSemantic=serde_json::from_value(serde_json::json!({"kind":"graph","data":{
+            "graphId":"neurons-or-vessels","coordinateSystem":{"id":"source","datasetId":"sample","sourceRevision":"rev-1","axes":["x","y","z"],"units":[null,null,null],"space":"levelZeroVoxelCenter"},
+            "nodes":[{"id":"a","position":[1.,2.,3.]},{"id":"b","position":[4.,5.,6.]}],
+            "edges":[{"id":"ab","source":"a","target":"b"}]
+        }})).unwrap();
+        let item = Annotation {
+            semantic: Some(semantic),
+            locked: true,
+            ..Default::default()
+        };
+        let saved = store
+            .edit("sample", root.path(), layer.id, |layer| layer.add(item))
+            .unwrap();
+        store.save("sample", root.path(), layer.id).unwrap();
+        let reopened = AnnotationStore::default()
+            .layers("sample", root.path())
+            .unwrap();
+        assert_eq!(reopened[0].annotations[0].semantic, saved.semantic);
+        let mut wrong = saved.clone();
+        if let Some(AnnotationSemantic::Graph(g)) = &mut wrong.semantic {
+            g.coordinate_system.source_revision = "other-revision".into();
+        }
+        assert!(store
+            .edit("sample", root.path(), layer.id, |layer| layer
+                .update(saved.id, wrong.clone()))
+            .is_err());
+        let bytes = qupath_geojson::write(&[wrong]).unwrap();
+        assert!(store
+            .replace_from_geojson("sample", root.path(), layer.id, &bytes)
+            .is_err());
+        let mut wrong = saved;
+        wrong.dense_region = true;
+        assert!(store
+            .edit("sample", root.path(), layer.id, |layer| layer
+                .update(wrong.id, wrong))
+            .is_err());
+    }
+
     #[test]
     fn annotation_save_rejects_symlinked_group_before_creating_a_child() {
         let root = tempfile::tempdir().unwrap();
@@ -1442,7 +1661,7 @@ mod tests {
         store
             .edit("d", root.path(), layer.id, |l| {
                 let snapshot = l.annotations.clone();
-                l.replace_items(snapshot)
+                l.replace_items(snapshot.to_vec())
             })
             .unwrap();
         let third = store
@@ -1544,9 +1763,11 @@ mod tests {
         );
         assert_eq!(layer.add(fixture("")).unwrap().id, 20);
         let semantic = layer.annotations.last().unwrap().semantic.as_ref().unwrap();
-        let AnnotationSemantic::Landmark(landmark) = semantic;
+        let AnnotationSemantic::Landmark(landmark) = semantic else {
+            panic!("expected landmark");
+        };
         assert_eq!(landmark.landmark_id, "landmark-20");
-        let reopened = AnnotationLayer::new(1, "landmarks".into(), layer.annotations);
+        let reopened = AnnotationLayer::new(1, "landmarks".into(), layer.annotations.to_vec());
         assert_eq!(reopened.next_id, 21);
     }
 
@@ -1601,6 +1822,7 @@ mod tests {
                 .as_ref()
                 .and_then(|semantic| match semantic {
                     AnnotationSemantic::Landmark(landmark) => Some(landmark.landmark_id.as_str()),
+                    AnnotationSemantic::Graph(_) => None,
                 }),
             Some("landmark-1")
         );

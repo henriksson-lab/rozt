@@ -20,13 +20,15 @@ use blockflow::{
 use crate::render_budget::{assess_storage, LevelGeometry, StorageBudget};
 use newvolim_io::{
     level_transform, read_array_info, read_array_region, read_dataset_metadata,
-    CoordinateTransformation, DatasetMetadata, MetadataError, Multiscale,
+    read_local_exact_timeline, select_timeline_index, CoordinateTransformation, DatasetMetadata,
+    MetadataError, Multiscale, TimeSelectionPolicy,
 };
 use newvolim_protocol::ImageInstanceDisplayState;
 use newvolim_render::{
-    native_layer_descriptors, ImageLayerRenderRequest, LayerRenderError, LayerRenderLimits,
-    LayerRenderPlan, NativeLayerDescriptor, NativePortableFrameInput, NativePortableSceneInput,
-    NativePortableVolumeInput, PickRay, PortableChannelTransfer, PortablePageSubmission,
+    annotation_overlay, native_layer_descriptors, AnnotationOverlay, ImageLayerRenderRequest,
+    LayerRenderError, LayerRenderLimits, LayerRenderPlan, NativeLayerDescriptor,
+    NativePortableFrameInput, NativePortableSceneInput, NativePortableVolumeInput,
+    OverlayPrimitive, OverlayStyle, PickRay, PortableChannelTransfer, PortablePageSubmission,
     PortablePageUpload, PortableScalarType, PortableSceneLayerInput, PortableVolumeChannel,
 };
 use newvolim_scene::qupath::{Annotation as QuPathAnnotation, Geometry as QuPathGeometry};
@@ -36,7 +38,7 @@ use newvolim_scene::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex, OnceLock,
 };
 
@@ -52,6 +54,10 @@ pub struct LocalSession {
     /// resolution — level sources, transforms, spacings, chunk reads — goes through this map,
     /// so a layer never silently reads the opened dataset's arrays.
     layer_datasets: HashMap<LayerId, LayerDataset>,
+    /// Physical time in the primary image's declared unit. Every image layer
+    /// maps this value through its own acquisition timeline.
+    scene_time: f64,
+    time_selection_policy: TimeSelectionPolicy,
     /// Monotonic within this scene. A removed image instance never donates its identity to a
     /// later instance, so delayed replies and saved state cannot target the wrong image.
     next_layer_id: u64,
@@ -59,9 +65,21 @@ pub struct LocalSession {
     /// Scene annotation IDs originating from typed landmarks. Their semantic survives the
     /// QuPath-to-render conversion here so presentation may keep them visibly selectable
     /// without changing their stored coordinates or the sizing of ordinary annotations.
-    landmark_annotation_ids: HashSet<AnnotationId>,
-    source_annotation_ids: HashMap<AnnotationId, u64>,
-    instance_annotation_owners: HashMap<AnnotationId, newvolim_protocol::ImageAnnotationOwner>,
+    // These maps belong to the immutable annotation revision, not to camera/display state.
+    // A render clones `LocalSession` for isolation; keeping them behind `Arc` makes that clone
+    // constant-time even for graphs expanded into tens of thousands of scene annotations.
+    landmark_annotation_ids: Arc<HashSet<AnnotationId>>,
+    graph_volume_modes: Arc<HashMap<AnnotationId, bool>>,
+    source_annotation_ids: Arc<HashMap<AnnotationId, u64>>,
+    instance_annotation_owners: Arc<HashMap<AnnotationId, newvolim_protocol::ImageAnnotationOwner>>,
+    /// Camera-independent expanded geometry. Cloning a session shares this immutable packet;
+    /// annotation edits replace it atomically in that clone. Camera motion must never repeat
+    /// polygon triangulation or graph path expansion.
+    annotation_overlays: Arc<Vec<AnnotationOverlay>>,
+    world_graph_annotations: Option<palace_frame::NativeWorldAnnotationPacket>,
+    portable_world_annotations: Option<palace_core::gpu::world_annotation::WorldAnnotationPacket>,
+    defer_portable_annotation_fusion: bool,
+    prepared_scene_overlay: Option<Arc<palace_core::gpu::scene_overlay::SceneOverlayPacket>>,
     portable_renderer: PortableRendererContext,
     depth_scale: DepthScale,
     /// Native decoded source chunks shared process-wide with Blockflow consumers. Portable words
@@ -236,6 +254,7 @@ impl Default for SessionPageCache {
 pub struct DatasetPixels {
     cache: Arc<ChunkCache>,
     budget: MemoryBudget,
+    readers: Arc<Mutex<HashMap<String, Arc<newvolim_io::LocalArrayReader>>>>,
 }
 
 impl std::fmt::Debug for DatasetPixels {
@@ -249,17 +268,23 @@ impl std::fmt::Debug for DatasetPixels {
 
 impl Default for DatasetPixels {
     fn default() -> Self {
-        static SHARED: OnceLock<(Arc<ChunkCache>, MemoryBudget)> = OnceLock::new();
-        let (cache, budget) = SHARED.get_or_init(|| {
+        static SHARED: OnceLock<(
+            Arc<ChunkCache>,
+            MemoryBudget,
+            Arc<Mutex<HashMap<String, Arc<newvolim_io::LocalArrayReader>>>>,
+        )> = OnceLock::new();
+        let (cache, budget, readers) = SHARED.get_or_init(|| {
             let budget = MemoryBudget::new(8 * 1024 * 1024 * 1024);
             (
                 Arc::new(ChunkCache::new(budget.clone(), 512 * 1024 * 1024)),
                 budget,
+                Arc::new(Mutex::new(HashMap::new())),
             )
         });
         Self {
             cache: cache.clone(),
             budget: budget.clone(),
+            readers: readers.clone(),
         }
     }
 }
@@ -273,6 +298,7 @@ impl DatasetPixels {
                 cache_capacity_bytes.min(total_memory_bytes),
             )),
             budget,
+            readers: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -287,11 +313,59 @@ impl DatasetPixels {
     fn cache_lease(&self, bytes: u64) -> Option<blockflow::budget::Lease> {
         self.budget.try_acquire_opportunistic(bytes)
     }
+
+    fn local_reader(
+        &self,
+        identity: &str,
+        root: &Path,
+        array_path: &str,
+    ) -> Result<Arc<newvolim_io::LocalArrayReader>, SessionError> {
+        if let Some(reader) = self
+            .readers
+            .lock()
+            .map_err(|_| SessionError::LayerSource("array reader cache was poisoned".into()))?
+            .get(identity)
+            .cloned()
+        {
+            return Ok(reader);
+        }
+        let opened = Arc::new(
+            newvolim_io::LocalArrayReader::open(root, array_path)
+                .map_err(SessionError::LayerSource)?,
+        );
+        let mut readers = self
+            .readers
+            .lock()
+            .map_err(|_| SessionError::LayerSource("array reader cache was poisoned".into()))?;
+        Ok(readers
+            .entry(identity.to_owned())
+            .or_insert_with(|| opened.clone())
+            .clone())
+    }
 }
 
 struct LocalArrayFetcher {
-    root: PathBuf,
-    array_path: String,
+    reader: Arc<newvolim_io::LocalArrayReader>,
+}
+
+/// Scalar representation used by the native-width browser source-chunk route.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum NativeChunkScalar {
+    U8 = 1,
+    U16 = 2,
+    U32 = 3,
+    F32 = 4,
+}
+
+impl NativeChunkScalar {
+    pub fn bytes(self) -> usize {
+        match self {
+            Self::U8 => 1,
+            Self::U16 => 2,
+            Self::U32 | Self::F32 => 4,
+        }
+    }
 }
 
 impl ChunkFetcher for LocalArrayFetcher {
@@ -306,7 +380,8 @@ impl ChunkFetcher for LocalArrayFetcher {
             .iter()
             .map(|&value| value as u64)
             .collect::<Vec<_>>();
-        read_array_region(&self.root, &self.array_path, &start, &shape)
+        self.reader
+            .read_region(&start, &shape)
             .map_err(|error| blockflow::Error::backend(error.to_string()))
     }
 }
@@ -382,6 +457,74 @@ fn scene_unit_conversion(
     Ok(factors)
 }
 
+fn layer_timeline(
+    root: &Path,
+    metadata: &DatasetMetadata,
+    source: &LocalOmeZarrSource,
+) -> Result<(Vec<f64>, Option<String>), SessionError> {
+    let Some(time_axis) = source.time_axis.map(|axis| axis as usize) else {
+        return Ok((vec![0.0], None));
+    };
+    let multiscale = metadata
+        .multiscales
+        .first()
+        .ok_or_else(|| SessionError::LayerSource("dataset has no multiscale metadata".into()))?;
+    let count = usize::try_from(source.shape[time_axis])
+        .map_err(|_| SessionError::LayerSource("time extent does not fit this platform".into()))?;
+    if let Some(exact) =
+        read_local_exact_timeline(root, multiscale, source.level as usize, count)
+            .map_err(|error| SessionError::LayerSource(format!("exact NGFF timeline: {error}")))?
+    {
+        return Ok((exact.values, exact.unit));
+    }
+    let transform = level_transform(multiscale, source.level as usize)
+        .map_err(|error| SessionError::LayerSource(error.to_string()))?;
+    let values = (0..count)
+        .map(|index| {
+            let mut point = vec![0.0; multiscale.axes.len()];
+            point[time_axis] = index as f64;
+            transform
+                .apply(&point)
+                .map(|physical| physical[time_axis])
+                .map_err(|error| SessionError::LayerSource(error.to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if values.iter().any(|value| !value.is_finite())
+        || values.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return Err(SessionError::LayerSource(
+            "time transform must produce finite, strictly increasing acquisition times".into(),
+        ));
+    }
+    let unit = multiscale.axes[time_axis].unit.clone();
+    Ok((values, unit))
+}
+
+fn time_unit_seconds(unit: Option<&str>) -> Option<f64> {
+    match unit.map(str::to_ascii_lowercase).as_deref() {
+        None => Some(1.0),
+        Some("second" | "seconds" | "s") => Some(1.0),
+        Some("millisecond" | "milliseconds" | "ms") => Some(1e-3),
+        Some("minute" | "minutes" | "min") => Some(60.0),
+        Some("hour" | "hours" | "h") => Some(3600.0),
+        _ => None,
+    }
+}
+
+fn scene_time_in_layer_units(
+    scene_time: f64,
+    scene_unit: Option<&str>,
+    layer_unit: Option<&str>,
+) -> Result<f64, SessionError> {
+    let scene = time_unit_seconds(scene_unit).ok_or_else(|| {
+        SessionError::LayerSource(format!("unsupported scene time unit {scene_unit:?}"))
+    })?;
+    let layer = time_unit_seconds(layer_unit).ok_or_else(|| {
+        SessionError::LayerSource(format!("unsupported layer time unit {layer_unit:?}"))
+    })?;
+    Ok(scene_time * scene / layer)
+}
+
 /// One image layer's canonical dataset root and parsed NGFF metadata.
 #[derive(Clone, Debug)]
 struct LayerDataset {
@@ -393,6 +536,9 @@ struct LayerDataset {
     source_transform: LayerTransform,
     /// Unit conversion into the reference scene; original NGFF metadata is untouched.
     scene_unit_scale: [f64; 3],
+    timeline: Vec<f64>,
+    time_unit: Option<String>,
+    time_visible: bool,
 }
 
 /// Number of times a WGPU device has actually been acquired in this process.
@@ -448,6 +594,18 @@ impl LocalSession {
     pub fn portable_recorder(&self) -> Option<&palace_wgpu::WgpuRuntimeRecorder> {
         self.portable_renderer.recorder()
     }
+
+    pub fn portable_gpu_total_ms(&self) -> f64 {
+        self.portable_recorder()
+            .map_or(0.0, palace_wgpu::WgpuRuntimeRecorder::scene_gpu_total_ms)
+    }
+
+    pub fn portable_host_phase_totals(&self) -> palace_wgpu::SceneHostPhaseSnapshot {
+        self.portable_recorder().map_or_else(
+            palace_wgpu::SceneHostPhaseSnapshot::default,
+            palace_wgpu::WgpuRuntimeRecorder::scene_host_phase_totals,
+        )
+    }
 }
 
 impl PortableRendererContext {
@@ -461,8 +619,15 @@ impl PortableRendererContext {
                     instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
                 )
                 .ok()?;
+                let timestamp_features = wgpu::Features::TIMESTAMP_QUERY
+                    | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+                let required_features = if adapter.features().contains(timestamp_features) {
+                    timestamp_features
+                } else {
+                    wgpu::Features::empty()
+                };
                 pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                    required_features: wgpu::Features::empty(),
+                    required_features,
                     required_limits: wgpu::Limits::default(),
                     ..Default::default()
                 }))
@@ -552,7 +717,10 @@ pub struct ChannelSummary {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PalaceNativeScalarChannel {
+    pub root: PathBuf,
     pub channel: ChannelState,
+    /// Source-local physical coordinates into the reference camera's local physical frame.
+    pub placement: newvolim_scene::RigidPlacement,
     pub source_revision: String,
     pub opacity_reference_scale: f32,
     pub source_index: u32,
@@ -838,6 +1006,8 @@ impl LocalSession {
         let layer_id = LayerId(0);
         let (layer, source) =
             image_layer_for_dataset(layer_id, "OME-Zarr level 0", &root, &metadata, level)?;
+        let (timeline, time_unit) = layer_timeline(&root, &metadata, &source)?;
+        self.scene_time = timeline.first().copied().unwrap_or(0.0);
         let source_transform = layer.transform;
         self.scene
             .insert_layer(layer)
@@ -853,6 +1023,9 @@ impl LocalSession {
                 source_revision: String::new(),
                 source_transform,
                 scene_unit_scale: [1.; 3],
+                timeline,
+                time_unit,
+                time_visible: true,
             },
         );
         self.next_layer_id = 1;
@@ -935,7 +1108,25 @@ impl LocalSession {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "OME-Zarr layer".to_owned());
-        let (mut layer, source) = image_layer_for_dataset(layer_id, name, &root, &metadata, 0)?;
+        let (mut layer, mut source) = image_layer_for_dataset(layer_id, name, &root, &metadata, 0)?;
+        let (timeline, time_unit) = layer_timeline(&root, &metadata, &source)?;
+        let reference_time_unit = self
+            .layer_datasets
+            .get(&LayerId(0))
+            .and_then(|dataset| dataset.time_unit.as_deref());
+        let layer_time =
+            scene_time_in_layer_units(self.scene_time, reference_time_unit, time_unit.as_deref())?;
+        if source.time_axis.is_some() {
+            source.timepoint =
+                select_timeline_index(&timeline, layer_time, self.time_selection_policy)
+                    .and_then(|index| u32::try_from(index).ok())
+                    .ok_or_else(|| {
+                        SessionError::LayerSource(format!(
+                            "scene time {} has no acquisition under {:?}",
+                            self.scene_time, self.time_selection_policy
+                        ))
+                    })?;
+        }
         let reference = self
             .metadata
             .as_ref()
@@ -974,6 +1165,9 @@ impl LocalSession {
                 source_revision,
                 source_transform,
                 scene_unit_scale,
+                timeline,
+                time_unit,
+                time_visible: true,
             },
         );
         self.next_layer_id = layer_id
@@ -1050,6 +1244,10 @@ impl LocalSession {
         // Physical annotation coordinates are meaningful only for the dataset that supplied
         // their NGFF transform. Never carry them into a newly opened root.
         self.scene = Scene::default();
+        self.annotation_overlays = Arc::new(Vec::new());
+        self.world_graph_annotations = None;
+        self.portable_world_annotations = None;
+        self.prepared_scene_overlay = None;
         self.next_annotation_id = 0;
         Ok(self.summary())
     }
@@ -1102,10 +1300,9 @@ impl LocalSession {
 
     /// Number of timepoints in the base image. A dataset without a T axis has one timepoint.
     pub fn timepoint_count(&self) -> u32 {
-        self.layer_sources
+        self.layer_datasets
             .get(&LayerId(0))
-            .and_then(|source| source.time_axis.map(|axis| source.shape[axis as usize]))
-            .and_then(|count| u32::try_from(count).ok())
+            .and_then(|dataset| u32::try_from(dataset.timeline.len()).ok())
             .unwrap_or(1)
             .max(1)
     }
@@ -1116,25 +1313,71 @@ impl LocalSession {
             .map_or(0, |source| source.timepoint)
     }
 
-    /// Select a scene-wide timepoint. Static layers without a T axis remain at their sole image;
-    /// time-varying added layers must contain the selected index so layers stay synchronized.
+    /// Select a primary-image acquisition. Every other time-varying layer is
+    /// selected by physical scene time, never by reusing this array index.
     pub fn set_timepoint(&mut self, timepoint: u32) -> Result<(), SessionError> {
-        for source in self.layer_sources.values() {
-            if let Some(axis) = source.time_axis {
-                let count = source.shape[axis as usize];
-                if u64::from(timepoint) >= count {
-                    return Err(SessionError::LayerSource(format!(
-                        "timepoint {timepoint} is outside layer extent {count}"
-                    )));
+        let primary = self.layer_datasets.get(&LayerId(0)).ok_or_else(|| {
+            SessionError::LayerSource("primary image layer is not prepared".into())
+        })?;
+        let index = usize::try_from(timepoint).map_err(|_| {
+            SessionError::LayerSource("timepoint does not fit this platform".into())
+        })?;
+        let scene_time = *primary.timeline.get(index).ok_or_else(|| {
+            SessionError::LayerSource(format!(
+                "timepoint {timepoint} is outside primary extent {}",
+                primary.timeline.len()
+            ))
+        })?;
+        let primary_unit = primary.time_unit.clone();
+        self.scene_time = scene_time;
+        let ids = self.layer_datasets.keys().copied().collect::<Vec<_>>();
+        for id in ids {
+            let (selection, has_time_axis) = {
+                let dataset = &self.layer_datasets[&id];
+                let layer_time = scene_time_in_layer_units(
+                    scene_time,
+                    primary_unit.as_deref(),
+                    dataset.time_unit.as_deref(),
+                )?;
+                (
+                    select_timeline_index(
+                        &dataset.timeline,
+                        layer_time,
+                        self.time_selection_policy,
+                    ),
+                    self.layer_sources
+                        .get(&id)
+                        .is_some_and(|source| source.time_axis.is_some()),
+                )
+            };
+            if let Some(dataset) = self.layer_datasets.get_mut(&id) {
+                dataset.time_visible = selection.is_some() || !has_time_axis;
+            }
+            if has_time_axis {
+                if let Some(index) = selection {
+                    self.layer_sources
+                        .get_mut(&id)
+                        .expect("layer source exists")
+                        .timepoint = u32::try_from(index).map_err(|_| {
+                        SessionError::LayerSource("selected time index exceeds u32".into())
+                    })?;
                 }
             }
         }
-        for source in self.layer_sources.values_mut() {
-            if source.time_axis.is_some() {
-                source.timepoint = timepoint;
-            }
-        }
         Ok(())
+    }
+
+    pub fn set_time_selection_policy(
+        &mut self,
+        policy: TimeSelectionPolicy,
+    ) -> Result<(), SessionError> {
+        self.time_selection_policy = policy;
+        let current = self.timepoint();
+        self.set_timepoint(current)
+    }
+
+    pub fn time_selection_policy(&self) -> TimeSelectionPolicy {
+        self.time_selection_policy
     }
 
     /// Finest-level spatial calibration in XYZ order and the declared unit of each axis.
@@ -1203,7 +1446,7 @@ impl LocalSession {
                         .map(|source| source.root.display().to_string())
                         .unwrap_or_default(),
                     name: layer.name.clone(),
-                    visible: layer.visible,
+                    visible: layer.visible && source.is_none_or(|source| source.time_visible),
                     transform: layer.transform,
                     source_transform: source
                         .map(|source| source.source_transform)
@@ -1458,91 +1701,124 @@ impl LocalSession {
         self.scene.layers().iter().any(|layer| {
             layer.kind == newvolim_scene::LayerKind::Image
                 && layer.visible
+                && self
+                    .layer_datasets
+                    .get(&layer.id)
+                    .is_none_or(|dataset| dataset.time_visible)
                 && layer.channels.iter().any(|channel| channel.enabled)
         })
     }
 
     /// The narrow scene shape Palace's native scalar-volume raycaster can reproduce without
     /// flattening ROZT scene semantics. The server uses this as a capability check, never as a
-    /// heuristic fallback: multi-image scenes, multiple enabled channels, placed images, label
-    /// volumes, and isosurfaces remain on the portable ordered-scene renderer. A single channel
-    /// or timepoint may be selected out of a TCZYX source without changing those semantics.
-    pub fn palace_native_scalar_channel(&self, root: &Path) -> Option<PalaceNativeScalarChannel> {
-        if self
-            .scene
-            .layers()
-            .iter()
-            .any(|layer| layer.visible && layer.kind == newvolim_scene::LayerKind::Labels)
-        {
-            return None;
-        }
-        let mut images = self.scene.layers().iter().filter(|layer| {
+    /// heuristic fallback. Up to four volume channels (and one timepoint) may come from multiple
+    /// image roots with independent proper-rigid placements; Palace samples them in one physical
+    /// ray march rather than blending completed images. Their source pyramids must still have the
+    /// same geometry so one conservative LOD can be selected across all sources. A lone channel
+    /// may instead be an isosurface.
+    pub fn palace_native_scalar_channels(&self) -> Option<Vec<PalaceNativeScalarChannel>> {
+        let images = self.scene.layers().iter().filter(|layer| {
             layer.kind == newvolim_scene::LayerKind::Image
                 && layer.visible
+                && self
+                    .layer_datasets
+                    .get(&layer.id)
+                    .is_none_or(|dataset| dataset.time_visible)
                 && layer.channels.iter().any(|channel| channel.enabled)
         });
-        let layer = images.next()?;
-        if images.next().is_some()
-            || layer.transform.placement != newvolim_scene::RigidPlacement::IDENTITY
+        // Palace fits its camera around a zero-origin physical box. The scene renderer instead
+        // carries authored NGFF origins and applies placement afterwards. Express the selected
+        // source in the reference image's zero-origin camera frame so those two conventions are
+        // exactly equivalent without resampling any voxels.
+        let reference_translation = self.portable_level_transform(0).ok()?.translation;
+        let mut selected = Vec::new();
+        let mut geometry = None;
+        for layer in images {
+            let dataset = self.layer_datasets.get(&layer.id)?;
+            let source = self.layer_sources.get(&layer.id)?;
+            if source.spatial_axes_xyz.contains(&VIRTUAL_SPATIAL_AXIS) {
+                return None;
+            }
+            let scalar_axes = [source.channel_axis, source.time_axis]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+            let remaining = (0..source.axes.len() as u32)
+                .filter(|axis| !scalar_axes.contains(axis))
+                .collect::<Vec<_>>();
+            if scalar_axes.len() + 3 != source.axes.len()
+                || scalar_axes.iter().any(|axis| {
+                    source
+                        .spatial_axes_xyz
+                        .iter()
+                        .any(|spatial| spatial == axis)
+                })
+                || remaining
+                    != [
+                        source.spatial_axes_xyz[2],
+                        source.spatial_axes_xyz[1],
+                        source.spatial_axes_xyz[0],
+                    ]
+            {
+                return None;
+            }
+            let placed_source_origin = layer
+                .transform
+                .placement
+                .transform_point(layer.transform.translation);
+            let placement = newvolim_scene::RigidPlacement::new(
+                layer.transform.placement.rotation_xyzw,
+                std::array::from_fn(|axis| {
+                    placed_source_origin[axis] - reference_translation[axis]
+                }),
+            )
+            .ok()?;
+            let source_shape: [u64; 3] = std::array::from_fn(|axis| source.spatial_shape(axis));
+            let source_geometry = (source_shape, dataset.metadata.multiscales.clone());
+            if geometry
+                .as_ref()
+                .is_some_and(|existing| existing != &source_geometry)
+            {
+                return None;
+            }
+            geometry = Some(source_geometry);
+            for (source_index, channel) in layer
+                .channels
+                .iter()
+                .enumerate()
+                .filter(|(_, channel)| channel.enabled)
+            {
+                selected.push(PalaceNativeScalarChannel {
+                    root: dataset.root.clone(),
+                    source_index: source_index.try_into().ok()?,
+                    channel: channel.clone(),
+                    placement,
+                    source_revision: dataset.source_revision.clone(),
+                    opacity_reference_scale: self.depth_scale.get(),
+                    timepoint: source.timepoint,
+                    channel_axis: source.channel_axis,
+                    time_axis: source.time_axis,
+                    spatial_axes_xyz: source.spatial_axes_xyz,
+                });
+                if selected.len() > 4 {
+                    return None;
+                }
+            }
+        }
+        if selected.is_empty()
+            || (selected.len() >= 2
+                && selected.iter().any(|channel| {
+                    channel.channel.volume_mode != newvolim_scene::ChannelVolumeMode::Volume
+                }))
         {
             return None;
         }
-        let dataset = self.layer_datasets.get(&layer.id)?;
-        if dataset.root != root {
-            return None;
-        }
-        let source = self.layer_sources.get(&layer.id)?;
-        if source.spatial_axes_xyz.contains(&VIRTUAL_SPATIAL_AXIS) {
-            return None;
-        }
-        let scalar_axes = [source.channel_axis, source.time_axis]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
-        if scalar_axes.len() + 3 != source.axes.len()
-            || scalar_axes.iter().any(|axis| {
-                source
-                    .spatial_axes_xyz
-                    .iter()
-                    .any(|spatial| spatial == axis)
-            })
-        {
-            return None;
-        }
-        let remaining = (0..source.axes.len() as u32)
-            .filter(|axis| !scalar_axes.contains(axis))
-            .collect::<Vec<_>>();
-        if remaining
-            != [
-                source.spatial_axes_xyz[2],
-                source.spatial_axes_xyz[1],
-                source.spatial_axes_xyz[0],
-            ]
-        {
-            return None;
-        }
-        let mut enabled = layer
-            .channels
-            .iter()
-            .enumerate()
-            .filter(|(_, channel)| channel.enabled);
-        let (source_index, channel) = enabled.next()?;
-        let channel = channel.clone();
-        if enabled.next().is_some()
-            || channel.volume_mode != newvolim_scene::ChannelVolumeMode::Volume
-        {
-            return None;
-        }
-        Some(PalaceNativeScalarChannel {
-            source_index: source_index.try_into().ok()?,
-            channel,
-            source_revision: dataset.source_revision.clone(),
-            opacity_reference_scale: self.depth_scale.get(),
-            timepoint: source.timepoint,
-            channel_axis: source.channel_axis,
-            time_axis: source.time_axis,
-            spatial_axes_xyz: source.spatial_axes_xyz,
-        })
+        Some(selected)
+    }
+
+    pub fn palace_native_scalar_channel(&self) -> Option<PalaceNativeScalarChannel> {
+        let mut channels = self.palace_native_scalar_channels()?;
+        (channels.len() == 1).then(|| channels.remove(0))
     }
 
     /// Replace one channel's transfer state. The next render plan reads the scene, so every
@@ -1557,6 +1833,29 @@ impl LocalSession {
         layer_id: LayerId,
         channel: usize,
         state: ChannelState,
+    ) -> Result<(), SessionError> {
+        self.set_channel_state_inner(layer_id, channel, state, true)
+    }
+
+    /// Replace channel state for a display-neutral source manifest. Raw 2D clients composite
+    /// channels in repeated WebGL draw calls and therefore do not share Palace's four-channel
+    /// binding limit. This remains crate-private so ordinary renderer state cannot bypass the
+    /// volume admission contract.
+    pub(crate) fn set_source_manifest_channel_state(
+        &mut self,
+        layer_id: LayerId,
+        channel: usize,
+        state: ChannelState,
+    ) -> Result<(), SessionError> {
+        self.set_channel_state_inner(layer_id, channel, state, false)
+    }
+
+    fn set_channel_state_inner(
+        &mut self,
+        layer_id: LayerId,
+        channel: usize,
+        state: ChannelState,
+        enforce_renderer_limit: bool,
     ) -> Result<(), SessionError> {
         ChannelWindow::new(state.window.start, state.window.end)
             .map_err(|error| SessionError::LayerSource(format!("channel window: {error:?}")))?;
@@ -1581,7 +1880,7 @@ impl LocalSession {
                 !(*id == layer_id && *index == channel) && current.enabled
             })
             .count();
-        if state.enabled && enabled_elsewhere >= 4 {
+        if enforce_renderer_limit && state.enabled && enabled_elsewhere >= 4 {
             return Err(SessionError::LayerSource(
                 "four image channels are already enabled; disable one before enabling another"
                     .into(),
@@ -1860,22 +2159,237 @@ impl LocalSession {
         self.scene.annotations()
     }
 
+    pub fn annotation_overlays(&self) -> &[AnnotationOverlay] {
+        &self.annotation_overlays
+    }
+
+    pub fn world_graph_annotations(&self) -> Option<&palace_frame::NativeWorldAnnotationPacket> {
+        self.world_graph_annotations.as_ref()
+    }
+
+    /// Whether any annotation still needs camera-dependent CPU projection. Trace-graph points
+    /// and segments live in `world_graph_annotations` and are projected/clipped by the GPU.
+    pub fn has_projected_annotation_fallback(&self) -> bool {
+        self.annotations()
+            .iter()
+            .any(|annotation| self.graph_volume_mode(annotation.id).is_none())
+    }
+
+    /// Copy a revision-keyed, already validated annotation binding without rebuilding geometry.
+    /// Image layers and camera/display state remain owned by `self`; only the annotation lane and
+    /// its derived immutable packets are shared.
+    pub fn install_prepared_annotation_binding(&mut self, prepared: &LocalSession) {
+        self.scene
+            .replace_annotations_shared(prepared.scene.shared_annotations());
+        self.next_annotation_id = prepared.next_annotation_id;
+        self.landmark_annotation_ids = prepared.landmark_annotation_ids.clone();
+        self.graph_volume_modes = prepared.graph_volume_modes.clone();
+        self.source_annotation_ids = prepared.source_annotation_ids.clone();
+        self.instance_annotation_owners = prepared.instance_annotation_owners.clone();
+        self.annotation_overlays = prepared.annotation_overlays.clone();
+        self.world_graph_annotations = prepared.world_graph_annotations.clone();
+        self.portable_world_annotations = prepared.portable_world_annotations.clone();
+    }
+
+    fn refresh_annotation_overlays(&mut self) {
+        const STYLE: OverlayStyle = OverlayStyle {
+            point_radius: 0.5,
+            line_radius: 0.25,
+        };
+        self.annotation_overlays = Arc::new(
+            self.scene
+                .annotations()
+                .iter()
+                .map(|annotation| annotation_overlay(annotation, STYLE))
+                .collect(),
+        );
+        self.world_graph_annotations = self.build_world_graph_annotations();
+        self.portable_world_annotations = self.build_portable_world_annotations();
+    }
+
+    /// Marker/mask compatibility path keeps their established before-annotation ordering.
+    pub fn with_deferred_portable_annotations(&self) -> Self {
+        let mut result = self.clone();
+        result.defer_portable_annotation_fusion = true;
+        result
+    }
+    pub fn portable_annotation_fusion_enabled(&self) -> bool {
+        !self.defer_portable_annotation_fusion
+    }
+
+    pub fn with_prepared_scene_overlay(
+        &self,
+        packet: palace_core::gpu::scene_overlay::SceneOverlayPacket,
+    ) -> Self {
+        let mut result = self.clone();
+        result.prepared_scene_overlay = Some(Arc::new(packet));
+        result
+    }
+    pub fn prepared_scene_overlay(
+        &self,
+    ) -> Option<&palace_core::gpu::scene_overlay::SceneOverlayPacket> {
+        self.prepared_scene_overlay.as_deref()
+    }
+
+    pub fn portable_world_annotations(
+        &self,
+    ) -> Option<&palace_core::gpu::world_annotation::WorldAnnotationPacket> {
+        self.portable_world_annotations.as_ref()
+    }
+
+    fn build_portable_world_annotations(
+        &self,
+    ) -> Option<palace_core::gpu::world_annotation::WorldAnnotationPacket> {
+        use palace_core::gpu::world_annotation::{
+            WorldAnnotationPacket, LANDMARK_GLYPH, SHOW_THROUGH_VOLUME,
+        };
+        static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+        let calibration = self.portable_level_transform(0).ok()?;
+        let spacing = self.portable_level_spacings().ok()?.into_iter().next()?;
+        let physical = |position| {
+            let [x, y, z] = calibration.world_to_voxel(position);
+            [
+                z as f32 * spacing[2],
+                y as f32 * spacing[1],
+                x as f32 * spacing[0],
+            ]
+        };
+        let mut words = Vec::new();
+        for (annotation, overlay) in self
+            .annotations()
+            .iter()
+            .zip(self.annotation_overlays.iter())
+        {
+            let id = u32::try_from(annotation.id.0.checked_add(1)?).ok()?;
+            let show = self.graph_volume_mode(annotation.id) == Some(true)
+                || annotation.label.starts_with("\0rozt-object:");
+            for primitive in &overlay.primitives {
+                let (kind, color, radius, a, b, c) = match *primitive {
+                    OverlayPrimitive::Point {
+                        center,
+                        radius,
+                        color_srgb,
+                    } => (1, color_srgb, radius, center, center, center),
+                    OverlayPrimitive::Segment {
+                        start,
+                        end,
+                        radius,
+                        color_srgb,
+                    } => (2, color_srgb, radius, start, end, end),
+                    OverlayPrimitive::Triangle {
+                        vertices: [a, b, c],
+                        color_srgb,
+                    } => (3, color_srgb, 0., a, b, c),
+                };
+                let flags = kind
+                    | if show { SHOW_THROUGH_VOLUME } else { 0 }
+                    | if kind == 1 && self.is_landmark_annotation(annotation.id) {
+                        LANDMARK_GLYPH
+                    } else {
+                        0
+                    };
+                let color = u32::from_be_bytes([
+                    ((1. - annotation.opacity) * 255.).round() as u8,
+                    color[0],
+                    color[1],
+                    color[2],
+                ]);
+                words.extend([flags, id, color, radius.to_bits()]);
+                words.extend([a, b, c].into_iter().flat_map(physical).map(f32::to_bits));
+            }
+        }
+        if words.is_empty() {
+            return None;
+        }
+        WorldAnnotationPacket::new(NEXT_REVISION.fetch_add(1, Ordering::Relaxed), words.into()).ok()
+    }
+
+    fn build_world_graph_annotations(&self) -> Option<palace_frame::NativeWorldAnnotationPacket> {
+        static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+        let spacing = self.portable_level_spacings().ok()?.into_iter().next()?;
+        let spacing_zyx = [spacing[2], spacing[1], spacing[0]];
+        let physical_zyx = |position: [f64; 3]| {
+            let [x, y, z] = self.physical_point_voxel_xyz_f64(position).ok()?;
+            Some([
+                z as f32 * spacing_zyx[0],
+                y as f32 * spacing_zyx[1],
+                x as f32 * spacing_zyx[2],
+            ])
+        };
+        let mut words = Vec::new();
+        let mut count = 0_u32;
+        for (annotation, overlay) in self
+            .annotations()
+            .iter()
+            .zip(self.annotation_overlays.iter())
+        {
+            let Some(show_through) = self.graph_volume_mode(annotation.id) else {
+                continue;
+            };
+            let renderer_id = annotation
+                .id
+                .0
+                .checked_add(1)
+                .and_then(|id| u32::try_from(id).ok())?;
+            let transparency = ((1.0 - annotation.opacity) * 255.0).round() as u8;
+            for primitive in &overlay.primitives {
+                let (kind, color, radius, a, b) = match *primitive {
+                    OverlayPrimitive::Point {
+                        center, color_srgb, ..
+                    } => (1_u32, color_srgb, 1.5_f32, center, center),
+                    OverlayPrimitive::Segment {
+                        start,
+                        end,
+                        color_srgb,
+                        ..
+                    } => (2_u32, color_srgb, 1.0_f32, start, end),
+                    // Typed trace graphs expand only to points and segments. Other physical
+                    // annotations remain on the projected fallback path.
+                    OverlayPrimitive::Triangle { .. } => continue,
+                };
+                let a = physical_zyx(a)?;
+                let b = physical_zyx(b)?;
+                let flags = kind | if show_through { 1_u32 << 31 } else { 0 };
+                let color = u32::from_be_bytes([transparency, color[0], color[1], color[2]]);
+                words.extend([
+                    flags,
+                    renderer_id,
+                    color,
+                    radius.to_bits(),
+                    a[0].to_bits(),
+                    a[1].to_bits(),
+                    a[2].to_bits(),
+                    b[0].to_bits(),
+                    b[1].to_bits(),
+                    b[2].to_bits(),
+                    b[0].to_bits(),
+                    b[1].to_bits(),
+                    b[2].to_bits(),
+                ]);
+                count = count.checked_add(1)?;
+            }
+        }
+        (count > 0).then(|| palace_frame::NativeWorldAnnotationPacket {
+            cache_id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            primitive_count: count,
+            words: words.into(),
+        })
+    }
+
     /// Attach server-owned physical meshes in a reserved, JS-exact ID namespace.
     /// QuPath synchronization preserves these objects independently of its display copy.
     pub fn set_registered_surfaces(
         &mut self,
         annotations: Vec<Annotation>,
     ) -> Result<(), SessionError> {
-        let mut scene = self.scene.clone();
-        let ids: Vec<_> = scene
+        let mut next_annotations = self
+            .scene
             .annotations()
             .iter()
-            .filter(|a| a.id.0 >= (1_u64 << 31))
-            .map(|a| a.id)
-            .collect();
-        for id in ids {
-            scene.remove_annotation(id);
-        }
+            .filter(|annotation| annotation.id.0 < (1_u64 << 31))
+            .cloned()
+            .collect::<Vec<_>>();
+        next_annotations.reserve(annotations.len());
         for item in annotations {
             if item.id.0 < (1_u64 << 31)
                 || item.id.0 >= ((1_u64 << 32) - 1)
@@ -1888,11 +2402,12 @@ impl LocalSession {
             item.geometry
                 .validate()
                 .map_err(|e| SessionError::Annotation(e.to_string()))?;
-            scene
-                .insert_annotation(item)
-                .map_err(|e| SessionError::Annotation(e.to_string()))?;
+            next_annotations.push(item);
         }
-        self.scene = scene;
+        self.scene
+            .replace_annotations(next_annotations)
+            .map_err(|e| SessionError::Annotation(e.to_string()))?;
+        self.refresh_annotation_overlays();
         Ok(())
     }
 
@@ -1902,22 +2417,46 @@ impl LocalSession {
         &mut self,
         items: &[QuPathAnnotation],
     ) -> Result<(), SessionError> {
-        let existing = self
+        let mut next_annotations = self
             .scene
             .annotations()
             .iter()
-            .map(|item| item.id)
+            .filter(|annotation| annotation.id.0 >= (1_u64 << 31))
+            .cloned()
             .collect::<Vec<_>>();
-        for id in existing {
-            if id.0 < (1_u64 << 31) {
-                self.scene.remove_annotation(id);
-            }
-        }
-        self.landmark_annotation_ids.clear();
-        self.source_annotation_ids.clear();
-        self.instance_annotation_owners.clear();
+        self.landmark_annotation_ids = Arc::new(HashSet::new());
+        self.graph_volume_modes = Arc::new(HashMap::new());
+        self.source_annotation_ids = Arc::new(HashMap::new());
+        self.instance_annotation_owners = Arc::new(HashMap::new());
         let mut next_id = 0_u64;
         for item in items {
+            if let Some(newvolim_protocol::AnnotationSemantic::Graph(graph)) = &item.semantic {
+                let geometries = newvolim_scene::trace_graph::physical_geometry(graph, |p| {
+                    self.voxel_point_physical_f64(p).map_err(|e| e.to_string())
+                })
+                .map_err(SessionError::Annotation)?;
+                for geometry in geometries {
+                    if next_id >= (1_u64 << 31) {
+                        return Err(SessionError::Annotation(
+                            "trace display ID namespace exhausted".into(),
+                        ));
+                    }
+                    let id = AnnotationId(next_id);
+                    let converted = Annotation::new(
+                        id,
+                        item.display_name(),
+                        geometry,
+                        item.effective_color().unwrap_or([51, 230, 255]),
+                    )
+                    .map_err(|e| SessionError::Annotation(e.to_string()))?;
+                    next_annotations.push(converted);
+                    Arc::make_mut(&mut self.source_annotation_ids).insert(id, item.id);
+                    Arc::make_mut(&mut self.graph_volume_modes)
+                        .insert(id, graph.show_through_volume);
+                    next_id += 1;
+                }
+                continue;
+            }
             if let Some(newvolim_protocol::AnnotationSemantic::Landmark(landmark)) = &item.semantic
             {
                 if !landmark.enabled {
@@ -1942,12 +2481,10 @@ impl LocalSession {
                     item.effective_color().unwrap_or([51, 230, 255]),
                 )
                 .map_err(|error| SessionError::Annotation(error.to_string()))?;
-                self.scene
-                    .insert_annotation(converted)
-                    .map_err(|error| SessionError::Annotation(error.to_string()))?;
-                self.source_annotation_ids
+                next_annotations.push(converted);
+                Arc::make_mut(&mut self.source_annotation_ids)
                     .insert(AnnotationId(next_id), item.id);
-                self.landmark_annotation_ids.insert(AnnotationId(next_id));
+                Arc::make_mut(&mut self.landmark_annotation_ids).insert(AnnotationId(next_id));
                 next_id = next_id
                     .checked_add(1)
                     .ok_or_else(|| SessionError::Annotation("annotation IDs exhausted".into()))?;
@@ -1972,7 +2509,7 @@ impl LocalSession {
                     display.extend(self.qupath_span_connectors(geometry, frame, cut, end_cut)?);
                 }
                 for geometry in display {
-                    self.source_annotation_ids
+                    Arc::make_mut(&mut self.source_annotation_ids)
                         .insert(AnnotationId(next_id), item.id);
                     if next_id >= (1_u64 << 31) {
                         return Err(SessionError::Annotation(
@@ -1986,15 +2523,17 @@ impl LocalSession {
                         item.effective_color().unwrap_or([51, 230, 255]),
                     )
                     .map_err(|error| SessionError::Annotation(error.to_string()))?;
-                    self.scene
-                        .insert_annotation(converted)
-                        .map_err(|error| SessionError::Annotation(error.to_string()))?;
+                    next_annotations.push(converted);
                     next_id = next_id.checked_add(1).ok_or_else(|| {
                         SessionError::Annotation("annotation IDs exhausted".into())
                     })?;
                 }
             }
         }
+        self.scene
+            .replace_annotations(next_annotations)
+            .map_err(|error| SessionError::Annotation(error.to_string()))?;
+        self.refresh_annotation_overlays();
         self.next_annotation_id = next_id;
         Ok(())
     }
@@ -2013,22 +2552,28 @@ impl LocalSession {
     /// surfaces have a separate namespace and remain intact. Source stores are never edited.
     pub fn set_instance_annotation_display(
         &mut self,
-        items: Vec<(Annotation, bool, newvolim_protocol::ImageAnnotationOwner)>,
+        items: Vec<(
+            Annotation,
+            bool,
+            Option<bool>,
+            newvolim_protocol::ImageAnnotationOwner,
+        )>,
     ) -> Result<(), SessionError> {
-        let mut scene = self.scene.clone();
-        let existing = scene
+        let mut next_annotations = self
+            .scene
             .annotations()
             .iter()
-            .filter(|a| a.id.0 < (1u64 << 31))
-            .map(|a| a.id)
+            .filter(|annotation| annotation.id.0 >= (1_u64 << 31))
+            .cloned()
             .collect::<Vec<_>>();
-        for id in existing {
-            scene.remove_annotation(id);
-        }
+        next_annotations.reserve(items.len());
         let mut landmarks = HashSet::new();
+        let mut graph_modes = HashMap::new();
         let mut sources = HashMap::new();
         let mut owners = HashMap::new();
-        for (index, (mut annotation, is_landmark, owner)) in items.into_iter().enumerate() {
+        for (index, (mut annotation, is_landmark, show_through_volume, owner)) in
+            items.into_iter().enumerate()
+        {
             if index as u64 >= (1u64 << 31) {
                 return Err(SessionError::Annotation(
                     "instance annotation namespace exhausted".into(),
@@ -2045,18 +2590,31 @@ impl LocalSession {
             if is_landmark {
                 landmarks.insert(id);
             }
-            scene
-                .insert_annotation(annotation)
-                .map_err(|e| SessionError::Annotation(e.to_string()))?;
+            if let Some(mode) = show_through_volume {
+                graph_modes.insert(id, mode);
+            }
+            next_annotations.push(annotation);
         }
-        self.scene = scene;
-        self.landmark_annotation_ids = landmarks;
-        self.source_annotation_ids = sources;
-        self.instance_annotation_owners = owners;
+        self.scene
+            .replace_annotations(next_annotations)
+            .map_err(|e| SessionError::Annotation(e.to_string()))?;
+        self.landmark_annotation_ids = Arc::new(landmarks);
+        self.graph_volume_modes = Arc::new(graph_modes);
+        self.source_annotation_ids = Arc::new(sources);
+        self.instance_annotation_owners = Arc::new(owners);
+        self.refresh_annotation_overlays();
         Ok(())
     }
 
     /// Whether a renderer annotation was created from a typed landmark observation.
+    pub fn has_embedded_graph_annotations(&self) -> bool {
+        self.graph_volume_modes.values().any(|mode| !mode)
+    }
+
+    pub fn graph_volume_mode(&self, id: AnnotationId) -> Option<bool> {
+        self.graph_volume_modes.get(&id).copied()
+    }
+
     pub fn is_landmark_annotation(&self, id: AnnotationId) -> bool {
         self.landmark_annotation_ids.contains(&id)
     }
@@ -2206,7 +2764,15 @@ impl LocalSession {
         &self,
         limits: LayerRenderLimits,
     ) -> Result<LayerRenderPlan, SessionError> {
-        Ok(LayerRenderPlan::from_scene(&self.scene, limits)?)
+        let mut scene = self.scene.clone();
+        for (id, dataset) in &self.layer_datasets {
+            if !dataset.time_visible {
+                if let Some(layer) = scene.layer_mut(*id) {
+                    layer.visible = false;
+                }
+            }
+        }
+        Ok(LayerRenderPlan::from_scene(&scene, limits)?)
     }
 
     /// Bind an existing image layer to level zero of the currently opened local OME-Zarr root.
@@ -3192,17 +3758,15 @@ impl LocalSession {
             .unwrap_or((0, 0, 0, 0))
     }
 
-    /// The words of the named chunks (grid indices, X fastest) of one layer, level and source
-    /// channel, in request order, from the cache — only chunks no frame has read yet touch the
-    /// disk. Words are shared (`Arc`) so a page assembly copies once.
-    pub fn layer_chunk_words_cached(
+    /// Native-width X-fastest XYZ chunks from the shared decoded source cache.
+    pub fn layer_chunk_native_cached(
         &self,
         limits: LayerRenderLimits,
         layer_id: LayerId,
         level: u32,
         channel: u32,
         chunk_indices: &[u32],
-    ) -> Result<Vec<Arc<Vec<u32>>>, SessionError> {
+    ) -> Result<(NativeChunkScalar, Vec<Arc<Vec<u8>>>), SessionError> {
         let requests = self.local_layer_render_requests(limits)?;
         let levels = requests
             .iter()
@@ -3222,6 +3786,7 @@ impl LocalSession {
                 SessionError::LayerSource(format!("layer {} is not in the render plan", layer_id.0))
             })?;
         let source = &request.source;
+        let scalar = native_chunk_scalar(&source.dtype)?;
         let counts: [u64; 3] = std::array::from_fn(|axis| {
             source
                 .spatial_shape(axis)
@@ -3246,15 +3811,26 @@ impl LocalSession {
             4_096,
         )?;
         let root = self.layer_dataset(layer_id)?.0.to_path_buf();
+        // A path is not a content identity. Jobs may atomically replace an array in place while
+        // retaining its shape, chunks and dtype; the registry's source revision is the explicit
+        // invalidation boundary shared with browser caches. Include it here so neither an opened
+        // codec pipeline nor decoded chunks can survive such a replacement under the old key.
+        let source_revision = self
+            .layer_datasets
+            .get(&layer_id)
+            .map_or("", |dataset| dataset.source_revision.as_str());
         let dtype = blockflow_dtype(&source.dtype)?;
         let identity = format!(
-            "{}::{}::{:?}::{:?}::{}",
+            "{}::{}::{source_revision}::{:?}::{:?}::{}",
             root.display(),
             source.array_path,
             source.shape,
             source.chunk_shape,
             source.dtype
         );
+        let reader = self
+            .pixels
+            .local_reader(&identity, &root, &source.array_path)?;
         let array = self
             .pixels
             .cache
@@ -3272,13 +3848,10 @@ impl LocalSession {
                     .collect::<Vec<_>>(),
                 dtype,
                 ArrayPolicy::default(),
-                Arc::new(LocalArrayFetcher {
-                    root,
-                    array_path: source.array_path.clone(),
-                }),
+                Arc::new(LocalArrayFetcher { reader }),
             )
             .map_err(|error| SessionError::LayerSource(error.to_string()))?;
-        coordinates
+        let chunks = coordinates
             .iter()
             .map(|coordinate| {
                 let address = plan
@@ -3309,8 +3882,28 @@ impl LocalSession {
                     .cache
                     .read_region_bytes(array, &region)
                     .map_err(|error| SessionError::LayerSource(error.to_string()))?;
-                portable_words_xyz(&bytes, address, source).map(Arc::new)
+                portable_native_bytes_xyz(&bytes, address, source, scalar).map(Arc::new)
             })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((scalar, chunks))
+    }
+
+    /// The words of the named chunks (grid indices, X fastest) of one layer, level and source
+    /// channel, in request order. Palace consumes one `u32` per scalar; the raw 2D path calls
+    /// [`Self::layer_chunk_native_cached`] directly and never pays this widening cost.
+    pub fn layer_chunk_words_cached(
+        &self,
+        limits: LayerRenderLimits,
+        layer_id: LayerId,
+        level: u32,
+        channel: u32,
+        chunk_indices: &[u32],
+    ) -> Result<Vec<Arc<Vec<u32>>>, SessionError> {
+        let (scalar, chunks) =
+            self.layer_chunk_native_cached(limits, layer_id, level, channel, chunk_indices)?;
+        chunks
+            .iter()
+            .map(|bytes| native_chunk_words(bytes, scalar).map(Arc::new))
             .collect()
     }
 
@@ -3523,13 +4116,19 @@ impl LocalSession {
         let dataset = multiscale.datasets.first().ok_or_else(|| {
             SessionError::Annotation("dataset has no level-zero array metadata".into())
         })?;
+        fn scale_in(transform: &CoordinateTransformation) -> Option<&[f64]> {
+            match transform {
+                CoordinateTransformation::Scale { scale } => Some(scale),
+                CoordinateTransformation::Sequence { transformations } => {
+                    transformations.iter().find_map(scale_in)
+                }
+                _ => None,
+            }
+        }
         let spacing = dataset
             .coordinate_transformations
             .iter()
-            .find_map(|transform| match transform {
-                CoordinateTransformation::Scale { scale } => Some(scale.as_slice()),
-                _ => None,
-            })
+            .find_map(scale_in)
             .unwrap_or(&[1.0, 1.0, 1.0]);
         if spacing.len() != multiscale.axes.len()
             || spacing
@@ -3807,9 +4406,11 @@ impl LocalSession {
     /// the scene until this explicit operation; reopening a dataset is the other deliberate
     /// reset boundary.
     pub fn remove_annotation(&mut self, id: AnnotationId) -> Result<Annotation, SessionError> {
-        self.scene
-            .remove_annotation(id)
-            .ok_or_else(|| SessionError::Annotation(format!("annotation {} does not exist", id.0)))
+        let removed = self.scene.remove_annotation(id).ok_or_else(|| {
+            SessionError::Annotation(format!("annotation {} does not exist", id.0))
+        })?;
+        self.refresh_annotation_overlays();
+        Ok(removed)
     }
 
     /// Export only stable physical annotation state. This is an explicit desktop action; the
@@ -3924,6 +4525,7 @@ impl LocalSession {
                 .map_err(|error| SessionError::AnnotationDocument(error.to_string()))?;
         }
         self.scene = scene;
+        self.refresh_annotation_overlays();
         self.next_annotation_id = next_annotation_id;
         Ok(())
     }
@@ -4062,6 +4664,7 @@ impl LocalSession {
         self.scene
             .insert_annotation(annotation.clone())
             .map_err(|error| SessionError::Annotation(error.to_string()))?;
+        self.refresh_annotation_overlays();
         self.next_annotation_id = next_annotation_id;
         Ok(annotation)
     }
@@ -4375,6 +4978,13 @@ fn image_layer_for_dataset(
                 .map_err(|error| SessionError::LayerSource(error.to_string()))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let name = multiscale
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| name.into());
     Ok((Layer::image(layer_id, name, transform, channels), source))
 }
 
@@ -4663,6 +5273,42 @@ fn portable_words(bytes: &[u8], dtype: &str) -> Result<Vec<u32>, SessionError> {
     Ok(words)
 }
 
+fn native_chunk_scalar(dtype: &str) -> Result<NativeChunkScalar, SessionError> {
+    match dtype {
+        "uint8" | "|u1" | "bool" | "|b1" => Ok(NativeChunkScalar::U8),
+        "uint16" | "<u2" | ">u2" => Ok(NativeChunkScalar::U16),
+        "uint32" | "<u4" | ">u4" => Ok(NativeChunkScalar::U32),
+        "float32" | "<f4" | ">f4" => Ok(NativeChunkScalar::F32),
+        // Signed integers and wider scalars already enter Palace as float32. Preserve that exact
+        // conversion for the typed 2D route rather than inventing more browser texture kinds.
+        other => {
+            portable_dtype_width(other)?;
+            Ok(NativeChunkScalar::F32)
+        }
+    }
+}
+
+fn native_chunk_words(bytes: &[u8], scalar: NativeChunkScalar) -> Result<Vec<u32>, SessionError> {
+    if !bytes.len().is_multiple_of(scalar.bytes()) {
+        return Err(SessionError::LayerSource(format!(
+            "native {:?} chunk has {} incomplete bytes",
+            scalar,
+            bytes.len()
+        )));
+    }
+    Ok(match scalar {
+        NativeChunkScalar::U8 => bytes.iter().map(|&value| u32::from(value)).collect(),
+        NativeChunkScalar::U16 => bytes
+            .chunks_exact(2)
+            .map(|value| u32::from(u16::from_le_bytes([value[0], value[1]])))
+            .collect(),
+        NativeChunkScalar::U32 | NativeChunkScalar::F32 => bytes
+            .chunks_exact(4)
+            .map(|value| u32::from_le_bytes(value.try_into().expect("four-byte scalar")))
+            .collect(),
+    })
+}
+
 pub(crate) fn portable_dtype_width(dtype: &str) -> Result<usize, SessionError> {
     match dtype {
         "uint8" | "|u1" | "int8" | "|i1" | "bool" | "|b1" => Ok(1),
@@ -4776,6 +5422,74 @@ fn portable_words_xyz(
     Ok(result)
 }
 
+/// Canonical X-fastest XYZ values at the narrowest browser texture width which preserves the
+/// source contract. The source cache remains in native bytes; no `u32` expansion occurs here.
+fn portable_native_bytes_xyz(
+    bytes: &[u8],
+    address: &LocalChunkAddress,
+    source: &LocalOmeZarrSource,
+    scalar: NativeChunkScalar,
+) -> Result<Vec<u8>, SessionError> {
+    let direct = matches!(
+        (scalar, source.dtype.as_str()),
+        (NativeChunkScalar::U8, "uint8" | "|u1" | "bool" | "|b1")
+            | (NativeChunkScalar::U16, "uint16" | "<u2" | ">u2")
+            | (NativeChunkScalar::U32, "uint32" | "<u4" | ">u4")
+            | (NativeChunkScalar::F32, "float32" | "<f4" | ">f4")
+    );
+    if !direct {
+        return portable_words_xyz(bytes, address, source).map(|words| {
+            words
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+        });
+    }
+    if address.logical_extent.len() != source.axes.len() {
+        return Err(SessionError::LayerSource(
+            "chunk logical extent does not match its declared source axes".into(),
+        ));
+    }
+    let expected = address
+        .logical_extent
+        .iter()
+        .try_fold(1_usize, |count, extent| count.checked_mul(*extent as usize))
+        .ok_or_else(|| SessionError::LayerSource("chunk scalar count overflows usize".into()))?;
+    let width = scalar.bytes();
+    if bytes.len() != expected.saturating_mul(width) {
+        return Err(SessionError::LayerSource(format!(
+            "chunk contains {} bytes but declared logical extent requires {}",
+            bytes.len(),
+            expected * width
+        )));
+    }
+    let dimensions = portable_dimensions_xyz(address, source, LayerId(0))?;
+    let mut strides = vec![1_usize; source.axes.len()];
+    for axis in (0..source.axes.len()).rev().skip(1) {
+        strides[axis] = strides[axis + 1]
+            .checked_mul(address.logical_extent[axis + 1] as usize)
+            .ok_or_else(|| SessionError::LayerSource("chunk stride overflows usize".into()))?;
+    }
+    let axes = source
+        .spatial_axes_xyz
+        .map(|axis| (axis != VIRTUAL_SPATIAL_AXIS).then_some(axis as usize));
+    let mut result = Vec::with_capacity(expected * width);
+    for z in 0..dimensions[2] as usize {
+        for y in 0..dimensions[1] as usize {
+            for x in 0..dimensions[0] as usize {
+                let coordinate = [x, y, z];
+                let index: usize = axes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(xyz, axis)| axis.map(|axis| coordinate[xyz] * strides[axis]))
+                    .sum();
+                result.extend_from_slice(&bytes[index * width..(index + 1) * width]);
+            }
+        }
+    }
+    Ok(result)
+}
+
 /// Assemble canonical XYZ chunk words into one bounded X-fastest volume. Callers retain the
 /// chunk plan as authority; this helper rejects a hole or overlap rather than guessing a fill.
 type PortableTileAssembly = (Vec<u32>, [u32; 3], [u64; 3]);
@@ -4872,10 +5586,21 @@ pub(crate) fn write_placement_test_store(
     levels: usize,
     spacing: [f64; 3],
 ) {
+    write_placement_test_store_with_translation(root, channels, levels, spacing, [0.; 3]);
+}
+
+#[cfg(test)]
+pub(crate) fn write_placement_test_store_with_translation(
+    root: &std::path::Path,
+    channels: usize,
+    levels: usize,
+    spacing: [f64; 3],
+    translation: [f64; 3],
+) {
     use serde_json::json;
     use std::fs;
     fs::create_dir_all(root).unwrap();
-    let datasets=(0..levels).map(|l|json!({"path":l.to_string(),"coordinateTransformations":[{"type":"scale","scale":[1.,spacing[2],spacing[1]*(1<<l) as f64,spacing[0]*(1<<l) as f64]}]})).collect::<Vec<_>>();
+    let datasets=(0..levels).map(|l|json!({"path":l.to_string(),"coordinateTransformations":[{"type":"scale","scale":[1.,spacing[2],spacing[1]*(1<<l) as f64,spacing[0]*(1<<l) as f64]},{"type":"translation","translation":[0.,translation[2],translation[1],translation[0]]}]})).collect::<Vec<_>>();
     let metadata = json!({"zarr_format":3,"node_type":"group","attributes":{
         "multiscales":[{"version":"0.4","axes":[{"name":"c","type":"channel"},{"name":"z","type":"space","unit":"micrometer"},{"name":"y","type":"space","unit":"micrometer"},{"name":"x","type":"space","unit":"micrometer"}],"datasets":datasets}],
         "omero":{"channels":(0..channels).map(|_|json!({"active":true,"window":{"start":0,"end":4000,"min":0,"max":65535}})).collect::<Vec<_>>()}
@@ -4914,6 +5639,87 @@ mod tests {
 
     use super::*;
 
+    fn test_annotation_owner(annotation_id: u64) -> newvolim_protocol::ImageAnnotationOwner {
+        newvolim_protocol::ImageAnnotationOwner {
+            instance_id: "primary".into(),
+            image_layer_id: 0,
+            dataset_id: "fixture".into(),
+            source_revision: "r1".into(),
+            annotation_layer_id: 1,
+            annotation_id,
+        }
+    }
+
+    #[test]
+    fn prepared_graph_binding_shares_all_revision_geometry_and_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("graph.zarr");
+        write_placement_test_store(&root, 1, 1, [1., 2., 3.]);
+        let mut prepared = LocalSession::default();
+        prepared.open_local_omezarr(&root).unwrap();
+        let graph = Annotation::new(
+            AnnotationId(91),
+            "vessel",
+            AnnotationGeometry::Polyline(vec![[1., 2., 1.], [5., 4., 2.]]),
+            [20, 220, 240],
+        )
+        .unwrap();
+        prepared
+            .set_instance_annotation_display(vec![(
+                graph,
+                false,
+                Some(false),
+                test_annotation_owner(91),
+            )])
+            .unwrap();
+        let packet = prepared.world_graph_annotations().unwrap();
+        assert_eq!(packet.primitive_count, 1);
+        let portable = prepared.portable_world_annotations().unwrap();
+        assert_eq!(portable.primitive_count(), 1);
+        assert_eq!(&portable.words()[4..], &packet.words[4..]);
+
+        let mut frame = LocalSession::default();
+        frame.open_local_omezarr(&root).unwrap();
+        frame.install_prepared_annotation_binding(&prepared);
+        assert!(Arc::ptr_eq(
+            frame.portable_world_annotations().unwrap().words(),
+            portable.words()
+        ));
+        assert_eq!(
+            frame.portable_world_annotations().unwrap().cache_id(),
+            portable.cache_id()
+        );
+
+        assert!(Arc::ptr_eq(
+            &frame.scene.shared_annotations(),
+            &prepared.scene.shared_annotations()
+        ));
+        assert!(Arc::ptr_eq(
+            &frame.annotation_overlays,
+            &prepared.annotation_overlays
+        ));
+        assert!(Arc::ptr_eq(
+            &frame.graph_volume_modes,
+            &prepared.graph_volume_modes
+        ));
+        assert!(Arc::ptr_eq(
+            &frame.source_annotation_ids,
+            &prepared.source_annotation_ids
+        ));
+        assert!(Arc::ptr_eq(
+            &frame.instance_annotation_owners,
+            &prepared.instance_annotation_owners
+        ));
+        assert!(Arc::ptr_eq(
+            &frame.world_graph_annotations().unwrap().words,
+            &packet.words
+        ));
+        assert_eq!(
+            frame.world_graph_annotations().unwrap().cache_id,
+            packet.cache_id
+        );
+    }
+
     #[test]
     #[ignore = "requires a local WGPU adapter"]
     fn portable_renderer_context_is_shared_across_independent_sessions() {
@@ -4935,7 +5741,7 @@ mod tests {
     }
 
     #[test]
-    fn palace_native_capability_admits_one_exact_scalar_selection_and_declines_richer_scenes() {
+    fn palace_native_capability_admits_coregistered_scalar_channels() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("two-channel.zarr");
         write_placement_test_store(&root, 2, 1, [1., 2., 3.]);
@@ -4943,15 +5749,30 @@ mod tests {
         session.open_local_omezarr(&root).unwrap();
         session.prepare_default_portable_image_layer().unwrap();
 
-        assert!(
-            session.palace_native_scalar_channel(&root).is_none(),
-            "two enabled channels must stay on the ordered portable renderer"
-        );
+        let selected = session.palace_native_scalar_channels().unwrap();
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].source_index, 0);
+        assert_eq!(selected[1].source_index, 1);
+        assert!(session.palace_native_scalar_channel().is_none());
+
+        // Label display is supplied to the 3-D route as a selected mask volume and composited
+        // against Palace's paired depth attachment. A sidebar label layer therefore must not
+        // evict an otherwise exact scalar scene from the native base-volume path.
+        session
+            .scene
+            .insert_layer(newvolim_scene::Layer::labels(
+                LayerId(7),
+                "segmentation",
+                newvolim_scene::LayerTransform::IDENTITY,
+                newvolim_scene::LabelPalette::default(),
+            ))
+            .unwrap();
+        assert_eq!(session.palace_native_scalar_channels().unwrap().len(), 2);
 
         let mut first = session.scene.layer(LayerId(0)).unwrap().channels[0].clone();
         first.enabled = false;
         session.set_channel_state(LayerId(0), 0, first).unwrap();
-        let selected = session.palace_native_scalar_channel(&root).unwrap();
+        let selected = session.palace_native_scalar_channel().unwrap();
         assert_eq!(selected.source_index, 1);
         assert_eq!(selected.channel_axis, Some(0));
         assert_eq!(selected.time_axis, None);
@@ -4960,7 +5781,14 @@ mod tests {
         let mut second = selected.channel.clone();
         second.volume_mode = newvolim_scene::ChannelVolumeMode::Isosurface;
         session.set_channel_state(LayerId(0), 1, second).unwrap();
-        assert!(session.palace_native_scalar_channel(&root).is_none());
+        assert_eq!(
+            session
+                .palace_native_scalar_channel()
+                .unwrap()
+                .channel
+                .volume_mode,
+            newvolim_scene::ChannelVolumeMode::Isosurface
+        );
 
         let mut second = selected.channel;
         second.volume_mode = newvolim_scene::ChannelVolumeMode::Volume;
@@ -4971,9 +5799,76 @@ mod tests {
                 newvolim_scene::RigidPlacement::new([0., 0., 0., 1.], [1., 0., 0.]).unwrap(),
             )
             .unwrap();
+        let placed = session.palace_native_scalar_channel().unwrap();
+        assert_eq!(placed.placement.translation_xyz, [1., 0., 0.]);
+
+        session
+            .set_image_layer_placement(LayerId(0), newvolim_scene::RigidPlacement::IDENTITY)
+            .unwrap();
+        let aligned = temp.path().join("aligned.zarr");
+        write_placement_test_store(&aligned, 1, 1, [1., 2., 3.]);
+        let aligned_id = session
+            .add_portable_image_layer_with_identity(&aligned, "aligned".into(), "aligned-r1".into())
+            .unwrap();
+        let aligned_sources = session.palace_native_scalar_channels().unwrap();
+        assert_eq!(aligned_sources.len(), 2);
+        assert_eq!(aligned_sources[0].root, root.canonicalize().unwrap());
+        assert_eq!(aligned_sources[1].root, aligned.canonicalize().unwrap());
+        session
+            .set_image_layer_placement(
+                aligned_id,
+                newvolim_scene::RigidPlacement::new([0., 0., 0., 1.], [1., 0., 0.]).unwrap(),
+            )
+            .unwrap();
+        assert!(session.palace_native_scalar_channels().is_none());
+        session.set_layer_visible(aligned_id, false).unwrap();
+        let moving = temp.path().join("moving.zarr");
+        write_placement_test_store_with_translation(&moving, 1, 1, [1., 2., 3.], [5., 6., 7.]);
+        let moving_id = session
+            .add_portable_image_layer_with_identity(&moving, "moving".into(), "moving-r1".into())
+            .unwrap();
+        session.set_layer_visible(LayerId(0), false).unwrap();
+        let secondary = session.palace_native_scalar_channel().unwrap();
+        assert_eq!(secondary.root, moving.canonicalize().unwrap());
+        assert_eq!(secondary.placement.translation_xyz, [5., 6., 7.]);
+        session
+            .set_image_layer_placement(
+                moving_id,
+                newvolim_scene::RigidPlacement::new([0., 0., 0., 1.], [10., 0., 0.]).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            session
+                .palace_native_scalar_channel()
+                .unwrap()
+                .placement
+                .translation_xyz,
+            [15., 6., 7.]
+        );
+    }
+
+    #[test]
+    fn palace_native_capability_admits_ome_05_tczyx_channels() {
+        let root = std::path::Path::new(
+            "/husky/otherdataset/teresa/ahlgren/human/omezarr/\
+BLAZE_pancreas_disc_alignment/Consecutive discs/h2760_5a_inspp_c00.ome.zarr",
+        );
+        if !root.is_dir() {
+            return;
+        }
+        let mut session = LocalSession::default();
+        session.open_local_omezarr(root).unwrap();
+        session.prepare_default_portable_image_layer().unwrap();
+        let layer = session.scene.layers().first().unwrap();
+        let source = session.layer_sources.get(&layer.id).unwrap();
         assert!(
-            session.palace_native_scalar_channel(&root).is_none(),
-            "a placed layer must not be flattened into the unplaced native volume"
+            session.palace_native_scalar_channels().is_some(),
+            "OME 0.5 source axes={:?}, channel={:?}, time={:?}, spatial={:?}, channels={}",
+            source.axes,
+            source.channel_axis,
+            source.time_axis,
+            source.spatial_axes_xyz,
+            layer.channels.len(),
         );
     }
 
@@ -4995,7 +5890,7 @@ mod tests {
         session.open_local_omezarr(root.path()).unwrap();
         session.prepare_default_portable_image_layer().unwrap();
         session.set_timepoint(2).unwrap();
-        let selected = session.palace_native_scalar_channel(root.path()).unwrap();
+        let selected = session.palace_native_scalar_channel().unwrap();
         assert_eq!(selected.timepoint, 2);
         assert_eq!(selected.source_index, 1);
         assert_eq!(selected.time_axis, Some(0));
@@ -5493,6 +6388,105 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn added_channel_source_inherits_current_timepoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("0");
+        let companion = dir.path().join("1");
+        for root in [&primary, &companion] {
+            write_placement_test_store(root, 1, 1, [1., 1., 1.]);
+            let path = root.join("zarr.json");
+            let mut metadata: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            metadata["attributes"]["multiscales"][0]["axes"][1] =
+                serde_json::json!({"name":"t","type":"time","unit":"second"});
+            fs::write(path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+        }
+        let mut session = LocalSession::default();
+        session.open_local_omezarr(&primary).unwrap();
+        session.prepare_default_portable_image_layer().unwrap();
+        session.set_timepoint(3).unwrap();
+        let added = session.add_portable_image_layer(&companion).unwrap();
+        assert_eq!(session.layer_sources[&added].timepoint, 3);
+        assert_eq!(session.timepoint(), 3);
+        let path = companion.join("0/zarr.json");
+        let mut metadata: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        metadata["shape"][1] = 2.into();
+        fs::write(path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+        assert!(session.add_portable_image_layer(&companion).is_err());
+    }
+
+    #[test]
+    fn sibling_phase_layer_preserves_uint8_alongside_uint16_fluorescence() {
+        let fixtures = tempfile::tempdir().unwrap();
+        let fluorescence = fixtures.path().join("0");
+        let phase = fixtures.path().join("1");
+        write_placement_test_store(&fluorescence, 2, 1, [1.244, 1.244, 1.]);
+        write_placement_test_store(&phase, 1, 1, [1.244, 1.244, 1.]);
+        for (root, name) in [
+            (&fluorescence, "Site 1 Fluorescence"),
+            (&phase, "Site 1 Phase"),
+        ] {
+            let path = root.join("zarr.json");
+            let mut metadata: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            metadata["attributes"]["multiscales"][0]["name"] = name.into();
+            if root == &phase {
+                metadata["attributes"]["omero"]["channels"][0]["label"] = "Phase".into();
+                metadata["attributes"]["omero"]["channels"][0]["window"] =
+                    serde_json::json!({"start":0,"end":255,"min":0,"max":255});
+            }
+            fs::write(path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+        }
+        let array_path = phase.join("0/zarr.json");
+        let mut array: serde_json::Value =
+            serde_json::from_slice(&fs::read(&array_path).unwrap()).unwrap();
+        array["data_type"] = "uint8".into();
+        fs::write(array_path, serde_json::to_vec(&array).unwrap()).unwrap();
+        let phase_bytes: Vec<u8> = (0..256).map(|v| v as u8).collect();
+        fs::write(phase.join("0/c/0/0/0/0"), &phase_bytes).unwrap();
+        let mut session = LocalSession::default();
+        session.open_local_omezarr(&fluorescence).unwrap();
+        session.prepare_default_portable_image_layer().unwrap();
+        let phase_layer = session
+            .add_portable_image_layer_with_identity(&phase, "phase".into(), "phase-r1".into())
+            .unwrap();
+        let layers = session.layer_channels();
+        assert_eq!(layers[0].name, "Site 1 Fluorescence");
+        assert_eq!(layers[0].channels.len(), 2);
+        assert_eq!(layers[1].name, "Site 1 Phase");
+        assert_eq!(layers[1].channels[0].label.as_deref(), Some("Phase"));
+        assert_eq!(layers[1].channels[0].window_end, 255.);
+        let limits = LayerRenderLimits::new(4, 4);
+        let requests = session
+            .local_layer_render_requests_at_levels(limits, &[0, 0])
+            .unwrap();
+        assert_eq!(
+            portable_scalar_type(&requests[0].source.dtype).unwrap(),
+            PortableScalarType::Uint16
+        );
+        assert_eq!(
+            portable_scalar_type(&requests[1].source.dtype).unwrap(),
+            PortableScalarType::Uint8
+        );
+        let plan = session
+            .layer_chunk_plan_for_chunks_at_level(limits, phase_layer, 0, &[[0, 0, 0]], 8)
+            .unwrap();
+        let loaded = session
+            .read_local_layer_chunks(&[plan], 1 << 20, 1 << 24)
+            .unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].bytes, phase_bytes);
+        assert_eq!(
+            session
+                .portable_layer_level_transform(phase_layer, 0)
+                .unwrap()
+                .scale,
+            [1.244, 1.244, 1.]
+        );
     }
 
     /// A second layer reads its own dataset: the render plan carries two requests with distinct

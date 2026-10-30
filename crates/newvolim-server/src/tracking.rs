@@ -51,6 +51,10 @@ pub struct TrackingExtension {
     pub track_label: Option<String>,
     #[serde(default)]
     pub detections: Option<String>,
+    /// Tracks table only: display name per track id (e.g. cell names of a hand-annotated
+    /// lineage). Native tables hold numbers only, so names ride in the extension.
+    #[serde(default)]
+    pub names: BTreeMap<String, String>,
 }
 
 /// One edge between two tracks.
@@ -95,6 +99,8 @@ pub struct TrackingSet {
     pub lineage_of_track: BTreeMap<u64, u64>,
     /// Timepoint of every detections-table row.
     pub time_of_row: Vec<u32>,
+    /// Display names by track id, from the tracks table's `tracking.names`; usually empty.
+    pub names: BTreeMap<u64, String>,
 }
 
 /// Inputs to [`TrackingSet::build`], borrowed from the loaded tables.
@@ -222,6 +228,7 @@ impl TrackingSet {
             track_of_row,
             lineage_of_track,
             time_of_row: input.times.to_vec(),
+            names: BTreeMap::new(),
         })
     }
 
@@ -367,6 +374,7 @@ impl TrackingSet {
         let mut truncated = false;
         if !self.tracks.contains_key(&track) {
             return LineageResponse {
+                lineage_id: track,
                 root: track,
                 tracks: Vec::new(),
                 truncated: false,
@@ -425,6 +433,7 @@ impl TrackingSet {
             .map(|(id, generation)| self.lineage_track(id, generation))
             .collect();
         LineageResponse {
+            lineage_id: self.lineage_of(track).unwrap_or(track),
             root: track,
             tracks,
             truncated,
@@ -443,6 +452,7 @@ impl TrackingSet {
             children: node.children.clone(),
             start_reason: node.start_reason,
             end_reason: node.end_reason,
+            name: self.names.get(&id).cloned(),
         }
     }
 
@@ -482,16 +492,29 @@ impl TrackingSet {
             if bubbles_only && bubbles == 0 {
                 continue;
             }
+            let root = *ids
+                .iter()
+                .min_by_key(|id| (self.tracks[id].t_start, **id))
+                .expect("non-empty");
             components.push(LineageComponent {
-                root: *ids
-                    .iter()
-                    .min_by_key(|id| (self.tracks[id].t_start, **id))
-                    .expect("non-empty"),
+                root,
+                root_name: self.names.get(&root).cloned(),
                 tracks: ids.len(),
                 branch_events,
+                division_events: lineage
+                    .tracks
+                    .iter()
+                    .filter(|track| track.children.len() > 1)
+                    .count(),
                 bubbles,
                 t_start: lineage.tracks.iter().map(|t| t.t_start).min().unwrap_or(0),
                 t_end: lineage.tracks.iter().map(|t| t.t_end).max().unwrap_or(0),
+                annotated_divisions: 0,
+                both: 0,
+                one: 0,
+                neither: 0,
+                uncertain: 0,
+                properties: BTreeMap::new(),
             });
         }
         components.sort_by(|a, b| b.tracks.cmp(&a.tracks).then(a.root.cmp(&b.root)));
@@ -602,11 +625,15 @@ pub struct LineageTrack {
     pub children: Vec<TrackEdge>,
     pub start_reason: Option<u8>,
     pub end_reason: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LineageResponse {
+    /// Canonical identity of the connected component. `root` is merely the requested track.
+    pub lineage_id: u64,
     pub root: u64,
     pub tracks: Vec<LineageTrack>,
     pub truncated: bool,
@@ -617,11 +644,22 @@ pub struct LineageResponse {
 pub struct LineageComponent {
     /// The earliest track of the component (ties: smallest id).
     pub root: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_name: Option<String>,
     pub tracks: usize,
     pub branch_events: usize,
+    pub division_events: usize,
     pub bubbles: usize,
     pub t_start: u32,
     pub t_end: u32,
+    /// User classifications are sparse and kept outside the immutable tracking table.
+    pub annotated_divisions: usize,
+    pub both: usize,
+    pub one: usize,
+    pub neither: usize,
+    pub uncertain: usize,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub properties: BTreeMap<String, newvolim_protocol::LineagePropertyValue>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -646,6 +684,8 @@ pub struct TrackDetail {
     pub parents: Vec<TrackEdge>,
     pub children: Vec<TrackEdge>,
     pub detections: Vec<DetectionPoint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]

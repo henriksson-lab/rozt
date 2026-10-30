@@ -1,0 +1,9 @@
+Vein dataset notes
+
+- `ahlgren-human-omezarr-BLAZE_pancreas_disc_align-3c84af72` is 6a and has the two veins.
+- `ahlgren-human-omezarr-BLAZE_pancreas_disc_align-d2ab78f1` is 5a and has the merge of the two veins.
+
+Recorded view positions:
+
+- 6a / two veins: `{"view":"2d","plane":"xy","focus":[1379.5,364.5,111.5],"zoom":10.836604957938519,"timepoint":0}`
+- 5a / merged veins: `{"view":"2d","plane":"xy","focus":[163.70306592057864,955.7915533818045,174.5],"zoom":2.8775212078201187,"timepoint":0}`

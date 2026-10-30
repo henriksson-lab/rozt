@@ -11,6 +11,7 @@ pub enum RibbonTab {
     View,
     Annotate,
     Landmarks,
+    VesselTrace,
     Sam,
     Tracking,
     Proofread,
@@ -22,6 +23,7 @@ impl RibbonTab {
             Self::View => "View",
             Self::Annotate => "Annotate",
             Self::Landmarks => "Landmarks",
+            Self::VesselTrace => "Vessel tracing",
             Self::Sam => "SAM",
             Self::Tracking => "Tracking",
             Self::Proofread => "Labels",
@@ -31,7 +33,7 @@ impl RibbonTab {
 
 /// One labelled group of a ribbon tab, label underneath as in Office.
 #[component]
-fn RibbonGroup(label: &'static str, children: Children) -> impl IntoView {
+pub(super) fn RibbonGroup(label: &'static str, children: Children) -> impl IntoView {
     view! {
         <div class="ribbon-group">
             <div class="ribbon-group-body">{children()}</div>
@@ -64,6 +66,7 @@ pub fn Ribbon() -> impl IntoView {
                 on:click=move |_| {
                     tab.set(which);
                     collapsed.set(false);
+                    if which==RibbonTab::Landmarks {session.activate_annotation_editor(true);} else if which==RibbonTab::Annotate || which==RibbonTab::VesselTrace {session.activate_annotation_editor(false);}
                     if which == RibbonTab::Proofread {
                         session.set_proof_tool(Some(super::proofread::ProofTool::Select));
                         if let Some(layer) = session.proof_layer() {
@@ -98,6 +101,7 @@ pub fn Ribbon() -> impl IntoView {
                 {tab_button(RibbonTab::View)}
                 {tab_button(RibbonTab::Annotate)}
                 {tab_button(RibbonTab::Landmarks)}
+                {tab_button(RibbonTab::VesselTrace)}
                 {tab_button(RibbonTab::Sam)}
                 <Show when=has_tracking>{tab_button(RibbonTab::Tracking)}</Show>
                 <Show when=has_labels>{tab_button(RibbonTab::Proofread)}</Show>
@@ -111,6 +115,7 @@ pub fn Ribbon() -> impl IntoView {
                         RibbonTab::View => view! { <ViewTab is_2d=Signal::derive(is_2d)/> }.into_any(),
                         RibbonTab::Annotate => view! { <AnnotateTab/> }.into_any(),
                         RibbonTab::Landmarks => view! { <LandmarksTab/> }.into_any(),
+                        RibbonTab::VesselTrace => view! { <super::vessel_tracing::VesselTraceTab/> }.into_any(),
                         RibbonTab::Sam => view! { <SamTab/> }.into_any(),
                         RibbonTab::Tracking => view! { <TrackingTab/> }.into_any(),
                         RibbonTab::Proofread => view! { <super::proofread::ProofreadTab/> }.into_any(),
@@ -125,23 +130,24 @@ pub fn Ribbon() -> impl IntoView {
 fn LandmarksTab() -> impl IntoView {
     let session = expect_context::<Session>();
     let has_layer = move || {
-        session.annotation_layers.get().into_iter().any(|layer| {
-            Some(layer.id) == session.annotation_layer.get()
+        session.editor_layers(true).into_iter().any(|layer| {
+            Some(layer.id) == session.editor_target(true).layer
                 && layer.kind == AnnotationLayerKind::Landmark
         })
     };
     view! {
         <RibbonGroup label="Layer">
             <select aria-label="Active landmark layer" on:change=move |ev| {
+                session.activate_annotation_editor(true);
                 session.select_annotation_layer(event_target_value(&ev).parse().ok());
                 session.annotation_tool.set(AnnotationTool::LandmarkSelect);
             }>
                 <option value="" prop:selected=move || !has_layer()>"Select layer…"</option>
-                {move || session.annotation_layers.get().into_iter()
+                {move || session.editor_layers(true).into_iter()
                     .filter(|layer| layer.kind == AnnotationLayerKind::Landmark)
                     .map(|layer| view! {
                         <option value=layer.id.to_string()
-                            prop:selected=move || session.annotation_layer.get() == Some(layer.id)>{layer.name}</option>
+                            prop:selected=move || session.editor_target(true).layer == Some(layer.id)>{layer.name}</option>
                     }).collect_view()}
             </select>
             <button class="tool-button" disabled=move || session.readonly()
@@ -160,15 +166,16 @@ fn LandmarksTab() -> impl IntoView {
                     <button class="tool-button" title=tool.label() aria-label=tool.label()
                         disabled=move || !has_layer()
                             || (tool != AnnotationTool::LandmarkSelect && session.readonly())
-                            || (tool == AnnotationTool::LandmarkRelocate && session.selected_annotation.get().is_none())
+                            || (tool == AnnotationTool::LandmarkRelocate && session.editor_target(true).selected.is_none())
                         class:active=move || session.annotation_tool.get() == tool
                         on:click=move |_| {
+                            if matches!(tool,AnnotationTool::LandmarkPlace|AnnotationTool::LandmarkSelect|AnnotationTool::LandmarkRelocate) {session.activate_annotation_editor(true);} else if matches!(tool,AnnotationTool::Select|AnnotationTool::Point|AnnotationTool::Rectangle|AnnotationTool::Ellipse|AnnotationTool::Polygon|AnnotationTool::Polyline) {session.activate_annotation_editor(false);}
                             session.annotation_tool.set(tool);
                             session.annotation_draft.set(Vec::new());
                         }>{annotation_tool_icon(tool)}</button>
                 }).collect_view()}
             <button class="tool-button" title="Delete selected landmark"
-                disabled=move || session.readonly() || session.selected_annotation.get().is_none()
+                disabled=move || session.readonly() || session.editor_target(true).selected.is_none()
                 on:click=move |_| if let Some(id) = session.selected_annotation.get_untracked() {
                     session.delete_annotation(id);
                 }>"⌫"</button>
@@ -192,7 +199,7 @@ fn LandmarksTab() -> impl IntoView {
             </Show>
         </RibbonGroup>
         <RibbonGroup label="Selection">
-            <span class="ribbon-note">{move || session.selected_annotation.get()
+            <span class="ribbon-note">{move || session.editor_target(true).selected
                 .map(|id| format!("Landmark {id}"))
                 .unwrap_or_else(|| "No landmark selected".into())}</span>
         </RibbonGroup>
@@ -279,7 +286,8 @@ fn AnnotateTab() -> impl IntoView {
                 disabled=move || writes && session.readonly()
                 class:active=move || session.annotation_tool.get() == tool
                 on:click=move |_| {
-                    session.annotation_tool.set(tool);
+                    if matches!(tool,AnnotationTool::LandmarkPlace|AnnotationTool::LandmarkSelect|AnnotationTool::LandmarkRelocate) {session.activate_annotation_editor(true);} else if matches!(tool,AnnotationTool::Select|AnnotationTool::Point|AnnotationTool::Rectangle|AnnotationTool::Ellipse|AnnotationTool::Polygon|AnnotationTool::Polyline) {session.activate_annotation_editor(false);}
+                            session.annotation_tool.set(tool);
                     session.annotation_draft.set(Vec::new());
                 }>{annotation_tool_icon(tool)}</button>
         }
@@ -343,7 +351,8 @@ fn SamTab() -> impl IntoView {
                         <button class="tool-button" title=tool.label() aria-label=tool.label()
                             disabled=move || session.sam_work_area.get().is_none() || !session.sam_tool_supported(tool)
                             class:active=move || session.annotation_tool.get() == tool
-                            on:click=move |_| { session.annotation_tool.set(tool); session.annotation_draft.set(Vec::new()); }>{annotation_tool_icon(tool)}</button>
+                            on:click=move |_| { if matches!(tool,AnnotationTool::LandmarkPlace|AnnotationTool::LandmarkSelect|AnnotationTool::LandmarkRelocate) {session.activate_annotation_editor(true);} else if matches!(tool,AnnotationTool::Select|AnnotationTool::Point|AnnotationTool::Rectangle|AnnotationTool::Ellipse|AnnotationTool::Polygon|AnnotationTool::Polyline) {session.activate_annotation_editor(false);}
+                            session.annotation_tool.set(tool); session.annotation_draft.set(Vec::new()); }>{annotation_tool_icon(tool)}</button>
                     }).collect_view()}
                 <label class="sam-brush-size" title="Brush diameter in screen pixels; [ and ] or Shift+wheel resize it">"Size"
                     <input type="range" min="2" max="256" step="1" aria-label="SAM brush diameter"
@@ -366,7 +375,8 @@ fn SamTab() -> impl IntoView {
                         <button class="tool-button" title=tool.label() aria-label=tool.label()
                             disabled=move || session.sam_preview.get().is_none()
                             class:active=move || session.annotation_tool.get() == tool
-                            on:click=move |_| { session.annotation_tool.set(tool); session.annotation_draft.set(Vec::new()); }>{annotation_tool_icon(tool)}</button>
+                            on:click=move |_| { if matches!(tool,AnnotationTool::LandmarkPlace|AnnotationTool::LandmarkSelect|AnnotationTool::LandmarkRelocate) {session.activate_annotation_editor(true);} else if matches!(tool,AnnotationTool::Select|AnnotationTool::Point|AnnotationTool::Rectangle|AnnotationTool::Ellipse|AnnotationTool::Polygon|AnnotationTool::Polyline) {session.activate_annotation_editor(false);}
+                            session.annotation_tool.set(tool); session.annotation_draft.set(Vec::new()); }>{annotation_tool_icon(tool)}</button>
                     }).collect_view()}
                 <button class="tool-button" disabled=move || session.sam_corrections.get().is_empty()
                     title="Undo the last direct label correction"
@@ -515,58 +525,33 @@ fn SamTab() -> impl IntoView {
 #[component]
 fn TrackingTab() -> impl IntoView {
     let session = expect_context::<Session>();
-    let is_2d = move || session.voxel_shape.get().is_some_and(|shape| shape[2] == 1);
     let has_drift = move || session.tracking.get().iter().any(|s| s.has_drift);
     let has_track = move || session.selected_track.get().is_some();
-    // The span only applies when trails are not limited to the selected track, and back/ahead
-    // only to recent trails.
-    let shows_span = move || !session.trail_settings.get().selected_only;
-    let shows_window = move || {
-        let settings = session.trail_settings.get();
-        !settings.selected_only && settings.span == TrailSpan::Recent
-    };
     view! {
-        <RibbonGroup label="Trails">
-            <label class="ribbon-check" title="Trails over the XY slice">
+        <RibbonGroup label="Display">
+            <label class="ribbon-check" title="Show trajectory paths in XY and 3D">
                 <input type="checkbox" prop:checked=move || session.trail_settings.get().enabled
-                    on:change=move |ev| { let v = event_target_checked(&ev); session.trail_settings.update(|s| s.enabled = v); session.reload_trails(); }/>"2D"</label>
-            <Show when=move || !is_2d()>
-                <label class="ribbon-check" title="Trails in the 3D view, with the detection markers (the detections layer must be visible)">
-                    <input type="checkbox" prop:checked=move || session.trail_settings.get().in_3d
-                        on:change=move |ev| { let v = event_target_checked(&ev); session.trail_settings.update(|s| s.in_3d = v); session.reload_trails(); session.request_volume(); }/>"3D"</label>
-            </Show>
-            <Show when=shows_span>
-                <label class="ribbon-number" title="How much of each track to draw: a window around the current timepoint (back/ahead), the whole track of every cell in view now, or every track that passes through the view at any time, in full">"span"
-                    <select on:change=move |ev| {
-                        let key = event_target_value(&ev);
-                        if let Some(span) = TrailSpan::ALL.into_iter().find(|span| span.key() == key) {
-                            session.trail_settings.update(|s| s.span = span);
-                            session.reload_trails();
-                        }
-                    }>
-                        {TrailSpan::ALL.into_iter().map(|span| view! {
-                            <option value=span.key() prop:selected=move || session.trail_settings.get().span == span>{span.label()}</option>
-                        }).collect_view()}
-                    </select></label>
-            </Show>
-            <Show when=shows_window>
-                <label class="ribbon-number" title="Timepoints of trail behind the current one">"back"
-                    <input type="number" min="0" max="500" prop:value=move || session.trail_settings.get().back.to_string()
-                        on:change=move |ev| if let Ok(v) = event_target_value(&ev).parse() { session.trail_settings.update(|s| s.back = v); session.reload_trails(); }/></label>
-                <label class="ribbon-number" title="Timepoints of trail ahead of the current one">"ahead"
-                    <input type="number" min="0" max="500" prop:value=move || session.trail_settings.get().forward.to_string()
-                        on:change=move |ev| if let Ok(v) = event_target_value(&ev).parse() { session.trail_settings.update(|s| s.forward = v); session.reload_trails(); }/></label>
-            </Show>
-            <label class="ribbon-check" title=move || if has_drift() { "Move every trail point into the current frame's stage position using the tracker's drift estimate" } else { "No drift estimate in this result" }>
+                    on:change=move |ev| session.set_tracking_paths(event_target_checked(&ev))/>
+                "Paths"
+            </label>
+            <label class="ribbon-check" title="Show only cells and paths in the selected track or lineage, in XY and 3D">
+                <input type="checkbox" disabled=move || !has_track() prop:checked=move || session.trail_settings.get().selected_only
+                    on:change=move |ev| session.set_tracking_isolation(event_target_checked(&ev))/>
+                "Show selected only"
+            </label>
+            <label class="ribbon-check" title="Align paths with the current frame using the estimated image drift">
                 <input type="checkbox" disabled=move || !has_drift() prop:checked=move || session.trail_settings.get().drift
-                    on:change=move |ev| { let v = event_target_checked(&ev); session.trail_settings.update(|s| s.drift = v); session.reload_trails(); }/>"no drift"</label>
-            <label class="ribbon-check" title="Draw only the selected track (and its scope) over the whole movie">
-                <input type="checkbox" prop:checked=move || session.trail_settings.get().selected_only
-                    on:change=move |ev| { let v = event_target_checked(&ev); session.trail_settings.update(|s| s.selected_only = v); session.reload_trails(); }/>"selected only"</label>
-            <span class="ribbon-note">{move || {
-                let n = session.trails.with(|trails| trails.get(OrthogonalPlane::Xy).segments.iter().map(|s| s.track).collect::<HashSet<_>>().len());
-                if session.trail_settings.get().enabled { format!("{n} tracks") } else { String::new() }
-            }}</span>
+                    on:change=move |ev| {let v=event_target_checked(&ev);session.trail_settings.update(|s|s.drift=v);session.reload_trails();session.request_volume();}/>
+                "Correct drift"
+            </label>
+            <label class="ribbon-number">"Selection"
+                <select disabled=move || !has_track() on:change=move |ev|session.set_tracking_scope(match event_target_value(&ev).as_str(){"lineage"=>TrackScope::Lineage,"ancestors"=>TrackScope::Ancestors,"descendants"=>TrackScope::Descendants,_=>TrackScope::Track})>
+                    {[(TrackScope::Track,"track","Track"),(TrackScope::Lineage,"lineage","Whole lineage"),(TrackScope::Ancestors,"ancestors","Ancestors"),(TrackScope::Descendants,"descendants","Descendants")].into_iter().map(|(scope,value,name)|view!{
+                        <option value=value prop:selected=move ||session.selected_track.get().is_some_and(|s|s.scope==scope)>{name}</option>
+                    }).collect_view()}
+                </select>
+            </label>
+            <span class="ribbon-note">{move || {let n=session.trails.with(|trails|trails.get(OrthogonalPlane::Xy).segments.iter().map(|s|s.track).collect::<HashSet<_>>().len());if session.trail_settings.get().enabled{format!("{n} paths")}else{String::new()}}}</span>
         </RibbonGroup>
         <RibbonGroup label="Track">
             <span class="ribbon-note">{move || session.selected_track.get().map(|s| format!("track {}", s.track_id)).unwrap_or_else(|| "click a cell".into())}</span>

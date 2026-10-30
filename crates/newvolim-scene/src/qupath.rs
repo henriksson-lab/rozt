@@ -645,6 +645,12 @@ impl Annotation {
         t: i32,
         slab: f64,
     ) -> Option<Geometry> {
+        if let Some(AnnotationSemantic::Graph(graph)) = &self.semantic {
+            if t != self.plane.t {
+                return None;
+            }
+            return crate::trace_graph::slice_geometry(graph, target, cut, slab);
+        }
         if let Some(AnnotationSemantic::Landmark(landmark)) = &self.semantic {
             if !landmark.enabled || t != self.plane.t {
                 return None;

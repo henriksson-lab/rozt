@@ -196,6 +196,44 @@ fn run() -> Result<(), String> {
                 ModelInvocation::Stardist(payload),
             )
         }
+        rozt_bead_job::DEFINITION_ID => {
+            let bead_manifest: rozt_bead_job::Manifest =
+                serde_json::from_value(serde_json::to_value(&manifest).map_err(|e| e.to_string())?)
+                    .map_err(|e| format!("stored bead job manifest is invalid: {e}"))?;
+            let executable = env::var_os("ROZT_BEAD_EXECUTABLE")
+                .map(PathBuf::from)
+                .ok_or("ROZT_BEAD_EXECUTABLE is not set")?;
+            let source_root = env::var_os("ROZT_SOURCE_DATASET_ROOT")
+                .map(PathBuf::from)
+                .ok_or("ROZT_SOURCE_DATASET_ROOT is not set")?;
+            rozt_bead_job::run(
+                &bead_manifest,
+                &rozt_bead_job::Context {
+                    job_directory: job_dir,
+                    source_dataset: &source_root,
+                    staging_overlay: &input_root,
+                    progress_file: &progress_path,
+                    executable: &executable,
+                },
+            )?;
+            let artifacts = job_dir.join("artifacts");
+            fs::create_dir_all(&artifacts).map_err(|e| e.to_string())?;
+            for name in [
+                "beads.csv",
+                "distance_summary.csv",
+                "large_af488_objects.csv",
+                "qc_xz.png",
+                "qc_xz_objects.png",
+                "job-provenance.json",
+            ] {
+                fs::copy(
+                    input_root.join(rozt_bead_job::REPORT_DIRECTORY).join(name),
+                    artifacts.join(name),
+                )
+                .map_err(|e| format!("retain bead report {name}: {e}"))?;
+            }
+            Ok(())
+        }
         "dataset.register-merge" => {
             let payload: RegisterMergeJobPayload = serde_json::from_value(manifest.payload.clone())
                 .map_err(|error| format!("stored registration payload is invalid: {error}"))?;

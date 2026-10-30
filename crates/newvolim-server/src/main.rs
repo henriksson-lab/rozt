@@ -6,7 +6,8 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    io::{BufReader, Read},
+    fs::File,
+    io::{BufReader, BufWriter, Read, Write},
     net::SocketAddr,
     path::{Component, Path, PathBuf},
     sync::{
@@ -21,8 +22,10 @@ mod annotation_snapshot_store;
 mod annotation_store;
 mod auth_store;
 mod batch_backend;
+mod catalog_index;
 mod collection_store;
 mod feature_store;
+mod image_group;
 mod inspect_job;
 mod job_review;
 mod job_store;
@@ -35,6 +38,7 @@ mod sam_mask_store;
 mod sam_worker;
 mod tracking;
 mod upload_store;
+mod vessel_tracing;
 mod view_store;
 use annotation_snapshot_store::AnnotationSnapshotStore;
 use annotation_store::{
@@ -42,9 +46,10 @@ use annotation_store::{
 };
 use auth_store::{AuthStore, Identity};
 use batch_backend::SlurmBackendConfig;
+use catalog_index::CatalogIndex;
 use collection_store::{CollectionCatalog, CollectionQueryEngine};
 use feature_store::FeatureStore;
-use job_store::{JobOutputRoot, JobStore, ModelJobConfig};
+use job_store::{DatasetPublication, JobOutputRoot, JobStore, ModelJobConfig};
 use model_catalog::{BaseModelRuntime, ModelCatalog};
 use movie_store::MovieStore;
 use sam_mask_store::SamMaskStore;
@@ -74,49 +79,67 @@ use newvolim_portable::{
     render_budget::is_unrenderable,
     routes::{
         composite_scene_overlays, demand_scene_plan, demand_scene_plan_only, empty_scene_frame,
-        full_level_scene_inputs_fitting, layer_chunk_words, palace_annotation_primitives,
-        portable_orthogonal_slice_pngs_for_view, portable_plane_crop_rgba,
-        portable_plane_line_profile, portable_plane_tile_png, portable_pyramid_shapes_xyz,
-        portable_xy_crop_rgba, portable_xy_tile_png, rgba_over_black_rgb,
-        scene_route_frame_for_display, ChannelStateInput, NativePortableDrawRequest, RouteRenderer,
+        full_level_scene_inputs_fitting, layer_chunk_native_plane, layer_chunk_words,
+        palace_annotation_primitives, portable_orthogonal_slice_pngs_for_view,
+        portable_plane_crop_rgba, portable_plane_line_profile, portable_plane_tile_png,
+        portable_pyramid_shapes_xyz, portable_xy_crop_rgba, portable_xy_tile_png,
+        rgba_over_black_rgb, scene_route_frame_for_display_with_markers, source_chunk_plan_only,
+        ChannelStateInput, NativePortableDrawRequest, RouteRenderer,
     },
     session::{DatasetPixels, LayerChannelSummary, LocalSession, PortableRendererContext},
 };
 use newvolim_protocol::{
-    decode_sam_mask_patch, encode_sam_preview_binary, AccessClass, AnnotationLayerCreateRequest,
-    AnnotationSnapshot, AnnotationSnapshotCreate, AnnotationSnapshotSummary, AuthSession,
-    BulkImageMetadataPatchRequest, BulkImageMetadataPatchResponse, DatasetCatalogMetadata,
+    decode_sam_mask_patch, encode_sam_preview_binary, encode_source_chunks_binary, AccessClass,
+    AnnotationLayerCreateRequest, AnnotationSnapshot, AnnotationSnapshotCreate,
+    AnnotationSnapshotSummary, AuthSession, BinaryVolumeFrame, BulkImageMetadataPatchRequest,
+    BulkImageMetadataPatchResponse, CatalogCreateDirectoryRequest, CatalogDirectoryList,
+    CatalogMoveDatasetsRequest, ChannelRequirement, CleanupContract, CompatibilityIssue,
+    CompatibleJobDefinition, CompatibleJobDefinitions, CompatibleJobDefinitionsRequest, CountRange,
+    CreateJobLaunchDraftRequest, DatasetCardinality, DatasetCatalogMetadata, DatasetCompatibility,
+    DatasetInputRef, DatasetKind, DatasetRequirements, DatasetRoleContract, DatasetVersion,
+    FrameCacheTelemetry, FrameCodec, FrameProgress, FrameRenderer, FrameTimings,
     ImageInstanceAddRequest, ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit,
     ImageInstanceTransformEdit, ImageMetadataKeySummary, ImageMetadataPatchOperation,
-    ImageMetadataPatchResult, ImageMetadataPatchStatus, JobDetail, JobEventPage,
-    JobLabelPreviewSummary, JobLogSlice, JobNotification, JobNotificationReason,
+    ImageMetadataPatchResult, ImageMetadataPatchStatus, InputRole, JobBatchMode, JobBatchState,
+    JobBatchSubmission, JobBatchSubmissionResult, JobBatchSummary, JobCompatibilityRequest,
+    JobCompatibilityResult, JobDefinitionContractSummary, JobDefinitionId, JobDefinitionVersion,
+    JobDetail, JobEventPage, JobInputContract, JobInputSelection, JobLabelPreviewSummary,
+    JobLaunchDraft, JobLogSlice, JobNotification, JobNotificationReason, JobOutputContract,
     JobOutputRootSummary, JobOutputTarget, JobRunProgress, JobSubmission, JobSummary,
     LabelTileQuery, LoginRequest, ModelAliasRequest, ModelArchiveRequest, ModelTrainingScope,
     MovieProject, MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate,
     MovieRenderJobPayload, ObjectOverlayRequest, ObjectsQuery, OperationPolicy, OrthogonalPlane,
-    SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamMaskCandidate, SamMaskMode,
-    SamMaskSessionCreate, SamMaskSessionState, SamMaskShape, SamMaskStroke, SamPreviewRequest,
-    SamPreviewResponse, SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection,
-    SamPropagationRequest, SamPropagationStatus, SamRleMask, SamWorkArea, SamWorkAreaCreate,
-    SamWorkAreaImageRecipe, SamWorkAreaPublishedResult, SamWorkAreaUpdate,
+    OutputTopology, PatchJobLaunchDraftRequest, PublicationMode, RequestedOutputPlacement,
+    ResolvedDatasetBindings, SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamMaskCandidate,
+    SamMaskMode, SamMaskSessionCreate, SamMaskSessionState, SamMaskShape, SamMaskStroke,
+    SamPreviewRequest, SamPreviewResponse, SamPromptSet, SamPropagationCommitRequest,
+    SamPropagationCorrection, SamPropagationRequest, SamPropagationStatus, SamRleMask, SamWorkArea,
+    SamWorkAreaCreate, SamWorkAreaImageRecipe, SamWorkAreaPublishedResult, SamWorkAreaUpdate,
     SegmentationDimensionality, SegmentationModelRevision, SegmentationPromptCapability,
-    SegmentationTaskKind, SelectedLabel3dRequest, TrainSamDecoderJobPayload, UploadCreateRequest,
-    UploadSessionSummary, VolumeRenderIntent, MAX_SAM_MASK_PATCH_BYTES,
-    SAM_MASK_PATCH_CONTENT_TYPE, SAM_PREVIEW_BINARY_CONTENT_TYPE,
+    SegmentationTaskKind, SelectedLabel3dRequest, SourceChunkScalar, SourcePlaneChunksRequest,
+    TrainSamDecoderJobPayload, UploadCreateRequest, UploadSessionSummary, VolumeRenderIntent,
+    MAX_SAM_MASK_PATCH_BYTES, SAM_MASK_PATCH_CONTENT_TYPE, SAM_PREVIEW_BINARY_CONTENT_TYPE,
 };
 use newvolim_render::{ColorEncoding, ColorFormat, DepthAttachment, PhysicalExtent, RenderTarget};
 use newvolim_residency::points::MarkerSet;
 use newvolim_scene::{qupath::Annotation as QuPathAnnotation, qupath_geojson, LayerId};
 use palace_frame::{
     render_local_zarr_orthogonal_at_png, render_local_zarr_with_camera_attachments, CameraControls,
-    FrameSize, PersistentFrameRenderer, PersistentRefineResult, PersistentRenderResult,
-    ProgressiveFramePolicy, ScalarTransfer, ScalarVolumeSelection,
+    FrameSize, NativeMaskVolume, NativeProjectedMarker, PersistentFrameRenderer,
+    PersistentRefineResult, PersistentRenderResult, ProgressiveFramePolicy, ScalarPlacement,
+    ScalarRenderMode, ScalarTransfer, ScalarVolumeSelection, ScalarVolumeSource,
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::io::ReaderStream;
-use tower_http::{cors::CorsLayer, services::ServeDir, set_header::SetResponseHeaderLayer};
+use tower_http::{
+    compression::{CompressionLayer, CompressionLevel},
+    cors::CorsLayer,
+    services::ServeDir,
+    set_header::SetResponseHeaderLayer,
+};
 
 /// Bounds a single unauthenticated loopback frame request before it reaches the renderer.
 const MAX_FRAME_PIXELS: u64 = 16 * 1024 * 1024;
@@ -329,6 +352,10 @@ struct Args {
     /// Teresa registration executable used by the register-and-merge batch job.
     #[arg(long, value_name = "FILE")]
     registration_job_executable: Option<PathBuf>,
+
+    /// Fixed release executable for bead-to-epithelium analysis jobs.
+    #[arg(long, value_name = "FILE")]
+    bead_job_executable: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -591,6 +618,7 @@ struct AppState {
     overlays: Arc<RwLock<HashMap<String, PathBuf>>>,
     /// Browser-safe relative disk paths for the dataset picker.
     dataset_entries: Arc<RwLock<Vec<DatasetListEntry>>>,
+    catalog_scan: CatalogScanCoordinator,
     registry_config: RegistryConfig,
     /// One portable-renderer session per configured dataset, opened on first use. It is the
     /// same `LocalSession` the desktop runs, so a frame served here is the frame the desktop
@@ -620,14 +648,17 @@ struct RegistryConfig {
     explicit: Vec<String>,
     directories: Vec<PathBuf>,
     output_roots: Vec<JobOutputRoot>,
-    listing_roots: Vec<PathBuf>,
     sources: Vec<CatalogSourceConfig>,
     analysis_roots: Vec<PathBuf>,
     collections: CollectionCatalog,
+    catalog_index: CatalogIndex,
     policy: LocalSourcePolicy,
     /// Plate roots are indexed by the explicit dataset rescan. Listing plates is then a
     /// metadata-only operation; individual wells are expanded only when a plate is opened.
     plates: Arc<RwLock<PlateCatalog>>,
+    /// Last successful path registry. It makes hundreds of known images available immediately;
+    /// the background walk remains authoritative and atomically replaces it.
+    snapshot_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -636,6 +667,96 @@ struct CatalogSourceConfig {
     display_name: String,
     root: Option<PathBuf>,
     writable: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum CatalogScanMode {
+    Incremental,
+    FullAudit,
+    Publication,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogScanStatus {
+    catalog_revision: u64,
+    running: bool,
+    mode: CatalogScanMode,
+    phase: String,
+    started_at_ms: Option<u64>,
+    completed_at_ms: Option<u64>,
+    elapsed_ms: Option<u64>,
+    datasets: usize,
+    metadata_reused: usize,
+    metadata_loaded: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+impl Default for CatalogScanStatus {
+    fn default() -> Self {
+        Self {
+            catalog_revision: 0,
+            running: false,
+            mode: CatalogScanMode::Incremental,
+            phase: "idle".into(),
+            started_at_ms: None,
+            completed_at_ms: None,
+            elapsed_ms: None,
+            datasets: 0,
+            metadata_reused: 0,
+            metadata_loaded: 0,
+            error: None,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct CatalogScanCoordinator {
+    status: Arc<RwLock<CatalogScanStatus>>,
+    /// Serializes filesystem publication. Readers keep using the preceding immutable maps while
+    /// a worker holds this gate.
+    gate: Arc<Mutex<()>>,
+}
+
+impl CatalogScanCoordinator {
+    fn status(&self) -> CatalogScanStatus {
+        self.status
+            .read()
+            .map(|status| status.clone())
+            .unwrap_or_default()
+    }
+
+    fn initialize(&self, revision: u64, datasets: usize) {
+        if let Ok(mut status) = self.status.write() {
+            status.catalog_revision = revision;
+            status.datasets = datasets;
+            status.phase = "idle".into();
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedCatalogSnapshot {
+    datasets: BTreeMap<String, String>,
+    #[serde(default)]
+    overlays: BTreeMap<String, String>,
+    #[serde(default)]
+    entries: Vec<DatasetListEntry>,
+    #[serde(default)]
+    plates: PlateCatalog,
+    #[serde(default)]
+    collection_manifests: Vec<PathBuf>,
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 impl AppState {
@@ -708,6 +829,7 @@ impl AppState {
                     capabilities: CatalogSourceCapabilities {
                         refresh: true,
                         write_metadata: source.writable,
+                        organize: source.writable && source.root.is_some(),
                     },
                     error: None,
                 })
@@ -715,6 +837,8 @@ impl AppState {
             metadata_keys: metadata_key_summaries(&entries),
             entries,
             plates,
+            catalog_revision: self.catalog_scan.status().catalog_revision,
+            scan: self.catalog_scan.status(),
         })
     }
 }
@@ -726,6 +850,7 @@ struct SessionId(u64);
 struct SessionStore {
     view_scope: Option<String>,
     sessions: Arc<Mutex<HashMap<String, LocalSession>>>,
+    session_lru: Arc<Mutex<VecDeque<String>>>,
     revisions: Arc<Mutex<HashMap<String, String>>>,
     pixels: DatasetPixels,
     portable_renderer: PortableRendererContext,
@@ -742,6 +867,7 @@ impl Clone for SessionStore {
         Self {
             view_scope: self.view_scope.clone().or_else(current_view_scope),
             sessions: self.sessions.clone(),
+            session_lru: self.session_lru.clone(),
             revisions: self.revisions.clone(),
             pixels: self.pixels.clone(),
             portable_renderer: self.portable_renderer.clone(),
@@ -750,11 +876,43 @@ impl Clone for SessionStore {
     }
 }
 impl SessionStore {
+    const MAX_RECIPES: usize = 256;
+
     fn session_key(&self, dataset: &str) -> String {
         match self.view_scope.clone().or_else(current_view_scope) {
             Some(scope) => format!("{scope}\0{dataset}"),
             None => dataset.to_owned(),
         }
+    }
+
+    fn touch_session(&self, key: &str) {
+        if let Ok(mut lru) = self.session_lru.lock() {
+            lru.retain(|candidate| candidate != key);
+            lru.push_back(key.to_owned());
+        }
+    }
+
+    fn admit_session(&self, sessions: &mut HashMap<String, LocalSession>, key: &str) {
+        while sessions.len() >= Self::MAX_RECIPES {
+            let oldest = self
+                .session_lru
+                .lock()
+                .ok()
+                .and_then(|mut lru| {
+                    while let Some(candidate) = lru.pop_front() {
+                        if sessions.contains_key(&candidate) {
+                            return Some(candidate);
+                        }
+                    }
+                    None
+                })
+                .or_else(|| sessions.keys().next().cloned());
+            let Some(oldest) = oldest else { break };
+            // The request keeps its cloned snapshot and decoded pixels live. Evicting here only
+            // discards mutable display recipe state for the least recently used inactive view.
+            sessions.remove(&oldest);
+        }
+        self.touch_session(key);
     }
 }
 fn scoped_blocking<F, R>(work: F) -> tokio::task::JoinHandle<R>
@@ -794,6 +952,7 @@ impl Default for SessionStore {
         Self {
             view_scope: None,
             sessions: Default::default(),
+            session_lru: Default::default(),
             revisions: Default::default(),
             pixels: Default::default(),
             portable_renderer: Default::default(),
@@ -807,6 +966,7 @@ impl SessionStore {
         Self {
             view_scope: None,
             sessions: Default::default(),
+            session_lru: Default::default(),
             revisions: Default::default(),
             pixels,
             portable_renderer: Default::default(),
@@ -845,19 +1005,16 @@ impl SessionStore {
     fn session_for(&self, dataset: &str, root: &Path) -> Result<LocalSession, String> {
         let source_revision = self.revision_for(dataset, root)?;
         let key = self.session_key(dataset);
-        {
+        let existing = {
             let sessions = self
                 .sessions
                 .lock()
                 .map_err(|_| "portable session store lock was poisoned".to_owned())?;
-            if let Some(session) = sessions.get(&key) {
-                return self.attach_physical_objects(root, session.clone());
-            }
-            if sessions.len() >= 256 {
-                return Err(
-                    "Too many open view recipes; restart the server or reuse a view".into(),
-                );
-            }
+            sessions.get(&key).cloned()
+        };
+        if let Some(session) = existing {
+            self.touch_session(&key);
+            return self.attach_physical_objects(root, session);
         }
         // Metadata opening, sampled default windows and source preparation can touch disk. Build
         // outside the registry lock so one user's new tab does not pause every established tab.
@@ -887,15 +1044,12 @@ impl SessionStore {
         let session = if let Some(existing) = sessions.get(&key) {
             existing.clone()
         } else {
-            if sessions.len() >= 256 {
-                return Err(
-                    "Too many open view recipes; restart the server or reuse a view".into(),
-                );
-            }
+            self.admit_session(&mut sessions, &key);
             sessions.insert(key, session.clone());
             session
         };
         drop(sessions);
+        self.touch_session(&self.session_key(dataset));
         self.attach_physical_objects(root, session)
     }
 
@@ -945,6 +1099,9 @@ impl SessionStore {
                     .any(|reads| reads.starts_with(&root) || root.starts_with(reads))
         });
         let removed = before - sessions.len();
+        if let Ok(mut lru) = self.session_lru.lock() {
+            lru.retain(|key| sessions.contains_key(key));
+        }
         drop(sessions);
         if let Ok(mut revisions) = self.revisions.lock() {
             revisions.remove(dataset);
@@ -1136,6 +1293,8 @@ impl SessionStore {
             .map_err(|error| error.to_string())?;
         next.set_timepoint(settings.timepoint)
             .map_err(|error| error.to_string())?;
+        next.set_time_selection_policy(settings.time_selection_policy)
+            .map_err(|error| error.to_string())?;
         *session = next;
         Ok(scene_settings(session))
     }
@@ -1169,8 +1328,15 @@ impl SessionStore {
 
 struct FrameJob {
     admitted_at: Instant,
+    /// Monotonic camera generation assigned by the client before concurrent scene preparation.
+    /// Dispatcher ordering must use this value, never task/channel arrival order.
+    request_generation: u64,
     session_prepare_ms: f64,
     captured_session: Option<LocalSession>,
+    /// Socket scene state is prepared once per immutable scene revision. Camera-only requests
+    /// share this cell, so annotation binding, marker extraction and instance placement never
+    /// run in the high-frequency camera path.
+    prepared_scene: Option<Arc<std::sync::OnceLock<Result<PreparedVolumeScene, String>>>>,
     session_id: SessionId,
     sessions: SessionStore,
     annotations: AnnotationStore,
@@ -1187,10 +1353,23 @@ struct FrameJob {
     controls: CameraControls,
     render_work: VolumeRenderWork,
     wants_depth: bool,
+    lossy_interactive: bool,
     view: RenderView,
     crosshair: Option<[u32; 3]>,
     slice_zooms: [f64; 3],
     response: oneshot::Sender<RenderResult>,
+}
+
+#[derive(Clone)]
+struct PreparedVolumeScene {
+    session: Option<LocalSession>,
+    markers: Arc<MarkerSet>,
+}
+
+#[derive(Clone)]
+struct InstalledVolumeScene {
+    scene: newvolim_protocol::VolumeScene,
+    prepared: Arc<std::sync::OnceLock<Result<PreparedVolumeScene, String>>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1199,8 +1378,34 @@ enum VolumeRenderWork {
     Refine,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VolumeImageCodec {
+    Png,
+    LosslessWebp,
+    LossyWebp,
+}
+
+impl VolumeImageCodec {
+    const fn mime_type(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::LosslessWebp | Self::LossyWebp => "image/webp",
+        }
+    }
+
+    const fn wire_codec(self) -> FrameCodec {
+        match self {
+            Self::Png => FrameCodec::Png,
+            Self::LosslessWebp => FrameCodec::LosslessWebp,
+            Self::LossyWebp => FrameCodec::LossyWebp,
+        }
+    }
+}
+
 struct RenderedFrame {
     png: Vec<u8>,
+    mime_type: &'static str,
+    codec: FrameCodec,
     ray_distance_pfm: Option<Vec<u8>>,
     render_ms: f64,
     /// Detection markers drawn and the objects their overlays matched (before decimation).
@@ -1211,13 +1416,16 @@ struct RenderedFrame {
     /// Palace may return a usable preview while its residency loop is still refining.
     progress: &'static str,
     prepare_ms: f64,
+    annotation_projection_ms: f64,
     native_timings: Option<palace_frame::PersistentRenderTimings>,
+    portable_gpu_ms: f64,
     attachment_ms: f64,
     overlay_ms: f64,
     encode_ms: f64,
     queue_ms: f64,
     session_prepare_ms: f64,
     cache: RenderCacheTelemetry,
+    portable_phases: PortablePhaseTelemetry,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1228,45 +1436,260 @@ struct RenderCacheTelemetry {
     page_misses: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct PortablePhaseTelemetry {
+    pack_ms: f64,
+    prepare_ms: f64,
+    submit_wait_ms: f64,
+    decode_ms: f64,
+    passes: u64,
+}
+
 struct VolumeRenderFrame {
     png: Vec<u8>,
+    mime_type: &'static str,
+    codec: VolumeImageCodec,
     ray_distance_pfm: Option<Vec<u8>>,
     renderer: &'static str,
     native_timings: Option<palace_frame::PersistentRenderTimings>,
+    portable_gpu_ms: f64,
     attachment_ms: f64,
     overlay_ms: f64,
     encode_ms: f64,
+    annotation_projection_ms: f64,
     cache: RenderCacheTelemetry,
+    portable_phases: PortablePhaseTelemetry,
 }
 
-const PALACE_INTERACTIVE_BUDGET: Duration = Duration::from_millis(10);
+// Keep moving-camera work below one 60 Hz browser interval. At 10 ms Palace's render/resolve,
+// scene preparation and WebP encoding together took about 19--23 ms: slow pointer movement was
+// smooth, but input arriving every animation frame crossed the service-rate boundary and made
+// the newest-only queue skip sharply. The settled request restores full convergence immediately
+// after input stops, so spending fewer samples on a transient frame is the correct trade-off.
+const PALACE_INTERACTIVE_BUDGET: Duration = Duration::from_millis(5);
+// Settled work begins only after the camera debounce. A full convergence-sized slice avoids
+// repeatedly rebuilding and submitting the same persistent Palace frame across refinements.
 const PALACE_SETTLED_BUDGET: Duration = Duration::from_millis(50);
+/// Palace's deadline bounds a convergence slice, not an individual Vulkan dispatch. Very short
+/// slices repeat setup and can turn a two-pass refinement into many long, non-preemptible passes.
+/// Responsiveness instead comes from the idle delay, low-priority admission, and latest-only
+/// pending camera state; once refinement is admitted, give it enough time to converge efficiently.
+const PALACE_REFINEMENT_BUDGET: Duration = Duration::from_millis(50);
+/// Do not start background convergence immediately after the useful settled preview. This timer
+/// is owned by the socket request and is aborted when a newer camera arrives.
+const PALACE_REFINEMENT_IDLE: Duration = Duration::from_millis(120);
+fn encode_portable_volume_transport(
+    attachments: &palace_core::gpu::PortableFrameAttachments,
+    wants_depth: bool,
+    codec: VolumeImageCodec,
+) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+    let image = match codec {
+        VolumeImageCodec::Png => {
+            palace_png::encode_portable_for_transport(attachments, false)
+                .into_parts()
+                .0
+        }
+        VolumeImageCodec::LosslessWebp => palace_png::encode_rgba_webp_parts(
+            attachments.width,
+            attachments.height,
+            &attachments.rgba,
+        )?,
+        VolumeImageCodec::LossyWebp => palace_png::encode_rgba_webp_lossy_parts(
+            attachments.width,
+            attachments.height,
+            &attachments.rgba,
+            78.0,
+        )?,
+    };
+    let depth = if wants_depth {
+        let depth = palace_png::RayDistanceFrame::new(
+            attachments.width,
+            attachments.height,
+            attachments.first_opacity_distance.clone(),
+        )
+        .map_err(|error| error.to_string())?;
+        Some(palace_png::encode_ray_distance_pfm(&depth))
+    } else {
+        None
+    };
+    Ok((image, depth))
+}
+
+fn encode_palace_volume_transport(
+    attachments: &palace_png::FrameAttachments,
+    wants_depth: bool,
+    codec: VolumeImageCodec,
+) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+    let image = match codec {
+        VolumeImageCodec::Png => palace_png::encode_rgba(attachments.color()),
+        VolumeImageCodec::LosslessWebp => palace_png::encode_rgba_webp(attachments.color())?,
+        VolumeImageCodec::LossyWebp => palace_png::encode_rgba_webp_lossy_parts(
+            attachments.color().width(),
+            attachments.color().height(),
+            attachments.color().pixels(),
+            78.0,
+        )?,
+    };
+    let depth = wants_depth
+        .then(|| {
+            attachments
+                .ray_distance()
+                .map(palace_png::encode_ray_distance_pfm)
+        })
+        .flatten();
+    Ok((image, depth))
+}
 
 fn palace_native_scalar_request(
     session: &LocalSession,
-    root: &Path,
-) -> Option<(ScalarVolumeSelection, ScalarTransfer)> {
-    let native = session.palace_native_scalar_channel(root)?;
-    Some((
-        ScalarVolumeSelection {
-            source_revision: native.source_revision,
-            source_index: native.source_index,
-            timepoint: native.timepoint,
-            channel_axis: native.channel_axis,
-            time_axis: native.time_axis,
-            spatial_axes_xyz: native.spatial_axes_xyz,
-        },
-        ScalarTransfer {
-            window: [
-                native.channel.window.start as f32,
-                native.channel.window.end as f32,
-            ],
-            color_srgb: native.channel.color_srgb,
-            opacity: native.channel.opacity,
-            inverted: native.channel.inverted,
-            opacity_reference_scale: native.opacity_reference_scale,
-        },
-    ))
+) -> Option<(PathBuf, Vec<(ScalarVolumeSource, ScalarTransfer)>)> {
+    let native = session.palace_native_scalar_channels()?;
+    let root = native.first()?.root.clone();
+    let channels = native
+        .into_iter()
+        .map(|native| {
+            let rotation = native.placement.rotation_matrix();
+            let placement = ScalarPlacement::new(std::array::from_fn(|palace_row| {
+                let xyz_row = 2 - palace_row;
+                std::array::from_fn(|column| {
+                    if column < 3 {
+                        rotation[xyz_row][2 - column] as f32
+                    } else {
+                        native.placement.translation_xyz[xyz_row] as f32
+                    }
+                })
+            }))
+            .ok()?;
+            Some((
+                ScalarVolumeSource {
+                    root: native.root,
+                    selection: ScalarVolumeSelection {
+                        source_revision: native.source_revision,
+                        source_index: native.source_index,
+                        timepoint: native.timepoint,
+                        channel_axis: native.channel_axis,
+                        time_axis: native.time_axis,
+                        spatial_axes_xyz: native.spatial_axes_xyz,
+                    },
+                },
+                ScalarTransfer {
+                    window: [
+                        native.channel.window.start as f32,
+                        native.channel.window.end as f32,
+                    ],
+                    color_srgb: native.channel.color_srgb,
+                    opacity: native.channel.opacity,
+                    inverted: native.channel.inverted,
+                    opacity_reference_scale: native.opacity_reference_scale,
+                    placement,
+                    render_mode: match native.channel.volume_mode {
+                        newvolim_scene::ChannelVolumeMode::Volume => ScalarRenderMode::Volume,
+                        newvolim_scene::ChannelVolumeMode::Isosurface => {
+                            ScalarRenderMode::Isosurface {
+                                value: native.channel.isosurface_value,
+                            }
+                        }
+                    },
+                },
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((root, channels))
+}
+
+fn palace_native_masks(markers: &MarkerSet) -> Option<Vec<NativeMaskVolume>> {
+    markers
+        .masks
+        .iter()
+        .map(|mask| {
+            if mask.cache_id == 0
+                || mask.palette_indices.is_empty()
+                || mask
+                    .voxel_size_xyz
+                    .iter()
+                    .any(|value| !value.is_finite() || *value <= 0.0)
+            {
+                return None;
+            }
+            let rotation = mask.placement.rotation_matrix();
+            // inverse rotation is the transpose. Input columns are scene Z,Y,X while output rows
+            // are native voxel X,Y,Z, hence the explicit axis reversal.
+            let scene_zyx_to_voxel_xyz = std::array::from_fn(|native_axis| {
+                let inverse_row = std::array::from_fn::<_, 3, _>(|scene_xyz_axis| {
+                    rotation[scene_xyz_axis][native_axis]
+                });
+                std::array::from_fn(|column| {
+                    if column < 3 {
+                        (inverse_row[2 - column] / f64::from(mask.voxel_size_xyz[native_axis]))
+                            as f32
+                    } else {
+                        (-inverse_row
+                            .iter()
+                            .zip(mask.placement.translation_xyz)
+                            .map(|(coefficient, translation)| coefficient * translation)
+                            .sum::<f64>()
+                            / f64::from(mask.voxel_size_xyz[native_axis]))
+                            as f32
+                    }
+                })
+            });
+            let pack = |rgba: [u8; 4]| u32::from_le_bytes(rgba);
+            Some(NativeMaskVolume {
+                cache_id: mask.cache_id,
+                dimensions_xyz: mask.dimensions_xyz,
+                occupied_min_xyz: mask.occupied_min_xyz,
+                occupied_max_xyz: mask.occupied_max_xyz,
+                scene_zyx_to_voxel_xyz,
+                palette_indices: mask.palette_indices.clone(),
+                palette_rgba: mask
+                    .palette
+                    .iter()
+                    .copied()
+                    .map(pack)
+                    .collect::<Vec<_>>()
+                    .into(),
+                default_rgba: pack(mask.rgba),
+                shaded: mask.shaded,
+                surface_only: mask.surface_only,
+                exclude_volume_boundary: mask.exclude_volume_boundary,
+            })
+        })
+        .collect()
+}
+
+fn palace_native_markers(
+    markers: &MarkerSet,
+    camera: &newvolim_residency::points::ProjectionCamera,
+    size: FrameSize,
+) -> Option<Vec<NativeProjectedMarker>> {
+    if !markers.segments.is_empty() || markers.points.len() > 1_000_000 {
+        return None;
+    }
+    Some(
+        markers
+            .points
+            .iter()
+            .filter_map(|point| {
+                let projection = camera.project(point.position_zyx, size.width, size.height)?;
+                let scale = camera.pixels_per_unit(projection.forward_distance, size.height);
+                let radius = (point.radius_world.max(0.0) * scale)
+                    .max(point.radius_pixels)
+                    .clamp(
+                        newvolim_residency::points::MIN_MARKER_RADIUS_PIXELS,
+                        newvolim_residency::points::MAX_MARKER_RADIUS_PIXELS,
+                    );
+                (radius.is_finite() && scale.is_finite() && scale > 0.0).then_some(
+                    NativeProjectedMarker {
+                        center_pixel: projection.pixel,
+                        center_distance: projection.ray_distance,
+                        depth_radius: radius / scale,
+                        radius_pixels: radius,
+                        rgba: point.rgba,
+                    },
+                )
+            })
+            .collect(),
+    )
 }
 
 /// The volume frame for one request. With the dataset's portable session available this is
@@ -1284,6 +1707,8 @@ fn render_volume_frame(
     palace_native: Option<&PalaceNativeService>,
     render_intent: VolumeRenderIntent,
     wants_depth: bool,
+    image_codec: VolumeImageCodec,
+    stage: &mut RenderStageRelease,
 ) -> Result<VolumeRenderFrame, String> {
     if let Some(session) = session {
         let request = NativePortableDrawRequest {
@@ -1307,45 +1732,105 @@ fn render_volume_frame(
                 true,
                 false,
             )?;
+            stage.release();
             let (png, pfm) =
-                palace_png::encode_portable_for_transport(&attachments, wants_depth).into_parts();
+                encode_portable_volume_transport(&attachments, wants_depth, image_codec)?;
             return Ok(VolumeRenderFrame {
                 png,
+                mime_type: image_codec.mime_type(),
+                codec: image_codec,
                 ray_distance_pfm: pfm,
                 renderer: "portable-empty",
                 native_timings: None,
+                portable_gpu_ms: 0.0,
                 attachment_ms: 0.0,
                 overlay_ms: 0.0,
                 encode_ms: 0.0,
+                annotation_projection_ms: 0.0,
                 cache: Default::default(),
+                portable_phases: Default::default(),
             });
         }
         // Prefer Palace's mature native Vulkan runtime when it can represent the scene exactly.
-        // The capability check is deliberately narrow; ordered multi-image/channel scenes,
-        // placed layers, label volumes and isosurfaces stay on the portable scene renderer.
-        let native_request = palace_native_scalar_request(session, root);
-        if let (Some(service), Some((selection, transfer))) = (palace_native, native_request) {
+        // The capability check is deliberately narrow. One to four scalar volumes with matched
+        // source pyramids may carry independent proper-rigid placements and are integrated in one
+        // Palace ray march; a lone scalar may instead be an isosurface. Unsupported geometry
+        // stays on the portable ordered-scene renderer rather than silently losing a layer.
+        // Keep embedded trace graphs on the native path. Palace composites their projected
+        // ribbon triangles against the volume's first-opacity depth attachment on the GPU.
+        // The portable renderer can integrate those triangles as ray events, but making that
+        // exact translucent ordering the default turned every graph-bearing dataset into a
+        // multi-second CPU preparation path even when the graph was modest.
+        let native_request = palace_native_scalar_request(session);
+        if let (Some(service), Some((native_root, transfers))) = (palace_native, native_request) {
+            let annotation_projection_started = Instant::now();
             let annotations = palace_annotation_primitives(session, root, size, controls)?;
-            let markers_need_depth = !(markers.points.is_empty()
-                && markers.segments.is_empty()
-                && markers.masks.is_empty());
+            let world_annotations = session.world_graph_annotations().cloned();
+            let annotation_projection_ms =
+                annotation_projection_started.elapsed().as_secs_f64() * 1_000.0;
+            let marker_camera =
+                newvolim_portable::routes::session_marker_camera(session, controls)?;
+            let mixed_depth_overlays = !markers.masks.is_empty()
+                && (!markers.points.is_empty() || !markers.segments.is_empty());
+            let native_masks = if mixed_depth_overlays {
+                Vec::new()
+            } else {
+                palace_native_masks(markers).unwrap_or_default()
+            };
+            let masks_on_gpu = native_masks.len() == markers.masks.len();
+            // Points and masks each stay on the GPU independently. Their mixed three-fragment
+            // path remains on the exact CPU compositor until Palace and the CPU ray caster share
+            // one deterministic depth-order key at near-coincident surfaces. Trails likewise
+            // retain the CPU fallback for translucent overlap ordering.
+            let native_markers = if markers.masks.is_empty() {
+                palace_native_markers(markers, &marker_camera, size)
+            } else {
+                None
+            };
+            let points_on_gpu = native_markers.is_some();
+            let native_markers = native_markers.unwrap_or_default();
+            let overlay_camera = if native_masks.is_empty() && world_annotations.is_none() {
+                None
+            } else {
+                Some(palace_frame::CameraRayBasis {
+                    origin: marker_camera.origin,
+                    forward: marker_camera.forward,
+                    right: marker_camera.right,
+                    up: marker_camera.up,
+                    focal_scale: marker_camera.focal_scale,
+                })
+            };
+            let markers_need_depth = !markers.segments.is_empty()
+                || (!points_on_gpu && !markers.points.is_empty())
+                || (!masks_on_gpu && !markers.masks.is_empty());
             let read_depth = markers_need_depth || wants_depth;
             let frame_duration = match render_intent {
                 VolumeRenderIntent::Interactive => PALACE_INTERACTIVE_BUDGET,
                 VolumeRenderIntent::Settled | VolumeRenderIntent::Final => PALACE_SETTLED_BUDGET,
             };
-            match service.render(
-                root,
+            let palace_worker_started = Instant::now();
+            let native_result = service.render(
+                &native_root,
                 size,
                 controls,
-                Some((selection, transfer)),
+                transfers,
                 annotations,
+                world_annotations,
+                native_masks,
+                native_markers,
+                overlay_camera,
                 ProgressiveFramePolicy {
                     frame_duration,
                     read_depth,
                 },
-            ) {
+            );
+            let palace_worker_ms = palace_worker_started.elapsed().as_secs_f64() * 1_000.0;
+            match native_result {
                 Ok(native) => {
+                    // Palace has returned CPU-resident attachments and its dedicated Vulkan
+                    // worker is free. Permit the next camera now; overlays and encoding below
+                    // run concurrently on this blocking worker.
+                    stage.release();
                     let native_timings = native.timings;
                     let renderer = if native.is_final() {
                         "palace-vulkan-final"
@@ -1356,41 +1841,68 @@ fn render_volume_frame(
                     if let Some(native) = native.attachments.portable_frame_attachments() {
                         let attachment_ms = attachment_started.elapsed().as_secs_f64() * 1_000.0;
                         let overlay_started = Instant::now();
+                        let mut cpu_markers = markers.clone();
+                        if masks_on_gpu {
+                            cpu_markers.masks.clear();
+                        }
+                        if points_on_gpu {
+                            cpu_markers.points.clear();
+                        }
                         let attachments = composite_scene_overlays(
-                            session, request, native, markers, false, false,
+                            session,
+                            request,
+                            native,
+                            &cpu_markers,
+                            false,
+                            false,
                         )?;
                         let overlay_ms = overlay_started.elapsed().as_secs_f64() * 1_000.0;
                         let encode_started = Instant::now();
-                        let (png, pfm) =
-                            palace_png::encode_portable_for_transport(&attachments, wants_depth)
-                                .into_parts();
+                        let (png, pfm) = encode_portable_volume_transport(
+                            &attachments,
+                            wants_depth,
+                            image_codec,
+                        )?;
                         let encode_ms = encode_started.elapsed().as_secs_f64() * 1_000.0;
                         return Ok(VolumeRenderFrame {
                             png,
+                            mime_type: image_codec.mime_type(),
+                            codec: image_codec,
                             ray_distance_pfm: pfm,
                             renderer,
                             native_timings: Some(native_timings),
+                            portable_gpu_ms: palace_worker_ms,
                             attachment_ms,
                             overlay_ms,
                             encode_ms,
+                            annotation_projection_ms,
                             cache: Default::default(),
+                            portable_phases: Default::default(),
                         });
                     }
                     if !read_depth {
                         let attachment_ms = attachment_started.elapsed().as_secs_f64() * 1_000.0;
                         let encode_started = Instant::now();
-                        let (png, pfm) =
-                            palace_png::encode_attachments(&native.attachments).into_parts();
+                        let (png, pfm) = encode_palace_volume_transport(
+                            &native.attachments,
+                            false,
+                            image_codec,
+                        )?;
                         let encode_ms = encode_started.elapsed().as_secs_f64() * 1_000.0;
                         return Ok(VolumeRenderFrame {
                             png,
+                            mime_type: image_codec.mime_type(),
+                            codec: image_codec,
                             ray_distance_pfm: pfm,
                             renderer,
                             native_timings: Some(native_timings),
+                            portable_gpu_ms: palace_worker_ms,
                             attachment_ms,
                             overlay_ms: 0.0,
                             encode_ms,
+                            annotation_projection_ms,
                             cache: Default::default(),
+                            portable_phases: Default::default(),
                         });
                     }
                     eprintln!(
@@ -1411,10 +1923,30 @@ fn render_volume_frame(
         }
         let chunks_before = session.chunk_cache_stats();
         let pages_before = session.page_cache_stats();
+        let portable_gpu_before = session.portable_gpu_total_ms();
+        let portable_phases_before = session.portable_host_phase_totals();
         let portable_started = Instant::now();
-        match scene_route_frame_for_display(session, request) {
+        match scene_route_frame_for_display_with_markers(session, request, markers) {
             Ok((attachments, route)) => {
                 let route_ms = portable_started.elapsed().as_secs_f64() * 1_000.0;
+                let portable_gpu_ms =
+                    (session.portable_gpu_total_ms() - portable_gpu_before).max(0.0);
+                let portable_phases_after = session.portable_host_phase_totals();
+                let portable_phases = PortablePhaseTelemetry {
+                    pack_ms: (portable_phases_after.pack_ms - portable_phases_before.pack_ms)
+                        .max(0.0),
+                    prepare_ms: (portable_phases_after.prepare_ms
+                        - portable_phases_before.prepare_ms)
+                        .max(0.0),
+                    submit_wait_ms: (portable_phases_after.submit_wait_ms
+                        - portable_phases_before.submit_wait_ms)
+                        .max(0.0),
+                    decode_ms: (portable_phases_after.decode_ms - portable_phases_before.decode_ms)
+                        .max(0.0),
+                    passes: portable_phases_after
+                        .passes
+                        .saturating_sub(portable_phases_before.passes),
+                };
                 let chunks_after = session.chunk_cache_stats();
                 let pages_after = session.page_cache_stats();
                 let cache = RenderCacheTelemetry {
@@ -1438,21 +1970,26 @@ fn render_volume_frame(
                     !matches!(route, RouteRenderer::Native),
                     matches!(route, RouteRenderer::Demand),
                 )?;
+                stage.release();
                 let overlay_ms = overlay_started.elapsed().as_secs_f64() * 1_000.0;
                 let encode_started = Instant::now();
                 let (png, pfm) =
-                    palace_png::encode_portable_for_transport(&attachments, wants_depth)
-                        .into_parts();
+                    encode_portable_volume_transport(&attachments, wants_depth, image_codec)?;
                 let encode_ms = encode_started.elapsed().as_secs_f64() * 1_000.0;
                 return Ok(VolumeRenderFrame {
                     png,
+                    mime_type: image_codec.mime_type(),
+                    codec: image_codec,
                     ray_distance_pfm: pfm,
                     renderer,
                     native_timings: None,
+                    portable_gpu_ms,
                     attachment_ms: route_ms,
                     overlay_ms,
                     encode_ms,
+                    annotation_projection_ms: 0.0,
                     cache,
+                    portable_phases,
                 });
             }
             // The store's chunks defeat every route, Vulkan included: report it, do not try.
@@ -1467,31 +2004,44 @@ fn render_volume_frame(
                 // the one worth reading.
                 let attachments = render_palace_native(palace_native, root, size, controls)
                     .map_err(|error| format!("{portable_error} (Vulkan fallback: {error})"))?;
-                let (png, pfm) = palace_png::encode_attachments(&attachments).into_parts();
+                stage.release();
+                let (png, pfm) =
+                    encode_palace_volume_transport(&attachments, wants_depth, image_codec)?;
                 return Ok(VolumeRenderFrame {
                     png,
+                    mime_type: image_codec.mime_type(),
+                    codec: image_codec,
                     ray_distance_pfm: pfm,
                     renderer: "vulkan",
                     native_timings: None,
+                    portable_gpu_ms: 0.0,
                     attachment_ms: 0.0,
                     overlay_ms: 0.0,
                     encode_ms: 0.0,
+                    annotation_projection_ms: 0.0,
                     cache: Default::default(),
+                    portable_phases: Default::default(),
                 });
             }
         }
     }
     let attachments = render_palace_native(palace_native, root, size, controls)?;
-    let (png, pfm) = palace_png::encode_attachments(&attachments).into_parts();
+    stage.release();
+    let (png, pfm) = encode_palace_volume_transport(&attachments, wants_depth, image_codec)?;
     Ok(VolumeRenderFrame {
         png,
+        mime_type: image_codec.mime_type(),
+        codec: image_codec,
         ray_distance_pfm: pfm,
         renderer: "vulkan",
         native_timings: None,
+        portable_gpu_ms: 0.0,
         attachment_ms: 0.0,
         overlay_ms: 0.0,
         encode_ms: 0.0,
+        annotation_projection_ms: 0.0,
         cache: Default::default(),
+        portable_phases: Default::default(),
     })
 }
 
@@ -1507,8 +2057,12 @@ fn render_palace_native(
                 root,
                 size,
                 controls,
+                Vec::new(),
+                Vec::new(),
                 None,
                 Vec::new(),
+                Vec::new(),
+                None,
                 ProgressiveFramePolicy::default(),
             )
             .map(|result| result.attachments),
@@ -1550,8 +2104,41 @@ enum RenderOutput {
 type RenderResult = Result<RenderOutput, String>;
 
 struct RenderCompletion {
+    dispatch_id: u64,
     response: oneshot::Sender<RenderResult>,
     result: RenderResult,
+}
+
+/// Signals that one job has finished all serialized GPU/Palace work. Its CPU overlay/encoding
+/// tail may still be running, so the dispatcher can overlap that tail with the next GPU frame.
+struct RenderStageRelease {
+    dispatch_id: u64,
+    sender: mpsc::UnboundedSender<u64>,
+    released: bool,
+}
+
+impl RenderStageRelease {
+    fn detached() -> Self {
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        Self {
+            dispatch_id: 0,
+            sender,
+            released: false,
+        }
+    }
+
+    fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            let _ = self.sender.send(self.dispatch_id);
+        }
+    }
+}
+
+impl Drop for RenderStageRelease {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 /// Maximum accepted control message. Frame bytes travel server-to-client and are separately
@@ -1589,14 +2176,20 @@ struct FrameRequest {
     /// final frame without assigning semantic meaning to the server's renderer generation.
     #[serde(default)]
     request_id: u64,
+    /// Binary socket identity. Zero is reserved for legacy HTTP/JSON callers.
+    #[serde(default)]
+    view_generation: u64,
+    #[serde(default)]
+    scene_revision: u64,
     #[serde(default)]
     view: RenderView,
     #[serde(default)]
     render_intent: VolumeRenderIntent,
-    /// Socket volume frames carry the ray-distance PFM only when asked: it is 888 KB of base64
-    /// per frame at pane size and the page does not read it.
+    /// Socket volume frames carry the ray-distance PFM only when explicitly requested.
     #[serde(default)]
     depth: bool,
+    #[serde(default)]
+    lossy_interactive: bool,
     #[serde(default)]
     x: Option<u32>,
     #[serde(default)]
@@ -1650,6 +2243,8 @@ struct DatasetList {
     metadata_keys: Vec<ImageMetadataKeySummary>,
     /// Small plate records used to decorate the file tree without loading any wells or pixels.
     plates: Vec<PlateListEntry>,
+    catalog_revision: u64,
+    scan: CatalogScanStatus,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1674,9 +2269,10 @@ enum CatalogSourceKind {
 struct CatalogSourceCapabilities {
     refresh: bool,
     write_metadata: bool,
+    organize: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DatasetListEntry {
     name: String,
@@ -1691,81 +2287,10 @@ struct DatasetListEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     overlay_of: Option<String>,
     /// For an image dataset: the overlay datasets that point at it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     overlays: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     metadata: Option<DatasetCatalogMetadata>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SocketFrame {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    request_id: u64,
-    width: u32,
-    height: u32,
-    mime_type: &'static str,
-    target: RenderTarget,
-    progress: &'static str,
-    /// Renderer wall time only, excluding dispatcher wait, socket transfer, and client decode.
-    render_ms: f64,
-    session_ms: f64,
-    queue_ms: f64,
-    gpu_ms: f64,
-    overlay_ms: f64,
-    encode_ms: f64,
-    chunk_cache_hits: u64,
-    chunk_cache_misses: u64,
-    page_cache_hits: u64,
-    page_cache_misses: u64,
-    png_bytes: usize,
-    transport_bytes: usize,
-    refinement_passes: u16,
-    refinement_ms: f64,
-    refinement_gpu_ms: f64,
-    refinement_queue_ms: f64,
-    package_ms: f64,
-    data_base64: String,
-    /// Optional first-opacity distance attachment, encoded as a little-endian grayscale PFM.
-    /// It is omitted only for renderer paths that do not produce a paired attachment.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ray_distance_pfm_base64: Option<String>,
-    /// Detection markers drawn, and the objects their overlays matched; omitted without
-    /// object overlays. `objectsShown < objectsTotal` means the markers were decimated.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    objects_shown: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    objects_total: Option<u64>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SocketOrthogonal {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    request_id: u64,
-    width: u32,
-    height: u32,
-    mime_type: &'static str,
-    target: RenderTarget,
-    progress: &'static str,
-    render_ms: f64,
-    session_ms: f64,
-    queue_ms: f64,
-    xy_base64: String,
-    xz_base64: String,
-    yz_base64: String,
-    voxel_shape_xyz: [u32; 3],
-    crosshair_xyz: [u32; 3],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pyramid_levels: Option<[u32; 3]>,
-    viewport: bool,
-    pyramid_shapes_xyz: Vec<[u32; 3]>,
-    voxel_spacing_xyz: [f64; 3],
-    spatial_units_xyz: [Option<String>; 3],
-    timepoint: u32,
-    timepoint_count: u32,
 }
 
 #[derive(Serialize)]
@@ -1850,6 +2375,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let state_root = args.state_dir.clone().or_else(default_state_dir);
     let collection_catalog = CollectionCatalog::open(state_root.as_deref())?;
+    let catalog_index = CatalogIndex::open(state_root.as_deref())?;
     let mut sources = parse_catalog_sources(&args.catalog_source, &args.dataset_dir, &policy)?;
     let dataset_directories = sources
         .iter()
@@ -1890,29 +2416,96 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         explicit: args.dataset.clone(),
         directories: dataset_directories.clone(),
         output_roots: output_roots.clone(),
-        listing_roots: listing_roots.clone(),
         sources: sources.clone(),
         analysis_roots,
         collections: collection_catalog,
+        catalog_index: catalog_index.clone(),
         policy: policy.clone(),
         plates: Arc::new(RwLock::new(PlateCatalog::default())),
+        snapshot_path: state_root
+            .as_ref()
+            .map(|root| root.join("catalog-snapshot.json")),
     };
     // Bind the service without waiting for a recursive walk of every configured data root.
     // The rescan task below performs full dataset and overlay discovery off the async runtime
     // and atomically replaces these initial registries when it finishes.
-    let datasets = if args.dataset.is_empty() {
+    let mut datasets = if args.dataset.is_empty() {
         HashMap::new()
     } else {
         parse_dataset_registry(args.dataset, Vec::new(), &[], &policy)?
     };
-    let overlays = HashMap::new();
+    let mut overlays = HashMap::new();
+    let mut catalog_revision = 0_u64;
+    let mut persisted_entries = None;
+    let mut persisted_manifests = Vec::new();
+    match catalog_index.load_snapshot::<PersistedCatalogSnapshot>() {
+        Ok(Some((revision, snapshot))) => match restore_persisted_catalog(snapshot, &policy) {
+            Ok((cached_datasets, cached_overlays, entries, plates, manifests)) => {
+                for (name, root) in cached_datasets {
+                    datasets.entry(name).or_insert(root);
+                }
+                overlays = cached_overlays
+                    .into_iter()
+                    .filter(|(name, _)| datasets.contains_key(name))
+                    .collect();
+                if !entries.is_empty() {
+                    persisted_entries = Some(entries);
+                }
+                persisted_manifests = manifests;
+                catalog_revision = revision;
+                if let Ok(mut target) = registry_config.plates.write() {
+                    *target = plates;
+                }
+            }
+            Err(message) => eprintln!("persistent catalog ignored: {message}"),
+        },
+        Ok(None) => {}
+        Err(message) => eprintln!("persistent catalog ignored: {message}"),
+    }
+    if catalog_revision == 0 {
+        if let Some(path) = registry_config.snapshot_path.as_deref() {
+            match load_catalog_snapshot(path, &policy) {
+                Ok((cached_datasets, cached_overlays)) => {
+                    for (name, root) in cached_datasets {
+                        datasets.entry(name).or_insert(root);
+                    }
+                    overlays = cached_overlays
+                        .into_iter()
+                        .filter(|(name, _)| datasets.contains_key(name))
+                        .collect();
+                }
+                Err(message) => eprintln!("catalog snapshot ignored: {message}"),
+            }
+        }
+    }
+    if !persisted_manifests.is_empty() {
+        if let Err(message) = registry_config
+            .collections
+            .replace_from_manifests(&persisted_manifests)
+        {
+            eprintln!("persistent collection catalog ignored: {message}");
+        }
+    }
+    // Re-project the live registry on every start so catalog presentation fixes (such as 0.6
+    // scene collapsing) apply immediately even when the filesystem snapshot predates them.
+    // Expensive hydrated metadata is still reused by stable dataset ID.
+    let persisted_metadata = persisted_entries
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|entry| entry.metadata.map(|metadata| (entry.name, metadata)))
+        .collect::<HashMap<_, _>>();
     let mut dataset_entries = with_overlay_entries(
         dataset_list_entries(&datasets, &sources),
         &datasets,
         &overlays,
         &sources,
     );
-    hydrate_dataset_metadata(&mut dataset_entries, &datasets);
+    for entry in &mut dataset_entries {
+        entry.metadata = persisted_metadata.get(&entry.name).cloned();
+    }
+    if catalog_revision == 0 {
+        hydrate_dataset_metadata(&mut dataset_entries, &datasets, &catalog_index, false);
+    }
     let maximum_memory = args.job_max_memory_per_node;
     let mut checkpoint_digests = CheckpointDigestCache::open(state_root.as_deref());
     let sam_checkpoint = args.sam_checkpoint.clone();
@@ -2021,6 +2614,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cellpose,
         stardist,
         args.registration_job_executable.clone(),
+        args.bead_job_executable.clone(),
         slurm,
         output_roots,
     )?;
@@ -2058,10 +2652,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !sessions.prewarm_portable_renderer() {
         eprintln!("portable WGPU renderer unavailable; CPU fallback remains enabled");
     }
+    let catalog_scan = CatalogScanCoordinator::default();
+    catalog_scan.initialize(catalog_revision, datasets.len());
     let state = AppState {
         datasets: Arc::new(RwLock::new(datasets)),
         overlays: Arc::new(RwLock::new(overlays)),
         dataset_entries: Arc::new(RwLock::new(dataset_entries)),
+        catalog_scan,
         registry_config,
         render_queue,
         next_session_id: Arc::new(AtomicU64::new(1)),
@@ -2079,10 +2676,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         views,
     };
     let evicting_sessions = state.sessions.clone();
+    let invalidating_features = state.features.clone();
     state
         .jobs
         .on_dataset_changed(Arc::new(move |dataset: &str, root: &Path| {
             evicting_sessions.evict_dataset(dataset, root);
+            let _ = invalidating_features.invalidate_roots(&HashSet::from([root.to_owned()]));
         }));
     let app = app_router(state.clone(), args.cors_origin, args.page_dir);
     // Open the socket before scheduling the expensive recursive metadata scan. This makes the
@@ -2091,11 +2690,62 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     let registry_state = state.clone();
     tokio::spawn(async move {
-        let _ = rescan_datasets(State(registry_state.clone())).await;
+        // The feature store is new at startup. Do not clear entries that early users load while
+        // the authoritative catalog walk is still running; they already came from current disk
+        // contents. Explicit rescans and job publications still invalidate discovery below.
+        if let Ok(mut status) = registry_state.catalog_scan.status.write() {
+            status.running = true;
+            status.mode = CatalogScanMode::Incremental;
+            status.phase = "queued".into();
+            status.started_at_ms = Some(unix_now_ms());
+        }
+        if let Err((_, message)) = rescan_datasets_impl(
+            registry_state.clone(),
+            false,
+            false,
+            CatalogScanMode::Incremental,
+        )
+        .await
+        {
+            mark_catalog_scan_failed(&registry_state, message);
+        }
         loop {
             match output_publications.recv().await {
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    let _ = rescan_datasets(State(registry_state.clone())).await;
+                Ok(publication) => {
+                    if let Ok(mut status) = registry_state.catalog_scan.status.write() {
+                        status.running = true;
+                        status.mode = CatalogScanMode::Publication;
+                        status.phase = "queued".into();
+                        status.started_at_ms = Some(unix_now_ms());
+                    }
+                    if let Err((_, message)) =
+                        publish_catalog_path(registry_state.clone(), publication).await
+                    {
+                        if let Ok(mut status) = registry_state.catalog_scan.status.write() {
+                            status.running = false;
+                            status.phase = "failed".into();
+                            status.completed_at_ms = Some(unix_now_ms());
+                            status.error = Some(message);
+                        }
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if let Ok(mut status) = registry_state.catalog_scan.status.write() {
+                        status.running = true;
+                        status.mode = CatalogScanMode::Incremental;
+                        status.phase = "queued".into();
+                        status.started_at_ms = Some(unix_now_ms());
+                    }
+                    if let Err((_, message)) = rescan_datasets_impl(
+                        registry_state.clone(),
+                        true,
+                        false,
+                        CatalogScanMode::Incremental,
+                    )
+                    .await
+                    {
+                        mark_catalog_scan_failed(&registry_state, message);
+                    }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
@@ -2188,6 +2838,10 @@ fn app_router(
     let auth = state.auth.clone();
     let router = Router::new()
         .route("/health", get(health))
+        .route(
+            "/v1/datasets/{dataset}/vessel-tracing/preview",
+            post(vessel_tracing::preview),
+        )
         .route("/v1/auth/session", get(auth_session))
         .route("/v1/auth/login", post(auth_login))
         .route("/v1/auth/guest", post(auth_guest_login))
@@ -2210,7 +2864,16 @@ fn app_router(
         .route("/v1/frame", post(render_frame))
         .route("/v1/frames", get(frame_socket))
         .route("/v1/datasets", get(list_datasets))
-        .route("/v1/datasets/rescan", post(rescan_datasets))
+        .route(
+            "/v1/catalog/sources/{source}/directories",
+            get(list_catalog_directories),
+        )
+        .route("/v1/catalog/directories", post(create_catalog_directory))
+        .route("/v1/catalog/move", post(move_catalog_datasets))
+        .route(
+            "/v1/datasets/rescan",
+            get(catalog_scan_status).post(rescan_datasets),
+        )
         .route(
             "/v1/datasets/metadata/refresh",
             post(refresh_dataset_metadata_catalog),
@@ -2246,6 +2909,25 @@ fn app_router(
         .route("/v1/plates", get(list_plates))
         .route("/v1/plates/{id}", get(get_plate))
         .route("/v1/job-definitions", get(job_definitions))
+        .route("/v2/job-definitions", get(job_definitions_v2))
+        .route(
+            "/v2/job-definitions/compatibility",
+            post(job_definition_compatibility),
+        )
+        .route(
+            "/v2/job-definitions/compatible",
+            post(compatible_job_definitions),
+        )
+        .route("/v2/job-launch-drafts", post(create_job_launch_draft))
+        .route(
+            "/v2/job-launch-drafts/{id}",
+            get(get_job_launch_draft)
+                .patch(patch_job_launch_draft)
+                .delete(delete_job_launch_draft),
+        )
+        .route("/v2/job-batches", post(submit_job_batch))
+        .route("/v2/job-batches/{id}", get(job_batch_summary))
+        .route("/v2/job-batches/{id}/cancel", post(cancel_job_batch))
         .route("/v1/job-output-roots", get(job_output_roots))
         .route("/v1/uploads", post(create_upload))
         .route("/v1/uploads/{id}", get(get_upload).delete(delete_upload))
@@ -2395,12 +3077,26 @@ fn app_router(
             get(dataset_label_plane_tile),
         )
         .route(
+            "/v1/datasets/{dataset}/labels/{label}/raw/{plane}/{level}/{cut}/{tile_u}/{tile_v}",
+            get(dataset_label_plane_ids).layer(
+                CompressionLayer::new()
+                    .gzip(true)
+                    .zstd(true)
+                    .quality(CompressionLevel::Fastest),
+            ),
+        )
+        .route(
             "/v1/datasets/{dataset}/labels/{label}/value",
             get(dataset_label_value),
         )
         .route(
             "/v1/datasets/{dataset}/objects/{objects}",
-            get(dataset_objects),
+            get(dataset_objects).layer(
+                CompressionLayer::new()
+                    .gzip(true)
+                    .zstd(true)
+                    .quality(CompressionLevel::Fastest),
+            ),
         )
         .route(
             "/v1/datasets/{dataset}/objects/{objects}/rows/{row}",
@@ -2419,6 +3115,10 @@ fn app_router(
             get(dataset_tracking_overview),
         )
         .route(
+            "/v1/datasets/{dataset}/tracking/{objects}/annotations",
+            get(dataset_lineage_annotations).patch(mutate_dataset_lineage_annotations),
+        )
+        .route(
             "/v1/datasets/{dataset}/tracking/{objects}/resolve/{id}",
             get(dataset_tracking_resolve),
         )
@@ -2429,6 +3129,10 @@ fn app_router(
         .route(
             "/v1/datasets/{dataset}/tracking/{objects}/series",
             get(dataset_tracking_series),
+        )
+        .route(
+            "/v1/datasets/{dataset}/tracking/{objects}/series-batch",
+            post(dataset_tracking_series_batch),
         )
         .route(
             "/v1/datasets/{dataset}/tracking/{objects}/band",
@@ -2530,6 +3234,10 @@ fn app_router(
         .route(
             "/v1/datasets/{dataset}/annotations/instance-owners",
             get(instance_annotation_owners),
+        )
+        .route(
+            "/v1/datasets/{dataset}/image-group",
+            get(dataset_image_group),
         )
         .route("/v1/datasets/{dataset}/layers", post(add_dataset_layer))
         .route(
@@ -2664,12 +3372,30 @@ fn app_router(
             get(browser_scene_plan),
         )
         .route(
+            "/v1/datasets/{dataset}/portable/source-plan",
+            get(browser_source_plan),
+        )
+        .route(
             "/v1/datasets/{dataset}/portable/rays",
             get(browser_scene_rays),
         )
         .route(
             "/v1/datasets/{dataset}/portable/chunks",
-            post(browser_scene_chunks),
+            post(browser_scene_chunks).layer(
+                CompressionLayer::new()
+                    .gzip(true)
+                    .zstd(true)
+                    .quality(CompressionLevel::Fastest),
+            ),
+        )
+        .route(
+            "/v1/datasets/{dataset}/portable/source-chunks",
+            post(browser_source_chunks).layer(
+                CompressionLayer::new()
+                    .gzip(true)
+                    .zstd(true)
+                    .quality(CompressionLevel::Fastest),
+            ),
         )
         // A route layer, so the gate sees the matched route pattern it looks the policy up by.
         .route_layer(middleware::from_fn_with_state(auth, auth_gate))
@@ -2710,7 +3436,8 @@ fn app_router(
 type ApiError = (StatusCode, String);
 
 fn annotation_dataset(state: &AppState, dataset: &str) -> Result<PathBuf, ApiError> {
-    state.resolve_dataset(dataset)
+    // Review data belongs to the overlay, not to its immutable source image.
+    state.resolve_features(dataset)
 }
 
 async fn annotation_layers(
@@ -2733,7 +3460,7 @@ async fn create_annotation_layer(
     let root = annotation_dataset(&state, &dataset)?;
     let source_revision = state
         .sessions
-        .revision_for(&dataset, &root)
+        .revision_for(&dataset, &state.resolve_dataset(&dataset)?)
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     state
         .annotations
@@ -2968,7 +3695,7 @@ async fn save_annotation_to(
     let root = annotation_dataset(&state, &dataset)?;
     let session = state
         .sessions
-        .session_for(&dataset, &root)
+        .session_for(&dataset, &state.resolve_dataset(&dataset)?)
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     state
         .annotations
@@ -2984,7 +3711,7 @@ async fn save_annotation_roi(
     let root = annotation_dataset(&state, &dataset)?;
     let session = state
         .sessions
-        .session_for(&dataset, &root)
+        .session_for(&dataset, &state.resolve_dataset(&dataset)?)
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     state
         .annotations
@@ -3010,7 +3737,7 @@ async fn import_annotation_roi(
     let root = annotation_dataset(&state, &dataset)?;
     let session = state
         .sessions
-        .session_for(&dataset, &root)
+        .session_for(&dataset, &state.resolve_dataset(&dataset)?)
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     state
         .annotations
@@ -3179,6 +3906,7 @@ fn bind_instance_annotations(
     roots: &HashMap<String, PathBuf>,
     scene_layers: Option<&[newvolim_protocol::MovieLayerState]>,
 ) -> Result<(), String> {
+    let binding_started = Instant::now();
     let images = session.layer_channels();
     let mut revisions = Vec::new();
     for image in images.iter().filter(|image| image.visible) {
@@ -3192,10 +3920,28 @@ fn bind_instance_annotations(
     }
     let binding_key = serde_json::to_vec(&(&images, &revisions, scene_layers.unwrap_or_default()))
         .map_err(|error| format!("annotation binding cache key: {error}"))?;
+    let revisions_ms = binding_started.elapsed().as_secs_f64() * 1_000.0;
+    if let Some(prepared) = annotations.cached_prepared_binding(&binding_key) {
+        session.install_prepared_annotation_binding(&prepared);
+        return Ok(());
+    }
     if let Some(display) = annotations.cached_binding(&binding_key) {
-        return session
+        // The common image-only interaction must not clone and rebuild the complete Scene just
+        // to install an already-known empty annotation list. Registered physical surfaces use
+        // the high ID namespace and are intentionally ignored by this check.
+        if display.is_empty()
+            && session
+                .annotations()
+                .iter()
+                .all(|annotation| annotation.id.0 >= (1_u64 << 31))
+        {
+            return Ok(());
+        }
+        session
             .set_instance_annotation_display(display.as_ref().clone())
-            .map_err(|error| error.to_string());
+            .map_err(|error| error.to_string())?;
+        annotations.cache_prepared_binding(binding_key, session.clone());
+        return Ok(());
     }
 
     let mut display = Vec::new();
@@ -3205,8 +3951,24 @@ fn bind_instance_annotations(
         }
         let image_root = PathBuf::from(&image.source_path);
         let annotation_root = roots.get(&image.dataset_id).unwrap_or(&image_root);
+        let layers_started = Instant::now();
         let layers = annotations.layers(&image.dataset_id, annotation_root)?;
+        let layers_ms = layers_started.elapsed().as_secs_f64() * 1_000.0;
         let mut native = sessions.session_for(&image.dataset_id, &image_root)?;
+        // Source calibration and fallback channel colour belong to the image instance, not to
+        // individual graph primitives. `layer_channels()` also computes storage diagnostics;
+        // doing that inside the primitive loop made a 37k-segment cold binding take 45 seconds.
+        let source_transform = native
+            .layer_channels()
+            .into_iter()
+            .find(|summary| summary.layer_id == 0)
+            .ok_or("annotation source calibration is absent")?
+            .source_transform;
+        let fallback_color = image
+            .channels
+            .first()
+            .filter(|channel| channel.color_srgb != [255; 3])
+            .map(|channel| channel.color_srgb);
         for layer in layers {
             let key = format!("annotation:{}:{}", image.instance_id, layer.id);
             let visible = scene_layers
@@ -3221,9 +3983,29 @@ fn bind_instance_annotations(
             if !visible {
                 continue;
             }
+            for item in layer.annotations.iter() {
+                if let Some(newvolim_protocol::AnnotationSemantic::Graph(graph)) = &item.semantic {
+                    if graph.coordinate_system.dataset_id != image.dataset_id
+                        || graph.coordinate_system.source_revision != image.source_revision
+                    {
+                        return Err(
+                            "trace graph belongs to a different source image revision".into()
+                        );
+                    }
+                }
+            }
+            let layer_started = Instant::now();
             native
                 .set_qupath_annotations(&layer.annotations)
                 .map_err(|e| e.to_string())?;
+            let geometry_ms = layer_started.elapsed().as_secs_f64() * 1_000.0;
+            let copy_started = Instant::now();
+            let implicit_color_ids = layer
+                .annotations
+                .iter()
+                .filter(|annotation| annotation.effective_color().is_none())
+                .map(|annotation| annotation.id)
+                .collect::<HashSet<_>>();
             for original in native
                 .annotations()
                 .iter()
@@ -3234,25 +4016,12 @@ fn bind_instance_annotations(
                 };
                 let landmark = native.is_landmark_annotation(original.id);
                 let mut annotation = original.clone();
-                annotation.geometry = annotation.geometry.mapped_between_images(
-                    native
-                        .layer_channels()
-                        .into_iter()
-                        .find(|l| l.layer_id == 0)
-                        .ok_or("annotation source calibration is absent")?
-                        .source_transform,
-                    image.transform,
-                );
-                if layer
-                    .annotations
-                    .iter()
-                    .find(|a| a.id == source_id)
-                    .is_some_and(|a| a.effective_color().is_none())
-                {
-                    if let Some(channel) =
-                        image.channels.first().filter(|c| c.color_srgb != [255; 3])
-                    {
-                        annotation.color_srgb = channel.color_srgb;
+                annotation.geometry = annotation
+                    .geometry
+                    .mapped_between_images(source_transform, image.transform);
+                if implicit_color_ids.contains(&source_id) {
+                    if let Some(color) = fallback_color {
+                        annotation.color_srgb = color;
                     }
                 }
                 let owner = newvolim_protocol::ImageAnnotationOwner {
@@ -3263,15 +4032,49 @@ fn bind_instance_annotations(
                     annotation_layer_id: layer.id,
                     annotation_id: source_id,
                 };
-                display.push((annotation, landmark, owner));
+                let through_volume = native.graph_volume_mode(original.id);
+                display.push((annotation, landmark, through_volume, owner));
             }
+            let copy_ms = copy_started.elapsed().as_secs_f64() * 1_000.0;
+            if geometry_ms + copy_ms >= 100.0 {
+                eprintln!(
+                    "annotation cold binding layer={} geometry={geometry_ms:.1}ms copy={copy_ms:.1}ms output={}",
+                    layer.name,
+                    display.len()
+                );
+            }
+        }
+        if layers_ms >= 100.0 {
+            eprintln!(
+                "annotation cold binding dataset={} load={layers_ms:.1}ms layers",
+                image.dataset_id
+            );
         }
     }
     let display = Arc::new(display);
-    annotations.cache_binding(binding_key, display.clone());
+    annotations.cache_binding(binding_key.clone(), display.clone());
+    if display.is_empty()
+        && session
+            .annotations()
+            .iter()
+            .all(|annotation| annotation.id.0 >= (1_u64 << 31))
+    {
+        return Ok(());
+    }
+    let install_started = Instant::now();
     session
         .set_instance_annotation_display(display.as_ref().clone())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let install_ms = install_started.elapsed().as_secs_f64() * 1_000.0;
+    let total_ms = binding_started.elapsed().as_secs_f64() * 1_000.0;
+    if total_ms >= 100.0 {
+        eprintln!(
+            "annotation cold binding complete revisions={revisions_ms:.1}ms install={install_ms:.1}ms total={total_ms:.1}ms annotations={}",
+            display.len()
+        );
+    }
+    annotations.cache_prepared_binding(binding_key, session.clone());
+    Ok(())
 }
 
 async fn annotation_projection(
@@ -3720,8 +4523,19 @@ fn catalog_metadata(root: &Path) -> DatasetCatalogMetadata {
 fn refresh_catalog_entry(state: &AppState, dataset: &str, metadata: DatasetCatalogMetadata) {
     if let Ok(mut entries) = state.dataset_entries.write() {
         if let Some(entry) = entries.iter_mut().find(|entry| entry.name == dataset) {
-            entry.metadata = Some(metadata);
+            entry.metadata = Some(metadata.clone());
         }
+    }
+    if let Ok(root) = state.resolve_dataset(dataset) {
+        if let Ok(signature) = catalog_index::metadata_signature(&root) {
+            let _ = state
+                .registry_config
+                .catalog_index
+                .save_metadata(&root, &signature, &metadata);
+        }
+    }
+    if let Err(message) = persist_live_catalog_snapshot(state) {
+        eprintln!("persist catalog metadata update: {message}");
     }
 }
 
@@ -4041,6 +4855,8 @@ struct SceneSettings {
     timepoint: u32,
     #[serde(default)]
     timepoint_count: u32,
+    #[serde(default)]
+    time_selection_policy: newvolim_io::TimeSelectionPolicy,
 }
 
 fn scene_settings(session: &LocalSession) -> SceneSettings {
@@ -4048,6 +4864,7 @@ fn scene_settings(session: &LocalSession) -> SceneSettings {
         depth_scale: session.depth_scale(),
         timepoint: session.timepoint(),
         timepoint_count: session.timepoint_count(),
+        time_selection_policy: session.time_selection_policy(),
     }
 }
 
@@ -4189,6 +5006,11 @@ async fn browser_scene_plan(
     let sessions = state.sessions.clone();
     scoped_blocking(move || {
         let mut session = sessions.session_for(&dataset, &root)?;
+        if let Some(timepoint) = query.timepoint {
+            session
+                .set_timepoint(timepoint)
+                .map_err(|error| error.to_string())?;
+        }
         apply_tile_recipe(&mut session, query.recipe.as_deref())?;
         exclude_volume_channels(&mut session, &excluded_channels)?;
         set_volume_isosurfaces(&mut session, &isosurfaces)?;
@@ -4202,6 +5024,43 @@ async fn browser_scene_plan(
         )
     })?
     .map_err(|message| (scene_error_status(&message), message))
+    .map(Json)
+}
+
+async fn browser_source_plan(
+    State(state): State<AppState>,
+    AxumPath(dataset): AxumPath<String>,
+    Query(query): Query<ScenePlanQuery>,
+) -> Result<Json<newvolim_residency::SourcePlan>, (StatusCode, String)> {
+    let (request, levels, excluded_channels, isosurfaces) = scene_plan_request(&query)?;
+    let levels = levels.ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "source-plan requires one explicit pyramid level per visible image".to_owned(),
+        )
+    })?;
+    let root = state.resolve_dataset(&dataset)?;
+    let sessions = state.sessions.clone();
+    scoped_blocking(move || {
+        let mut session = sessions.session_for(&dataset, &root)?;
+        if let Some(timepoint) = query.timepoint {
+            session
+                .set_timepoint(timepoint)
+                .map_err(|error| error.to_string())?;
+        }
+        apply_tile_recipe(&mut session, query.recipe.as_deref())?;
+        exclude_volume_channels(&mut session, &excluded_channels)?;
+        set_volume_isosurfaces(&mut session, &isosurfaces)?;
+        source_chunk_plan_only(&session, request, &levels)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "source plan task failed".to_owned(),
+        )
+    })?
+    .map_err(|message| (StatusCode::BAD_REQUEST, message))
     .map(Json)
 }
 
@@ -4257,7 +5116,12 @@ async fn browser_scene_chunks(
     let root = state.resolve_dataset(&dataset)?;
     let sessions = state.sessions.clone();
     let chunks = scoped_blocking(move || {
-        let session = sessions.session_for(&dataset, &root)?;
+        let mut session = sessions.session_for(&dataset, &root)?;
+        if let Some(timepoint) = body.timepoint {
+            session
+                .set_timepoint(timepoint)
+                .map_err(|error| error.to_string())?;
+        }
         if let Some(expected) = body.source_key.as_deref() {
             let source = session
                 .layer_channels()
@@ -4274,6 +5138,39 @@ async fn browser_scene_chunks(
                 return Err("chunk source identity changed; replan the frame".into());
             }
         }
+        // Chunk transport is source-data access, not a display recipe. A hidden channel still
+        // belongs to the immutable source and must be fetchable so WebGL can toggle it locally
+        // without another server-side channel edit.
+        let layer = session
+            .layer_channels()
+            .into_iter()
+            .find(|layer| layer.layer_id == body.layer_id)
+            .ok_or("chunk source instance is absent")?;
+        let (channel_index, channel) = layer
+            .channels
+            .iter()
+            .enumerate()
+            .find(|(_, channel)| channel.source_index as u32 == body.source_index)
+            .ok_or("chunk source channel is absent")?;
+        session
+            .set_channel_state(
+                newvolim_scene::LayerId(body.layer_id),
+                channel_index,
+                newvolim_scene::ChannelState {
+                    enabled: true,
+                    color_srgb: channel.color_srgb,
+                    window: newvolim_scene::ChannelWindow::new(
+                        channel.window_start,
+                        channel.window_end,
+                    )
+                    .map_err(|error| format!("source channel window: {error:?}"))?,
+                    opacity: channel.opacity,
+                    inverted: channel.inverted,
+                    volume_mode: newvolim_scene::ChannelVolumeMode::Volume,
+                    isosurface_value: ((channel.window_start + channel.window_end) * 0.5) as f32,
+                },
+            )
+            .map_err(|error| error.to_string())?;
         layer_chunk_words(
             &session,
             body.layer_id,
@@ -4304,6 +5201,167 @@ async fn browser_scene_chunks(
     ))
 }
 
+fn source_chunk_decode_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            // Plane worksets commonly intersect hundreds of independent 3-D chunks. Match the
+            // fixed eight-core serving profile while keeping this work isolated from Tokio and
+            // from Palace's render worker; the bounded route request prevents queue explosion.
+            .num_threads(8)
+            .thread_name(|index| format!("rozt-source-chunk-{index}"))
+            .build()
+            .expect("fixed source chunk pool")
+    })
+}
+
+/// Native-width source chunks for the 2D compositor. One response has one scalar type and keeps
+/// request order: `RZC1`, scalar tag, three reserved bytes, chunk count, then for every chunk an
+/// element count followed by tightly packed little-endian elements.
+async fn browser_source_chunks(
+    State(state): State<AppState>,
+    AxumPath(dataset): AxumPath<String>,
+    Json(body): Json<SourcePlaneChunksRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let started = Instant::now();
+    if body.chunks.is_empty() || body.chunks.len() > MAX_SCENE_CHUNKS_PER_REQUEST {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("ask for 1..={MAX_SCENE_CHUNKS_PER_REQUEST} chunks per request"),
+        ));
+    }
+    let root = state.resolve_dataset(&dataset)?;
+    let sessions = state.sessions.clone();
+    let (scalar, chunks) = scoped_blocking(move || {
+        let mut session = sessions.session_for(&dataset, &root)?;
+        if let Some(timepoint) = body.timepoint {
+            session
+                .set_timepoint(timepoint)
+                .map_err(|error| error.to_string())?;
+        }
+        if let Some(expected) = body.source_key.as_deref() {
+            let source = session
+                .layer_channels()
+                .into_iter()
+                .find(|layer| layer.layer_id == body.layer_id)
+                .ok_or("chunk source instance is absent")?;
+            let actual = serde_json::to_string(&(
+                source.dataset_id,
+                source.source_revision,
+                session.timepoint(),
+            ))
+            .map_err(|error| error.to_string())?;
+            if expected != actual {
+                return Err("chunk source identity changed; replan the frame".into());
+            }
+        }
+        let layer = session
+            .layer_channels()
+            .into_iter()
+            .find(|layer| layer.layer_id == body.layer_id)
+            .ok_or("chunk source instance is absent")?;
+        let (channel_index, channel) = layer
+            .channels
+            .iter()
+            .enumerate()
+            .find(|(_, channel)| channel.source_index as u32 == body.source_index)
+            .ok_or("chunk source channel is absent")?;
+        session
+            .set_channel_state(
+                newvolim_scene::LayerId(body.layer_id),
+                channel_index,
+                newvolim_scene::ChannelState {
+                    enabled: true,
+                    color_srgb: channel.color_srgb,
+                    window: newvolim_scene::ChannelWindow::new(
+                        channel.window_start,
+                        channel.window_end,
+                    )
+                    .map_err(|error| format!("source channel window: {error:?}"))?,
+                    opacity: channel.opacity,
+                    inverted: channel.inverted,
+                    volume_mode: newvolim_scene::ChannelVolumeMode::Volume,
+                    isosurface_value: ((channel.window_start + channel.window_end) * 0.5) as f32,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+
+        let (h_axis, v_axis, cut_axis) = body.plane.axes();
+        let pool = source_chunk_decode_pool();
+        let group_size = body
+            .chunks
+            .len()
+            .div_ceil(pool.current_num_threads())
+            .max(1);
+        let groups = pool.install(|| {
+            body.chunks
+                .par_chunks(group_size)
+                .map(|group| {
+                    layer_chunk_native_plane(
+                        &session,
+                        body.layer_id,
+                        body.level,
+                        body.source_index,
+                        group,
+                        h_axis,
+                        v_axis,
+                        cut_axis,
+                        body.cut,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        let scalar = groups
+            .first()
+            .map(|group| group.0)
+            .ok_or("native chunk request produced no groups")?;
+        let mut chunks = Vec::with_capacity(body.chunks.len());
+        for (group_scalar, group_chunks) in groups {
+            if group_scalar != scalar {
+                return Err("native chunk groups disagree on scalar type".into());
+            }
+            chunks.extend(group_chunks);
+        }
+        Ok((scalar, chunks))
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "source chunks task failed".to_owned(),
+        )
+    })?
+    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    let source_ms = started.elapsed().as_secs_f64() * 1_000.0;
+
+    let encode_started = Instant::now();
+    let scalar = SourceChunkScalar::try_from(scalar as u8)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let bytes = encode_source_chunks_binary(scalar, &chunks)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let encode_ms = encode_started.elapsed().as_secs_f64() * 1_000.0;
+    let server_timing = HeaderValue::try_from(format!(
+        "source;dur={source_ms:.3}, encode;dur={encode_ms:.3}, chunks;desc=\"{}\"",
+        chunks.len()
+    ))
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not encode source timing header".to_owned(),
+        )
+    })?;
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            ),
+            (HeaderName::from_static("server-timing"), server_timing),
+        ],
+        bytes,
+    ))
+}
+
 /// One request's worth of chunks: a bound on the work one client can queue at once.
 const MAX_SCENE_CHUNKS_PER_REQUEST: usize = 256;
 
@@ -4314,6 +5372,8 @@ struct ScenePlanQuery {
     recipe: Option<String>,
     width: u32,
     height: u32,
+    #[serde(default)]
+    timepoint: Option<u32>,
     #[serde(default)]
     orbit_x: i32,
     #[serde(default)]
@@ -4343,6 +5403,8 @@ struct SceneChunksRequest {
     source_key: Option<String>,
     level: u32,
     source_index: u32,
+    #[serde(default)]
+    timepoint: Option<u32>,
     chunks: Vec<[u32; 3]>,
 }
 
@@ -4676,6 +5738,43 @@ async fn browser_scene(
     })?
     .map_err(|message| (StatusCode::BAD_REQUEST, message))
     .map(Json)
+}
+
+/// Siblings share a container, not necessarily a field of view. Offer explicit selection;
+/// never automatically overlay equal-shaped images from different sites.
+async fn dataset_image_group(
+    State(state): State<AppState>,
+    AxumPath(dataset): AxumPath<String>,
+) -> Result<Json<Vec<image_group::GroupImage>>, ApiError> {
+    let root = state.resolve_dataset(&dataset)?;
+    let registered = {
+        let datasets = state.datasets.read().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "dataset registry lock failed".to_owned(),
+            )
+        })?;
+        let overlays = state.overlays.read().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "overlay registry lock failed".to_owned(),
+            )
+        })?;
+        datasets
+            .iter()
+            .filter(|(name, _)| !overlays.contains_key(*name))
+            .map(|(name, root)| (name.clone(), root.clone()))
+            .collect()
+    };
+    scoped_blocking(move || image_group::sibling_images(&root, registered))
+        .await
+        .map(Json)
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "image group task failed".to_owned(),
+            )
+        })
 }
 
 async fn add_dataset_layer(
@@ -5756,7 +6855,7 @@ async fn movie_keyframe_thumbnail(
                     })
                     .map_or(layer.visible, |state| state.visible)
             })
-            .flat_map(|layer| layer.annotations)
+            .flat_map(|layer| Arc::unwrap_or_clone(layer.annotations))
             .collect::<Vec<_>>();
         session
             .set_qupath_annotations(&visible)
@@ -5780,6 +6879,7 @@ async fn movie_keyframe_thumbnail(
         let focus_xyz = Some(std::array::from_fn(|axis| {
             (scene.camera.focus_xyz[axis] / shape[axis].max(1) as f64).clamp(0.0, 1.0) as f32
         }));
+        let mut stage = RenderStageRelease::detached();
         render_volume_frame(
             Some(&session),
             primary,
@@ -5794,6 +6894,8 @@ async fn movie_keyframe_thumbnail(
             None,
             VolumeRenderIntent::Settled,
             false,
+            VolumeImageCodec::Png,
+            &mut stage,
         )
         .map(|value| value.png)
     })
@@ -6232,6 +7334,730 @@ async fn job_definitions(
     State(state): State<AppState>,
 ) -> Json<Vec<newvolim_protocol::JobDefinitionSummary>> {
     Json(state.jobs.definitions())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JobDefinitionV2 {
+    #[serde(flatten)]
+    summary: newvolim_protocol::JobDefinitionSummary,
+    input_contract: JobInputContract,
+    output_contract: JobOutputContract,
+}
+
+fn dataset_range(minimum: u32, maximum: Option<u32>) -> CountRange {
+    CountRange { minimum, maximum }
+}
+
+fn job_contracts(definition_id: &str) -> (JobInputContract, JobOutputContract, JobBatchMode) {
+    let cardinality = if definition_id == "dataset.register-merge"
+        || definition_id == job_store::BUILD_COLLECTION_DEFINITION
+    {
+        DatasetCardinality::Reduce {
+            inputs: dataset_range(
+                if definition_id == "dataset.register-merge" {
+                    2
+                } else {
+                    1
+                },
+                None,
+            ),
+        }
+    } else {
+        DatasetCardinality::MapEach {
+            selection: dataset_range(1, None),
+        }
+    };
+    let input = if definition_id == job_store::CONVERT_OMEZARR_DEFINITION {
+        JobInputContract::Uploads {
+            cardinality: dataset_range(1, None),
+            accepted_media_types: Vec::new(),
+            accepted_suffixes: vec![".tif".into(), ".tiff".into(), ".nd2".into(), ".ims".into()],
+        }
+    } else {
+        JobInputContract::Datasets {
+            cardinality: cardinality.clone(),
+            requirements: DatasetRequirements {
+                allowed_kinds: [DatasetKind::Image, DatasetKind::ImageGroup]
+                    .into_iter()
+                    .collect(),
+                required_axes: std::collections::BTreeSet::new(),
+                forbidden_axes: std::collections::BTreeSet::new(),
+                channel_requirement: ChannelRequirement::Any,
+                required_features: Vec::new(),
+                writable_source: definition_id == "dataset.build-pyramid",
+            },
+            roles: if definition_id == "dataset.register-merge" {
+                DatasetRoleContract::Ordered {
+                    first: newvolim_protocol::RoleSpec {
+                        role: InputRole("fixed".into()),
+                        display_name: "Fixed image".into(),
+                    },
+                    remaining: newvolim_protocol::RoleSpec {
+                        role: InputRole("moving".into()),
+                        display_name: "Moving images".into(),
+                    },
+                }
+            } else {
+                DatasetRoleContract::Homogeneous {
+                    role: InputRole("source".into()),
+                }
+            },
+        }
+    };
+    let (topology, publication, mode) = match definition_id {
+        "dataset.register-merge" => (
+            OutputTopology::AggregateDataset,
+            PublicationMode::AtomicRename,
+            JobBatchMode::Reduce,
+        ),
+        job_store::BUILD_COLLECTION_DEFINITION => (
+            OutputTopology::Collection,
+            PublicationMode::AtomicRename,
+            JobBatchMode::Reduce,
+        ),
+        "dataset.build-pyramid" => (
+            OutputTopology::MutateInput {
+                namespaces: vec!["image".into()],
+            },
+            PublicationMode::InPlace,
+            JobBatchMode::MapEach,
+        ),
+        job_store::CONVERT_OMEZARR_DEFINITION => (
+            OutputTopology::SeparateDatasetPerInput {
+                suggested_suffix: ".ome.zarr".into(),
+            },
+            PublicationMode::AtomicRename,
+            JobBatchMode::MapEach,
+        ),
+        job_store::BEAD_LAYER_DEFINITION => (
+            OutputTopology::MutateInput {
+                namespaces: vec![
+                    "labels/bjorn-*".into(),
+                    "tables/bjorn-*".into(),
+                    "bjorn-report".into(),
+                ],
+            },
+            PublicationMode::InPlace,
+            JobBatchMode::MapEach,
+        ),
+        _ => (
+            OutputTopology::DerivedOverlayPerInput {
+                suggested_suffix: "-analysis".into(),
+            },
+            PublicationMode::InPlace,
+            JobBatchMode::MapEach,
+        ),
+    };
+    let output = JobOutputContract {
+        topology,
+        publication,
+        allowed_conflicts: vec![
+            newvolim_protocol::JobOutputConflictPolicy::Fail,
+            newvolim_protocol::JobOutputConflictPolicy::Replace,
+        ],
+        default_conflict: newvolim_protocol::JobOutputConflictPolicy::Fail,
+        cleanup: CleanupContract::UnpublishedOwnedOutputs,
+    };
+    (input, output, mode)
+}
+
+async fn job_definitions_v2(State(state): State<AppState>) -> Json<Vec<JobDefinitionV2>> {
+    Json(
+        state
+            .jobs
+            .definitions()
+            .into_iter()
+            .map(|summary| {
+                let (input_contract, output_contract, _) = job_contracts(&summary.id);
+                JobDefinitionV2 {
+                    summary,
+                    input_contract,
+                    output_contract,
+                }
+            })
+            .collect(),
+    )
+}
+
+fn compatibility_for(
+    state: &AppState,
+    request: &JobCompatibilityRequest,
+) -> JobCompatibilityResult {
+    let definitions = state.jobs.definitions();
+    let definition = definitions
+        .iter()
+        .find(|definition| definition.id == request.definition_id.0);
+    let (_, _, _) = definition
+        .map(|definition| job_contracts(&definition.id))
+        .unwrap_or_else(|| job_contracts("unknown"));
+    let current_version = DatasetVersion(state.catalog_scan.status().catalog_revision);
+    let mut group_issues = Vec::new();
+    if definition.is_none() {
+        group_issues.push(CompatibilityIssue::IncompatibleGroup {
+            message: "unknown job definition".into(),
+        });
+    } else if definition
+        .is_some_and(|definition| definition.version != request.definition_version.0)
+    {
+        group_issues.push(CompatibilityIssue::IncompatibleGroup {
+            message: "job definition version changed".into(),
+        });
+    }
+    let (input_contract, _, _) = definition
+        .map(|definition| job_contracts(&definition.id))
+        .unwrap_or_else(|| job_contracts("unknown"));
+    let selected = match &request.inputs {
+        JobInputSelection::Datasets { datasets } => datasets.as_slice(),
+        _ => &[],
+    };
+    match &input_contract {
+        JobInputContract::Datasets { cardinality, .. } => {
+            if !cardinality.count_range().contains(selected.len()) {
+                group_issues.push(CompatibilityIssue::IncompatibleGroup {
+                    message: format!(
+                        "{} selected dataset(s) do not satisfy this job's cardinality",
+                        selected.len()
+                    ),
+                });
+            }
+        }
+        JobInputContract::Uploads { .. }
+            if !matches!(request.inputs, JobInputSelection::Uploads { .. }) =>
+        {
+            group_issues.push(CompatibilityIssue::IncompatibleGroup {
+                message: "this job accepts uploads, not catalog datasets".into(),
+            });
+        }
+        _ => {}
+    }
+    let entries = state.dataset_entries.read().ok();
+    let datasets = selected
+        .iter()
+        .map(|selected| {
+            let mut issues = Vec::new();
+            let entry = entries.as_ref().and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|entry| entry.name == selected.dataset_id.0)
+            });
+            if entry.is_some_and(|entry| entry.overlay_of.is_some()) {
+                issues.push(CompatibilityIssue::IncompatibleGroup {
+                    message: "overlay catalog entries are not job input datasets".into(),
+                });
+            }
+            if state.resolve_dataset(&selected.dataset_id.0).is_err() {
+                issues.push(CompatibilityIssue::IncompatibleGroup {
+                    message: "dataset is no longer available".into(),
+                });
+            }
+            if selected.expected_version.0 != 0 && selected.expected_version != current_version {
+                issues.push(CompatibilityIssue::VersionChanged {
+                    expected: selected.expected_version,
+                    current: current_version,
+                });
+            }
+            DatasetCompatibility {
+                dataset_id: selected.dataset_id.clone(),
+                version: current_version,
+                eligible: issues.is_empty(),
+                issues,
+                resolved: ResolvedDatasetBindings::default(),
+            }
+        })
+        .collect::<Vec<_>>();
+    JobCompatibilityResult {
+        definition_id: request.definition_id.clone(),
+        definition_version: request.definition_version,
+        compatible: group_issues.is_empty() && datasets.iter().all(|dataset| dataset.eligible),
+        datasets,
+        group_issues,
+    }
+}
+
+async fn job_definition_compatibility(
+    State(state): State<AppState>,
+    Json(request): Json<JobCompatibilityRequest>,
+) -> Json<JobCompatibilityResult> {
+    Json(compatibility_for(&state, &request))
+}
+
+async fn compatible_job_definitions(
+    State(state): State<AppState>,
+    Json(request): Json<CompatibleJobDefinitionsRequest>,
+) -> Json<CompatibleJobDefinitions> {
+    let selected_count = match &request.inputs {
+        JobInputSelection::Datasets { datasets } => datasets.len(),
+        JobInputSelection::Uploads { uploads } => uploads.len(),
+        JobInputSelection::None => 0,
+    };
+    let definitions = state
+        .jobs
+        .definitions()
+        .into_iter()
+        .filter_map(|summary| {
+            let (input, output, mode) = job_contracts(&summary.id);
+            let catalog_advertised = !matches!(
+                summary.id.as_str(),
+                "dataset.inspect"
+                    | "dataset.inspect-process"
+                    | job_store::CONVERT_OMEZARR_DEFINITION
+                    | job_store::MOVIE_RENDER_DEFINITION
+                    | job_store::BUILD_COLLECTION_DEFINITION
+                    | "model.train-sam-decoder"
+                    | "model.train-sam2-decoder"
+            );
+            if !catalog_advertised {
+                return None;
+            }
+            let compatibility = compatibility_for(
+                &state,
+                &JobCompatibilityRequest {
+                    definition_id: JobDefinitionId(summary.id.clone()),
+                    definition_version: JobDefinitionVersion(summary.version),
+                    inputs: request.inputs.clone(),
+                    payload: serde_json::Value::Null,
+                },
+            );
+            let mut issues = compatibility.group_issues;
+            issues.extend(
+                compatibility
+                    .datasets
+                    .into_iter()
+                    .flat_map(|dataset| dataset.issues),
+            );
+            Some(CompatibleJobDefinition {
+                definition: JobDefinitionContractSummary {
+                    id: JobDefinitionId(summary.id),
+                    version: JobDefinitionVersion(summary.version),
+                    name: summary.name,
+                    description: summary.description,
+                    input,
+                    output,
+                    catalog_advertised,
+                },
+                compatible: compatibility.compatible,
+                issues,
+                child_job_count: match mode {
+                    JobBatchMode::MapEach | JobBatchMode::CoupledMap => {
+                        selected_count.try_into().unwrap_or(u32::MAX)
+                    }
+                    JobBatchMode::Reduce | JobBatchMode::Single => 1,
+                },
+            })
+        })
+        .collect();
+    Json(CompatibleJobDefinitions { definitions })
+}
+
+async fn create_job_launch_draft(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    Json(request): Json<CreateJobLaunchDraftRequest>,
+) -> Result<(StatusCode, Json<JobLaunchDraft>), ApiError> {
+    let compatibility = compatibility_for(
+        &state,
+        &JobCompatibilityRequest {
+            definition_id: request.definition_id.clone(),
+            definition_version: request.definition_version,
+            inputs: request.inputs.clone(),
+            payload: request.payload.clone(),
+        },
+    );
+    state
+        .jobs
+        .create_launch_draft(&identity.0, request, compatibility)
+        .map(|draft| (StatusCode::CREATED, Json(draft)))
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+}
+
+async fn get_job_launch_draft(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<JobLaunchDraft>, ApiError> {
+    state
+        .jobs
+        .launch_draft(&identity.0, &id)
+        .map(Json)
+        .map_err(|message| (StatusCode::NOT_FOUND, message))
+}
+
+async fn patch_job_launch_draft(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(id): AxumPath<String>,
+    Json(patch): Json<PatchJobLaunchDraftRequest>,
+) -> Result<Json<JobLaunchDraft>, ApiError> {
+    let current = state
+        .jobs
+        .launch_draft(&identity.0, &id)
+        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+    let compatibility = compatibility_for(
+        &state,
+        &JobCompatibilityRequest {
+            definition_id: current.definition_id.clone(),
+            definition_version: current.definition_version,
+            inputs: patch
+                .inputs
+                .clone()
+                .unwrap_or_else(|| current.inputs.clone()),
+            payload: patch
+                .payload
+                .clone()
+                .unwrap_or_else(|| current.payload.clone()),
+        },
+    );
+    state
+        .jobs
+        .patch_launch_draft(&identity.0, &id, patch, compatibility)
+        .map(Json)
+        .map_err(|message| (StatusCode::CONFLICT, message))
+}
+
+async fn delete_job_launch_draft(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .jobs
+        .delete_launch_draft(&identity.0, &id)
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|message| (StatusCode::NOT_FOUND, message))
+}
+
+fn batch_output_target(
+    placement: &RequestedOutputPlacement,
+    dataset: &str,
+    multiple: bool,
+) -> Result<JobOutputTarget, ApiError> {
+    match placement {
+        RequestedOutputPlacement::DefinitionDefault => Ok(JobOutputTarget::InInputDataset {
+            group_name: None,
+            conflict_policy: newvolim_protocol::JobOutputConflictPolicy::Fail,
+        }),
+        RequestedOutputPlacement::InputDataset {
+            namespace,
+            conflict_policy,
+        } => Ok(JobOutputTarget::InInputDataset {
+            group_name: (!namespace.is_empty()).then(|| namespace.clone()),
+            conflict_policy: *conflict_policy,
+        }),
+        RequestedOutputPlacement::ConfiguredRoot {
+            root_id,
+            relative_name_template,
+            conflict_policy,
+        } => {
+            if multiple && !relative_name_template.contains("{dataset}") {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "per-dataset output templates must contain {dataset}".into(),
+                ));
+            }
+            Ok(JobOutputTarget::SeparateDataset {
+                configured_root_id: root_id.0.clone(),
+                relative_name: relative_name_template.replace("{dataset}", dataset),
+                conflict_policy: *conflict_policy,
+            })
+        }
+    }
+}
+
+fn selected_batch_datasets(inputs: &JobInputSelection) -> Result<Vec<DatasetInputRef>, ApiError> {
+    let JobInputSelection::Datasets { datasets } = inputs else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "this batch endpoint currently accepts catalog datasets".into(),
+        ));
+    };
+    let mut datasets = datasets.clone();
+    datasets.sort_by_key(|dataset| dataset.ordinal);
+    if datasets
+        .windows(2)
+        .any(|pair| pair[0].ordinal == pair[1].ordinal)
+    {
+        return Err((StatusCode::BAD_REQUEST, "duplicate input ordinal".into()));
+    }
+    Ok(datasets)
+}
+
+fn batch_requests(
+    state: &AppState,
+    submission: &JobBatchSubmission,
+) -> Result<(JobBatchMode, Vec<JobSubmission>), ApiError> {
+    let definition = state
+        .jobs
+        .definitions()
+        .into_iter()
+        .find(|definition| definition.id == submission.definition_id.0)
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "unknown job definition".into()))?;
+    if definition.version != submission.definition_version.0 {
+        return Err((
+            StatusCode::CONFLICT,
+            "job definition version changed".into(),
+        ));
+    }
+    if submission.resources.profile_id != definition.profile.profile_id
+        || submission
+            .resources
+            .maximum_memory_per_node
+            .is_some_and(|memory| memory > definition.profile.maximum_memory_per_node)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "requested resources exceed the selected server profile".into(),
+        ));
+    }
+    let compatibility = compatibility_for(
+        state,
+        &JobCompatibilityRequest {
+            definition_id: submission.definition_id.clone(),
+            definition_version: submission.definition_version,
+            inputs: submission.inputs.clone(),
+            payload: submission.payload.clone(),
+        },
+    );
+    if !compatibility.compatible {
+        return Err((
+            StatusCode::CONFLICT,
+            serde_json::to_string(&compatibility)
+                .unwrap_or_else(|_| "inputs are incompatible".into()),
+        ));
+    }
+    let datasets = selected_batch_datasets(&submission.inputs)?;
+    let (_, _, mode) = job_contracts(&definition.id);
+    let output_placement = submission.output.clone();
+    let requests = match mode {
+        JobBatchMode::MapEach => datasets
+            .iter()
+            .map(|dataset| {
+                Ok(JobSubmission {
+                    definition_id: definition.id.clone(),
+                    input_dataset: dataset.dataset_id.0.clone(),
+                    payload: submission.payload.clone(),
+                    output: batch_output_target(
+                        &output_placement,
+                        &dataset.dataset_id.0,
+                        datasets.len() > 1,
+                    )?,
+                })
+            })
+            .collect::<Result<Vec<_>, ApiError>>()?,
+        JobBatchMode::Reduce if definition.id == "dataset.register-merge" => {
+            let first = datasets.first().ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "registration needs a fixed dataset".into(),
+                )
+            })?;
+            let mut payload = submission.payload.clone();
+            let object = payload.as_object_mut().ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "registration payload must be an object".into(),
+                )
+            })?;
+            object.insert(
+                "movingDatasets".into(),
+                serde_json::to_value(
+                    datasets
+                        .iter()
+                        .skip(1)
+                        .map(|dataset| dataset.dataset_id.0.clone())
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            );
+            vec![JobSubmission {
+                definition_id: definition.id,
+                input_dataset: first.dataset_id.0.clone(),
+                payload,
+                output: batch_output_target(&output_placement, &first.dataset_id.0, false)?,
+            }]
+        }
+        JobBatchMode::Reduce => {
+            return Err((
+                StatusCode::NOT_IMPLEMENTED,
+                "this reduce job still requires its definition-specific V1 payload".into(),
+            ));
+        }
+        JobBatchMode::CoupledMap | JobBatchMode::Single => {
+            return Err((
+                StatusCode::NOT_IMPLEMENTED,
+                "batch mode is not implemented".into(),
+            ));
+        }
+    };
+    // Validate every dataset, payload and output location before the first child is admitted.
+    for request in &requests {
+        let root = state.resolve_dataset(&request.input_dataset)?;
+        state
+            .jobs
+            .preflight_submission(request, &root)
+            .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    }
+    Ok((mode, requests))
+}
+
+async fn submit_job_batch(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    Json(submission): Json<JobBatchSubmission>,
+) -> Result<(StatusCode, Json<JobBatchSubmissionResult>), ApiError> {
+    if submission.launch_draft_id.is_some() != submission.launch_draft_revision.is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "launchDraftId and launchDraftRevision must be supplied together".into(),
+        ));
+    }
+    if let (Some(id), Some(revision)) = (
+        &submission.launch_draft_id,
+        submission.launch_draft_revision,
+    ) {
+        let draft = state
+            .jobs
+            .launch_draft(&identity.0, &id.0)
+            .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+        if draft.revision != revision
+            || draft.definition_id != submission.definition_id
+            || draft.definition_version != submission.definition_version
+            || draft.inputs != submission.inputs
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "launch draft changed before submission".into(),
+            ));
+        }
+    }
+    let (mode, requests) = batch_requests(&state, &submission)?;
+    let mut children = Vec::with_capacity(requests.len());
+    for request in requests {
+        let input = request.input_dataset.clone();
+        let (_, Json(summary)) = submit_job(
+            State(state.clone()),
+            Extension(identity.clone()),
+            Json(request),
+        )
+        .await?;
+        children.push((summary.id, Some(input)));
+    }
+    let result = state
+        .jobs
+        .save_batch(
+            &identity.0,
+            &submission.definition_id.0,
+            submission.definition_version.0,
+            mode,
+            children,
+        )
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    if let (Some(id), Some(revision)) =
+        (submission.launch_draft_id, submission.launch_draft_revision)
+    {
+        state
+            .jobs
+            .mark_launch_draft_submitted(&identity.0, &id.0, revision, result.batch_id.clone())
+            .map_err(|message| (StatusCode::CONFLICT, message))?;
+    }
+    Ok((StatusCode::ACCEPTED, Json(result)))
+}
+
+fn summarize_batch(state: &AppState, owner: &str, id: &str) -> Result<JobBatchSummary, ApiError> {
+    let (definition_id, definition_version, batch) = state
+        .jobs
+        .batch_record(owner, id)
+        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+    let mut queued = 0_u32;
+    let mut running = 0_u32;
+    let mut succeeded = 0_u32;
+    let mut failed = 0_u32;
+    let mut cancelled = 0_u32;
+    let mut cancelling = false;
+    for child in &batch.jobs {
+        let detail = state
+            .jobs
+            .detail(&child.job_id.0)
+            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        match detail.summary.state {
+            newvolim_protocol::JobLifecycleState::Accepted => queued += 1,
+            newvolim_protocol::JobLifecycleState::Starting
+            | newvolim_protocol::JobLifecycleState::Running
+            | newvolim_protocol::JobLifecycleState::Paused
+            | newvolim_protocol::JobLifecycleState::AwaitingReview
+            | newvolim_protocol::JobLifecycleState::Cleaning => running += 1,
+            newvolim_protocol::JobLifecycleState::Cancelling => {
+                running += 1;
+                cancelling = true;
+            }
+            newvolim_protocol::JobLifecycleState::Succeeded => succeeded += 1,
+            newvolim_protocol::JobLifecycleState::Cancelled => cancelled += 1,
+            newvolim_protocol::JobLifecycleState::Failed
+            | newvolim_protocol::JobLifecycleState::Lost
+            | newvolim_protocol::JobLifecycleState::CleanupFailed => failed += 1,
+        }
+    }
+    let total = batch.jobs.len().try_into().unwrap_or(u32::MAX);
+    let state_value = if cancelling {
+        JobBatchState::Cancelling
+    } else if succeeded == total {
+        JobBatchState::Succeeded
+    } else if cancelled == total {
+        JobBatchState::Cancelled
+    } else if failed == total {
+        JobBatchState::Failed
+    } else if succeeded + failed + cancelled == total {
+        JobBatchState::PartialFailure
+    } else if running > 0 {
+        JobBatchState::Running
+    } else {
+        JobBatchState::Accepted
+    };
+    Ok(JobBatchSummary {
+        batch_id: batch.batch_id,
+        definition_id: JobDefinitionId(definition_id),
+        definition_version: JobDefinitionVersion(definition_version),
+        mode: batch.mode,
+        state: state_value,
+        total,
+        queued,
+        running,
+        succeeded,
+        failed,
+        cancelled,
+    })
+}
+
+async fn job_batch_summary(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<JobBatchSummary>, ApiError> {
+    summarize_batch(&state, &identity.0, &id).map(Json)
+}
+
+async fn cancel_job_batch(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<JobBatchSummary>, ApiError> {
+    let batch = state
+        .jobs
+        .batch(&identity.0, &id)
+        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+    for child in batch.jobs {
+        if state
+            .jobs
+            .detail(&child.job_id.0)
+            .is_ok_and(|detail| !detail.summary.state.terminal())
+        {
+            state
+                .jobs
+                .cancel(&child.job_id.0)
+                .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        }
+    }
+    summarize_batch(&state, &identity.0, &id).map(Json)
 }
 
 async fn job_output_roots(State(state): State<AppState>) -> Json<Vec<JobOutputRootSummary>> {
@@ -6934,6 +8760,8 @@ async fn job_artifact(
         "video/webm"
     } else if name.ends_with(".png") {
         "image/png"
+    } else if name.ends_with(".csv") {
+        "text/csv; charset=utf-8"
     } else if name.ends_with(".json") {
         "application/json"
     } else {
@@ -7299,10 +9127,22 @@ async fn clear_completed_jobs(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
 ) -> Result<Json<Vec<String>>, ApiError> {
-    let cleared = state
+    let (cleared, retired_directories) = state
         .jobs
         .clear_completed()
         .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    if !retired_directories.is_empty() {
+        tokio::task::spawn_blocking(move || {
+            for directory in retired_directories {
+                if let Err(error) = std::fs::remove_dir_all(&directory) {
+                    eprintln!(
+                        "warning: could not remove retired job directory {}: {error}",
+                        directory.display()
+                    );
+                }
+            }
+        });
+    }
     state
         .auth
         .record_job_tombstones(&cleared, &identity.0)
@@ -7316,6 +9156,393 @@ async fn clear_completed_jobs(
 }
 
 async fn list_datasets(State(state): State<AppState>) -> Result<Json<DatasetList>, ApiError> {
+    state.dataset_list().map(Json)
+}
+
+fn catalog_source_root(
+    state: &AppState,
+    source_id: &str,
+    require_writable: bool,
+) -> Result<PathBuf, ApiError> {
+    let source = state
+        .registry_config
+        .sources
+        .iter()
+        .find(|source| source.id == source_id)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown catalog source".into()))?;
+    if require_writable && !source.writable {
+        return Err((StatusCode::FORBIDDEN, "catalog source is read-only".into()));
+    }
+    let root = source.root.as_ref().ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "this catalog source has no directory root".into(),
+        )
+    })?;
+    root.canonicalize().map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("open catalog root: {error}"),
+        )
+    })
+}
+
+fn validate_catalog_components(components: &[String]) -> Result<(), ApiError> {
+    if components.len() > 128 {
+        return Err((StatusCode::BAD_REQUEST, "directory path is too deep".into()));
+    }
+    for component in components {
+        if component.is_empty()
+            || component.len() > 255
+            || component == "."
+            || component == ".."
+            || component.contains('/')
+            || component.contains('\\')
+            || component.chars().any(char::is_control)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("invalid directory component {component:?}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn catalog_directory(root: &Path, components: &[String]) -> Result<PathBuf, ApiError> {
+    validate_catalog_components(components)?;
+    let joined = components
+        .iter()
+        .fold(root.to_owned(), |path, part| path.join(part));
+    let canonical = joined.canonicalize().map_err(|error| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("destination directory does not exist: {error}"),
+        )
+    })?;
+    if !canonical.starts_with(root) || !canonical.is_dir() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "destination is outside the catalog root or is not a directory".into(),
+        ));
+    }
+    if catalog_path_is_inside_zarr(root, &canonical) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "destination is inside an OME-Zarr dataset".into(),
+        ));
+    }
+    Ok(canonical)
+}
+
+fn is_zarr_container(path: &Path) -> bool {
+    let named_zarr = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".zarr"));
+    named_zarr
+        || path.join("zarr.json").is_file()
+        || path.join(".zgroup").is_file()
+        || path.join(".zarray").is_file()
+        || path.join(".zmetadata").is_file()
+}
+
+fn catalog_path_is_inside_zarr(root: &Path, path: &Path) -> bool {
+    let mut current = path;
+    while current != root {
+        if is_zarr_container(current) {
+            return true;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent;
+    }
+    false
+}
+
+fn catalog_directories(root: &Path) -> Result<Vec<Vec<String>>, String> {
+    let mut directories = Vec::new();
+    catalog_directory_branch(root, root, 0, &mut directories)?;
+    directories.sort();
+    Ok(directories)
+}
+
+/// Return whether this branch is useful as catalog structure: it contains an OME-Zarr dataset or
+/// an actually empty destination. Directories containing only unrelated files are deliberately not
+/// offered by the move picker.
+fn catalog_directory_branch(
+    root: &Path,
+    directory: &Path,
+    depth: usize,
+    directories: &mut Vec<Vec<String>>,
+) -> Result<bool, String> {
+    if depth > 128 {
+        return Ok(false);
+    }
+    let children = match std::fs::read_dir(directory) {
+        Ok(children) => children,
+        Err(error) if directory == root => return Err(error.to_string()),
+        Err(_) => return Ok(false),
+    };
+    let mut has_entry = false;
+    let mut relevant_descendant = false;
+    for child in children {
+        let child = child.map_err(|error| error.to_string())?;
+        has_entry = true;
+        let kind = child.file_type().map_err(|error| error.to_string())?;
+        if !kind.is_dir() || kind.is_symlink() {
+            continue;
+        }
+        let path = child.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if is_zarr_container(&path) {
+            relevant_descendant = true;
+            continue;
+        }
+        relevant_descendant |= catalog_directory_branch(root, &path, depth + 1, directories)?;
+    }
+
+    let relevant = !has_entry || relevant_descendant;
+    if relevant && directory != root {
+        let relative = directory
+            .strip_prefix(root)
+            .map_err(|error| error.to_string())?;
+        directories.push(
+            relative
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                .collect(),
+        );
+        if directories.len() >= 100_000 {
+            return Err("catalog contains more than 100,000 directories".into());
+        }
+    }
+    Ok(relevant)
+}
+
+async fn list_catalog_directories(
+    State(state): State<AppState>,
+    AxumPath(source): AxumPath<String>,
+) -> Result<Json<CatalogDirectoryList>, ApiError> {
+    let root = catalog_source_root(&state, &source, false)?;
+    let listed = scoped_blocking(move || catalog_directories(&root))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "directory listing task failed".into(),
+            )
+        })?
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    Ok(Json(CatalogDirectoryList {
+        source_id: source,
+        directories: listed,
+    }))
+}
+
+async fn create_catalog_directory(
+    State(state): State<AppState>,
+    Json(request): Json<CatalogCreateDirectoryRequest>,
+) -> Result<Json<CatalogDirectoryList>, ApiError> {
+    validate_catalog_components(std::slice::from_ref(&request.name))?;
+    let root = catalog_source_root(&state, &request.source_id, true)?;
+    let parent = catalog_directory(&root, &request.parent)?;
+    let target = parent.join(&request.name);
+    let _gate = state.catalog_scan.gate.lock().map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "catalog mutation gate failed".into(),
+        )
+    })?;
+    if target.exists() {
+        return Err((StatusCode::CONFLICT, "directory already exists".into()));
+    }
+    std::fs::create_dir(&target).map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("create directory: {error}"),
+        )
+    })?;
+    let directories = catalog_directories(&root)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    Ok(Json(CatalogDirectoryList {
+        source_id: request.source_id,
+        directories,
+    }))
+}
+
+fn move_catalog_paths(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    let mut completed = Vec::<(PathBuf, PathBuf)>::new();
+    for (source, target) in pairs {
+        if target.exists() {
+            return Err(format!("destination already exists: {}", target.display()));
+        }
+        if let Err(error) = std::fs::rename(source, target) {
+            let mut rollback_errors = Vec::new();
+            for (moved_source, moved_target) in completed.iter().rev() {
+                if let Err(rollback) = std::fs::rename(moved_target, moved_source) {
+                    rollback_errors.push(rollback.to_string());
+                }
+            }
+            return Err(if rollback_errors.is_empty() {
+                format!("move {}: {error}", source.display())
+            } else {
+                format!(
+                    "move {}: {error}; rollback also failed: {}",
+                    source.display(),
+                    rollback_errors.join("; ")
+                )
+            });
+        }
+        completed.push((source.clone(), target.clone()));
+    }
+    Ok(())
+}
+
+async fn move_catalog_datasets(
+    State(state): State<AppState>,
+    Json(request): Json<CatalogMoveDatasetsRequest>,
+) -> Result<Json<DatasetList>, ApiError> {
+    if request.datasets.is_empty() || request.datasets.len() > 10_000 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "select between one and 10,000 datasets".into(),
+        ));
+    }
+    let root = catalog_source_root(&state, &request.source_id, true)?;
+    let destination = catalog_directory(&root, &request.destination)?;
+    let entries = state
+        .dataset_entries
+        .read()
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "dataset listing lock failed".into(),
+            )
+        })?
+        .clone();
+    let datasets = state
+        .datasets
+        .read()
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "dataset registry lock failed".into(),
+            )
+        })?
+        .clone();
+    let mut sources = Vec::<PathBuf>::new();
+    for name in &request.datasets {
+        let entry = entries
+            .iter()
+            .find(|entry| &entry.name == name)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("unknown dataset {name}")))?;
+        if entry.source_id != request.source_id || entry.overlay_of.is_some() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("dataset {name} is not a movable image in this source"),
+            ));
+        }
+        let source = datasets
+            .get(name)
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    format!("dataset {name} is unavailable"),
+                )
+            })?
+            .canonicalize()
+            .map_err(|error| (StatusCode::BAD_REQUEST, format!("open {name}: {error}")))?;
+        if source == root || !source.starts_with(&root) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("dataset {name} is not contained by its catalog root"),
+            ));
+        }
+        let mut ancestor = source.parent();
+        while let Some(path) = ancestor {
+            if path == root {
+                break;
+            }
+            if is_zarr_container(path) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("dataset {name} is an image group inside another Zarr container"),
+                ));
+            }
+            ancestor = path.parent();
+        }
+        if !sources.contains(&source) {
+            sources.push(source);
+        }
+    }
+    for (index, left) in sources.iter().enumerate() {
+        if sources
+            .iter()
+            .enumerate()
+            .any(|(other, right)| index != other && right.starts_with(left))
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "selection contains nested dataset directories".into(),
+            ));
+        }
+        if destination.starts_with(left) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "cannot move a dataset into itself".into(),
+            ));
+        }
+    }
+    let mut targets = HashSet::new();
+    let mut pairs = Vec::new();
+    for source in sources {
+        let file_name = source.file_name().ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "dataset has no directory name".into(),
+            )
+        })?;
+        let target = destination.join(file_name);
+        if target == source {
+            return Err((
+                StatusCode::CONFLICT,
+                "dataset is already in that directory".into(),
+            ));
+        }
+        if target.exists() || !targets.insert(target.clone()) {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "destination already contains {}",
+                    file_name.to_string_lossy()
+                ),
+            ));
+        }
+        pairs.push((source, target));
+    }
+    let mutation_gate = state.catalog_scan.gate.clone();
+    scoped_blocking(move || {
+        let _gate = mutation_gate
+            .lock()
+            .map_err(|_| "catalog mutation gate failed".to_owned())?;
+        move_catalog_paths(&pairs)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "dataset move task failed".into(),
+        )
+    })?
+    .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    rescan_datasets_impl(state.clone(), true, false, CatalogScanMode::Publication).await?;
     state.dataset_list().map(Json)
 }
 
@@ -7344,13 +9571,24 @@ async fn refresh_dataset_metadata_catalog(
                 )
             })?
             .clone();
-        hydrate_dataset_metadata(&mut entries, &datasets);
+        hydrate_dataset_metadata(
+            &mut entries,
+            &datasets,
+            &worker_state.registry_config.catalog_index,
+            true,
+        );
         *worker_state.dataset_entries.write().map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "dataset listing lock failed".into(),
             )
         })? = entries;
+        persist_live_catalog_snapshot(&worker_state).map_err(|message| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("persist metadata catalog: {message}"),
+            )
+        })?;
         worker_state.dataset_list().map(Json)
     })
     .await
@@ -8850,7 +11088,7 @@ fn ellipse_boundary(bounds: [f64; 4], scale: f64) -> Vec<[f64; 2]> {
 
 /// A cheap catalog row. It is safe to return with the dataset list because it contains no
 /// per-well metadata and never opens image arrays.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PlateListEntry {
     id: String,
@@ -8864,15 +11102,16 @@ struct PlateListEntry {
     acquisition_count: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct PlateRecord {
     summary: PlateListEntry,
     directory: PathBuf,
     metadata: serde_json::Value,
+    #[serde(skip, default)]
     detail: Option<PlateDetail>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct PlateCatalog {
     records: Vec<PlateRecord>,
 }
@@ -9250,30 +11489,165 @@ fn plate_detail(
     }
 }
 
-async fn rescan_datasets(State(state): State<AppState>) -> Result<Json<DatasetList>, ApiError> {
-    let scan_state = state.clone();
-    scoped_blocking(move || {
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogRescanQuery {
+    #[serde(default)]
+    full: bool,
+}
+
+async fn catalog_scan_status(
+    State(state): State<AppState>,
+) -> Result<Json<CatalogScanStatus>, ApiError> {
+    Ok(Json(state.catalog_scan.status()))
+}
+
+fn mark_catalog_scan_failed(state: &AppState, message: String) {
+    if let Ok(mut status) = state.catalog_scan.status.write() {
+        let now = unix_now_ms();
+        status.running = false;
+        status.phase = "failed".into();
+        status.completed_at_ms = Some(now);
+        status.elapsed_ms = status
+            .started_at_ms
+            .map(|started| now.saturating_sub(started));
+        status.error = Some(message);
+    }
+}
+
+async fn rescan_datasets(
+    State(state): State<AppState>,
+    Query(query): Query<CatalogRescanQuery>,
+) -> Result<(StatusCode, Json<CatalogScanStatus>), ApiError> {
+    let mode = if query.full {
+        CatalogScanMode::FullAudit
+    } else {
+        CatalogScanMode::Incremental
+    };
+    {
+        let mut status = state.catalog_scan.status.write().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "catalog scan lock failed".into(),
+            )
+        })?;
+        if status.running {
+            return Ok((StatusCode::ACCEPTED, Json(status.clone())));
+        }
+        status.running = true;
+        status.mode = mode;
+        status.phase = "queued".into();
+        status.started_at_ms = Some(unix_now_ms());
+        status.completed_at_ms = None;
+        status.elapsed_ms = None;
+        status.error = None;
+    }
+    let worker = state.clone();
+    tokio::spawn(async move {
+        if let Err((_, message)) =
+            rescan_datasets_impl(worker.clone(), true, query.full, mode).await
+        {
+            mark_catalog_scan_failed(&worker, message);
+        }
+    });
+    Ok((StatusCode::ACCEPTED, Json(state.catalog_scan.status())))
+}
+
+async fn rescan_datasets_impl(
+    scan_state: AppState,
+    invalidate_features: bool,
+    full_audit: bool,
+    mode: CatalogScanMode,
+) -> Result<CatalogScanStatus, ApiError> {
+    let task_state = scan_state.clone();
+    let result = scoped_blocking(move || {
+        let _gate = task_state.catalog_scan.gate.lock().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "catalog gate failed".into(),
+            )
+        })?;
+        if let Ok(mut status) = task_state.catalog_scan.status.write() {
+            status.phase = "discovering".into();
+        }
+        let scan_state = &task_state;
         let config = &scan_state.registry_config;
-        let mut datasets = parse_dataset_registry(
-            config.explicit.clone(),
-            config.directories.clone(),
-            &config.output_roots,
-            &config.policy,
-        )
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-        let overlays = register_overlays(&mut datasets, &config.listing_roots, &config.policy);
-        let plate_catalog = discover_plate_catalog(&config.sources);
+        let (datasets, overlays, plate_catalog, manifests) =
+            build_incremental_registry(config, full_audit)
+                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
         config
             .collections
-            .replace_from_roots(&config.analysis_roots)
+            .replace_from_manifests(&manifests)
             .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        if let Ok(mut status) = scan_state.catalog_scan.status.write() {
+            status.phase = "metadata".into();
+        }
         let mut entries = with_overlay_entries(
             dataset_list_entries(&datasets, &config.sources),
             &datasets,
             &overlays,
             &config.sources,
         );
-        hydrate_dataset_metadata(&mut entries, &datasets);
+        let (metadata_reused, metadata_loaded) =
+            hydrate_dataset_metadata(&mut entries, &datasets, &config.catalog_index, full_audit);
+        let old_datasets = scan_state
+            .datasets
+            .read()
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "dataset registry lock failed".into(),
+                )
+            })?
+            .clone();
+        let old_overlays = scan_state
+            .overlays
+            .read()
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "overlay registry lock failed".into(),
+                )
+            })?
+            .clone();
+        let feature_root = |name: &str,
+                            dataset_map: &HashMap<String, PathBuf>,
+                            overlay_map: &HashMap<String, PathBuf>| {
+            overlay_map
+                .get(name)
+                .or_else(|| dataset_map.get(name))
+                .cloned()
+        };
+        let mut changed_roots = HashSet::new();
+        for name in old_datasets
+            .keys()
+            .chain(datasets.keys())
+            .collect::<HashSet<_>>()
+        {
+            let old = feature_root(name, &old_datasets, &old_overlays);
+            let new = feature_root(name, &datasets, &overlays);
+            if old != new {
+                changed_roots.extend(old);
+                changed_roots.extend(new);
+            }
+        }
+        let revision = scan_state
+            .catalog_scan
+            .status()
+            .catalog_revision
+            .saturating_add(1);
+        let persisted =
+            persisted_catalog_snapshot(&datasets, &overlays, &entries, &plate_catalog, &manifests);
+        config
+            .catalog_index
+            .save_snapshot(revision, unix_now_ms(), &persisted)
+            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        let dataset_count = datasets.len();
+        if let Some(path) = config.snapshot_path.as_deref() {
+            if let Err(message) = save_catalog_snapshot(path, &datasets, &overlays) {
+                eprintln!("catalog snapshot was not saved: {message}");
+            }
+        }
         *scan_state.datasets.write().map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -9298,16 +11672,38 @@ async fn rescan_datasets(State(state): State<AppState>) -> Result<Json<DatasetLi
                 "plate catalog lock failed".into(),
             )
         })? = plate_catalog;
-        scan_state
-            .features
-            .invalidate_discovery()
-            .map_err(|message| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("feature cache invalidation failed: {message}"),
-                )
-            })?;
-        scan_state.dataset_list().map(Json)
+        if invalidate_features {
+            scan_state
+                .features
+                .invalidate_roots(&changed_roots)
+                .map_err(|message| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("feature cache invalidation failed: {message}"),
+                    )
+                })?;
+        }
+        let now = unix_now_ms();
+        let mut completed = scan_state.catalog_scan.status();
+        completed.catalog_revision = revision;
+        completed.running = false;
+        completed.mode = mode;
+        completed.phase = "complete".into();
+        completed.completed_at_ms = Some(now);
+        completed.elapsed_ms = completed
+            .started_at_ms
+            .map(|started| now.saturating_sub(started));
+        completed.datasets = dataset_count;
+        completed.metadata_reused = metadata_reused;
+        completed.metadata_loaded = metadata_loaded;
+        completed.error = None;
+        *scan_state.catalog_scan.status.write().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "catalog scan lock failed".into(),
+            )
+        })? = completed.clone();
+        Ok(completed)
     })
     .await
     .map_err(|_| {
@@ -9315,7 +11711,458 @@ async fn rescan_datasets(State(state): State<AppState>) -> Result<Json<DatasetLi
             StatusCode::INTERNAL_SERVER_ERROR,
             "dataset rescan task failed".into(),
         )
+    })?;
+    result
+}
+
+async fn publish_catalog_path(
+    state: AppState,
+    publication: DatasetPublication,
+) -> Result<CatalogScanStatus, ApiError> {
+    let task_state = state.clone();
+    scoped_blocking(move || {
+        let _gate = task_state.catalog_scan.gate.lock().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "catalog gate failed".into(),
+            )
+        })?;
+        let root = task_state
+            .registry_config
+            .policy
+            .authorize(&publication.root)
+            .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+        let source = task_state
+            .registry_config
+            .sources
+            .iter()
+            .filter(|source| {
+                source
+                    .root
+                    .as_ref()
+                    .is_some_and(|source_root| root.starts_with(source_root))
+            })
+            .max_by_key(|source| {
+                source
+                    .root
+                    .as_ref()
+                    .map_or(0, |root| root.components().count())
+            })
+            .cloned()
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "published dataset is outside every catalog source".into(),
+                )
+            })?;
+        if let Some(source_root) = source.root.as_ref() {
+            let cached_subtree = root
+                .strip_prefix(source_root)
+                .ok()
+                .and_then(|relative| relative.components().next())
+                .and_then(|component| match component {
+                    Component::Normal(name) => Some(source_root.join(name)),
+                    _ => None,
+                });
+            if let Some(cached_subtree) = cached_subtree {
+                task_state
+                    .registry_config
+                    .catalog_index
+                    .remove_subtree(&source.id, &cached_subtree)
+                    .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+            }
+        }
+        if let Ok(mut status) = task_state.catalog_scan.status.write() {
+            status.phase = "publishing".into();
+        }
+        let discovered = walk_catalog_subtree(&root, &source)
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        let mut datasets = task_state
+            .datasets
+            .read()
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "dataset registry lock failed".into(),
+                )
+            })?
+            .clone();
+        let mut overlays = task_state
+            .overlays
+            .read()
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "overlay registry lock failed".into(),
+                )
+            })?
+            .clone();
+        let single_dataset = discovered.datasets.len() == 1;
+        for path in &discovered.datasets {
+            let name = if path == &root || single_dataset {
+                publication.dataset_name.clone()
+            } else {
+                unified_dataset_name(&task_state.registry_config, &source, path)
+            };
+            datasets.insert(name, path.clone());
+        }
+        for overlay in &discovered.overlays {
+            let name = if overlay.root == root {
+                publication.dataset_name.clone()
+            } else {
+                unified_dataset_name(&task_state.registry_config, &source, &overlay.root)
+            };
+            let image = task_state
+                .registry_config
+                .policy
+                .authorize(&overlay.source)
+                .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+            datasets.insert(name.clone(), image);
+            overlays.insert(name, overlay.root.clone());
+        }
+        let mut plate_catalog = task_state
+            .registry_config
+            .plates
+            .read()
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "plate catalog lock failed".into(),
+                )
+            })?
+            .clone();
+        for record in discovered.plates {
+            plate_catalog
+                .records
+                .retain(|existing| existing.directory != record.directory);
+            plate_catalog.records.push(record);
+        }
+        plate_catalog
+            .records
+            .sort_by(|left, right| left.summary.path.cmp(&right.summary.path));
+        task_state
+            .registry_config
+            .collections
+            .upsert_manifests(&discovered.collection_manifests)
+            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        let old_entries = task_state
+            .dataset_entries
+            .read()
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "dataset listing lock failed".into(),
+                )
+            })?
+            .clone();
+        let old_metadata = old_entries
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .metadata
+                    .clone()
+                    .map(|metadata| (entry.name.clone(), (entry.absolute_path.clone(), metadata)))
+            })
+            .collect::<HashMap<_, _>>();
+        let mut entries = with_overlay_entries(
+            dataset_list_entries(&datasets, &task_state.registry_config.sources),
+            &datasets,
+            &overlays,
+            &task_state.registry_config.sources,
+        );
+        for entry in &mut entries {
+            if let Some((path, metadata)) = old_metadata.get(&entry.name) {
+                if path == &entry.absolute_path {
+                    entry.metadata = Some(metadata.clone());
+                }
+            }
+        }
+        let carried_metadata = entries
+            .iter()
+            .filter(|entry| entry.metadata.is_some())
+            .count();
+        let (cached_metadata, metadata_loaded) = hydrate_dataset_metadata(
+            &mut entries,
+            &datasets,
+            &task_state.registry_config.catalog_index,
+            false,
+        );
+        let mut manifests = task_state
+            .registry_config
+            .catalog_index
+            .load_snapshot::<PersistedCatalogSnapshot>()
+            .ok()
+            .flatten()
+            .map(|(_, snapshot)| snapshot.collection_manifests)
+            .unwrap_or_default();
+        manifests.extend(discovered.collection_manifests);
+        manifests.sort_unstable();
+        manifests.dedup();
+        let revision = task_state
+            .catalog_scan
+            .status()
+            .catalog_revision
+            .saturating_add(1);
+        let persisted =
+            persisted_catalog_snapshot(&datasets, &overlays, &entries, &plate_catalog, &manifests);
+        task_state
+            .registry_config
+            .catalog_index
+            .save_snapshot(revision, unix_now_ms(), &persisted)
+            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        if let Some(path) = task_state.registry_config.snapshot_path.as_deref() {
+            if let Err(message) = save_catalog_snapshot(path, &datasets, &overlays) {
+                eprintln!("catalog snapshot was not saved after publication: {message}");
+            }
+        }
+        let dataset_count = datasets.len();
+        *task_state.datasets.write().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "dataset registry lock failed".into(),
+            )
+        })? = datasets;
+        *task_state.overlays.write().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "overlay registry lock failed".into(),
+            )
+        })? = overlays;
+        *task_state.dataset_entries.write().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "dataset listing lock failed".into(),
+            )
+        })? = entries;
+        *task_state.registry_config.plates.write().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "plate catalog lock failed".into(),
+            )
+        })? = plate_catalog;
+        task_state
+            .features
+            .invalidate_roots(&HashSet::from([root]))
+            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        let now = unix_now_ms();
+        let mut completed = task_state.catalog_scan.status();
+        completed.catalog_revision = revision;
+        completed.running = false;
+        completed.mode = CatalogScanMode::Publication;
+        completed.phase = "complete".into();
+        completed.completed_at_ms = Some(now);
+        completed.elapsed_ms = completed
+            .started_at_ms
+            .map(|started| now.saturating_sub(started));
+        completed.datasets = dataset_count;
+        completed.metadata_reused = carried_metadata.saturating_add(cached_metadata);
+        completed.metadata_loaded = metadata_loaded;
+        completed.error = None;
+        *task_state.catalog_scan.status.write().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "catalog scan lock failed".into(),
+            )
+        })? = completed.clone();
+        Ok(completed)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "catalog publication task failed".into(),
+        )
     })?
+}
+
+const CATALOG_SNAPSHOT_VERSION: u32 = 1;
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CatalogSnapshot {
+    version: u32,
+    datasets: BTreeMap<String, String>,
+    overlays: BTreeMap<String, String>,
+}
+
+type RestoredCatalog = (
+    HashMap<String, PathBuf>,
+    HashMap<String, PathBuf>,
+    Vec<DatasetListEntry>,
+    PlateCatalog,
+    Vec<PathBuf>,
+);
+
+fn restore_persisted_catalog(
+    snapshot: PersistedCatalogSnapshot,
+    policy: &LocalSourcePolicy,
+) -> Result<RestoredCatalog, String> {
+    let load_paths = |paths: BTreeMap<String, String>| -> HashMap<String, PathBuf> {
+        paths
+            .into_iter()
+            .filter_map(|(name, path)| {
+                is_dataset_name(&name)
+                    .then(|| policy.authorize(path).ok())
+                    .flatten()
+                    .filter(|path| path.is_dir())
+                    .map(|path| (name, path))
+            })
+            .collect()
+    };
+    let datasets = load_paths(snapshot.datasets);
+    if datasets.is_empty() {
+        return Err("persistent catalog contains no authorized datasets".into());
+    }
+    let overlays = load_paths(snapshot.overlays)
+        .into_iter()
+        .filter(|(name, _)| datasets.contains_key(name))
+        .collect();
+    let available = datasets.keys().collect::<HashSet<_>>();
+    let entries = snapshot
+        .entries
+        .into_iter()
+        .filter(|entry| available.contains(&entry.name))
+        .collect();
+    let manifests = snapshot
+        .collection_manifests
+        .into_iter()
+        .filter_map(|path| policy.authorize(path).ok())
+        .filter(|path| path.is_file())
+        .collect();
+    Ok((datasets, overlays, entries, snapshot.plates, manifests))
+}
+
+fn persisted_catalog_snapshot(
+    datasets: &HashMap<String, PathBuf>,
+    overlays: &HashMap<String, PathBuf>,
+    entries: &[DatasetListEntry],
+    plates: &PlateCatalog,
+    manifests: &[PathBuf],
+) -> PersistedCatalogSnapshot {
+    PersistedCatalogSnapshot {
+        datasets: datasets
+            .iter()
+            .map(|(name, path)| (name.clone(), path.display().to_string()))
+            .collect(),
+        overlays: overlays
+            .iter()
+            .map(|(name, path)| (name.clone(), path.display().to_string()))
+            .collect(),
+        entries: entries.to_vec(),
+        plates: plates.clone(),
+        collection_manifests: manifests.to_vec(),
+    }
+}
+
+fn persist_live_catalog_snapshot(state: &AppState) -> Result<(), String> {
+    let datasets = state
+        .datasets
+        .read()
+        .map_err(|_| "dataset registry lock failed")?
+        .clone();
+    let overlays = state
+        .overlays
+        .read()
+        .map_err(|_| "overlay registry lock failed")?
+        .clone();
+    let entries = state
+        .dataset_entries
+        .read()
+        .map_err(|_| "dataset listing lock failed")?
+        .clone();
+    let plates = state
+        .registry_config
+        .plates
+        .read()
+        .map_err(|_| "plate catalog lock failed")?
+        .clone();
+    let manifests = state
+        .registry_config
+        .catalog_index
+        .load_snapshot::<PersistedCatalogSnapshot>()?
+        .map(|(_, snapshot)| snapshot.collection_manifests)
+        .unwrap_or_default();
+    let snapshot = persisted_catalog_snapshot(&datasets, &overlays, &entries, &plates, &manifests);
+    state.registry_config.catalog_index.save_snapshot(
+        state.catalog_scan.status().catalog_revision,
+        unix_now_ms(),
+        &snapshot,
+    )
+}
+
+fn load_catalog_snapshot(
+    path: &Path,
+    policy: &LocalSourcePolicy,
+) -> Result<(HashMap<String, PathBuf>, HashMap<String, PathBuf>), String> {
+    if !path.is_file() {
+        return Ok((HashMap::new(), HashMap::new()));
+    }
+    let snapshot: CatalogSnapshot = serde_json::from_reader(BufReader::new(
+        File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?,
+    ))
+    .map_err(|error| format!("parse {}: {error}", path.display()))?;
+    if snapshot.version != CATALOG_SNAPSHOT_VERSION {
+        return Err(format!(
+            "{} has version {}, expected {}",
+            path.display(),
+            snapshot.version,
+            CATALOG_SNAPSHOT_VERSION
+        ));
+    }
+    let load_paths = |paths: BTreeMap<String, String>| {
+        paths
+            .into_iter()
+            .filter_map(|(name, path)| {
+                if !is_dataset_name(&name) {
+                    return None;
+                }
+                policy
+                    .authorize(path)
+                    .ok()
+                    .filter(|path| path.is_dir())
+                    .map(|path| (name, path))
+            })
+            .collect::<HashMap<_, _>>()
+    };
+    Ok((load_paths(snapshot.datasets), load_paths(snapshot.overlays)))
+}
+
+fn save_catalog_snapshot(
+    path: &Path,
+    datasets: &HashMap<String, PathBuf>,
+    overlays: &HashMap<String, PathBuf>,
+) -> Result<(), String> {
+    let snapshot = CatalogSnapshot {
+        version: CATALOG_SNAPSHOT_VERSION,
+        datasets: datasets
+            .iter()
+            .map(|(name, path)| (name.clone(), path.display().to_string()))
+            .collect(),
+        overlays: overlays
+            .iter()
+            .map(|(name, path)| (name.clone(), path.display().to_string()))
+            .collect(),
+    };
+    let parent = path.parent().ok_or("catalog snapshot has no parent")?;
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("create {}: {error}", parent.display()))?;
+    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    let file = File::create(&temporary)
+        .map_err(|error| format!("create {}: {error}", temporary.display()))?;
+    let mut writer = BufWriter::new(file);
+    serde_json::to_writer(&mut writer, &snapshot)
+        .map_err(|error| format!("write {}: {error}", temporary.display()))?;
+    writer
+        .flush()
+        .map_err(|error| format!("flush {}: {error}", temporary.display()))?;
+    drop(writer);
+    std::fs::rename(&temporary, path).map_err(|error| {
+        format!(
+            "replace {} with {}: {error}",
+            path.display(),
+            temporary.display()
+        )
+    })
 }
 
 async fn list_collections(
@@ -10085,6 +12932,85 @@ async fn dataset_label_plane_tile(
     ))
 }
 
+async fn dataset_label_plane_ids(
+    State(state): State<AppState>,
+    AxumPath((dataset, label, plane, level, cut, tile_u, tile_v)): AxumPath<(
+        String,
+        String,
+        String,
+        usize,
+        u32,
+        u32,
+        u32,
+    )>,
+    Query(query): Query<LabelTileQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let started = Instant::now();
+    let plane = OrthogonalPlane::from_route_token(&plane).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "plane must be xy, xz, or yz".to_owned(),
+        )
+    })?;
+    let root = state.resolve_features(&dataset)?;
+    let features = state.features.clone();
+    features
+        .validate_identity_generation(
+            &root,
+            &label,
+            query.color_domain.as_ref(),
+            query.identity_generation.as_deref(),
+        )
+        .map_err(|message| (StatusCode::CONFLICT, message))?;
+    let tile = scoped_blocking(move || {
+        features.label_plane_id_tile_at(
+            &root,
+            &label,
+            plane,
+            level,
+            cut,
+            tile_u,
+            tile_v,
+            XY_TILE_EDGE,
+            query.t,
+            query.color_domain.as_ref(),
+        )
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "raw label tile task failed".to_owned(),
+        )
+    })?
+    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    let source_ms = started.elapsed().as_secs_f64() * 1_000.0;
+    let encode_started = Instant::now();
+    let bytes = tile
+        .encode()
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let encode_ms = encode_started.elapsed().as_secs_f64() * 1_000.0;
+    let server_timing = HeaderValue::try_from(format!(
+        "source;dur={source_ms:.3}, encode;dur={encode_ms:.3}"
+    ))
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not encode label timing header".to_owned(),
+        )
+    })?;
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            ),
+            (HeaderName::from_static("server-timing"), server_timing),
+        ],
+        bytes,
+    ))
+}
+
 #[derive(Deserialize)]
 struct LabelValueQuery {
     x: u32,
@@ -10145,6 +13071,7 @@ async fn dataset_objects(
             query.max.clamp(1, 100_000),
             query.toggled_only,
             gate.as_ref(),
+            query.include_values,
             query.t,
         )
     })
@@ -10230,6 +13157,42 @@ async fn dataset_tracking_lineage(
         features.tracking_lineage(root, &objects, track, query.up, query.down)
     })
     .await
+}
+
+async fn dataset_lineage_annotations(
+    State(state): State<AppState>,
+    AxumPath((dataset, objects)): AxumPath<(String, String)>,
+) -> Result<Json<newvolim_protocol::LineageAnnotationSnapshot>, ApiError> {
+    tracking_call(state, dataset, false, move |features, root| {
+        features.lineage_annotations(root, &objects)
+    })
+    .await
+}
+
+async fn mutate_dataset_lineage_annotations(
+    State(state): State<AppState>,
+    AxumPath((dataset, objects)): AxumPath<(String, String)>,
+    Json(request): Json<newvolim_protocol::LineageAnnotationMutation>,
+) -> Result<Json<newvolim_protocol::LineageAnnotationSnapshot>, ApiError> {
+    let root = state.resolve_features(&dataset)?;
+    let features = state.features.clone();
+    scoped_blocking(move || features.mutate_lineage_annotations(&root, &objects, request))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "lineage annotation task failed".into(),
+            )
+        })?
+        .map(Json)
+        .map_err(|message| {
+            let status = if message.starts_with("revision conflict:") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, message)
+        })
 }
 
 #[derive(Deserialize)]
@@ -10382,6 +13345,38 @@ async fn dataset_tracking_series(
     }
     tracking_call(state, dataset, false, move |features, root| {
         features.tracking_series(root, &objects, &tracks, &query.column)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct SeriesBatchQuery {
+    tracks: Vec<u64>,
+    columns: Vec<String>,
+}
+
+async fn dataset_tracking_series_batch(
+    State(state): State<AppState>,
+    AxumPath((dataset, objects)): AxumPath<(String, String)>,
+    Json(query): Json<SeriesBatchQuery>,
+) -> Result<Json<Vec<feature_store::FeatureSeries>>, ApiError> {
+    if query.tracks.len() > 2_000 || query.columns.len() > 8 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "at most 2000 tracks and 8 features per request".into(),
+        ));
+    }
+    tracking_call(state, dataset, false, move |features, root| {
+        query
+            .columns
+            .iter()
+            .map(|column| {
+                Ok(feature_store::FeatureSeries {
+                    column: column.clone(),
+                    lines: features.tracking_series(root, &objects, &query.tracks, column)?,
+                })
+            })
+            .collect()
     })
     .await
 }
@@ -11462,6 +14457,154 @@ fn parse_dataset_registry(
     Ok(datasets)
 }
 
+fn unified_dataset_name(
+    config: &RegistryConfig,
+    source: &CatalogSourceConfig,
+    path: &Path,
+) -> String {
+    let root = source.root.as_deref().unwrap_or(path);
+    if let Some(output) = config
+        .output_roots
+        .iter()
+        .find(|output| output.path == root && !config.directories.contains(&output.path))
+    {
+        let relative = path.strip_prefix(root).unwrap_or(path);
+        let relative = relative.to_string_lossy();
+        let relative = relative
+            .strip_suffix(".ome.zarr")
+            .or_else(|| relative.strip_suffix(".zarr"))
+            .unwrap_or(&relative);
+        stable_dataset_name(&format!("{}/{relative}", output.id))
+    } else {
+        discovered_dataset_name(root, path)
+    }
+}
+
+fn build_incremental_registry(
+    config: &RegistryConfig,
+    full_audit: bool,
+) -> Result<
+    (
+        HashMap<String, PathBuf>,
+        HashMap<String, PathBuf>,
+        PlateCatalog,
+        Vec<PathBuf>,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let mut datasets =
+        parse_dataset_registry(config.explicit.clone(), Vec::new(), &[], &config.policy).or_else(
+            |error| {
+                if config.explicit.is_empty() {
+                    Ok(HashMap::new())
+                } else {
+                    Err(error)
+                }
+            },
+        )?;
+    let explicit_paths = datasets.values().cloned().collect::<HashSet<_>>();
+    let mut overlays = HashMap::new();
+    let mut plates = Vec::new();
+    let mut manifests = Vec::new();
+    let mut discovered_image_paths = HashSet::new();
+    let mut source_results = Vec::new();
+    for source in &config.sources {
+        if source.root.is_none() {
+            continue;
+        }
+        let discovered = discover_catalog_source(source, &config.catalog_index, full_audit)?;
+        discovered_image_paths.extend(discovered.datasets.iter().cloned());
+        source_results.push((source, discovered));
+    }
+    for (source, discovered) in &source_results {
+        for path in &discovered.datasets {
+            if explicit_paths.contains(path) || datasets.values().any(|value| value == path) {
+                continue;
+            }
+            let name = unified_dataset_name(config, source, path);
+            if let Some(previous) = datasets.insert(name.clone(), path.clone()) {
+                return Err(format!(
+                    "discovered dataset name `{name}` is ambiguous between {} and {}",
+                    previous.display(),
+                    path.display()
+                )
+                .into());
+            }
+        }
+        plates.extend(discovered.plates.clone());
+        manifests.extend(
+            discovered
+                .collection_manifests
+                .iter()
+                .filter(|path| {
+                    config
+                        .analysis_roots
+                        .iter()
+                        .any(|root| path.starts_with(root))
+                })
+                .cloned(),
+        );
+    }
+    for (source, discovered) in source_results {
+        for overlay in discovered.overlays {
+            let image = config.policy.authorize(&overlay.source)?;
+            if !discovered_image_paths.contains(&image) && !declares_multiscales(&image)? {
+                eprintln!(
+                    "overlay {} refused: source {} is not an NGFF image",
+                    overlay.root.display(),
+                    image.display()
+                );
+                continue;
+            }
+            let name = unified_dataset_name(config, source, &overlay.root);
+            if datasets.contains_key(&name) || overlays.contains_key(&name) {
+                eprintln!(
+                    "overlay {} refused: dataset name `{name}` is taken",
+                    overlay.root.display()
+                );
+                continue;
+            }
+            datasets.insert(name.clone(), image);
+            overlays.insert(name, overlay.root);
+        }
+    }
+    // Analysis roots may be outside every image source. Walk those roots with the same scanner,
+    // but retain only collection manifests.
+    for (index, root) in config.analysis_roots.iter().enumerate() {
+        if config
+            .sources
+            .iter()
+            .filter_map(|source| source.root.as_ref())
+            .any(|source| root.starts_with(source))
+        {
+            continue;
+        }
+        let source = CatalogSourceConfig {
+            id: format!("analysis-{index}"),
+            display_name: "Analysis".into(),
+            root: Some(root.clone()),
+            writable: false,
+        };
+        manifests.extend(
+            discover_catalog_source(&source, &config.catalog_index, full_audit)?
+                .collection_manifests,
+        );
+    }
+    plates.sort_by(|left, right| left.summary.path.cmp(&right.summary.path));
+    plates.dedup_by(|left, right| left.directory == right.directory);
+    manifests.sort_unstable();
+    manifests.dedup();
+    if datasets.is_empty() {
+        return Err("configure at least one --dataset or catalog source".into());
+    }
+    Ok((
+        datasets,
+        overlays,
+        PlateCatalog { records: plates },
+        manifests,
+    ))
+}
+
 fn catalog_source_display_name(id: &str) -> String {
     let words = id.replace(['-', '_'], " ");
     let mut chars = words.chars();
@@ -11591,6 +14734,322 @@ fn parse_job_output_roots(
     Ok(roots)
 }
 
+/// Everything discoverable during one filesystem pass. Paths, rather than browser IDs, are
+/// cached so naming and authorization remain deterministic when configuration changes.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct UnifiedCatalogDiscovery {
+    datasets: Vec<PathBuf>,
+    overlays: Vec<DiscoveredOverlay>,
+    plates: Vec<PlateRecord>,
+    collection_manifests: Vec<PathBuf>,
+}
+
+impl UnifiedCatalogDiscovery {
+    fn append(&mut self, mut other: Self) {
+        self.datasets.append(&mut other.datasets);
+        self.overlays.append(&mut other.overlays);
+        self.plates.append(&mut other.plates);
+        self.collection_manifests
+            .append(&mut other.collection_manifests);
+    }
+
+    fn sort(&mut self) {
+        self.datasets.sort_unstable();
+        self.datasets.dedup();
+        self.overlays.sort_unstable_by(|a, b| a.root.cmp(&b.root));
+        self.overlays.dedup_by(|a, b| a.root == b.root);
+        self.plates
+            .sort_by(|a, b| a.summary.path.cmp(&b.summary.path));
+        self.plates.dedup_by(|a, b| a.directory == b.directory);
+        self.collection_manifests.sort_unstable();
+        self.collection_manifests.dedup();
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct DiscoveredOverlay {
+    root: PathBuf,
+    source: PathBuf,
+}
+
+#[derive(Debug)]
+struct GroupFacts {
+    attributes: serde_json::Value,
+    node_type: Option<String>,
+}
+
+fn read_group_facts(directory: &Path) -> Result<Option<GroupFacts>, Box<dyn std::error::Error>> {
+    for (file, nested) in [("zarr.json", true), (".zattrs", false)] {
+        let path = directory.join(file);
+        if !path.is_file() {
+            continue;
+        }
+        let document: serde_json::Value =
+            serde_json::from_reader(BufReader::new(std::fs::File::open(path)?))?;
+        let node_type = document
+            .get("node_type")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let attributes = if nested {
+            document
+                .get("attributes")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null)
+        } else {
+            document
+        };
+        return Ok(Some(GroupFacts {
+            attributes,
+            node_type,
+        }));
+    }
+    Ok(None)
+}
+
+fn facts_declare_multiscales(facts: &GroupFacts) -> bool {
+    facts
+        .attributes
+        .get("multiscales")
+        .or_else(|| {
+            facts
+                .attributes
+                .get("ome")
+                .and_then(|ome| ome.get("multiscales"))
+        })
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|items| !items.is_empty())
+}
+
+fn facts_overlay_source(directory: &Path, facts: &GroupFacts) -> Option<PathBuf> {
+    let overlay = facts.attributes.get("overlay")?;
+    if overlay.get("version").and_then(serde_json::Value::as_u64) != Some(1) {
+        return None;
+    }
+    let source = PathBuf::from(overlay.get("source")?.as_str()?);
+    let source = if source.is_absolute() {
+        source
+    } else {
+        directory.join(source)
+    };
+    source.canonicalize().ok()
+}
+
+fn plate_record_from_metadata(
+    source: &CatalogSourceConfig,
+    directory: &Path,
+    plate: serde_json::Value,
+) -> PlateRecord {
+    let root = source.root.as_deref().unwrap_or(directory);
+    let mut path = directory
+        .strip_prefix(root)
+        .unwrap_or(directory)
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(value) => value.to_str().map(str::to_owned),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if let Some(leaf) = path.last_mut() {
+        *leaf = leaf
+            .strip_suffix(".ome.zarr")
+            .or_else(|| leaf.strip_suffix(".zarr"))
+            .unwrap_or(leaf)
+            .to_owned();
+    }
+    let names = |key: &str| {
+        plate
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, Vec::len)
+    };
+    let mut digest = Sha256::new();
+    digest.update(directory.to_string_lossy().as_bytes());
+    let digest = format!("{:x}", digest.finalize());
+    PlateRecord {
+        summary: PlateListEntry {
+            id: digest[..16].to_owned(),
+            source_id: source.id.clone(),
+            name: plate
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| path.last().cloned().unwrap_or_else(|| "plate".into())),
+            path,
+            row_count: names("rows"),
+            column_count: names("columns"),
+            well_count: names("wells"),
+            maximum_field_count: plate
+                .get("field_count")
+                .or_else(|| plate.get("fieldCount"))
+                .and_then(serde_json::Value::as_u64),
+            acquisition_count: names("acquisitions"),
+        },
+        directory: directory.to_owned(),
+        metadata: plate,
+        detail: None,
+    }
+}
+
+fn walk_catalog_subtree(
+    root: &Path,
+    source: &CatalogSourceConfig,
+) -> Result<UnifiedCatalogDiscovery, Box<dyn std::error::Error>> {
+    let mut discovered = UnifiedCatalogDiscovery::default();
+    let mut pending = vec![root.to_owned()];
+    while let Some(directory) = pending.pop() {
+        if directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".rozt-analysis"))
+        {
+            let manifest = directory.join("collection.json");
+            if manifest.is_file() {
+                discovered.collection_manifests.push(manifest);
+                continue;
+            }
+        }
+        let facts = read_group_facts(&directory)?;
+        if let Some(facts) = &facts {
+            if let Some(plate) = facts
+                .attributes
+                .pointer("/ome/plate")
+                .or_else(|| facts.attributes.get("plate"))
+                .cloned()
+            {
+                discovered
+                    .plates
+                    .push(plate_record_from_metadata(source, &directory, plate));
+            }
+            if facts_declare_multiscales(facts) {
+                discovered.datasets.push(directory);
+                continue;
+            }
+            if let Some(image) = facts_overlay_source(&directory, facts) {
+                discovered.overlays.push(DiscoveredOverlay {
+                    root: directory,
+                    source: image,
+                });
+                continue;
+            }
+            if facts.node_type.as_deref() == Some("array") {
+                continue;
+            }
+        }
+        if directory.join(".zarray").is_file() {
+            continue;
+        }
+        let ome_container = facts
+            .as_ref()
+            .is_some_and(|facts| facts.attributes.get("ome").is_some());
+        let mut children = std::fs::read_dir(&directory)?
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                entry
+                    .file_type()
+                    .ok()
+                    .filter(|kind| kind.is_dir() && !kind.is_symlink())
+                    .and_then(|_| {
+                        let name = entry.file_name();
+                        let name = name.to_str()?;
+                        let hidden = name.starts_with('.');
+                        let reserved = matches!(name, "labels" | "tables" | "annotations");
+                        let bulky =
+                            matches!(name, "target" | "node_modules") || name.ends_with(".n5");
+                        (!hidden && !bulky && (!ome_container || !reserved)).then(|| entry.path())
+                    })
+            })
+            .collect::<Vec<_>>();
+        children.sort_unstable();
+        pending.extend(children.into_iter().rev());
+    }
+    discovered.sort();
+    Ok(discovered)
+}
+
+/// Incremental scans cache each immediate source child as one independently signed subtree.
+/// ROZT-published outputs update their exact subtree; a full audit bypasses every cached entry to
+/// discover external deep changes whose ancestors retained timestamps.
+fn discover_catalog_source(
+    source: &CatalogSourceConfig,
+    index: &CatalogIndex,
+    full_audit: bool,
+) -> Result<UnifiedCatalogDiscovery, Box<dyn std::error::Error>> {
+    let Some(root) = source.root.as_ref() else {
+        return Ok(UnifiedCatalogDiscovery::default());
+    };
+    let root_facts = read_group_facts(root)?;
+    if root_facts.as_ref().is_some_and(facts_declare_multiscales)
+        || root_facts
+            .as_ref()
+            .and_then(|facts| facts_overlay_source(root, facts))
+            .is_some()
+    {
+        return walk_catalog_subtree(root, source);
+    }
+    let mut result = UnifiedCatalogDiscovery::default();
+    // Preserve plate metadata declared directly on a configured source root, then scan its
+    // children independently. A collection artifact is terminal.
+    if let Some(plate) = root_facts
+        .as_ref()
+        .and_then(|facts| {
+            facts
+                .attributes
+                .pointer("/ome/plate")
+                .or_else(|| facts.attributes.get("plate"))
+        })
+        .cloned()
+    {
+        result
+            .plates
+            .push(plate_record_from_metadata(source, root, plate));
+    }
+    if root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".rozt-analysis"))
+        && root.join("collection.json").is_file()
+    {
+        result
+            .collection_manifests
+            .push(root.join("collection.json"));
+        return Ok(result);
+    }
+    let mut children = std::fs::read_dir(root)?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            entry
+                .file_type()
+                .ok()
+                .filter(|kind| kind.is_dir() && !kind.is_symlink())
+                .map(|_| entry.path())
+        })
+        .filter(|path| {
+            !path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with('.'))
+        })
+        .collect::<Vec<_>>();
+    children.sort_unstable();
+    for child in children {
+        let signature = catalog_index::PathSignature::read(&child)?;
+        let cached = (!full_audit)
+            .then(|| index.load_subtree(&source.id, &child, &signature))
+            .transpose()?
+            .flatten();
+        let subtree = if let Some(cached) = cached {
+            cached
+        } else {
+            let subtree = walk_catalog_subtree(&child, source)?;
+            index.save_subtree(&source.id, &child, &signature, &subtree)?;
+            subtree
+        };
+        result.append(subtree);
+    }
+    result.sort();
+    Ok(result)
+}
+
 /// Find NGFF image groups rather than directories that merely happen to end in `.zarr`.
 /// Once a multiscale group is found its array and label descendants cannot become independent
 /// top-level datasets, so the traversal stops there.
@@ -11715,10 +15174,24 @@ fn dataset_list_entries(
     datasets: &HashMap<String, PathBuf>,
     sources: &[CatalogSourceConfig],
 ) -> Vec<DatasetListEntry> {
+    // OME-Zarr 0.6 scenes are logical images whose sources may deliberately use different
+    // grids and timelines. Keep every child image in `datasets` so render routes and the image
+    // group endpoint can address it, but publish the container only once in the catalog. The
+    // first source referenced by the scene is the primary image used to open the scene; the UI
+    // then loads the other scene sources as independently transformed channels.
+    let scene_primaries = scene_catalog_primaries(datasets);
     let mut entries = datasets
         .iter()
-        .map(|(name, image_root)| {
-            let logical = logical_dataset_path(image_root);
+        .filter_map(|(name, image_root)| {
+            let scene = image_root
+                .parent()
+                .and_then(|parent| scene_primaries.get(parent).map(|primary| (parent, primary)));
+            if scene.is_some_and(|(_, primary)| image_root != primary) {
+                return None;
+            }
+            let logical = scene
+                .map(|(container, _)| container)
+                .unwrap_or_else(|| logical_dataset_path(image_root));
             let source = catalog_source_for_path(logical, sources);
             let root = source.and_then(|source| source.root.as_ref());
             let relative = root
@@ -11742,7 +15215,7 @@ fn dataset_list_entries(
                     .unwrap_or(leaf)
                     .to_owned();
             }
-            DatasetListEntry {
+            Some(DatasetListEntry {
                 name: name.clone(),
                 source_id: source
                     .map(|source| source.id.clone())
@@ -11752,11 +15225,34 @@ fn dataset_list_entries(
                 overlay_of: None,
                 overlays: Vec::new(),
                 metadata: None,
-            }
+            })
         })
         .collect::<Vec<_>>();
     entries.sort_by(|left, right| left.path.cmp(&right.path).then(left.name.cmp(&right.name)));
     entries
+}
+
+/// Logical image container -> first registered source named by that container.
+///
+/// This is intentionally a catalog projection, not a rewrite of the dataset registry. Child
+/// arrays retain stable route IDs and native storage; only their presentation in the picker is
+/// collapsed to the scene that owns them.
+fn scene_catalog_primaries(datasets: &HashMap<String, PathBuf>) -> HashMap<PathBuf, PathBuf> {
+    let registered = datasets.values().cloned().collect::<HashSet<_>>();
+    let parents = registered
+        .iter()
+        .filter_map(|path| path.parent().map(Path::to_owned))
+        .collect::<HashSet<_>>();
+    parents
+        .into_iter()
+        .filter_map(|container| {
+            image_group::logical_container_members(&container)?
+                .into_iter()
+                .map(|(source, _derived)| source)
+                .find(|source| registered.contains(source))
+                .map(|primary| (container, primary))
+        })
+        .collect()
 }
 
 /// Overlay datasets below `roots`: Zarr groups declaring an `overlay` attribute
@@ -11888,13 +15384,19 @@ fn with_overlay_entries(
     entries
 }
 
-fn hydrate_dataset_metadata(entries: &mut [DatasetListEntry], datasets: &HashMap<String, PathBuf>) {
+fn hydrate_dataset_metadata(
+    entries: &mut [DatasetListEntry],
+    datasets: &HashMap<String, PathBuf>,
+    index: &CatalogIndex,
+    force: bool,
+) -> (usize, usize) {
     // This compact record is the search index. It is rebuilt only during discovery and then
     // updated in memory after metadata writes; searches never walk the filesystem.
     let tasks = entries
         .iter()
         .enumerate()
         .filter(|(_, entry)| entry.overlay_of.is_none())
+        .filter(|(_, entry)| force || entry.metadata.is_none())
         .filter_map(|(index, entry)| datasets.get(&entry.name).cloned().map(|root| (index, root)))
         .collect::<Vec<_>>();
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -11905,22 +15407,48 @@ fn hydrate_dataset_metadata(entries: &mut [DatasetListEntry], datasets: &HashMap
             let tasks = &tasks;
             let next = &next;
             let results = &results;
+            let catalog_index = index.clone();
             scope.spawn(move || loop {
                 let task = next.fetch_add(1, Ordering::Relaxed);
-                let Some((index, root)) = tasks.get(task) else {
+                let Some((entry_index, root)) = tasks.get(task) else {
                     break;
                 };
+                let signature = catalog_index::metadata_signature(root);
+                let cached = signature.as_ref().ok().and_then(|signature| {
+                    (!force)
+                        .then(|| catalog_index.load_metadata(root, signature).ok().flatten())
+                        .flatten()
+                });
+                let reused = cached.is_some();
+                let metadata = cached.unwrap_or_else(|| {
+                    let metadata = catalog_metadata(root);
+                    if let Ok(signature) = &signature {
+                        if let Err(error) = catalog_index.save_metadata(root, signature, &metadata)
+                        {
+                            eprintln!("catalog metadata cache {}: {error}", root.display());
+                        }
+                    }
+                    metadata
+                });
                 if let Ok(mut results) = results.lock() {
-                    results.push((*index, catalog_metadata(root)));
+                    results.push((*entry_index, metadata, reused));
                 }
             });
         }
     });
+    let mut reused = 0;
+    let mut loaded = 0;
     if let Ok(results) = results.into_inner() {
-        for (index, metadata) in results {
+        for (index, metadata, was_reused) in results {
             entries[index].metadata = Some(metadata);
+            if was_reused {
+                reused += 1;
+            } else {
+                loaded += 1;
+            }
         }
     }
+    (reused, loaded)
 }
 
 fn logical_dataset_path(image_root: &Path) -> &Path {
@@ -12000,7 +15528,7 @@ async fn render_frame(
     if request.view != RenderView::Volume {
         return Err((
             StatusCode::BAD_REQUEST,
-            "HTTP /v1/frame returns one volume PNG; use WebSocket for orthogonal frames".into(),
+            "HTTP /v1/frame returns one volume image; use WebSocket for orthogonal frames".into(),
         ));
     }
     // Stateless HTTP callers share the anonymous session. WebSocket connections receive a
@@ -12011,11 +15539,16 @@ async fn render_frame(
     };
     let native_timing = rendered.native_timings.map_or_else(String::new, |timings| {
         format!(
-            ", prepare;dur={:.3}, source;dur={:.3};desc=\"{}\", graph;dur={:.3}, gpu_resolve_readback;dur={:.3}, attachments;dur={:.3}, overlays;dur={:.3}, encode;dur={:.3}",
+            ", prepare;dur={:.3}, annotation_projection;dur={:.3}, source;dur={:.3};desc=\"{}\", graph;dur={:.3}, overlay_prepare;dur={:.3}, annotation_project_bin_gpu;dur={:.3}, annotation_raster_gpu;dur={:.3}, annotation_resolve_gpu;dur={:.3}, gpu_resolve_readback;dur={:.3}, attachments;dur={:.3}, overlays;dur={:.3}, encode;dur={:.3}",
             rendered.prepare_ms,
+            rendered.annotation_projection_ms,
             timings.source_ms,
             if timings.source_cache_hit { "cache-hit" } else { "opened" },
             timings.frame_graph_ms,
+            timings.overlay_prepare_ms,
+            timings.annotation_project_bin_gpu_ms,
+            timings.annotation_raster_gpu_ms,
+            timings.annotation_resolve_gpu_ms,
             timings.resolve_readback_ms,
             rendered.attachment_ms,
             rendered.overlay_ms,
@@ -12023,10 +15556,11 @@ async fn render_frame(
         )
     });
     let server_timing = HeaderValue::try_from(format!(
-        "render;dur={:.3}, session;dur={:.3}, queue;dur={:.3}, route;desc=\"{}\", objects;desc=\"{}/{}\"{}",
+        "render;dur={:.3}, session;dur={:.3}, queue;dur={:.3}, gpu_worker;dur={:.3}, route;desc=\"{}\", objects;desc=\"{}/{}\"{}",
         rendered.render_ms,
         rendered.session_prepare_ms,
         rendered.queue_ms,
+        rendered.portable_gpu_ms,
         rendered.renderer,
         rendered.objects_shown,
         rendered.objects_total,
@@ -12040,7 +15574,10 @@ async fn render_frame(
     })?;
     Ok((
         [
-            (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(rendered.mime_type),
+            ),
             (
                 header::HeaderName::from_static("server-timing"),
                 server_timing,
@@ -12064,6 +15601,7 @@ async fn enqueue_render(
         session_id,
         request,
         VolumeRenderWork::Present(intent),
+        None,
     )
     .await
 }
@@ -12073,6 +15611,7 @@ async fn enqueue_render_work(
     session_id: SessionId,
     request: FrameRequest,
     render_work: VolumeRenderWork,
+    prepared_scene: Option<Arc<std::sync::OnceLock<Result<PreparedVolumeScene, String>>>>,
 ) -> Result<RenderOutput, (StatusCode, String)> {
     let session_started = Instant::now();
     validate_render_extent(request.width, request.height, request.view)
@@ -12135,8 +15674,10 @@ async fn enqueue_render_work(
         .render_queue
         .try_send(FrameJob {
             admitted_at: Instant::now(),
+            request_generation: request.request_id,
             session_prepare_ms,
             captured_session,
+            prepared_scene,
             session_id,
             sessions: state.sessions.clone(),
             annotations: state.annotations.clone(),
@@ -12161,6 +15702,7 @@ async fn enqueue_render_work(
             controls,
             render_work,
             wants_depth: request.depth,
+            lossy_interactive: request.lossy_interactive,
             view: request.view,
             crosshair,
             slice_zooms,
@@ -12254,6 +15796,7 @@ struct SocketRenderCompletion {
     refinement_passes: u16,
     refinement: RefinementTelemetry,
     work: VolumeRenderWork,
+    prepared_scene: Arc<std::sync::OnceLock<Result<PreparedVolumeScene, String>>>,
     result: Result<RenderOutput, (StatusCode, String)>,
 }
 
@@ -12277,10 +15820,22 @@ fn spawn_socket_render(
     refinement_passes: u16,
     refinement: RefinementTelemetry,
     work: VolumeRenderWork,
+    prepared_scene: Arc<std::sync::OnceLock<Result<PreparedVolumeScene, String>>>,
+    delay: Option<Duration>,
     completed: mpsc::UnboundedSender<SocketRenderCompletion>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let result = enqueue_render_work(&state, session_id, request.clone(), work).await;
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        let result = enqueue_render_work(
+            &state,
+            session_id,
+            request.clone(),
+            work,
+            Some(prepared_scene.clone()),
+        )
+        .await;
         let _ = completed.send(SocketRenderCompletion {
             generation,
             request,
@@ -12288,6 +15843,7 @@ fn spawn_socket_render(
             refinement_passes,
             refinement,
             work,
+            prepared_scene,
             result,
         });
     })
@@ -12303,95 +15859,98 @@ async fn send_socket_volume(
     if !request.depth {
         rendered.ray_distance_pfm = None;
     }
-    let package_started = Instant::now();
-    let png_bytes = rendered.png.len();
-    let has_depth = rendered.ray_distance_pfm.is_some();
-    let data_base64 = STANDARD.encode(rendered.png);
-    let ray_distance_pfm_base64 = rendered.ray_distance_pfm.map(|pfm| STANDARD.encode(pfm));
-    let transport_bytes = data_base64.len()
-        + ray_distance_pfm_base64
-            .as_ref()
-            .map_or(0, std::string::String::len);
-    let package_ms = package_started.elapsed().as_secs_f64() * 1_000.0;
-    let frame = SocketFrame {
-        kind: "frame",
+    let codec = rendered.codec;
+    let progress = match progress {
+        "preview" => FrameProgress::Preview,
+        "refining" => FrameProgress::Refining,
+        "final" => FrameProgress::Final,
+        other => {
+            return Err(axum::Error::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unsupported volume frame progress {other}"),
+            )))
+        }
+    };
+    let renderer = if rendered.renderer.starts_with("palace-vulkan") {
+        FrameRenderer::PalaceVulkan
+    } else if rendered.renderer.starts_with("portable") {
+        FrameRenderer::Portable
+    } else {
+        FrameRenderer::VulkanFallback
+    };
+    let frame = BinaryVolumeFrame {
         request_id: request.request_id,
+        view_generation: request.view_generation,
+        scene_revision: request.scene_revision,
         width: request.width,
         height: request.height,
-        mime_type: "image/png",
-        target: png_target(request.width, request.height, has_depth),
+        codec,
         progress,
-        render_ms: rendered.render_ms,
-        session_ms: rendered.session_prepare_ms,
-        queue_ms: rendered.queue_ms,
-        gpu_ms: rendered
-            .native_timings
-            .map_or(rendered.attachment_ms, |timings| {
-                timings.resolve_readback_ms
-            }),
-        overlay_ms: rendered.overlay_ms,
-        encode_ms: rendered.encode_ms,
-        chunk_cache_hits: rendered.cache.chunk_hits,
-        chunk_cache_misses: rendered.cache.chunk_misses,
-        page_cache_hits: rendered.cache.page_hits,
-        page_cache_misses: rendered.cache.page_misses,
-        png_bytes,
-        transport_bytes,
+        renderer,
+        timings: FrameTimings {
+            render_ms: rendered.render_ms as f32,
+            session_ms: rendered.session_prepare_ms as f32,
+            scene_prepare_ms: rendered.prepare_ms as f32,
+            annotation_projection_ms: rendered.annotation_projection_ms as f32,
+            queue_ms: rendered.queue_ms as f32,
+            gpu_ms: rendered.portable_gpu_ms as f32,
+            resolve_ms: rendered
+                .native_timings
+                .map_or(0.0, |timings| timings.resolve_readback_ms) as f32,
+            source_ms: rendered
+                .native_timings
+                .map_or(0.0, |timings| timings.source_ms) as f32,
+            frame_graph_ms: rendered
+                .native_timings
+                .map_or(0.0, |timings| timings.frame_graph_ms) as f32,
+            overlay_prepare_ms: rendered
+                .native_timings
+                .map_or(0.0, |timings| timings.overlay_prepare_ms)
+                as f32,
+            annotation_project_bin_gpu_ms: rendered
+                .native_timings
+                .map_or(0.0, |timings| timings.annotation_project_bin_gpu_ms)
+                as f32,
+            annotation_raster_gpu_ms: rendered
+                .native_timings
+                .map_or(0.0, |timings| timings.annotation_raster_gpu_ms)
+                as f32,
+            annotation_resolve_gpu_ms: rendered
+                .native_timings
+                .map_or(0.0, |timings| timings.annotation_resolve_gpu_ms)
+                as f32,
+            route_ms: rendered.attachment_ms as f32,
+            overlay_ms: rendered.overlay_ms as f32,
+            encode_ms: rendered.encode_ms as f32,
+            refinement_ms: refinement.render_ms as f32,
+            refinement_gpu_ms: refinement.gpu_ms as f32,
+            refinement_queue_ms: refinement.queue_ms as f32,
+            package_ms: 0.0,
+            portable_pack_ms: rendered.portable_phases.pack_ms as f32,
+            portable_prepare_ms: rendered.portable_phases.prepare_ms as f32,
+            portable_submit_wait_ms: rendered.portable_phases.submit_wait_ms as f32,
+            portable_decode_ms: rendered.portable_phases.decode_ms as f32,
+        },
+        cache: FrameCacheTelemetry {
+            chunk_hits: rendered.cache.chunk_hits,
+            chunk_misses: rendered.cache.chunk_misses,
+            page_hits: rendered.cache.page_hits,
+            page_misses: rendered.cache.page_misses,
+        },
+        portable_passes: u32::try_from(rendered.portable_phases.passes).unwrap_or(u32::MAX),
         refinement_passes: refinement.passes,
-        refinement_ms: refinement.render_ms,
-        refinement_gpu_ms: refinement.gpu_ms,
-        refinement_queue_ms: refinement.queue_ms,
-        package_ms,
-        data_base64,
-        ray_distance_pfm_base64,
         objects_shown: (rendered.objects_total > 0).then_some(rendered.objects_shown),
         objects_total: (rendered.objects_total > 0).then_some(rendered.objects_total),
+        color: rendered.png,
+        depth: rendered.ray_distance_pfm,
     };
-    socket
-        .send(Message::Text(
-            serde_json::to_string(&frame)
-                .expect("SocketFrame is serializable")
-                .into(),
+    let bytes = frame.encode().map_err(|message| {
+        axum::Error::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            message,
         ))
-        .await
-}
-
-async fn send_socket_orthogonal(
-    socket: &mut WebSocket,
-    request: &FrameRequest,
-    rendered: RenderedOrthogonal,
-) -> Result<(), axum::Error> {
-    let frame = SocketOrthogonal {
-        kind: "orthogonal",
-        request_id: request.request_id,
-        width: request.width,
-        height: request.height,
-        mime_type: "image/png",
-        target: png_target(request.width, request.height, false),
-        progress: "final",
-        render_ms: rendered.render_ms,
-        session_ms: rendered.session_prepare_ms,
-        queue_ms: rendered.queue_ms,
-        xy_base64: STANDARD.encode(&rendered.png[0]),
-        xz_base64: STANDARD.encode(&rendered.png[1]),
-        yz_base64: STANDARD.encode(&rendered.png[2]),
-        voxel_shape_xyz: rendered.voxel_shape_xyz,
-        crosshair_xyz: rendered.crosshair_xyz,
-        pyramid_levels: rendered.pyramid_levels,
-        viewport: rendered.viewport,
-        pyramid_shapes_xyz: rendered.pyramid_shapes_xyz,
-        voxel_spacing_xyz: rendered.voxel_spacing_xyz,
-        spatial_units_xyz: rendered.spatial_units_xyz,
-        timepoint: rendered.timepoint,
-        timepoint_count: rendered.timepoint_count,
-    };
-    socket
-        .send(Message::Text(
-            serde_json::to_string(&frame)
-                .expect("SocketOrthogonal is serializable")
-                .into(),
-        ))
-        .await
+    })?;
+    socket.send(Message::Binary(bytes.into())).await
 }
 
 /// Receive camera changes while Palace is refining. One settled request may produce a first
@@ -12403,7 +15962,11 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
     const REFINEMENT_CHECKPOINT_MS: f64 = 600.0;
     let (completed_tx, mut completed_rx) = mpsc::unbounded_channel();
     let mut generation = 0_u64;
+    let mut last_presented_generation = 0_u64;
     let mut active: Option<tokio::task::JoinHandle<()>> = None;
+    // Scene revisions are immutable for this socket. Camera messages refer to them by number and
+    // therefore never repeat dataset/layer/overlay state on pointer motion.
+    let mut volume_scenes = HashMap::<u64, InstalledVolumeScene>::new();
 
     loop {
         tokio::select! {
@@ -12427,6 +15990,106 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                 }
                 text
             }
+            Ok(Message::Binary(bytes)) => {
+                let kind = bytes.get(6).copied();
+                if kind == Some(2) {
+                    match newvolim_protocol::BinarySetVolumeScene::decode(&bytes) {
+                        Ok(message) => {
+                            if let Some(existing) = volume_scenes.get(&message.scene_revision) {
+                                if existing.scene != message.scene {
+                                    if send_socket_error(
+                                        &mut socket,
+                                        None,
+                                        StatusCode::CONFLICT,
+                                        "volume scene revision was reused with different state",
+                                    ).await.is_err() { break; }
+                                }
+                            } else {
+                                volume_scenes.insert(message.scene_revision, InstalledVolumeScene {
+                                    scene: message.scene,
+                                    prepared: Arc::new(std::sync::OnceLock::new()),
+                                });
+                            }
+                            continue;
+                        }
+                        Err(error) => {
+                            eprintln!("binary SetVolumeScene rejected: {error}");
+                            if send_socket_error(&mut socket, None, StatusCode::BAD_REQUEST, &error)
+                                .await.is_err() { break; }
+                            continue;
+                        }
+                    }
+                }
+                if kind == Some(3) {
+                    let camera = match newvolim_protocol::BinaryRenderVolume::decode(&bytes) {
+                        Ok(camera) => camera,
+                        Err(error) => {
+                            if send_socket_error(&mut socket, None, StatusCode::BAD_REQUEST, &error)
+                                .await.is_err() { break; }
+                            continue;
+                        }
+                    };
+                    let Some(installed) = volume_scenes.get(&camera.scene_revision).cloned() else {
+                        eprintln!(
+                            "binary RenderVolume references unknown scene revision {}; installed revisions: {:?}",
+                            camera.scene_revision,
+                            volume_scenes.keys().collect::<Vec<_>>()
+                        );
+                        if send_socket_error(
+                            &mut socket,
+                            Some(camera.request_id),
+                            StatusCode::CONFLICT,
+                            "unknown volume scene revision",
+                        ).await.is_err() { break; }
+                        continue;
+                    };
+                    let request = FrameRequest {
+                        dataset: installed.scene.dataset,
+                        width: camera.width,
+                        height: camera.height,
+                        orbit_x: 0,
+                        orbit_y: 0,
+                        zoom: camera.zoom,
+                        focus_xyz: camera.focus_xyz,
+                        orientation: Some(camera.orientation),
+                        request_id: camera.request_id,
+                        view_generation: camera.view_generation,
+                        scene_revision: camera.scene_revision,
+                        view: RenderView::Volume,
+                        render_intent: camera.render_intent,
+                        depth: camera.depth,
+                        lossy_interactive: camera.lossy_interactive,
+                        x: None,
+                        y: None,
+                        z: None,
+                        slice_axis: default_slice_axis(),
+                        slice_zooms: None,
+                        object_overlays: installed.scene.object_overlays,
+                        selected_label_overlays: installed.scene.selected_label_overlays,
+                        movie_scene: installed.scene.movie_scene,
+                        instance_overlays: installed.scene.instance_overlays,
+                    };
+                    generation = generation.wrapping_add(1);
+                    let work = if request.render_intent == VolumeRenderIntent::Final {
+                        VolumeRenderWork::Refine
+                    } else {
+                        VolumeRenderWork::Present(request.render_intent)
+                    };
+                    active = Some(spawn_socket_render(
+                        state.clone(), session_id, generation, request, false, 0,
+                        RefinementTelemetry::default(), work, installed.prepared, None,
+                        completed_tx.clone(),
+                    ));
+                    continue;
+                }
+                if send_socket_error(
+                    &mut socket,
+                    None,
+                    StatusCode::BAD_REQUEST,
+                    "unknown binary frame message",
+                ).await.is_err() { break; }
+                continue;
+            }
             Ok(Message::Close(_)) => break,
             Ok(_) => {
                 if send_socket_error(
@@ -12444,7 +16107,7 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
             }
             Err(_) => break,
         };
-        let request = match serde_json::from_str::<SocketRequest>(&message) {
+        match serde_json::from_str::<SocketRequest>(&message) {
             Ok(SocketRequest::Channel(edit)) => {
                 let request_id = edit.request_id;
                 let dataset = edit.dataset.clone();
@@ -12500,7 +16163,20 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                 }
                 continue;
             }
-            Ok(SocketRequest::Frame(request)) => request,
+            Ok(SocketRequest::Frame(request)) => {
+                if send_socket_error(
+                    &mut socket,
+                    Some(request.request_id),
+                    StatusCode::BAD_REQUEST,
+                    "JSON frame requests were removed; use SetVolumeScene and RenderVolume binary messages",
+                )
+                .await
+                .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
             Err(error) => {
                 if send_socket_error(
                     &mut socket,
@@ -12515,26 +16191,30 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                 }
                 continue;
             }
-        };
-        generation = generation.wrapping_add(1);
-        if let Some(active) = active.take() {
-            active.abort();
         }
-        let work = if request.render_intent == VolumeRenderIntent::Final
-            && request.view == RenderView::Volume
-        {
-            VolumeRenderWork::Refine
-        } else {
-            VolumeRenderWork::Present(request.render_intent)
-        };
-        active = Some(spawn_socket_render(
-            state.clone(), session_id, generation, request, false, 0,
-            RefinementTelemetry::default(), work,
-            completed_tx.clone(),
-        ));
         }
         Some(completion) = completed_rx.recv() => {
             if completion.generation != generation {
+                // A moving camera can submit faster than one Palace pass. The global queue still
+                // keeps only the newest pending pose, but an already-running interactive pass is
+                // useful: publish it as the next monotonic animation frame instead of throwing it
+                // away and starving presentation until pointer input slows down.
+                if completion.generation > last_presented_generation
+                    && matches!(completion.work, VolumeRenderWork::Present(VolumeRenderIntent::Interactive))
+                {
+                    if let Ok(RenderOutput::Volume(rendered)) = completion.result {
+                        if send_socket_volume(
+                            &mut socket,
+                            &completion.request,
+                            rendered,
+                            "preview",
+                            completion.refinement,
+                        ).await.is_err() {
+                            break;
+                        }
+                        last_presented_generation = completion.generation;
+                    }
+                }
                 continue;
             }
             active = None;
@@ -12560,6 +16240,7 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                         {
                             break;
                         }
+                        last_presented_generation = completion.generation;
                     } else {
                         let checkpoint = completion.preview_sent
                             && matches!(
@@ -12588,6 +16269,8 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                             completion.refinement_passes,
                             completion.refinement,
                             VolumeRenderWork::Refine,
+                            completion.prepared_scene,
+                            Some(PALACE_REFINEMENT_IDLE),
                             completed_tx.clone(),
                         ));
                     }
@@ -12630,18 +16313,13 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                             completion.refinement_passes.saturating_add(1),
                             refinement,
                             work,
+                            completion.prepared_scene,
+                            None,
                             completed_tx.clone(),
                         ));
                     }
                 }
-                Ok(RenderOutput::Orthogonal(rendered)) => {
-                    if send_socket_orthogonal(&mut socket, &completion.request, rendered)
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
+                Ok(RenderOutput::Orthogonal(_)) => unreachable!("orthogonal socket requests are rejected"),
                 Err((status, message)) => {
                     if completion.work == VolumeRenderWork::Refine
                         && completion.refinement_passes == 0
@@ -12656,6 +16334,8 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                             0,
                             completion.refinement,
                             VolumeRenderWork::Present(VolumeRenderIntent::Settled),
+                            completion.prepared_scene,
+                            None,
                             completed_tx.clone(),
                         ));
                         continue;
@@ -12688,7 +16368,13 @@ async fn send_socket_error(
         request_id,
         status: status.as_u16(),
         message: message.to_owned(),
-        code: is_unrenderable(message).then_some("unrenderable"),
+        code: if is_unrenderable(message) {
+            Some("unrenderable")
+        } else if message == SUPERSEDED_MESSAGE {
+            Some("superseded")
+        } else {
+            None
+        },
     };
     socket
         .send(Message::Text(
@@ -12725,20 +16411,23 @@ enum PalaceNativeRequest {
         root: PathBuf,
         size: FrameSize,
         controls: CameraControls,
-        transfer: Option<(ScalarVolumeSelection, ScalarTransfer)>,
+        transfers: Vec<(ScalarVolumeSource, ScalarTransfer)>,
         annotations: Vec<palace_frame::ProjectedAnnotationPrimitive>,
+        world_annotations: Option<palace_frame::NativeWorldAnnotationPacket>,
+        masks: Vec<NativeMaskVolume>,
+        markers: Vec<NativeProjectedMarker>,
+        mask_camera: Option<palace_frame::CameraRayBasis>,
         policy: ProgressiveFramePolicy,
         response: std::sync::mpsc::SyncSender<Result<PersistentRenderResult, String>>,
     },
     Refine {
-        root: PathBuf,
         size: FrameSize,
         controls: CameraControls,
-        selection: ScalarVolumeSelection,
-        transfer: ScalarTransfer,
+        transfers: Vec<(ScalarVolumeSource, ScalarTransfer)>,
         frame_duration: Duration,
         response: std::sync::mpsc::SyncSender<Result<PersistentRefineResult, String>>,
     },
+    Shutdown,
 }
 
 /// Sendable handle for a Palace renderer which remains on one dedicated OS thread.
@@ -12749,23 +16438,46 @@ enum PalaceNativeRequest {
 /// server frames.
 #[derive(Clone)]
 struct PalaceNativeService {
+    worker: Arc<PalaceNativeWorker>,
+}
+
+struct PalaceNativeWorker {
     requests: std::sync::mpsc::Sender<PalaceNativeRequest>,
+    thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for PalaceNativeWorker {
+    fn drop(&mut self) {
+        // No service handles remain, so no producer can race this sentinel. Joining keeps the
+        // Vulkan runtime alive until all of its driver-owned state has been destroyed instead of
+        // letting process/test teardown race a detached render thread.
+        let _ = self.requests.send(PalaceNativeRequest::Shutdown);
+        if let Ok(thread) = self.thread.get_mut() {
+            if let Some(thread) = thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
 }
 
 impl PalaceNativeService {
     fn start(config: PalaceNativeConfig) -> Result<Self, String> {
         let (requests, receiver) = std::sync::mpsc::channel::<PalaceNativeRequest>();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("rozt-palace-vulkan".into())
             .spawn(move || {
-                let make_renderer = || {
-                    PersistentFrameRenderer::with_runtime_config(
+                let make_renderer = || -> Result<PersistentFrameRenderer, String> {
+                    let mut renderer = PersistentFrameRenderer::with_runtime_config(
                         config.cpu_cache_bytes,
                         config.gpu_cache_bytes,
                         config.cached_datasets,
                         config.devices.clone(),
                     )
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| error.to_string())?;
+                    renderer
+                        .prewarm_native_scalar_pipelines()
+                        .map_err(|error| format!("Palace native pipeline prewarm failed: {error}"))?;
+                    Ok(renderer)
                 };
                 let mut renderer = make_renderer();
                 while let Ok(request) = receiver.recv() {
@@ -12774,28 +16486,47 @@ impl PalaceNativeService {
                             root,
                             size,
                             controls,
-                            transfer,
+                            transfers,
                             annotations,
+                            world_annotations,
+                            masks,
+                            markers,
+                            mask_camera,
                             policy,
                             response,
                         } => {
                             let result = match renderer.as_mut() {
-                                Ok(renderer) => match transfer {
-                                    Some((selection, transfer)) if !annotations.is_empty() => renderer
+                                Ok(renderer) => match transfers.as_slice() {
+                                    [(source, transfer)] if !annotations.is_empty() || world_annotations.is_some() || !masks.is_empty() || !markers.is_empty() => renderer
                                         .render_local_zarr_scalar_selection_with_annotations_versioned_using(
-                                            &root, selection, size, controls, transfer, &annotations, policy,
+                                            &source.root, source.selection.clone(), size, controls, *transfer, &annotations,
+                                            world_annotations.as_ref(), &masks, &markers, mask_camera, policy,
                                         ),
-                                    Some((selection, transfer)) => renderer
+                                    [(source, transfer)] => renderer
                                         .render_local_zarr_scalar_selection_versioned_using(
-                                            &root, selection, size, controls, transfer, policy,
+                                            &source.root, source.selection.clone(), size, controls, *transfer, policy,
                                         ),
-                                    None => renderer
+                                    channels @ [_, _, ..] if channels.len() <= 4 => renderer
+                                        .render_local_zarr_multi_scalar_selections_versioned_using(
+                                            channels.iter().map(|(source, _)| source.clone()).collect(),
+                                            size,
+                                            controls,
+                                            channels.iter().map(|(_, transfer)| *transfer).collect(),
+                                            &annotations,
+                                            world_annotations.as_ref(),
+                                            &masks,
+                                            &markers,
+                                            mask_camera,
+                                            policy,
+                                        ),
+                                    [] => renderer
                                         .render_local_zarr_with_camera_attachments_using_versioned(
                                             &root,
                                             size,
                                             controls,
                                             palace_frame::CameraRenderOptions::default(),
                                         ),
+                                    _ => Err(palace_frame::FrameError::InvalidTransfer),
                                 }
                                 .map_err(|error| error.to_string()),
                                 Err(error) => Err(error.clone()),
@@ -12806,25 +16537,30 @@ impl PalaceNativeService {
                             let _ = response.send(result);
                         }
                         PalaceNativeRequest::Refine {
-                            root,
                             size,
                             controls,
-                            selection,
-                            transfer,
+                            transfers,
                             frame_duration,
                             response,
                         } => {
                             let result = match renderer.as_mut() {
-                                Ok(renderer) => renderer
-                                    .refine_local_zarr_scalar_selection_versioned(
-                                        &root,
-                                        selection,
-                                        size,
-                                        controls,
-                                        transfer,
-                                        frame_duration,
-                                    )
-                                    .map_err(|error| error.to_string()),
+                                Ok(renderer) => match transfers.as_slice() {
+                                    [(source, transfer)] => renderer
+                                        .refine_local_zarr_scalar_selection_versioned(
+                                            &source.root, source.selection.clone(), size, controls, *transfer,
+                                            frame_duration,
+                                        ),
+                                    channels @ [_, _, ..] if channels.len() <= 4 => renderer
+                                        .refine_local_zarr_multi_scalar_selections_versioned(
+                                            channels.iter().map(|(source, _)| source.clone()).collect(),
+                                            size,
+                                            controls,
+                                            channels.iter().map(|(_, transfer)| *transfer).collect(),
+                                            frame_duration,
+                                        ),
+                                    _ => Err(palace_frame::FrameError::InvalidTransfer),
+                                }
+                                .map_err(|error| error.to_string()),
                                 Err(error) => Err(error.clone()),
                             };
                             if result.is_err() {
@@ -12832,11 +16568,17 @@ impl PalaceNativeService {
                             }
                             let _ = response.send(result);
                         }
+                        PalaceNativeRequest::Shutdown => break,
                     }
                 }
             })
             .map_err(|error| format!("could not start Palace Vulkan worker: {error}"))?;
-        Ok(Self { requests })
+        Ok(Self {
+            worker: Arc::new(PalaceNativeWorker {
+                requests,
+                thread: std::sync::Mutex::new(Some(thread)),
+            }),
+        })
     }
 
     fn render(
@@ -12844,18 +16586,27 @@ impl PalaceNativeService {
         root: &Path,
         size: FrameSize,
         controls: CameraControls,
-        transfer: Option<(ScalarVolumeSelection, ScalarTransfer)>,
+        transfers: Vec<(ScalarVolumeSource, ScalarTransfer)>,
         annotations: Vec<palace_frame::ProjectedAnnotationPrimitive>,
+        world_annotations: Option<palace_frame::NativeWorldAnnotationPacket>,
+        masks: Vec<NativeMaskVolume>,
+        markers: Vec<NativeProjectedMarker>,
+        mask_camera: Option<palace_frame::CameraRayBasis>,
         policy: ProgressiveFramePolicy,
     ) -> Result<PersistentRenderResult, String> {
         let (response, receive) = std::sync::mpsc::sync_channel(1);
-        self.requests
+        self.worker
+            .requests
             .send(PalaceNativeRequest::Render {
                 root: root.to_path_buf(),
                 size,
                 controls,
-                transfer,
+                transfers,
                 annotations,
+                world_annotations,
+                masks,
+                markers,
+                mask_camera,
                 policy,
                 response,
             })
@@ -12867,21 +16618,18 @@ impl PalaceNativeService {
 
     fn refine(
         &self,
-        root: &Path,
         size: FrameSize,
         controls: CameraControls,
-        selection: ScalarVolumeSelection,
-        transfer: ScalarTransfer,
+        transfers: Vec<(ScalarVolumeSource, ScalarTransfer)>,
         frame_duration: Duration,
     ) -> Result<PersistentRefineResult, String> {
         let (response, receive) = std::sync::mpsc::sync_channel(1);
-        self.requests
+        self.worker
+            .requests
             .send(PalaceNativeRequest::Refine {
-                root: root.to_path_buf(),
                 size,
                 controls,
-                selection,
-                transfer,
+                transfers,
                 frame_duration,
                 response,
             })
@@ -12892,11 +16640,12 @@ impl PalaceNativeService {
     }
 }
 
-/// Owns the non-cancellable Palace admission boundary. A single active render is allowed to
-/// finish; while it runs, new requests replace the one pending request and notify the displaced
-/// client, so only the newest camera state is rendered next.
+/// Owns the Palace admission boundary. Exactly one job may be in its serialized GPU stage, while
+/// one preceding job may finish CPU overlays/encoding concurrently. Pending work remains
+/// latest-only per session and interactive presentation outranks background refinement.
 async fn render_dispatcher(mut jobs: mpsc::Receiver<FrameJob>, palace_config: PalaceNativeConfig) {
     let (completed_tx, mut completed_rx) = mpsc::unbounded_channel::<RenderCompletion>();
+    let (stage_tx, mut stage_rx) = mpsc::unbounded_channel::<u64>();
     let palace_native = match PalaceNativeService::start(palace_config) {
         Ok(service) => Some(service),
         Err(error) => {
@@ -12904,30 +16653,73 @@ async fn render_dispatcher(mut jobs: mpsc::Receiver<FrameJob>, palace_config: Pa
             None
         }
     };
-    let mut active = false;
     let mut pending = PendingJobs::default();
+    let mut gpu_owner = None::<u64>;
+    let mut running = HashSet::<u64>::new();
+    let mut latest_request = HashMap::<SessionId, u64>::new();
+    let mut next_dispatch_id = 1_u64;
+    let mut input_open = true;
 
-    while let Some(job) = jobs.recv().await {
-        if active {
-            admit_pending(&mut pending, job);
-            continue;
+    loop {
+        if gpu_owner.is_none() && running.len() < 2 {
+            if let Some(job) = pending.take_next() {
+                let dispatch_id = next_dispatch_id;
+                next_dispatch_id = next_dispatch_id.wrapping_add(1).max(1);
+                running.insert(dispatch_id);
+                gpu_owner = Some(dispatch_id);
+                start_render(
+                    dispatch_id,
+                    job,
+                    &completed_tx,
+                    &stage_tx,
+                    palace_native.clone(),
+                );
+                continue;
+            }
         }
-        start_render(job, &completed_tx, palace_native.clone());
-        active = true;
-
-        while active {
-            tokio::select! {
-                Some(job) = jobs.recv() => admit_pending(&mut pending, job),
-                Some(completion) = completed_rx.recv() => {
-                    let _ = completion.response.send(completion.result);
-                    if let Some(job) = pending.take_next() {
-                        start_render(job, &completed_tx, palace_native.clone());
+        if !input_open && running.is_empty() {
+            break;
+        }
+        tokio::select! {
+            job = jobs.recv(), if input_open => match job {
+                Some(job) => {
+                    let latest = latest_request.entry(job.session_id).or_insert(job.request_generation);
+                    if job.request_generation < *latest {
+                        let _ = job.response.send(Err(SUPERSEDED_MESSAGE.to_owned()));
+                        continue;
+                    }
+                    *latest = (*latest).max(job.request_generation);
+                    if gpu_owner.is_none() && running.len() < 2 {
+                    let dispatch_id = next_dispatch_id;
+                    next_dispatch_id = next_dispatch_id.wrapping_add(1).max(1);
+                    running.insert(dispatch_id);
+                    gpu_owner = Some(dispatch_id);
+                    start_render(
+                        dispatch_id,
+                        job,
+                        &completed_tx,
+                        &stage_tx,
+                        palace_native.clone(),
+                    );
                     } else {
-                        active = false;
+                        admit_pending(&mut pending, job);
                     }
                 }
-                else => return,
+                None => input_open = false,
+            },
+            Some(dispatch_id) = stage_rx.recv() => {
+                if gpu_owner == Some(dispatch_id) {
+                    gpu_owner = None;
+                }
             }
+            Some(completion) = completed_rx.recv() => {
+                running.remove(&completion.dispatch_id);
+                if gpu_owner == Some(completion.dispatch_id) {
+                    gpu_owner = None;
+                }
+                let _ = completion.response.send(completion.result);
+            }
+            else => break,
         }
     }
 }
@@ -12961,54 +16753,100 @@ fn session_object_markers(
 
 fn refine_volume_frame(
     session: Option<&LocalSession>,
-    root: &Path,
     size: FrameSize,
     controls: CameraControls,
     palace_native: Option<&PalaceNativeService>,
 ) -> Result<PersistentRefineResult, String> {
     let session = session.ok_or("Palace refinement has no captured image recipe")?;
-    let (selection, transfer) = palace_native_scalar_request(session, root)
+    let (_native_root, transfers) = palace_native_scalar_request(session)
         .ok_or("Palace refinement scene no longer satisfies native capability")?;
     palace_native
         .ok_or("Palace Vulkan worker is unavailable")?
-        .refine(
-            root,
-            size,
-            controls,
-            selection,
-            transfer,
-            PALACE_SETTLED_BUDGET,
-        )
+        .refine(size, controls, transfers, PALACE_REFINEMENT_BUDGET)
+}
+
+/// Materialize every camera-independent part of an immutable socket scene exactly once.
+/// `BinarySetVolumeScene` owns the revision boundary; channel or overlay edits install a new
+/// revision, while camera messages only clone these shared session/marker handles.
+fn prepare_volume_scene(job: &FrameJob) -> Result<PreparedVolumeScene, String> {
+    let mut session = job.captured_session.clone();
+    let markers = if let Some(session) = session.as_mut() {
+        job.movie_scene
+            .as_ref()
+            .map_or(Ok(()), |scene| movie_job::apply_scene(session, scene))?;
+        bind_instance_annotations(
+            session,
+            &job.sessions,
+            &job.annotations,
+            &job.annotation_roots,
+            job.movie_scene
+                .as_ref()
+                .map(|scene| scene.layers.as_slice()),
+        )?;
+        let overlays = job
+            .movie_scene
+            .as_ref()
+            .map(|scene| scene.object_overlays.as_slice())
+            .unwrap_or(&job.object_overlays);
+        let primary = session_object_markers(
+            session,
+            &job.features,
+            &job.feature_root,
+            overlays,
+            &job.selected_label_overlays,
+        )?;
+        let mut markers = (*primary).clone();
+        let peers = placed_instance_overlays(
+            session,
+            &job.features,
+            &job.annotation_roots,
+            &job.instance_overlays,
+        )?;
+        markers.layers.extend(peers.layers);
+        markers.points.extend(peers.points);
+        markers.segments.extend(peers.segments);
+        markers.masks.extend(peers.masks);
+        Arc::new(markers)
+    } else {
+        Arc::new(MarkerSet::default())
+    };
+    Ok(PreparedVolumeScene { session, markers })
 }
 
 fn start_render(
+    dispatch_id: u64,
     job: FrameJob,
     completed_tx: &mpsc::UnboundedSender<RenderCompletion>,
+    stage_tx: &mpsc::UnboundedSender<u64>,
     palace_native: Option<PalaceNativeService>,
 ) {
     let completed_tx = completed_tx.clone();
+    let mut stage = RenderStageRelease {
+        dispatch_id,
+        sender: stage_tx.clone(),
+        released: false,
+    };
     scoped_blocking(move || {
         let queue_ms = job.admitted_at.elapsed().as_secs_f64() * 1_000.0;
         let started = Instant::now();
         let result = match job.view {
             RenderView::Volume if job.render_work == VolumeRenderWork::Refine => {
-                let mut session = job.captured_session.clone();
-                let prepared = if let Some(session) = session.as_mut() {
-                    job.movie_scene
-                        .as_ref()
-                        .map_or(Ok(()), |scene| movie_job::apply_scene(session, scene))
-                } else {
-                    Ok(())
-                };
-                prepared.and_then(|()| {
+                let session = job
+                    .prepared_scene
+                    .as_ref()
+                    .and_then(|cell| cell.get())
+                    .and_then(|prepared| prepared.as_ref().ok())
+                    .map(|prepared| prepared.session.clone())
+                    .unwrap_or_else(|| job.captured_session.clone());
+                {
                     refine_volume_frame(
                         session.as_ref(),
-                        &job.root,
                         job.size,
                         job.controls,
                         palace_native.as_ref(),
                     )
                     .map(|refined| {
+                        stage.release();
                         let is_final = refined.is_final();
                         RenderOutput::Refinement(RenderedRefinement {
                             render_ms: started.elapsed().as_secs_f64() * 1_000.0,
@@ -13022,74 +16860,60 @@ fn start_render(
                             queue_ms,
                         })
                     })
-                })
+                }
             }
             RenderView::Volume => {
                 let prepare_started = Instant::now();
-                let mut session = job.captured_session.clone();
-                let prepared = if let Some(session) = session.as_mut() {
-                    job.movie_scene
-                        .as_ref()
-                        .map_or(Ok(()), |scene| movie_job::apply_scene(session, scene))
-                        .and_then(|()| {
-                            bind_instance_annotations(
-                                session,
-                                &job.sessions,
-                                &job.annotations,
-                                &job.annotation_roots,
-                                job.movie_scene.as_ref().map(|s| s.layers.as_slice()),
-                            )
-                        })
-                        .and_then(|()| {
-                            let overlays = job
-                                .movie_scene
-                                .as_ref()
-                                .map(|scene| scene.object_overlays.as_slice())
-                                .unwrap_or(&job.object_overlays);
-                            let primary = session_object_markers(
-                                session,
-                                &job.features,
-                                &job.feature_root,
-                                overlays,
-                                &job.selected_label_overlays,
-                            )?;
-                            let mut markers = (*primary).clone();
-                            let peers = placed_instance_overlays(
-                                session,
-                                &job.features,
-                                &job.annotation_roots,
-                                &job.instance_overlays,
-                            )?;
-                            markers.layers.extend(peers.layers);
-                            markers.points.extend(peers.points);
-                            markers.segments.extend(peers.segments);
-                            markers.masks.extend(peers.masks);
-                            Ok(Arc::new(markers))
-                        })
+                let prepared = if let Some(cell) = &job.prepared_scene {
+                    cell.get_or_init(|| prepare_volume_scene(&job)).clone()
                 } else {
-                    Ok(Arc::new(MarkerSet::default()))
+                    prepare_volume_scene(&job)
                 };
                 prepared
-                    .and_then(|markers| {
+                    .and_then(|prepared| {
                         let prepare_ms = prepare_started.elapsed().as_secs_f64() * 1_000.0;
                         render_volume_frame(
-                            session.as_ref(),
+                            prepared.session.as_ref(),
                             &job.root,
                             job.size,
                             job.controls,
-                            &markers,
+                            &prepared.markers,
                             palace_native.as_ref(),
                             match job.render_work {
                                 VolumeRenderWork::Present(intent) => intent,
                                 VolumeRenderWork::Refine => unreachable!(),
                             },
                             job.wants_depth,
+                            match job.render_work {
+                                VolumeRenderWork::Present(VolumeRenderIntent::Interactive)
+                                    if job.lossy_interactive =>
+                                {
+                                    VolumeImageCodec::LossyWebp
+                                }
+                                VolumeRenderWork::Present(VolumeRenderIntent::Interactive) => {
+                                    VolumeImageCodec::LosslessWebp
+                                }
+                                VolumeRenderWork::Present(
+                                    VolumeRenderIntent::Settled | VolumeRenderIntent::Final,
+                                ) => VolumeImageCodec::LosslessWebp,
+                                VolumeRenderWork::Refine => unreachable!(),
+                            },
+                            &mut stage,
                         )
-                        .map(|frame| (frame, markers.shown(), markers.total(), prepare_ms))
+                        .map(|frame| {
+                            (
+                                frame,
+                                prepared.markers.shown(),
+                                prepared.markers.total(),
+                                prepare_ms,
+                            )
+                        })
                     })
                     .map(|(frame, objects_shown, objects_total, prepare_ms)| {
                         RenderOutput::Volume(RenderedFrame {
                             png: frame.png,
+                            mime_type: frame.mime_type,
+                            codec: frame.codec.wire_codec(),
                             ray_distance_pfm: frame.ray_distance_pfm,
                             render_ms: started.elapsed().as_secs_f64() * 1_000.0,
                             objects_shown,
@@ -13101,13 +16925,16 @@ fn start_render(
                                 "final"
                             },
                             prepare_ms,
+                            annotation_projection_ms: frame.annotation_projection_ms,
                             native_timings: frame.native_timings,
+                            portable_gpu_ms: frame.portable_gpu_ms,
                             attachment_ms: frame.attachment_ms,
                             overlay_ms: frame.overlay_ms,
                             encode_ms: frame.encode_ms,
                             queue_ms,
                             session_prepare_ms: job.session_prepare_ms,
                             cache: frame.cache,
+                            portable_phases: frame.portable_phases,
                         })
                     })
             }
@@ -13202,6 +17029,7 @@ fn start_render(
             }
         };
         let _ = completed_tx.send(RenderCompletion {
+            dispatch_id,
             response: job.response,
             result,
         });
@@ -13251,6 +17079,20 @@ struct PendingJobs {
 /// their FIFO turn; a new session is rejected once the fixed cross-client queue is full.
 fn admit_pending(pending: &mut PendingJobs, job: FrameJob) {
     let session_id = job.session_id;
+    if let Some(existing) = pending.by_session.get(&session_id) {
+        if job.request_generation < existing.request_generation {
+            let _ = job.response.send(Err(SUPERSEDED_MESSAGE.to_owned()));
+            return;
+        }
+        // Background convergence may never displace an already queued presentation. Conversely,
+        // any fresh camera presentation replaces refinement immediately.
+        if job.render_work == VolumeRenderWork::Refine
+            && existing.render_work != VolumeRenderWork::Refine
+        {
+            let _ = job.response.send(Err(SUPERSEDED_MESSAGE.to_owned()));
+            return;
+        }
+    }
     if let Some(replaced) = pending.by_session.remove(&session_id) {
         pending.by_session.insert(session_id, job);
         let _ = replaced.response.send(Err(SUPERSEDED_MESSAGE.to_owned()));
@@ -13266,7 +17108,24 @@ fn admit_pending(pending: &mut PendingJobs, job: FrameJob) {
 
 impl PendingJobs {
     fn take_next(&mut self) -> Option<FrameJob> {
-        let session_id = self.order.pop_front()?;
+        let position = self
+            .order
+            .iter()
+            .position(|session| {
+                matches!(
+                    self.by_session.get(session).map(|job| job.render_work),
+                    Some(VolumeRenderWork::Present(VolumeRenderIntent::Interactive))
+                )
+            })
+            .or_else(|| {
+                self.order.iter().position(|session| {
+                    self.by_session
+                        .get(session)
+                        .is_some_and(|job| job.render_work != VolumeRenderWork::Refine)
+                })
+            })
+            .unwrap_or(0);
+        let session_id = self.order.remove(position)?;
         self.by_session.remove(&session_id)
     }
 }
@@ -13441,6 +17300,7 @@ mod tests {
             ]))),
             dataset_entries: Arc::new(Vec::new().into()),
             overlays: Arc::new(RwLock::new(HashMap::new())),
+            catalog_scan: CatalogScanCoordinator::default(),
             registry_config: RegistryConfig::default(),
             render_queue,
             next_session_id: Arc::new(AtomicU64::new(1)),
@@ -13525,6 +17385,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Vec::new(),
         )
         .unwrap();
@@ -13543,10 +17404,24 @@ mod tests {
     }
 
     fn test_job(session_id: u64, response: oneshot::Sender<RenderResult>) -> FrameJob {
+        test_job_with_work(
+            session_id,
+            VolumeRenderWork::Present(VolumeRenderIntent::Settled),
+            response,
+        )
+    }
+
+    fn test_job_with_work(
+        session_id: u64,
+        render_work: VolumeRenderWork,
+        response: oneshot::Sender<RenderResult>,
+    ) -> FrameJob {
         FrameJob {
             admitted_at: Instant::now(),
+            request_generation: session_id,
             session_prepare_ms: 0.0,
             captured_session: None,
+            prepared_scene: None,
             session_id: SessionId(session_id),
             sessions: SessionStore::default(),
             annotations: AnnotationStore::default(),
@@ -13560,8 +17435,9 @@ mod tests {
             feature_root: PathBuf::from("/tmp/test.ome.zarr"),
             size: FrameSize::new(1, 1).unwrap(),
             controls: CameraControls::default(),
-            render_work: VolumeRenderWork::Present(VolumeRenderIntent::Settled),
+            render_work,
             wants_depth: false,
+            lossy_interactive: false,
             view: RenderView::Volume,
             crosshair: None,
             slice_zooms: [1.0; 3],
@@ -13788,6 +17664,111 @@ mod tests {
         assert_eq!(registry["direct"], direct.canonicalize().unwrap());
         assert_eq!(registry["nested-sample"], converted.canonicalize().unwrap());
         assert!(!registry.values().any(|path| path == &label));
+
+        let source = CatalogSourceConfig {
+            id: "test".into(),
+            display_name: "Test".into(),
+            root: Some(root.path().canonicalize().unwrap()),
+            writable: true,
+        };
+        let unified = discover_catalog_source(&source, &CatalogIndex::default(), true).unwrap();
+        assert_eq!(unified.datasets.len(), 2);
+        assert!(unified.datasets.contains(&direct.canonicalize().unwrap()));
+        assert!(unified
+            .datasets
+            .contains(&converted.canonicalize().unwrap()));
+        assert!(!unified.datasets.contains(&label.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn incremental_catalog_reuses_signed_subtrees_and_full_audit_finds_deep_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let branch = root.path().join("experiment");
+        let first = branch.join("first.ome.zarr");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(branch.join("nested")).unwrap();
+        std::fs::write(
+            first.join(".zattrs"),
+            r#"{"multiscales":[{"datasets":[{"path":"0"}]}]}"#,
+        )
+        .unwrap();
+        let source = CatalogSourceConfig {
+            id: "test".into(),
+            display_name: "Test".into(),
+            root: Some(root.path().canonicalize().unwrap()),
+            writable: true,
+        };
+        let index = CatalogIndex::open(Some(state.path())).unwrap();
+        let initial = discover_catalog_source(&source, &index, false).unwrap();
+        assert_eq!(initial.datasets, [first.canonicalize().unwrap()]);
+
+        // A producer outside ROZT may alter a deep descendant without updating the immediate
+        // source child's directory entry. Incremental scans intentionally trust that signed
+        // subtree; the explicit full audit is the correctness escape hatch for such writers.
+        let second = branch.join("nested/second.ome.zarr");
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(
+            second.join(".zattrs"),
+            r#"{"multiscales":[{"datasets":[{"path":"0"}]}]}"#,
+        )
+        .unwrap();
+        let incremental = discover_catalog_source(&source, &index, false).unwrap();
+        assert_eq!(incremental.datasets, initial.datasets);
+        let audited = discover_catalog_source(&source, &index, true).unwrap();
+        assert_eq!(audited.datasets.len(), 2);
+        assert!(audited.datasets.contains(&second.canonicalize().unwrap()));
+    }
+
+    #[test]
+    #[ignore = "diagnostic for an explicitly supplied real catalog root"]
+    fn unified_catalog_matches_legacy_discovery_on_requested_root() {
+        let root = std::env::var_os("ROZT_CATALOG_COMPARE_ROOT")
+            .map(PathBuf::from)
+            .expect("set ROZT_CATALOG_COMPARE_ROOT");
+        let root = root.canonicalize().unwrap();
+        let policy = LocalSourcePolicy::new([root.clone()]).unwrap();
+        let legacy = parse_dataset_registry(Vec::new(), vec![root.clone()], &[], &policy).unwrap();
+        let source = CatalogSourceConfig {
+            id: "compare".into(),
+            display_name: "Compare".into(),
+            root: Some(root),
+            writable: false,
+        };
+        let unified = discover_catalog_source(&source, &CatalogIndex::default(), true).unwrap();
+        let legacy_paths = legacy.values().cloned().collect::<HashSet<_>>();
+        let unified_paths = unified.datasets.iter().cloned().collect::<HashSet<_>>();
+        let missing = legacy_paths
+            .difference(&unified_paths)
+            .take(50)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            legacy_paths,
+            unified_paths,
+            "legacy={} unified={} first missing={missing:#?}",
+            legacy_paths.len(),
+            unified_paths.len()
+        );
+        let legacy_overlays = discover_overlays(source.root.as_ref().unwrap())
+            .unwrap()
+            .into_iter()
+            .collect::<HashSet<_>>();
+        let unified_overlays = unified
+            .overlays
+            .into_iter()
+            .map(|overlay| overlay.root)
+            .collect::<HashSet<_>>();
+        let missing = legacy_overlays
+            .difference(&unified_overlays)
+            .take(50)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            legacy_overlays,
+            unified_overlays,
+            "legacy overlays={} unified overlays={} first missing={missing:#?}",
+            legacy_overlays.len(),
+            unified_overlays.len()
+        );
     }
 
     #[test]
@@ -14312,6 +18293,7 @@ mod tests {
         }
         .validate()
         .unwrap();
+        let mut stage = RenderStageRelease::detached();
         let rendered = render_volume_frame(
             Some(&session),
             &root,
@@ -14321,6 +18303,8 @@ mod tests {
             None,
             VolumeRenderIntent::Settled,
             false,
+            VolumeImageCodec::Png,
+            &mut stage,
         )
         .unwrap();
         assert_eq!(rendered.renderer, "portable-demand");
@@ -14356,6 +18340,7 @@ mod tests {
         assert_eq!(distances, frame.attachments.first_opacity_distance);
         assert!(distances.iter().any(|distance| distance.is_finite()));
         // Without a session the same request is Palace's Vulkan frame, as before.
+        let mut stage = RenderStageRelease::detached();
         let rendered = render_volume_frame(
             None,
             &root,
@@ -14365,10 +18350,357 @@ mod tests {
             None,
             VolumeRenderIntent::Settled,
             false,
+            VolumeImageCodec::Png,
+            &mut stage,
         )
         .unwrap();
         assert_eq!(rendered.renderer, "vulkan");
         assert!(rendered.ray_distance_pfm.is_some());
+    }
+
+    #[test]
+    #[ignore = "requires local Vulkan"]
+    fn native_palace_route_keeps_annotations_and_object_markers() {
+        use newvolim_residency::points::{MarkerLayerStats, MarkerPoint, MaskVolume};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("native-overlays.zarr");
+        write_placement_test_store(&root, 1, 1, [1., 2., 3.]);
+        let store = SessionStore::default();
+        let session = store.session_for("cells3d", &root).unwrap();
+        let service = PalaceNativeService::start(PalaceNativeConfig::default()).unwrap();
+        let size = FrameSize::new(64, 48).unwrap();
+        let controls = CameraControls::default();
+        let render = |session: &LocalSession, markers: &MarkerSet| {
+            let mut stage = RenderStageRelease::detached();
+            render_volume_frame(
+                Some(session),
+                &root,
+                size,
+                controls,
+                markers,
+                Some(&service),
+                VolumeRenderIntent::Settled,
+                false,
+                VolumeImageCodec::Png,
+                &mut stage,
+            )
+            .unwrap()
+        };
+
+        let baseline = render(&session, &MarkerSet::default());
+        assert!(baseline.renderer.starts_with("palace-vulkan"));
+        assert!(baseline.native_timings.is_some());
+
+        let mut annotated = session.clone();
+        for x in [0, 7] {
+            for y in [0, 7] {
+                for z in [0, 3] {
+                    annotated
+                        .add_point_annotation(format!("corner {x},{y},{z}"), [x, y, z])
+                        .unwrap();
+                }
+            }
+        }
+        assert!(
+            !palace_annotation_primitives(&annotated, &root, size, controls)
+                .unwrap()
+                .is_empty()
+        );
+        let annotation_frame = render(&annotated, &MarkerSet::default());
+        assert!(annotation_frame.renderer.starts_with("palace-vulkan"));
+        assert!(annotation_frame.native_timings.is_some());
+
+        let marker_camera =
+            newvolim_portable::routes::session_marker_camera(&session, controls).unwrap();
+        let marker_position =
+            std::array::from_fn(|axis| marker_camera.origin[axis] + marker_camera.forward[axis]);
+        let markers = MarkerSet {
+            layers: vec![MarkerLayerStats { total: 1, shown: 1 }],
+            points: vec![MarkerPoint {
+                position_zyx: marker_position,
+                radius_world: 0.0,
+                radius_pixels: 7.0,
+                rgba: [0, 255, 0, 255],
+            }],
+            ..MarkerSet::default()
+        };
+        let marker_frame = render(&session, &markers);
+        assert!(marker_frame.renderer.starts_with("palace-vulkan"));
+        assert_ne!(marker_frame.png, baseline.png);
+        assert!(marker_frame.ray_distance_pfm.is_none());
+        assert_eq!(
+            marker_frame.overlay_ms, 0.0,
+            "point sphere stayed on the GPU path"
+        );
+        let empty_cpu_only_mask = MaskVolume {
+            cache_id: 0,
+            placement: newvolim_protocol::RigidPlacement::IDENTITY,
+            dimensions_xyz: [1; 3],
+            occupied_min_xyz: [0; 3],
+            occupied_max_xyz: [0; 3],
+            voxel_size_xyz: [1.0; 3],
+            occupancy: Vec::new().into(),
+            palette_indices: vec![0].into(),
+            palette: Vec::new().into(),
+            rgba: [0; 4],
+            shaded: false,
+            surface_only: false,
+            exclude_volume_boundary: false,
+        };
+        let mut cpu_markers = markers.clone();
+        cpu_markers.masks.push(empty_cpu_only_mask);
+        let cpu_marker_frame = render(&session, &cpu_markers);
+        assert!(
+            cpu_marker_frame.overlay_ms > 0.0,
+            "unsupported empty mask forced the exact CPU marker fallback"
+        );
+        assert_eq!(
+            marker_frame.png, cpu_marker_frame.png,
+            "GPU and CPU point-sphere compositors must agree exactly"
+        );
+
+        let mut mask_session = session.clone();
+        let mut mask_channel = mask_session.palace_native_scalar_channel().unwrap().channel;
+        mask_channel.opacity = 0.05;
+        mask_session
+            .set_channel_state(newvolim_scene::LayerId(0), 0, mask_channel)
+            .unwrap();
+        let mask_baseline = render(&mask_session, &MarkerSet::default());
+        let mask = MaskVolume {
+            cache_id: 1,
+            placement: newvolim_protocol::RigidPlacement::new([0., 0., 0., 1.], [-0.5, -1.0, -1.5])
+                .unwrap(),
+            dimensions_xyz: [8, 8, 4],
+            occupied_min_xyz: [0, 0, 0],
+            occupied_max_xyz: [8, 8, 4],
+            voxel_size_xyz: [1.0, 2.0, 3.0],
+            occupancy: Vec::new().into(),
+            palette_indices: vec![1; 8 * 8 * 4].into(),
+            palette: vec![[0, 64, 255, 180]].into(),
+            rgba: [0, 64, 255, 180],
+            shaded: true,
+            surface_only: true,
+            exclude_volume_boundary: false,
+        };
+        let mask_frame = render(
+            &mask_session,
+            &MarkerSet {
+                masks: vec![mask.clone()],
+                ..MarkerSet::default()
+            },
+        );
+        assert!(mask_frame.renderer.starts_with("palace-vulkan"));
+        assert_ne!(mask_frame.png, mask_baseline.png);
+        assert_eq!(mask_frame.overlay_ms, 0.0, "mask stayed on the GPU path");
+        let warm_mask_frame = render(
+            &mask_session,
+            &MarkerSet {
+                masks: vec![mask.clone()],
+                ..MarkerSet::default()
+            },
+        );
+        assert_ne!(warm_mask_frame.png, mask_baseline.png);
+        let mixed_frame = render(
+            &mask_session,
+            &MarkerSet {
+                points: markers.points.clone(),
+                masks: vec![mask.clone()],
+                ..MarkerSet::default()
+            },
+        );
+        let mut cpu_mixed_mask = mask.clone();
+        cpu_mixed_mask.cache_id = 0;
+        let cpu_mixed_frame = render(
+            &mask_session,
+            &MarkerSet {
+                points: markers.points.clone(),
+                masks: vec![cpu_mixed_mask],
+                ..MarkerSet::default()
+            },
+        );
+        assert!(cpu_mixed_frame.overlay_ms > 0.0);
+        assert!(
+            mixed_frame.overlay_ms > 0.0,
+            "mixed masks and points retain exact CPU depth ordering"
+        );
+        assert_eq!(mixed_frame.png, cpu_mixed_frame.png);
+        let mut uncached_mask = mask;
+        uncached_mask.cache_id = 0;
+        let cpu_mask_frame = render(
+            &mask_session,
+            &MarkerSet {
+                masks: vec![uncached_mask],
+                ..MarkerSet::default()
+            },
+        );
+        eprintln!(
+            "categorical mask compositor: cold GPU {:.2} ms, warm GPU {:.2} ms + overlay {:.2} ms; CPU worker {:.2} ms + overlay {:.2} ms",
+            mask_frame.portable_gpu_ms,
+            warm_mask_frame.portable_gpu_ms,
+            warm_mask_frame.overlay_ms,
+            cpu_mask_frame.portable_gpu_ms,
+            cpu_mask_frame.overlay_ms,
+        );
+        assert!(
+            cpu_mask_frame.overlay_ms > 0.0,
+            "zero-id mask used CPU fallback"
+        );
+        assert_eq!(
+            warm_mask_frame.png, cpu_mask_frame.png,
+            "GPU and CPU categorical mask compositors must agree exactly"
+        );
+
+        let moving_root = temp.path().join("native-secondary.zarr");
+        write_placement_test_store(&moving_root, 1, 1, [1., 2., 3.]);
+        let mut placed = session.clone();
+        let moving = placed
+            .add_portable_image_layer_with_identity(
+                &moving_root,
+                "moving".into(),
+                "moving-r1".into(),
+            )
+            .unwrap();
+        placed
+            .set_layer_visible(newvolim_scene::LayerId(0), false)
+            .unwrap();
+        placed
+            .set_image_layer_placement(
+                moving,
+                newvolim_scene::RigidPlacement::new([0., 0., 0., 1.], [3., 0., 0.]).unwrap(),
+            )
+            .unwrap();
+        let placed_frame = render(&placed, &MarkerSet::default());
+        assert!(placed_frame.renderer.starts_with("palace-vulkan"));
+        assert_ne!(placed_frame.png, baseline.png);
+
+        let multi_root = temp.path().join("native-four-channel.zarr");
+        write_placement_test_store(&multi_root, 4, 1, [1., 2., 3.]);
+        let mut multi_session = store.session_for("four-channel", &multi_root).unwrap();
+        for (index, color) in [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0]]
+            .into_iter()
+            .enumerate()
+        {
+            let mut channel = multi_session.palace_native_scalar_channels().unwrap()[index]
+                .channel
+                .clone();
+            channel.color_srgb = color;
+            channel.opacity = 0.04;
+            multi_session
+                .set_channel_state(newvolim_scene::LayerId(0), index, channel)
+                .unwrap();
+        }
+        let render_multi = |session: &LocalSession| {
+            for _ in 0..16 {
+                let mut stage = RenderStageRelease::detached();
+                let frame = render_volume_frame(
+                    Some(session),
+                    &multi_root,
+                    size,
+                    controls,
+                    &MarkerSet::default(),
+                    Some(&service),
+                    VolumeRenderIntent::Settled,
+                    false,
+                    VolumeImageCodec::Png,
+                    &mut stage,
+                )
+                .unwrap();
+                if frame.renderer == "palace-vulkan-final" {
+                    return frame;
+                }
+            }
+            panic!("multi-channel Palace frame did not converge")
+        };
+        let multi_frame = render_multi(&multi_session);
+        assert!(multi_frame.native_timings.is_some());
+        for index in 0..4 {
+            let mut without_channel = multi_session.clone();
+            let mut channel = without_channel.palace_native_scalar_channels().unwrap()[index]
+                .channel
+                .clone();
+            channel.enabled = false;
+            without_channel
+                .set_channel_state(newvolim_scene::LayerId(0), index, channel)
+                .unwrap();
+            let frame = render_multi(&without_channel);
+            assert!(frame.renderer.starts_with("palace-vulkan"));
+            assert_ne!(
+                multi_frame.png, frame.png,
+                "channel {index} must affect native compositing"
+            );
+        }
+
+        let aligned_root = temp.path().join("native-aligned-secondary.zarr");
+        write_placement_test_store(&aligned_root, 1, 1, [1., 2., 3.]);
+        let mut aligned_scene = session.clone();
+        let aligned_id = aligned_scene
+            .add_portable_image_layer_with_identity(
+                &aligned_root,
+                "aligned".into(),
+                "aligned-r1".into(),
+            )
+            .unwrap();
+        let mut aligned_channel = aligned_scene.palace_native_scalar_channels().unwrap()[1]
+            .channel
+            .clone();
+        aligned_channel.color_srgb = [0, 255, 0];
+        aligned_scene
+            .set_channel_state(aligned_id, 0, aligned_channel)
+            .unwrap();
+        let mut primary_channel = aligned_scene.palace_native_scalar_channels().unwrap()[0]
+            .channel
+            .clone();
+        primary_channel.opacity = 0.1;
+        aligned_scene
+            .set_channel_state(newvolim_scene::LayerId(0), 0, primary_channel)
+            .unwrap();
+        let sources = aligned_scene.palace_native_scalar_channels().unwrap();
+        assert_eq!(sources.len(), 2);
+        assert_ne!(sources[0].root, sources[1].root);
+        let aligned_frame = render(&aligned_scene, &MarkerSet::default());
+        assert!(aligned_frame.renderer.starts_with("palace-vulkan"));
+        let mut independently_placed = aligned_scene.clone();
+        independently_placed
+            .set_image_layer_placement(
+                aligned_id,
+                newvolim_scene::RigidPlacement::new(
+                    [0.0, 0.0, 0.382_683_43, 0.923_879_5],
+                    [3.0, -2.0, 0.0],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let placed_sources = independently_placed
+            .palace_native_scalar_channels()
+            .expect("matched pyramids with independent rigid placements stay native");
+        assert_eq!(placed_sources.len(), 2);
+        assert_ne!(placed_sources[0].placement, placed_sources[1].placement);
+        let independently_placed_frame = render(&independently_placed, &MarkerSet::default());
+        assert!(independently_placed_frame
+            .renderer
+            .starts_with("palace-vulkan"));
+        let warm_independently_placed_frame = render(&independently_placed, &MarkerSet::default());
+        assert_eq!(
+            independently_placed_frame.png, warm_independently_placed_frame.png,
+            "a warm independently placed scene must preserve its pixels"
+        );
+        assert_ne!(
+            aligned_frame.png, independently_placed_frame.png,
+            "the second source's rigid placement must affect native compositing"
+        );
+        eprintln!(
+            "two-source native scene: co-registered worker {:.2} ms; independently placed cold {:.2} ms, warm {:.2} ms",
+            aligned_frame.portable_gpu_ms,
+            independently_placed_frame.portable_gpu_ms,
+            warm_independently_placed_frame.portable_gpu_ms,
+        );
+        let mut aligned_hidden = aligned_scene.clone();
+        aligned_hidden.set_layer_visible(aligned_id, false).unwrap();
+        let aligned_hidden_frame = render(&aligned_hidden, &MarkerSet::default());
+        assert_ne!(aligned_frame.png, aligned_hidden_frame.png);
+        drop(service);
+        std::thread::sleep(Duration::from_millis(100));
     }
 
     #[test]
@@ -14402,43 +18734,6 @@ mod tests {
         let ray_distance_pfm = ray_distance_pfm.expect("Palace volume response must carry PFM");
         assert_eq!(png_dimensions(&png), [32, 24]);
         assert!(ray_distance_pfm.starts_with(b"Pf\n32 24\n-1.0\n"));
-
-        let envelope = serde_json::to_value(SocketFrame {
-            kind: "frame",
-            request_id: 9,
-            width: 32,
-            height: 24,
-            mime_type: "image/png",
-            target: png_target(32, 24, true),
-            progress: "final",
-            render_ms: 0.0,
-            session_ms: 0.0,
-            queue_ms: 0.0,
-            gpu_ms: 0.0,
-            overlay_ms: 0.0,
-            encode_ms: 0.0,
-            chunk_cache_hits: 0,
-            chunk_cache_misses: 0,
-            page_cache_hits: 0,
-            page_cache_misses: 0,
-            png_bytes: png.len(),
-            transport_bytes: 0,
-            refinement_passes: 0,
-            refinement_ms: 0.0,
-            refinement_gpu_ms: 0.0,
-            refinement_queue_ms: 0.0,
-            package_ms: 0.0,
-            data_base64: STANDARD.encode(png),
-            ray_distance_pfm_base64: Some(STANDARD.encode(ray_distance_pfm)),
-            objects_shown: None,
-            objects_total: None,
-        })
-        .unwrap();
-        assert_eq!(envelope["target"]["depth"], "rayDistanceF32");
-        assert!(envelope["rayDistancePfmBase64"]
-            .as_str()
-            .unwrap()
-            .starts_with("UGY"));
     }
 
     #[test]
@@ -14460,7 +18755,8 @@ mod tests {
 
         let quaternion: FrameRequest = serde_json::from_str(
             r#"{"dataset":"cells3d","width":32,"height":24,"orientation":[0,-0.47942555,0,0.87758255]}"#,
-        ).unwrap();
+        )
+        .unwrap();
         assert!(quaternion.orientation.is_some());
         assert!(CameraControls {
             focus_xyz: None,
@@ -14472,6 +18768,7 @@ mod tests {
         .is_ok());
         assert!(parse_orientation_query(Some("0,-0.47942555,0,0.87758255")).is_ok());
         assert!(parse_orientation_query(Some("0,0,0")).is_err());
+
         let focused: FrameRequest = serde_json::from_str(
             r#"{"dataset":"cells3d","width":32,"height":24,"focusXyz":[0.25,0.5,0.75]}"#,
         )
@@ -14509,7 +18806,6 @@ mod tests {
         )
         .is_err());
     }
-
     #[test]
     fn frame_controls_are_rejected_before_renderer_admission() {
         assert!(CameraControls {
@@ -14540,7 +18836,7 @@ mod tests {
             focus_xyz: None,
             orientation: None,
             orbit_delta: [0, 0],
-            zoom: 4.01,
+            zoom: 0.24,
         }
         .validate()
         .is_err());
@@ -14558,9 +18854,12 @@ mod tests {
             zoom: 1.0,
             orientation: None,
             request_id: 0,
+            view_generation: 0,
+            scene_revision: 0,
             view,
             render_intent: VolumeRenderIntent::Settled,
             depth: false,
+            lossy_interactive: false,
             x,
             y,
             z,
@@ -14609,6 +18908,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_admission_uses_camera_generation_not_task_arrival_order() {
+        let mut pending = PendingJobs::default();
+        let (new_sender, _new_receiver) = oneshot::channel();
+        let mut newer = test_job(7, new_sender);
+        newer.request_generation = 20;
+        admit_pending(&mut pending, newer);
+
+        let (old_sender, old_receiver) = oneshot::channel();
+        let mut older = test_job(7, old_sender);
+        older.request_generation = 2;
+        admit_pending(&mut pending, older);
+
+        assert!(matches!(
+            old_receiver.await.unwrap(),
+            Err(message) if message == SUPERSEDED_MESSAGE
+        ));
+        assert_eq!(
+            pending.take_next().unwrap().request_generation,
+            20,
+            "late scene preparation must not replace a newer camera"
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_interaction_outranks_settled_work_and_refinement_cannot_replace_it() {
+        let mut pending = PendingJobs::default();
+        let (settled_sender, _settled_receiver) = oneshot::channel();
+        admit_pending(&mut pending, test_job(1, settled_sender));
+
+        let (rejected_refine_sender, rejected_refine_receiver) = oneshot::channel();
+        admit_pending(
+            &mut pending,
+            test_job_with_work(1, VolumeRenderWork::Refine, rejected_refine_sender),
+        );
+        assert!(matches!(
+            rejected_refine_receiver.await.unwrap(),
+            Err(message) if message == SUPERSEDED_MESSAGE
+        ));
+
+        let (refine_sender, _refine_receiver) = oneshot::channel();
+        admit_pending(
+            &mut pending,
+            test_job_with_work(2, VolumeRenderWork::Refine, refine_sender),
+        );
+        let (interactive_sender, _interactive_receiver) = oneshot::channel();
+        admit_pending(
+            &mut pending,
+            test_job_with_work(
+                3,
+                VolumeRenderWork::Present(VolumeRenderIntent::Interactive),
+                interactive_sender,
+            ),
+        );
+
+        assert_eq!(pending.take_next().unwrap().session_id, SessionId(3));
+        assert_eq!(pending.take_next().unwrap().session_id, SessionId(1));
+        assert_eq!(pending.take_next().unwrap().session_id, SessionId(2));
+    }
+
+    #[tokio::test]
     async fn pending_session_bound_rejects_a_new_session_without_evicting_another() {
         let mut pending = PendingJobs::default();
         for session_id in 0..MAX_PENDING_SESSIONS as u64 {
@@ -14642,138 +19001,6 @@ mod tests {
         assert_eq!(parse_profile_channels("3,1,3,0").unwrap(), vec![0, 1, 3]);
         assert!(parse_profile_channels("").is_err());
         assert!(parse_profile_channels("0,DAPI").is_err());
-    }
-
-    #[test]
-    fn socket_frame_envelope_has_an_explicit_final_png_contract() {
-        let json = serde_json::to_value(SocketFrame {
-            kind: "frame",
-            request_id: 7,
-            width: 2,
-            height: 1,
-            mime_type: "image/png",
-            target: png_target(2, 1, false),
-            progress: "final",
-            render_ms: 12.5,
-            session_ms: 0.0,
-            queue_ms: 0.0,
-            gpu_ms: 0.0,
-            overlay_ms: 0.0,
-            encode_ms: 0.0,
-            chunk_cache_hits: 0,
-            chunk_cache_misses: 0,
-            page_cache_hits: 0,
-            page_cache_misses: 0,
-            png_bytes: 4,
-            transport_bytes: 8,
-            refinement_passes: 0,
-            refinement_ms: 0.0,
-            refinement_gpu_ms: 0.0,
-            refinement_queue_ms: 0.0,
-            package_ms: 0.0,
-            data_base64: STANDARD.encode([137, 80, 78, 71]),
-            ray_distance_pfm_base64: None,
-            objects_shown: None,
-            objects_total: None,
-        })
-        .unwrap();
-        assert_eq!(json["type"], "frame");
-        assert_eq!(json["requestId"], 7);
-        assert_eq!(json["width"], 2);
-        assert_eq!(json["height"], 1);
-        assert_eq!(json["mimeType"], "image/png");
-        assert_eq!(
-            json["target"]["extent"],
-            serde_json::json!({ "width": 2, "height": 1 })
-        );
-        assert_eq!(json["target"]["colorFormat"], "rgba8Unorm");
-        assert_eq!(json["target"]["colorEncoding"], "srgb");
-        assert_eq!(json["target"]["depth"], "none");
-        assert_eq!(json["progress"], "final");
-        assert_eq!(json["renderMs"], 12.5);
-        assert_eq!(json["dataBase64"], "iVBORw==");
-        assert!(json.get("rayDistancePfmBase64").is_none());
-
-        let with_depth = serde_json::to_value(SocketFrame {
-            kind: "frame",
-            request_id: 8,
-            width: 2,
-            height: 1,
-            mime_type: "image/png",
-            target: png_target(2, 1, true),
-            progress: "final",
-            render_ms: 1.0,
-            session_ms: 0.0,
-            queue_ms: 0.0,
-            gpu_ms: 0.0,
-            overlay_ms: 0.0,
-            encode_ms: 0.0,
-            chunk_cache_hits: 0,
-            chunk_cache_misses: 0,
-            page_cache_hits: 0,
-            page_cache_misses: 0,
-            png_bytes: 6,
-            transport_bytes: 6,
-            refinement_passes: 0,
-            refinement_ms: 0.0,
-            refinement_gpu_ms: 0.0,
-            refinement_queue_ms: 0.0,
-            package_ms: 0.0,
-            data_base64: "colour".into(),
-            ray_distance_pfm_base64: Some(STANDARD.encode(b"Pf\n2 1\n-1.0\n")),
-            objects_shown: Some(3),
-            objects_total: Some(10),
-        })
-        .unwrap();
-        assert_eq!(with_depth["target"]["depth"], "rayDistanceF32");
-        assert_eq!(
-            (&with_depth["objectsShown"], &with_depth["objectsTotal"]),
-            (&serde_json::json!(3), &serde_json::json!(10))
-        );
-        assert!(json.get("objectsShown").is_none());
-        assert_eq!(with_depth["rayDistancePfmBase64"], "UGYKMiAxCi0xLjAK");
-    }
-
-    #[test]
-    fn socket_orthogonal_envelope_carries_three_final_pngs() {
-        let json = serde_json::to_value(SocketOrthogonal {
-            kind: "orthogonal",
-            request_id: 8,
-            width: 2,
-            height: 1,
-            mime_type: "image/png",
-            target: png_target(2, 1, false),
-            progress: "final",
-            render_ms: 1.5,
-            session_ms: 0.0,
-            queue_ms: 0.0,
-            xy_base64: "eHk=".into(),
-            xz_base64: "eHo=".into(),
-            yz_base64: "eXo=".into(),
-            voxel_shape_xyz: [128, 128, 32],
-            crosshair_xyz: [64, 64, 16],
-            pyramid_levels: Some([2, 3, 4]),
-            viewport: true,
-            pyramid_shapes_xyz: vec![[128, 128, 32]],
-            voxel_spacing_xyz: [0.3, 0.3, 1.0],
-            spatial_units_xyz: [
-                Some("micrometer".into()),
-                Some("micrometer".into()),
-                Some("micrometer".into()),
-            ],
-            timepoint: 2,
-            timepoint_count: 5,
-        })
-        .unwrap();
-        assert_eq!(json["type"], "orthogonal");
-        assert_eq!(json["xyBase64"], "eHk=");
-        assert_eq!(json["voxelShapeXyz"], serde_json::json!([128, 128, 32]));
-        assert_eq!(json["crosshairXyz"], serde_json::json!([64, 64, 16]));
-        assert_eq!(json["pyramidLevels"], serde_json::json!([2, 3, 4]));
-        assert_eq!(json["timepoint"], 2);
-        assert_eq!(json["timepointCount"], 5);
-        assert_eq!(json["target"]["depth"], "none");
-        assert_eq!(json["progress"], "final");
     }
 
     #[test]
@@ -14830,13 +19057,33 @@ mod tests {
             entries: Vec::new(),
             metadata_keys: Vec::new(),
             plates: Vec::new(),
+            catalog_revision: 0,
+            scan: CatalogScanStatus::default(),
         })
         .unwrap();
         assert_eq!(
             json,
-            serde_json::json!({"datasets": ["alpha", "zeta"], "sources": [], "entries": [], "metadataKeys": [], "plates": []})
+            serde_json::json!({"datasets": ["alpha", "zeta"], "sources": [], "entries": [], "metadataKeys": [], "plates": [], "catalogRevision": 0, "scan": {"catalogRevision":0,"running":false,"mode":"incremental","phase":"idle","startedAtMs":null,"completedAtMs":null,"elapsedMs":null,"datasets":0,"metadataReused":0,"metadataLoaded":0}})
         );
         assert!(!json.to_string().contains("private"));
+    }
+
+    #[test]
+    fn catalog_entries_round_trip_when_empty_overlay_lists_are_omitted() {
+        let entry = DatasetListEntry {
+            name: "image".into(),
+            source_id: "source".into(),
+            path: vec!["image.ome.zarr".into()],
+            absolute_path: Some("/allowed/image.ome.zarr".into()),
+            overlay_of: None,
+            overlays: Vec::new(),
+            metadata: None,
+        };
+        let encoded = serde_json::to_string(&entry).unwrap();
+        assert!(!encoded.contains("overlays"));
+        let decoded: DatasetListEntry = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.overlays.is_empty());
+        assert_eq!(decoded.name, entry.name);
     }
 
     #[test]
@@ -14860,6 +19107,148 @@ mod tests {
         assert_eq!(entries[1].path, ["top"]);
     }
 
+    #[test]
+    fn catalog_directory_listing_includes_empty_folders_but_not_zarr_internals() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("project/empty")).unwrap();
+        std::fs::create_dir_all(root.path().join("project/image.ome.zarr/0/internal")).unwrap();
+        std::fs::create_dir_all(root.path().join("project/incomplete.ome.zarr/0/internal"))
+            .unwrap();
+        std::fs::create_dir_all(root.path().join("unrelated/raw/tree")).unwrap();
+        std::fs::write(
+            root.path().join("unrelated/raw/tree/image.tif"),
+            b"not a zarr",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("project/image.ome.zarr/zarr.json"),
+            br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#,
+        )
+        .unwrap();
+        let directories = catalog_directories(root.path()).unwrap();
+        assert!(directories.contains(&vec!["project".into()]));
+        assert!(directories.contains(&vec!["project".into(), "empty".into()]));
+        assert!(!directories
+            .iter()
+            .any(|path| path.iter().any(|part| part == "0")));
+        assert!(!directories
+            .iter()
+            .any(|path| path.iter().any(|part| part.ends_with(".zarr"))));
+        assert!(!directories.iter().any(|path| path[0] == "unrelated"));
+        assert!(catalog_directory(
+            root.path(),
+            &["project".into(), "incomplete.ome.zarr".into(), "0".into()]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn catalog_moves_never_replace_an_existing_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.ome.zarr");
+        let destination = root.path().join("destination/source.ome.zarr");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
+        assert!(move_catalog_paths(&[(source.clone(), destination.clone())]).is_err());
+        assert!(source.is_dir());
+        assert!(destination.is_dir());
+        assert!(validate_catalog_components(&["..".into()]).is_err());
+        assert!(validate_catalog_components(&["a/b".into()]).is_err());
+    }
+
+    #[test]
+    fn dataset_listing_publishes_an_06_scene_once_but_keeps_native_sources_registered() {
+        let root = tempfile::tempdir().unwrap();
+        let container = root.path().join("ceh37.ome.zarr");
+        let dic = container.join("DIC");
+        let gfp = container.join("GFP");
+        let derived = container.join("GFPmax");
+        for path in [&dic, &gfp, &derived] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(
+            container.join("zarr.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "zarr_format": 3,
+                "node_type": "group",
+                "attributes": {"ome": {"version": "0.6", "scene": {
+                    "coordinateSystems": [],
+                    "coordinateTransformations": [
+                        {"type": "identity", "input": {"path": "DIC"}, "output": {"name": "recording"}},
+                        {"type": "identity", "input": {"path": "GFP"}, "output": {"name": "recording"}}
+                    ]
+                }}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let datasets = HashMap::from([
+            ("ceh37-DIC".to_owned(), dic.clone()),
+            ("ceh37-GFP".to_owned(), gfp.clone()),
+            ("ceh37-GFPmax".to_owned(), derived.clone()),
+        ]);
+        let sources = vec![CatalogSourceConfig {
+            id: "test".into(),
+            display_name: "Test".into(),
+            root: Some(root.path().to_owned()),
+            writable: true,
+        }];
+
+        let entries = dataset_list_entries(&datasets, &sources);
+
+        assert_eq!(datasets.len(), 3, "native image routes remain addressable");
+        assert_eq!(entries.len(), 1, "the scene is one catalog image");
+        assert_eq!(entries[0].name, "ceh37-DIC");
+        assert_eq!(entries[0].path, ["ceh37"]);
+        assert_eq!(entries[0].absolute_path.as_deref(), container.to_str());
+    }
+
+    #[test]
+    fn dataset_listing_treats_an_older_ost_imageset_as_one_image() {
+        let root = tempfile::tempdir().unwrap();
+        let container = root.path().join("embryo.ome.zarr");
+        let dic = container.join("DIC");
+        let rfp = container.join("RFP");
+        let projection = container.join("RFPmax");
+        for path in [&dic, &rfp, &projection] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(
+            container.join("zarr.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "zarr_format": 3,
+                "node_type": "group",
+                "attributes": {
+                    "ome": {"version": "0.5"},
+                    "img2omezarr": {"ost": {"recording": "embryo", "images": [
+                        {"path": "DIC", "derived": false},
+                        {"path": "RFP", "derived": false},
+                        {"path": "RFPmax", "derived": true}
+                    ]}}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let datasets = HashMap::from([
+            ("embryo-DIC".to_owned(), dic),
+            ("embryo-RFP".to_owned(), rfp),
+            ("embryo-RFPmax".to_owned(), projection),
+        ]);
+        let sources = vec![CatalogSourceConfig {
+            id: "test".into(),
+            display_name: "Test".into(),
+            root: Some(root.path().to_owned()),
+            writable: true,
+        }];
+
+        let entries = dataset_list_entries(&datasets, &sources);
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "embryo-DIC");
+        assert_eq!(entries[0].path, ["embryo"]);
+    }
+
     #[tokio::test]
     async fn the_access_gate_enforces_the_policy_readonly_accounts_and_audit() {
         let (render_queue, _receiver) = mpsc::channel(1);
@@ -14872,6 +19261,7 @@ mod tests {
             datasets: Arc::new(RwLock::new(HashMap::new())),
             dataset_entries: Arc::new(Vec::new().into()),
             overlays: Arc::new(RwLock::new(HashMap::new())),
+            catalog_scan: CatalogScanCoordinator::default(),
             registry_config: RegistryConfig::default(),
             render_queue,
             next_session_id: Arc::new(AtomicU64::new(1)),
@@ -15018,6 +19408,7 @@ mod tests {
             )]))),
             dataset_entries: Arc::new(Vec::new().into()),
             overlays: Arc::new(RwLock::new(HashMap::new())),
+            catalog_scan: CatalogScanCoordinator::default(),
             registry_config: RegistryConfig::default(),
             render_queue,
             next_session_id: Arc::new(AtomicU64::new(1)),
@@ -15160,6 +19551,7 @@ mod tests {
             )]))),
             dataset_entries: Arc::new(Vec::new().into()),
             overlays: Arc::new(RwLock::new(HashMap::new())),
+            catalog_scan: CatalogScanCoordinator::default(),
             registry_config: RegistryConfig::default(),
             render_queue,
             next_session_id: Arc::new(AtomicU64::new(1)),
@@ -15281,6 +19673,7 @@ mod tests {
             )]))),
             dataset_entries: Arc::new(Vec::new().into()),
             overlays: Arc::new(RwLock::new(HashMap::new())),
+            catalog_scan: CatalogScanCoordinator::default(),
             registry_config: RegistryConfig::default(),
             render_queue,
             next_session_id: Arc::new(AtomicU64::new(1)),
@@ -15370,6 +19763,7 @@ mod tests {
                 datasets: Arc::new(RwLock::new(HashMap::from([("cells3d".to_owned(), root)]))),
                 dataset_entries: Arc::new(Vec::new().into()),
                 overlays: Arc::new(RwLock::new(HashMap::new())),
+                catalog_scan: CatalogScanCoordinator::default(),
                 registry_config: RegistryConfig::default(),
                 render_queue,
                 next_session_id: Arc::new(AtomicU64::new(1)),
@@ -15469,6 +19863,7 @@ mod tests {
                 )]))),
                 dataset_entries: Arc::new(Vec::new().into()),
                 overlays: Arc::new(RwLock::new(HashMap::new())),
+                catalog_scan: CatalogScanCoordinator::default(),
                 registry_config: RegistryConfig::default(),
                 render_queue,
                 next_session_id: Arc::new(AtomicU64::new(1)),
@@ -15552,6 +19947,7 @@ mod tests {
             datasets: Arc::new(RwLock::new(HashMap::from([("cells3d".to_owned(), root)]))),
             dataset_entries: Arc::new(Vec::new().into()),
             overlays: Arc::new(RwLock::new(HashMap::new())),
+            catalog_scan: CatalogScanCoordinator::default(),
             registry_config: RegistryConfig::default(),
             render_queue,
             next_session_id: Arc::new(AtomicU64::new(1)),
@@ -15715,6 +20111,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trace_graph_overlay_saves_without_modifying_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source.ome.zarr");
+        let overlay = temp.path().join("review.ome.zarr");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&overlay).unwrap();
+        // Self-contained metadata fixture: revision binding must not depend on optional test downloads.
+        std::fs::write(source.join("zarr.json"),r#"{"zarr_format":3,"node_type":"group","attributes":{"ome":{"version":"0.5","multiscales":[{"axes":[{"name":"z","type":"space","unit":"micrometer"},{"name":"y","type":"space","unit":"micrometer"},{"name":"x","type":"space","unit":"micrometer"}],"datasets":[{"path":"0","coordinateTransformations":[{"type":"scale","scale":[7,3,2]}]}]}]}}}"#).unwrap();
+        std::fs::create_dir_all(source.join("0")).unwrap();
+        std::fs::write(source.join("0/zarr.json"),r#"{"zarr_format":3,"node_type":"array","shape":[8,32,32],"data_type":"uint16","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[8,32,32]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0,"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"attributes":{}}"#).unwrap();
+        std::fs::write(overlay.join("zarr.json"),serde_json::to_vec(&serde_json::json!({"zarr_format":3,"node_type":"group","attributes":{"overlay":{"version":1,"source":source}}})).unwrap()).unwrap();
+        let (render_queue, _receiver) = mpsc::channel(1);
+        let (jobs, auth) = test_services();
+        let state = AppState {
+            datasets: Arc::new(RwLock::new(HashMap::from([(
+                "review".into(),
+                source.clone(),
+            )]))),
+            dataset_entries: Arc::new(Vec::new().into()),
+            overlays: Arc::new(RwLock::new(HashMap::from([(
+                "review".into(),
+                overlay.clone(),
+            )]))),
+            catalog_scan: CatalogScanCoordinator::default(),
+            registry_config: RegistryConfig::default(),
+            render_queue,
+            next_session_id: Arc::new(AtomicU64::new(1)),
+            sessions: SessionStore::default(),
+            annotations: AnnotationStore::default(),
+            features: FeatureStore::default(),
+            uploads: test_uploads(),
+            jobs,
+            auth,
+            model_catalog: ModelCatalog::default(),
+            sam: None,
+            sam_masks: SamMaskStore::default(),
+            annotation_snapshots: AnnotationSnapshotStore::default(),
+            movies: MovieStore::default(),
+            views: ViewStore::default(),
+        };
+        assert_eq!(annotation_dataset(&state, "review").unwrap(), overlay);
+        // No prior image request: the layer must bind the image revision rather than the overlay's metadata.
+        let layer = create_annotation_layer(
+            State(state.clone()),
+            AxumPath("review".into()),
+            Json(AnnotationLayerCreateRequest {
+                name: "network".into(),
+                kind: newvolim_protocol::AnnotationLayerKind::Annotation,
+                coordinate_system: None,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let revision = zarr_metadata_revision(&source).unwrap();
+        assert_eq!(layer.source_revision, revision);
+        let semantic=serde_json::from_value(serde_json::json!({"kind":"graph","data":{
+            "graphId":"trace","coordinateSystem":{"id":"native","datasetId":"review","sourceRevision":revision,"axes":["x","y","z"],"units":[null,null,null],"space":"levelZeroVoxelCenter"},
+            "nodes":[{"id":"0","position":[1.,2.,3.]},{"id":"1","position":[4.,5.,6.]}],"edges":[{"id":"edge","source":"0","target":"1"}]
+        }})).unwrap();
+        let item = QuPathAnnotation {
+            semantic: Some(semantic),
+            locked: true,
+            ..Default::default()
+        };
+        let _ = add_annotation(
+            State(state.clone()),
+            AxumPath(("review".into(), layer.id)),
+            Json(item),
+        )
+        .await
+        .unwrap();
+        let saved = save_annotation_layer(State(state), AxumPath(("review".into(), layer.id)))
+            .await
+            .unwrap()
+            .0;
+        assert!(Path::new(&saved).starts_with(&overlay));
+        assert!(overlay
+            .join("annotations/network/annotations.geojson")
+            .is_file());
+        assert!(!source.join("annotations").exists());
+        assert_eq!(zarr_metadata_revision(&source).unwrap(), revision);
+    }
+
+    #[tokio::test]
     async fn annotation_routes_edit_geojson_and_project_into_the_3d_camera() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../test-data/cells3d-anisotropic.ome.zarr")
@@ -15726,6 +20207,7 @@ mod tests {
             datasets: Arc::new(RwLock::new(HashMap::from([("cells3d".into(), root)]))),
             dataset_entries: Arc::new(Vec::new().into()),
             overlays: Arc::new(RwLock::new(HashMap::new())),
+            catalog_scan: CatalogScanCoordinator::default(),
             registry_config: RegistryConfig::default(),
             render_queue,
             next_session_id: Arc::new(AtomicU64::new(1)),
@@ -15904,6 +20386,7 @@ mod tests {
             datasets: Arc::new(RwLock::new(HashMap::from([("cells3d".to_owned(), root)]))),
             dataset_entries: Arc::new(Vec::new().into()),
             overlays: Arc::new(RwLock::new(HashMap::new())),
+            catalog_scan: CatalogScanCoordinator::default(),
             registry_config: RegistryConfig::default(),
             render_queue,
             next_session_id: Arc::new(AtomicU64::new(1)),
@@ -15930,7 +20413,7 @@ mod tests {
                     .uri("/v1/frame")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"dataset":"cells3d","width":32,"height":24,"zoom":4.01}"#,
+                        r#"{"dataset":"cells3d","width":32,"height":24,"zoom":0.24}"#,
                     ))
                     .unwrap(),
             )
@@ -16000,9 +20483,12 @@ mod tests {
                 zoom: 1.0,
                 orientation: None,
                 request_id: 1,
+                view_generation: 0,
+                scene_revision: 0,
                 view: RenderView::Volume,
                 render_intent: VolumeRenderIntent::Settled,
                 depth: false,
+                lossy_interactive: false,
                 x: None,
                 y: None,
                 z: None,
@@ -16040,9 +20526,12 @@ mod tests {
                 zoom: 1.0,
                 orientation: None,
                 request_id: 2,
+                view_generation: 0,
+                scene_revision: 0,
                 view: RenderView::Orthogonal,
                 render_intent: VolumeRenderIntent::Settled,
                 depth: false,
+                lossy_interactive: false,
                 // Deliberately outside the fixture extent: the shared renderer boundary must
                 // clamp all three linked panes before it reaches Palace.
                 x: Some(u32::MAX),
@@ -16092,6 +20581,7 @@ mod tests {
             )]))),
             dataset_entries: Arc::new(Vec::new().into()),
             overlays: Arc::new(RwLock::new(HashMap::new())),
+            catalog_scan: CatalogScanCoordinator::default(),
             registry_config: RegistryConfig::default(),
             render_queue,
             next_session_id: Arc::new(AtomicU64::new(1)),

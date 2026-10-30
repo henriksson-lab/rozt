@@ -126,6 +126,10 @@ pub struct MarkerSegment {
 /// One selected integer mask retained as exact voxel occupancy for 3D ray casting.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MaskVolume {
+    /// Process-local immutable content identity used by renderer caches. Zero means that the
+    /// producer did not provide a stable identity and GPU upload caching must not assume one.
+    /// It is deliberately not serialized: a decoder belongs to a different cache lifetime.
+    pub cache_id: u64,
     /// Proper map from native mask physical coordinates to the reference camera frame.
     pub placement: newvolim_protocol::RigidPlacement,
     pub dimensions_xyz: [u32; 3],
@@ -136,12 +140,15 @@ pub struct MaskVolume {
     /// Physical size of one voxel in XYZ order.
     pub voxel_size_xyz: [f32; 3],
     /// X-fastest occupancy, packed eight voxels per byte.
-    pub occupancy: Vec<u8>,
+    /// Immutable storage shared by every frame/session clone. A selected volume can contain
+    /// millions of voxels; cloning a [`MarkerSet`] must not copy that payload on every camera
+    /// movement.
+    pub occupancy: std::sync::Arc<[u8]>,
     /// Optional X-fastest categorical indices. Zero is empty and values 1.. index `palette`.
     /// A categorical volume replaces `occupancy` and lets many selected objects share one ray
     /// traversal while retaining their individual colours.
-    pub palette_indices: Vec<u32>,
-    pub palette: Vec<[u8; 4]>,
+    pub palette_indices: std::sync::Arc<[u32]>,
+    pub palette: std::sync::Arc<[[u8; 4]]>,
     pub rgba: [u8; 4],
     pub shaded: bool,
     pub surface_only: bool,
@@ -367,10 +374,10 @@ impl MarkerSet {
             }
             out.extend_from_slice(&mask.rgba);
             let (encoding, payload) = if mask.palette_indices.is_empty() {
-                (0_u8, mask.occupancy.clone())
+                (0_u8, mask.occupancy.to_vec())
             } else {
                 let mut raw = Vec::with_capacity(mask.palette_indices.len() * 4);
-                for value in &mask.palette_indices {
+                for value in mask.palette_indices.iter() {
                     raw.extend_from_slice(&value.to_le_bytes());
                 }
                 let mut rle = Vec::new();
@@ -410,7 +417,7 @@ impl MarkerSet {
             {
                 out.extend_from_slice(&value.to_le_bytes());
             }
-            for color in &mask.palette {
+            for color in mask.palette.iter() {
                 out.extend_from_slice(color);
             }
             out.extend_from_slice(&payload);
@@ -599,6 +606,7 @@ impl MarkerSet {
                 newvolim_protocol::RigidPlacement::IDENTITY
             };
             masks.push(MaskVolume {
+                cache_id: 0,
                 placement,
                 dimensions_xyz,
                 occupied_min_xyz,
@@ -608,9 +616,9 @@ impl MarkerSet {
                 shaded: header[28] != 0,
                 surface_only: header[29] != 0,
                 exclude_volume_boundary: header[30] != 0,
-                occupancy,
-                palette_indices,
-                palette,
+                occupancy: occupancy.into(),
+                palette_indices: palette_indices.into(),
+                palette: palette.into(),
             });
             at = at
                 .checked_add(mask_header_bytes + palette_bytes + len)
@@ -971,6 +979,126 @@ pub fn overlay_marker_set(
     splat_marker_set(rgba, &mut marker_depth, width, height, camera, set)
 }
 
+/// Sample independent overlay fragments before image rendering. No volume colour/depth
+/// is needed: the GPU resolves these records against the original image attachments.
+/// Mask-only passes retain every successively nearer mask in declaration order,
+/// including transparent masks, so their legacy alpha/depth semantics remain exact.
+pub fn prepare_scene_overlay_fragments(
+    width: u32,
+    height: u32,
+    camera: &ProjectionCamera,
+    set: &MarkerSet,
+) -> Result<palace_core::gpu::scene_overlay::SceneOverlayPacket, String> {
+    use palace_core::gpu::scene_overlay::{SceneOverlayKind, SceneOverlayPacket, SceneOverlayPass};
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let pixels = width
+        .checked_mul(height)
+        .filter(|n| *n > 0)
+        .ok_or("invalid overlay frame dimensions")?;
+    let mut passes = Vec::new();
+    if set.points.is_empty() && set.segments.is_empty() {
+        let mut total_bytes = 0usize;
+        for mask in &set.masks {
+            let Some([x0, y0, x1, y1]) = mask_screen_bounds(mask, camera, width, height) else {
+                continue;
+            };
+            let mut words = Vec::new();
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let ray = camera_ray(camera, x, y, width, height);
+                    let Some((distance, voxel)) = mask_ray_hit(mask, camera.origin, ray) else {
+                        continue;
+                    };
+                    let shade = if mask.shaded {
+                        let n = mask_normal(mask, voxel[0], voxel[1], voxel[2]);
+                        let r = mask
+                            .placement
+                            .rotate([n[2] as f64, n[1] as f64, n[0] as f64]);
+                        mask_shade([r[2] as f32, r[1] as f32, r[0] as f32], ray)
+                    } else {
+                        1.
+                    };
+                    words.extend([
+                        y * width + x,
+                        distance.to_bits(),
+                        u32::from_le_bytes(mask.color_at(voxel)),
+                        shade.to_bits(),
+                    ]);
+                    if total_bytes.saturating_add(words.len() * 4) > SceneOverlayPacket::MAX_BYTES {
+                        return Err("scene-overlay fragment budget exceeded".into());
+                    }
+                }
+            }
+            total_bytes += words.len() * 4;
+            if !words.is_empty() {
+                passes.push(SceneOverlayPass::new(
+                    SceneOverlayKind::MaskSamples,
+                    words.into(),
+                    pixels,
+                )?);
+            }
+        }
+    } else {
+        let (mut masks, mut mask_depth) = empty_frame(width, height);
+        raycast_masks(
+            &mut masks,
+            &mut mask_depth,
+            width,
+            height,
+            camera,
+            &set.masks,
+        )?;
+        let (mut objects, mut object_depth) = empty_frame(width, height);
+        splat_segments(
+            &mut objects,
+            &mut object_depth,
+            width,
+            height,
+            camera,
+            &set.segments,
+        )?;
+        splat_markers(
+            &mut objects,
+            &mut object_depth,
+            width,
+            height,
+            camera,
+            &set.points,
+        )?;
+        let mut words = Vec::new();
+        for i in 0..pixels as usize {
+            if mask_depth[i] == f32::INFINITY && object_depth[i] == f32::INFINITY {
+                continue;
+            }
+            words.extend([
+                i as u32,
+                mask_depth[i].to_bits(),
+                u32::from_le_bytes(masks[i * 4..i * 4 + 4].try_into().unwrap()),
+                object_depth[i].to_bits(),
+                u32::from_le_bytes(objects[i * 4..i * 4 + 4].try_into().unwrap()),
+            ]);
+            if words.len() * 4 > SceneOverlayPacket::MAX_BYTES {
+                return Err("scene-overlay fragment budget exceeded".into());
+            }
+        }
+        passes.push(SceneOverlayPass::new(
+            SceneOverlayKind::OrderedLayers,
+            Arc::from(words),
+            pixels,
+        )?);
+    }
+    SceneOverlayPacket::new(
+        NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        width,
+        height,
+        passes,
+    )
+}
+
 /// Composite masks, points and trails with the image volume in ray-distance order.
 pub fn overlay_marker_set_with_volume_depth(
     rgba: &mut [u8],
@@ -1096,22 +1224,21 @@ pub fn overlay_marker_set_with_volume_depth(
 }
 
 fn composite_rgba_over(destination: &mut [u8; 4], source: [u8; 4]) {
-    let source_alpha = f32::from(source[3]) / 255.0;
-    if source_alpha <= f32::EPSILON {
+    if source[3] == 0 {
         return;
     }
-    let destination_alpha = f32::from(destination[3]) / 255.0;
-    let output_alpha = source_alpha + destination_alpha * (1.0 - source_alpha);
+    // Exact byte-domain source-over, also implemented by Palace's marker resolver. Besides
+    // making CPU and Vulkan overlays identical, this avoids architecture/driver-dependent FMA
+    // rounding while preserving round-to-nearest semantics.
+    let inverse_source_alpha = 255_u32 - u32::from(source[3]);
+    let alpha_numerator =
+        u32::from(source[3]) * 255 + u32::from(destination[3]) * inverse_source_alpha;
     for channel in 0..3 {
-        let premultiplied = f32::from(source[channel]) * source_alpha
-            + f32::from(destination[channel]) * destination_alpha * (1.0 - source_alpha);
-        destination[channel] = if output_alpha <= f32::EPSILON {
-            0
-        } else {
-            (premultiplied / output_alpha).round() as u8
-        };
+        let numerator = u32::from(source[channel]) * u32::from(source[3]) * 255
+            + u32::from(destination[channel]) * u32::from(destination[3]) * inverse_source_alpha;
+        destination[channel] = ((numerator + alpha_numerator / 2) / alpha_numerator) as u8;
     }
-    destination[3] = (output_alpha * 255.0).round() as u8;
+    destination[3] = ((alpha_numerator + 127) / 255) as u8;
 }
 
 /// The most stamps one segment may take, so a segment crossing the camera plane cannot stall
@@ -1336,14 +1463,15 @@ mod tests {
     #[test]
     fn placed_categorical_masks_points_and_wire_roundtrip_agree() {
         let mask = MaskVolume {
+            cache_id: 0,
             placement: newvolim_protocol::RigidPlacement::IDENTITY,
             dimensions_xyz: [2, 1, 1],
             occupied_min_xyz: [0; 3],
             occupied_max_xyz: [2, 1, 1],
             voxel_size_xyz: [2., 3., 5.],
-            occupancy: Vec::new(),
-            palette_indices: vec![1, 2],
-            palette: vec![[255, 0, 0, 255], [0, 0, 255, 255]],
+            occupancy: Vec::new().into(),
+            palette_indices: vec![1, 2].into(),
+            palette: vec![[255, 0, 0, 255], [0, 0, 255, 255]].into(),
             rgba: [255; 4],
             shaded: true,
             surface_only: false,
@@ -1389,6 +1517,35 @@ mod tests {
     }
 
     #[test]
+    fn cloning_a_marker_set_shares_large_mask_payloads() {
+        let indices: std::sync::Arc<[u32]> = vec![1; 1024 * 1024].into();
+        let set = MarkerSet {
+            masks: vec![MaskVolume {
+                cache_id: 7,
+                placement: newvolim_protocol::RigidPlacement::IDENTITY,
+                dimensions_xyz: [1024, 1024, 1],
+                occupied_min_xyz: [0; 3],
+                occupied_max_xyz: [1024, 1024, 1],
+                voxel_size_xyz: [1.; 3],
+                occupancy: Vec::new().into(),
+                palette_indices: indices.clone(),
+                palette: vec![[255; 4]].into(),
+                rgba: [255; 4],
+                shaded: false,
+                surface_only: false,
+                exclude_volume_boundary: false,
+            }],
+            ..MarkerSet::default()
+        };
+        let cloned = set.clone();
+        assert!(std::sync::Arc::ptr_eq(
+            &set.masks[0].palette_indices,
+            &cloned.masks[0].palette_indices,
+        ));
+        assert_eq!(std::sync::Arc::strong_count(&indices), 3);
+    }
+
+    #[test]
     fn projection_matches_the_fitted_camera_convention() {
         let projection = camera().project([0.0, 0.0, 0.0], 64, 32).unwrap();
         assert_eq!(projection.pixel, [31.5, 15.5]);
@@ -1406,14 +1563,15 @@ mod tests {
             ..camera()
         };
         let mask = MaskVolume {
+            cache_id: 0,
             placement: newvolim_protocol::RigidPlacement::IDENTITY,
             dimensions_xyz: [4, 4, 2],
             occupied_min_xyz: [0, 0, 0],
             occupied_max_xyz: [4, 4, 2],
             voxel_size_xyz: [1.0; 3],
-            occupancy: vec![0xff; 4],
-            palette_indices: Vec::new(),
-            palette: Vec::new(),
+            occupancy: vec![0xff; 4].into(),
+            palette_indices: Vec::new().into(),
+            palette: Vec::new().into(),
             rgba: [200, 20, 10, 255],
             shaded: false,
             surface_only: false,
@@ -1463,14 +1621,15 @@ mod tests {
             ..camera()
         };
         let mask = MaskVolume {
+            cache_id: 0,
             placement: newvolim_protocol::RigidPlacement::IDENTITY,
             dimensions_xyz: [4, 4, 2],
             occupied_min_xyz: [0, 0, 0],
             occupied_max_xyz: [4, 4, 2],
             voxel_size_xyz: [1.0; 3],
-            occupancy: vec![0xff; 4],
-            palette_indices: Vec::new(),
-            palette: Vec::new(),
+            occupancy: vec![0xff; 4].into(),
+            palette_indices: Vec::new().into(),
+            palette: Vec::new().into(),
             rgba: [200, 20, 10, 255],
             shaded: false,
             surface_only: false,
@@ -1531,14 +1690,15 @@ mod tests {
             ..camera()
         };
         let mask = MaskVolume {
+            cache_id: 0,
             placement: newvolim_protocol::RigidPlacement::IDENTITY,
             dimensions_xyz: [4, 4, 2],
             occupied_min_xyz: [0, 0, 0],
             occupied_max_xyz: [4, 4, 2],
             voxel_size_xyz: [1.0; 3],
-            occupancy: vec![0xff; 4],
-            palette_indices: Vec::new(),
-            palette: Vec::new(),
+            occupancy: vec![0xff; 4].into(),
+            palette_indices: Vec::new().into(),
+            palette: Vec::new().into(),
             rgba: [220, 20, 10, 255],
             shaded: false,
             surface_only: false,
@@ -1737,28 +1897,30 @@ mod tests {
             }],
             masks: vec![
                 MaskVolume {
+                    cache_id: 0,
                     placement: newvolim_protocol::RigidPlacement::IDENTITY,
                     dimensions_xyz: [2, 2, 1],
                     occupied_min_xyz: [0, 0, 0],
                     occupied_max_xyz: [2, 2, 1],
                     voxel_size_xyz: [1.0, 2.0, 3.0],
-                    occupancy: vec![0b0000_1001],
-                    palette_indices: Vec::new(),
-                    palette: Vec::new(),
+                    occupancy: vec![0b0000_1001].into(),
+                    palette_indices: Vec::new().into(),
+                    palette: Vec::new().into(),
                     rgba: [10, 20, 30, 200],
                     shaded: true,
                     surface_only: true,
                     exclude_volume_boundary: false,
                 },
                 MaskVolume {
+                    cache_id: 0,
                     placement: newvolim_protocol::RigidPlacement::IDENTITY,
                     dimensions_xyz: [8, 1, 1],
                     occupied_min_xyz: [2, 0, 0],
                     occupied_max_xyz: [8, 1, 1],
                     voxel_size_xyz: [1.0; 3],
-                    occupancy: Vec::new(),
-                    palette_indices: vec![0, 0, 1, 1, 1, 1, 2, 2],
-                    palette: vec![[255, 0, 0, 220], [0, 255, 0, 220]],
+                    occupancy: Vec::new().into(),
+                    palette_indices: vec![0, 0, 1, 1, 1, 1, 2, 2].into(),
+                    palette: vec![[255, 0, 0, 220], [0, 255, 0, 220]].into(),
                     rgba: [255, 255, 255, 220],
                     shaded: false,
                     surface_only: false,

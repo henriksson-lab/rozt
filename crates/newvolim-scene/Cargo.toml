@@ -9,7 +9,7 @@ description = "GPU- and IO-independent session model for newvolim"
 path = "src/lib.rs"
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 anyhow = "1"
 newvolim-protocol = { path = "../newvolim-protocol" }
