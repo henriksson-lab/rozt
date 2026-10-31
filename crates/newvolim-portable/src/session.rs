@@ -2709,10 +2709,10 @@ BLAZE_pancreas_disc_alignment/Consecutive discs/h2760_5a_inspp_c00.ome.zarr",
             session.layer_sources.get(&second).unwrap(),
             &original_source
         );
-        assert_eq!(
-            session.portable_layer_level_transform(second, 0).unwrap(),
-            placed.transform
-        );
+        let level_transform = session.portable_layer_level_transform(second, 0).unwrap();
+        assert_eq!(level_transform.scale, placed.transform.scale);
+        assert_eq!(level_transform.translation, placed.transform.translation);
+        assert_eq!(level_transform.placement, placed.transform.placement);
         assert_eq!(
             session.layer_channels()[0].transform.placement,
             newvolim_scene::RigidPlacement::IDENTITY
