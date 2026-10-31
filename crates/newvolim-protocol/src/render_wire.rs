@@ -406,6 +406,33 @@ pub struct BinaryRenderVolume {
     pub lossy_interactive: bool,
 }
 
+/// Every binary command accepted by the frame WebSocket. Keeping dispatch here makes the route
+/// contract authoritative over the complete binary client vocabulary.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FrameSocketBinaryCommand {
+    SetVolumeScene(BinarySetVolumeScene),
+    RenderVolume(BinaryRenderVolume),
+}
+
+impl FrameSocketBinaryCommand {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        match self {
+            Self::SetVolumeScene(message) => message.encode(),
+            Self::RenderVolume(message) => message.encode(),
+        }
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        match bytes.get(6).copied() {
+            Some(KIND_SET_VOLUME_SCENE) => {
+                BinarySetVolumeScene::decode(bytes).map(Self::SetVolumeScene)
+            }
+            Some(KIND_RENDER_VOLUME) => BinaryRenderVolume::decode(bytes).map(Self::RenderVolume),
+            _ => Err("unknown binary frame message".into()),
+        }
+    }
+}
+
 impl BinaryRenderVolume {
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         if self.scene_revision == 0 || self.width == 0 || self.height == 0 {

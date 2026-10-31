@@ -1,0 +1,8 @@
+[package]
+name = "newvolim-cache"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Synchronization-independent bounded LRU, pin and single-flight policy for ROZT"
+
+[dependencies]

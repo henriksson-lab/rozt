@@ -1,39 +1,45 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::http_client::get_route;
+use super::{api, spawn_local, update_workspace_url, PlateDisplayKey, Session, WorkspacePage};
+use crate::api::route_target;
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
 
 impl Session {
     pub(super) fn show_plates(self) {
-        self.route.page.set(WorkspacePage::Plates);
-        self.plate.error.set(None);
+        self.route
+            .apply(super::RouteCommand::PageOpened(WorkspacePage::Plates));
+        self.plate.apply(super::PlateCommand::ErrorCleared);
         update_workspace_url(WorkspacePage::Plates, None, None);
         let origin = self.origin.get_untracked();
-        let (request_token, request_key) = self
-            .plate
-            .requests
-            .try_update_value(|store| store.request_list(origin.clone()))
-            .expect("plate request store is live");
+        let connection_generation = self.connection_generation.get_value();
+        let (request_token, request_key) = self.plate.request_list(origin.clone());
         spawn_local(async move {
-            match get_json::<Vec<PlateListEntry>>(&plates_url(&origin)).await {
+            let target = api::route_target::<newvolim_api_contracts::endpoints::ListPlates>(
+                &origin,
+                &newvolim_protocol::NoParameters {},
+                &newvolim_protocol::NoParameters {},
+            );
+            match match target {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            } {
                 Ok(plates)
-                    if self
-                        .plate
-                        .requests
-                        .try_update_value(|store| store.finish_list(request_token, &request_key))
-                        .unwrap_or(false) =>
+                    if self.accepts_connection(connection_generation, &origin)
+                        && self.plate.finish_list(request_token, &request_key) =>
                 {
                     self.catalog.update(|catalog| catalog.plates = plates)
                 }
                 Ok(_) => {}
                 Err(message)
-                    if self
-                        .plate
-                        .requests
-                        .try_update_value(|store| {
-                            store.fail_list(request_token, &request_key, message.clone())
-                        })
-                        .unwrap_or(false) =>
+                    if self.accepts_connection(connection_generation, &origin)
+                        && self.plate.fail_list(
+                            request_token,
+                            &request_key,
+                            message.to_string(),
+                        ) =>
                 {
-                    self.plate.error.set(Some(message))
+                    self.plate
+                        .apply(super::PlateCommand::OpenFailed(message.to_string()))
                 }
                 Err(_) => {}
             }
@@ -41,54 +47,47 @@ impl Session {
     }
 
     pub(super) fn open_plate(self, id: String) {
-        self.route.page.set(WorkspacePage::Plates);
-        self.plate.loading.set(true);
-        self.plate.error.set(None);
-        self.plate.selected_well.set(None);
+        self.route
+            .apply(super::RouteCommand::PageOpened(WorkspacePage::Plates));
+        self.plate.apply(super::PlateCommand::OpenStarted);
         update_workspace_url(WorkspacePage::Plates, Some(&id), None);
         let origin = self.origin.get_untracked();
+        let connection_generation = self.connection_generation.get_value();
         let display = PlateDisplayKey::from(self.plate.display.get_untracked());
-        let (request_token, request_key) = self
-            .plate
-            .requests
-            .try_update_value(|store| {
-                store.request_detail(origin.clone(), id.clone(), None, display)
-            })
-            .expect("plate request store is live");
+        let (request_token, request_key) =
+            self.plate
+                .request_detail(origin.clone(), id.clone(), None, display);
         spawn_local(async move {
-            match get_json::<PlateDetail>(&plate_url(&origin, &id)).await {
+            let target = api::route_target::<newvolim_api_contracts::endpoints::GetPlate>(
+                &origin,
+                &newvolim_api_contracts::endpoints::PlatePath { id: id.clone() },
+                &newvolim_protocol::NoParameters {},
+            );
+            match match target {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            } {
                 Ok(plate)
-                    if self
-                        .plate
-                        .requests
-                        .try_update_value(|store| store.finish_detail(request_token, &request_key))
-                        .unwrap_or(false) =>
+                    if self.accepts_connection(connection_generation, &origin)
+                        && self.plate.finish_detail(request_token, &request_key) =>
                 {
-                    self.plate.selected_well.set(
-                        plate
-                            .wells
-                            .first()
-                            .map(|well| (well.row.clone(), well.column.clone())),
-                    );
-                    self.plate.selected.set(Some(plate));
+                    self.plate.apply(super::PlateCommand::PlateLoaded(plate));
                 }
                 Ok(_) => return,
-                Err(message) => {
-                    let accepted = self
-                        .plate
-                        .requests
-                        .try_update_value(|store| {
-                            store.fail_detail(request_token, &request_key, message.clone())
-                        })
-                        .unwrap_or(false);
+                Err(message) if self.accepts_connection(connection_generation, &origin) => {
+                    let accepted =
+                        self.plate
+                            .fail_detail(request_token, &request_key, message.to_string());
                     if accepted {
-                        self.plate.error.set(Some(message));
+                        self.plate
+                            .apply(super::PlateCommand::OpenFailed(message.to_string()));
                     } else {
                         return;
                     }
                 }
+                Err(_) => return,
             }
-            self.plate.loading.set(false);
+            self.plate.apply(super::PlateCommand::LoadingFinished);
         });
     }
 
@@ -145,7 +144,8 @@ impl Session {
             })
             .min_by_key(|(distance, _, _)| *distance);
         if let Some((_, row, column)) = next {
-            self.plate.selected_well.set(Some((row, column)));
+            self.plate
+                .apply(super::PlateCommand::WellSelected(Some((row, column))));
             request_animation_frame(|| {
                 if let Ok(Some(cell)) = document().query_selector(".plate-well.selected") {
                     cell.scroll_into_view();

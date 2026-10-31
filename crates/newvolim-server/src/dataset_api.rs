@@ -1,35 +1,58 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{
+    apply_tile_recipe, catalog_index, dataset_identity, demand_scene_plan_only,
+    encode_source_chunks_binary, endpoints, finish_composition, header, image_group,
+    is_unrenderable, movie_job, physical_object_store, planned_scene_route_frame,
+    portable_pyramid_shapes_xyz, qupath_geojson, scoped_blocking, source_chunk_plan_only,
+    source_chunk_service, validate_render_extent, AnnotationDatasetSource, AnnotationImageInstance,
+    AnnotationLayer, AnnotationLayerCreateRequest, AnnotationSaveReport, AnnotationSaveTarget,
+    AnnotationSceneQuery, AnnotationStore, AnnotationVisibility, AppState, Arc, AxumPath, BTreeMap,
+    BinaryRouteResponse, BulkImageMetadataPatchRequest, BulkImageMetadataPatchResponse,
+    CameraControls, CanonicalApiError, ChannelEdit, DatasetCatalogMetadata, DatasetImageDescriptor,
+    DatasetListEntry, FeatureStore, FrameSize, HashMap, HashSet, HeaderName, HeaderValue,
+    ImageInstanceAddRequest, ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit,
+    ImageInstanceTransformEdit, ImageMetadataKeySummary, ImageMetadataPatchOperation,
+    ImageMetadataPatchResult, ImageMetadataPatchStatus, InstanceAnnotationQuery,
+    InstanceAnnotationSources, Instant, Json, LayerChannelSummary, LayerId, LayerVisibility,
+    LocalSession, MarkerSet, Mutex, NativePortableDrawRequest, Ordering, Path, PathBuf,
+    QuPathAnnotation, Query, RenderView, RoiSaveReport, RoiTableSummary, SceneChunksRequest,
+    ScenePlanQuery, SceneSettings, SessionStore, SourceChunkScalar, SourcePlaneChunksRequest,
+    State, StatusCode,
+};
+use crate::catalog_routes::persist_catalog_generation;
 
-pub(super) fn annotation_dataset(state: &AppState, dataset: &str) -> Result<PathBuf, ApiError> {
+pub(super) fn annotation_dataset(
+    state: &AppState,
+    dataset: &str,
+) -> Result<PathBuf, CanonicalApiError> {
     // Review data belongs to the overlay, not to its immutable source image.
     state.resolve_features(dataset)
 }
 
-type AnnotationLayerResponse = newvolim_protocol::AnnotationLayerWire<Vec<QuPathAnnotation>>;
+pub(super) type AnnotationLayerResponse =
+    newvolim_protocol::AnnotationLayerWire<Vec<QuPathAnnotation>>;
 
 pub(super) async fn annotation_layers(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
-) -> Result<Json<Vec<AnnotationLayerResponse>>, ApiError> {
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
+) -> Result<Json<Vec<AnnotationLayerResponse>>, CanonicalApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     state
         .annotations
         .layers(&dataset, &root)
         .map(|layers| Json(layers.iter().map(AnnotationLayer::wire).collect()))
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn create_annotation_layer(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(body): Json<AnnotationLayerCreateRequest>,
-) -> Result<Json<AnnotationLayerResponse>, ApiError> {
+) -> Result<Json<AnnotationLayerResponse>, CanonicalApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     let source_revision = state
         .sessions
         .revision_for(&dataset, &state.resolve_dataset(&dataset)?)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     state
         .annotations
         .create(
@@ -41,125 +64,129 @@ pub(super) async fn create_annotation_layer(
             body.coordinate_system,
         )
         .map(|layer| Json(layer.wire()))
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn annotation_layer(
     State(state): State<AppState>,
-    AxumPath((dataset, layer)): AxumPath<(String, u64)>,
-) -> Result<Json<AnnotationLayerResponse>, ApiError> {
+    AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
+) -> Result<Json<AnnotationLayerResponse>, CanonicalApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     state
         .annotations
         .edit(&dataset, &root, layer, |item| Ok(item.clone()))
         .map(|layer| Json(layer.wire()))
-        .map_err(|message| (StatusCode::NOT_FOUND, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
 }
 
 pub(super) async fn delete_annotation_layer(
     State(state): State<AppState>,
-    AxumPath((dataset, layer)): AxumPath<(String, u64)>,
-) -> Result<StatusCode, ApiError> {
+    AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
+) -> Result<StatusCode, CanonicalApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     state
         .annotations
         .remove_layer(&dataset, &root, layer)
         .map(|()| StatusCode::NO_CONTENT)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
 }
 
 pub(super) async fn physical_objects(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
-) -> Result<Json<physical_object_store::Document>, ApiError> {
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
+) -> Result<Json<physical_object_store::Document>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let session = state
         .sessions
         .session_for(&dataset, &root)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
     state
         .sessions
         .physical_objects
         .list(&root, &session)
         .map(Json)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))
 }
 
 pub(super) async fn import_physical_objects(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(document): Json<physical_object_store::Document>,
-) -> Result<Json<physical_object_store::Document>, ApiError> {
+) -> Result<Json<physical_object_store::Document>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let session = state
         .sessions
         .session_for(&dataset, &root)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
     state
         .sessions
         .physical_objects
         .merge(&root, &session, document)
         .map(Json)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))
 }
 
 pub(super) async fn clear_physical_objects(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
-) -> Result<Json<physical_object_store::Document>, ApiError> {
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
+) -> Result<Json<physical_object_store::Document>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let session = state
         .sessions
         .session_for(&dataset, &root)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
     state
         .sessions
         .physical_objects
         .clear(&root, &session)
         .map(Json)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))
 }
 
 pub(super) async fn edit_physical_object(
     State(state): State<AppState>,
-    AxumPath((dataset, id)): AxumPath<(String, u64)>,
+    AxumPath(endpoints::DatasetObjectIdPath { dataset, id }): AxumPath<
+        endpoints::DatasetObjectIdPath,
+    >,
     Json(edit): Json<physical_object_store::DisplayEdit>,
-) -> Result<Json<physical_object_store::Document>, ApiError> {
+) -> Result<Json<physical_object_store::Document>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let session = state
         .sessions
         .session_for(&dataset, &root)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
     state
         .sessions
         .physical_objects
         .edit(&root, &session, id, edit)
         .map(Json)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))
 }
 
 pub(super) async fn remove_physical_object(
     State(state): State<AppState>,
-    AxumPath((dataset, id)): AxumPath<(String, u64)>,
-) -> Result<Json<physical_object_store::Document>, ApiError> {
+    AxumPath(endpoints::DatasetObjectIdPath { dataset, id }): AxumPath<
+        endpoints::DatasetObjectIdPath,
+    >,
+) -> Result<Json<physical_object_store::Document>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let session = state
         .sessions
         .session_for(&dataset, &root)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
     state
         .sessions
         .physical_objects
         .remove(&root, &session, id)
         .map(Json)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))
 }
 
 pub(super) async fn set_annotation_visibility(
     State(state): State<AppState>,
-    AxumPath((dataset, layer)): AxumPath<(String, u64)>,
+    AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
     Json(body): Json<AnnotationVisibility>,
-) -> Result<Json<AnnotationLayerResponse>, ApiError> {
+) -> Result<Json<AnnotationLayerResponse>, CanonicalApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     state
         .annotations
@@ -168,63 +195,69 @@ pub(super) async fn set_annotation_visibility(
             Ok(item.clone())
         })
         .map(|layer| Json(layer.wire()))
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn add_annotation(
     State(state): State<AppState>,
-    AxumPath((dataset, layer)): AxumPath<(String, u64)>,
+    AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
     Json(body): Json<QuPathAnnotation>,
-) -> Result<Json<QuPathAnnotation>, ApiError> {
+) -> Result<Json<QuPathAnnotation>, CanonicalApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     state
         .annotations
         .edit(&dataset, &root, layer, |item| item.add(body))
         .map(Json)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn update_annotation(
     State(state): State<AppState>,
-    AxumPath((dataset, layer, id)): AxumPath<(String, u64, u64)>,
+    AxumPath(endpoints::DatasetAnnotationPath { dataset, layer, id }): AxumPath<
+        endpoints::DatasetAnnotationPath,
+    >,
     Json(body): Json<QuPathAnnotation>,
-) -> Result<Json<QuPathAnnotation>, ApiError> {
+) -> Result<Json<QuPathAnnotation>, CanonicalApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     state
         .annotations
         .edit(&dataset, &root, layer, |item| item.update(id, body))
         .map(Json)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn delete_annotation(
     State(state): State<AppState>,
-    AxumPath((dataset, layer, id)): AxumPath<(String, u64, u64)>,
-) -> Result<StatusCode, ApiError> {
+    AxumPath(endpoints::DatasetAnnotationPath { dataset, layer, id }): AxumPath<
+        endpoints::DatasetAnnotationPath,
+    >,
+) -> Result<StatusCode, CanonicalApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     state
         .annotations
         .edit(&dataset, &root, layer, |item| item.remove(id))
         .map(|()| StatusCode::NO_CONTENT)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn detach_annotation(
     State(state): State<AppState>,
-    AxumPath((dataset, layer, id)): AxumPath<(String, u64, u64)>,
-) -> Result<StatusCode, ApiError> {
+    AxumPath(endpoints::DatasetAnnotationPath { dataset, layer, id }): AxumPath<
+        endpoints::DatasetAnnotationPath,
+    >,
+) -> Result<StatusCode, CanonicalApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     state
         .annotations
         .edit(&dataset, &root, layer, |item| item.detach(id))
         .map(|()| StatusCode::NO_CONTENT)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn renest_annotation_layer(
     State(state): State<AppState>,
-    AxumPath((dataset, layer)): AxumPath<(String, u64)>,
-) -> Result<StatusCode, ApiError> {
+    AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
+) -> Result<StatusCode, CanonicalApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     state
         .annotations
@@ -233,112 +266,118 @@ pub(super) async fn renest_annotation_layer(
             Ok(())
         })
         .map(|()| StatusCode::NO_CONTENT)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn save_annotation_layer(
     State(state): State<AppState>,
-    AxumPath((dataset, layer)): AxumPath<(String, u64)>,
-) -> Result<Json<String>, ApiError> {
+    AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
+) -> Result<Json<String>, CanonicalApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     state
         .annotations
         .save(&dataset, &root, layer)
         .map(Json)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn save_annotation_to(
     State(state): State<AppState>,
-    AxumPath((dataset, layer)): AxumPath<(String, u64)>,
+    AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
     Json(body): Json<AnnotationSaveTarget>,
-) -> Result<Json<AnnotationSaveReport>, ApiError> {
+) -> Result<Json<AnnotationSaveReport>, CanonicalApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     let session = state
         .sessions
         .session_for(&dataset, &state.resolve_dataset(&dataset)?)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     state
         .annotations
         .save_to(&dataset, &root, layer, &session, &body.target)
         .map(Json)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn save_annotation_roi(
     State(state): State<AppState>,
-    AxumPath((dataset, layer)): AxumPath<(String, u64)>,
-) -> Result<Json<RoiSaveReport>, ApiError> {
+    AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
+) -> Result<Json<RoiSaveReport>, CanonicalApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     let session = state
         .sessions
         .session_for(&dataset, &state.resolve_dataset(&dataset)?)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     state
         .annotations
         .save_roi_csv(&dataset, &root, layer, &session)
         .map(Json)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn annotation_roi_tables(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
-) -> Result<Json<Vec<RoiTableSummary>>, ApiError> {
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
+) -> Result<Json<Vec<RoiTableSummary>>, CanonicalApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     AnnotationStore::roi_tables(&root)
         .map(Json)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn import_annotation_roi(
     State(state): State<AppState>,
-    AxumPath((dataset, name)): AxumPath<(String, String)>,
-) -> Result<Json<AnnotationLayerResponse>, ApiError> {
+    AxumPath(endpoints::DatasetNamePath { dataset, name }): AxumPath<endpoints::DatasetNamePath>,
+) -> Result<Json<AnnotationLayerResponse>, CanonicalApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     let session = state
         .sessions
         .session_for(&dataset, &state.resolve_dataset(&dataset)?)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     state
         .annotations
         .import_roi_table(&dataset, &root, &session, &name)
         .map(|layer| Json(layer.wire()))
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn export_annotation_geojson(
     State(state): State<AppState>,
-    AxumPath((dataset, layer)): AxumPath<(String, u64)>,
-) -> Result<([(axum::http::HeaderName, &'static str); 1], Vec<u8>), ApiError> {
+    AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
+) -> Result<BinaryRouteResponse<endpoints::LegacyAnnotationsGeojsonExport>, CanonicalApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     let bytes = state
         .annotations
         .edit(&dataset, &root, layer, |item| {
             qupath_geojson::write(&item.annotations).map_err(|error| error.to_string())
         })
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
-    Ok(([(header::CONTENT_TYPE, "application/geo+json")], bytes))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+    BinaryRouteResponse::<endpoints::LegacyAnnotationsGeojsonExport>::from_parts(
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/geo+json"),
+        )],
+        bytes,
+    )
 }
 
 pub(super) async fn import_annotation_geojson(
     State(state): State<AppState>,
-    AxumPath((dataset, layer)): AxumPath<(String, u64)>,
+    AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
     body: axum::body::Bytes,
-) -> Result<Json<AnnotationLayerResponse>, ApiError> {
+) -> Result<Json<AnnotationLayerResponse>, CanonicalApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     state
         .annotations
         .replace_from_geojson(&dataset, &root, layer, &body)
         .map(|layer| Json(layer.wire()))
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn replace_annotation_state(
     State(state): State<AppState>,
-    AxumPath((dataset, layer)): AxumPath<(String, u64)>,
+    AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
     Json(items): Json<Vec<QuPathAnnotation>>,
-) -> Result<Json<AnnotationLayerResponse>, ApiError> {
+) -> Result<Json<AnnotationLayerResponse>, CanonicalApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     state
         .annotations
@@ -347,19 +386,19 @@ pub(super) async fn replace_annotation_state(
             Ok(current.clone())
         })
         .map(|layer| Json(layer.wire()))
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 /// Native annotations are transferred once per source, not copied into a comparison dataset.
 pub(super) async fn instance_annotation_layers(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
-) -> Result<Json<InstanceAnnotationSources>, ApiError> {
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
+) -> Result<Json<InstanceAnnotationSources>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let session = state
         .sessions
         .session_for(&dataset, &root)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
     let mut seen = HashSet::new();
     let mut sources = Vec::new();
     let mut instances = Vec::new();
@@ -369,11 +408,11 @@ pub(super) async fn instance_annotation_layers(
             let layers = state
                 .annotations
                 .layers(&image.dataset_id, &root)
-                .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+                .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
             sources.push(AnnotationDatasetSource {
                 dataset_id: image.dataset_id.clone(),
                 source_revision: image.source_revision.clone(),
-                layers,
+                layers: layers.iter().map(AnnotationLayer::wire).collect(),
             });
         }
         instances.push(AnnotationImageInstance {
@@ -387,31 +426,26 @@ pub(super) async fn instance_annotation_layers(
 
 pub(super) async fn instance_annotation_owners(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Query(query): Query<InstanceAnnotationQuery>,
-) -> Result<Json<Vec<(u64, newvolim_protocol::ImageAnnotationOwner)>>, ApiError> {
+) -> Result<Json<Vec<(u64, newvolim_protocol::ImageAnnotationOwner)>>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let mut session = state
         .sessions
         .session_for(&dataset, &root)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    apply_tile_recipe(&mut session, query.recipe.as_deref())
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let visibility: Option<Vec<newvolim_protocol::MovieLayerState>> = query
-        .annotation_visibility
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
+    apply_tile_recipe(&mut session, query.recipe.as_ref().map(|value| &value.0))
+        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
+    let visibility = query.annotation_visibility.as_ref().map(|value| &value.0);
     let roots = state.catalog_snapshot()?.overlays.clone();
     bind_instance_annotations(
         &mut session,
         &state.sessions,
         &state.annotations,
         &roots,
-        visibility.as_deref(),
+        visibility.map(Vec::as_slice),
     )
-    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
     let mut rows = session
         .instance_annotation_owners()
         .iter()
@@ -614,84 +648,74 @@ pub(super) fn bind_instance_annotations(
 
 pub(super) async fn annotation_projection(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
-    Query(query): Query<SceneQuery>,
-) -> Result<Json<Vec<u32>>, ApiError> {
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
+    Query(query): Query<AnnotationSceneQuery>,
+) -> Result<Json<Vec<u32>>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     validate_render_extent(query.width, query.height, RenderView::Volume)
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     let size = FrameSize::new(query.width, query.height)
-        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+        .map_err(|error| CanonicalApiError::new(StatusCode::BAD_REQUEST, error.to_string()))?;
     let controls = CameraControls {
         orbit_delta: [query.orbit_x, query.orbit_y],
         zoom: query.zoom,
-        orientation: parse_orientation_query(query.orientation.as_deref())?,
-        focus_xyz: parse_focus_query(query.focus_xyz.as_deref())?,
+        orientation: query.orientation.map(|value| value.0),
+        focus_xyz: query.focus_xyz.map(|value| value.0),
     }
     .validate()
-    .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+    .map_err(|error| CanonicalApiError::new(StatusCode::BAD_REQUEST, error.to_string()))?;
     let mut session = state
         .sessions
         .session_for(&dataset, &root)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
-    apply_tile_recipe(&mut session, query.recipe.as_deref())
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+    apply_tile_recipe(&mut session, query.recipe.as_ref().map(|value| &value.0))
+        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
     let roots = state.catalog_snapshot()?.overlays.clone();
-    let visibility: Option<Vec<newvolim_protocol::MovieLayerState>> = query
-        .annotation_visibility
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()
-        .map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                format!("annotation visibility: {e}"),
-            )
-        })?;
+    let visibility = query.annotation_visibility.as_ref().map(|value| &value.0);
     bind_instance_annotations(
         &mut session,
         &state.sessions,
         &state.annotations,
         &roots,
-        visibility.as_deref(),
+        visibility.map(Vec::as_slice),
     )
-    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
     newvolim_portable::routes::project_session_annotation_words(&session, &root, size, controls)
         .map(Json)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn landmark_surface_pick(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(request): Json<newvolim_protocol::LandmarkSurfacePickRequest>,
-) -> Result<Json<newvolim_protocol::LandmarkSurfacePickResponse>, ApiError> {
+) -> Result<Json<newvolim_protocol::LandmarkSurfacePickResponse>, CanonicalApiError> {
     validate_render_extent(request.width, request.height, RenderView::Volume)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     if request.pixel[0] >= request.width || request.pixel[1] >= request.height {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "pick pixel is outside the frame".into(),
-        ));
+        )));
     }
     if request.targets.is_empty() || request.targets.len() > 4 {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "surface pick requires between one and four displayed isosurfaces".into(),
-        ));
+        )));
     }
     let mut unique_targets = HashSet::new();
     if request.targets.iter().any(|target| {
         !target.isosurface_value.is_finite()
             || !unique_targets.insert((target.layer_id, target.channel))
     }) {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "surface pick targets must be unique and have finite values".into(),
-        ));
+        )));
     }
     let size = FrameSize::new(request.width, request.height)
-        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+        .map_err(|error| CanonicalApiError::new(StatusCode::BAD_REQUEST, error.to_string()))?;
     let controls = CameraControls {
         orbit_delta: [0, 0],
         zoom: request.zoom,
@@ -699,12 +723,12 @@ pub(super) async fn landmark_surface_pick(
         focus_xyz: request.focus_xyz,
     }
     .validate()
-    .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+    .map_err(|error| CanonicalApiError::new(StatusCode::BAD_REQUEST, error.to_string()))?;
     let root = annotation_dataset(&state, &dataset)?;
     let session = state
         .sessions
         .session_for(&dataset, &root)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let result = scoped_blocking(move || {
         let draw = NativePortableDrawRequest {
             orientation: controls.orientation,
@@ -730,13 +754,18 @@ pub(super) async fn landmark_surface_pick(
                 failures.push(error.to_string());
                 continue;
             }
-            let frame = match scene_route_frame(&candidate, draw) {
-                Ok(frame) => frame,
-                Err(error) => {
-                    failures.push(error);
-                    continue;
-                }
-            };
+            let markers = MarkerSet::default();
+            let (plan, mut frame) =
+                match planned_scene_route_frame(&candidate, draw, &markers, true, false) {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        failures.push(error);
+                        continue;
+                    }
+                };
+            let composition = plan.composition_for(&frame.backend_composition);
+            finish_composition(&composition, &mut frame.backend_composition)
+                .map_err(|error| format!("composition receipt failed: {error:?}"))?;
             let Some(&distance) = frame.attachments.first_opacity_distance.get(index) else {
                 failures.push("renderer omitted the selected pixel depth".into());
                 continue;
@@ -789,7 +818,7 @@ pub(super) async fn landmark_surface_pick(
             "landmark surface picker stopped unexpectedly".into(),
         )
     })?
-    .map_err(|message| (StatusCode::UNPROCESSABLE_ENTITY, message))?;
+    .map_err(|message| CanonicalApiError::new(StatusCode::UNPROCESSABLE_ENTITY, message))?;
     Ok(Json(result))
 }
 
@@ -797,8 +826,8 @@ pub(super) async fn landmark_surface_pick(
 /// `layer_channels` command reports them.
 pub(super) async fn dataset_channels(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
-) -> Result<Json<Vec<LayerChannelSummary>>, (StatusCode, String)> {
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
+) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let session = scoped_blocking(move || state.sessions.session_for(&dataset, &root))
         .await
@@ -808,22 +837,24 @@ pub(super) async fn dataset_channels(
                 "session task failed".to_owned(),
             )
         })?
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     Ok(Json(session.layer_channels()))
 }
 
 pub(super) async fn dataset_image_descriptor(
     State(state): State<AppState>,
     AxumPath(dataset): AxumPath<String>,
-) -> Result<Json<DatasetImageDescriptor>, (StatusCode, String)> {
+) -> Result<Json<DatasetImageDescriptor>, CanonicalApiError> {
     let (dataset_id, _, root) = state.resolve_dataset_record(&dataset)?;
     let publication = state
         .sessions
         .dataset_versions
         .version(dataset_id.as_str())
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?
         .try_into()
-        .map_err(|message: &'static str| (StatusCode::INTERNAL_SERVER_ERROR, message.to_owned()))?;
+        .map_err(|message: &'static str| {
+            CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message.to_owned())
+        })?;
     let sessions = state.sessions.clone();
     scoped_blocking(move || {
         let session = sessions.session_for(&dataset, &root)?;
@@ -863,7 +894,7 @@ pub(super) async fn dataset_image_descriptor(
         )
     })?
     .map(Json)
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 fn protocol_metadata_property(
@@ -988,28 +1019,66 @@ pub(super) fn catalog_metadata(root: &Path) -> DatasetCatalogMetadata {
     })
 }
 
-fn refresh_catalog_entry(state: &AppState, dataset: &str, metadata: DatasetCatalogMetadata) {
-    let Ok(_gate) = state.catalog_scan.gate.lock() else {
-        return;
-    };
-    if let Ok(current) = state.catalog_snapshot() {
-        let mut next = (*current).clone();
-        if let Some(entry) = next.entries.iter_mut().find(|entry| entry.name == dataset) {
-            entry.metadata = Some(metadata.clone());
+fn commit_catalog_metadata_updates(
+    state: &AppState,
+    updates: impl IntoIterator<Item = (String, DatasetCatalogMetadata)>,
+) -> Result<u64, CanonicalApiError> {
+    let _gate = state.catalog_scan.gate.lock().map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "catalog gate failed".to_owned(),
+        )
+    })?;
+    let current = state.catalog_snapshot()?;
+    let mut next = (*current).clone();
+    let mut changed = false;
+    for (dataset, metadata) in updates {
+        let entry = next
+            .entries
+            .iter_mut()
+            .find(|entry| entry.name == dataset)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("unknown dataset {dataset}")))?;
+        if entry.metadata.as_ref() == Some(&metadata) {
+            continue;
         }
-        let _ = state.install_catalog(next);
+        let root = next.datasets.get(&dataset).ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("dataset {dataset} has no image root"),
+            )
+        })?;
+        let signature = catalog_index::metadata_signature(root).map_err(|message| {
+            CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+        })?;
+        state
+            .registry_config
+            .catalog_index
+            .save_metadata(root, &signature, &metadata)
+            .map_err(|message| {
+                CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+            })?;
+        entry.metadata = Some(metadata);
+        changed = true;
     }
-    if let Ok(root) = state.resolve_dataset(dataset) {
-        if let Ok(signature) = catalog_index::metadata_signature(&root) {
-            let _ = state
-                .registry_config
-                .catalog_index
-                .save_metadata(&root, &signature, &metadata);
-        }
+    if !changed {
+        return Ok(current.revision);
     }
-    if let Err(message) = persist_live_catalog_snapshot(state) {
-        eprintln!("persist catalog metadata update: {message}");
+    next.revision = current.revision.saturating_add(1);
+    persist_catalog_generation(state, &next)
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    state.install_catalog(next)?;
+    if let Ok(mut status) = state.catalog_scan.status.write() {
+        status.catalog_revision = current.revision.saturating_add(1);
     }
+    Ok(current.revision.saturating_add(1))
+}
+
+fn refresh_catalog_entry(
+    state: &AppState,
+    dataset: &str,
+    metadata: DatasetCatalogMetadata,
+) -> Result<u64, CanonicalApiError> {
+    commit_catalog_metadata_updates(state, [(dataset.to_owned(), metadata)])
 }
 
 fn metadata_property_kind(property: &newvolim_protocol::ImageMetadataProperty) -> &'static str {
@@ -1069,8 +1138,8 @@ pub(super) fn metadata_key_summaries(entries: &[DatasetListEntry]) -> Vec<ImageM
 
 pub(super) async fn dataset_image_metadata(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
-) -> Result<Json<newvolim_protocol::DatasetImageMetadata>, ApiError> {
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
+) -> Result<Json<newvolim_protocol::DatasetImageMetadata>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let update_state = state.clone();
     let update_dataset = dataset.clone();
@@ -1094,8 +1163,8 @@ pub(super) async fn dataset_image_metadata(
         })
     })
     .await
-    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    .map_err(|error| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     refresh_catalog_entry(
         &update_state,
         &update_dataset,
@@ -1105,15 +1174,15 @@ pub(super) async fn dataset_image_metadata(
             properties: response.document.properties.clone(),
             error: None,
         },
-    );
+    )?;
     Ok(Json(response))
 }
 
 pub(super) async fn replace_dataset_image_metadata(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(request): Json<newvolim_protocol::ReplaceImageMetadataRequest>,
-) -> Result<Json<newvolim_protocol::DatasetImageMetadata>, ApiError> {
+) -> Result<Json<newvolim_protocol::DatasetImageMetadata>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let update_state = state.clone();
     let update_dataset = dataset.clone();
@@ -1135,7 +1204,7 @@ pub(super) async fn replace_dataset_image_metadata(
         })
     })
     .await
-    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    .map_err(|error| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
     .map_err(|message: String| {
         let status = if message.contains("revision conflict") {
             StatusCode::CONFLICT
@@ -1153,23 +1222,26 @@ pub(super) async fn replace_dataset_image_metadata(
             properties: response.document.properties.clone(),
             error: None,
         },
-    );
+    )?;
     Ok(Json(response))
 }
 
 pub(super) async fn patch_dataset_metadata(
     State(state): State<AppState>,
     Json(request): Json<BulkImageMetadataPatchRequest>,
-) -> Result<Json<BulkImageMetadataPatchResponse>, ApiError> {
+) -> Result<Json<BulkImageMetadataPatchResponse>, CanonicalApiError> {
     if request.dataset_ids.is_empty() || request.dataset_ids.len() > 10_000 {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "bulk metadata edit needs 1 to 10000 datasets".into(),
-        ));
+        )));
     }
     let unique = request.dataset_ids.iter().collect::<HashSet<_>>();
     if unique.len() != request.dataset_ids.len() {
-        return Err((StatusCode::BAD_REQUEST, "duplicate dataset ID".into()));
+        return Err(CanonicalApiError::new(
+            StatusCode::BAD_REQUEST,
+            "duplicate dataset ID".into(),
+        ));
     }
     let operation_key = match &request.operation {
         ImageMetadataPatchOperation::Set { key, .. }
@@ -1181,7 +1253,10 @@ pub(super) async fn patch_dataset_metadata(
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'.' | b'-')
         });
     if !valid_key {
-        return Err((StatusCode::BAD_REQUEST, "invalid metadata key".into()));
+        return Err(CanonicalApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid metadata key".into(),
+        ));
     }
 
     let worker_state = state.clone();
@@ -1223,11 +1298,20 @@ pub(super) async fn patch_dataset_metadata(
             .collect::<Vec<ImageMetadataPatchResult>>()
     })
     .await
-    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    for result in &results {
-        if let Some(metadata) = &result.metadata {
-            refresh_catalog_entry(&state, &result.dataset_id, metadata.clone());
-        }
+    .map_err(|error| {
+        CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+    })?;
+    let updates = results
+        .iter()
+        .filter_map(|result| {
+            result
+                .metadata
+                .clone()
+                .map(|metadata| (result.dataset_id.clone(), metadata))
+        })
+        .collect::<Vec<_>>();
+    if !updates.is_empty() {
+        commit_catalog_metadata_updates(&state, updates)?;
     }
     Ok(Json(BulkImageMetadataPatchResponse { results }))
 }
@@ -1252,7 +1336,7 @@ fn patch_one_dataset_metadata(
     };
     let root = match state.resolve_dataset(&dataset_id) {
         Ok(root) => root,
-        Err((_, message)) => return fail(ImageMetadataPatchStatus::Error, message),
+        Err(error) => return fail(ImageMetadataPatchStatus::Error, error.into_message()),
     };
     let image_group = match resolved_image_group(&root) {
         Ok(root) => root,
@@ -1329,8 +1413,8 @@ pub(super) fn scene_settings(session: &LocalSession) -> SceneSettings {
 
 pub(super) async fn dataset_settings(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
-) -> Result<Json<SceneSettings>, (StatusCode, String)> {
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
+) -> Result<Json<SceneSettings>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let session = scoped_blocking(move || state.sessions.session_for(&dataset, &root))
         .await
@@ -1340,15 +1424,15 @@ pub(super) async fn dataset_settings(
                 "session task failed".to_owned(),
             )
         })?
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     Ok(Json(scene_settings(&session)))
 }
 
 pub(super) async fn set_dataset_settings(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(settings): Json<SceneSettings>,
-) -> Result<Json<SceneSettings>, (StatusCode, String)> {
+) -> Result<Json<SceneSettings>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let sessions = state.sessions.clone();
     scoped_blocking(move || sessions.set_settings(&dataset, &root, settings))
@@ -1359,62 +1443,18 @@ pub(super) async fn set_dataset_settings(
                 "settings task failed".to_owned(),
             )
         })?
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
         .map(Json)
-}
-
-fn words_base64(words: &[u32]) -> String {
-    STANDARD.encode(
-        words
-            .iter()
-            .flat_map(|word| word.to_le_bytes())
-            .collect::<Vec<_>>(),
-    )
-}
-
-pub(super) fn browser_scene_packet(
-    session: &LocalSession,
-    size: FrameSize,
-    controls: CameraControls,
-) -> Result<BrowserScenePacket, String> {
-    let request = NativePortableDrawRequest {
-        orientation: controls.orientation,
-        focus_xyz: controls.focus_xyz,
-        origin_xyz: [0; 3],
-        extent_xyz: [1; 3],
-        width: size.width,
-        height: size.height,
-        orbit_x: controls.orbit_delta[0],
-        orbit_y: controls.orbit_delta[1],
-        zoom: controls.zoom,
-    };
-    // The camera's levels, stepped coarser until the whole level fits the static pages.
-    let (input, table, _, levels) = full_level_scene_inputs_fitting(session, request)?;
-    let dispatch = palace_wgpu::scene_dvr_dispatch(&input, Some(&table), 4_096, 16)?;
-    Ok(BrowserScenePacket {
-        shader: palace_wgpu::SCENE_DVR_SHADER,
-        width: size.width,
-        height: size.height,
-        levels,
-        params: dispatch.params,
-        pages: std::array::from_fn(|index| words_base64(&dispatch.pages[index])),
-        scene_data: words_base64(&dispatch.scene_data),
-        rays: words_base64(&dispatch.rays),
-        request_capacity: u32::try_from(dispatch.request_capacity)
-            .map_err(|_| "request table is too large for the wire".to_owned())?,
-        output_words: u32::try_from(dispatch.output_words)
-            .map_err(|_| "output is too large for the wire".to_owned())?,
-        workgroups: dispatch.workgroups,
-    })
+        .map_err(Into::into)
 }
 
 /// Client residency, step one: the plan for a camera — layers, channels, tags, owners,
 /// transfers, step, the levels chosen (or those given as `levels=a,b`) — without pages or rays.
 pub(super) async fn browser_scene_plan(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Query(query): Query<ScenePlanQuery>,
-) -> Result<Json<newvolim_residency::ScenePlan>, (StatusCode, String)> {
+) -> Result<Json<newvolim_residency::ScenePlan>, CanonicalApiError> {
     let (request, levels, excluded_channels, isosurfaces) = scene_plan_request(&query)?;
     let root = state.resolve_dataset(&dataset)?;
     let sessions = state.sessions.clone();
@@ -1425,7 +1465,7 @@ pub(super) async fn browser_scene_plan(
                 .set_timepoint(timepoint)
                 .map_err(|error| error.to_string())?;
         }
-        apply_tile_recipe(&mut session, query.recipe.as_deref())?;
+        apply_tile_recipe(&mut session, query.recipe.as_ref().map(|value| &value.0))?;
         exclude_volume_channels(&mut session, &excluded_channels)?;
         set_volume_isosurfaces(&mut session, &isosurfaces)?;
         demand_scene_plan_only(&session, request, levels.as_deref())
@@ -1437,15 +1477,15 @@ pub(super) async fn browser_scene_plan(
             "plan task failed".to_owned(),
         )
     })?
-    .map_err(|message| (scene_error_status(&message), message))
+    .map_err(|message| CanonicalApiError::new(scene_error_status(&message), message))
     .map(Json)
 }
 
 pub(super) async fn browser_source_plan(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Query(query): Query<ScenePlanQuery>,
-) -> Result<Json<newvolim_residency::SourcePlan>, (StatusCode, String)> {
+) -> Result<Json<newvolim_residency::SourcePlan>, CanonicalApiError> {
     let (request, levels, excluded_channels, isosurfaces) = scene_plan_request(&query)?;
     let levels = levels.ok_or_else(|| {
         (
@@ -1462,7 +1502,7 @@ pub(super) async fn browser_source_plan(
                 .set_timepoint(timepoint)
                 .map_err(|error| error.to_string())?;
         }
-        apply_tile_recipe(&mut session, query.recipe.as_deref())?;
+        apply_tile_recipe(&mut session, query.recipe.as_ref().map(|value| &value.0))?;
         exclude_volume_channels(&mut session, &excluded_channels)?;
         set_volume_isosurfaces(&mut session, &isosurfaces)?;
         source_chunk_plan_only(&session, request, &levels)
@@ -1474,43 +1514,8 @@ pub(super) async fn browser_source_plan(
             "source plan task failed".to_owned(),
         )
     })?
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
     .map(Json)
-}
-
-/// Client residency, step two: the rays for a camera as little-endian `u32` words, eight per
-/// pixel (origin, direction, near, far as `f32` bits), binary.
-pub(super) async fn browser_scene_rays(
-    State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
-    Query(query): Query<ScenePlanQuery>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let (request, levels, excluded_channels, isosurfaces) = scene_plan_request(&query)?;
-    let root = state.resolve_dataset(&dataset)?;
-    let sessions = state.sessions.clone();
-    let words = scoped_blocking(move || {
-        let mut session = sessions.session_for(&dataset, &root)?;
-        apply_tile_recipe(&mut session, query.recipe.as_deref())?;
-        exclude_volume_channels(&mut session, &excluded_channels)?;
-        set_volume_isosurfaces(&mut session, &isosurfaces)?;
-        demand_scene_plan(&session, request, levels.as_deref())
-            .map(|(_, rays)| newvolim_residency::ray_words(&rays))
-    })
-    .await
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "rays task failed".to_owned(),
-        )
-    })?
-    .map_err(|message| (scene_error_status(&message), message))?;
-    Ok((
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/octet-stream"),
-        )],
-        words_le_bytes(&words),
-    ))
 }
 
 /// Client residency, step three: the words of the chunks the shader missed. The body names one
@@ -1518,9 +1523,9 @@ pub(super) async fn browser_scene_rays(
 /// request order: per chunk a `u32` word count, then the words, little-endian.
 pub(super) async fn browser_scene_chunks(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(body): Json<SceneChunksRequest>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
+) -> Result<BinaryRouteResponse<endpoints::LegacyPortableChunks>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let sessions = state.sessions.clone();
     let chunks = scoped_blocking(move || {
@@ -1534,19 +1539,19 @@ pub(super) async fn browser_scene_chunks(
             "chunks task failed".to_owned(),
         )
     })?
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let mut bytes = Vec::new();
     for words in &chunks {
         bytes.extend_from_slice(&(words.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&words_le_bytes(words));
     }
-    Ok((
+    BinaryRouteResponse::<endpoints::LegacyPortableChunks>::from_parts(
         [(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/octet-stream"),
         )],
         bytes,
-    ))
+    )
 }
 
 /// Native-width source chunks for the 2D compositor. One response has one scalar type and keeps
@@ -1554,9 +1559,9 @@ pub(super) async fn browser_scene_chunks(
 /// element count followed by tightly packed little-endian elements.
 pub(super) async fn browser_source_chunks(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(body): Json<SourcePlaneChunksRequest>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
+) -> Result<BinaryRouteResponse<endpoints::LegacyPortableSourceChunks>, CanonicalApiError> {
     let started = Instant::now();
     let root = state.resolve_dataset(&dataset)?;
     let sessions = state.sessions.clone();
@@ -1571,14 +1576,14 @@ pub(super) async fn browser_source_chunks(
             "source chunks task failed".to_owned(),
         )
     })?
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let source_ms = started.elapsed().as_secs_f64() * 1_000.0;
 
     let encode_started = Instant::now();
     let scalar = SourceChunkScalar::try_from(scalar as u8)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     let bytes = encode_source_chunks_binary(scalar, &chunks)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     let encode_ms = encode_started.elapsed().as_secs_f64() * 1_000.0;
     let server_timing = HeaderValue::try_from(format!(
         "source;dur={source_ms:.3}, encode;dur={encode_ms:.3}, chunks;desc=\"{}\"",
@@ -1590,7 +1595,7 @@ pub(super) async fn browser_source_chunks(
             "could not encode source timing header".to_owned(),
         )
     })?;
-    Ok((
+    BinaryRouteResponse::<endpoints::LegacyPortableSourceChunks>::from_parts(
         [
             (
                 header::CONTENT_TYPE,
@@ -1599,7 +1604,18 @@ pub(super) async fn browser_source_chunks(
             (HeaderName::from_static("server-timing"), server_timing),
         ],
         bytes,
-    ))
+    )
+}
+
+pub(super) async fn retire_source_stream(
+    State(state): State<AppState>,
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
+    Query(query): Query<newvolim_protocol::RenderStreamRetireQuery>,
+) -> Result<StatusCode, CanonicalApiError> {
+    state.resolve_dataset(&dataset)?;
+    source_chunk_service::retire_stream(query.render_stream)
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// A store that no route can draw is a property of the data, not of the request.
@@ -1624,116 +1640,35 @@ fn scene_plan_request(
 > {
     validate_render_extent(query.width, query.height, RenderView::Volume)
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
-    let levels = match &query.levels {
-        None => None,
-        Some(text) => Some(
-            text.split(',')
-                .map(|level| {
-                    level.trim().parse::<u32>().map_err(|_| {
-                        (
-                            StatusCode::BAD_REQUEST,
-                            format!("levels {text:?} are not integers"),
-                        )
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-        ),
-    };
+    let levels = query.levels.as_ref().map(|value| value.0.clone());
     let excluded_channels = query
         .excluded_channels
-        .as_deref()
-        .filter(|value| !value.is_empty())
-        .map(|text| {
-            let entries = text.split(',').collect::<Vec<_>>();
-            if entries.len() > 1_024 {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "excludedChannels has more than 1024 entries".to_owned(),
-                ));
-            }
-            entries
-                .into_iter()
-                .map(|entry| {
-                    let (layer, channel) = entry.split_once(':').ok_or_else(|| {
-                        (
-                            StatusCode::BAD_REQUEST,
-                            format!("excluded channel {entry:?} is not layer:channel"),
-                        )
-                    })?;
-                    Ok((
-                        layer.parse::<u64>().map_err(|_| {
-                            (
-                                StatusCode::BAD_REQUEST,
-                                format!("excluded channel layer {layer:?} is not an integer"),
-                            )
-                        })?,
-                        channel.parse::<usize>().map_err(|_| {
-                            (
-                                StatusCode::BAD_REQUEST,
-                                format!("excluded channel index {channel:?} is not an integer"),
-                            )
-                        })?,
-                    ))
-                })
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .transpose()?
+        .as_ref()
+        .map(|value| value.0.clone())
         .unwrap_or_default();
     let isosurfaces = query
         .isosurfaces
-        .as_deref()
-        .filter(|value| !value.is_empty())
-        .map(|text| {
-            let entries = text.split(',').collect::<Vec<_>>();
-            if entries.len() > 1_024 {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "isosurfaces has more than 1024 entries".to_owned(),
-                ));
-            }
-            entries
-                .into_iter()
-                .map(|entry| {
-                    let mut fields = entry.split(':');
-                    let layer = fields.next().unwrap_or_default();
-                    let channel = fields.next().unwrap_or_default();
-                    let value = fields.next().unwrap_or_default();
-                    if fields.next().is_some() {
-                        return Err((
-                            StatusCode::BAD_REQUEST,
-                            format!("isosurface {entry:?} is not layer:channel:value"),
-                        ));
-                    }
-                    let layer = layer.parse::<u64>().map_err(|_| {
-                        (
-                            StatusCode::BAD_REQUEST,
-                            format!("invalid isosurface layer {layer:?}"),
-                        )
-                    })?;
-                    let channel = channel.parse::<usize>().map_err(|_| {
-                        (
-                            StatusCode::BAD_REQUEST,
-                            format!("invalid isosurface channel {channel:?}"),
-                        )
-                    })?;
-                    let value = value.parse::<f32>().map_err(|_| {
-                        (
-                            StatusCode::BAD_REQUEST,
-                            format!("invalid isosurface value {value:?}"),
-                        )
-                    })?;
-                    if !value.is_finite() {
-                        return Err((
-                            StatusCode::BAD_REQUEST,
-                            "isosurface value must be finite".to_owned(),
-                        ));
-                    }
-                    Ok((layer, channel, value))
-                })
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .transpose()?
+        .as_ref()
+        .map(|value| value.0.clone())
         .unwrap_or_default();
+    if excluded_channels.len() > 1_024 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "excludedChannels has more than 1024 entries".to_owned(),
+        ));
+    }
+    if isosurfaces.len() > 1_024 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "isosurfaces has more than 1024 entries".to_owned(),
+        ));
+    }
+    if isosurfaces.iter().any(|(_, _, value)| !value.is_finite()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "isosurface values must be finite".to_owned(),
+        ));
+    }
     Ok((
         NativePortableDrawRequest {
             origin_xyz: [0; 3],
@@ -1743,8 +1678,8 @@ fn scene_plan_request(
             orbit_x: query.orbit_x,
             orbit_y: query.orbit_y,
             zoom: query.zoom,
-            orientation: parse_orientation_query(query.orientation.as_deref())?,
-            focus_xyz: parse_focus_query(query.focus_xyz.as_deref())?,
+            orientation: query.orientation.as_ref().map(|value| value.0),
+            focus_xyz: query.focus_xyz.as_ref().map(|value| value.0),
         },
         levels,
         excluded_channels,
@@ -1840,7 +1775,7 @@ fn set_volume_isosurfaces(
 
 pub(super) fn parse_orientation_query(
     value: Option<&str>,
-) -> Result<Option<[f32; 4]>, (StatusCode, String)> {
+) -> Result<Option<[f32; 4]>, CanonicalApiError> {
     let Some(value) = value else { return Ok(None) };
     let components = value
         .split(',')
@@ -1859,17 +1794,17 @@ pub(super) fn parse_orientation_query(
         )
     })?;
     if quaternion.iter().any(|component| !component.is_finite()) {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "orientation must be finite".to_owned(),
-        ));
+        )));
     }
     Ok(Some(quaternion))
 }
 
 pub(super) fn parse_focus_query(
     value: Option<&str>,
-) -> Result<Option<[f32; 3]>, (StatusCode, String)> {
+) -> Result<Option<[f32; 3]>, CanonicalApiError> {
     let Some(value) = value else { return Ok(None) };
     let components = value
         .split(',')
@@ -1891,10 +1826,10 @@ pub(super) fn parse_focus_query(
         .iter()
         .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
     {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "focusXyz must be within 0..=1".to_owned(),
-        ));
+        )));
     }
     Ok(Some(focus))
 }
@@ -1903,47 +1838,12 @@ fn words_le_bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
 }
 
-pub(super) async fn browser_scene(
-    State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
-    Query(query): Query<SceneQuery>,
-) -> Result<Json<BrowserScenePacket>, (StatusCode, String)> {
-    validate_render_extent(query.width, query.height, RenderView::Volume)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
-    let size = FrameSize::new(query.width, query.height)
-        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
-    let controls = CameraControls {
-        orbit_delta: [query.orbit_x, query.orbit_y],
-        zoom: query.zoom,
-        orientation: parse_orientation_query(query.orientation.as_deref())?,
-        focus_xyz: parse_focus_query(query.focus_xyz.as_deref())?,
-    }
-    .validate()
-    .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
-    let root = state.resolve_dataset(&dataset)?;
-    let sessions = state.sessions.clone();
-    scoped_blocking(move || {
-        let mut session = sessions.session_for(&dataset, &root)?;
-        apply_tile_recipe(&mut session, query.recipe.as_deref())?;
-        browser_scene_packet(&session, size, controls)
-    })
-    .await
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "scene task failed".to_owned(),
-        )
-    })?
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))
-    .map(Json)
-}
-
 /// Siblings share a container, not necessarily a field of view. Offer explicit selection;
 /// never automatically overlay equal-shaped images from different sites.
 pub(super) async fn dataset_image_group(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
-) -> Result<Json<Vec<image_group::GroupImage>>, ApiError> {
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
+) -> Result<Json<Vec<image_group::GroupImage>>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let registered = {
         let snapshot = state.catalog_snapshot()?;
@@ -1958,24 +1858,24 @@ pub(super) async fn dataset_image_group(
         .await
         .map(Json)
         .map_err(|_| {
-            (
+            CanonicalApiError::from((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "image group task failed".to_owned(),
-            )
+            ))
         })
 }
 
 pub(super) async fn add_dataset_layer(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(layer): Json<ImageInstanceAddRequest>,
-) -> Result<Json<Vec<LayerChannelSummary>>, (StatusCode, String)> {
+) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let layer_root = state.resolve_dataset(&layer.dataset_id)?;
     let source_revision = state
         .sessions
         .revision_for(&layer.dataset_id, &layer_root)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let layer_dataset = layer.dataset_id;
     let instance_id = layer.instance_id;
     let sessions = state.sessions.clone();
@@ -1996,14 +1896,14 @@ pub(super) async fn add_dataset_layer(
             "session task failed".to_owned(),
         )
     })?
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
     .map(Json)
 }
 
 pub(super) async fn remove_dataset_layer(
     State(state): State<AppState>,
-    AxumPath((dataset, layer)): AxumPath<(String, u64)>,
-) -> Result<Json<Vec<LayerChannelSummary>>, (StatusCode, String)> {
+    AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
+) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let sessions = state.sessions.clone();
     scoped_blocking(move || sessions.remove_layer(&dataset, &root, layer))
@@ -2014,15 +1914,15 @@ pub(super) async fn remove_dataset_layer(
                 "session task failed".into(),
             )
         })?
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
         .map(Json)
 }
 
 pub(super) async fn move_dataset_layer(
     State(state): State<AppState>,
-    AxumPath((dataset, layer)): AxumPath<(String, u64)>,
+    AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
     Json(edit): Json<ImageInstanceOrderEdit>,
-) -> Result<Json<Vec<LayerChannelSummary>>, (StatusCode, String)> {
+) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let sessions = state.sessions.clone();
     scoped_blocking(move || sessions.move_layer(&dataset, &root, layer, edit.direction))
@@ -2033,15 +1933,15 @@ pub(super) async fn move_dataset_layer(
                 "session task failed".into(),
             )
         })?
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
         .map(Json)
 }
 
 pub(super) async fn set_dataset_layer_transform(
     State(state): State<AppState>,
-    AxumPath((dataset, layer)): AxumPath<(String, u64)>,
+    AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
     Json(edit): Json<ImageInstanceTransformEdit>,
-) -> Result<Json<Vec<LayerChannelSummary>>, (StatusCode, String)> {
+) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let sessions = state.sessions.clone();
     scoped_blocking(move || {
@@ -2054,7 +1954,7 @@ pub(super) async fn set_dataset_layer_transform(
             "session task failed".into(),
         )
     })?
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
     .map(Json)
 }
 
@@ -2113,17 +2013,17 @@ pub(super) fn validated_image_placement(
 /// Validate every source and reconstruct the complete stack on a clone before one commit.
 pub(super) async fn restore_image_comparison(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(snapshot): Json<newvolim_protocol::ViewerSnapshot>,
-) -> Result<Json<Vec<LayerChannelSummary>>, ApiError> {
+) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
     snapshot
         .validate()
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
     if snapshot.image_instances.is_empty() || snapshot.image_instances.len() > 4 {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "comparison must contain one to four source instances".into(),
-        ));
+        )));
     }
     let primary = snapshot
         .image_instances
@@ -2134,10 +2034,10 @@ pub(super) async fn restore_image_comparison(
             "comparison has no primary image".into(),
         ))?;
     if primary.dataset_id != dataset {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "comparison primary dataset does not match".into(),
-        ));
+        )));
     }
     let root = state.resolve_dataset(&dataset)?;
     let mut sources = HashMap::new();
@@ -2146,12 +2046,12 @@ pub(super) async fn restore_image_comparison(
         let revision = state
             .sessions
             .revision_for(&image.dataset_id, &source)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
         if revision != image.source_revision {
-            return Err((
+            return Err(CanonicalApiError::from((
                 StatusCode::CONFLICT,
                 format!("source revision changed: {}", image.dataset_id),
-            ));
+            )));
         }
         sources.insert(image.dataset_id.clone(), source);
     }
@@ -2250,21 +2150,21 @@ pub(super) async fn restore_image_comparison(
         Ok(result)
     })
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    .map_err(|e| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(layers))
 }
 
 pub(super) async fn set_dataset_layer_placement(
     State(state): State<AppState>,
-    AxumPath((dataset, layer)): AxumPath<(String, u64)>,
+    AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
     Json(edit): Json<newvolim_protocol::ImageInstancePlacementEdit>,
-) -> Result<Json<Vec<LayerChannelSummary>>, (StatusCode, String)> {
+) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let snapshot = state
         .sessions
         .session_for(&dataset, &root)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
     let target = snapshot
         .layer_channels()
         .into_iter()
@@ -2274,12 +2174,12 @@ pub(super) async fn set_dataset_layer_placement(
     let revision = state
         .sessions
         .revision_for(&target.dataset_id, &source)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
     if revision != edit.source_revision || revision != target.source_revision {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::CONFLICT,
             "image source revision changed; refresh before applying a pose".into(),
-        ));
+        )));
     }
     let sessions = state.sessions.clone();
     scoped_blocking(move || sessions.set_layer_placement(&dataset, &root, layer, edit))
@@ -2290,16 +2190,16 @@ pub(super) async fn set_dataset_layer_placement(
                 "placement task failed".into(),
             )
         })?
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))
         .map(Json)
 }
 
 /// Apply the identity-keyed state of the complete image stack as one validated transaction.
 pub(super) async fn set_dataset_image_display_state(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(display): Json<ImageInstanceDisplayStateRequest>,
-) -> Result<Json<Vec<LayerChannelSummary>>, (StatusCode, String)> {
+) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let sessions = state.sessions.clone();
     scoped_blocking(move || sessions.set_image_display_state(&dataset, &root, display))
@@ -2310,16 +2210,16 @@ pub(super) async fn set_dataset_image_display_state(
                 "session task failed".into(),
             )
         })?
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
         .map(Json)
 }
 
 /// Replace one channel's transfer state; every later frame of the dataset renders it.
 pub(super) async fn set_dataset_channel(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(edit): Json<ChannelEdit>,
-) -> Result<Json<Vec<LayerChannelSummary>>, (StatusCode, String)> {
+) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
     apply_channel_edit(&state, dataset, edit).await.map(Json)
 }
 
@@ -2327,7 +2227,7 @@ pub(super) async fn apply_channel_edit(
     state: &AppState,
     dataset: String,
     edit: ChannelEdit,
-) -> Result<Vec<LayerChannelSummary>, (StatusCode, String)> {
+) -> Result<Vec<LayerChannelSummary>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let sessions = state.sessions.clone();
     scoped_blocking(move || {
@@ -2340,16 +2240,16 @@ pub(super) async fn apply_channel_edit(
             "session task failed".to_owned(),
         )
     })?
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 /// Show or hide one image layer; every later frame of the dataset follows. With every image
 /// layer hidden, 3D frames are empty frames with the overlays and 2D slices are blank.
 pub(super) async fn set_dataset_layer_visibility(
     State(state): State<AppState>,
-    AxumPath((dataset, layer)): AxumPath<(String, u64)>,
+    AxumPath(endpoints::DatasetLayerPath { dataset, layer }): AxumPath<endpoints::DatasetLayerPath>,
     Json(body): Json<LayerVisibility>,
-) -> Result<Json<Vec<LayerChannelSummary>>, (StatusCode, String)> {
+) -> Result<Json<Vec<LayerChannelSummary>>, CanonicalApiError> {
     apply_layer_visibility(&state, dataset, layer, body.visible)
         .await
         .map(Json)
@@ -2360,7 +2260,7 @@ pub(super) async fn apply_layer_visibility(
     dataset: String,
     layer_id: u64,
     visible: bool,
-) -> Result<Vec<LayerChannelSummary>, (StatusCode, String)> {
+) -> Result<Vec<LayerChannelSummary>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let sessions = state.sessions.clone();
     scoped_blocking(move || sessions.set_layer_visible(&dataset, &root, layer_id, visible))
@@ -2371,7 +2271,7 @@ pub(super) async fn apply_layer_visibility(
                 "session task failed".to_owned(),
             )
         })?
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 /// Upper bound on markers one request may ask for.
@@ -2439,55 +2339,41 @@ pub(super) fn placed_instance_overlays(
 
 pub(super) async fn dataset_instance_overlays(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
     Json(requests): Json<Vec<newvolim_protocol::ImageInstanceOverlays>>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<BinaryRouteResponse<endpoints::LegacyDisplayInstanceOverlays>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let session = state
         .sessions
         .session_for(&dataset, &root)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
     let roots = state.catalog_snapshot()?.overlays.clone();
     let features = state.features.clone();
     let bytes = scoped_blocking(move || {
         placed_instance_overlays(&session, &features, &roots, &requests).map(|m| m.encode())
     })
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    Ok((
+    .map_err(|e| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
+    BinaryRouteResponse::<endpoints::LegacyDisplayInstanceOverlays>::from_parts(
         [
-            (header::CONTENT_TYPE, "application/octet-stream"),
-            (header::CACHE_CONTROL, "no-store"),
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
         ],
         bytes,
-    ))
+    )
 }
 
 pub(super) async fn dataset_object_markers(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
-    Query(query): Query<ObjectMarkersQuery>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let requests: Vec<ObjectOverlayRequest> =
-        serde_json::from_str(&query.overlays).map_err(|error| {
-            (
-                StatusCode::BAD_REQUEST,
-                format!("invalid object overlays: {error}"),
-            )
-        })?;
-    let labels: Vec<SelectedLabel3dRequest> = query
-        .labels
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()
-        .map_err(|error| {
-            (
-                StatusCode::BAD_REQUEST,
-                format!("invalid selected label overlays: {error}"),
-            )
-        })?
-        .unwrap_or_default();
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
+    Query(query): Query<newvolim_protocol::ObjectMarkersQuery>,
+) -> Result<BinaryRouteResponse<endpoints::LegacyObjectsMarkers3d>, CanonicalApiError> {
+    let requests = query.overlays.0;
+    let labels = query.labels.map(|labels| labels.0).unwrap_or_default();
     let budget = query
         .budget
         .unwrap_or(newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET)
@@ -2523,7 +2409,7 @@ pub(super) async fn dataset_object_markers(
             "object marker task failed".to_owned(),
         )
     })?
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let timing = HeaderValue::try_from(format!(
         "markers;dur={:.3}",
         started.elapsed().as_secs_f64() * 1_000.0
@@ -2534,7 +2420,7 @@ pub(super) async fn dataset_object_markers(
             "could not encode marker timing header".to_owned(),
         )
     })?;
-    Ok((
+    BinaryRouteResponse::<endpoints::LegacyObjectsMarkers3d>::from_parts(
         [
             (
                 header::CONTENT_TYPE,
@@ -2543,7 +2429,7 @@ pub(super) async fn dataset_object_markers(
             (header::HeaderName::from_static("server-timing"), timing),
         ],
         bytes,
-    ))
+    )
 }
 
 pub(super) async fn health() -> Json<newvolim_protocol::HealthResponse> {

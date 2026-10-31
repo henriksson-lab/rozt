@@ -1,43 +1,52 @@
 //! Physical mapped surfaces are separate from editable QuPath ROI layers.
-use super::*;
+use super::http_client::{delete_route, get_route, patch_route};
+use super::{api, spawn_local, Session, WorkspaceRequestIdentity};
+use crate::api::{color_hex, parse_color_hex, route_target};
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
 #[derive(Clone)]
 struct Target {
     origin: String,
     dataset: String,
-    url: String,
+    identity: WorkspaceRequestIdentity,
 }
 impl Target {
     fn current(session: Session) -> Option<Self> {
-        let origin = session.origin.get_untracked();
-        let dataset = session.dataset.get_untracked()?;
-        let url = physical_objects_url(&origin, &dataset);
+        let identity = session.workspace_request_identity()?;
+        let origin = identity.origin.clone();
+        let dataset = identity.route_name.clone();
         Some(Self {
             origin,
             dataset,
-            url,
+            identity,
         })
     }
     fn active(&self, session: Session) -> bool {
-        session.origin.get_untracked() == self.origin
-            && session.dataset.get_untracked().as_deref() == Some(self.dataset.as_str())
+        session.accepts_workspace_request(&self.identity)
     }
 }
 fn update(
     session: Session,
     rows: RwSignal<Vec<serde_json::Value>>,
     target: &Target,
-    value: serde_json::Value,
+    value: newvolim_api_contracts::endpoints::PhysicalObjectDocument,
 ) {
     if !target.active(session) {
         return;
     }
-    rows.set(value["annotations"].as_array().cloned().unwrap_or_default());
+    rows.set(
+        value
+            .annotations
+            .into_iter()
+            .filter_map(|annotation| serde_json::to_value(annotation).ok())
+            .collect(),
+    );
     session.error.set(None);
     session.request_volume();
 }
 fn fail(session: Session, target: &Target, message: String) {
     if target.active(session) {
-        session.fail(message)
+        session.fail(message.to_string())
     }
 }
 fn refresh(session: Session, rows: RwSignal<Vec<serde_json::Value>>) {
@@ -46,10 +55,22 @@ fn refresh(session: Session, rows: RwSignal<Vec<serde_json::Value>>) {
         return;
     };
     spawn_local(async move {
-        match get_json::<serde_json::Value>(&target.url).await {
+        let result = async {
+            let route =
+                api::route_target::<newvolim_api_contracts::endpoints::LegacyPhysicalObjectsList>(
+                    &target.origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: target.dataset.clone(),
+                    },
+                    &newvolim_protocol::NoParameters {},
+                )?;
+            get_route(&route).await
+        }
+        .await;
+        match result {
             Ok(value) => {
                 if target.active(session) {
-                    rows.set(value["annotations"].as_array().cloned().unwrap_or_default());
+                    update(session, rows, &target, value);
                 }
             }
             Err(_) => {
@@ -70,33 +91,28 @@ fn edit(
         return;
     };
     spawn_local(async move {
-        let result = mutation_request(gloo_net::http::Request::patch(&format!(
-            "{}/{id}",
-            target.url
-        )))
-        .json(&body);
-        let result = match result {
-            Ok(request) => request.send().await.map_err(|e| e.to_string()),
-            Err(error) => Err(error.to_string()),
-        };
+        let result = async {
+            let body = serde_json::from_value::<
+                newvolim_api_contracts::endpoints::PhysicalObjectDisplayEdit,
+            >(body)
+            .map_err(|error| error.to_string())?;
+            let route = api::route_target::<
+                newvolim_api_contracts::endpoints::LegacyPhysicalObjectsDisplay,
+            >(
+                &target.origin,
+                &newvolim_api_contracts::endpoints::DatasetObjectIdPath {
+                    dataset: target.dataset.clone(),
+                    id,
+                },
+                &newvolim_protocol::NoParameters {},
+            )?;
+            patch_route(&route, &body).await
+        }
+        .await;
         match result {
-            Ok(response) if response.ok() => match response.json::<serde_json::Value>().await {
-                Ok(value) => update(session, rows, &target, value),
-                Err(e) => {
-                    fail(session, &target, e.to_string());
-                    if target.active(session) {
-                        refresh(session, rows);
-                    }
-                }
-            },
-            Ok(response) => {
-                fail(session, &target, response.text().await.unwrap_or_default());
-                if target.active(session) {
-                    refresh(session, rows);
-                }
-            }
+            Ok(value) => update(session, rows, &target, value),
             Err(e) => {
-                fail(session, &target, e);
+                fail(session, &target, e.to_string());
                 if target.active(session) {
                     refresh(session, rows);
                 }
@@ -109,9 +125,23 @@ fn remove(session: Session, rows: RwSignal<Vec<serde_json::Value>>, id: u64) {
         return;
     };
     spawn_local(async move {
-        match delete_json::<serde_json::Value>(&format!("{}/{id}", target.url)).await {
+        let result = async {
+            let route = api::route_target::<
+                newvolim_api_contracts::endpoints::LegacyPhysicalObjectsDelete,
+            >(
+                &target.origin,
+                &newvolim_api_contracts::endpoints::DatasetObjectIdPath {
+                    dataset: target.dataset.clone(),
+                    id,
+                },
+                &newvolim_protocol::NoParameters {},
+            )?;
+            delete_route(&route).await
+        }
+        .await;
+        match result {
             Ok(value) => update(session, rows, &target, value),
-            Err(error) => fail(session, &target, error),
+            Err(error) => fail(session, &target, error.to_string()),
         }
     });
 }

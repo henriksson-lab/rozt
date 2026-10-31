@@ -1,11 +1,15 @@
 use std::{
     collections::HashSet,
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 
+use fs2::FileExt;
 use newvolim_protocol::{UploadCreateRequest, UploadFileStatus, UploadSessionSummary};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -116,6 +120,7 @@ impl UploadStore {
             ));
         }
         let _guard = self.lock.lock().map_err(|_| "upload lock failed")?;
+        let _durable_guard = self.lock_session(id)?;
         let mut manifest = self.read_owned_unlocked(id, owner)?;
         if manifest.complete {
             return Err("upload is already complete".into());
@@ -162,6 +167,7 @@ impl UploadStore {
 
     pub fn complete(&self, id: &str, owner: &str) -> Result<UploadSessionSummary, String> {
         let _guard = self.lock.lock().map_err(|_| "upload lock failed")?;
+        let _durable_guard = self.lock_session(id)?;
         let mut manifest = self.read_owned_unlocked(id, owner)?;
         if manifest.files.iter().any(|file| file.received != file.size) {
             return Err("upload is incomplete".into());
@@ -181,12 +187,14 @@ impl UploadStore {
 
     pub fn remove(&self, id: &str, owner: &str) -> Result<(), String> {
         let _guard = self.lock.lock().map_err(|_| "upload lock failed")?;
+        let _durable_guard = self.lock_session(id)?;
         self.read_owned_unlocked(id, owner)?;
         fs::remove_dir_all(self.root.join(id)).map_err(|error| format!("remove upload: {error}"))
     }
 
     fn read_owned(&self, id: &str, owner: &str) -> Result<UploadManifest, String> {
         let _guard = self.lock.lock().map_err(|_| "upload lock failed")?;
+        let _durable_guard = self.lock_session(id)?;
         self.read_owned_unlocked(id, owner)
     }
 
@@ -207,18 +215,51 @@ impl UploadStore {
 
     fn write_manifest(&self, manifest: &UploadManifest) -> Result<(), String> {
         let _guard = self.lock.lock().map_err(|_| "upload lock failed")?;
+        let _durable_guard = self.lock_session(&manifest.id)?;
         self.write_manifest_unlocked(manifest)
+    }
+
+    fn lock_session(&self, id: &str) -> Result<File, String> {
+        if !safe_id(id) {
+            return Err("invalid upload ID".into());
+        }
+        let path = self.root.join(id).join("manifest.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|error| format!("open upload lock: {error}"))?;
+        file.lock_exclusive()
+            .map_err(|error| format!("lock upload session: {error}"))?;
+        Ok(file)
     }
 
     fn write_manifest_unlocked(&self, manifest: &UploadManifest) -> Result<(), String> {
         let path = self.root.join(&manifest.id).join("manifest.json");
-        let temporary = path.with_extension("json.tmp");
-        fs::write(
-            &temporary,
-            serde_json::to_vec_pretty(manifest).map_err(|error| error.to_string())?,
-        )
-        .and_then(|_| fs::rename(&temporary, &path))
-        .map_err(|error| format!("write upload manifest: {error}"))?;
+        static TEMPORARY_ID: AtomicU64 = AtomicU64::new(0);
+        let temporary = path.with_extension(format!(
+            "json.{}.{}.tmp",
+            std::process::id(),
+            TEMPORARY_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let bytes = serde_json::to_vec_pretty(manifest).map_err(|error| error.to_string())?;
+        let mut output = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)
+            .map_err(|error| format!("create upload manifest temporary: {error}"))?;
+        if let Err(error) = output.write_all(&bytes).and_then(|()| output.sync_all()) {
+            drop(output);
+            let _ = fs::remove_file(&temporary);
+            return Err(format!("write upload manifest: {error}"));
+        }
+        drop(output);
+        fs::rename(&temporary, &path)
+            .map_err(|error| format!("replace upload manifest: {error}"))?;
+        File::open(path.parent().expect("manifest has parent"))
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| format!("sync upload manifest directory: {error}"))?;
         private_file(&path)
     }
 }

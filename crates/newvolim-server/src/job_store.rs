@@ -1,9 +1,11 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::OsString,
     fs::{self, File, OpenOptions},
+    future::Future,
     io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
+    pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
@@ -16,8 +18,8 @@ use newvolim_protocol::{
     BuildCollectionJob, BuildCollectionJobPayload, BuildPyramidJob, BuiltinJobDefinition,
     CellposeJob, CellposeJobPayload, ChannelRequirement, CleanupContract, ConvertOmeZarrJob,
     ConvertOmeZarrJobPayload, CountRange, CreateJobLaunchDraftRequest, DatasetAccess,
-    DatasetCardinality, DatasetId, DatasetKind, DatasetRequirements, DatasetRoleContract,
-    DatasetVersion, InputRole, InspectDatasetJob, InspectDatasetJobPayload,
+    DatasetCardinality, DatasetCompatibility, DatasetId, DatasetKind, DatasetRequirements,
+    DatasetRoleContract, DatasetVersion, InputRole, InspectDatasetJob, InspectDatasetJobPayload,
     InspectDatasetProcessJob, JobArtifact, JobArtifactKind, JobBatchChild, JobBatchId,
     JobBatchMode, JobBatchState, JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus,
     JobCompatibilityResult, JobDefinition as TypedJobDefinition, JobDefinitionId,
@@ -55,18 +57,12 @@ pub const BUILD_COLLECTION_DEFINITION: &str = BuiltinJobDefinition::BuildCollect
 pub const MOVIE_RENDER_DEFINITION: &str = BuiltinJobDefinition::RenderMovie.id();
 const MEMORY_ADMISSION_UNIT: u64 = 1024 * 1024;
 const LAUNCH_DRAFT_LIFETIME_MS: u64 = 24 * 60 * 60 * 1_000;
+const OUTPUT_RESERVATION_ORPHAN_GRACE_MS: u64 = 24 * 60 * 60 * 1_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum JobExecutionClass {
     Embedded,
     Batch,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum EmbeddedHandler {
-    InspectDataset,
-    ConvertOmeZarr,
-    RenderMovie,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -150,60 +146,40 @@ pub struct JobDefinitionDescriptor {
     pub description: &'static str,
     pub supports_pause: bool,
     execution: JobExecutionClass,
-    embedded_handler: Option<EmbeddedHandler>,
     availability: JobAvailability,
     resources: JobResourcePolicy,
     implementation: JobImplementationPolicy,
     pub mutation: MutationContract,
     pub retry_policy: JobRetryPolicy,
+    pub pins_catalog_input: bool,
+    pub publishes_viewer_output: bool,
+    pub allows_separate_output: bool,
+    pub separate_output_suffix: &'static str,
+    pub separate_output_staging: SeparateOutputStaging,
+    pub preview: JobPreviewPolicy,
+    pub retry_definition: Option<&'static str>,
+    pub owns_artifacts_directory: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SeparateOutputStaging {
+    CloneInput,
+    Empty,
+    BeadOverlay,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JobPreviewPolicy {
+    None,
+    SamLabel,
 }
 
 impl JobDefinitionDescriptor {
-    pub const fn for_kind(kind: BuiltinJobDefinition) -> Self {
-        let in_place_namespaces = match kind {
-            BuiltinJobDefinition::BuildPyramid => &["image"] as &'static [&'static str],
-            BuiltinJobDefinition::BeadLayerDistance => &["labels", "tables", "reports"],
-            BuiltinJobDefinition::MeasureLabels => &["tables"],
-            BuiltinJobDefinition::SamWholeImage
-            | BuiltinJobDefinition::Cellpose
-            | BuiltinJobDefinition::Stardist => &["labels", "tables"],
-            _ => &[],
-        };
-        let (version, name, description, supports_pause, execution, availability, resources, implementation) = match kind {
-            BuiltinJobDefinition::InspectDataset => (1, "Inspect dataset", "Read the selected dataset tree and report its stored files and bytes.", false, JobExecutionClass::Embedded, JobAvailability::Always, JobResourcePolicy::EmbeddedShort, JobImplementationPolicy::None),
-            BuiltinJobDefinition::InspectDatasetProcess => (1, "Inspect dataset (isolated process)", "Run the same typed inspection through the durable process or scheduler backend.", true, JobExecutionClass::Batch, JobAvailability::Always, JobResourcePolicy::Default, JobImplementationPolicy::None),
-            BuiltinJobDefinition::ConvertOmeZarr => (1, "Convert uploaded image to OME-Zarr", "Convert a completed raw-image upload into a pyramidal OME-Zarr dataset.", false, JobExecutionClass::Embedded, JobAvailability::Always, JobResourcePolicy::EmbeddedShort, JobImplementationPolicy::None),
-            BuiltinJobDefinition::MeasureLabels => (1, "Measure label objects", "Build a native spatial object table from an existing label result.", true, JobExecutionClass::Batch, JobAvailability::Always, JobResourcePolicy::Default, JobImplementationPolicy::None),
-            BuiltinJobDefinition::BuildCollection => (2, "Build cross-dataset analysis", "Materialize selected object tables and compute or import a PCA/UMAP embedding into a portable cross-dataset analysis collection.", true, JobExecutionClass::Batch, JobAvailability::Always, JobResourcePolicy::Default, JobImplementationPolicy::None),
-            BuiltinJobDefinition::RenderMovie => (1, "Render movie", "Render a frozen movie project and atomically publish its video or frame sequence.", false, JobExecutionClass::Embedded, JobAvailability::Always, JobResourcePolicy::EmbeddedShort, JobImplementationPolicy::None),
-            BuiltinJobDefinition::BeadLayerDistance => (rozt_bead_job::DEFINITION_VERSION, "Bead to epithelium distance", "Fit mucus and epithelium surfaces, detect beads and publish labels, tables and reports into each input image.", true, JobExecutionClass::Batch, JobAvailability::BeadExecutable, JobResourcePolicy::BeadCpu, JobImplementationPolicy::Bead),
-            BuiltinJobDefinition::RegisterMerge => (1, "Register and merge rounds", "Align consecutive datasets on a shared channel, then write their channels into one merged OME-Zarr.", true, JobExecutionClass::Batch, JobAvailability::RegistrationExecutable, JobResourcePolicy::Default, JobImplementationPolicy::Registration),
-            BuiltinJobDefinition::BuildPyramid => (1, "Build image pyramid", "Append coarser intensity levels with renderable (unsharded, page-sized) chunks to the dataset image; existing levels are not modified.", true, JobExecutionClass::Batch, JobAvailability::Always, JobResourcePolicy::Default, JobImplementationPolicy::None),
-            BuiltinJobDefinition::SamWholeImage => (1, "SAM whole image", "Run windowed automatic SAM and publish an OME-Zarr label pyramid.", true, JobExecutionClass::Batch, JobAvailability::SamAutomatic, JobResourcePolicy::Default, JobImplementationPolicy::None),
-            BuiltinJobDefinition::TrainSamDecoder => (1, "Train SAM mask decoder", "Fine-tune the selected native SAM mask decoder and publish an immutable child model revision.", true, JobExecutionClass::Batch, JobAvailability::SamTraining, JobResourcePolicy::Default, JobImplementationPolicy::None),
-            BuiltinJobDefinition::LegacyTrainSam2Decoder => (1, "Legacy SAM2 decoder training", "Legacy persisted definition retained for recovery and retry migration.", true, JobExecutionClass::Batch, JobAvailability::LegacyOnly, JobResourcePolicy::Default, JobImplementationPolicy::None),
-            BuiltinJobDefinition::Cellpose => (1, "Cellpose segmentation", "Run the configured Cellpose OME-Zarr executable as a durable batch job.", true, JobExecutionClass::Batch, JobAvailability::Cellpose, JobResourcePolicy::Default, JobImplementationPolicy::Cellpose),
-            BuiltinJobDefinition::Stardist => (1, "StarDist segmentation", "Run the configured StarDist OME-Zarr executable as a durable batch job.", true, JobExecutionClass::Batch, JobAvailability::Stardist, JobResourcePolicy::Default, JobImplementationPolicy::Stardist),
-        };
-        Self {
-            kind,
-            version,
-            name,
-            description,
-            supports_pause,
-            execution,
-            embedded_handler: match kind {
-                BuiltinJobDefinition::InspectDataset => Some(EmbeddedHandler::InspectDataset),
-                BuiltinJobDefinition::ConvertOmeZarr => Some(EmbeddedHandler::ConvertOmeZarr),
-                BuiltinJobDefinition::RenderMovie => Some(EmbeddedHandler::RenderMovie),
-                _ => None,
-            },
-            availability,
-            resources,
-            implementation,
-            mutation: MutationContract::new(in_place_namespaces, PublicationMode::AtomicRename),
-            retry_policy: JobRetryPolicy::TerminalFailure,
-        }
+    pub fn for_kind(kind: BuiltinJobDefinition) -> Self {
+        DEFINITION_REGISTRY
+            .entry_for_kind(kind)
+            .expect("every built-in job definition is registered")
+            .descriptor
     }
 
     fn access_for(self, output: &JobOutputTarget) -> DatasetAccess {
@@ -213,151 +189,427 @@ impl JobDefinitionDescriptor {
     fn mutates_input(self, output: &JobOutputTarget) -> bool {
         matches!(self.access_for(output), DatasetAccess::Write { .. })
     }
-
-    fn validate_payload(self, value: Value) -> Result<Value, String> {
-        validate_payload_for_kind(self.kind, value)
-    }
-
-    fn owned_artifacts(self, manifest: &JobManifest) -> Result<OwnedArtifactInventory, String> {
-        owned_artifact_inventory_for_kind(self.kind, manifest)
-    }
-
-    fn decode_legacy_result(self, value: Value) -> Result<JobResultDocument, String> {
-        decode_legacy_builtin_result(self.kind, value)
-    }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct BeadLayerDistanceJob;
+use crate::job_definition_catalog::{BeadLayerDistanceJob, ExternalExecution};
 
-impl TypedJobDefinition for BeadLayerDistanceJob {
-    type Payload = rozt_bead_job::Payload;
-    const KIND: BuiltinJobDefinition = BuiltinJobDefinition::BeadLayerDistance;
-    const VERSION: u32 = rozt_bead_job::DEFINITION_VERSION;
+#[derive(Clone, Copy, Debug)]
+struct RegisteredDefinition {
+    descriptor: JobDefinitionDescriptor,
+    summary: fn(&JobStore, JobDefinitionDescriptor) -> JobDefinitionSummary,
+    validate: fn(Value) -> Result<Value, String>,
+    validate_launch: fn(&str, Value) -> Result<Value, String>,
+    contracts: fn(
+        JobDefinitionDescriptor,
+    ) -> Result<(JobInputContract, JobOutputContract, JobBatchMode), String>,
+    artifacts: fn(&JobManifest) -> Result<OwnedArtifactInventory, String>,
+    decode_result: fn(Value) -> Result<JobResultDocument, String>,
+    environment: fn(
+        &JobStore,
+        &JobManifest,
+        &ResolvedJobInput,
+        &mut Vec<(OsString, OsString)>,
+    ) -> Result<(), String>,
+    execute_embedded: Option<EmbeddedExecution>,
+    external_execution: Option<ExternalExecution>,
+    catalog_advertised: bool,
+    resolve_payload: fn(Value, &[DatasetCompatibility]) -> Result<Value, String>,
+    submission_policy: SubmissionPolicy,
+    model_artifacts:
+        fn(&JobStore, &Value) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String>,
+    payload_bindings: fn(&Value) -> Result<PayloadBindingHints, String>,
 }
 
-fn definition_descriptor(id: &str) -> Result<JobDefinitionDescriptor, String> {
-    BuiltinJobDefinition::from_id(id)
-        .map(JobDefinitionDescriptor::for_kind)
-        .ok_or_else(|| format!("unknown job definition {id}"))
+#[derive(Clone, Debug, Default)]
+pub struct PayloadBindingHints {
+    pub channel: Option<u32>,
+    pub timepoint: Option<usize>,
+    pub label: Option<String>,
+    pub named_channel: Option<String>,
 }
 
-pub fn definition_contracts(
-    id: &str,
+fn no_payload_bindings(_payload: &Value) -> Result<PayloadBindingHints, String> {
+    Ok(PayloadBindingHints::default())
+}
+
+fn measure_payload_bindings(payload: &Value) -> Result<PayloadBindingHints, String> {
+    let payload: MeasureLabelsJobPayload = serde_json::from_value(payload.clone())
+        .map_err(|error| format!("invalid measure-label payload: {error}"))?;
+    Ok(PayloadBindingHints {
+        channel: Some(payload.channel),
+        timepoint: Some(payload.timepoint as usize),
+        label: Some(payload.label_name),
+        named_channel: None,
+    })
+}
+
+fn sam_payload_bindings(payload: &Value) -> Result<PayloadBindingHints, String> {
+    let payload: SamWholeImageJobPayload = serde_json::from_value(payload.clone())
+        .map_err(|error| format!("invalid SAM payload: {error}"))?;
+    Ok(PayloadBindingHints {
+        channel: Some(payload.channel),
+        timepoint: Some(payload.timepoint as usize),
+        ..Default::default()
+    })
+}
+
+fn cellpose_payload_bindings(payload: &Value) -> Result<PayloadBindingHints, String> {
+    let payload: CellposeJobPayload = serde_json::from_value(payload.clone())
+        .map_err(|error| format!("invalid Cellpose payload: {error}"))?;
+    Ok(PayloadBindingHints {
+        channel: Some(payload.channel),
+        timepoint: Some(0),
+        ..Default::default()
+    })
+}
+
+fn stardist_payload_bindings(payload: &Value) -> Result<PayloadBindingHints, String> {
+    let payload: StardistJobPayload = serde_json::from_value(payload.clone())
+        .map_err(|error| format!("invalid StarDist payload: {error}"))?;
+    Ok(PayloadBindingHints {
+        channel: Some(payload.channel),
+        timepoint: Some(0),
+        ..Default::default()
+    })
+}
+
+fn registration_payload_bindings(payload: &Value) -> Result<PayloadBindingHints, String> {
+    let payload: newvolim_protocol::RegisterMergeJobPayload =
+        serde_json::from_value(payload.clone())
+            .map_err(|error| format!("invalid registration payload: {error}"))?;
+    Ok(PayloadBindingHints {
+        named_channel: Some(payload.registration_channel),
+        ..Default::default()
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SubmissionPolicy {
+    Standard,
+    Movie,
+    Training,
+    Collection,
+    Conversion,
+    Registration,
+}
+
+type EmbeddedExecutionFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+type EmbeddedExecution =
+    for<'a> fn(&'a JobStore, &'a str, &'a ResolvedJobInput) -> EmbeddedExecutionFuture<'a>;
+
+fn execute_inspection<'a>(
+    store: &'a JobStore,
+    id: &'a str,
+    input: &'a ResolvedJobInput,
+) -> EmbeddedExecutionFuture<'a> {
+    Box::pin(store.run_embedded_inspection(id, &input.input_root))
+}
+
+fn execute_movie<'a>(
+    store: &'a JobStore,
+    id: &'a str,
+    input: &'a ResolvedJobInput,
+) -> EmbeddedExecutionFuture<'a> {
+    Box::pin(store.run_embedded_movie(id, input))
+}
+
+fn execute_conversion<'a>(
+    store: &'a JobStore,
+    id: &'a str,
+    input: &'a ResolvedJobInput,
+) -> EmbeddedExecutionFuture<'a> {
+    Box::pin(store.run_embedded_conversion(id, input))
+}
+
+fn no_definition_environment(
+    _store: &JobStore,
+    _manifest: &JobManifest,
+    _input: &ResolvedJobInput,
+    _environment: &mut Vec<(OsString, OsString)>,
+) -> Result<(), String> {
+    Ok(())
+}
+
+fn identity_resolve_payload(
+    payload: Value,
+    _datasets: &[DatasetCompatibility],
+) -> Result<Value, String> {
+    Ok(payload)
+}
+
+fn registration_resolve_payload(
+    payload: Value,
+    datasets: &[DatasetCompatibility],
+) -> Result<Value, String> {
+    let mut payload: newvolim_protocol::RegisterMergeJobPayload =
+        serde_json::from_value(payload)
+            .map_err(|error| format!("invalid registration payload: {error}"))?;
+    let indices = datasets
+        .iter()
+        .map(|dataset| {
+            dataset
+                .resolved
+                .channels
+                .get(&payload.registration_channel)
+                .copied()
+                .map(|index| index as usize)
+                .ok_or_else(|| {
+                    format!(
+                        "compatibility evaluator did not resolve channel {:?} for {:?}",
+                        payload.registration_channel, dataset.dataset_id.0
+                    )
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if indices.windows(2).any(|pair| pair[0] != pair[1]) {
+        return Err("registration channel has different source positions across inputs".into());
+    }
+    payload.resolved_channel_indices = Some(indices);
+    serde_json::to_value(payload).map_err(|error| error.to_string())
+}
+
+fn default_launch_validation(id: &str, value: Value) -> Result<Value, String> {
+    (DEFINITION_REGISTRY.entry(id)?.validate)(value)
+}
+
+fn registration_launch_validation(id: &str, value: Value) -> Result<Value, String> {
+    let payload: newvolim_protocol::RegisterMergeJobPayload =
+        serde_json::from_value(value).map_err(|error| format!("invalid {id} payload: {error}"))?;
+    if payload.registration_channel.trim().is_empty()
+        || payload.window == 0
+        || payload.step == 0
+        || payload.maximum_shift == 0
+        || payload.bspline_grid < 2
+        || !payload.bspline_lambda.is_finite()
+        || payload.bspline_lambda < 0.0
+        || payload.chunk_size == 0
+    {
+        return Err(format!("invalid {id} registration parameters"));
+    }
+    serde_json::to_value(payload).map_err(|error| error.to_string())
+}
+
+fn training_launch_validation(id: &str, value: Value) -> Result<Value, String> {
+    let payload: TrainSamDecoderJobPayload =
+        serde_json::from_value(value).map_err(|error| format!("invalid {id} payload: {error}"))?;
+    if payload.snapshot_id.trim().is_empty()
+        || payload.base_model_revision_id.trim().is_empty()
+        || payload.output_model_id.trim().is_empty()
+        || payload.epochs == 0
+        || !payload.learning_rate.is_finite()
+        || payload.learning_rate <= 0.0
+    {
+        return Err(format!("invalid {id} training parameters"));
+    }
+    serde_json::to_value(payload).map_err(|error| error.to_string())
+}
+
+fn configured_model_environment(
+    definition_id: &str,
+    config: Option<&ModelJobConfig>,
+    _input: &ResolvedJobInput,
+    environment: &mut Vec<(OsString, OsString)>,
+) -> Result<(), String> {
+    let config =
+        config.ok_or_else(|| format!("{definition_id} model runtime is not configured"))?;
+    environment.push((
+        "ROZT_MODEL_EXECUTABLE".into(),
+        config.executable.as_os_str().to_owned(),
+    ));
+    environment.push((
+        "ROZT_MODEL_PATH".into(),
+        config.model.as_os_str().to_owned(),
+    ));
+    if let Some(weights) = &config.weights {
+        environment.push(("ROZT_MODEL_WEIGHTS".into(), weights.as_os_str().to_owned()));
+    }
+    Ok(())
+}
+
+fn cellpose_definition_environment(
+    store: &JobStore,
+    _manifest: &JobManifest,
+    input: &ResolvedJobInput,
+    environment: &mut Vec<(OsString, OsString)>,
+) -> Result<(), String> {
+    configured_model_environment(
+        CellposeJob::KIND.id(),
+        store.cellpose.as_deref(),
+        input,
+        environment,
+    )
+}
+
+fn stardist_definition_environment(
+    store: &JobStore,
+    _manifest: &JobManifest,
+    input: &ResolvedJobInput,
+    environment: &mut Vec<(OsString, OsString)>,
+) -> Result<(), String> {
+    configured_model_environment(
+        StardistJob::KIND.id(),
+        store.stardist.as_deref(),
+        input,
+        environment,
+    )
+}
+
+fn bead_definition_environment(
+    store: &JobStore,
+    _manifest: &JobManifest,
+    input: &ResolvedJobInput,
+    environment: &mut Vec<(OsString, OsString)>,
+) -> Result<(), String> {
+    let executable = store
+        .bead_executable
+        .as_ref()
+        .ok_or("bead workflow executable is not configured")?;
+    environment.push((
+        "ROZT_BEAD_EXECUTABLE".into(),
+        executable.as_os_str().to_owned(),
+    ));
+    environment.push((
+        "ROZT_SOURCE_DATASET_ROOT".into(),
+        input.input_root.as_os_str().to_owned(),
+    ));
+    Ok(())
+}
+
+fn registration_definition_environment(
+    store: &JobStore,
+    _manifest: &JobManifest,
+    input: &ResolvedJobInput,
+    environment: &mut Vec<(OsString, OsString)>,
+) -> Result<(), String> {
+    let executable = store
+        .registration_executable
+        .as_deref()
+        .ok_or("registration executable is not configured")?;
+    environment.push((
+        "ROZT_REGISTRATION_EXECUTABLE".into(),
+        executable.as_os_str().to_owned(),
+    ));
+    environment.push((
+        "ROZT_ADDITIONAL_INPUT_ROOTS".into(),
+        serde_json::to_string(&input.additional_input_roots)
+            .map_err(|error| format!("serialize registration inputs: {error}"))?
+            .into(),
+    ));
+    environment.push((
+        "ROZT_PRIMARY_INPUT_ROOT".into(),
+        input.input_root.as_os_str().to_owned(),
+    ));
+    Ok(())
+}
+
+fn collection_definition_environment(
+    _store: &JobStore,
+    _manifest: &JobManifest,
+    input: &ResolvedJobInput,
+    environment: &mut Vec<(OsString, OsString)>,
+) -> Result<(), String> {
+    environment.push((
+        "ROZT_ADDITIONAL_INPUT_ROOTS".into(),
+        serde_json::to_string(&input.additional_input_roots)
+            .map_err(|error| format!("serialize collection inputs: {error}"))?
+            .into(),
+    ));
+    Ok(())
+}
+
+fn training_definition_environment(
+    store: &JobStore,
+    manifest: &JobManifest,
+    _input: &ResolvedJobInput,
+    environment: &mut Vec<(OsString, OsString)>,
+) -> Result<(), String> {
+    let Some(source_id) = manifest.retry_of.as_deref() else {
+        return Ok(());
+    };
+    Uuid::parse_str(source_id)
+        .map_err(|_| "training retry source is not a valid job ID".to_owned())?;
+    let source_directory = store.root.join(source_id);
+    let source_manifest: JobManifest = read_json(&source_directory.join("manifest.json"))?;
+    if source_manifest.definition_id != manifest.definition_id
+        || source_manifest.payload != manifest.payload
+    {
+        return Err("training retry source contract differs from this job".into());
+    }
+    let source_training = source_directory.join("training");
+    if source_training.join("checkpoint.json").is_file() {
+        environment.push((
+            "ROZT_TRAINING_RESUME_FROM".into(),
+            source_training.as_os_str().to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn contracts_registered<D: TypedJobDefinition>(
+    descriptor: JobDefinitionDescriptor,
 ) -> Result<(JobInputContract, JobOutputContract, JobBatchMode), String> {
-    let descriptor = definition_descriptor(id)?;
-    let reduce = matches!(
-        descriptor.kind,
-        BuiltinJobDefinition::RegisterMerge | BuiltinJobDefinition::BuildCollection
-    );
-    let cardinality = if reduce {
-        DatasetCardinality::Reduce {
-            inputs: CountRange {
-                minimum: if descriptor.kind == BuiltinJobDefinition::RegisterMerge {
-                    2
-                } else {
-                    1
+    debug_assert_eq!(descriptor.kind, D::KIND);
+    let cardinality = DatasetCardinality::MapEach {
+        selection: CountRange {
+            minimum: 1,
+            maximum: None,
+        },
+    };
+    let input = dataset_input_contract(cardinality, false, false);
+    contract_result(
+        descriptor,
+        input,
+        OutputTopology::DerivedOverlayPerInput {
+            suggested_suffix: "-analysis".into(),
+        },
+        PublicationMode::InPlace,
+        JobBatchMode::MapEach,
+    )
+}
+
+fn dataset_input_contract(
+    cardinality: DatasetCardinality,
+    writable: bool,
+    ordered: bool,
+) -> JobInputContract {
+    JobInputContract::Datasets {
+        cardinality,
+        requirements: DatasetRequirements {
+            allowed_kinds: [DatasetKind::Image, DatasetKind::ImageGroup]
+                .into_iter()
+                .collect(),
+            required_axes: Default::default(),
+            forbidden_axes: Default::default(),
+            channel_requirement: ChannelRequirement::Any,
+            required_features: Vec::new(),
+            writable_source: writable,
+        },
+        roles: if ordered {
+            DatasetRoleContract::Ordered {
+                first: RoleSpec {
+                    role: InputRole("fixed".into()),
+                    display_name: "Fixed image".into(),
                 },
-                maximum: None,
-            },
-        }
-    } else {
-        DatasetCardinality::MapEach {
-            selection: CountRange {
-                minimum: 1,
-                maximum: None,
-            },
-        }
-    };
-    let input = if descriptor.kind == BuiltinJobDefinition::ConvertOmeZarr {
-        JobInputContract::Uploads {
-            cardinality: CountRange {
-                minimum: 1,
-                maximum: None,
-            },
-            accepted_media_types: Vec::new(),
-            accepted_suffixes: vec![".tif".into(), ".tiff".into(), ".nd2".into(), ".ims".into()],
-        }
-    } else {
-        JobInputContract::Datasets {
-            cardinality: cardinality.clone(),
-            requirements: DatasetRequirements {
-                allowed_kinds: [DatasetKind::Image, DatasetKind::ImageGroup]
-                    .into_iter()
-                    .collect(),
-                required_axes: Default::default(),
-                forbidden_axes: Default::default(),
-                channel_requirement: ChannelRequirement::Any,
-                required_features: Vec::new(),
-                writable_source: descriptor.kind == BuiltinJobDefinition::BuildPyramid,
-            },
-            roles: if descriptor.kind == BuiltinJobDefinition::RegisterMerge {
-                DatasetRoleContract::Ordered {
-                    first: RoleSpec {
-                        role: InputRole("fixed".into()),
-                        display_name: "Fixed image".into(),
-                    },
-                    remaining: RoleSpec {
-                        role: InputRole("moving".into()),
-                        display_name: "Moving images".into(),
-                    },
-                }
-            } else {
-                DatasetRoleContract::Homogeneous {
-                    role: InputRole("source".into()),
-                }
-            },
-        }
-    };
-    let (topology, publication, mode) = match descriptor.kind {
-        BuiltinJobDefinition::RegisterMerge => (
-            OutputTopology::AggregateDataset,
-            PublicationMode::AtomicRename,
-            JobBatchMode::Reduce,
-        ),
-        BuiltinJobDefinition::BuildCollection => (
-            OutputTopology::Collection,
-            PublicationMode::AtomicRename,
-            JobBatchMode::Reduce,
-        ),
-        BuiltinJobDefinition::BuildPyramid => (
-            OutputTopology::MutateInput {
-                namespaces: descriptor
-                    .mutation
-                    .in_place_namespaces
-                    .iter()
-                    .map(|value| (*value).into())
-                    .collect(),
-            },
-            PublicationMode::InPlace,
-            JobBatchMode::MapEach,
-        ),
-        BuiltinJobDefinition::ConvertOmeZarr => (
-            OutputTopology::SeparateDatasetPerInput {
-                suggested_suffix: ".ome.zarr".into(),
-            },
-            PublicationMode::AtomicRename,
-            JobBatchMode::MapEach,
-        ),
-        BuiltinJobDefinition::BeadLayerDistance => (
-            OutputTopology::MutateInput {
-                namespaces: vec![
-                    "labels/bjorn-*".into(),
-                    "tables/bjorn-*".into(),
-                    "bjorn-report".into(),
-                ],
-            },
-            PublicationMode::InPlace,
-            JobBatchMode::MapEach,
-        ),
-        _ => (
-            OutputTopology::DerivedOverlayPerInput {
-                suggested_suffix: "-analysis".into(),
-            },
-            PublicationMode::InPlace,
-            JobBatchMode::MapEach,
-        ),
-    };
+                remaining: RoleSpec {
+                    role: InputRole("moving".into()),
+                    display_name: "Moving images".into(),
+                },
+            }
+        } else {
+            DatasetRoleContract::Homogeneous {
+                role: InputRole("source".into()),
+            }
+        },
+    }
+}
+
+fn contract_result(
+    descriptor: JobDefinitionDescriptor,
+    input: JobInputContract,
+    topology: OutputTopology,
+    publication: PublicationMode,
+    mode: JobBatchMode,
+) -> Result<(JobInputContract, JobOutputContract, JobBatchMode), String> {
     Ok((
         input,
         JobOutputContract {
@@ -372,6 +624,930 @@ pub fn definition_contracts(
         },
         mode,
     ))
+}
+
+fn registration_contracts(
+    d: JobDefinitionDescriptor,
+) -> Result<(JobInputContract, JobOutputContract, JobBatchMode), String> {
+    contract_result(
+        d,
+        dataset_input_contract(
+            DatasetCardinality::Reduce {
+                inputs: CountRange {
+                    minimum: 2,
+                    maximum: None,
+                },
+            },
+            false,
+            true,
+        ),
+        OutputTopology::AggregateDataset,
+        PublicationMode::AtomicRename,
+        JobBatchMode::Reduce,
+    )
+}
+fn collection_contracts(
+    d: JobDefinitionDescriptor,
+) -> Result<(JobInputContract, JobOutputContract, JobBatchMode), String> {
+    contract_result(
+        d,
+        dataset_input_contract(
+            DatasetCardinality::Reduce {
+                inputs: CountRange {
+                    minimum: 1,
+                    maximum: None,
+                },
+            },
+            false,
+            false,
+        ),
+        OutputTopology::Collection,
+        PublicationMode::AtomicRename,
+        JobBatchMode::Reduce,
+    )
+}
+fn pyramid_contracts(
+    d: JobDefinitionDescriptor,
+) -> Result<(JobInputContract, JobOutputContract, JobBatchMode), String> {
+    contract_result(
+        d,
+        dataset_input_contract(
+            DatasetCardinality::MapEach {
+                selection: CountRange {
+                    minimum: 1,
+                    maximum: None,
+                },
+            },
+            true,
+            false,
+        ),
+        OutputTopology::MutateInput {
+            namespaces: d
+                .mutation
+                .in_place_namespaces
+                .iter()
+                .map(|v| (*v).into())
+                .collect(),
+        },
+        PublicationMode::InPlace,
+        JobBatchMode::MapEach,
+    )
+}
+fn conversion_contracts(
+    d: JobDefinitionDescriptor,
+) -> Result<(JobInputContract, JobOutputContract, JobBatchMode), String> {
+    contract_result(
+        d,
+        JobInputContract::Uploads {
+            cardinality: CountRange {
+                minimum: 1,
+                maximum: None,
+            },
+            accepted_media_types: Vec::new(),
+            accepted_suffixes: vec![".tif".into(), ".tiff".into(), ".nd2".into(), ".ims".into()],
+        },
+        OutputTopology::SeparateDatasetPerInput {
+            suggested_suffix: ".ome.zarr".into(),
+        },
+        PublicationMode::AtomicRename,
+        JobBatchMode::MapEach,
+    )
+}
+fn bead_contracts(
+    d: JobDefinitionDescriptor,
+) -> Result<(JobInputContract, JobOutputContract, JobBatchMode), String> {
+    contract_result(
+        d,
+        dataset_input_contract(
+            DatasetCardinality::MapEach {
+                selection: CountRange {
+                    minimum: 1,
+                    maximum: None,
+                },
+            },
+            false,
+            false,
+        ),
+        OutputTopology::MutateInput {
+            namespaces: vec![
+                "labels/bjorn-*".into(),
+                "tables/bjorn-*".into(),
+                "bjorn-report".into(),
+            ],
+        },
+        PublicationMode::InPlace,
+        JobBatchMode::MapEach,
+    )
+}
+
+fn artifacts_registered<D: TypedJobDefinition>(
+    manifest: &JobManifest,
+) -> Result<OwnedArtifactInventory, String> {
+    common_owned_artifacts(manifest)
+}
+
+fn push_owned(
+    manifest: &JobManifest,
+    extra: Vec<OwnedArtifact>,
+) -> Result<OwnedArtifactInventory, String> {
+    let mut inventory = common_owned_artifacts(manifest)?;
+    if !matches!(manifest.output, JobOutputTarget::SeparateDataset { .. }) {
+        inventory.artifacts.extend(extra);
+    }
+    Ok(inventory)
+}
+fn bead_artifacts(m: &JobManifest) -> Result<OwnedArtifactInventory, String> {
+    push_owned(
+        m,
+        vec![OwnedArtifact::JobDirectory {
+            relative_path: "artifacts".into(),
+        }],
+    )
+}
+fn sam_artifacts(m: &JobManifest) -> Result<OwnedArtifactInventory, String> {
+    let p: SamWholeImageJobPayload = serde_json::from_value(m.payload.clone())
+        .map_err(|e| format!("stored SAM payload is invalid for ownership: {e}"))?;
+    push_owned(
+        m,
+        vec![
+            OwnedArtifact::SamLabelAttempt {
+                result_name: p.result_name.trim().into(),
+            },
+            OwnedArtifact::SamObjectTableAttempt {
+                result_name: p.result_name.trim().into(),
+            },
+        ],
+    )
+}
+fn training_artifacts(m: &JobManifest) -> Result<OwnedArtifactInventory, String> {
+    let p: TrainSamDecoderJobPayload = serde_json::from_value(m.payload.clone())
+        .map_err(|e| format!("stored training payload is invalid for ownership: {e}"))?;
+    push_owned(
+        m,
+        vec![
+            OwnedArtifact::ModelTrainingAttempt {
+                model_id: p.output_model_id,
+            },
+            OwnedArtifact::JobDirectory {
+                relative_path: "training".into(),
+            },
+        ],
+    )
+}
+fn pyramid_artifacts(m: &JobManifest) -> Result<OwnedArtifactInventory, String> {
+    push_owned(m, vec![OwnedArtifact::PyramidLevelsAttempt])
+}
+fn movie_artifacts(m: &JobManifest) -> Result<OwnedArtifactInventory, String> {
+    push_owned(
+        m,
+        vec![OwnedArtifact::JobDirectory {
+            relative_path: "artifacts".into(),
+        }],
+    )
+}
+fn measure_artifacts(m: &JobManifest) -> Result<OwnedArtifactInventory, String> {
+    let p: MeasureLabelsJobPayload = serde_json::from_value(m.payload.clone())
+        .map_err(|e| format!("stored measurement payload is invalid: {e}"))?;
+    push_owned(
+        m,
+        vec![OwnedArtifact::ObjectTableAttempt {
+            result_name: p.result_name.trim().into(),
+        }],
+    )
+}
+fn cellpose_artifacts(m: &JobManifest) -> Result<OwnedArtifactInventory, String> {
+    let p: CellposeJobPayload = serde_json::from_value(m.payload.clone())
+        .map_err(|e| format!("stored Cellpose payload is invalid for ownership: {e}"))?;
+    push_owned(
+        m,
+        vec![OwnedArtifact::ModelSegmentationAttempt {
+            result_name: p.result_name.trim().into(),
+        }],
+    )
+}
+fn stardist_artifacts(m: &JobManifest) -> Result<OwnedArtifactInventory, String> {
+    let p: StardistJobPayload = serde_json::from_value(m.payload.clone())
+        .map_err(|e| format!("stored StarDist payload is invalid for ownership: {e}"))?;
+    push_owned(
+        m,
+        vec![OwnedArtifact::ModelSegmentationAttempt {
+            result_name: p.result_name.trim().into(),
+        }],
+    )
+}
+
+fn no_model_artifacts(
+    _store: &JobStore,
+    _payload: &Value,
+) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String> {
+    Ok((None, None))
+}
+
+fn sam_model_artifacts(
+    store: &JobStore,
+    _payload: &Value,
+) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String> {
+    store
+        .sam_checkpoint
+        .as_deref()
+        .map(|path| model_artifact(path).map(|artifact| (Some(artifact), None)))
+        .unwrap_or(Ok((None, None)))
+}
+
+fn training_model_artifacts(
+    store: &JobStore,
+    payload: &Value,
+) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String> {
+    let family = payload
+        .get("baseModelFamily")
+        .and_then(Value::as_str)
+        .ok_or("training payload has no trusted base model family")?;
+    let path = match family {
+        "sam1-vit" => store.sam1_checkpoint.as_deref(),
+        "sam2.1-hiera" => store.sam_checkpoint.as_deref(),
+        "sam2.1-hiera-small" => store.sam2_small_checkpoint.as_deref(),
+        "sam2.1-hiera-base-plus" => store.sam2_base_plus_checkpoint.as_deref(),
+        "sam2.1-hiera-large" => store.sam2_large_checkpoint.as_deref(),
+        _ => None,
+    }
+    .ok_or_else(|| format!("no checkpoint configured for model family {family}"))?;
+    Ok((Some(model_artifact(path)?), None))
+}
+
+fn configured_model_artifacts(
+    config: Option<&ModelJobConfig>,
+) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String> {
+    let Some(config) = config else {
+        return Ok((None, None));
+    };
+    Ok((
+        Some(model_artifact(&config.model)?),
+        config.weights.as_deref().map(model_artifact).transpose()?,
+    ))
+}
+
+fn cellpose_model_artifacts(
+    store: &JobStore,
+    _payload: &Value,
+) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String> {
+    configured_model_artifacts(store.cellpose.as_deref())
+}
+
+fn stardist_model_artifacts(
+    store: &JobStore,
+    _payload: &Value,
+) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String> {
+    configured_model_artifacts(store.stardist.as_deref())
+}
+
+type ValidationCallback = fn(Value) -> Result<Value, String>;
+type LaunchValidationCallback = fn(&str, Value) -> Result<Value, String>;
+type ContractCallback = fn(
+    JobDefinitionDescriptor,
+) -> Result<(JobInputContract, JobOutputContract, JobBatchMode), String>;
+type ArtifactCallback = fn(&JobManifest) -> Result<OwnedArtifactInventory, String>;
+type ResultDecoderCallback = fn(Value) -> Result<JobResultDocument, String>;
+type EnvironmentCallback = fn(
+    &JobStore,
+    &JobManifest,
+    &ResolvedJobInput,
+    &mut Vec<(OsString, OsString)>,
+) -> Result<(), String>;
+type ResolvePayloadCallback = fn(Value, &[DatasetCompatibility]) -> Result<Value, String>;
+type ModelArtifactCallback =
+    fn(&JobStore, &Value) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String>;
+type PayloadBindingsCallback = fn(&Value) -> Result<PayloadBindingHints, String>;
+
+/// Server behavior owned by one typed protocol definition. Adding a built-in job requires one
+/// implementation of this trait; registry construction never selects behavior by job kind.
+pub(crate) trait ServerJobDefinition: TypedJobDefinition + Sized {
+    const DESCRIPTOR: JobDefinitionDescriptor;
+    /// Execute the already type-checked durable payload in the external worker. The erased
+    /// catalogue callback is always generated from this method and `Self::Payload`, so a
+    /// definition cannot be paired with another definition's decoder or implementation.
+    fn execute_external(
+        context: &crate::job_runner::RunnerContext<'_>,
+        payload: Self::Payload,
+    ) -> Result<(), String>;
+    const VALIDATE: ValidationCallback;
+    const VALIDATE_LAUNCH: LaunchValidationCallback = default_launch_validation;
+    const CONTRACTS: ContractCallback = contracts_registered::<Self>;
+    const ARTIFACTS: ArtifactCallback = artifacts_registered::<Self>;
+    const DECODE_RESULT: ResultDecoderCallback;
+    const ENVIRONMENT: EnvironmentCallback = no_definition_environment;
+    const EXECUTE_EMBEDDED: Option<EmbeddedExecution> = None;
+    const CATALOG_ADVERTISED: bool = true;
+    const RESOLVE_PAYLOAD: ResolvePayloadCallback = identity_resolve_payload;
+    const SUBMISSION_POLICY: SubmissionPolicy = SubmissionPolicy::Standard;
+    const MODEL_ARTIFACTS: ModelArtifactCallback = no_model_artifacts;
+    const PAYLOAD_BINDINGS: PayloadBindingsCallback = no_payload_bindings;
+}
+
+macro_rules! descriptor {
+    ($kind:ident, $version:expr, $name:expr, $description:expr, $pause:expr,
+     $execution:ident, $availability:ident, $resources:ident, $implementation:ident,
+     $namespaces:expr, $pins:expr, $publishes:expr, $separate:expr, $suffix:expr,
+     $staging:ident, $preview:ident, $retry:expr, $owns_artifacts:expr) => {
+        JobDefinitionDescriptor {
+            kind: BuiltinJobDefinition::$kind,
+            version: $version,
+            name: $name,
+            description: $description,
+            supports_pause: $pause,
+            execution: JobExecutionClass::$execution,
+            availability: JobAvailability::$availability,
+            resources: JobResourcePolicy::$resources,
+            implementation: JobImplementationPolicy::$implementation,
+            mutation: MutationContract::new($namespaces, PublicationMode::AtomicRename),
+            retry_policy: JobRetryPolicy::TerminalFailure,
+            pins_catalog_input: $pins,
+            publishes_viewer_output: $publishes,
+            allows_separate_output: $separate,
+            separate_output_suffix: $suffix,
+            separate_output_staging: SeparateOutputStaging::$staging,
+            preview: JobPreviewPolicy::$preview,
+            retry_definition: $retry,
+            owns_artifacts_directory: $owns_artifacts,
+        }
+    };
+}
+
+impl ServerJobDefinition for InspectDatasetJob {
+    fn execute_external(
+        context: &crate::job_runner::RunnerContext<'_>,
+        payload: Self::Payload,
+    ) -> Result<(), String> {
+        crate::job_runner::execute_inspect(context, payload)
+    }
+    const DESCRIPTOR: JobDefinitionDescriptor = descriptor!(
+        InspectDataset,
+        1,
+        "Inspect dataset",
+        "Read the selected dataset tree and report its stored files and bytes.",
+        false,
+        Embedded,
+        Always,
+        EmbeddedShort,
+        None,
+        &[],
+        true,
+        true,
+        false,
+        ".zarr",
+        CloneInput,
+        None,
+        None,
+        false
+    );
+    const VALIDATE: ValidationCallback = validate_inspect;
+    const DECODE_RESULT: ResultDecoderCallback = decode_inspect;
+    const EXECUTE_EMBEDDED: Option<EmbeddedExecution> = Some(execute_inspection);
+    const CATALOG_ADVERTISED: bool = false;
+}
+impl ServerJobDefinition for InspectDatasetProcessJob {
+    fn execute_external(
+        context: &crate::job_runner::RunnerContext<'_>,
+        payload: Self::Payload,
+    ) -> Result<(), String> {
+        crate::job_runner::execute_inspect(context, payload)
+    }
+    const DESCRIPTOR: JobDefinitionDescriptor = descriptor!(
+        InspectDatasetProcess,
+        1,
+        "Inspect dataset (isolated process)",
+        "Run the same typed inspection through the durable process or scheduler backend.",
+        true,
+        Batch,
+        Always,
+        Default,
+        None,
+        &[],
+        true,
+        true,
+        false,
+        ".zarr",
+        CloneInput,
+        None,
+        None,
+        false
+    );
+    const VALIDATE: ValidationCallback = validate_inspect_process;
+    const DECODE_RESULT: ResultDecoderCallback = decode_inspect;
+    const CATALOG_ADVERTISED: bool = false;
+}
+impl ServerJobDefinition for ConvertOmeZarrJob {
+    fn execute_external(
+        _: &crate::job_runner::RunnerContext<'_>,
+        _: Self::Payload,
+    ) -> Result<(), String> {
+        Err("dataset.convert-ome-zarr is embedded-only".into())
+    }
+    const DESCRIPTOR: JobDefinitionDescriptor = descriptor!(
+        ConvertOmeZarr,
+        1,
+        "Convert uploaded image to OME-Zarr",
+        "Convert a completed raw-image upload into a pyramidal OME-Zarr dataset.",
+        false,
+        Embedded,
+        Always,
+        EmbeddedShort,
+        None,
+        &[],
+        false,
+        true,
+        true,
+        ".zarr",
+        Empty,
+        None,
+        None,
+        false
+    );
+    const VALIDATE: ValidationCallback = validate_conversion;
+    const CONTRACTS: ContractCallback = conversion_contracts;
+    const DECODE_RESULT: ResultDecoderCallback = decode_convert;
+    const EXECUTE_EMBEDDED: Option<EmbeddedExecution> = Some(execute_conversion);
+    const CATALOG_ADVERTISED: bool = false;
+    const SUBMISSION_POLICY: SubmissionPolicy = SubmissionPolicy::Conversion;
+}
+impl ServerJobDefinition for MeasureLabelsJob {
+    fn execute_external(
+        context: &crate::job_runner::RunnerContext<'_>,
+        payload: Self::Payload,
+    ) -> Result<(), String> {
+        crate::job_runner::execute_measure_labels(context, payload)
+    }
+    const DESCRIPTOR: JobDefinitionDescriptor = descriptor!(
+        MeasureLabels,
+        1,
+        "Measure label objects",
+        "Build a native spatial object table from an existing label result.",
+        true,
+        Batch,
+        Always,
+        Default,
+        None,
+        &["tables"],
+        true,
+        true,
+        true,
+        ".zarr",
+        CloneInput,
+        None,
+        None,
+        false
+    );
+    const VALIDATE: ValidationCallback = validate_measure;
+    const ARTIFACTS: ArtifactCallback = measure_artifacts;
+    const DECODE_RESULT: ResultDecoderCallback = decode_labels;
+    const PAYLOAD_BINDINGS: PayloadBindingsCallback = measure_payload_bindings;
+}
+impl ServerJobDefinition for BuildCollectionJob {
+    fn execute_external(
+        context: &crate::job_runner::RunnerContext<'_>,
+        payload: Self::Payload,
+    ) -> Result<(), String> {
+        crate::job_runner::execute_build_collection(context, payload)
+    }
+    const DESCRIPTOR: JobDefinitionDescriptor = descriptor!(BuildCollection, 2, "Build cross-dataset analysis", "Materialize selected object tables and compute or import a PCA/UMAP embedding into a portable cross-dataset analysis collection.", true, Batch, Always, Default, None, &[], true, true, true, ".rozt-analysis", Empty, None, None, false);
+    const VALIDATE: ValidationCallback = validate_collection;
+    const CONTRACTS: ContractCallback = collection_contracts;
+    const DECODE_RESULT: ResultDecoderCallback = decode_collection;
+    const ENVIRONMENT: EnvironmentCallback = collection_definition_environment;
+    const CATALOG_ADVERTISED: bool = false;
+    const SUBMISSION_POLICY: SubmissionPolicy = SubmissionPolicy::Collection;
+}
+impl ServerJobDefinition for RenderMovieJob {
+    fn execute_external(
+        _: &crate::job_runner::RunnerContext<'_>,
+        _: Self::Payload,
+    ) -> Result<(), String> {
+        Err("movie.render is embedded-only".into())
+    }
+    const DESCRIPTOR: JobDefinitionDescriptor = descriptor!(
+        RenderMovie,
+        1,
+        "Render movie",
+        "Render a frozen movie project and atomically publish its video or frame sequence.",
+        false,
+        Embedded,
+        Always,
+        EmbeddedShort,
+        None,
+        &[],
+        true,
+        false,
+        false,
+        ".zarr",
+        CloneInput,
+        None,
+        None,
+        false
+    );
+    const VALIDATE: ValidationCallback = validate_movie;
+    const ARTIFACTS: ArtifactCallback = movie_artifacts;
+    const DECODE_RESULT: ResultDecoderCallback = decode_movie;
+    const EXECUTE_EMBEDDED: Option<EmbeddedExecution> = Some(execute_movie);
+    const CATALOG_ADVERTISED: bool = false;
+    const SUBMISSION_POLICY: SubmissionPolicy = SubmissionPolicy::Movie;
+}
+impl ServerJobDefinition for BeadLayerDistanceJob {
+    fn execute_external(
+        context: &crate::job_runner::RunnerContext<'_>,
+        payload: Self::Payload,
+    ) -> Result<(), String> {
+        crate::job_runner::execute_bead_layer_distance(context, payload)
+    }
+    const DESCRIPTOR: JobDefinitionDescriptor = descriptor!(BeadLayerDistance, rozt_bead_job::DEFINITION_VERSION, "Bead to epithelium distance", "Fit mucus and epithelium surfaces, detect beads and publish labels, tables and reports into each input image.", true, Batch, BeadExecutable, BeadCpu, Bead, &["labels", "tables", "reports"], true, true, true, ".zarr", BeadOverlay, None, None, true);
+    const VALIDATE: ValidationCallback = validate_bead;
+    const CONTRACTS: ContractCallback = bead_contracts;
+    const ARTIFACTS: ArtifactCallback = bead_artifacts;
+    const DECODE_RESULT: ResultDecoderCallback = decode_bead;
+    const ENVIRONMENT: EnvironmentCallback = bead_definition_environment;
+}
+impl ServerJobDefinition for RegisterMergeJob {
+    fn execute_external(
+        context: &crate::job_runner::RunnerContext<'_>,
+        payload: Self::Payload,
+    ) -> Result<(), String> {
+        crate::job_runner::execute_register_merge(context, payload)
+    }
+    const DESCRIPTOR: JobDefinitionDescriptor = descriptor!(RegisterMerge, 1, "Register and merge rounds", "Align consecutive datasets on a shared channel, then write their channels into one merged OME-Zarr.", true, Batch, RegistrationExecutable, Default, Registration, &[], true, true, true, ".zarr", Empty, None, None, false);
+    const VALIDATE: ValidationCallback = validate_registration;
+    const VALIDATE_LAUNCH: LaunchValidationCallback = registration_launch_validation;
+    const CONTRACTS: ContractCallback = registration_contracts;
+    const DECODE_RESULT: ResultDecoderCallback = decode_registration;
+    const ENVIRONMENT: EnvironmentCallback = registration_definition_environment;
+    const RESOLVE_PAYLOAD: ResolvePayloadCallback = registration_resolve_payload;
+    const SUBMISSION_POLICY: SubmissionPolicy = SubmissionPolicy::Registration;
+    const PAYLOAD_BINDINGS: PayloadBindingsCallback = registration_payload_bindings;
+}
+impl ServerJobDefinition for BuildPyramidJob {
+    fn execute_external(
+        context: &crate::job_runner::RunnerContext<'_>,
+        payload: Self::Payload,
+    ) -> Result<(), String> {
+        crate::job_runner::execute_build_pyramid(context, payload)
+    }
+    const DESCRIPTOR: JobDefinitionDescriptor = descriptor!(BuildPyramid, 1, "Build image pyramid", "Append coarser intensity levels with renderable (unsharded, page-sized) chunks to the dataset image; existing levels are not modified.", true, Batch, Always, Default, None, &["image"], true, true, true, ".zarr", CloneInput, None, None, false);
+    const VALIDATE: ValidationCallback = validate_pyramid;
+    const CONTRACTS: ContractCallback = pyramid_contracts;
+    const ARTIFACTS: ArtifactCallback = pyramid_artifacts;
+    const DECODE_RESULT: ResultDecoderCallback = decode_pyramid;
+}
+impl ServerJobDefinition for SamWholeImageJob {
+    fn execute_external(
+        context: &crate::job_runner::RunnerContext<'_>,
+        payload: Self::Payload,
+    ) -> Result<(), String> {
+        crate::job_runner::execute_sam_whole_image(context, payload)
+    }
+    const DESCRIPTOR: JobDefinitionDescriptor = descriptor!(
+        SamWholeImage,
+        1,
+        "SAM whole image",
+        "Run windowed automatic SAM and publish an OME-Zarr label pyramid.",
+        true,
+        Batch,
+        SamAutomatic,
+        Default,
+        None,
+        &["labels", "tables"],
+        true,
+        true,
+        true,
+        ".zarr",
+        CloneInput,
+        SamLabel,
+        None,
+        false
+    );
+    const VALIDATE: ValidationCallback = validate_sam;
+    const ARTIFACTS: ArtifactCallback = sam_artifacts;
+    const DECODE_RESULT: ResultDecoderCallback = decode_labels;
+    const MODEL_ARTIFACTS: ModelArtifactCallback = sam_model_artifacts;
+    const PAYLOAD_BINDINGS: PayloadBindingsCallback = sam_payload_bindings;
+}
+impl ServerJobDefinition for TrainSamDecoderJob {
+    fn execute_external(
+        context: &crate::job_runner::RunnerContext<'_>,
+        payload: Self::Payload,
+    ) -> Result<(), String> {
+        crate::job_runner::execute_train_sam_decoder(context, payload)
+    }
+    const DESCRIPTOR: JobDefinitionDescriptor = descriptor!(TrainSamDecoder, 1, "Train SAM mask decoder", "Fine-tune the selected native SAM mask decoder and publish an immutable child model revision.", true, Batch, SamTraining, Default, None, &[], true, true, true, ".zarr", CloneInput, None, None, false);
+    const VALIDATE: ValidationCallback = validate_training;
+    const VALIDATE_LAUNCH: LaunchValidationCallback = training_launch_validation;
+    const ARTIFACTS: ArtifactCallback = training_artifacts;
+    const DECODE_RESULT: ResultDecoderCallback = decode_training;
+    const ENVIRONMENT: EnvironmentCallback = training_definition_environment;
+    const CATALOG_ADVERTISED: bool = false;
+    const SUBMISSION_POLICY: SubmissionPolicy = SubmissionPolicy::Training;
+    const MODEL_ARTIFACTS: ModelArtifactCallback = training_model_artifacts;
+}
+impl ServerJobDefinition for LegacyTrainSam2DecoderJob {
+    fn execute_external(
+        context: &crate::job_runner::RunnerContext<'_>,
+        payload: Self::Payload,
+    ) -> Result<(), String> {
+        crate::job_runner::execute_train_sam_decoder(context, payload)
+    }
+    const DESCRIPTOR: JobDefinitionDescriptor = descriptor!(
+        LegacyTrainSam2Decoder,
+        1,
+        "Legacy SAM2 decoder training",
+        "Legacy persisted definition retained for recovery and retry migration.",
+        true,
+        Batch,
+        LegacyOnly,
+        Default,
+        None,
+        &[],
+        true,
+        true,
+        true,
+        ".zarr",
+        CloneInput,
+        None,
+        Some(TRAIN_SAM_DECODER_DEFINITION),
+        false
+    );
+    const VALIDATE: ValidationCallback = validate_legacy_training;
+    const VALIDATE_LAUNCH: LaunchValidationCallback = training_launch_validation;
+    const ARTIFACTS: ArtifactCallback = training_artifacts;
+    const DECODE_RESULT: ResultDecoderCallback = decode_training;
+    const ENVIRONMENT: EnvironmentCallback = training_definition_environment;
+    const CATALOG_ADVERTISED: bool = false;
+    const SUBMISSION_POLICY: SubmissionPolicy = SubmissionPolicy::Training;
+    const MODEL_ARTIFACTS: ModelArtifactCallback = training_model_artifacts;
+}
+impl ServerJobDefinition for CellposeJob {
+    fn execute_external(
+        context: &crate::job_runner::RunnerContext<'_>,
+        payload: Self::Payload,
+    ) -> Result<(), String> {
+        crate::job_runner::execute_cellpose(context, payload)
+    }
+    const DESCRIPTOR: JobDefinitionDescriptor = descriptor!(
+        Cellpose,
+        1,
+        "Cellpose segmentation",
+        "Run the configured Cellpose OME-Zarr executable as a durable batch job.",
+        true,
+        Batch,
+        Cellpose,
+        Default,
+        Cellpose,
+        &["labels", "tables"],
+        true,
+        true,
+        true,
+        ".zarr",
+        CloneInput,
+        None,
+        None,
+        false
+    );
+    const VALIDATE: ValidationCallback = validate_cellpose;
+    const ARTIFACTS: ArtifactCallback = cellpose_artifacts;
+    const DECODE_RESULT: ResultDecoderCallback = decode_labels;
+    const ENVIRONMENT: EnvironmentCallback = cellpose_definition_environment;
+    const MODEL_ARTIFACTS: ModelArtifactCallback = cellpose_model_artifacts;
+    const PAYLOAD_BINDINGS: PayloadBindingsCallback = cellpose_payload_bindings;
+}
+impl ServerJobDefinition for StardistJob {
+    fn execute_external(
+        context: &crate::job_runner::RunnerContext<'_>,
+        payload: Self::Payload,
+    ) -> Result<(), String> {
+        crate::job_runner::execute_stardist(context, payload)
+    }
+    const DESCRIPTOR: JobDefinitionDescriptor = descriptor!(
+        Stardist,
+        1,
+        "StarDist segmentation",
+        "Run the configured StarDist OME-Zarr executable as a durable batch job.",
+        true,
+        Batch,
+        Stardist,
+        Default,
+        Stardist,
+        &["labels", "tables"],
+        true,
+        true,
+        true,
+        ".zarr",
+        CloneInput,
+        None,
+        None,
+        false
+    );
+    const VALIDATE: ValidationCallback = validate_stardist;
+    const ARTIFACTS: ArtifactCallback = stardist_artifacts;
+    const DECODE_RESULT: ResultDecoderCallback = decode_labels;
+    const ENVIRONMENT: EnvironmentCallback = stardist_definition_environment;
+    const MODEL_ARTIFACTS: ModelArtifactCallback = stardist_model_artifacts;
+    const PAYLOAD_BINDINGS: PayloadBindingsCallback = stardist_payload_bindings;
+}
+
+pub(crate) const fn external_execution<D: ServerJobDefinition>() -> Option<ExternalExecution> {
+    match D::DESCRIPTOR.execution {
+        JobExecutionClass::Embedded => None,
+        JobExecutionClass::Batch => Some(crate::job_runner::execute_definition::<D>),
+    }
+}
+
+const fn registered<D: ServerJobDefinition>() -> RegisteredDefinition {
+    RegisteredDefinition {
+        descriptor: D::DESCRIPTOR,
+        summary: JobStore::typed_definition::<D>,
+        validate: D::VALIDATE,
+        validate_launch: D::VALIDATE_LAUNCH,
+        contracts: D::CONTRACTS,
+        artifacts: D::ARTIFACTS,
+        decode_result: D::DECODE_RESULT,
+        environment: D::ENVIRONMENT,
+        execute_embedded: D::EXECUTE_EMBEDDED,
+        external_execution: external_execution::<D>(),
+        catalog_advertised: D::CATALOG_ADVERTISED,
+        resolve_payload: D::RESOLVE_PAYLOAD,
+        submission_policy: D::SUBMISSION_POLICY,
+        model_artifacts: D::MODEL_ARTIFACTS,
+        payload_bindings: D::PAYLOAD_BINDINGS,
+    }
+}
+
+macro_rules! registered_definitions {
+    ($($definition:ty),* $(,)?) => {
+        [$(registered::<$definition>()),*]
+    };
+}
+
+const REGISTERED_DEFINITIONS: [RegisteredDefinition; 14] =
+    crate::job_definition_catalog::for_each_job_definition!(registered_definitions);
+
+#[derive(Clone, Copy, Debug)]
+pub struct DefinitionRegistry {
+    entries: &'static [RegisteredDefinition],
+}
+
+pub static DEFINITION_REGISTRY: DefinitionRegistry = DefinitionRegistry {
+    entries: &REGISTERED_DEFINITIONS,
+};
+
+impl DefinitionRegistry {
+    fn entry(self, id: &str) -> Result<&'static RegisteredDefinition, String> {
+        self.entries
+            .iter()
+            .find(|entry| entry.descriptor.kind.id() == id)
+            .ok_or_else(|| format!("unknown job definition {id}"))
+    }
+
+    fn entry_for_kind(
+        self,
+        kind: BuiltinJobDefinition,
+    ) -> Result<&'static RegisteredDefinition, String> {
+        self.entries
+            .iter()
+            .find(|entry| entry.descriptor.kind == kind)
+            .ok_or_else(|| format!("unregistered job definition {}", kind.id()))
+    }
+
+    pub fn descriptor(self, id: &str) -> Result<JobDefinitionDescriptor, String> {
+        Ok(self.entry(id)?.descriptor)
+    }
+
+    pub fn external_execution(self, id: &str) -> Result<Option<ExternalExecution>, String> {
+        Ok(self.entry(id)?.external_execution)
+    }
+
+    pub fn catalog_advertised(self, id: &str) -> Result<bool, String> {
+        Ok(self.entry(id)?.catalog_advertised)
+    }
+
+    pub fn submission_policy(self, id: &str) -> Result<SubmissionPolicy, String> {
+        Ok(self.entry(id)?.submission_policy)
+    }
+
+    fn model_artifacts(
+        self,
+        store: &JobStore,
+        id: &str,
+        payload: &Value,
+    ) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String> {
+        (self.entry(id)?.model_artifacts)(store, payload)
+    }
+
+    pub fn payload_bindings(
+        self,
+        id: &str,
+        payload: &Value,
+    ) -> Result<PayloadBindingHints, String> {
+        (self.entry(id)?.payload_bindings)(payload)
+    }
+
+    pub fn resolve_submission_payload(
+        self,
+        id: &str,
+        payload: Value,
+        datasets: &[DatasetCompatibility],
+    ) -> Result<Value, String> {
+        (self.entry(id)?.resolve_payload)(payload, datasets)
+    }
+
+    fn descriptors(self) -> impl Iterator<Item = JobDefinitionDescriptor> {
+        self.entries.iter().map(|entry| entry.descriptor)
+    }
+
+    fn summary(
+        self,
+        store: &JobStore,
+        descriptor: JobDefinitionDescriptor,
+    ) -> JobDefinitionSummary {
+        let entry = self
+            .entry_for_kind(descriptor.kind)
+            .expect("descriptor came from definition registry");
+        (entry.summary)(store, descriptor)
+    }
+
+    pub fn validate_payload(
+        self,
+        id: &str,
+        version: JobDefinitionVersion,
+        value: Value,
+    ) -> Result<Value, String> {
+        let entry = self.entry(id)?;
+        let descriptor = entry.descriptor;
+        if descriptor.version != version.0 {
+            return Err(format!(
+                "job definition version changed from {} to {}",
+                version.0, descriptor.version
+            ));
+        }
+        (entry.validate)(value)
+    }
+
+    /// Validate the client-owned launch payload. Fields derived from selected inputs (for
+    /// example registration channel indices) are resolved by compatibility/admission and are not
+    /// required to be forged by the browser.
+    pub fn validate_launch_payload(
+        self,
+        id: &str,
+        version: JobDefinitionVersion,
+        value: Value,
+    ) -> Result<Value, String> {
+        let descriptor = self.descriptor(id)?;
+        if descriptor.version != version.0 {
+            return Err(format!(
+                "job definition version changed from {} to {}",
+                version.0, descriptor.version
+            ));
+        }
+        (self.entry(id)?.validate_launch)(id, value)
+    }
+
+    pub fn contracts(
+        self,
+        id: &str,
+    ) -> Result<(JobInputContract, JobOutputContract, JobBatchMode), String> {
+        let entry = self.entry(id)?;
+        (entry.contracts)(entry.descriptor)
+    }
+
+    fn owned_artifacts(
+        self,
+        id: &str,
+        manifest: &JobManifest,
+    ) -> Result<OwnedArtifactInventory, String> {
+        (self.entry(id)?.artifacts)(manifest)
+    }
+
+    fn decode_result(self, id: &str, value: Value) -> Result<JobResultDocument, String> {
+        (self.entry(id)?.decode_result)(value)
+    }
+
+    fn append_environment(
+        self,
+        store: &JobStore,
+        manifest: &JobManifest,
+        input: &ResolvedJobInput,
+        environment: &mut Vec<(OsString, OsString)>,
+    ) -> Result<(), String> {
+        (self.entry(&manifest.definition_id)?.environment)(store, manifest, input, environment)
+    }
+
+    fn embedded_execution(self, id: &str) -> Result<Option<EmbeddedExecution>, String> {
+        Ok(self.entry(id)?.execute_embedded)
+    }
+}
+
+fn definition_descriptor(id: &str) -> Result<JobDefinitionDescriptor, String> {
+    DEFINITION_REGISTRY.descriptor(id)
+}
+
+pub fn definition_contracts(
+    id: &str,
+) -> Result<(JobInputContract, JobOutputContract, JobBatchMode), String> {
+    DEFINITION_REGISTRY.contracts(id)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -412,7 +1588,7 @@ fn viewer_links(summary: &JobSummary, result: Option<&JobResultDocument>) -> Vec
     }
     if summary.state != JobLifecycleState::Succeeded
         || definition_descriptor(&summary.definition_id)
-            .is_ok_and(|descriptor| descriptor.kind == BuiltinJobDefinition::RenderMovie)
+            .is_ok_and(|descriptor| !descriptor.publishes_viewer_output)
     {
         return Vec::new();
     }
@@ -444,8 +1620,8 @@ fn legacy_dataset(value: &Value, field: &str) -> Option<DatasetId> {
 /// Explicit V1 persistence adapter. Built-in result files may contain historical provenance and
 /// runtime diagnostics, but only their typed scientific result crosses the API boundary.
 fn decode_legacy_result(definition_id: &str, value: Value) -> Result<JobResultDocument, String> {
-    if let Ok(descriptor) = definition_descriptor(definition_id) {
-        return descriptor.decode_legacy_result(value);
+    if DEFINITION_REGISTRY.descriptor(definition_id).is_ok() {
+        return DEFINITION_REGISTRY.decode_result(definition_id, value);
     }
     Ok(JobResultDocument::ExternalPlugin {
         definition_id: definition_id.to_owned(),
@@ -457,111 +1633,117 @@ fn decode_legacy_result(definition_id: &str, value: Value) -> Result<JobResultDo
     })
 }
 
-fn decode_legacy_builtin_result(
-    kind: BuiltinJobDefinition,
-    value: Value,
-) -> Result<JobResultDocument, String> {
-    let viewer_links = value
+fn legacy_viewer_links(value: &Value) -> Result<Vec<JobViewerLink>, String> {
+    value
         .get("viewerLinks")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .map(|item| serde_json::from_value(item.clone()).map_err(|error| error.to_string()))
-        .collect::<Result<Vec<JobViewerLink>, _>>()?;
-    let document = match kind {
-        BuiltinJobDefinition::InspectDataset | BuiltinJobDefinition::InspectDatasetProcess => {
-            JobResultDocument::DatasetInspection {
-                files: legacy_u64(&value, "files").ok_or("inspection result has no files")?,
-                bytes: legacy_u64(&value, "bytes").ok_or("inspection result has no bytes")?,
-            }
-        }
-        BuiltinJobDefinition::ConvertOmeZarr => JobResultDocument::ImageConversion {
-            series_written: value
-                .get("seriesWritten")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_u64)
-                .map(|item| usize::try_from(item).unwrap_or(usize::MAX))
-                .collect(),
-            input_file: legacy_string(&value, "inputFile").unwrap_or_default(),
-        },
-        BuiltinJobDefinition::BuildCollection => JobResultDocument::AnalysisCollection {
-            collection_id: legacy_string(&value, "collectionId").unwrap_or_default(),
-            observations: legacy_u64(&value, "observations").unwrap_or(0),
-            viewer_links,
-        },
-        BuiltinJobDefinition::RegisterMerge => JobResultDocument::RegisteredMerge {
-            reference_dataset: legacy_dataset(&value, "referenceDataset").unwrap_or_default(),
-            moving_datasets: value
-                .get("movingDatasets")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(DatasetId::from)
-                .collect(),
-            registration_channel: legacy_string(&value, "registrationChannel").unwrap_or_default(),
-            output_dataset: legacy_dataset(&value, "outputDataset"),
-        },
-        BuiltinJobDefinition::BuildPyramid => JobResultDocument::Pyramid {
-            added_levels: value
-                .get("addedLevels")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_u64)
-                .map(|level| usize::try_from(level).unwrap_or(usize::MAX))
-                .collect(),
-            levels: legacy_u64(&value, "levels").unwrap_or(0),
-            image_group: legacy_string(&value, "imageGroup").unwrap_or_default(),
-            layout: legacy_string(&value, "layout").unwrap_or_else(|| {
-                value
-                    .get("layout")
-                    .map(Value::to_string)
-                    .unwrap_or_default()
-            }),
-            uncompressed_bytes: legacy_u64(&value, "uncompressedBytes").unwrap_or(0),
-        },
-        BuiltinJobDefinition::RenderMovie => JobResultDocument::Movie {
-            movie_project_id: legacy_string(&value, "movieProjectId").unwrap_or_default(),
-            movie_project_revision: legacy_u64(&value, "movieProjectRevision").unwrap_or(0),
-            frames: legacy_u64(&value, "frames").unwrap_or(0),
-            artifact: legacy_string(&value, "artifact").unwrap_or_default(),
-            manifest: legacy_string(&value, "manifest").unwrap_or_default(),
-            poster: legacy_string(&value, "poster").unwrap_or_default(),
-        },
-        BuiltinJobDefinition::TrainSamDecoder | BuiltinJobDefinition::LegacyTrainSam2Decoder => {
-            JobResultDocument::ModelTraining {
-                model_id: legacy_string(&value, "modelId").unwrap_or_default(),
-                revision_id: legacy_string(&value, "revisionId").unwrap_or_default(),
-                snapshot_id: legacy_string(&value, "snapshotId").unwrap_or_default(),
-                completed: legacy_u64(&value, "completed").unwrap_or(0),
-                tasks: legacy_u64(&value, "tasks").unwrap_or(0),
-            }
-        }
-        BuiltinJobDefinition::MeasureLabels
-        | BuiltinJobDefinition::SamWholeImage
-        | BuiltinJobDefinition::Cellpose
-        | BuiltinJobDefinition::Stardist => JobResultDocument::LabelObjects {
-            label: legacy_string(&value, "label"),
-            table: legacy_string(&value, "table"),
-            objects: legacy_u64(&value, "objects"),
-            review_required: value
-                .get("reviewRequired")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            reviewed_at_ms: legacy_u64(&value, "reviewedAtMs"),
-            output_dataset: legacy_dataset(&value, "outputDataset"),
-            output_root_id: legacy_string(&value, "outputRootId"),
-        },
-        BuiltinJobDefinition::BeadLayerDistance => JobResultDocument::BuiltinCompletion {
-            definition_id: kind.id().to_owned(),
-            output_dataset: legacy_dataset(&value, "outputDataset"),
-            viewer_links,
-        },
-    };
-    Ok(document)
+        .collect()
+}
+
+fn decode_inspect(value: Value) -> Result<JobResultDocument, String> {
+    Ok(JobResultDocument::DatasetInspection {
+        files: legacy_u64(&value, "files").ok_or("inspection result has no files")?,
+        bytes: legacy_u64(&value, "bytes").ok_or("inspection result has no bytes")?,
+    })
+}
+fn decode_convert(value: Value) -> Result<JobResultDocument, String> {
+    Ok(JobResultDocument::ImageConversion {
+        series_written: value
+            .get("seriesWritten")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .map(|item| usize::try_from(item).unwrap_or(usize::MAX))
+            .collect(),
+        input_file: legacy_string(&value, "inputFile").unwrap_or_default(),
+    })
+}
+fn decode_collection(value: Value) -> Result<JobResultDocument, String> {
+    Ok(JobResultDocument::AnalysisCollection {
+        collection_id: legacy_string(&value, "collectionId").unwrap_or_default(),
+        observations: legacy_u64(&value, "observations").unwrap_or(0),
+        viewer_links: legacy_viewer_links(&value)?,
+    })
+}
+fn decode_registration(value: Value) -> Result<JobResultDocument, String> {
+    Ok(JobResultDocument::RegisteredMerge {
+        reference_dataset: legacy_dataset(&value, "referenceDataset").unwrap_or_default(),
+        moving_datasets: value
+            .get("movingDatasets")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(DatasetId::from)
+            .collect(),
+        registration_channel: legacy_string(&value, "registrationChannel").unwrap_or_default(),
+        output_dataset: legacy_dataset(&value, "outputDataset"),
+    })
+}
+fn decode_pyramid(value: Value) -> Result<JobResultDocument, String> {
+    Ok(JobResultDocument::Pyramid {
+        added_levels: value
+            .get("addedLevels")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .map(|level| usize::try_from(level).unwrap_or(usize::MAX))
+            .collect(),
+        levels: legacy_u64(&value, "levels").unwrap_or(0),
+        image_group: legacy_string(&value, "imageGroup").unwrap_or_default(),
+        layout: legacy_string(&value, "layout").unwrap_or_else(|| {
+            value
+                .get("layout")
+                .map(Value::to_string)
+                .unwrap_or_default()
+        }),
+        uncompressed_bytes: legacy_u64(&value, "uncompressedBytes").unwrap_or(0),
+    })
+}
+fn decode_movie(value: Value) -> Result<JobResultDocument, String> {
+    Ok(JobResultDocument::Movie {
+        movie_project_id: legacy_string(&value, "movieProjectId").unwrap_or_default(),
+        movie_project_revision: legacy_u64(&value, "movieProjectRevision").unwrap_or(0),
+        frames: legacy_u64(&value, "frames").unwrap_or(0),
+        artifact: legacy_string(&value, "artifact").unwrap_or_default(),
+        manifest: legacy_string(&value, "manifest").unwrap_or_default(),
+        poster: legacy_string(&value, "poster").unwrap_or_default(),
+    })
+}
+fn decode_training(value: Value) -> Result<JobResultDocument, String> {
+    Ok(JobResultDocument::ModelTraining {
+        model_id: legacy_string(&value, "modelId").unwrap_or_default(),
+        revision_id: legacy_string(&value, "revisionId").unwrap_or_default(),
+        snapshot_id: legacy_string(&value, "snapshotId").unwrap_or_default(),
+        completed: legacy_u64(&value, "completed").unwrap_or(0),
+        tasks: legacy_u64(&value, "tasks").unwrap_or(0),
+    })
+}
+fn decode_labels(value: Value) -> Result<JobResultDocument, String> {
+    Ok(JobResultDocument::LabelObjects {
+        label: legacy_string(&value, "label"),
+        table: legacy_string(&value, "table"),
+        objects: legacy_u64(&value, "objects"),
+        review_required: value
+            .get("reviewRequired")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        reviewed_at_ms: legacy_u64(&value, "reviewedAtMs"),
+        output_dataset: legacy_dataset(&value, "outputDataset"),
+        output_root_id: legacy_string(&value, "outputRootId"),
+    })
+}
+fn decode_bead(value: Value) -> Result<JobResultDocument, String> {
+    Ok(JobResultDocument::BuiltinCompletion {
+        definition_id: BuiltinJobDefinition::BeadLayerDistance.id().to_owned(),
+        output_dataset: legacy_dataset(&value, "outputDataset"),
+        viewer_links: legacy_viewer_links(&value)?,
+    })
 }
 
 #[derive(Clone)]
@@ -595,6 +1777,7 @@ struct DatasetLeaseManager {
 struct OutputReservationGuard {
     reservations: Arc<Mutex<HashMap<PathBuf, String>>>,
     path: Option<PathBuf>,
+    reservation_file: Option<PathBuf>,
     job_id: String,
     committed: bool,
 }
@@ -615,6 +1798,65 @@ impl Drop for OutputReservationGuard {
                 reservations.remove(path);
             }
         }
+        if let Some(file) = &self.reservation_file {
+            let _ = fs::remove_file(file);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DurableOutputReservation {
+    job_id: String,
+    destination: PathBuf,
+    #[serde(default)]
+    created_at_ms: u64,
+}
+
+fn durable_reservation_path(root: &Path, destination: &Path) -> PathBuf {
+    let mut digest = Sha256::new();
+    digest.update(destination.as_os_str().as_encoded_bytes());
+    root.join(format!("{:x}.json", digest.finalize()))
+}
+
+fn create_durable_reservation(
+    root: &Path,
+    destination: &Path,
+    job_id: &str,
+) -> Result<(PathBuf, bool), String> {
+    fs::create_dir_all(root)
+        .map_err(|error| format!("create output reservation directory: {error}"))?;
+    let path = durable_reservation_path(root, destination);
+    let document = DurableOutputReservation {
+        job_id: job_id.to_owned(),
+        destination: destination.to_owned(),
+        created_at_ms: now_ms(),
+    };
+    match OpenOptions::new().create_new(true).write(true).open(&path) {
+        Ok(mut file) => {
+            if let Err(error) = serde_json::to_writer(&mut file, &document)
+                .map_err(|error| error.to_string())
+                .and_then(|()| file.sync_all().map_err(|error| error.to_string()))
+            {
+                drop(file);
+                let _ = fs::remove_file(&path);
+                return Err(error);
+            }
+            Ok((path, false))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let current: DurableOutputReservation = read_json(&path)?;
+            if current.job_id == job_id && current.destination == destination {
+                Ok((path, true))
+            } else {
+                Err(format!(
+                    "output {} is already reserved by job {}",
+                    destination.display(),
+                    current.job_id
+                ))
+            }
+        }
+        Err(error) => Err(format!("reserve output {}: {error}", destination.display())),
     }
 }
 
@@ -948,10 +2190,7 @@ impl OwnedArtifact {
     }
 }
 
-fn owned_artifact_inventory_for_kind(
-    definition: BuiltinJobDefinition,
-    manifest: &JobManifest,
-) -> Result<OwnedArtifactInventory, String> {
+fn common_owned_artifacts(manifest: &JobManifest) -> Result<OwnedArtifactInventory, String> {
     let mut artifacts = vec![
         OwnedArtifact::JobFile {
             relative_path: "result.json".into(),
@@ -981,11 +2220,6 @@ fn owned_artifact_inventory_for_kind(
             relative_path: "review/artifacts.tmp".into(),
         },
     ];
-    if definition == BuiltinJobDefinition::BeadLayerDistance {
-        artifacts.push(OwnedArtifact::JobDirectory {
-            relative_path: "artifacts".into(),
-        });
-    }
     if let JobOutputTarget::SeparateDataset {
         configured_root_id, ..
     } = &manifest.output
@@ -993,72 +2227,6 @@ fn owned_artifact_inventory_for_kind(
         artifacts.push(OwnedArtifact::SeparateDatasetAttempt {
             configured_root_id: configured_root_id.clone(),
         });
-    } else {
-        match definition {
-            BuiltinJobDefinition::SamWholeImage => {
-                let payload: SamWholeImageJobPayload =
-                    serde_json::from_value(manifest.payload.clone()).map_err(|error| {
-                        format!("stored SAM payload is invalid for ownership: {error}")
-                    })?;
-                artifacts.push(OwnedArtifact::SamLabelAttempt {
-                    result_name: payload.result_name.trim().into(),
-                });
-                artifacts.push(OwnedArtifact::SamObjectTableAttempt {
-                    result_name: payload.result_name.trim().into(),
-                });
-            }
-            BuiltinJobDefinition::TrainSamDecoder
-            | BuiltinJobDefinition::LegacyTrainSam2Decoder => {
-                let payload: TrainSamDecoderJobPayload =
-                    serde_json::from_value(manifest.payload.clone()).map_err(|error| {
-                        format!("stored training payload is invalid for ownership: {error}")
-                    })?;
-                artifacts.push(OwnedArtifact::ModelTrainingAttempt {
-                    model_id: payload.output_model_id,
-                });
-                artifacts.push(OwnedArtifact::JobDirectory {
-                    relative_path: "training".into(),
-                });
-            }
-            BuiltinJobDefinition::BuildPyramid => {
-                artifacts.push(OwnedArtifact::PyramidLevelsAttempt)
-            }
-            BuiltinJobDefinition::RenderMovie => artifacts.push(OwnedArtifact::JobDirectory {
-                relative_path: "artifacts".into(),
-            }),
-            BuiltinJobDefinition::MeasureLabels => {
-                let payload: MeasureLabelsJobPayload =
-                    serde_json::from_value(manifest.payload.clone()).map_err(|error| {
-                        format!("stored measurement payload is invalid: {error}")
-                    })?;
-                artifacts.push(OwnedArtifact::ObjectTableAttempt {
-                    result_name: payload.result_name.trim().into(),
-                });
-            }
-            BuiltinJobDefinition::Cellpose | BuiltinJobDefinition::Stardist => {
-                let result_name = match definition {
-                    BuiltinJobDefinition::Cellpose => {
-                        serde_json::from_value::<CellposeJobPayload>(manifest.payload.clone())
-                            .map(|payload| payload.result_name)
-                            .map_err(|error| {
-                                format!("stored Cellpose payload is invalid for ownership: {error}")
-                            })?
-                    }
-                    BuiltinJobDefinition::Stardist => {
-                        serde_json::from_value::<StardistJobPayload>(manifest.payload.clone())
-                            .map(|payload| payload.result_name)
-                            .map_err(|error| {
-                                format!("stored StarDist payload is invalid for ownership: {error}")
-                            })?
-                    }
-                    _ => unreachable!(),
-                };
-                artifacts.push(OwnedArtifact::ModelSegmentationAttempt {
-                    result_name: result_name.trim().into(),
-                });
-            }
-            _ => {}
-        }
     }
     Ok(OwnedArtifactInventory {
         schema_version: 2,
@@ -1744,198 +2912,197 @@ fn memory_permits(bytes: u64) -> Result<u32, String> {
         .map_err(|_| "local memory admission exceeds the semaphore capacity".into())
 }
 
-fn validate_payload_for_kind(kind: BuiltinJobDefinition, value: Value) -> Result<Value, String> {
-    let definition = kind.id();
-    match kind {
-        BuiltinJobDefinition::BeadLayerDistance => {
-            let value = if value.is_null() { json!({}) } else { value };
-            let payload: rozt_bead_job::Payload = serde_json::from_value(value)
-                .map_err(|error| format!("invalid bead analysis payload: {error}"))?;
-            payload.validate()?;
-            serde_json::to_value(payload).map_err(|error| error.to_string())
-        }
-        BuiltinJobDefinition::InspectDataset => {
-            let value = if value.is_null() { json!({}) } else { value };
-            let payload = decode_job_payload::<InspectDatasetJob>(definition, value)?;
-            serde_json::to_value(payload).map_err(|error| error.to_string())
-        }
-        BuiltinJobDefinition::InspectDatasetProcess => {
-            let value = if value.is_null() { json!({}) } else { value };
-            let payload = decode_job_payload::<InspectDatasetProcessJob>(definition, value)?;
-            serde_json::to_value(payload).map_err(|error| error.to_string())
-        }
-        BuiltinJobDefinition::SamWholeImage => {
-            let payload = decode_job_payload::<SamWholeImageJob>(definition, value)?;
-            if payload.result_name.trim().is_empty()
-                || payload.window_size < 256
-                || payload.window_size > 2048
-                || payload.overlap.saturating_mul(2) >= payload.window_size
-                || payload.points_per_side == 0
-                || payload.points_per_batch == 0
-                || payload
-                    .z_start
-                    .zip(payload.z_end)
-                    .is_some_and(|(start, end)| start >= end)
-            {
-                return Err(format!(
-                    "invalid {definition} window, z range, or result name"
-                ));
-            }
-            serde_json::to_value(payload).map_err(|error| error.to_string())
-        }
-        BuiltinJobDefinition::TrainSamDecoder => {
-            validate_training_payload::<TrainSamDecoderJob>(definition, value)
-        }
-        BuiltinJobDefinition::LegacyTrainSam2Decoder => {
-            validate_training_payload::<LegacyTrainSam2DecoderJob>(definition, value)
-        }
-        BuiltinJobDefinition::MeasureLabels => {
-            let payload = decode_job_payload::<MeasureLabelsJob>(definition, value)?;
-            let safe_name = |name: &str| {
-                let name = name.trim();
-                !name.is_empty()
-                    && !name.starts_with('.')
-                    && !name.contains('/')
-                    && !name.contains('\\')
-            };
-            if !safe_name(&payload.label_name) || !safe_name(&payload.result_name) {
-                return Err("label and result names must each be one safe path component".into());
-            }
-            serde_json::to_value(payload).map_err(|error| error.to_string())
-        }
-        BuiltinJobDefinition::BuildPyramid => {
-            let value = if value.is_null() { json!({}) } else { value };
-            let payload = decode_job_payload::<BuildPyramidJob>(definition, value)?;
-            crate::pyramid_job::validate_payload(&payload)?;
-            serde_json::to_value(payload).map_err(|error| error.to_string())
-        }
-        BuiltinJobDefinition::ConvertOmeZarr => {
-            let payload = decode_job_payload::<ConvertOmeZarrJob>(definition, value)?;
-            let safe_relative = |name: &str| {
-                let path = Path::new(name);
-                !name.is_empty()
-                    && !path.is_absolute()
-                    && path
-                        .components()
-                        .all(|part| matches!(part, Component::Normal(_)))
-            };
-            if payload.upload_id.is_empty()
-                || !payload
-                    .upload_id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-                || !safe_relative(&payload.input_file)
-                || payload
-                    .chunk_zyx
-                    .iter()
-                    .any(|side| *side == 0 || *side > 4096)
-                || payload.target_min_size == 0
-                || !(-7..=22).contains(&payload.compression_level)
-            {
-                return Err(format!(
-                    "invalid {definition} upload, input file, or conversion settings"
-                ));
-            }
-            serde_json::to_value(payload).map_err(|error| error.to_string())
-        }
-        BuiltinJobDefinition::RenderMovie => {
-            let payload = decode_job_payload::<RenderMovieJob>(definition, value)?;
-            let project = payload
-                .project
-                .as_ref()
-                .ok_or("movie payload was not hydrated from the server project store")?;
-            project.validate().map_err(|error| error.to_string())?;
-            if project.id != payload.project_id
-                || project.revision != payload.project_revision
-                || payload.filename.trim().is_empty()
-                || payload.filename.starts_with('.')
-                || payload.filename.contains('/')
-                || payload.filename.contains('\\')
-                || payload.settings.width == 0
-                || payload.settings.height == 0
-                || payload.settings.width > 8192
-                || payload.settings.height > 8192
-                || payload.settings.frames_per_second == 0
-                || payload.settings.frames_per_second > 240
-                || project.default_render.frame_count(project.duration_seconds) > 1_000_000
-            {
-                return Err("invalid movie project, output name, dimensions, or frame rate".into());
-            }
-            serde_json::to_value(payload).map_err(|error| error.to_string())
-        }
-        BuiltinJobDefinition::Cellpose => {
-            let payload = decode_job_payload::<CellposeJob>(definition, value)?;
-            validate_model_payload(
-                definition,
-                &payload.result_name,
-                payload.halo,
-                &payload.blocks,
-            )?;
-            if payload.batch_size == 0
-                || payload.replace
-                || payload
-                    .diameter
-                    .is_some_and(|value| !value.is_finite() || value <= 0.0)
-                || !payload.cellprob_threshold.is_finite()
-                || !payload.flow_threshold.is_finite()
-                || !payload.empty_below.is_finite()
-            {
-                return Err(format!("invalid {definition} model parameters"));
-            }
-            serde_json::to_value(payload).map_err(|error| error.to_string())
-        }
-        BuiltinJobDefinition::Stardist => {
-            let payload = decode_job_payload::<StardistJob>(definition, value)?;
-            validate_model_payload(
-                definition,
-                &payload.result_name,
-                payload.halo,
-                &payload.blocks,
-            )?;
-            let probability = payload.probability_threshold;
-            let nms = payload.nms_threshold;
-            if !payload.low.is_finite()
-                || payload.replace
-                || !payload.high.is_finite()
-                || payload.low >= payload.high
-                || probability
-                    .is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
-                || nms.is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
-                || !payload.empty_below.is_finite()
-            {
-                return Err(format!("invalid {definition} model parameters"));
-            }
-            serde_json::to_value(payload).map_err(|error| error.to_string())
-        }
-        BuiltinJobDefinition::RegisterMerge => {
-            let payload = decode_job_payload::<RegisterMergeJob>(definition, value)?;
-            if payload.moving_datasets.is_empty()
-                || payload
-                    .moving_datasets
-                    .iter()
-                    .any(|name| name.trim().is_empty())
-                || payload.registration_channel.trim().is_empty()
-                || payload
-                    .resolved_channel_indices
-                    .as_ref()
-                    .is_none_or(|indices| indices.len() != payload.moving_datasets.len() + 1)
-                || payload.window == 0
-                || payload.step == 0
-                || payload.maximum_shift == 0
-                || payload.bspline_grid < 2
-                || !payload.bspline_lambda.is_finite()
-                || payload.bspline_lambda < 0.0
-                || payload.chunk_size == 0
-            {
-                return Err(format!("invalid {definition} registration parameters"));
-            }
-            serde_json::to_value(payload).map_err(|error| error.to_string())
-        }
-        BuiltinJobDefinition::BuildCollection => {
-            let payload = decode_job_payload::<BuildCollectionJob>(definition, value)?;
-            validate_collection_payload(definition, payload)
-        }
+fn canonical_payload<D: TypedJobDefinition>(value: Value) -> Result<Value, String> {
+    let payload = decode_job_payload::<D>(D::KIND.id(), value)?;
+    serde_json::to_value(payload).map_err(|error| error.to_string())
+}
+
+fn validate_bead(value: Value) -> Result<Value, String> {
+    let value = if value.is_null() { json!({}) } else { value };
+    let payload: rozt_bead_job::Payload = serde_json::from_value(value)
+        .map_err(|error| format!("invalid bead analysis payload: {error}"))?;
+    payload.validate()?;
+    serde_json::to_value(payload).map_err(|error| error.to_string())
+}
+fn validate_inspect(value: Value) -> Result<Value, String> {
+    canonical_payload::<InspectDatasetJob>(if value.is_null() { json!({}) } else { value })
+}
+fn validate_inspect_process(value: Value) -> Result<Value, String> {
+    canonical_payload::<InspectDatasetProcessJob>(if value.is_null() { json!({}) } else { value })
+}
+fn validate_sam(value: Value) -> Result<Value, String> {
+    let definition = SamWholeImageJob::KIND.id();
+    let payload = decode_job_payload::<SamWholeImageJob>(definition, value)?;
+    if payload.result_name.trim().is_empty()
+        || payload.window_size < 256
+        || payload.window_size > 2048
+        || payload.overlap.saturating_mul(2) >= payload.window_size
+        || payload.points_per_side == 0
+        || payload.points_per_batch == 0
+        || payload
+            .z_start
+            .zip(payload.z_end)
+            .is_some_and(|(start, end)| start >= end)
+    {
+        return Err(format!(
+            "invalid {definition} window, z range, or result name"
+        ));
     }
+    serde_json::to_value(payload).map_err(|error| error.to_string())
+}
+fn validate_training(value: Value) -> Result<Value, String> {
+    validate_training_payload::<TrainSamDecoderJob>(TrainSamDecoderJob::KIND.id(), value)
+}
+fn validate_legacy_training(value: Value) -> Result<Value, String> {
+    validate_training_payload::<LegacyTrainSam2DecoderJob>(
+        LegacyTrainSam2DecoderJob::KIND.id(),
+        value,
+    )
+}
+fn validate_measure(value: Value) -> Result<Value, String> {
+    let payload = decode_job_payload::<MeasureLabelsJob>(MeasureLabelsJob::KIND.id(), value)?;
+    let safe = |name: &str| {
+        let name = name.trim();
+        !name.is_empty() && !name.starts_with('.') && !name.contains('/') && !name.contains('\\')
+    };
+    if !safe(&payload.label_name) || !safe(&payload.result_name) {
+        return Err("label and result names must each be one safe path component".into());
+    }
+    serde_json::to_value(payload).map_err(|error| error.to_string())
+}
+fn validate_pyramid(value: Value) -> Result<Value, String> {
+    let value = if value.is_null() { json!({}) } else { value };
+    let payload = decode_job_payload::<BuildPyramidJob>(BuildPyramidJob::KIND.id(), value)?;
+    crate::pyramid_job::validate_payload(&payload)?;
+    serde_json::to_value(payload).map_err(|error| error.to_string())
+}
+fn validate_conversion(value: Value) -> Result<Value, String> {
+    let definition = ConvertOmeZarrJob::KIND.id();
+    let payload = decode_job_payload::<ConvertOmeZarrJob>(definition, value)?;
+    let safe_relative = |name: &str| {
+        let path = Path::new(name);
+        !name.is_empty()
+            && !path.is_absolute()
+            && path
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+    };
+    if payload.upload_id.is_empty()
+        || !payload
+            .upload_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        || !safe_relative(&payload.input_file)
+        || payload
+            .chunk_zyx
+            .iter()
+            .any(|side| *side == 0 || *side > 4096)
+        || payload.target_min_size == 0
+        || !(-7..=22).contains(&payload.compression_level)
+    {
+        return Err(format!(
+            "invalid {definition} upload, input file, or conversion settings"
+        ));
+    }
+    serde_json::to_value(payload).map_err(|error| error.to_string())
+}
+fn validate_movie(value: Value) -> Result<Value, String> {
+    let payload = decode_job_payload::<RenderMovieJob>(RenderMovieJob::KIND.id(), value)?;
+    let project = payload
+        .project
+        .as_ref()
+        .ok_or("movie payload was not hydrated from the server project store")?;
+    project.validate().map_err(|error| error.to_string())?;
+    if project.id != payload.project_id
+        || project.revision != payload.project_revision
+        || payload.filename.trim().is_empty()
+        || payload.filename.starts_with('.')
+        || payload.filename.contains('/')
+        || payload.filename.contains('\\')
+        || payload.settings.width == 0
+        || payload.settings.height == 0
+        || payload.settings.width > 8192
+        || payload.settings.height > 8192
+        || payload.settings.frames_per_second == 0
+        || payload.settings.frames_per_second > 240
+        || project.default_render.frame_count(project.duration_seconds) > 1_000_000
+    {
+        return Err("invalid movie project, output name, dimensions, or frame rate".into());
+    }
+    serde_json::to_value(payload).map_err(|error| error.to_string())
+}
+fn validate_cellpose(value: Value) -> Result<Value, String> {
+    let definition = CellposeJob::KIND.id();
+    let payload = decode_job_payload::<CellposeJob>(definition, value)?;
+    validate_model_payload(
+        definition,
+        &payload.result_name,
+        payload.halo,
+        &payload.blocks,
+    )?;
+    if payload.batch_size == 0
+        || payload.replace
+        || payload.diameter.is_some_and(|v| !v.is_finite() || v <= 0.0)
+        || !payload.cellprob_threshold.is_finite()
+        || !payload.flow_threshold.is_finite()
+        || !payload.empty_below.is_finite()
+    {
+        return Err(format!("invalid {definition} model parameters"));
+    }
+    serde_json::to_value(payload).map_err(|error| error.to_string())
+}
+fn validate_stardist(value: Value) -> Result<Value, String> {
+    let definition = StardistJob::KIND.id();
+    let payload = decode_job_payload::<StardistJob>(definition, value)?;
+    validate_model_payload(
+        definition,
+        &payload.result_name,
+        payload.halo,
+        &payload.blocks,
+    )?;
+    let probability = payload.probability_threshold;
+    let nms = payload.nms_threshold;
+    if !payload.low.is_finite()
+        || payload.replace
+        || !payload.high.is_finite()
+        || payload.low >= payload.high
+        || probability.is_some_and(|v| !v.is_finite() || !(0.0..=1.0).contains(&v))
+        || nms.is_some_and(|v| !v.is_finite() || !(0.0..=1.0).contains(&v))
+        || !payload.empty_below.is_finite()
+    {
+        return Err(format!("invalid {definition} model parameters"));
+    }
+    serde_json::to_value(payload).map_err(|error| error.to_string())
+}
+fn validate_registration(value: Value) -> Result<Value, String> {
+    let definition = RegisterMergeJob::KIND.id();
+    let payload = decode_job_payload::<RegisterMergeJob>(definition, value)?;
+    if payload.moving_datasets.is_empty()
+        || payload
+            .moving_datasets
+            .iter()
+            .any(|name| name.trim().is_empty())
+        || payload.registration_channel.trim().is_empty()
+        || payload
+            .resolved_channel_indices
+            .as_ref()
+            .is_none_or(|v| v.len() != payload.moving_datasets.len() + 1)
+        || payload.window == 0
+        || payload.step == 0
+        || payload.maximum_shift == 0
+        || payload.bspline_grid < 2
+        || !payload.bspline_lambda.is_finite()
+        || payload.bspline_lambda < 0.0
+        || payload.chunk_size == 0
+    {
+        return Err(format!("invalid {definition} registration parameters"));
+    }
+    serde_json::to_value(payload).map_err(|error| error.to_string())
+}
+fn validate_collection(value: Value) -> Result<Value, String> {
+    let definition = BuildCollectionJob::KIND.id();
+    let payload = decode_job_payload::<BuildCollectionJob>(definition, value)?;
+    validate_collection_payload(definition, payload)
 }
 
 fn decode_job_payload<D: TypedJobDefinition>(
@@ -2615,6 +3782,7 @@ mod tests {
             compatible: true,
             datasets: Vec::new(),
             group_issues: Vec::new(),
+            compatibility_token: "test-token".into(),
         };
         let created = store
             .create_launch_draft(
@@ -2674,7 +3842,13 @@ mod tests {
     #[test]
     fn bead_payload_validation_preserves_defaults_and_rejects_invalid_or_unknown_fields() {
         let bead = JobDefinitionDescriptor::for_kind(BuiltinJobDefinition::BeadLayerDistance);
-        let value = bead.validate_payload(json!({})).unwrap();
+        let value = DEFINITION_REGISTRY
+            .validate_payload(
+                bead.kind.id(),
+                JobDefinitionVersion(bead.version),
+                json!({}),
+            )
+            .unwrap();
         assert_eq!(value["distanceCapUm"], 600.0);
         assert_eq!(value["stainedEpithelium"], false);
         for value in [
@@ -2682,7 +3856,9 @@ mod tests {
             json!({"zarr":"/source"}),
             json!({"maxSamples":0}),
         ] {
-            assert!(bead.validate_payload(value).is_err());
+            assert!(DEFINITION_REGISTRY
+                .validate_payload(bead.kind.id(), JobDefinitionVersion(bead.version), value,)
+                .is_err());
         }
     }
 

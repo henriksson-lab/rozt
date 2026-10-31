@@ -381,7 +381,9 @@ async fn atomic_comparison_restore_preserves_pose_when_a_source_revision_is_reje
     let mut snapshot:newvolim_protocol::ViewerSnapshot=serde_json::from_value(serde_json::json!({"schemaVersion":2,"scene":{"camera":{"orientation":[0,0,0,1],"focusXyz":[4,4,2],"zoom":1,"projection":"orthographic"},"timepoint":0,"channels":[],"layers":[]},"imageInstances":[{"instanceId":"primary","datasetId":"A","sourceRevision":ra,"visible":true,"translationXyz":[0,0,0],"placement":newvolim_protocol::RigidPlacement::IDENTITY},{"instanceId":"moving","datasetId":"B","sourceRevision":rb,"visible":true,"translationXyz":[0,0,0],"placement":pose}]})).unwrap();
     let restored = restore_image_comparison(
         State(state.clone()),
-        AxumPath("A".into()),
+        AxumPath(endpoints::DatasetPath {
+            dataset: "A".into(),
+        }),
         Json(snapshot.clone()),
     )
     .await
@@ -397,11 +399,16 @@ async fn atomic_comparison_restore_preserves_pose_when_a_source_revision_is_reje
     .unwrap();
     snapshot.image_instances[1].source_revision = "wrong revision".into();
     snapshot.image_instances[1].placement = Some(newvolim_protocol::RigidPlacement::IDENTITY);
-    let rejected =
-        restore_image_comparison(State(state.clone()), AxumPath("A".into()), Json(snapshot))
-            .await
-            .err()
-            .unwrap();
+    let rejected = restore_image_comparison(
+        State(state.clone()),
+        AxumPath(endpoints::DatasetPath {
+            dataset: "A".into(),
+        }),
+        Json(snapshot),
+    )
+    .await
+    .err()
+    .unwrap();
     assert_eq!(rejected.0, StatusCode::CONFLICT);
     assert_eq!(
         serde_json::to_value(
@@ -1084,234 +1091,9 @@ fn a_registry_dataset_can_join_another_dataset_session_as_a_layer() {
     );
 }
 
-/// The browser packet, consumed exactly as the page consumes it — decoded from base64,
-/// nine bindings in the documented order, the packet's own WGSL, the packet's workgroup
-/// count, the output decoded as colour words then depth bits — renders the frame the
-/// desktop displays for the same session and camera, pixel for pixel.
+/// The page dispatches the current client-side scene plan with the documented bindings.
 #[test]
-#[ignore = "requires a local WGPU adapter"]
-fn browser_scene_packet_reproduces_the_desktop_frame_on_the_local_adapter() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-data/cells3d-anisotropic.ome.zarr");
-    let store = SessionStore::default();
-    let session = store.session_for("cells3d", &root).unwrap();
-    let size = FrameSize::new(96, 64).unwrap();
-    let controls = CameraControls {
-        focus_xyz: None,
-        orientation: None,
-        orbit_delta: [12, -7],
-        zoom: 1.3,
-    }
-    .validate()
-    .unwrap();
-    let packet = browser_scene_packet(&session, size, controls).unwrap();
-    assert_eq!((packet.width, packet.height), (96, 64));
-    assert_eq!(
-        packet.output_words,
-        96 * 64 * 2 + palace_wgpu::SCENE_TRACE_WORDS as u32
-    );
-    let words = |encoded: &str| -> Vec<u32> {
-        STANDARD
-            .decode(encoded)
-            .unwrap()
-            .chunks_exact(4)
-            .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
-            .collect()
-    };
-
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter =
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-            .unwrap();
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_features: wgpu::Features::empty(),
-        required_limits: wgpu::Limits::default(),
-        ..Default::default()
-    }))
-    .unwrap();
-    let storage = |label: &str, words: &[u32], writable: bool| {
-        let bytes = words
-            .iter()
-            .flat_map(|w| w.to_le_bytes())
-            .collect::<Vec<_>>();
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: bytes.len().max(4) as u64,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | if writable {
-                    wgpu::BufferUsages::COPY_SRC
-                } else {
-                    wgpu::BufferUsages::empty()
-                },
-            mapped_at_creation: false,
-        });
-        if !bytes.is_empty() {
-            queue.write_buffer(&buffer, 0, &bytes);
-        }
-        buffer
-    };
-    let pages: Vec<_> = packet
-        .pages
-        .iter()
-        .enumerate()
-        .map(|(index, page)| storage(&format!("page {index}"), &words(page), false))
-        .collect();
-    let scene_data = storage("scene data", &words(&packet.scene_data), false);
-    let rays = storage("rays", &words(&packet.rays), false);
-    let output = storage("output", &vec![0; packet.output_words as usize], true);
-    let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("params"),
-        size: 64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    queue.write_buffer(
-        &uniform,
-        0,
-        &packet
-            .params
-            .iter()
-            .flat_map(|w| w.to_le_bytes())
-            .collect::<Vec<_>>(),
-    );
-    let requests = storage(
-        "requests",
-        &vec![u32::MAX; packet.request_capacity as usize],
-        true,
-    );
-    let entry = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    };
-    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("browser scene layout"),
-        entries: &[
-            entry(0, true),
-            entry(1, true),
-            entry(2, true),
-            entry(3, true),
-            entry(4, true),
-            entry(5, true),
-            entry(6, false),
-            wgpu::BindGroupLayoutEntry {
-                binding: 7,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            entry(8, false),
-        ],
-    });
-    fn bind(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
-        wgpu::BindGroupEntry {
-            binding,
-            resource: buffer.as_entire_binding(),
-        }
-    }
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("browser scene group"),
-        layout: &layout,
-        entries: &[
-            bind(0, &pages[0]),
-            bind(1, &pages[1]),
-            bind(2, &pages[2]),
-            bind(3, &pages[3]),
-            bind(4, &scene_data),
-            bind(5, &rays),
-            bind(6, &output),
-            bind(7, &uniform),
-            bind(8, &requests),
-        ],
-    });
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("browser scene shader"),
-        source: wgpu::ShaderSource::Wgsl(packet.shader.into()),
-    });
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: None,
-        bind_group_layouts: &[Some(&layout)],
-        immediate_size: 0,
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: None,
-        layout: Some(&pipeline_layout),
-        module: &module,
-        entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("readback"),
-        size: u64::from(packet.output_words) * 4,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(packet.workgroups, 1, 1);
-    }
-    encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, u64::from(packet.output_words) * 4);
-    queue.submit([encoder.finish()]);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    readback
-        .slice(..)
-        .map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    receiver.recv().unwrap().unwrap();
-    let output_words = {
-        let mapped = readback.slice(..).get_mapped_range().unwrap();
-        mapped
-            .chunks_exact(4)
-            .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
-            .collect::<Vec<_>>()
-    };
-    readback.unmap();
-    let (frame, _) = palace_wgpu::scene_frame_from_output(96, 64, &output_words).unwrap();
-
-    let desktop = scene_route_frame(
-        &session,
-        NativePortableDrawRequest {
-            focus_xyz: None,
-            orientation: None,
-            origin_xyz: [0; 3],
-            extent_xyz: [1; 3],
-            width: 96,
-            height: 64,
-            orbit_x: 12,
-            orbit_y: -7,
-            zoom: 1.3,
-        },
-    )
-    .unwrap();
-    assert_eq!(desktop.renderer, RouteRenderer::Demand);
-    assert_eq!(
-        frame.first_opacity_distance,
-        desktop.attachments.first_opacity_distance
-    );
-    assert_eq!(frame.rgba, desktop.attachments.rgba);
-    assert!(frame.first_opacity_distance.iter().any(|d| d.is_finite()));
-}
-
-/// The page dispatches the packet exactly as the test above does: the endpoint path, and
-/// the nine bindings in order.
-#[test]
-fn webview_dispatches_the_browser_scene_packet_with_the_documented_bindings() {
+fn webview_dispatches_the_browser_scene_with_the_documented_bindings() {
     let source = std::fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../newvolim-ui/scene-webgpu.js"),
     )
@@ -1403,7 +1185,7 @@ fn server_volume_frame_is_the_portable_route_frame() {
         .rev()
         .flat_map(|row| row.to_vec())
         .collect::<Vec<_>>();
-    let frame = scene_route_frame(
+    let (_plan, frame) = planned_scene_route_frame(
         &session,
         NativePortableDrawRequest {
             focus_xyz: None,
@@ -1416,6 +1198,9 @@ fn server_volume_frame_is_the_portable_route_frame() {
             orbit_y: -2,
             zoom: 1.2,
         },
+        &MarkerSet::default(),
+        true,
+        true,
     )
     .unwrap();
     assert_eq!(distances, frame.attachments.first_opacity_distance);
@@ -3227,7 +3012,9 @@ async fn trace_graph_overlay_saves_without_modifying_source() {
     // No prior image request: the layer must bind the image revision rather than the overlay's metadata.
     let layer = create_annotation_layer(
         State(state.clone()),
-        AxumPath("review".into()),
+        AxumPath(endpoints::DatasetPath {
+            dataset: "review".into(),
+        }),
         Json(AnnotationLayerCreateRequest {
             name: "network".into(),
             kind: newvolim_protocol::AnnotationLayerKind::Annotation,
@@ -3250,15 +3037,24 @@ async fn trace_graph_overlay_saves_without_modifying_source() {
     };
     let _ = add_annotation(
         State(state.clone()),
-        AxumPath(("review".into(), layer.id)),
+        AxumPath(endpoints::DatasetLayerPath {
+            dataset: "review".into(),
+            layer: layer.id,
+        }),
         Json(item),
     )
     .await
     .unwrap();
-    let saved = save_annotation_layer(State(state), AxumPath(("review".into(), layer.id)))
-        .await
-        .unwrap()
-        .0;
+    let saved = save_annotation_layer(
+        State(state),
+        AxumPath(endpoints::DatasetLayerPath {
+            dataset: "review".into(),
+            layer: layer.id,
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
     assert!(Path::new(&saved).starts_with(&overlay));
     assert!(overlay
         .join("annotations/network/annotations.geojson")

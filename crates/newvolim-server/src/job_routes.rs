@@ -1,5 +1,22 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::MAX_SOCKET_REQUEST_BYTES;
+use super::{
+    canonical_internal, endpoints, header, job_store, object_table_revision,
+    protocol_metadata_document, resolved_image_group, scoped_blocking, AnnotationLayer, AppState,
+    AxumPath, BTreeMap, BinaryRouteResponse, Body, Bytes, CanonicalApiError, CompatibilityIssue,
+    CompatibleJobDefinition, CompatibleJobDefinitions, CompatibleJobDefinitionsRequest,
+    CreateJobLaunchDraftRequest, DatasetCompatibility, DatasetInputRef, DatasetKind, Extension,
+    HeaderValue, Identity, JobBatchMode, JobBatchSubmission, JobBatchSubmissionResult,
+    JobBatchSummary, JobCompatibilityRequest, JobCompatibilityResult, JobDefinitionContractSummary,
+    JobDefinitionId, JobDefinitionVersion, JobDetail, JobEventPage, JobInputContract,
+    JobInputSelection, JobLabelPreviewSummary, JobLaunchDraft, JobLogSlice, JobOutputContract,
+    JobOutputRootSummary, JobOutputTarget, JobRunProgress, JobStore, JobSubmission, JobSummary,
+    Json, LabelTileQuery, ModelTrainingScope, MovieRenderJobPayload, OrthogonalPlane,
+    PatchJobLaunchDraftRequest, PathBuf, Query, ReaderStream, RequestedOutputPlacement,
+    ResolvedDatasetBindings, Response, State, StatusCode, TrainSamDecoderJobPayload,
+    UploadCreateRequest, UploadSessionSummary, WebSocket, WebSocketUpgrade, XY_TILE_EDGE,
+};
+use axum::response::IntoResponse;
+use sha2::{Digest, Sha256};
 
 pub(super) async fn job_definitions(
     State(state): State<AppState>,
@@ -7,44 +24,288 @@ pub(super) async fn job_definitions(
     Json(state.jobs.definitions())
 }
 
-fn job_contracts(definition_id: &str) -> (JobInputContract, JobOutputContract, JobBatchMode) {
-    job_store::definition_contracts(definition_id).unwrap_or_else(|_| {
-        job_store::definition_contracts(BuiltinJobDefinition::InspectDataset.id())
-            .expect("built-in inspect contract")
-    })
+fn job_contracts(
+    definition_id: &str,
+) -> Result<(JobInputContract, JobOutputContract, JobBatchMode), CanonicalApiError> {
+    job_store::DEFINITION_REGISTRY
+        .contracts(definition_id)
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
-pub(super) async fn job_definitions_v2(
-    State(state): State<AppState>,
-) -> Json<Vec<JobDefinitionV2>> {
-    Json(
-        state
-            .jobs
-            .definitions()
-            .into_iter()
-            .map(|summary| {
-                let (input_contract, output_contract, _) = job_contracts(&summary.id);
-                JobDefinitionV2 {
-                    summary,
-                    input_contract,
-                    output_contract,
+fn resolve_dataset_bindings(
+    state: &AppState,
+    selected: &DatasetInputRef,
+    requirements: &newvolim_protocol::DatasetRequirements,
+) -> (ResolvedDatasetBindings, Vec<CompatibilityIssue>) {
+    let mut resolved = ResolvedDatasetBindings::default();
+    let mut issues = Vec::new();
+    let Ok((dataset_id, _name, root)) = state.resolve_dataset_record(&selected.dataset_id) else {
+        issues.push(CompatibilityIssue::IncompatibleGroup {
+            message: "dataset is no longer available".into(),
+        });
+        return (resolved, issues);
+    };
+    if !requirements.allowed_kinds.is_empty()
+        && !requirements.allowed_kinds.contains(&DatasetKind::Image)
+        && !requirements
+            .allowed_kinds
+            .contains(&DatasetKind::ImageGroup)
+    {
+        issues.push(CompatibilityIssue::IncompatibleGroup {
+            message: "image datasets are not accepted".into(),
+        });
+    }
+    let session = match state.sessions.session_for(&dataset_id.0, &root) {
+        Ok(session) => session,
+        Err(message) => {
+            issues.push(CompatibilityIssue::IncompatibleGroup { message });
+            return (resolved, issues);
+        }
+    };
+    let summary = session.summary();
+    let mut axes = BTreeMap::new();
+    axes.insert(newvolim_protocol::AxisName("x".into()), 0);
+    axes.insert(newvolim_protocol::AxisName("y".into()), 1);
+    if summary.voxel_shape_xyz.is_some_and(|shape| shape[2] > 1) {
+        axes.insert(newvolim_protocol::AxisName("z".into()), 2);
+    }
+    if summary.channel_count > 0 {
+        axes.insert(newvolim_protocol::AxisName("c".into()), 3);
+    }
+    if session.timepoint_count() > 1 {
+        axes.insert(newvolim_protocol::AxisName("t".into()), 4);
+    }
+    for axis in &requirements.required_axes {
+        if let Some(index) = axes.get(axis) {
+            resolved.axes.insert(axis.clone(), *index);
+        } else {
+            issues.push(CompatibilityIssue::MissingAxis { axis: axis.clone() });
+        }
+    }
+    for axis in &requirements.forbidden_axes {
+        if axes.contains_key(axis) {
+            issues.push(CompatibilityIssue::UnsupportedAxis { axis: axis.clone() });
+        }
+    }
+
+    let channels = session
+        .layer_channels()
+        .into_iter()
+        .flat_map(|layer| layer.channels)
+        .collect::<Vec<_>>();
+    match &requirements.channel_requirement {
+        newvolim_protocol::ChannelRequirement::Any => {}
+        newvolim_protocol::ChannelRequirement::AtLeast { count }
+            if channels.len() < *count as usize =>
+        {
+            issues.push(CompatibilityIssue::IncompatibleGroup {
+                message: format!("dataset has {} channels; {count} required", channels.len()),
+            });
+        }
+        newvolim_protocol::ChannelRequirement::AtLeast { .. } => {}
+        newvolim_protocol::ChannelRequirement::Named {
+            names,
+            allow_aliases,
+        } => {
+            for requested in names {
+                let candidates = channels
+                    .iter()
+                    .filter(|channel| {
+                        channel.label.as_deref() == Some(requested.as_str())
+                            || (*allow_aliases
+                                && channel
+                                    .label
+                                    .as_deref()
+                                    .is_some_and(|label| label.eq_ignore_ascii_case(requested)))
+                    })
+                    .collect::<Vec<_>>();
+                match candidates.as_slice() {
+                    [] => issues.push(CompatibilityIssue::MissingNamedChannel {
+                        name: requested.clone(),
+                    }),
+                    [channel] => {
+                        resolved
+                            .channels
+                            .insert(requested.clone(), channel.source_index as u32);
+                    }
+                    _ => issues.push(CompatibilityIssue::AmbiguousChannel {
+                        requested: requested.clone(),
+                        candidates: candidates
+                            .iter()
+                            .map(|channel| {
+                                channel
+                                    .label
+                                    .clone()
+                                    .unwrap_or_else(|| channel.source_index.to_string())
+                            })
+                            .collect(),
+                    }),
                 }
-            })
-            .collect(),
-    )
+            }
+        }
+    }
+
+    if !requirements.required_features.is_empty() {
+        match state.features.manifest(&root) {
+            Ok(manifest) => {
+                for requirement in &requirements.required_features {
+                    use newvolim_protocol::FeatureRequirement as R;
+                    let (kind, requested, available) = match requirement {
+                        R::Label { name } => (
+                            "label",
+                            name,
+                            manifest
+                                .labels
+                                .iter()
+                                .map(|item| item.name.as_str())
+                                .collect(),
+                        ),
+                        R::ObjectTable { name } => (
+                            "objectTable",
+                            name,
+                            manifest
+                                .objects
+                                .iter()
+                                .map(|item| item.name.as_str())
+                                .collect(),
+                        ),
+                        R::MeasurementTable { name } => (
+                            "measurementTable",
+                            name,
+                            manifest
+                                .tables
+                                .iter()
+                                .map(|item| item.name.as_str())
+                                .collect(),
+                        ),
+                        R::Tracking { name } => (
+                            "tracking",
+                            name,
+                            manifest
+                                .tracking
+                                .iter()
+                                .map(|item| item.detections.as_str())
+                                .collect(),
+                        ),
+                        R::AnnotationLayer { name } => ("annotationLayer", name, Vec::new()),
+                    };
+                    let found = requested
+                        .as_deref()
+                        .map(|name| available.iter().copied().find(|item| *item == name))
+                        .unwrap_or_else(|| available.first().copied());
+                    if let Some(found) = found {
+                        resolved.features.insert(
+                            requested.clone().unwrap_or_else(|| kind.into()),
+                            found.to_owned(),
+                        );
+                    } else {
+                        issues.push(CompatibilityIssue::MissingFeature {
+                            feature: requested
+                                .as_ref()
+                                .map_or_else(|| kind.to_owned(), |name| format!("{kind}:{name}")),
+                        });
+                    }
+                }
+            }
+            Err(message) => issues.push(CompatibilityIssue::IncompatibleGroup { message }),
+        }
+    }
+    (resolved, issues)
+}
+
+fn resolve_payload_bindings(
+    state: &AppState,
+    request: &JobCompatibilityRequest,
+    selected: &DatasetInputRef,
+    resolved: &mut ResolvedDatasetBindings,
+    issues: &mut Vec<CompatibilityIssue>,
+) {
+    let Ok((dataset_id, _name, root)) = state.resolve_dataset_record(&selected.dataset_id) else {
+        return;
+    };
+    let Ok(session) = state.sessions.session_for(&dataset_id.0, &root) else {
+        return;
+    };
+    let channel_count = session.summary().channel_count;
+    let timepoint_count = session.timepoint_count();
+    let Ok(bindings) =
+        job_store::DEFINITION_REGISTRY.payload_bindings(&request.definition_id.0, &request.payload)
+    else {
+        return;
+    };
+    if let (Some(channel), Some(timepoint)) = (bindings.channel, bindings.timepoint) {
+        if channel as usize >= channel_count {
+            issues.push(CompatibilityIssue::IncompatibleGroup {
+                message: format!("channel {channel} is outside {channel_count} available channels"),
+            });
+        } else {
+            resolved.channels.insert("channel".into(), channel);
+        }
+        if timepoint >= timepoint_count as usize {
+            issues.push(CompatibilityIssue::IncompatibleGroup {
+                message: format!(
+                    "timepoint {timepoint} is outside {timepoint_count} available timepoints"
+                ),
+            });
+        }
+        if let Some(label) = bindings.label {
+            match state.features.manifest(&root) {
+                Ok(manifest) if manifest.labels.iter().any(|item| item.name == label) => {
+                    resolved.features.insert("label".into(), label);
+                }
+                Ok(_) => issues.push(CompatibilityIssue::MissingFeature {
+                    feature: format!("label:{label}"),
+                }),
+                Err(message) => issues.push(CompatibilityIssue::IncompatibleGroup { message }),
+            }
+        }
+    }
+    if let Some(named_channel) = bindings.named_channel {
+        let matches = session
+            .layer_channels()
+            .into_iter()
+            .flat_map(|layer| layer.channels)
+            .filter(|channel| channel.label.as_deref() == Some(named_channel.as_str()))
+            .collect::<Vec<_>>();
+        match matches.as_slice() {
+            [] => issues.push(CompatibilityIssue::MissingNamedChannel {
+                name: named_channel,
+            }),
+            [channel] => {
+                resolved
+                    .channels
+                    .insert(named_channel, channel.source_index as u32);
+            }
+            channels => issues.push(CompatibilityIssue::AmbiguousChannel {
+                requested: named_channel,
+                candidates: channels
+                    .iter()
+                    .map(|channel| channel.source_index.to_string())
+                    .collect(),
+            }),
+        }
+    }
 }
 
 fn compatibility_for(
     state: &AppState,
     request: &JobCompatibilityRequest,
 ) -> JobCompatibilityResult {
+    compatibility_for_request(state, request, true)
+}
+
+/// Definition discovery has no parameter form yet, so it evaluates only whether the selected
+/// inputs can be offered to a definition. Explicit preview and admission always set
+/// `validate_payload`, and therefore share the registry's exact payload validator.
+fn compatibility_for_request(
+    state: &AppState,
+    request: &JobCompatibilityRequest,
+    validate_payload: bool,
+) -> JobCompatibilityResult {
     let definitions = state.jobs.definitions();
     let definition = definitions
         .iter()
         .find(|definition| definition.id == request.definition_id.0);
-    let (_, _, _) = definition
-        .map(|definition| job_contracts(&definition.id))
-        .unwrap_or_else(|| job_contracts("unknown"));
     let mut group_issues = Vec::new();
     if definition.is_none() {
         group_issues.push(CompatibilityIssue::IncompatibleGroup {
@@ -57,15 +318,28 @@ fn compatibility_for(
             message: "job definition version changed".into(),
         });
     }
-    let (input_contract, _, _) = definition
-        .map(|definition| job_contracts(&definition.id))
-        .unwrap_or_else(|| job_contracts("unknown"));
+    if definition.is_some() && validate_payload {
+        if let Err(message) = job_store::DEFINITION_REGISTRY.validate_launch_payload(
+            &request.definition_id.0,
+            request.definition_version,
+            request.payload.clone(),
+        ) {
+            group_issues.push(CompatibilityIssue::IncompatibleGroup { message });
+        }
+    }
+    let input_contract = definition
+        .and_then(|definition| {
+            job_store::DEFINITION_REGISTRY
+                .contracts(&definition.id)
+                .ok()
+        })
+        .map(|contracts| contracts.0);
     let selected = match &request.inputs {
         JobInputSelection::Datasets { datasets } => datasets.as_slice(),
         _ => &[],
     };
     match &input_contract {
-        JobInputContract::Datasets { cardinality, .. } => {
+        Some(JobInputContract::Datasets { cardinality, .. }) => {
             if !cardinality.count_range().contains(selected.len()) {
                 group_issues.push(CompatibilityIssue::IncompatibleGroup {
                     message: format!(
@@ -75,7 +349,7 @@ fn compatibility_for(
                 });
             }
         }
-        JobInputContract::Uploads { .. }
+        Some(JobInputContract::Uploads { .. })
             if !matches!(request.inputs, JobInputSelection::Uploads { .. }) =>
         {
             group_issues.push(CompatibilityIssue::IncompatibleGroup {
@@ -117,11 +391,6 @@ fn compatibility_for(
                     message: "overlay catalog entries are not job input datasets".into(),
                 });
             }
-            if state.resolve_dataset(&selected.dataset_id.0).is_err() {
-                issues.push(CompatibilityIssue::IncompatibleGroup {
-                    message: "dataset is no longer available".into(),
-                });
-            }
             if selected
                 .expected_version
                 .is_some_and(|expected| expected != current_version)
@@ -131,29 +400,217 @@ fn compatibility_for(
                     current: current_version,
                 });
             }
+            let (mut resolved, semantic_issues) = match &input_contract {
+                Some(JobInputContract::Datasets { requirements, .. }) => {
+                    resolve_dataset_bindings(state, selected, requirements)
+                }
+                _ => (ResolvedDatasetBindings::default(), Vec::new()),
+            };
+            issues.extend(semantic_issues);
+            if validate_payload {
+                resolve_payload_bindings(state, request, selected, &mut resolved, &mut issues);
+            }
             DatasetCompatibility {
                 dataset_id: selected.dataset_id.clone(),
                 version: current_version,
                 eligible: issues.is_empty(),
                 issues,
-                resolved: ResolvedDatasetBindings::default(),
+                resolved,
             }
         })
         .collect::<Vec<_>>();
-    JobCompatibilityResult {
+    if validate_payload {
+        if let Err(message) = job_store::DEFINITION_REGISTRY.resolve_submission_payload(
+            &request.definition_id.0,
+            request.payload.clone(),
+            &datasets,
+        ) {
+            group_issues.push(CompatibilityIssue::IncompatibleGroup { message });
+        }
+    }
+    let mut result = JobCompatibilityResult {
         definition_id: request.definition_id.clone(),
         definition_version: request.definition_version,
         compatible: group_issues.is_empty() && datasets.iter().all(|dataset| dataset.eligible),
         datasets,
         group_issues,
+        compatibility_token: String::new(),
+    };
+    let canonical_payload = if validate_payload {
+        job_store::DEFINITION_REGISTRY
+            .resolve_submission_payload(
+                &request.definition_id.0,
+                request.payload.clone(),
+                &result.datasets,
+            )
+            .unwrap_or_else(|_| request.payload.clone())
+    } else {
+        request.payload.clone()
+    };
+    let resolved_locators = selected
+        .iter()
+        .map(|input| {
+            state
+                .resolve_dataset_record(&input.dataset_id)
+                .map(|(id, _, image_root)| {
+                    let feature_root = state
+                        .resolve_features(&id)
+                        .unwrap_or_else(|_| image_root.clone());
+                    (id, image_root, feature_root)
+                })
+                .ok()
+        })
+        .collect::<Vec<_>>();
+    let token_payload = serde_json::to_vec(&(
+        &request.definition_id,
+        request.definition_version,
+        &request.inputs,
+        &canonical_payload,
+        &resolved_locators,
+        &result.datasets,
+        &result.group_issues,
+    ))
+    .expect("compatibility token inputs are serializable");
+    result.compatibility_token = format!("sha256:{:x}", Sha256::digest(token_payload));
+    result
+}
+
+fn compatibility_submission(
+    state: &AppState,
+    request: &JobCompatibilityRequest,
+) -> Result<JobSubmission, CanonicalApiError> {
+    let definition = state
+        .jobs
+        .definitions()
+        .into_iter()
+        .find(|definition| definition.id == request.definition_id.0)
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "unknown job definition".into()))?;
+    if definition.version != request.definition_version.0 {
+        return Err(CanonicalApiError::from((
+            StatusCode::CONFLICT,
+            "job definition version changed".into(),
+        )));
     }
+    let policy = job_store::DEFINITION_REGISTRY
+        .submission_policy(&definition.id)
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+    let (input_dataset, input_dataset_version) = match &request.inputs {
+        JobInputSelection::Datasets { datasets } => {
+            let primary = datasets
+                .iter()
+                .min_by_key(|dataset| dataset.ordinal)
+                .ok_or_else(|| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "a dataset input is required".into(),
+                    )
+                })?;
+            (primary.dataset_id.clone(), primary.expected_version)
+        }
+        JobInputSelection::Uploads { uploads } => {
+            let primary = uploads
+                .iter()
+                .min_by_key(|upload| upload.ordinal)
+                .ok_or_else(|| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "an upload input is required".into(),
+                    )
+                })?;
+            (
+                newvolim_protocol::DatasetId(format!("upload:{}", primary.upload_id.0)),
+                None,
+            )
+        }
+        JobInputSelection::None => {
+            return Err(CanonicalApiError::new(
+                StatusCode::BAD_REQUEST,
+                "a job input is required".into(),
+            ))
+        }
+    };
+    // Compatibility resolution must exercise every scientific/stateful admission check, while
+    // output reservation remains a launch-only side effect. Definitions which require a separate
+    // output only inspect the variant during resolution, so use a non-reservable sentinel target.
+    let output = match policy {
+        job_store::SubmissionPolicy::Collection
+        | job_store::SubmissionPolicy::Conversion
+        | job_store::SubmissionPolicy::Registration => JobOutputTarget::SeparateDataset {
+            configured_root_id: "__compatibility_preview__".into(),
+            relative_name: "__compatibility_preview__".into(),
+            conflict_policy: newvolim_protocol::JobOutputConflictPolicy::Fail,
+        },
+        _ => JobOutputTarget::default(),
+    };
+    Ok(JobSubmission {
+        definition_id: definition.id,
+        input_dataset,
+        input_dataset_version,
+        payload: request.payload.clone(),
+        output,
+    })
+}
+
+async fn resolve_compatibility(
+    state: AppState,
+    identity: &Identity,
+    request: &JobCompatibilityRequest,
+) -> Result<JobCompatibilityResult, CanonicalApiError> {
+    let basic = compatibility_for(&state, request);
+    if !basic.compatible {
+        return Ok(basic);
+    }
+    let policy = job_store::DEFINITION_REGISTRY
+        .submission_policy(&request.definition_id.0)
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+    if !matches!(
+        policy,
+        job_store::SubmissionPolicy::Movie
+            | job_store::SubmissionPolicy::Training
+            | job_store::SubmissionPolicy::Collection
+            | job_store::SubmissionPolicy::Conversion
+            | job_store::SubmissionPolicy::Registration
+    ) {
+        // Stateless map jobs are fully resolved by the registry compatibility evaluator. Keep the
+        // complete per-dataset result instead of collapsing a multi-input preview to its first
+        // future child; each child later recomputes this same evaluator at admission.
+        let mut basic = basic;
+        let actor_token = serde_json::to_vec(&(&identity.0, &basic.compatibility_token))
+            .expect("identity and compatibility digest are serializable");
+        basic.compatibility_token = format!("sha256:{:x}", Sha256::digest(actor_token));
+        return Ok(basic);
+    }
+    let submission = compatibility_submission(&state, request)?;
+    resolve_submission(state, identity, submission)
+        .await
+        .map(|resolved| resolved.compatibility)
 }
 
 pub(super) async fn job_definition_compatibility(
     State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
     Json(request): Json<JobCompatibilityRequest>,
-) -> Json<JobCompatibilityResult> {
-    Json(compatibility_for(&state, &request))
+) -> Result<Json<JobCompatibilityResult>, CanonicalApiError> {
+    match resolve_compatibility(state.clone(), &identity, &request).await {
+        Ok(result) => Ok(Json(result)),
+        Err(error) => {
+            let message = error.into_message();
+            let mut result = compatibility_for(&state, &request);
+            result.compatible = false;
+            result
+                .group_issues
+                .push(CompatibilityIssue::IncompatibleGroup { message });
+            let token = serde_json::to_vec(&(
+                &identity.0,
+                &request,
+                &result.datasets,
+                &result.group_issues,
+            ))
+            .expect("compatibility failure evidence is serializable");
+            result.compatibility_token = format!("sha256:{:x}", Sha256::digest(token));
+            Ok(Json(result))
+        }
+    }
 }
 
 pub(super) async fn compatible_job_definitions(
@@ -170,21 +627,16 @@ pub(super) async fn compatible_job_definitions(
         .definitions()
         .into_iter()
         .filter_map(|summary| {
-            let (input, output, mode) = job_contracts(&summary.id);
-            let catalog_advertised = !matches!(
-                summary.id.as_str(),
-                "dataset.inspect"
-                    | "dataset.inspect-process"
-                    | job_store::CONVERT_OMEZARR_DEFINITION
-                    | job_store::MOVIE_RENDER_DEFINITION
-                    | job_store::BUILD_COLLECTION_DEFINITION
-                    | "model.train-sam-decoder"
-                    | "model.train-sam2-decoder"
-            );
+            let Ok((input, output, mode)) = job_contracts(&summary.id) else {
+                return None;
+            };
+            let catalog_advertised = job_store::DEFINITION_REGISTRY
+                .catalog_advertised(&summary.id)
+                .unwrap_or(false);
             if !catalog_advertised {
                 return None;
             }
-            let compatibility = compatibility_for(
+            let compatibility = compatibility_for_request(
                 &state,
                 &JobCompatibilityRequest {
                     definition_id: JobDefinitionId(summary.id.clone()),
@@ -192,6 +644,7 @@ pub(super) async fn compatible_job_definitions(
                     inputs: request.inputs.clone(),
                     payload: serde_json::Value::Null,
                 },
+                false,
             );
             let mut issues = compatibility.group_issues;
             issues.extend(
@@ -228,22 +681,24 @@ pub(super) async fn create_job_launch_draft(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     Json(mut request): Json<CreateJobLaunchDraftRequest>,
-) -> Result<(StatusCode, Json<JobLaunchDraft>), ApiError> {
+) -> Result<(StatusCode, Json<JobLaunchDraft>), CanonicalApiError> {
     pin_current_dataset_versions(&state, &mut request.inputs)?;
-    let compatibility = compatibility_for(
-        &state,
+    let compatibility = resolve_compatibility(
+        state.clone(),
+        &identity,
         &JobCompatibilityRequest {
             definition_id: request.definition_id.clone(),
             definition_version: request.definition_version,
             inputs: request.inputs.clone(),
             payload: request.payload.clone(),
         },
-    );
+    )
+    .await?;
     state
         .jobs
         .create_launch_draft(&identity.0, request, compatibility)
         .map(|draft| (StatusCode::CREATED, Json(draft)))
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::from((StatusCode::BAD_REQUEST, message)))
 }
 
 /// Zero is a client-side request to resolve the current publication generation. Persist and
@@ -251,7 +706,7 @@ pub(super) async fn create_job_launch_draft(
 fn pin_current_dataset_versions(
     state: &AppState,
     inputs: &mut JobInputSelection,
-) -> Result<(), ApiError> {
+) -> Result<(), CanonicalApiError> {
     let JobInputSelection::Datasets { datasets } = inputs else {
         return Ok(());
     };
@@ -262,7 +717,7 @@ fn pin_current_dataset_versions(
         .sessions
         .dataset_versions
         .versions_for(datasets.iter().map(|input| input.dataset_id.0.as_str()))
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     for input in datasets {
         if input.expected_version.is_none() {
             input.expected_version = Some(versions[&input.dataset_id.0]);
@@ -274,27 +729,30 @@ fn pin_current_dataset_versions(
 pub(super) async fn get_job_launch_draft(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<JobLaunchDraft>, ApiError> {
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+) -> Result<Json<JobLaunchDraft>, CanonicalApiError> {
+    let id = path.id;
     state
         .jobs
         .launch_draft(&identity.0, &id)
         .map(Json)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))
+        .map_err(|message| CanonicalApiError::from((StatusCode::NOT_FOUND, message)))
 }
 
 pub(super) async fn patch_job_launch_draft(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
-    AxumPath(id): AxumPath<String>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
     Json(patch): Json<PatchJobLaunchDraftRequest>,
-) -> Result<Json<JobLaunchDraft>, ApiError> {
+) -> Result<Json<JobLaunchDraft>, CanonicalApiError> {
+    let id = path.id;
     let current = state
         .jobs
         .launch_draft(&identity.0, &id)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
-    let compatibility = compatibility_for(
-        &state,
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
+    let compatibility = resolve_compatibility(
+        state.clone(),
+        &identity,
         &JobCompatibilityRequest {
             definition_id: current.definition_id.clone(),
             definition_version: current.definition_version,
@@ -307,31 +765,33 @@ pub(super) async fn patch_job_launch_draft(
                 .clone()
                 .unwrap_or_else(|| current.payload.clone()),
         },
-    );
+    )
+    .await?;
     state
         .jobs
         .patch_launch_draft(&identity.0, &id, patch, compatibility)
         .map(Json)
-        .map_err(|message| (StatusCode::CONFLICT, message))
+        .map_err(|message| CanonicalApiError::from((StatusCode::CONFLICT, message)))
 }
 
 pub(super) async fn delete_job_launch_draft(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<StatusCode, ApiError> {
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+) -> Result<StatusCode, CanonicalApiError> {
+    let id = path.id;
     state
         .jobs
         .delete_launch_draft(&identity.0, &id)
         .map(|()| StatusCode::NO_CONTENT)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
 }
 
 fn batch_output_target(
     placement: &RequestedOutputPlacement,
     dataset: &str,
     multiple: bool,
-) -> Result<JobOutputTarget, ApiError> {
+) -> Result<JobOutputTarget, CanonicalApiError> {
     match placement {
         RequestedOutputPlacement::DefinitionDefault => Ok(JobOutputTarget::InInputDataset {
             group_name: None,
@@ -350,10 +810,10 @@ fn batch_output_target(
             conflict_policy,
         } => {
             if multiple && !relative_name_template.contains("{dataset}") {
-                return Err((
+                return Err(CanonicalApiError::from((
                     StatusCode::BAD_REQUEST,
                     "per-dataset output templates must contain {dataset}".into(),
-                ));
+                )));
             }
             Ok(JobOutputTarget::SeparateDataset {
                 configured_root_id: root_id.0.clone(),
@@ -364,12 +824,14 @@ fn batch_output_target(
     }
 }
 
-fn selected_batch_datasets(inputs: &JobInputSelection) -> Result<Vec<DatasetInputRef>, ApiError> {
+fn selected_batch_datasets(
+    inputs: &JobInputSelection,
+) -> Result<Vec<DatasetInputRef>, CanonicalApiError> {
     let JobInputSelection::Datasets { datasets } = inputs else {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "this batch endpoint currently accepts catalog datasets".into(),
-        ));
+        )));
     };
     let mut datasets = datasets.clone();
     datasets.sort_by_key(|dataset| dataset.ordinal);
@@ -377,7 +839,10 @@ fn selected_batch_datasets(inputs: &JobInputSelection) -> Result<Vec<DatasetInpu
         .windows(2)
         .any(|pair| pair[0].ordinal == pair[1].ordinal)
     {
-        return Err((StatusCode::BAD_REQUEST, "duplicate input ordinal".into()));
+        return Err(CanonicalApiError::new(
+            StatusCode::BAD_REQUEST,
+            "duplicate input ordinal".into(),
+        ));
     }
     Ok(datasets)
 }
@@ -385,7 +850,7 @@ fn selected_batch_datasets(inputs: &JobInputSelection) -> Result<Vec<DatasetInpu
 fn batch_requests(
     state: &AppState,
     submission: &JobBatchSubmission,
-) -> Result<(JobBatchMode, Vec<JobSubmission>), ApiError> {
+) -> Result<(JobBatchMode, Vec<JobSubmission>), CanonicalApiError> {
     let definition = state
         .jobs
         .definitions()
@@ -393,10 +858,10 @@ fn batch_requests(
         .find(|definition| definition.id == submission.definition_id.0)
         .ok_or_else(|| (StatusCode::BAD_REQUEST, "unknown job definition".into()))?;
     if definition.version != submission.definition_version.0 {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::CONFLICT,
             "job definition version changed".into(),
-        ));
+        )));
     }
     if submission.resources.profile_id != definition.profile.profile_id
         || submission
@@ -404,10 +869,10 @@ fn batch_requests(
             .maximum_memory_per_node
             .is_some_and(|memory| memory > definition.profile.maximum_memory_per_node)
     {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "requested resources exceed the selected server profile".into(),
-        ));
+        )));
     }
     let compatibility = compatibility_for(
         state,
@@ -419,23 +884,23 @@ fn batch_requests(
         },
     );
     if !compatibility.compatible {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::CONFLICT,
             serde_json::to_string(&compatibility)
                 .unwrap_or_else(|_| "inputs are incompatible".into()),
-        ));
+        )));
     }
     let datasets = selected_batch_datasets(&submission.inputs)?;
     if datasets
         .iter()
         .any(|dataset| dataset.expected_version.is_none())
     {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::INTERNAL_SERVER_ERROR,
             "batch admission did not pin a concrete dataset publication".into(),
-        ));
+        )));
     }
-    let (_, _, mode) = job_contracts(&definition.id);
+    let (_, _, mode) = job_contracts(&definition.id)?;
     let output_placement = submission.output.clone();
     let requests = match mode {
         JobBatchMode::MapEach => datasets
@@ -453,8 +918,12 @@ fn batch_requests(
                     )?,
                 })
             })
-            .collect::<Result<Vec<_>, ApiError>>()?,
-        JobBatchMode::Reduce if definition.id == BuiltinJobDefinition::RegisterMerge.id() => {
+            .collect::<Result<Vec<_>, CanonicalApiError>>()?,
+        JobBatchMode::Reduce
+            if job_store::DEFINITION_REGISTRY
+                .submission_policy(&definition.id)
+                .is_ok_and(|policy| policy == job_store::SubmissionPolicy::Registration) =>
+        {
             let first = datasets.first().ok_or_else(|| {
                 (
                     StatusCode::BAD_REQUEST,
@@ -488,16 +957,16 @@ fn batch_requests(
             }]
         }
         JobBatchMode::Reduce => {
-            return Err((
+            return Err(CanonicalApiError::from((
                 StatusCode::NOT_IMPLEMENTED,
                 "this reduce job still requires its definition-specific V1 payload".into(),
-            ));
+            )));
         }
         JobBatchMode::CoupledMap | JobBatchMode::Single => {
-            return Err((
+            return Err(CanonicalApiError::from((
                 StatusCode::NOT_IMPLEMENTED,
                 "batch mode is not implemented".into(),
-            ));
+            )));
         }
     };
     // Validate every dataset, payload and output location before the first child is admitted.
@@ -506,7 +975,7 @@ fn batch_requests(
         state
             .jobs
             .preflight_submission(request, &root)
-            .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+            .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     }
     Ok((mode, requests))
 }
@@ -515,13 +984,13 @@ pub(super) async fn submit_job_batch(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     Json(mut submission): Json<JobBatchSubmission>,
-) -> Result<(StatusCode, Json<JobBatchSubmissionResult>), ApiError> {
+) -> Result<(StatusCode, Json<JobBatchSubmissionResult>), CanonicalApiError> {
     pin_current_dataset_versions(&state, &mut submission.inputs)?;
     if submission.launch_draft_id.is_some() != submission.launch_draft_revision.is_some() {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "launchDraftId and launchDraftRevision must be supplied together".into(),
-        ));
+        )));
     }
     if let (Some(id), Some(revision)) = (
         &submission.launch_draft_id,
@@ -530,16 +999,36 @@ pub(super) async fn submit_job_batch(
         let draft = state
             .jobs
             .launch_draft(&identity.0, &id.0)
-            .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+            .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
         if draft.revision != revision
             || draft.definition_id != submission.definition_id
             || draft.definition_version != submission.definition_version
             || draft.inputs != submission.inputs
+            || draft.payload != submission.payload
         {
             return Err((
                 StatusCode::CONFLICT,
                 "launch draft changed before submission".into(),
-            ));
+            )
+                .into());
+        }
+        let recomputed = resolve_compatibility(
+            state.clone(),
+            &identity,
+            &JobCompatibilityRequest {
+                definition_id: submission.definition_id.clone(),
+                definition_version: submission.definition_version,
+                inputs: submission.inputs.clone(),
+                payload: submission.payload.clone(),
+            },
+        )
+        .await?;
+        if recomputed.compatibility_token != draft.compatibility.compatibility_token {
+            return Err((
+                StatusCode::CONFLICT,
+                "launch compatibility changed before submission".into(),
+            )
+                .into());
         }
     }
     let (mode, requests) = batch_requests(&state, &submission)?;
@@ -562,11 +1051,11 @@ pub(super) async fn submit_job_batch(
                 state.resolve_dataset(&request.input_dataset)?,
             ))
         })
-        .collect::<Result<Vec<_>, ApiError>>()?;
+        .collect::<Result<Vec<_>, CanonicalApiError>>()?;
     state
         .jobs
         .reserve_batch_outputs(&planned_output_reservations)
-        .map_err(|message| (StatusCode::CONFLICT, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::CONFLICT, message))?;
     let planned_child_ids = planned_children
         .iter()
         .map(|child| child.0.clone())
@@ -583,7 +1072,10 @@ pub(super) async fn submit_job_batch(
             state
                 .jobs
                 .release_batch_output_reservations(&planned_child_ids);
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, message));
+            return Err(CanonicalApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                message,
+            ));
         }
     };
     let mut children = Vec::with_capacity(requests.len());
@@ -610,7 +1102,7 @@ pub(super) async fn submit_job_batch(
                     .jobs
                     .release_batch_output_reservations(&planned_child_ids);
                 let _ = state.jobs.discard_batch(&identity.0, &admission.batch_id.0);
-                return Err(error);
+                return Err(error.into());
             }
         };
         children.push((summary.id, Some(input.0)));
@@ -637,7 +1129,10 @@ pub(super) async fn submit_job_batch(
                 .jobs
                 .release_batch_output_reservations(&planned_child_ids);
             let _ = state.jobs.discard_batch(&identity.0, &admission.batch_id.0);
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, message));
+            return Err(CanonicalApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                message,
+            ));
         }
     };
     if let (Some(id), Some(revision)) =
@@ -651,42 +1146,49 @@ pub(super) async fn submit_job_batch(
         ) {
             state.jobs.discard_deferred(&child_ids);
             let _ = state.jobs.discard_batch(&identity.0, &result.batch_id.0);
-            return Err((StatusCode::CONFLICT, message));
+            return Err(CanonicalApiError::new(StatusCode::CONFLICT, message));
         }
     }
     for id in &child_ids {
-        state
-            .jobs
-            .launch_deferred(id)
-            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        state.jobs.launch_deferred(id).map_err(|message| {
+            CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+        })?;
     }
     Ok((StatusCode::ACCEPTED, Json(result)))
 }
 
-fn summarize_batch(state: &AppState, owner: &str, id: &str) -> Result<JobBatchSummary, ApiError> {
+fn summarize_batch(
+    state: &AppState,
+    owner: &str,
+    id: &str,
+) -> Result<JobBatchSummary, CanonicalApiError> {
     state
         .jobs
         .batch_summary(owner, id)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
 }
 
 pub(super) async fn job_batch_summary(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<JobBatchSummary>, ApiError> {
-    summarize_batch(&state, &identity.0, &id).map(Json)
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+) -> Result<Json<JobBatchSummary>, CanonicalApiError> {
+    let id = path.id;
+    summarize_batch(&state, &identity.0, &id)
+        .map(Json)
+        .map_err(CanonicalApiError::from)
 }
 
 pub(super) async fn cancel_job_batch(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<JobBatchSummary>, ApiError> {
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+) -> Result<Json<JobBatchSummary>, CanonicalApiError> {
+    let id = path.id;
     let batch = state
         .jobs
         .batch(&identity.0, &id)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
     for child in batch.jobs {
         if state
             .jobs
@@ -696,10 +1198,12 @@ pub(super) async fn cancel_job_batch(
             state
                 .jobs
                 .cancel(&child.job_id.0)
-                .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+                .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
         }
     }
-    summarize_batch(&state, &identity.0, &id).map(Json)
+    summarize_batch(&state, &identity.0, &id)
+        .map(Json)
+        .map_err(CanonicalApiError::from)
 }
 
 pub(super) async fn job_output_roots(
@@ -712,100 +1216,100 @@ pub(super) async fn create_upload(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     Json(request): Json<UploadCreateRequest>,
-) -> Result<(StatusCode, Json<UploadSessionSummary>), ApiError> {
+) -> Result<(StatusCode, Json<UploadSessionSummary>), CanonicalApiError> {
     state
         .uploads
         .create(&identity.0, request)
         .map(|upload| (StatusCode::CREATED, Json(upload)))
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn get_upload(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<UploadSessionSummary>, ApiError> {
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::UploadPath>,
+) -> Result<Json<UploadSessionSummary>, CanonicalApiError> {
+    let id = path.id;
     state
         .uploads
         .status(&id, &identity.0)
         .map(Json)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
 }
 
 pub(super) async fn append_upload(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
-    AxumPath((id, index)): AxumPath<(String, usize)>,
-    Query(query): Query<UploadOffsetQuery>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::UploadChunkPath>,
+    Query(query): Query<newvolim_api_contracts::endpoints::UploadOffsetQuery>,
     bytes: Bytes,
-) -> Result<Json<UploadSessionSummary>, ApiError> {
+) -> Result<Json<UploadSessionSummary>, CanonicalApiError> {
+    let newvolim_api_contracts::endpoints::UploadChunkPath { id, index } = path;
     state
         .uploads
         .append(&id, &identity.0, index, query.offset, &bytes)
         .map(Json)
-        .map_err(|message| (StatusCode::CONFLICT, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::CONFLICT, message))
 }
 
 pub(super) async fn complete_upload(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<UploadSessionSummary>, ApiError> {
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::UploadPath>,
+) -> Result<Json<UploadSessionSummary>, CanonicalApiError> {
+    let id = path.id;
     state
         .uploads
         .complete(&id, &identity.0)
         .map(Json)
-        .map_err(|message| (StatusCode::CONFLICT, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::CONFLICT, message))
 }
 
 pub(super) async fn delete_upload(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<StatusCode, ApiError> {
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::UploadPath>,
+) -> Result<StatusCode, CanonicalApiError> {
+    let id = path.id;
     state
         .uploads
         .remove(&id, &identity.0)
         .map(|()| StatusCode::NO_CONTENT)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn list_jobs(
     State(state): State<AppState>,
-) -> Result<Json<Vec<JobSummary>>, ApiError> {
-    state
-        .jobs
-        .list()
-        .map(Json)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
+) -> Result<Json<Vec<JobSummary>>, CanonicalApiError> {
+    state.jobs.list().map(Json).map_err(canonical_internal)
 }
 
 pub(super) async fn job_projection(
     State(state): State<AppState>,
-) -> Result<Json<newvolim_protocol::JobProjectionEvent>, ApiError> {
+) -> Result<Json<newvolim_protocol::JobProjectionEvent>, CanonicalApiError> {
     state
         .jobs
         .job_projection()
         .map(Json)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
+        .map_err(canonical_internal)
 }
 
 pub(super) async fn job_projection_notifications(
     upgrade: WebSocketUpgrade,
     State(state): State<AppState>,
-) -> impl IntoResponse {
-    upgrade.on_upgrade(move |socket| serve_job_projection_notifications(socket, state.jobs))
+) -> Response {
+    upgrade
+        .on_upgrade(move |socket| serve_job_projection_notifications(socket, state.jobs))
+        .into_response()
 }
 
 async fn serve_job_projection_notifications(mut socket: WebSocket, jobs: JobStore) {
+    use crate::websocket_contract::{receive_ws, send_ws_text, InboundWebSocket};
     let mut changes = jobs.subscribe_projection();
     let Ok(initial) = jobs.job_projection() else {
         return;
     };
-    if socket
-        .send(Message::Text(
-            serde_json::to_string(&initial).unwrap().into(),
-        ))
+    if send_ws_text::<endpoints::LegacyJobsProjections>(&mut socket, &initial)
         .await
         .is_err()
     {
@@ -813,8 +1317,8 @@ async fn serve_job_projection_notifications(mut socket: WebSocket, jobs: JobStor
     }
     loop {
         let event = tokio::select! {
-            message = socket.recv() => match message {
-                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+            message = receive_ws::<endpoints::LegacyJobsProjections>(&mut socket, MAX_SOCKET_REQUEST_BYTES) => match message {
+                None | Some(Err(_)) | Some(Ok(InboundWebSocket::Closed)) => break,
                 _ => None,
             },
             event = changes.recv() => match event {
@@ -824,56 +1328,10 @@ async fn serve_job_projection_notifications(mut socket: WebSocket, jobs: JobStor
             },
         };
         let Some(event) = event else { continue };
-        if socket
-            .send(Message::Text(serde_json::to_string(&event).unwrap().into()))
+        if send_ws_text::<endpoints::LegacyJobsProjections>(&mut socket, &event)
             .await
             .is_err()
         {
-            break;
-        }
-    }
-}
-
-pub(super) async fn job_notifications(
-    upgrade: WebSocketUpgrade,
-    State(state): State<AppState>,
-) -> impl IntoResponse {
-    upgrade.on_upgrade(move |socket| serve_job_notifications(socket, state.jobs))
-}
-
-async fn serve_job_notifications(mut socket: WebSocket, jobs: JobStore) {
-    let mut changes = jobs.subscribe();
-    let mut progress_tick = tokio::time::interval(std::time::Duration::from_secs(1));
-    let initial = serde_json::to_string(&JobNotification {
-        revision: jobs.notification_revision(),
-        reason: JobNotificationReason::Connected,
-    })
-    .unwrap();
-    if socket.send(Message::Text(initial.into())).await.is_err() {
-        return;
-    }
-    loop {
-        let notification = tokio::select! {
-            message = socket.recv() => match message {
-                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                _ => None,
-            },
-            revision = changes.recv() => match revision {
-                Ok(revision) => Some((revision, JobNotificationReason::Lifecycle)),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    Some((jobs.notification_revision(), JobNotificationReason::Resync))
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            },
-            _ = progress_tick.tick() => jobs.has_active_jobs().then(|| {
-                (jobs.notification_revision(), JobNotificationReason::Progress)
-            }),
-        };
-        let Some((revision, reason)) = notification else {
-            continue;
-        };
-        let event = serde_json::to_string(&JobNotification { revision, reason }).unwrap();
-        if socket.send(Message::Text(event.into())).await.is_err() {
             break;
         }
     }
@@ -883,18 +1341,36 @@ pub(super) async fn submit_job(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     Json(request): Json<JobSubmission>,
-) -> Result<(StatusCode, Json<JobSummary>), ApiError> {
-    submit_job_impl(state, identity, request, false, None).await
+) -> Result<(StatusCode, Json<JobSummary>), CanonicalApiError> {
+    submit_job_impl(state, identity, request, false, None)
+        .await
+        .map_err(Into::into)
 }
 
-async fn submit_job_impl(
+/// The immutable result of definition evaluation.  No scheduler or persistence code is allowed
+/// to rediscover inputs from the JSON payload: it consumes this value verbatim.  Keeping the
+/// canonical request together with every resolved root also makes retry and batch admission use
+/// the same authority as direct submission.
+struct ResolvedSubmission {
+    request: JobSubmission,
+    input_root: PathBuf,
+    feature_root: PathBuf,
+    additional_input_roots: Vec<PathBuf>,
+    additional_inputs: Vec<newvolim_protocol::PinnedDatasetInput>,
+    movie_annotations: Option<Vec<AnnotationLayer>>,
+    compatibility: JobCompatibilityResult,
+    digest: String,
+}
+
+async fn resolve_submission(
     state: AppState,
-    identity: Identity,
+    identity: &Identity,
     mut request: JobSubmission,
-    deferred: bool,
-    reserved_job_id: Option<String>,
-) -> Result<(StatusCode, Json<JobSummary>), ApiError> {
-    if request.definition_id == job_store::MOVIE_RENDER_DEFINITION {
+) -> Result<ResolvedSubmission, CanonicalApiError> {
+    let policy = job_store::DEFINITION_REGISTRY
+        .submission_policy(&request.definition_id)
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+    if policy == job_store::SubmissionPolicy::Movie {
         let mut payload: MovieRenderJobPayload =
             serde_json::from_value(request.payload).map_err(|error| {
                 (
@@ -902,22 +1378,26 @@ async fn submit_job_impl(
                     format!("invalid movie payload: {error}"),
                 )
             })?;
-        let project = state
-            .movies
-            .get(
-                &identity.0,
-                request.input_dataset.as_str(),
-                &payload.project_id,
-            )
-            .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        let project = match payload.project.take() {
+            // Retry uses the immutable project embedded at the original admission boundary.
+            Some(project) => project,
+            None => state
+                .movies
+                .get(
+                    &identity.0,
+                    request.input_dataset.as_str(),
+                    &payload.project_id,
+                )
+                .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?,
+        };
         if project.revision != payload.project_revision {
-            return Err((
+            return Err(CanonicalApiError::from((
                 StatusCode::CONFLICT,
                 format!(
                     "movie revision changed: expected {}, current {}",
                     payload.project_revision, project.revision
                 ),
-            ));
+            )));
         }
         payload.project = Some(project);
         request.payload = serde_json::to_value(payload).map_err(|error| {
@@ -927,10 +1407,7 @@ async fn submit_job_impl(
             )
         })?;
     }
-    if matches!(
-        request.definition_id.as_str(),
-        "model.train-sam-decoder" | "model.train-sam2-decoder"
-    ) {
+    if policy == job_store::SubmissionPolicy::Training {
         let mut payload: TrainSamDecoderJobPayload = serde_json::from_value(request.payload)
             .map_err(|error| {
                 (
@@ -938,20 +1415,24 @@ async fn submit_job_impl(
                     format!("invalid training payload: {error}"),
                 )
             })?;
-        let snapshot = state
-            .annotation_snapshots
-            .get(&payload.snapshot_id)
-            .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        let snapshot = match payload.snapshot.take() {
+            // Persisted retries retain the exact training examples originally admitted.
+            Some(snapshot) => snapshot,
+            None => state
+                .annotation_snapshots
+                .get(&payload.snapshot_id)
+                .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?,
+        };
         if snapshot.dataset != request.input_dataset.as_str() {
-            return Err((
+            return Err(CanonicalApiError::from((
                 StatusCode::BAD_REQUEST,
                 "training snapshot belongs to another input dataset".into(),
-            ));
+            )));
         }
         let parent = state
             .model_catalog
             .get(&payload.base_model_revision_id)
-            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?
+            .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?
             .ok_or_else(|| {
                 (
                     StatusCode::BAD_REQUEST,
@@ -962,10 +1443,10 @@ async fn submit_job_impl(
             .training_scopes
             .contains(&ModelTrainingScope::MaskDecoder)
         {
-            return Err((
+            return Err(CanonicalApiError::from((
                 StatusCode::BAD_REQUEST,
                 "selected parent model cannot train its mask decoder".into(),
-            ));
+            )));
         }
         payload.base_model_family = Some(parent.family.clone());
         payload.base_runtime_id = Some(parent.runtime_id.clone());
@@ -977,12 +1458,12 @@ async fn submit_job_impl(
             )
         })?;
     }
-    if request.definition_id == job_store::BUILD_COLLECTION_DEFINITION {
+    if policy == job_store::SubmissionPolicy::Collection {
         if !matches!(request.output, JobOutputTarget::SeparateDataset { .. }) {
-            return Err((
+            return Err(CanonicalApiError::from((
                 StatusCode::BAD_REQUEST,
                 "cross-dataset analysis requires a separate .rozt-analysis output".into(),
-            ));
+            )));
         }
         let mut payload: newvolim_protocol::BuildCollectionJobPayload =
             serde_json::from_value(request.payload).map_err(|error| {
@@ -997,10 +1478,10 @@ async fn submit_job_impl(
             .map(|source| source.dataset_id.0.as_str())
             != Some(request.input_dataset.as_str())
         {
-            return Err((
+            return Err(CanonicalApiError::from((
                 StatusCode::BAD_REQUEST,
                 "the first collection source must be the selected input dataset".into(),
-            ));
+            )));
         }
         for source in &mut payload.sources {
             let feature_root = state.resolve_features(&source.dataset_id.0)?;
@@ -1058,17 +1539,17 @@ async fn submit_job_impl(
                     .iter()
                     .any(|candidate| candidate.name == column)
                 {
-                    return Err((
+                    return Err(CanonicalApiError::from((
                         StatusCode::BAD_REQUEST,
                         format!(
                             "object table {}/{} has no column {column:?}",
                             source.dataset_id.0, source.table_id.0
                         ),
-                    ));
+                    )));
                 }
             }
             if reader.spec().identity != source.identity_column {
-                return Err((
+                return Err(CanonicalApiError::from((
                     StatusCode::BAD_REQUEST,
                     format!(
                         "object table {}/{} identifies rows by {:?}, not {:?}",
@@ -1077,17 +1558,20 @@ async fn submit_job_impl(
                         reader.spec().identity,
                         source.identity_column
                     ),
-                ));
+                )));
             }
             source.resolved_revision = Some(
-                object_table_revision(&feature_root, &source.table_id.0)
-                    .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
+                object_table_revision(&feature_root, &source.table_id.0).map_err(|message| {
+                    CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+                })?,
             );
             let image_root = state.resolve_dataset(&source.dataset_id.0)?;
             let image_group = resolved_image_group(&image_root)
-                .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
-            let metadata = blockflow::image_metadata::read_image_metadata(&image_group)
-                .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+                .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+            let metadata =
+                blockflow::image_metadata::read_image_metadata(&image_group).map_err(|error| {
+                    CanonicalApiError::new(StatusCode::BAD_REQUEST, error.to_string())
+                })?;
             source.resolved_image_metadata_revision = Some(metadata.revision);
             source.resolved_image_metadata =
                 protocol_metadata_document(metadata.document).properties;
@@ -1106,7 +1590,7 @@ async fn submit_job_impl(
                 let session = state
                     .sessions
                     .session_for(&dataset_id.0, &image_root)
-                    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+                    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
                 let channels = session
                     .layer_channels()
                     .into_iter()
@@ -1151,12 +1635,12 @@ async fn submit_job_impl(
             )
         })?;
     }
-    let conversion_upload = if request.definition_id == job_store::CONVERT_OMEZARR_DEFINITION {
+    let conversion_upload = if policy == job_store::SubmissionPolicy::Conversion {
         if !matches!(request.output, JobOutputTarget::SeparateDataset { .. }) {
-            return Err((
+            return Err(CanonicalApiError::from((
                 StatusCode::BAD_REQUEST,
                 "image conversion requires a separate OME-Zarr output".into(),
-            ));
+            )));
         }
         let payload: newvolim_protocol::ConvertOmeZarrJobPayload =
             serde_json::from_value(request.payload.clone()).map_err(|error| {
@@ -1168,16 +1652,16 @@ async fn submit_job_impl(
         if request.input_dataset
             != newvolim_protocol::DatasetId(format!("upload:{}", payload.upload_id))
         {
-            return Err((
+            return Err(CanonicalApiError::from((
                 StatusCode::BAD_REQUEST,
                 "conversion input must identify its upload session".into(),
-            ));
+            )));
         }
         Some(
             state
                 .uploads
                 .completed_root(&payload.upload_id, &identity.0)
-                .map_err(|message| (StatusCode::BAD_REQUEST, message))?,
+                .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?,
         )
     } else {
         None
@@ -1196,184 +1680,132 @@ async fn submit_job_impl(
                 .sessions
                 .dataset_versions
                 .version(request.input_dataset.as_str())
-                .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
+                .map_err(|message| {
+                    CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+                })?,
         );
     }
-    let (additional_roots, additional_dataset_ids) = if request.definition_id
-        == job_store::BUILD_COLLECTION_DEFINITION
-    {
-        let payload: newvolim_protocol::BuildCollectionJobPayload =
-            serde_json::from_value(request.payload.clone()).map_err(|error| {
-                (
+    let (additional_roots, additional_dataset_ids) =
+        if policy == job_store::SubmissionPolicy::Collection {
+            let payload: newvolim_protocol::BuildCollectionJobPayload =
+                serde_json::from_value(request.payload.clone()).map_err(|error| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid collection payload: {error}"),
+                    )
+                })?;
+            let dataset_ids = payload
+                .sources
+                .iter()
+                .skip(1)
+                .map(|source| source.dataset_id.0.clone())
+                .collect::<Vec<_>>();
+            let roots = payload
+                .sources
+                .iter()
+                .skip(1)
+                .map(|source| state.resolve_features(&source.dataset_id.0))
+                .collect::<Result<Vec<_>, _>>()?;
+            (roots, dataset_ids)
+        } else if policy == job_store::SubmissionPolicy::Registration {
+            if !matches!(request.output, JobOutputTarget::SeparateDataset { .. }) {
+                return Err(CanonicalApiError::from((
                     StatusCode::BAD_REQUEST,
-                    format!("invalid collection payload: {error}"),
-                )
-            })?;
-        let dataset_ids = payload
-            .sources
-            .iter()
-            .skip(1)
-            .map(|source| source.dataset_id.0.clone())
-            .collect::<Vec<_>>();
-        let roots = payload
-            .sources
-            .iter()
-            .skip(1)
-            .map(|source| state.resolve_features(&source.dataset_id.0))
-            .collect::<Result<Vec<_>, _>>()?;
-        (roots, dataset_ids)
-    } else if request.definition_id == BuiltinJobDefinition::RegisterMerge.id() {
-        if !matches!(request.output, JobOutputTarget::SeparateDataset { .. }) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "register-and-merge requires a separate output dataset".into(),
-            ));
-        }
-        let mut payload: newvolim_protocol::RegisterMergeJobPayload =
-            serde_json::from_value(request.payload.clone()).map_err(|error| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid registration payload: {error}"),
-                )
-            })?;
-        let moving_dataset_ids = payload
-            .moving_datasets
-            .iter()
-            .map(|dataset| {
-                state
-                    .resolve_dataset_record(dataset)
-                    .map(|record| record.0 .0)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let roots = payload
-            .moving_datasets
-            .iter()
-            .map(|dataset| state.resolve_dataset(dataset))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut datasets = vec![(request.input_dataset.0.clone(), root.clone())];
-        datasets.extend(
-            payload
+                    "register-and-merge requires a separate output dataset".into(),
+                )));
+            }
+            let mut payload: newvolim_protocol::RegisterMergeJobPayload =
+                serde_json::from_value(request.payload.clone()).map_err(|error| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid registration payload: {error}"),
+                    )
+                })?;
+            let moving_dataset_ids = payload
                 .moving_datasets
                 .iter()
-                .cloned()
-                .zip(roots.iter().cloned()),
-        );
-        let mut indices = Vec::with_capacity(datasets.len());
-        for (name, dataset_root) in datasets {
-            let layers = state
-                .sessions
-                .session_for(&name, &dataset_root)
-                .map_err(|message| (StatusCode::BAD_REQUEST, message))?
-                .layer_channels();
-            let matches = layers
-                .first()
-                .into_iter()
-                .flat_map(|layer| &layer.channels)
-                .filter(|channel| {
-                    channel.label.as_deref() == Some(payload.registration_channel.as_str())
+                .map(|dataset| {
+                    state
+                        .resolve_dataset_record(dataset)
+                        .map(|record| record.0 .0)
                 })
-                .map(|channel| channel.source_index)
-                .collect::<Vec<_>>();
-            match matches.as_slice() {
-                [index] => indices.push(*index),
-                [] => {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        format!(
-                            "dataset {name:?} has no channel named {:?}",
-                            payload.registration_channel
-                        ),
-                    ));
-                }
-                _ => {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        format!(
-                            "dataset {name:?} has more than one channel named {:?}",
-                            payload.registration_channel
-                        ),
-                    ));
-                }
-            }
-        }
-        if indices.windows(2).any(|pair| pair[0] != pair[1]) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "channel {:?} exists in every dataset but has different source positions; this registration engine currently requires a consistent channel order",
-                    payload.registration_channel
-                ),
-            ));
-        }
-        payload.resolved_channel_indices = Some(indices);
-        payload.moving_datasets = moving_dataset_ids.clone();
-        request.payload = serde_json::to_value(payload).map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("serialize registration payload: {error}"),
-            )
-        })?;
-        (roots, moving_dataset_ids)
-    } else if request.definition_id == job_store::MOVIE_RENDER_DEFINITION {
-        let payload: MovieRenderJobPayload = serde_json::from_value(request.payload.clone())
-            .map_err(|error| {
+                .collect::<Result<Vec<_>, _>>()?;
+            let roots = payload
+                .moving_datasets
+                .iter()
+                .map(|dataset| state.resolve_dataset(dataset))
+                .collect::<Result<Vec<_>, _>>()?;
+            // Channel indices are produced once by compatibility evaluation below.  Never scan the
+            // sessions again here: doing so was the source of preview/admission contract drift.
+            payload.resolved_channel_indices = None;
+            payload.moving_datasets = moving_dataset_ids.clone();
+            request.payload = serde_json::to_value(payload).map_err(|error| {
                 (
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid movie payload: {error}"),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("serialize registration payload: {error}"),
                 )
             })?;
-        let project = payload.project.ok_or_else(|| {
-            (
-                StatusCode::BAD_REQUEST,
-                "movie payload has no frozen project".to_owned(),
-            )
-        })?;
-        let sources = project
-            .scene_keyframes
-            .first()
-            .into_iter()
-            .flat_map(|keyframe| &keyframe.scene.layers)
-            .filter(|layer| layer.kind == newvolim_protocol::MovieLayerKind::Image)
-            .filter_map(|layer| layer.source_dataset.clone())
-            .collect::<Vec<_>>();
-        let canonical_sources = sources
-            .iter()
-            .map(|dataset| {
-                state
-                    .resolve_dataset_record(dataset)
-                    .map(|record| record.0 .0)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if canonical_sources.first().map(String::as_str) != Some(request.input_dataset.as_str())
-            || project.scene_keyframes.iter().any(|keyframe| {
-                keyframe
-                    .scene
-                    .layers
-                    .iter()
-                    .filter(|layer| layer.kind == newvolim_protocol::MovieLayerKind::Image)
-                    .filter_map(|layer| layer.source_dataset.as_deref())
-                    .ne(sources.iter().map(String::as_str))
-            })
-        {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "movie image layers changed between keyframes".into(),
-            ));
-        }
-        let dataset_ids = canonical_sources.into_iter().skip(1).collect::<Vec<_>>();
-        let roots = dataset_ids
-            .iter()
-            .map(|dataset| state.resolve_dataset(&dataset))
-            .collect::<Result<Vec<_>, _>>()?;
-        (roots, dataset_ids)
-    } else {
-        (Vec::new(), Vec::new())
-    };
+            (roots, moving_dataset_ids)
+        } else if policy == job_store::SubmissionPolicy::Movie {
+            let payload: MovieRenderJobPayload = serde_json::from_value(request.payload.clone())
+                .map_err(|error| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid movie payload: {error}"),
+                    )
+                })?;
+            let project = payload.project.ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "movie payload has no frozen project".to_owned(),
+                )
+            })?;
+            let sources = project
+                .scene_keyframes
+                .first()
+                .into_iter()
+                .flat_map(|keyframe| &keyframe.scene.layers)
+                .filter(|layer| layer.kind == newvolim_protocol::MovieLayerKind::Image)
+                .filter_map(|layer| layer.source_dataset.clone())
+                .collect::<Vec<_>>();
+            let canonical_sources = sources
+                .iter()
+                .map(|dataset| {
+                    state
+                        .resolve_dataset_record(dataset)
+                        .map(|record| record.0 .0)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if canonical_sources.first().map(String::as_str) != Some(request.input_dataset.as_str())
+                || project.scene_keyframes.iter().any(|keyframe| {
+                    keyframe
+                        .scene
+                        .layers
+                        .iter()
+                        .filter(|layer| layer.kind == newvolim_protocol::MovieLayerKind::Image)
+                        .filter_map(|layer| layer.source_dataset.as_deref())
+                        .ne(sources.iter().map(String::as_str))
+                })
+            {
+                return Err(CanonicalApiError::from((
+                    StatusCode::BAD_REQUEST,
+                    "movie image layers changed between keyframes".into(),
+                )));
+            }
+            let dataset_ids = canonical_sources.into_iter().skip(1).collect::<Vec<_>>();
+            let roots = dataset_ids
+                .iter()
+                .map(|dataset| state.resolve_dataset(&dataset))
+                .collect::<Result<Vec<_>, _>>()?;
+            (roots, dataset_ids)
+        } else {
+            (Vec::new(), Vec::new())
+        };
     let additional_versions = state
         .sessions
         .dataset_versions
         .versions_for(additional_dataset_ids.iter().map(String::as_str))
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     let additional_inputs = additional_dataset_ids
         .into_iter()
         .map(|dataset_id| {
@@ -1388,114 +1820,270 @@ async fn submit_job_impl(
                 access: newvolim_protocol::DatasetAccess::Read,
             })
         })
-        .collect::<Result<Vec<_>, ApiError>>()?;
-    let feature_root = if request.definition_id == job_store::CONVERT_OMEZARR_DEFINITION {
+        .collect::<Result<Vec<_>, CanonicalApiError>>()?;
+    let feature_root = if policy == job_store::SubmissionPolicy::Conversion {
         root.clone()
     } else {
         state.resolve_features(&request.input_dataset)?
     };
-    let movie_annotations = if request.definition_id == job_store::MOVIE_RENDER_DEFINITION {
+    let movie_annotations = if policy == job_store::SubmissionPolicy::Movie {
         Some(
             state
                 .annotations
                 .layers(request.input_dataset.as_str(), &feature_root)
-                .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
+                .map_err(|message| {
+                    CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+                })?,
         )
     } else {
         None
     };
+    let definition = state
+        .jobs
+        .definitions()
+        .into_iter()
+        .find(|definition| definition.id == request.definition_id)
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "unknown job definition".into()))?;
+    let inputs = if conversion_input {
+        let payload: newvolim_protocol::ConvertOmeZarrJobPayload =
+            serde_json::from_value(request.payload.clone()).map_err(|error| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid conversion payload: {error}"),
+                )
+            })?;
+        JobInputSelection::Uploads {
+            uploads: vec![newvolim_protocol::UploadInputRef {
+                upload_id: newvolim_protocol::UploadId(payload.upload_id),
+                expected_version: 1,
+                file_name: "resolved upload".into(),
+                ordinal: 0,
+            }],
+        }
+    } else {
+        let mut datasets = vec![DatasetInputRef {
+            dataset_id: request.input_dataset.clone(),
+            expected_version: request.input_dataset_version,
+            role: newvolim_protocol::InputRole("primary".into()),
+            ordinal: 0,
+        }];
+        datasets.extend(additional_inputs.iter().enumerate().map(|(index, input)| {
+            DatasetInputRef {
+                dataset_id: input.dataset_id.clone(),
+                expected_version: Some(newvolim_protocol::DatasetVersion(
+                    input.expected_version.get(),
+                )),
+                role: newvolim_protocol::InputRole("additional".into()),
+                ordinal: u32::try_from(index + 1).unwrap_or(u32::MAX),
+            }
+        }));
+        JobInputSelection::Datasets { datasets }
+    };
+    let mut compatibility = compatibility_for(
+        &state,
+        &JobCompatibilityRequest {
+            definition_id: JobDefinitionId(request.definition_id.clone()),
+            definition_version: JobDefinitionVersion(definition.version),
+            inputs: inputs.clone(),
+            payload: request.payload.clone(),
+        },
+    );
+    if !compatibility.compatible {
+        return Err(CanonicalApiError::from((
+            StatusCode::CONFLICT,
+            serde_json::to_string(&compatibility)
+                .unwrap_or_else(|_| "resolved inputs are incompatible".into()),
+        )));
+    }
+    let resolved_payload = job_store::DEFINITION_REGISTRY
+        .resolve_submission_payload(
+            &request.definition_id,
+            request.payload.clone(),
+            &compatibility.datasets,
+        )
+        .map_err(|message| CanonicalApiError::new(StatusCode::CONFLICT, message))?;
+    if resolved_payload != request.payload {
+        request.payload = resolved_payload;
+        compatibility = compatibility_for(
+            &state,
+            &JobCompatibilityRequest {
+                definition_id: JobDefinitionId(request.definition_id.clone()),
+                definition_version: JobDefinitionVersion(definition.version),
+                inputs,
+                payload: request.payload.clone(),
+            },
+        );
+        if !compatibility.compatible {
+            return Err(CanonicalApiError::from((
+                StatusCode::CONFLICT,
+                serde_json::to_string(&compatibility)
+                    .unwrap_or_else(|_| "resolved inputs are incompatible".into()),
+            )));
+        }
+    }
+    // This is the compatibility authority shared by preview, drafts and admission. Output
+    // placement is intentionally absent: it is validated/reserved after scientific admission and
+    // cannot change the resolved pixels, tables, model snapshot or semantic bindings.
+    let compatibility_payload = serde_json::to_vec(&(
+        &identity.0,
+        &request.definition_id,
+        request.input_dataset.as_str(),
+        request.input_dataset_version,
+        &request.payload,
+        &compatibility.datasets,
+        &compatibility.group_issues,
+        &root,
+        &feature_root,
+        &additional_roots,
+        &additional_inputs,
+        &movie_annotations,
+    ))
+    .map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("serialize compatibility evidence: {error}"),
+        )
+    })?;
+    compatibility.compatibility_token =
+        format!("sha256:{:x}", Sha256::digest(compatibility_payload));
+    let digest_payload = serde_json::to_vec(&(
+        &request,
+        &compatibility,
+        &root,
+        &feature_root,
+        &additional_roots,
+        &additional_inputs,
+        &movie_annotations,
+    ))
+    .map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("serialize resolved submission: {error}"),
+        )
+    })?;
+    Ok(ResolvedSubmission {
+        request,
+        input_root: root,
+        feature_root,
+        additional_input_roots: additional_roots,
+        additional_inputs,
+        movie_annotations,
+        compatibility,
+        digest: format!("sha256:{:x}", Sha256::digest(digest_payload)),
+    })
+}
+
+async fn submit_job_impl(
+    state: AppState,
+    identity: Identity,
+    request: JobSubmission,
+    deferred: bool,
+    reserved_job_id: Option<String>,
+) -> Result<(StatusCode, Json<JobSummary>), CanonicalApiError> {
+    let resolved = resolve_submission(state.clone(), &identity, request).await?;
+    // Reading these fields here is deliberate: they are admission evidence and must stay bound to
+    // the exact immutable value passed to persistence, even when no external draft token exists.
+    let _admission_evidence = (
+        &resolved.compatibility.compatibility_token,
+        &resolved.digest,
+    );
     let actor = identity.0;
     let job = if deferred {
         match reserved_job_id {
             Some(id) => state.jobs.submit_deferred_for_batch(
-                request,
-                root,
-                feature_root,
-                additional_roots,
-                additional_inputs,
-                movie_annotations,
+                resolved.request,
+                resolved.input_root,
+                resolved.feature_root,
+                resolved.additional_input_roots,
+                resolved.additional_inputs,
+                resolved.movie_annotations,
                 actor.clone(),
                 None,
                 id,
             ),
             None => state.jobs.submit_deferred(
-                request,
-                root,
-                feature_root,
-                additional_roots,
-                additional_inputs,
-                movie_annotations,
+                resolved.request,
+                resolved.input_root,
+                resolved.feature_root,
+                resolved.additional_input_roots,
+                resolved.additional_inputs,
+                resolved.movie_annotations,
                 actor.clone(),
                 None,
             ),
         }
     } else {
         state.jobs.submit(
-            request,
-            root,
-            feature_root,
-            additional_roots,
-            additional_inputs,
-            movie_annotations,
+            resolved.request,
+            resolved.input_root,
+            resolved.feature_root,
+            resolved.additional_input_roots,
+            resolved.additional_inputs,
+            resolved.movie_annotations,
             actor.clone(),
             None,
         )
     }
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     state
         .auth
         .audit(&actor, "job.submit", &job.id)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
 pub(super) async fn job_detail(
     State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<JobDetail>, ApiError> {
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+) -> Result<Json<JobDetail>, CanonicalApiError> {
+    let id = path.id;
     state
         .jobs
         .detail(&id)
         .map(Json)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))
+        .map_err(|message| CanonicalApiError::from((StatusCode::NOT_FOUND, message)))
 }
 
 pub(super) async fn job_progress(
     State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<Option<JobRunProgress>>, ApiError> {
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+) -> Result<Json<Option<JobRunProgress>>, CanonicalApiError> {
+    let id = path.id;
     state
         .jobs
         .progress(&id)
         .map(Json)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
 }
 
 pub(super) async fn job_events(
     State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-    Query(query): Query<JobEventsQuery>,
-) -> Result<Json<JobEventPage>, ApiError> {
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+    Query(query): Query<newvolim_api_contracts::endpoints::JobEventsQuery>,
+) -> Result<Json<JobEventPage>, CanonicalApiError> {
+    let id = path.id;
     state
         .jobs
         .events(&id, query.since, query.limit)
         .map(Json)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
 }
 
 pub(super) async fn job_stdout(
     State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-    Query(query): Query<JobLogQuery>,
-) -> Result<Json<JobLogSlice>, ApiError> {
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+    Query(query): Query<newvolim_api_contracts::endpoints::JobLogQuery>,
+) -> Result<Json<JobLogSlice>, CanonicalApiError> {
+    let id = path.id;
     job_log(&state, &id, "stdout", query).map(Json)
 }
 
 pub(super) async fn job_stderr(
     State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-    Query(query): Query<JobLogQuery>,
-) -> Result<Json<JobLogSlice>, ApiError> {
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+    Query(query): Query<newvolim_api_contracts::endpoints::JobLogQuery>,
+) -> Result<Json<JobLogSlice>, CanonicalApiError> {
+    let id = path.id;
     job_log(&state, &id, "stderr", query).map(Json)
 }
 
@@ -1503,29 +2091,32 @@ fn job_log(
     state: &AppState,
     id: &str,
     stream: &str,
-    query: JobLogQuery,
-) -> Result<JobLogSlice, ApiError> {
+    query: newvolim_api_contracts::endpoints::JobLogQuery,
+) -> Result<JobLogSlice, CanonicalApiError> {
     state
         .jobs
         .log(id, stream, query.offset, query.limit)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
 }
 
 pub(super) async fn job_artifact(
     State(state): State<AppState>,
-    AxumPath((id, name)): AxumPath<(String, String)>,
-) -> Result<Response, ApiError> {
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobArtifactPath>,
+) -> Result<BinaryRouteResponse<endpoints::LegacyJobsArtifact>, CanonicalApiError> {
+    let newvolim_api_contracts::endpoints::JobArtifactPath { id, name } = path;
     let path = state
         .jobs
         .artifact_path(&id, &name)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
     let file = tokio::fs::File::open(&path)
         .await
-        .map_err(|error| (StatusCode::NOT_FOUND, error.to_string()))?;
+        .map_err(|error| CanonicalApiError::new(StatusCode::NOT_FOUND, error.to_string()))?;
     let length = file
         .metadata()
         .await
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+        .map_err(|error| {
+            CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+        })?
         .len();
     let content_type = if name.ends_with(".mp4") {
         "video/mp4"
@@ -1540,102 +2131,111 @@ pub(super) async fn job_artifact(
     } else {
         "application/octet-stream"
     };
-    Response::builder()
+    let response = Response::builder()
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_LENGTH, length)
         .header(header::CONTENT_DISPOSITION, "attachment")
         .body(Body::from_stream(ReaderStream::new(file)))
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
+        .map_err(|error| {
+            CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+        })?;
+    BinaryRouteResponse::<endpoints::LegacyJobsArtifact>::from_response(response)
 }
 
 pub(super) async fn cancel_job(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<JobSummary>, ApiError> {
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+) -> Result<Json<JobSummary>, CanonicalApiError> {
+    let id = path.id;
     let summary = state
         .jobs
         .cancel(&id)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     state
         .auth
         .audit(&identity.0, "job.cancel", &id)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     Ok(Json(summary))
 }
 
 pub(super) async fn pause_job(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<JobSummary>, ApiError> {
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+) -> Result<Json<JobSummary>, CanonicalApiError> {
+    let id = path.id;
     let summary = state
         .jobs
         .pause(&id)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     state
         .auth
         .audit(&identity.0, "job.pause", &id)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     Ok(Json(summary))
 }
 
 pub(super) async fn resume_job(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<JobSummary>, ApiError> {
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+) -> Result<Json<JobSummary>, CanonicalApiError> {
+    let id = path.id;
     let summary = state
         .jobs
         .resume(&id)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     state
         .auth
         .audit(&identity.0, "job.resume", &id)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     Ok(Json(summary))
 }
 
 pub(super) async fn approve_job_review(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<JobSummary>, ApiError> {
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+) -> Result<Json<JobSummary>, CanonicalApiError> {
+    let id = path.id;
     let summary = state
         .jobs
         .approve_review(&id)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     state
         .auth
         .audit(&identity.0, "job.review_approve", &id)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     Ok(Json(summary))
 }
 
 pub(super) async fn reject_job_review(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<JobSummary>, ApiError> {
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+) -> Result<Json<JobSummary>, CanonicalApiError> {
+    let id = path.id;
     let summary = state
         .jobs
         .reject_review(&id)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     state
         .auth
         .audit(&identity.0, "job.review_reject", &id)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     Ok(Json(summary))
 }
 
 pub(super) async fn job_label_preview(
     State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<JobLabelPreviewSummary>, ApiError> {
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+) -> Result<Json<JobLabelPreviewSummary>, CanonicalApiError> {
+    let id = path.id;
     let (staging, input_dataset) = state
         .jobs
         .review_label_staging(&id)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let features = state.features.clone();
     let levels = scoped_blocking(move || features.staged_label_levels(&staging))
         .await
@@ -1645,7 +2245,7 @@ pub(super) async fn job_label_preview(
                 "job label preview discovery task failed".into(),
             )
         })?
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let shape_xyz = levels.first().copied().ok_or_else(|| {
         (
             StatusCode::BAD_REQUEST,
@@ -1662,13 +2262,19 @@ pub(super) async fn job_label_preview(
 
 pub(super) async fn job_label_preview_tile(
     State(state): State<AppState>,
-    AxumPath((id, level, tile_x, tile_y)): AxumPath<(String, usize, u32, u32)>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPreviewTilePath>,
     Query(query): Query<LabelTileQuery>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<BinaryRouteResponse<endpoints::LegacyJobsPreviewTile>, CanonicalApiError> {
+    let newvolim_api_contracts::endpoints::JobPreviewTilePath {
+        id,
+        level,
+        tile_x,
+        tile_y,
+    } = path;
     let (staging, _) = state
         .jobs
         .review_label_staging(&id)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let features = state.features.clone();
     let png = scoped_blocking(move || {
         features.staged_label_tile(
@@ -1689,28 +2295,29 @@ pub(super) async fn job_label_preview_tile(
             "job label preview tile task failed".into(),
         )
     })?
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
-    Ok((
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+    BinaryRouteResponse::<endpoints::LegacyJobsPreviewTile>::from_parts(
         [
             (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
             (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
         ],
         png,
-    ))
+    )
 }
 
 pub(super) async fn job_label_preview_plane_tile(
     State(state): State<AppState>,
-    AxumPath((id, plane, level, cut, tile_u, tile_v)): AxumPath<(
-        String,
-        String,
-        usize,
-        u32,
-        u32,
-        u32,
-    )>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPreviewPlaneTilePath>,
     Query(query): Query<LabelTileQuery>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<BinaryRouteResponse<endpoints::LegacyJobsPreviewPlaneTile>, CanonicalApiError> {
+    let newvolim_api_contracts::endpoints::JobPreviewPlaneTilePath {
+        id,
+        plane,
+        level,
+        cut,
+        tile_u,
+        tile_v,
+    } = path;
     let plane = OrthogonalPlane::from_route_token(&plane).ok_or_else(|| {
         (
             StatusCode::BAD_REQUEST,
@@ -1720,7 +2327,7 @@ pub(super) async fn job_label_preview_plane_tile(
     let (staging, _) = state
         .jobs
         .review_label_staging(&id)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let features = state.features.clone();
     let png = scoped_blocking(move || {
         features.staged_label_plane_tile(
@@ -1742,174 +2349,102 @@ pub(super) async fn job_label_preview_plane_tile(
             "job label preview plane tile task failed".into(),
         )
     })?
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
-    Ok((
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+    BinaryRouteResponse::<endpoints::LegacyJobsPreviewPlaneTile>::from_parts(
         [
             (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
             (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
         ],
         png,
-    ))
+    )
 }
 
 pub(super) async fn retry_job_cleanup(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<JobSummary>, ApiError> {
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+) -> Result<Json<JobSummary>, CanonicalApiError> {
+    let id = path.id;
     let summary = state
         .jobs
         .retry_cleanup(&id)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     state
         .auth
         .audit(&identity.0, "job.retry_cleanup", &id)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     Ok(Json(summary))
 }
 
 pub(super) async fn retry_job(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<(StatusCode, Json<JobSummary>), ApiError> {
-    let (request, _, additional_inputs) = state
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+) -> Result<(StatusCode, Json<JobSummary>), CanonicalApiError> {
+    let id = path.id;
+    let (request, _, _legacy_additional_inputs) = state
         .jobs
         .retry_request(&id)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
-    let conversion_root = if request.definition_id == job_store::CONVERT_OMEZARR_DEFINITION {
-        let payload: newvolim_protocol::ConvertOmeZarrJobPayload =
-            serde_json::from_value(request.payload.clone()).map_err(|error| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid conversion payload: {error}"),
-                )
-            })?;
-        Some(
-            state
-                .uploads
-                .completed_root(&payload.upload_id, &identity.0)
-                .map_err(|message| (StatusCode::BAD_REQUEST, message))?,
-        )
-    } else {
-        None
-    };
-    let root = match conversion_root {
-        Some(root) => root,
-        None => state.resolve_dataset(&request.input_dataset)?,
-    };
-    let feature_root = if request.definition_id == job_store::CONVERT_OMEZARR_DEFINITION {
-        root.clone()
-    } else {
-        state.resolve_features(&request.input_dataset)?
-    };
-    let additional_roots = if request.definition_id == job_store::BUILD_COLLECTION_DEFINITION {
-        additional_inputs
-            .iter()
-            .map(|input| state.resolve_features(&input.dataset_id.0))
-            .collect::<Result<Vec<_>, _>>()?
-    } else if request.definition_id == BuiltinJobDefinition::RegisterMerge.id() {
-        let payload: newvolim_protocol::RegisterMergeJobPayload =
-            serde_json::from_value(request.payload.clone()).map_err(|error| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid registration payload: {error}"),
-                )
-            })?;
-        payload
-            .moving_datasets
-            .iter()
-            .map(|dataset| state.resolve_dataset(dataset))
-            .collect::<Result<Vec<_>, _>>()?
-    } else if request.definition_id == job_store::MOVIE_RENDER_DEFINITION {
-        let payload: MovieRenderJobPayload = serde_json::from_value(request.payload.clone())
-            .map_err(|error| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid movie payload: {error}"),
-                )
-            })?;
-        let project = payload.project.ok_or_else(|| {
-            (
-                StatusCode::BAD_REQUEST,
-                "movie payload has no frozen project".to_owned(),
-            )
-        })?;
-        project
-            .scene_keyframes
-            .first()
-            .into_iter()
-            .flat_map(|keyframe| &keyframe.scene.layers)
-            .filter(|layer| layer.kind == newvolim_protocol::MovieLayerKind::Image)
-            .filter_map(|layer| layer.source_dataset.as_deref())
-            .skip(1)
-            .map(|dataset| state.resolve_dataset(dataset))
-            .collect::<Result<Vec<_>, _>>()?
-    } else {
-        Vec::new()
-    };
-    let movie_annotations = if request.definition_id == job_store::MOVIE_RENDER_DEFINITION {
-        Some(
-            state
-                .annotations
-                .layers(request.input_dataset.as_str(), &feature_root)
-                .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
-        )
-    } else {
-        None
-    };
+        .map_err(|message| CanonicalApiError::from((StatusCode::BAD_REQUEST, message)))?;
+    // Compatibility-only V1 retry pins are intentionally ignored here.  Their dataset IDs remain
+    // in the canonical payload, and the same definition evaluator used for new submissions
+    // resolves fresh immutable pins and rejects changed/incompatible publications.
+    let resolved = resolve_submission(state.clone(), &identity, request)
+        .await
+        .map_err(CanonicalApiError::from)?;
     let job = state
         .jobs
         .submit(
-            request,
-            root,
-            feature_root,
-            additional_roots,
-            additional_inputs,
-            movie_annotations,
-            identity.0,
+            resolved.request,
+            resolved.input_root,
+            resolved.feature_root,
+            resolved.additional_input_roots,
+            resolved.additional_inputs,
+            resolved.movie_annotations,
+            identity.0.clone(),
             Some(id),
         )
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::from((StatusCode::BAD_REQUEST, message)))?;
     state
         .auth
         .audit(&job.submitter, "job.retry", &job.id)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(canonical_internal)?;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
 pub(super) async fn clear_job(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<StatusCode, ApiError> {
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+) -> Result<StatusCode, CanonicalApiError> {
+    let id = path.id;
     let detail = state
         .jobs
         .detail(&id)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     state
         .jobs
         .clear(&id)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     state
         .auth
         .record_job_tombstone(&detail, &identity.0)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     state
         .auth
         .audit(&identity.0, "job.clear", &id)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub(super) async fn clear_completed_jobs(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
-) -> Result<Json<Vec<String>>, ApiError> {
+) -> Result<Json<Vec<String>>, CanonicalApiError> {
     let (cleared, retired_directories) = state
         .jobs
         .clear_completed()
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     if !retired_directories.is_empty() {
         tokio::task::spawn_blocking(move || {
             for directory in retired_directories {
@@ -1925,7 +2460,7 @@ pub(super) async fn clear_completed_jobs(
     state
         .auth
         .record_job_tombstones(&cleared, &identity.0)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     Ok(Json(
         cleared
             .into_iter()

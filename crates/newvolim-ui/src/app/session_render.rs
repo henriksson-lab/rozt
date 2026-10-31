@@ -1,30 +1,139 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::http_client::{get_route, get_route_bytes, post_route, put_route};
+use super::measurement_store::ObjectMarkerCacheKey;
+use super::render_identity::{
+    VolumeChannelProfileKey, VolumeLayerProfileId, VolumePresentationKey, VolumeProfileKey,
+    VolumeRenderingMode,
+};
+use super::{
+    api, camera, dispatch_on_gpu, effective_placement, fetch_chunks, install_shader,
+    interaction_settle_delay_ms, is_unrenderable_message, js_error, physical_size,
+    projected_annotations_from_words, read_view_position_text, scaled_preview_size,
+    scene_webgpu_present, selected_object_id, should_present_server_volume_frame, spawn_local,
+    unrenderable_text, write_browser_clipboard, write_legacy_browser_clipboard, Arc,
+    BinaryVolumeFrame, CachedVolumeFrame, Camera, ClipboardViewPosition, DatasetCommand, HashMap,
+    HashSet, ObjectDisplayMode, PaneContent, PaneId, PaneLayout, PanePreset, Plane, Rc, RefCell,
+    Renderer, RequestToken, ResourceLifecycle, Session, Socket, ViewMode, VolumeFramePresentation,
+    VolumeInteractionProfile, VolumeInteractionTelemetry, VolumeRequestStart, CHUNK_CACHE_WORDS,
+    INTERACTION_SCALE_RANGE, INTERACTION_TARGET_MS, MIN_VOLUME_ZOOM,
+};
+use crate::api::{
+    decode_websocket_binary, decode_websocket_text, encode_websocket_binary, frames_socket_url,
+    normalized_focus_xyz, route_target, ChannelEdit, DatasetId, GateClause, GateDefinition,
+    ImageChannelDisplayState, ImageInstanceDisplayState, ImageInstanceDisplayStateRequest,
+    LayerChannelSummary, MovieLayerState, MovieProjection, ObjectOverlayRequest, RangeGate,
+    RouteTarget, SamMaskCandidate, SamPreviewResponse, SceneSettings, SelectedLabel3dRequest,
+    SelectedLabel3dSelection, SocketReply, TileDisplayRecipe,
+};
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
+
+#[allow(clippy::too_many_arguments)]
+fn scene_plan_target(
+    origin: &str,
+    dataset: &str,
+    width: u32,
+    height: u32,
+    zoom: f32,
+    orientation: [f32; 4],
+    focus_xyz: Option<[f32; 3]>,
+    excluded_channels: &[(u64, usize)],
+    isosurfaces: &[(u64, usize, f32)],
+    levels: Option<&[u32]>,
+    recipe: &TileDisplayRecipe,
+) -> Result<api::RouteTarget<newvolim_api_contracts::endpoints::LegacyPortablePlan>, String> {
+    api::route_target::<newvolim_api_contracts::endpoints::LegacyPortablePlan>(
+        origin,
+        &newvolim_api_contracts::endpoints::DatasetPath {
+            dataset: dataset.to_owned(),
+        },
+        &newvolim_protocol::ScenePlanQuery {
+            recipe: Some(newvolim_protocol::QueryValueV1(recipe.clone())),
+            width,
+            height,
+            timepoint: None,
+            orbit_x: 0,
+            orbit_y: 0,
+            zoom,
+            orientation: Some(newvolim_protocol::QueryValueV1(orientation)),
+            focus_xyz: focus_xyz.map(newvolim_protocol::QueryValueV1),
+            levels: levels.map(|values| newvolim_protocol::QueryValueV1(values.to_vec())),
+            excluded_channels: (!excluded_channels.is_empty())
+                .then(|| newvolim_protocol::QueryValueV1(excluded_channels.to_vec())),
+            isosurfaces: (!isosurfaces.is_empty())
+                .then(|| newvolim_protocol::QueryValueV1(isosurfaces.to_vec())),
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn annotation_projection_target(
+    origin: &str,
+    dataset: &str,
+    width: u32,
+    height: u32,
+    zoom: f32,
+    orientation: [f32; 4],
+    focus_xyz: Option<[f32; 3]>,
+    recipe: &TileDisplayRecipe,
+    layers: &[MovieLayerState],
+) -> Result<api::RouteTarget<newvolim_api_contracts::endpoints::LegacyAnnotationsProjection>, String>
+{
+    api::route_target::<newvolim_api_contracts::endpoints::LegacyAnnotationsProjection>(
+        origin,
+        &newvolim_api_contracts::endpoints::DatasetPath {
+            dataset: dataset.to_owned(),
+        },
+        &newvolim_protocol::AnnotationSceneQuery {
+            annotation_visibility: Some(newvolim_protocol::QueryValueV1(layers.to_vec())),
+            recipe: Some(newvolim_protocol::QueryValueV1(recipe.clone())),
+            width,
+            height,
+            orbit_x: 0,
+            orbit_y: 0,
+            zoom,
+            orientation: Some(newvolim_protocol::QueryValueV1(orientation)),
+            focus_xyz: focus_xyz.map(newvolim_protocol::QueryValueV1),
+        },
+    )
+}
 
 impl Session {
     pub(super) fn refresh_settings(self) {
-        let Some(dataset) = self.dataset.get_untracked() else {
+        let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let url = settings_url(&self.origin.get_untracked(), &dataset);
+        let commands = self.workspace_store().commands();
+        let runtime = self.dataset_runtime();
         spawn_local(async move {
-            match get_json::<SceneSettings>(&url).await {
-                Ok(settings) => {
-                    if self.dataset.get_untracked().as_ref() == Some(&dataset) {
-                        self.depth_scale.set(settings.depth_scale);
-                        self.workspace.timepoint.set(settings.timepoint);
-                        self.workspace
-                            .timepoint_count
-                            .set(settings.timepoint_count.max(1));
-                        self.time_selection_policy
-                            .set(settings.time_selection_policy);
-                    }
+            let result = async {
+                let target =
+                    api::route_target::<newvolim_api_contracts::endpoints::GetSceneSettings>(
+                        &identity.origin,
+                        &newvolim_api_contracts::endpoints::DatasetPath {
+                            dataset: identity.route_name.clone(),
+                        },
+                        &newvolim_protocol::NoParameters {},
+                    )?;
+                get_route(&target).await
+            }
+            .await;
+            match result {
+                Ok(settings) if self.accepts_workspace_request(&identity) => {
+                    runtime.apply(super::DatasetRuntimeCommand::DepthScaleChanged(
+                        settings.depth_scale,
+                    ));
+                    commands
+                        .clone()
+                        .dispatch(DatasetCommand::TimepointSelected(settings.timepoint));
+                    commands.dispatch(DatasetCommand::TimeAxisLoaded(settings.timepoint_count));
+                    self.time_selection_policy
+                        .set(settings.time_selection_policy);
                 }
-                Err(message) => {
-                    if self.dataset.get_untracked().as_ref() == Some(&dataset) {
-                        self.fail(message);
-                    }
+                Ok(_) => {}
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.fail(message.to_string())
                 }
+                Err(_) => {}
             }
         });
     }
@@ -33,8 +142,8 @@ impl Session {
     /// YZ panes, and the 3D markers.
     pub(super) fn reload_timed_objects(self) {
         let timed = self
-            .measurements
-            .object_layers
+            .measurement_store()
+            .object_layers()
             .get_untracked()
             .into_iter()
             .filter(|layer| layer.visible && layer.summary.timepoints.is_some())
@@ -43,12 +152,7 @@ impl Session {
         if timed.is_empty() {
             return;
         }
-        for (plane, bounds) in self
-            .measurements
-            .last_plane_object_bounds
-            .get_value()
-            .iter()
-        {
+        for (plane, bounds) in self.measurement_store().last_plane_object_bounds().iter() {
             if let Some(bounds) = *bounds {
                 for name in &timed {
                     self.load_object_layer(name.clone(), bounds, 0, plane);
@@ -59,17 +163,18 @@ impl Session {
 
     pub(super) fn current_settings(self) -> SceneSettings {
         SceneSettings {
-            depth_scale: self.depth_scale.get_untracked(),
-            timepoint: self.workspace.timepoint.get_untracked(),
-            timepoint_count: self.workspace.timepoint_count.get_untracked(),
+            depth_scale: self.dataset_runtime().depth_scale().get_untracked(),
+            timepoint: self.workspace_store().timepoint.get_untracked(),
+            timepoint_count: self.workspace_store().timepoint_count.get_untracked(),
             time_selection_policy: self.time_selection_policy.get_untracked(),
         }
     }
 
     pub(super) fn queue_settings(self) {
         let settings = self.current_settings();
-        if self.render.settings_inflight.get_value() {
-            self.render.settings_dirty.set_value(Some(settings));
+        if self.render_store().settings_inflight() {
+            self.render_store()
+                .apply(super::RenderCommand::SettingsQueued(settings));
             return;
         }
         self.post_settings(settings);
@@ -79,20 +184,36 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let url = settings_url(&self.origin.get_untracked(), &identity.route_name);
-        self.render.settings_inflight.set_value(true);
+        let commands = self.workspace_store().commands();
+        let runtime = self.dataset_runtime();
+        self.render_store()
+            .apply(super::RenderCommand::SettingsWriteStarted);
         self.update_busy();
         spawn_local(async move {
-            match post_json::<SceneSettings, _>(&url, &wanted).await {
+            let result = async {
+                let target =
+                    api::route_target::<newvolim_api_contracts::endpoints::SetSceneSettings>(
+                        &identity.origin,
+                        &newvolim_api_contracts::endpoints::DatasetPath {
+                            dataset: identity.route_name.clone(),
+                        },
+                        &newvolim_protocol::NoParameters {},
+                    )?;
+                post_route(&target, &wanted).await
+            }
+            .await;
+            match result {
                 Ok(settings) => {
                     if self.accepts_workspace_request(&identity)
-                        && self.render.settings_dirty.get_value().is_none()
+                        && self.render_store().settings_dirty().is_none()
                     {
-                        self.depth_scale.set(settings.depth_scale);
-                        self.workspace.timepoint.set(settings.timepoint);
-                        self.workspace
-                            .timepoint_count
-                            .set(settings.timepoint_count.max(1));
+                        runtime.apply(super::DatasetRuntimeCommand::DepthScaleChanged(
+                            settings.depth_scale,
+                        ));
+                        commands
+                            .clone()
+                            .dispatch(DatasetCommand::TimepointSelected(settings.timepoint));
+                        commands.dispatch(DatasetCommand::TimeAxisLoaded(settings.timepoint_count));
                         self.time_selection_policy
                             .set(settings.time_selection_policy);
                     }
@@ -100,21 +221,25 @@ impl Session {
                         self.error.set(None);
                     }
                 }
-                Err(message) if self.accepts_workspace_request(&identity) => self.fail(message),
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.fail(message.to_string())
+                }
                 Err(_) => {}
             }
             if !self.accepts_workspace_request(&identity) {
                 return;
             }
-            self.render.settings_inflight.set_value(false);
+            self.render_store()
+                .apply(super::RenderCommand::SettingsWriteFinished);
             self.update_busy();
-            if let Some(next) = self.render.settings_dirty.get_value() {
-                self.render.settings_dirty.set_value(None);
+            if let Some(next) = self.render_store().settings_dirty() {
+                self.render_store()
+                    .apply(super::RenderCommand::SettingsQueueDrained);
                 self.post_settings(next);
             } else {
                 if self.accepts_workspace_request(&identity) {
-                    self.render.ortho_dirty.set_value(false);
-                    self.request_orthogonal();
+                    self.render_store()
+                        .apply(super::RenderCommand::OrthoSynchronized);
                     self.request_volume();
                     self.refresh_line_profile();
                 }
@@ -123,13 +248,12 @@ impl Session {
     }
 
     pub(super) fn open_socket(self) {
-        let generation = self.render.socket_generation.get_value().wrapping_add(1);
-        self.render.socket_generation.set_value(generation);
-        self.render.volume_last_presented_request.set_value(0);
+        let generation = self.render_store().begin_socket_session();
         // The server's immutable scene map belongs to one WebSocket connection. Never carry the
         // client's "installed" memo across a replacement socket, even when the dataset and scene
         // happen to be byte-for-byte identical.
-        self.render.volume_wire_scene.set_value(None);
+        self.render_store()
+            .apply(super::RenderCommand::SocketSceneCleared);
         let url = frames_socket_url(&self.origin.get());
         let ws = match web_sys::WebSocket::new(&url) {
             Ok(ws) => ws,
@@ -147,7 +271,7 @@ impl Session {
         let on_open = {
             let socket = socket.clone();
             Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
-                if self.render.socket_generation.get_value() != generation {
+                if self.render_store().socket_generation() != generation {
                     return;
                 }
                 socket.borrow_mut().open = true;
@@ -161,7 +285,7 @@ impl Session {
         closures.push(on_open);
 
         let on_message = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
-            if self.render.socket_generation.get_value() != generation {
+            if self.render_store().socket_generation() != generation {
                 return;
             }
             let Ok(event) = event.dyn_into::<web_sys::MessageEvent>() else {
@@ -169,13 +293,17 @@ impl Session {
             };
             let data = event.data();
             if let Some(text) = data.as_string() {
-                match serde_json::from_str::<SocketReply>(&text) {
+                match api::decode_websocket_text::<newvolim_api_contracts::endpoints::FrameSocket>(
+                    &text,
+                ) {
                     Ok(reply) => self.handle_reply(reply),
                     Err(error) => self.fail(format!("frame socket sent invalid JSON: {error}")),
                 }
             } else if let Ok(buffer) = data.dyn_into::<js_sys::ArrayBuffer>() {
                 let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
-                match BinaryVolumeFrame::decode(&bytes) {
+                match api::decode_websocket_binary::<newvolim_api_contracts::endpoints::FrameSocket>(
+                    &bytes,
+                ) {
                     Ok(frame) => self.handle_binary_volume_frame(frame),
                     Err(error) => {
                         self.fail(format!("frame socket sent invalid binary data: {error}"))
@@ -187,17 +315,21 @@ impl Session {
         closures.push(on_message);
 
         let on_close = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
-            if self.render.socket_generation.get_value() != generation {
+            if self.render_store().socket_generation() != generation {
                 return;
             }
-            self.render.socket.set_value(None);
-            self.render.volume_wire_scene.set_value(None);
-            self.render
-                .volume_lifecycle
-                .update_value(ResourceLifecycle::reset);
-            self.render.browser_request.set_value(None);
-            self.render.volume_request_start.set_value(None);
-            self.render.volume_last_presented_request.set_value(0);
+            self.render_store()
+                .apply(super::RenderCommand::SocketDetached);
+            self.render_store()
+                .apply(super::RenderCommand::SocketSceneCleared);
+            self.render_store()
+                .apply(super::RenderCommand::LifecycleReset);
+            self.render_store()
+                .apply(super::RenderCommand::BrowserRequestFinished);
+            self.render_store()
+                .apply(super::RenderCommand::RequestTrackingFinished);
+            self.render_store()
+                .apply(super::RenderCommand::PresentedRequestAdvanced(0));
             self.update_busy();
             if self.dataset.get_untracked().is_none() {
                 return;
@@ -205,11 +337,10 @@ impl Session {
             self.status.set("Frame socket closed; reconnecting…".into());
             spawn_local(async move {
                 gloo_timers::future::TimeoutFuture::new(750).await;
-                if self.render.socket_generation.get_value() == generation
+                if self.render_store().socket_generation() == generation
                     && self.dataset.get_untracked().is_some()
                 {
                     self.open_socket();
-                    self.request_orthogonal();
                     self.request_volume();
                 }
             });
@@ -218,7 +349,7 @@ impl Session {
         closures.push(on_close);
 
         let on_error = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
-            if self.render.socket_generation.get_value() == generation
+            if self.render_store().socket_generation() == generation
                 && self.dataset.get_untracked().is_some()
             {
                 self.status.set("Frame socket error; reconnecting…".into());
@@ -228,80 +359,119 @@ impl Session {
         closures.push(on_error);
 
         socket.borrow_mut()._closures = closures;
-        self.render.socket.set_value(Some(socket));
+        self.render_store()
+            .apply(super::RenderCommand::SocketAttached(socket));
     }
 
-    pub(super) fn socket_send_binary(self, bytes: Vec<u8>) {
-        let Some(socket) = self.render.socket.get_value() else {
-            return;
+    pub(super) fn socket_send_binary(
+        self,
+        message: newvolim_protocol::FrameSocketBinaryCommand,
+    ) -> Result<(), String> {
+        let bytes = api::encode_websocket_binary::<newvolim_api_contracts::endpoints::FrameSocket>(
+            &message,
+        )?;
+        let Some(socket) = self.render_store().socket() else {
+            return Ok(());
         };
         let mut inner = socket.borrow_mut();
         if inner.open {
             if let Err(error) = inner.ws.send_with_u8_array(&bytes) {
-                drop(inner);
-                self.fail(format!("frame socket binary send: {error:?}"));
+                return Err(format!("frame socket binary send: {error:?}"));
             }
         } else {
             inner.queued_binary.push(bytes);
         }
+        Ok(())
     }
 
     pub(super) fn next_request_id(self) -> u64 {
-        let id = self.render.next_request.get_value();
-        self.render.next_request.set_value(id + 1);
-        id
+        self.render_store().allocate_request_id()
     }
 
     /// The volume frame for the current camera: from the server over the socket, or rendered
     /// here from the server's scene packet.
-    pub(super) fn frame_presentation_key(self) -> String {
-        serde_json::to_string(&(
-            self.dataset.get_untracked(),
-            self.workspace.layers.get_untracked(),
-            self.current_scientific_scene(),
-            self.image_volume_visible.get_untracked(),
-            self.instance_overlay_requests(),
-        ))
-        .unwrap_or_default()
+    pub(super) fn frame_presentation_key(self) -> VolumePresentationKey {
+        let scene = self.current_scientific_scene();
+        let identity = self.workspace_store().identity.get_untracked();
+        VolumePresentationKey {
+            dataset: self.dataset.get_untracked(),
+            source_revision: self.workspace_store().source_revision.get_untracked(),
+            workspace_token: identity.as_ref().map_or(0, |identity| identity.token),
+            orientation: scene.camera.orientation.map(f32::to_bits),
+            focus: scene.camera.focus_xyz.map(f64::to_bits),
+            zoom: scene.camera.zoom.to_bits(),
+            projection: match scene.camera.projection {
+                newvolim_protocol::MovieProjection::Orthographic => 0,
+                newvolim_protocol::MovieProjection::Perspective => 1,
+            },
+            timepoint: scene.timepoint,
+            depth_scale: scene.depth_scale.to_bits(),
+            tile_revision: self.dataset_runtime().tile_generation().get_untracked(),
+            label_content_revision: self
+                .feature_store()
+                .label_content_revision()
+                .get_untracked(),
+            label_presentation_revision: self
+                .feature_store()
+                .label_presentation_revision()
+                .get_untracked(),
+            object_presentation_revision: self
+                .measurement_store()
+                .object_presentation_revision()
+                .get_untracked(),
+            image_volume_visible: self
+                .presentation_store()
+                .image_volume_visible()
+                .get_untracked(),
+            instance_overlay_revision: self.placement_store().overlay_revision().get_untracked(),
+        }
     }
 
     /// Latency learned for one renderer/scene class must not make an unrelated class inherit its
     /// resolution. In particular, an isosurface and a translucent multi-channel volume have very
     /// different ray costs even when they share the same dataset and camera.
-    pub(super) fn volume_interaction_profile_key(self) -> String {
+    pub(super) fn volume_interaction_profile_key(self) -> VolumeProfileKey {
         let scene = self.current_scientific_scene();
         let channels = scene
             .channels
             .into_iter()
             .filter(|channel| channel.enabled && channel.volume_enabled)
-            .map(|channel| {
-                (
-                    channel.dataset_id,
-                    channel.layer_key,
-                    channel.source_index_fallback,
-                    channel.rendering_mode,
-                    channel.isosurface_value.map(f32::to_bits),
-                    channel.opacity.to_bits(),
-                )
+            .map(|channel| VolumeChannelProfileKey {
+                dataset_id: DatasetId(channel.dataset_id),
+                layer: VolumeLayerProfileId(channel.layer_key),
+                source_index: channel.source_index_fallback,
+                rendering_mode: VolumeRenderingMode::from_wire(&channel.rendering_mode),
+                isosurface: channel.isosurface_value.map(f32::to_bits),
+                opacity: channel.opacity.to_bits(),
             })
             .collect::<Vec<_>>();
-        serde_json::to_string(&(
-            self.dataset.get_untracked(),
-            self.renderer.get_untracked() == Renderer::Browser,
-            self.image_volume_visible.get_untracked(),
-            self.depth_scale.get_untracked().to_bits(),
+        VolumeProfileKey {
+            dataset: self.dataset.get_untracked(),
+            browser: self.presentation_store().renderer().get_untracked() == Renderer::Browser,
+            image_volume_visible: self
+                .presentation_store()
+                .image_volume_visible()
+                .get_untracked(),
+            depth_scale: self
+                .dataset_runtime()
+                .depth_scale()
+                .get_untracked()
+                .to_bits(),
             channels,
-            self.selected_label_overlay_requests().len(),
-            self.object_overlay_requests().len(),
-            self.instance_overlay_requests().len(),
-        ))
-        .unwrap_or_default()
+            selected_labels: self.selected_label_overlay_requests().len(),
+            object_overlays: self.object_overlay_requests().len(),
+            instance_overlays: self.instance_overlay_requests().len(),
+        }
     }
 
     /// The 3D object overlays: every visible object layer over the whole dataset extent (the
     /// server decimates above the marker budget), with the layer's colour, size and filters.
     pub(super) fn object_overlay_requests(self) -> Vec<ObjectOverlayRequest> {
-        let shape = self.workspace.voxel_shape.get_untracked().unwrap_or([1; 3]);
+        let shape = self
+            .workspace_store()
+            .voxel_shape
+            .get_untracked()
+            .unwrap_or([1; 3]);
         // Objects may sit on the outer voxel faces (or slightly beyond, for physical tables);
         // a margin keeps them in.
         let extent = [
@@ -313,8 +483,8 @@ impl Session {
             shape[2] as f64 + 1.0,
         ];
         let pixel_ratio = window().device_pixel_ratio().max(0.5) as f32;
-        let editor = self.measurements.gate_editor.get_untracked();
-        let layers = self.measurements.object_layers.get_untracked();
+        let editor = self.measurement_store().gate_editor().get_untracked();
+        let layers = self.measurement_store().object_layers().get_untracked();
         let isolated = layers.iter().find_map(|layer| {
             (layer.visible && layer.isolate_selected_3d)
                 .then(|| selected_object_id(layer).map(|id| (layer.summary.name.clone(), id)))
@@ -359,7 +529,7 @@ impl Session {
                     t: layer
                         .summary
                         .timepoints
-                        .map(|_| self.workspace.timepoint.get_untracked()),
+                        .map(|_| self.workspace_store().timepoint.get_untracked()),
                     name: layer.summary.name.clone(),
                     color: layer.color,
                     opacity: layer.opacity.clamp(0.0, 1.0) as f32,
@@ -368,8 +538,7 @@ impl Session {
                     radius_pixels: Some(layer.size as f32 * 0.5 * pixel_ratio),
                     toggled_only: layer.display_mode == ObjectDisplayMode::Toggled,
                     selected_id,
-                    gate: (!gate.all.is_empty())
-                        .then(|| serde_json::to_string(&gate).expect("gate serializes")),
+                    gate: (!gate.all.is_empty()).then_some(gate),
                     categorical: layer.categorical && layer.color_by.is_some(),
                     trails: selected_id
                         .is_none()
@@ -396,8 +565,8 @@ impl Session {
 
     pub(super) fn selected_label_overlay_requests(self) -> Vec<SelectedLabel3dRequest> {
         let mut requests = Vec::new();
-        for layer in self.features.label_layers.get_untracked() {
-            if layer.highlight_selected_3d {
+        for layer in self.feature_store().label_layers().get_untracked() {
+            if layer.selected_3d.visible() {
                 let selections = layer
                     .selections()
                     .filter(|selected| selected.id != 0)
@@ -414,11 +583,11 @@ impl Session {
                         all: false,
                         selections,
                         color_domain: layer.color_domain.clone(),
-                        shaded: layer.shade_selected_3d,
+                        shaded: layer.selected_3d.shaded(),
                         opacity: 220.0 / 255.0,
-                        surface_only: layer.selected_surface_only,
-                        exclude_volume_boundary: layer.selected_surface_excludes_volume_boundary,
-                        t: self.workspace.timepoint.get_untracked(),
+                        surface_only: layer.selected_3d.surface_only(),
+                        exclude_volume_boundary: layer.selected_3d.excludes_boundary(),
+                        t: self.workspace_store().timepoint.get_untracked(),
                         segment_map_revision: layer
                             .segment_map
                             .as_ref()
@@ -428,17 +597,17 @@ impl Session {
             }
             // The selected subset precedes the complete layer so equal-depth voxels retain the
             // selection style while the complete layer fills every other identity.
-            if layer.show_all_3d {
+            if layer.all_3d.visible() {
                 requests.push(SelectedLabel3dRequest {
                     name: layer.summary.name.clone(),
                     all: true,
                     selections: Vec::new(),
                     color_domain: layer.color_domain.clone(),
-                    shaded: layer.shade_all_3d,
+                    shaded: layer.all_3d.shaded(),
                     opacity: layer.opacity as f32,
-                    surface_only: layer.all_3d_surface_only,
-                    exclude_volume_boundary: layer.all_3d_excludes_volume_boundary,
-                    t: self.workspace.timepoint.get_untracked(),
+                    surface_only: layer.all_3d.surface_only(),
+                    exclude_volume_boundary: layer.all_3d.excludes_boundary(),
+                    t: self.workspace_store().timepoint.get_untracked(),
                     segment_map_revision: layer.segment_map.as_ref().map(|status| status.revision),
                 });
             }
@@ -448,53 +617,50 @@ impl Session {
 
     pub(super) fn render_in_browser(self, dataset: String) {
         if self
-            .render
-            .browser_request
-            .get_value()
-            .is_some_and(|(token, key)| {
-                self.render
-                    .volume_lifecycle
-                    .try_get_value()
-                    .is_some_and(|lifecycle| lifecycle.accepts(token, &key))
-            })
+            .render_store()
+            .browser_request()
+            .is_some_and(|(token, key)| self.render_store().volume_lifecycle().accepts(token, &key))
         {
-            self.render.browser_dirty.set_value(true);
+            self.render_store()
+                .apply(super::RenderCommand::BrowserInvalidated);
             return;
         }
-        let Some(canvas) = self.render.volume_canvas.get_untracked() else {
+        let Some(canvas) = self.render_store().volume_canvas().get_untracked() else {
             return;
         };
         let (width, height) = self
-            .render
-            .volume_pane
+            .render_store()
+            .volume_pane()
             .get_untracked()
             .map(|pane| {
                 let size = physical_size(&pane);
-                if self.render.volume_preview.get_value() {
-                    scaled_preview_size(size, self.render.volume_interactive_scale.get_value())
+                if self.render_store().volume_preview() {
+                    scaled_preview_size(size, self.render_store().volume_interactive_scale())
                 } else {
                     size
                 }
             })
             .unwrap_or((256, 256));
-        let camera = self.camera.get_untracked();
-        let image_volume_visible = self.image_volume_visible.get_untracked();
+        let camera = self.presentation_store().camera().get_untracked();
+        let image_volume_visible = self
+            .presentation_store()
+            .image_volume_visible()
+            .get_untracked();
         let focus_xyz = self
-            .workspace
+            .workspace_store()
             .voxel_shape
             .get_untracked()
             .map(|shape| normalized_focus_xyz(self.effective_volume_focus(), shape));
         let origin = self.origin.get_untracked();
         let presentation_key = self.frame_presentation_key();
         let lifecycle_token = self
-            .render
-            .volume_lifecycle
-            .try_update_value(|lifecycle| lifecycle.request(presentation_key.clone(), "webgpu"))
-            .expect("volume lifecycle exists while the viewer is mounted");
-        self.render
-            .browser_request
-            .set_value(Some((lifecycle_token, presentation_key.clone())));
-        self.render.browser_dirty.set_value(false);
+            .render_store()
+            .request_volume(presentation_key.clone(), "webgpu");
+        self.render_store()
+            .apply(super::RenderCommand::BrowserRequestStarted(
+                lifecycle_token,
+                presentation_key.clone(),
+            ));
         self.update_busy();
         spawn_local(async move {
             let canvas: web_sys::HtmlCanvasElement = canvas.clone();
@@ -513,39 +679,50 @@ impl Session {
                 )
                 .await;
             let current = self
-                .render
-                .volume_lifecycle
-                .try_get_value()
-                .is_some_and(|lifecycle| lifecycle.accepts(lifecycle_token, &presentation_key));
+                .render_store()
+                .volume_lifecycle()
+                .accepts(lifecycle_token, &presentation_key);
             if !current {
                 return;
             }
-            self.render.browser_request.set_value(None);
+            self.render_store()
+                .apply(super::RenderCommand::BrowserRequestFinished);
             match outcome {
                 Ok(summary) => {
-                    self.render.volume_lifecycle.update_value(|lifecycle| {
-                        lifecycle.presenting(lifecycle_token, &presentation_key);
-                    });
+                    self.render_store()
+                        .apply(super::RenderCommand::LifecyclePresenting(
+                            lifecycle_token,
+                            presentation_key.clone(),
+                        ));
                     self.update_busy();
                     self.error.set(None);
                     self.status.set(summary);
-                    if self.render.browser_dirty.get_value() {
+                    if self.render_store().browser_dirty() {
                         self.request_volume();
                     }
                 }
                 Err(message) if is_unrenderable_message(&message) => {
-                    self.render.volume_lifecycle.update_value(|lifecycle| {
-                        lifecycle.fail(lifecycle_token, &presentation_key, message.clone());
-                    });
+                    self.render_store()
+                        .apply(super::RenderCommand::LifecycleFailed(
+                            lifecycle_token,
+                            presentation_key.clone(),
+                            message.clone(),
+                        ));
                     self.update_busy();
                     // The server's frames would fail the same way: show why, do not fall back.
-                    self.volume_unrenderable
-                        .set(Some(unrenderable_text(&message)));
+                    self.dataset_runtime().apply(
+                        super::DatasetRuntimeCommand::VolumeAvailabilityChanged(Some(
+                            unrenderable_text(&message),
+                        )),
+                    );
                 }
                 Err(message) => {
-                    self.render.volume_lifecycle.update_value(|lifecycle| {
-                        lifecycle.fail(lifecycle_token, &presentation_key, message.clone());
-                    });
+                    self.render_store()
+                        .apply(super::RenderCommand::LifecycleFailed(
+                            lifecycle_token,
+                            presentation_key.clone(),
+                            message.clone(),
+                        ));
                     self.update_busy();
                     // No WebGPU, or a failed pass: say so and go back to server frames rather
                     // than leave the 3D pane empty.
@@ -553,7 +730,10 @@ impl Session {
                     self.notice.set(Some(format!(
                         "WebGPU render failed: {message}. Showing server frames."
                     )));
-                    self.renderer.set(Renderer::Server);
+                    self.presentation_store()
+                        .apply(super::PresentationCommand::RendererSelected(
+                            Renderer::Server,
+                        ));
                     self.request_volume();
                 }
             }
@@ -575,43 +755,50 @@ impl Session {
         focus_xyz: Option<[f32; 3]>,
         image_volume_visible: bool,
         lifecycle_token: RequestToken,
-        expected_key: String,
+        expected_key: VolumePresentationKey,
     ) -> Result<String, String> {
         use newvolim_residency::{ChunkCache, ClientResidency, ScenePlan, StepOutcome};
-        let image_recipe =
-            TileDisplayRecipe::from_layers(&self.workspace.layers.get_untracked(), &HashMap::new());
+        let render_stream = newvolim_protocol::RenderStreamId::workspace_volume(
+            self.workspace_store()
+                .identity
+                .get_untracked()
+                .ok_or("browser volume has no active workspace identity")?
+                .token,
+        );
+        let image_recipe = TileDisplayRecipe::from_layers(
+            &self.workspace_store().layers.get_untracked(),
+            &HashMap::new(),
+        );
         install_shader()?;
         let excluded_channels = self
-            .workspace
+            .workspace_store()
             .volume_channel_exclusions
             .get_untracked()
             .into_iter()
             .collect::<Vec<_>>();
         let isosurfaces = self
-            .workspace
+            .workspace_store()
             .volume_channel_isosurfaces
             .get_untracked()
             .into_iter()
             .map(|((layer, channel), value)| (layer, channel, value))
             .collect::<Vec<_>>();
-        let plan: ScenePlan = get_json(&with_image_recipe(
-            scene_plan_url(
-                origin,
-                dataset,
-                width,
-                height,
-                0,
-                0,
-                camera.zoom,
-                Some(camera.orientation),
-                focus_xyz,
-                &excluded_channels,
-                &isosurfaces,
-                None,
-            ),
+        let plan_target = scene_plan_target(
+            origin,
+            dataset,
+            width,
+            height,
+            camera.zoom,
+            camera.orientation,
+            focus_xyz,
+            &excluded_channels,
+            &isosurfaces,
+            None,
             &image_recipe,
-        ))
-        .await?;
+        )?;
+        let plan: ScenePlan = get_route(&plan_target)
+            .await
+            .map_err(|error| error.to_string())?;
         // Every image layer hidden: the plan carries only the camera. Draw the overlays on an
         // empty frame of the same geometry.
         if !image_volume_visible || plan.layers.is_empty() {
@@ -637,14 +824,13 @@ impl Session {
         }
         let mut ray_words = newvolim_residency::ray_words_for_plan(&plan)?;
         let cache = self
-            .render
-            .chunk_cache
-            .get_value()
+            .render_store()
+            .chunk_cache()
             .unwrap_or_else(|| ChunkCache::new(CHUNK_CACHE_WORDS));
         let mut client = ClientResidency::new(plan, &ray_words, cache)?;
         // Filled imported surfaces belong in the ray march: volume in front attenuates them and
         // they attenuate volume behind. Other primitives remain screen overlays.
-        let projection_url = annotation_projection_url(
+        let projection_target = annotation_projection_target(
             origin,
             dataset,
             width,
@@ -652,12 +838,12 @@ impl Session {
             camera.zoom,
             camera.orientation,
             focus_xyz,
-        );
-        let projection_words: Vec<u32> = get_json(&with_annotation_visibility(
-            with_image_recipe(projection_url, &image_recipe),
+            &image_recipe,
             &self.current_scientific_scene().layers,
-        ))
-        .await?;
+        )?;
+        let projection_words: Vec<u32> = get_route(&projection_target)
+            .await
+            .map_err(|error| error.to_string())?;
         let projected_primitives = projected_annotations_from_words(&projection_words)?;
         let (surface_primitives, overlay_primitives): (Vec<_>, Vec<_>) =
             projected_primitives.into_iter().partition(|primitive| {
@@ -729,7 +915,15 @@ impl Session {
                         "Browser residency: pass {passes}, fetching {} chunks…",
                         missing.len()
                     ));
-                    fetch_chunks(origin, dataset, &mut client, &missing, lifecycle_token.0).await?;
+                    fetch_chunks(
+                        origin,
+                        dataset,
+                        &mut client,
+                        &missing,
+                        lifecycle_token.0,
+                        render_stream,
+                    )
+                    .await?;
                 }
                 StepOutcome::ExceedsPortableBound { required_pages } => {
                     let plan = client.plan();
@@ -741,24 +935,22 @@ impl Session {
                                     plan.levels
                                 )
                             })?;
-                    let plan: ScenePlan = get_json(&with_image_recipe(
-                        scene_plan_url(
-                            origin,
-                            dataset,
-                            width,
-                            height,
-                            0,
-                            0,
-                            camera.zoom,
-                            Some(camera.orientation),
-                            focus_xyz,
-                            &excluded_channels,
-                            &isosurfaces,
-                            Some(&coarser),
-                        ),
+                    let target = scene_plan_target(
+                        origin,
+                        dataset,
+                        width,
+                        height,
+                        camera.zoom,
+                        camera.orientation,
+                        focus_xyz,
+                        &excluded_channels,
+                        &isosurfaces,
+                        Some(&coarser),
                         &image_recipe,
-                    ))
-                    .await?;
+                    )?;
+                    let plan: ScenePlan = get_route(&target)
+                        .await
+                        .map_err(|error| error.to_string())?;
                     ray_words = newvolim_residency::ray_words_for_plan(&plan)?;
                     client = ClientResidency::new(plan, &ray_words, client.into_cache())?;
                     client.set_surface_events(surface_events.clone())?;
@@ -787,11 +979,13 @@ impl Session {
         depths: Vec<f32>,
         annotation_primitives: Option<Vec<palace_core::gpu::ProjectedAnnotationPrimitive>>,
         lifecycle_token: RequestToken,
-        expected_key: String,
+        expected_key: VolumePresentationKey,
     ) -> Result<String, String> {
-        let image_recipe =
-            TileDisplayRecipe::from_layers(&self.workspace.layers.get_untracked(), &HashMap::new());
-        if let Some((key, markers)) = self.placement.display_markers.get_untracked() {
+        let image_recipe = TileDisplayRecipe::from_layers(
+            &self.workspace_store().layers.get_untracked(),
+            &HashMap::new(),
+        );
+        if let Some((key, markers)) = self.placement_store().display_markers().get_untracked() {
             if key == self.instance_overlay_key() {
                 let projection = newvolim_residency::points::ProjectionCamera::from(&plan.camera);
                 newvolim_residency::points::overlay_marker_set_with_volume_depth(
@@ -808,31 +1002,56 @@ impl Session {
         let selected_labels = self.selected_label_overlay_requests();
         let mut status = String::new();
         if overlays.is_empty() && selected_labels.is_empty() {
-            self.measurements.object_marker_stats.set(None);
+            self.measurement_store()
+                .apply(super::MeasurementCommand::ObjectMarkerStatsUpdated(None));
         } else {
-            let url = object_markers_url(
-                origin,
-                dataset,
-                &overlays,
-                &selected_labels,
-                newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET,
-                self.measurements.feature_generation.get_untracked(),
-            );
-            let cached = self.measurements.object_marker_cache.with_value(|cache| {
-                cache
-                    .as_ref()
-                    .filter(|(key, _)| *key == url)
-                    .map(|(_, set)| set.clone())
-            });
+            let presentation_revision = self
+                .measurement_store()
+                .object_presentation_revision()
+                .get_untracked();
+            let marker_key = ObjectMarkerCacheKey {
+                tab: self
+                    .tab_owners
+                    .with_value(|owners| owners.current().id.clone()),
+                overlays: overlays.clone(),
+                selected_labels: selected_labels.clone(),
+                budget: newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET,
+                presentation_revision,
+            };
+            let marker_target =
+                api::route_target::<newvolim_api_contracts::endpoints::LegacyObjectsMarkers3d>(
+                    origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: dataset.to_owned(),
+                    },
+                    &newvolim_protocol::ObjectMarkersQuery {
+                        render: Some("markers-v6".into()),
+                        overlays: newvolim_protocol::QueryValueV1(overlays.clone()),
+                        labels: (!selected_labels.is_empty())
+                            .then(|| newvolim_protocol::QueryValueV1(selected_labels.clone())),
+                        budget: Some(newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET),
+                        v: Some(presentation_revision),
+                    },
+                )?;
+            let cached = self
+                .measurement_store()
+                .object_marker_cache()
+                .filter(|(key, _)| *key == marker_key)
+                .map(|(_, set)| set);
             let markers = match cached {
                 Some(markers) => markers,
                 None => {
-                    let bytes = get_bytes(&url).await?;
+                    let bytes = get_route_bytes(&marker_target)
+                        .await
+                        .map_err(|error| error.to_string())?;
                     let markers =
                         std::sync::Arc::new(newvolim_residency::points::MarkerSet::decode(&bytes)?);
-                    self.measurements
-                        .object_marker_cache
-                        .set_value(Some((url, markers.clone())));
+                    self.measurement_store().apply(
+                        super::MeasurementCommand::ObjectMarkerCacheUpdated(Some((
+                            marker_key,
+                            markers.clone(),
+                        ))),
+                    );
                     markers
                 }
             };
@@ -847,9 +1066,10 @@ impl Session {
                 &markers,
             )?;
             let (shown, total) = (markers.shown(), markers.total());
-            self.measurements
-                .object_marker_stats
-                .set(Some((shown, total)));
+            self.measurement_store()
+                .apply(super::MeasurementCommand::ObjectMarkerStatsUpdated(Some((
+                    shown, total,
+                ))));
             let masks = markers.masks.len();
             let contents = match (masks, total) {
                 (0, _) => format!(
@@ -879,7 +1099,7 @@ impl Session {
             let primitives = match annotation_primitives {
                 Some(primitives) => primitives,
                 None => {
-                    let url = annotation_projection_url(
+                    let target = annotation_projection_target(
                         origin,
                         dataset,
                         width,
@@ -887,12 +1107,12 @@ impl Session {
                         camera.zoom,
                         camera.orientation,
                         focus_xyz,
-                    );
-                    let words: Vec<u32> = get_json(&with_annotation_visibility(
-                        with_image_recipe(url, &image_recipe),
+                        &image_recipe,
                         &self.current_scientific_scene().layers,
-                    ))
-                    .await?;
+                    )?;
+                    let words: Vec<u32> = get_route(&target)
+                        .await
+                        .map_err(|error| error.to_string())?;
                     projected_annotations_from_words(&words)?
                 }
             };
@@ -909,10 +1129,9 @@ impl Session {
         }
         if self.frame_presentation_key() != expected_key
             || !self
-                .render
-                .volume_lifecycle
-                .try_get_value()
-                .is_some_and(|lifecycle| lifecycle.accepts(lifecycle_token, &expected_key))
+                .render_store()
+                .volume_lifecycle()
+                .accepts(lifecycle_token, &expected_key)
         {
             return Ok("Discarded a superseded image/camera recipe".into());
         }
@@ -933,10 +1152,10 @@ impl Session {
     pub(super) fn repaint_cached_volume_frame(self) {
         // Browser rendering owns a different canvas and redraw lifecycle. A server frame may
         // remain cached after changing renderer, but must never be painted over that canvas.
-        if self.renderer.get_untracked() != Renderer::Server {
+        if self.presentation_store().renderer().get_untracked() != Renderer::Server {
             return;
         }
-        let Some(frame) = self.render.volume_cached_frame.get_value() else {
+        let Some(frame) = self.render_store().volume_cached_frame() else {
             return;
         };
         self.present_binary_volume_frame(
@@ -958,18 +1177,13 @@ impl Session {
         codec: newvolim_protocol::FrameCodec,
         width: u32,
         height: u32,
-        presentation_key: String,
+        presentation_key: VolumePresentationKey,
         markers: Option<(u64, u64)>,
         request_start: Option<VolumeRequestStart>,
         received_ms: f64,
         server_ms: f64,
     ) {
-        let generation = self
-            .render
-            .volume_decode_generation
-            .get_value()
-            .wrapping_add(1);
-        self.render.volume_decode_generation.set_value(generation);
+        let generation = self.render_store().begin_frame_decode();
         let frame = CachedVolumeFrame {
             color,
             codec,
@@ -998,16 +1212,14 @@ impl Session {
                 .dyn_into::<web_sys::ImageBitmap>()
                 .map_err(js_error)?;
                 let decoded_ms = js_sys::Date::now();
-                if self.render.volume_decode_generation.get_value() != generation
+                if self.render_store().volume_decode_generation() != generation
                     || self.frame_presentation_key() != frame.presentation_key
                     || request_start.as_ref().is_some_and(|start| {
-                        !self
-                            .render
-                            .volume_lifecycle
-                            .try_get_value()
-                            .is_some_and(|lifecycle| {
-                                lifecycle.accepts(start.lifecycle_token, &start.presentation_key)
-                            })
+                        start.owner_token.cancelled()
+                            || !self
+                                .render_store()
+                                .volume_lifecycle()
+                                .accepts(start.lifecycle_token, &start.presentation_key)
                     })
                 {
                     bitmap.close();
@@ -1015,7 +1227,8 @@ impl Session {
                         VolumeFramePresentation::Superseded,
                     );
                 }
-                let Some(canvas) = self.render.volume_server_canvas.get_untracked() else {
+                let Some(canvas) = self.render_store().volume_server_canvas().get_untracked()
+                else {
                     // A fast first frame can beat the reactive pane mount (or arrive while a
                     // layout change remounts it). Keep the valid frame; VolumePane observes its
                     // own canvas mount and repaints it. Treating this as an error used to leave
@@ -1046,23 +1259,25 @@ impl Session {
             .await;
             match result {
                 Ok(VolumeFramePresentation::Drawn { decode_ms, draw_ms }) => {
-                    self.render
-                        .volume_presented_key
-                        .set(Some(frame.presentation_key.clone()));
-                    self.measurements.object_marker_stats.set(frame.markers);
-                    self.render
-                        .volume_cached_frame
-                        .set_value(Some(frame.clone()));
+                    self.render_store()
+                        .apply(super::RenderCommand::PresentedKeyChanged(Some(
+                            frame.presentation_key.clone(),
+                        )));
+                    self.measurement_store().apply(
+                        super::MeasurementCommand::ObjectMarkerStatsUpdated(frame.markers),
+                    );
+                    self.render_store()
+                        .apply(super::RenderCommand::CachedFrameChanged(Some(
+                            frame.clone(),
+                        )));
                     self.error.set(None);
                     let presented_ms = js_sys::Date::now();
                     let present_fps = self
-                        .render
-                        .volume_last_presented_ms
-                        .get_value()
+                        .render_store()
+                        .volume_last_presented_ms()
                         .map(|previous| 1_000.0 / (presented_ms - previous).max(1.0));
-                    self.render
-                        .volume_last_presented_ms
-                        .set_value(Some(presented_ms));
+                    self.render_store()
+                        .apply(super::RenderCommand::FramePresentedAt(presented_ms));
                     let (visible_ms, delivery_ms) = request_start
                         .as_ref()
                         .map(|start| {
@@ -1075,7 +1290,7 @@ impl Session {
                     let fps = present_fps
                         .map(|fps| format!("; presented {fps:.0} fps"))
                         .unwrap_or_default();
-                    let dropped = self.render.volume_superseded_frames.get_value();
+                    let dropped = self.render_store().volume_superseded_frames();
                     let dropped = (dropped > 0)
                         .then(|| format!("; {dropped} superseded"))
                         .unwrap_or_default();
@@ -1086,11 +1301,11 @@ impl Session {
                     });
                 }
                 Ok(VolumeFramePresentation::Superseded) => self
-                    .render
-                    .volume_superseded_frames
-                    .update_value(|count| *count = count.saturating_add(1)),
+                    .render_store()
+                    .apply(super::RenderCommand::SupersededFrameObserved),
                 Ok(VolumeFramePresentation::CanvasPending) => {
-                    self.render.volume_cached_frame.set_value(Some(frame));
+                    self.render_store()
+                        .apply(super::RenderCommand::CachedFrameChanged(Some(frame)));
                 }
                 Err(error) => self.fail(format!("server frame presentation failed: {error}")),
             }
@@ -1101,35 +1316,30 @@ impl Session {
         let received_ms = js_sys::Date::now();
         let request_id = frame.request_id;
         let expected_scene = self
-            .render
-            .volume_wire_scene
-            .get_value()
+            .render_store()
+            .volume_wire_scene()
             .map(|(revision, _)| revision);
         let request_start = self
-            .render
-            .volume_request_start
-            .get_value()
+            .render_store()
+            .volume_request_start()
             .filter(|start| start.request_id == request_id);
         let latest_request = request_start.as_ref().is_some_and(|start| {
-            self.render
-                .volume_lifecycle
-                .try_get_value()
-                .is_some_and(|lifecycle| {
-                    lifecycle.accepts(start.lifecycle_token, &start.presentation_key)
-                })
+            !start.owner_token.cancelled()
+                && self
+                    .render_store()
+                    .volume_lifecycle()
+                    .accepts(start.lifecycle_token, &start.presentation_key)
         });
         if frame.view_generation != request_id
             || expected_scene != Some(frame.scene_revision)
-            || request_id <= self.render.volume_last_presented_request.get_value()
+            || request_id <= self.render_store().volume_last_presented_request()
         {
-            self.render
-                .volume_superseded_frames
-                .update_value(|count| *count = count.saturating_add(1));
+            self.render_store()
+                .apply(super::RenderCommand::SupersededFrameObserved);
             return;
         }
-        self.render
-            .volume_last_presented_request
-            .set_value(request_id);
+        self.render_store()
+            .apply(super::RenderCommand::PresentedRequestAdvanced(request_id));
         let timings = frame.timings;
         let render_ms = f64::from(timings.render_ms);
         let refinement_ms = f64::from(timings.refinement_ms);
@@ -1156,9 +1366,8 @@ impl Session {
                 (frame.progress == newvolim_protocol::FrameProgress::Preview).then(|| {
                     let profile_key = self.volume_interaction_profile_key();
                     let scale = self
-                        .render
-                        .volume_interaction_profiles
-                        .get_value()
+                        .render_store()
+                        .volume_interaction_profiles()
                         .get(&profile_key)
                         .map_or(INTERACTION_SCALE_RANGE.0, |profile| profile.scale);
                     (profile_key, scale, server_ms.max(0.1), 0.0)
@@ -1166,9 +1375,8 @@ impl Session {
             });
         if let Some((profile_key, sample_scale, wall_ms, delivery_ms)) = interaction_sample {
             let old_profile = self
-                .render
-                .volume_interaction_profiles
-                .get_value()
+                .render_store()
+                .volume_interaction_profiles()
                 .get(&profile_key)
                 .copied();
             let smoothed_wall = old_profile
@@ -1186,58 +1394,48 @@ impl Session {
                 delivery_ms,
                 scale: sample_scale,
             };
-            self.render
-                .volume_interaction_profiles
-                .update_value(|profiles| {
-                    profiles.insert(
-                        profile_key,
-                        VolumeInteractionProfile {
-                            scale,
-                            telemetry: Some(telemetry),
-                            settled_ms: old_profile.and_then(|profile| profile.settled_ms),
-                        },
-                    );
+            self.render_store()
+                .apply(super::RenderCommand::InteractionProfileSampled {
+                    key: profile_key,
+                    profile: VolumeInteractionProfile {
+                        scale,
+                        telemetry: Some(telemetry),
+                        settled_ms: old_profile.and_then(|profile| profile.settled_ms),
+                    },
+                    scale,
+                    telemetry,
                 });
-            self.render.volume_interactive_scale.set_value(scale);
-            self.render
-                .volume_interaction_telemetry
-                .set_value(Some(telemetry));
         }
         let server_refining =
             latest_request && frame.progress == newvolim_protocol::FrameProgress::Refining;
         if frame.progress == newvolim_protocol::FrameProgress::Final {
             if let Some(start) = request_start.as_ref().filter(|start| !start.interactive) {
                 let wall_ms = (received_ms - start.started_ms).max(server_ms).max(0.1);
-                self.render
-                    .volume_interaction_profiles
-                    .update_value(|profiles| {
-                        let profile = profiles.entry(start.profile_key.clone()).or_insert(
-                            VolumeInteractionProfile {
-                                scale: INTERACTION_SCALE_RANGE.0,
-                                telemetry: None,
-                                settled_ms: None,
-                            },
-                        );
-                        profile.settled_ms = Some(
-                            profile
-                                .settled_ms
-                                .map_or(wall_ms, |old| old * 0.7 + wall_ms * 0.3),
-                        );
+                self.render_store()
+                    .apply(super::RenderCommand::SettledProfileSampled {
+                        key: start.profile_key.clone(),
+                        wall_ms,
                     });
             }
         }
         if latest_request {
             if let Some(start) = request_start.as_ref() {
-                self.render.volume_lifecycle.update_value(|lifecycle| {
-                    if server_refining {
-                        lifecycle.refining(start.lifecycle_token, &start.presentation_key);
-                    } else {
-                        lifecycle.presenting(start.lifecycle_token, &start.presentation_key);
-                    }
-                });
+                let transition = if server_refining {
+                    super::RenderCommand::LifecycleRefining(
+                        start.lifecycle_token,
+                        start.presentation_key.clone(),
+                    )
+                } else {
+                    super::RenderCommand::LifecyclePresenting(
+                        start.lifecycle_token,
+                        start.presentation_key.clone(),
+                    )
+                };
+                self.render_store().apply(transition);
             }
             if !server_refining {
-                self.render.volume_request_start.set_value(None);
+                self.render_store()
+                    .apply(super::RenderCommand::RequestTrackingFinished);
             }
         }
         let presentation_key = self.frame_presentation_key();
@@ -1250,8 +1448,12 @@ impl Session {
             return;
         }
         let markers = frame.objects_shown.zip(frame.objects_total);
-        let first_frame_for_key = self.render.volume_presented_key.get_untracked().as_deref()
-            != Some(presentation_key.as_str());
+        let first_frame_for_key = self
+            .render_store()
+            .volume_presented_key()
+            .get_untracked()
+            .as_ref()
+            != Some(&presentation_key);
         let transport_bytes = frame.color.len()
             + frame.depth.as_ref().map_or(0, Vec::len)
             + newvolim_protocol::VOLUME_HEADER_BYTES;
@@ -1279,10 +1481,8 @@ impl Session {
                 received_ms,
                 server_total_ms,
             );
-            let interaction = self
-                .render
-                .volume_interaction_telemetry
-                .get_value()
+            let interaction = self.render_store()
+                .volume_interaction_telemetry()
                 .map(|value| {
                     format!(
                         "; interaction {:.0} ms ({:.0} fps) at {:.0}% · server {:.0} ms, delivery {:.0} ms",
@@ -1367,14 +1567,16 @@ impl Session {
             ));
         }
         self.update_busy();
-        if latest_request && self.render.volume_dirty.get_value() {
+        if latest_request && self.render_store().volume_dirty() {
             self.request_volume();
         }
     }
 
     pub(super) fn handle_reply(self, reply: SocketReply) {
         match reply {
-            SocketReply::Channels { layers, .. } => self.workspace.layers.set(layers),
+            SocketReply::Channels { layers, .. } => {
+                self.workspace_store().image_layers_loaded(layers)
+            }
             SocketReply::Error {
                 request_id,
                 status,
@@ -1382,35 +1584,34 @@ impl Session {
                 code,
             } => {
                 if code.as_deref() == Some("superseded") {
-                    self.render
-                        .volume_superseded_frames
-                        .update_value(|count| *count = count.saturating_add(1));
+                    self.render_store()
+                        .apply(super::RenderCommand::SupersededFrameObserved);
                     return;
                 }
-                let start = self
-                    .render
-                    .volume_request_start
-                    .get_value()
-                    .filter(|start| {
-                        request_id == Some(start.request_id)
-                            && self.active_volume_request_id() == Some(start.request_id)
-                    });
+                let start = self.render_store().volume_request_start().filter(|start| {
+                    request_id == Some(start.request_id)
+                        && self.active_volume_request_id() == Some(start.request_id)
+                });
                 let volume = start.is_some();
                 if volume {
                     let start = start.as_ref().expect("volume request was matched");
-                    self.render.volume_lifecycle.update_value(|lifecycle| {
-                        lifecycle.fail(
+                    self.render_store()
+                        .apply(super::RenderCommand::LifecycleFailed(
                             start.lifecycle_token,
-                            &start.presentation_key,
+                            start.presentation_key.clone(),
                             message.clone(),
-                        );
-                    });
-                    self.render.volume_request_start.set_value(None);
+                        ));
+                    self.render_store()
+                        .apply(super::RenderCommand::RequestTrackingFinished);
                 }
                 self.update_busy();
                 if code.as_deref() == Some("unrenderable") && volume {
-                    self.volume_unrenderable.set(Some(message.clone()));
-                    self.fail(message);
+                    self.dataset_runtime().apply(
+                        super::DatasetRuntimeCommand::VolumeAvailabilityChanged(Some(
+                            message.clone(),
+                        )),
+                    );
+                    self.fail(message.to_string());
                 } else {
                     self.fail(format!("server {status}: {message}"));
                 }
@@ -1419,39 +1620,50 @@ impl Session {
     }
 
     pub(super) fn show_cached_sam_propagation_slice(self, z: u32) {
-        let Some(status) = self.segmentation.propagation.get_untracked() else {
+        let Some(status) = self.segmentation_store().propagation().get_untracked() else {
             return;
         };
         let Some((_, _, mask)) = self
-            .segmentation
-            .propagation_masks
+            .segmentation_store()
+            .propagation_masks()
             .get_untracked()
             .into_iter()
             .find(|(revision, loaded, _)| *revision == status.revision && *loaded == z)
         else {
             return;
         };
-        self.segmentation.preview.set(Some(SamPreviewResponse {
-            prompt_revision: status.prompt_revision,
-            image_recipe_revision: self.tile_generation.get_untracked(),
-            candidates: vec![SamMaskCandidate {
-                candidate: 0,
-                score: 1.0,
-                mask: Some(mask),
-                boundary: Vec::new(),
-            }],
-            selected_candidate: 0,
-            predictor: "blockflow-sam2.1-video".into(),
-        }));
-        self.segmentation.candidate.set(0);
-        self.segmentation.propagation_preview_z.set(Some(z));
+        self.segmentation_store()
+            .apply(super::SegmentationCommand::PreviewChanged(Some(
+                SamPreviewResponse {
+                    prompt_revision: status.prompt_revision,
+                    image_recipe_revision: self.dataset_runtime().tile_generation().get_untracked(),
+                    candidates: vec![SamMaskCandidate {
+                        candidate: 0,
+                        score: 1.0,
+                        mask: Some(mask),
+                        boundary: Vec::new(),
+                    }],
+                    selected_candidate: 0,
+                    predictor: "blockflow-sam2.1-video".into(),
+                },
+            )));
+        self.segmentation_store()
+            .apply(super::SegmentationCommand::CandidateSelected(0));
+        self.segmentation_store()
+            .apply(super::SegmentationCommand::PropagationPreviewSelected(
+                Some(z),
+            ));
     }
 
     pub(super) fn effective_volume_focus(self) -> [f64; 3] {
-        if self.volume_center_locked.get_untracked() {
-            self.workspace.focus.get_untracked()
+        if self
+            .presentation_store()
+            .volume_center_locked()
+            .get_untracked()
+        {
+            self.workspace_store().focus.get_untracked()
         } else {
-            self.volume_focus.get_untracked()
+            self.presentation_store().volume_focus().get_untracked()
         }
     }
 
@@ -1459,18 +1671,18 @@ impl Session {
         let position = if let Some(plane) = plane {
             ClipboardViewPosition::TwoD {
                 plane,
-                focus: self.workspace.focus.get_untracked(),
-                zoom: *self.workspace.zoom_2d.get_untracked().get(plane),
-                timepoint: self.workspace.timepoint.get_untracked(),
+                focus: self.workspace_store().focus.get_untracked(),
+                zoom: *self.workspace_store().zoom_2d.get_untracked().get(plane),
+                timepoint: self.workspace_store().timepoint.get_untracked(),
             }
         } else {
-            let camera = self.camera.get_untracked();
+            let camera = self.presentation_store().camera().get_untracked();
             ClipboardViewPosition::ThreeD {
                 focus: self.effective_volume_focus(),
                 zoom: camera.zoom,
                 orientation: camera.orientation,
                 roll_degrees: camera.roll_degrees,
-                timepoint: self.workspace.timepoint.get_untracked(),
+                timepoint: self.workspace_store().timepoint.get_untracked(),
             }
         };
         let Ok(text) = serde_json::to_string(&position) else {
@@ -1508,7 +1720,7 @@ impl Session {
             let Some(text) = (match read_view_position_text().await {
                 Ok(text) => text,
                 Err(message) => {
-                    self.fail(message);
+                    self.fail(message.to_string());
                     return;
                 }
             }) else {
@@ -1535,11 +1747,13 @@ impl Session {
                     && zoom > 0.0 =>
                 {
                     self.set_timepoint(timepoint);
-                    self.workspace
-                        .zoom_2d
-                        .update(|zooms| *zooms.get_mut(target_plane) = zoom.max(0.01));
+                    self.workspace_store()
+                        .commands()
+                        .dispatch(DatasetCommand::PlaneZoomChanged {
+                            plane: target_plane,
+                            zoom: zoom.max(0.01),
+                        });
                     self.set_focus(focus);
-                    self.request_orthogonal();
                 }
                 (
                     None,
@@ -1566,13 +1780,16 @@ impl Session {
                         return;
                     }
                     self.set_timepoint(timepoint);
-                    self.volume_focus.set(focus);
-                    self.volume_center_locked.set(false);
-                    self.camera.set(Camera {
-                        orientation: orientation.map(|value| value / norm),
-                        zoom: zoom.max(MIN_VOLUME_ZOOM),
-                        roll_degrees: roll_degrees.clamp(-180.0, 180.0),
-                    });
+                    self.presentation_store()
+                        .apply(super::PresentationCommand::VolumeFocusChanged(focus));
+                    self.presentation_store()
+                        .apply(super::PresentationCommand::VolumeCenterLockChanged(false));
+                    self.presentation_store()
+                        .apply(super::PresentationCommand::CameraChanged(Camera {
+                            orientation: orientation.map(|value| value / norm),
+                            zoom: zoom.max(MIN_VOLUME_ZOOM),
+                            roll_degrees: roll_degrees.clamp(-180.0, 180.0),
+                        }));
                     self.request_volume();
                 }
                 (Some(_), ClipboardViewPosition::ThreeD { .. }) => {
@@ -1594,39 +1811,34 @@ impl Session {
     }
 
     pub(super) fn request_interactive_volume(self) {
-        self.render
-            .volume_input_started_ms
-            .set_value(Some(js_sys::Date::now()));
-        self.render.volume_preview.set_value(true);
         let generation = self
-            .render
-            .volume_preview_generation
-            .get_value()
-            .wrapping_add(1);
-        self.render.volume_preview_generation.set_value(generation);
+            .render_store()
+            .begin_interactive_preview(js_sys::Date::now());
         // Do not serialize camera updates behind replies. Over a remote connection that inserted
         // one complete network round trip between every frame even though the renderer itself can
         // sustain interactive rates. Pointer events are coalesced per browser paint; the socket
         // and global render queue then discard superseded poses and retain the newest one.
-        if !self.render.volume_interactive_raf_pending.get_value() {
-            self.render.volume_interactive_raf_pending.set_value(true);
+        if !self.render_store().volume_interactive_raf_pending() {
+            self.render_store()
+                .apply(super::RenderCommand::InteractiveFrameScheduled);
             request_animation_frame(move || {
-                self.render.volume_interactive_raf_pending.set_value(false);
+                self.render_store()
+                    .apply(super::RenderCommand::InteractiveFrameDispatched);
                 self.request_volume();
             });
         }
         let profile_key = self.volume_interaction_profile_key();
         let settle_ms = self
-            .render
-            .volume_interaction_profiles
-            .get_value()
+            .render_store()
+            .volume_interaction_profiles()
             .get(&profile_key)
             .and_then(|profile| profile.settled_ms);
         let settle_ms = interaction_settle_delay_ms(settle_ms);
         spawn_local(async move {
             gloo_timers::future::TimeoutFuture::new(settle_ms).await;
-            if self.render.volume_preview_generation.get_value() == generation {
-                self.render.volume_preview.set_value(false);
+            if self.render_store().volume_preview_generation() == generation {
+                self.render_store()
+                    .apply(super::RenderCommand::InteractivePreviewFinished);
                 self.request_volume();
             }
         });
@@ -1635,13 +1847,12 @@ impl Session {
     pub(super) fn relayout(self) {
         request_animation_frame(move || {
             self.layout_tick.update(|tick| *tick += 1);
-            self.request_orthogonal();
             self.request_volume();
         });
     }
 
     pub(super) fn pane_layout(self) -> PaneLayout {
-        let preset = self.pane_preset.get();
+        let preset = self.presentation_store().pane_preset().get();
         if matches!(
             preset,
             PanePreset::TwoDGate
@@ -1650,11 +1861,14 @@ impl Session {
                 | PanePreset::TwoDSeries
                 | PanePreset::VolumeMovie
                 | PanePreset::TwoDMovie
-        ) || self.view_mode.get() == ViewMode::Grid
+        ) || self.presentation_store().view_mode().get() == ViewMode::Grid
         {
-            return preset.layout(self.analysis_split_ratio.get(), self.grid_split_ratio.get());
+            return preset.layout(
+                self.presentation_store().analysis_split_ratio().get(),
+                self.presentation_store().grid_split_ratio().get(),
+            );
         }
-        let content = match self.view_mode.get() {
+        let content = match self.presentation_store().view_mode().get() {
             ViewMode::Grid => unreachable!(),
             ViewMode::Xy => PaneContent::Slice(Plane::Xy),
             ViewMode::Xz => PaneContent::Slice(Plane::Xz),
@@ -1668,16 +1882,25 @@ impl Session {
     }
 
     pub(super) fn set_pane_preset(self, preset: PanePreset) {
-        self.pane_preset.set(preset);
+        self.presentation_store()
+            .apply(super::PresentationCommand::PaneLayoutSelected(preset));
         match preset {
-            PanePreset::VolumeReview | PanePreset::VolumeGate => self.view_mode.set(ViewMode::Grid),
-            PanePreset::VolumeMovie => self.view_mode.set(ViewMode::Volume),
+            PanePreset::VolumeReview | PanePreset::VolumeGate => self
+                .presentation_store()
+                .apply(super::PresentationCommand::ViewSelected(ViewMode::Grid)),
+            PanePreset::VolumeMovie => self
+                .presentation_store()
+                .apply(super::PresentationCommand::ViewSelected(ViewMode::Volume)),
             PanePreset::TwoDReview
             | PanePreset::TwoDGate
             | PanePreset::TwoDProfile
             | PanePreset::TwoDLineage
-            | PanePreset::TwoDSeries => self.view_mode.set(ViewMode::Xy),
-            PanePreset::TwoDMovie => self.view_mode.set(ViewMode::Xy),
+            | PanePreset::TwoDSeries => self
+                .presentation_store()
+                .apply(super::PresentationCommand::ViewSelected(ViewMode::Xy)),
+            PanePreset::TwoDMovie => self
+                .presentation_store()
+                .apply(super::PresentationCommand::ViewSelected(ViewMode::Xy)),
         }
         self.relayout();
     }
@@ -1686,24 +1909,37 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let url = channels_url(&self.origin.get_untracked(), &identity.route_name);
-        self.render.channel_inflight.set_value(true);
+        self.render_store()
+            .apply(super::RenderCommand::ChannelWriteStarted);
         self.update_busy();
         spawn_local(async move {
-            match post_json::<Vec<LayerChannelSummary>, _>(&url, &edit).await {
+            let result = async {
+                let target = api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyDisplayChannelEdit,
+                >(
+                    &identity.origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: identity.route_name.clone(),
+                    },
+                    &newvolim_protocol::NoParameters {},
+                )?;
+                post_route(&target, &edit).await
+            }
+            .await;
+            match result {
                 Ok(layers) => {
                     // Keep the page's own newer edits over the server's echo.
                     if self.accepts_workspace_request(&identity)
-                        && self.render.channel_dirty.get_value().is_none()
+                        && self.render_store().channel_dirty().is_none()
                     {
-                        self.workspace.layers.set(layers);
+                        self.workspace_store().image_layers_loaded(layers);
                     }
                     if self.accepts_workspace_request(&identity) {
                         self.error.set(None);
                     }
                 }
                 Err(message) if self.accepts_workspace_request(&identity) => {
-                    self.fail(message);
+                    self.fail(message.to_string());
                     self.refresh_layers();
                 }
                 Err(_) => {}
@@ -1711,22 +1947,24 @@ impl Session {
             if !self.accepts_workspace_request(&identity) {
                 return;
             }
-            self.render.channel_inflight.set_value(false);
+            self.render_store()
+                .apply(super::RenderCommand::ChannelWriteFinished);
             self.update_busy();
-            if let Some(next) = self.render.channel_dirty.get_value() {
-                self.render.channel_dirty.set_value(None);
+            if let Some(next) = self.render_store().channel_dirty() {
+                self.render_store()
+                    .apply(super::RenderCommand::ChannelQueueDrained);
                 self.post_channel(next);
             } else {
                 if self.accepts_workspace_request(&identity)
-                    && self.render.channel_tile_dirty.get_value()
+                    && self.render_store().channel_tile_dirty()
                 {
-                    self.render.channel_tile_dirty.set_value(false);
-                    self.tile_generation
-                        .update(|generation| *generation = generation.wrapping_add(1));
+                    self.render_store()
+                        .apply(super::RenderCommand::ChannelTilesSynchronized);
+                    self.dataset_runtime()
+                        .apply(super::DatasetRuntimeCommand::TilesInvalidated);
                     self.queue_sam_work_area_save();
                 }
                 if self.accepts_workspace_request(&identity) {
-                    self.request_orthogonal();
                     self.request_volume();
                 }
             }
@@ -1742,7 +1980,7 @@ impl Session {
         };
         let request = ImageInstanceDisplayStateRequest {
             instances: self
-                .workspace
+                .workspace_store()
                 .layers
                 .get_untracked()
                 .into_iter()
@@ -1769,23 +2007,34 @@ impl Session {
                 })
                 .collect(),
         };
-        let url = layers_state_url(&self.origin.get_untracked(), &identity.route_name);
         self.status.set("Applying image display state…".into());
         spawn_local(async move {
-            match put_json::<Vec<LayerChannelSummary>, _>(&url, &request).await {
+            let result = async {
+                let target = api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyDisplayLayersState,
+                >(
+                    &identity.origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: identity.route_name.clone(),
+                    },
+                    &newvolim_protocol::NoParameters {},
+                )?;
+                put_route(&target, &request).await
+            }
+            .await;
+            match result {
                 Ok(layers) if self.accepts_workspace_request(&identity) => {
-                    self.workspace.layers.set(layers);
+                    self.workspace_store().image_layers_loaded(layers);
                     self.error.set(None);
                     self.status.set("Image display state applied".into());
-                    self.tile_generation
-                        .update(|generation| *generation = generation.wrapping_add(1));
-                    self.request_orthogonal();
+                    self.dataset_runtime()
+                        .apply(super::DatasetRuntimeCommand::TilesInvalidated);
                     self.request_volume();
                 }
                 Ok(_) => {}
                 Err(message) => {
                     if self.accepts_workspace_request(&identity) {
-                        self.fail(message);
+                        self.fail(message.to_string());
                         self.refresh_layers();
                     }
                 }
@@ -1803,17 +2052,17 @@ impl Session {
                     .map(move |channel| (layer.layer_id, channel.source_index))
             })
             .collect::<HashSet<_>>();
-        self.workspace
-            .slice_windows
-            .update(|windows| windows.retain(|key, _| held.contains(key)));
-        self.workspace.layers.set(layers);
+        self.workspace_store().slice_windows_retained(&held);
+        self.workspace_store().image_layers_loaded(layers);
         self.refresh_peer_annotations();
         self.error.set(None);
         self.status.set(status.into());
-        self.volume_unrenderable.set(None);
-        self.tile_generation
-            .update(|generation| *generation = generation.wrapping_add(1));
-        self.request_orthogonal();
+        self.dataset_runtime()
+            .apply(super::DatasetRuntimeCommand::VolumeAvailabilityChanged(
+                None,
+            ));
+        self.dataset_runtime()
+            .apply(super::DatasetRuntimeCommand::TilesInvalidated);
         self.request_volume();
     }
 }

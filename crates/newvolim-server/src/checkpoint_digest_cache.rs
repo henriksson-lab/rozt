@@ -1,5 +1,7 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{CachedCheckpointDigest, HashMap, Path, PathBuf, Sha256};
+use serde::{Deserialize, Serialize};
+use sha2::Digest;
+use std::io::Read;
 
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct CheckpointDigestCache {

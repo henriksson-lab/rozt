@@ -1,5 +1,14 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{
+    endpoints, feature_store, header, portable_plane_line_profile, portable_plane_tile_png,
+    portable_xy_crop_rgba, portable_xy_tile_png, scoped_blocking, tracking, zarr_asset_path,
+    AppState, AxumPath, BinaryRouteResponse, CanonicalApiError, Extension, FeatureStore, HashSet,
+    HeaderMap, HeaderName, HeaderValue, Identity, Instant, Json, LabelTileQuery, LabelValueQuery,
+    LocalSession, ObjectsQuery, OrthogonalPlane, Path, PlaneProfileQuery, Query, RegionQuery,
+    SessionStore, State, StatusCode, ThumbnailQuery, TileDisplayRecipe, XyTileQuery,
+    MAX_ZARR_ASSET_BYTES,
+};
+use axum::response::IntoResponse;
+use newvolim_portable::routes::ChannelStateInputExt;
 
 pub(super) const XY_TILE_EDGE: u32 = 512;
 
@@ -8,7 +17,7 @@ const MAX_PROFILE_SAMPLES: usize = 1024;
 pub(super) async fn dataset_features(
     State(state): State<AppState>,
     AxumPath(dataset): AxumPath<String>,
-) -> Result<Json<feature_store::FeatureManifest>, ApiError> {
+) -> Result<Json<feature_store::FeatureManifest>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || features.manifest(&root))
@@ -20,212 +29,7 @@ pub(super) async fn dataset_features(
             )
         })?
         .map(Json)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
-}
-
-pub(super) async fn dataset_label_tile(
-    State(state): State<AppState>,
-    AxumPath((dataset, label, level, tile_x, tile_y)): AxumPath<(String, String, usize, u32, u32)>,
-    Query(query): Query<LabelTileQuery>,
-) -> Result<impl IntoResponse, ApiError> {
-    let root = state.resolve_features(&dataset)?;
-    let features = state.features.clone();
-    features
-        .validate_identity_generation(
-            &root,
-            &label,
-            query.color_domain.as_ref(),
-            query.identity_generation.as_deref(),
-        )
-        .map_err(|message| (StatusCode::CONFLICT, message))?;
-    let gate = query
-        .gate
-        .as_deref()
-        .map(serde_json::from_str::<feature_store::GateDefinition>)
-        .transpose()
-        .map_err(|error| (StatusCode::BAD_REQUEST, format!("invalid gate: {error}")))?;
-    let highlight_gate = query
-        .highlight_gate
-        .as_deref()
-        .map(serde_json::from_str::<feature_store::GateDefinition>)
-        .transpose()
-        .map_err(|error| {
-            (
-                StatusCode::BAD_REQUEST,
-                format!("invalid highlight gate: {error}"),
-            )
-        })?;
-    let selected_entity = query
-        .selected_entity
-        .as_deref()
-        .map(serde_json::from_str::<ngff_label_map::EntityKey>)
-        .transpose()
-        .map_err(|error| {
-            (
-                StatusCode::BAD_REQUEST,
-                format!("invalid selected entity: {error}"),
-            )
-        })?;
-    let png = scoped_blocking(move || {
-        features.label_tile_at(
-            &root,
-            &label,
-            level,
-            tile_x,
-            tile_y,
-            XY_TILE_EDGE,
-            query.outline,
-            query.fragments,
-            query.selected,
-            selected_entity.as_ref(),
-            query.opacity,
-            query.z,
-            query.t,
-            query
-                .table
-                .as_deref()
-                .zip(query.column)
-                .zip(query.min.zip(query.max))
-                .map(|((table, column), range)| (table, column, [range.0, range.1])),
-            query.objects.as_deref().map(|objects| {
-                (
-                    objects,
-                    query.toggled_only,
-                    gate.as_ref(),
-                    highlight_gate.as_ref(),
-                )
-            }),
-            query.color_domain.as_ref(),
-        )
-    })
-    .await
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "label tile task failed".into(),
-        )
-    })?
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
-            (
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, max-age=31536000, immutable"),
-            ),
-        ],
-        png,
-    ))
-}
-
-pub(super) async fn dataset_label_plane_tile(
-    State(state): State<AppState>,
-    AxumPath((dataset, label, plane, level, cut, tile_u, tile_v)): AxumPath<(
-        String,
-        String,
-        String,
-        usize,
-        u32,
-        u32,
-        u32,
-    )>,
-    Query(query): Query<LabelTileQuery>,
-) -> Result<impl IntoResponse, ApiError> {
-    let plane = OrthogonalPlane::from_route_token(&plane).ok_or_else(|| {
-        (
-            StatusCode::BAD_REQUEST,
-            "plane must be xy, xz, or yz".to_owned(),
-        )
-    })?;
-    let root = state.resolve_features(&dataset)?;
-    let features = state.features.clone();
-    features
-        .validate_identity_generation(
-            &root,
-            &label,
-            query.color_domain.as_ref(),
-            query.identity_generation.as_deref(),
-        )
-        .map_err(|message| (StatusCode::CONFLICT, message))?;
-    let gate = query
-        .gate
-        .as_deref()
-        .map(serde_json::from_str::<feature_store::GateDefinition>)
-        .transpose()
-        .map_err(|error| (StatusCode::BAD_REQUEST, format!("invalid gate: {error}")))?;
-    let highlight_gate = query
-        .highlight_gate
-        .as_deref()
-        .map(serde_json::from_str::<feature_store::GateDefinition>)
-        .transpose()
-        .map_err(|error| {
-            (
-                StatusCode::BAD_REQUEST,
-                format!("invalid highlight gate: {error}"),
-            )
-        })?;
-    let selected_entity = query
-        .selected_entity
-        .as_deref()
-        .map(serde_json::from_str::<ngff_label_map::EntityKey>)
-        .transpose()
-        .map_err(|error| {
-            (
-                StatusCode::BAD_REQUEST,
-                format!("invalid selected entity: {error}"),
-            )
-        })?;
-    let png = scoped_blocking(move || {
-        features.label_plane_tile_at(
-            &root,
-            &label,
-            plane,
-            level,
-            cut,
-            tile_u,
-            tile_v,
-            XY_TILE_EDGE,
-            query.outline,
-            query.fragments,
-            query.selected,
-            selected_entity.as_ref(),
-            query.opacity,
-            query.t,
-            query
-                .table
-                .as_deref()
-                .zip(query.column)
-                .zip(query.min.zip(query.max))
-                .map(|((table, column), range)| (table, column, [range.0, range.1])),
-            query.objects.as_deref().map(|objects| {
-                (
-                    objects,
-                    query.toggled_only,
-                    gate.as_ref(),
-                    highlight_gate.as_ref(),
-                )
-            }),
-            query.color_domain.as_ref(),
-        )
-    })
-    .await
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "label tile task failed".into(),
-        )
-    })?
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
-            (
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, max-age=31536000, immutable"),
-            ),
-        ],
-        png,
-    ))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn dataset_label_plane_ids(
@@ -240,7 +44,7 @@ pub(super) async fn dataset_label_plane_ids(
         u32,
     )>,
     Query(query): Query<LabelTileQuery>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<BinaryRouteResponse<endpoints::LegacyLabelsRawPlaneTile>, CanonicalApiError> {
     let started = Instant::now();
     let plane = OrthogonalPlane::from_route_token(&plane).ok_or_else(|| {
         (
@@ -250,14 +54,6 @@ pub(super) async fn dataset_label_plane_ids(
     })?;
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
-    features
-        .validate_identity_generation(
-            &root,
-            &label,
-            query.color_domain.as_ref(),
-            query.identity_generation.as_deref(),
-        )
-        .map_err(|message| (StatusCode::CONFLICT, message))?;
     let tile = scoped_blocking(move || {
         features.label_plane_id_tile_at(
             &root,
@@ -269,7 +65,7 @@ pub(super) async fn dataset_label_plane_ids(
             tile_v,
             XY_TILE_EDGE,
             query.t,
-            query.color_domain.as_ref(),
+            None,
         )
     })
     .await
@@ -279,12 +75,12 @@ pub(super) async fn dataset_label_plane_ids(
             "raw label tile task failed".to_owned(),
         )
     })?
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let source_ms = started.elapsed().as_secs_f64() * 1_000.0;
     let encode_started = Instant::now();
     let bytes = tile
         .encode()
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     let encode_ms = encode_started.elapsed().as_secs_f64() * 1_000.0;
     let server_timing = HeaderValue::try_from(format!(
         "source;dur={source_ms:.3}, encode;dur={encode_ms:.3}"
@@ -295,7 +91,7 @@ pub(super) async fn dataset_label_plane_ids(
             "could not encode label timing header".to_owned(),
         )
     })?;
-    Ok((
+    BinaryRouteResponse::<endpoints::LegacyLabelsRawPlaneTile>::from_parts(
         [
             (
                 header::CONTENT_TYPE,
@@ -304,14 +100,14 @@ pub(super) async fn dataset_label_plane_ids(
             (HeaderName::from_static("server-timing"), server_timing),
         ],
         bytes,
-    ))
+    )
 }
 
 pub(super) async fn dataset_label_value(
     State(state): State<AppState>,
     AxumPath((dataset, label)): AxumPath<(String, String)>,
     Query(query): Query<LabelValueQuery>,
-) -> Result<Json<feature_store::LabelInspection>, ApiError> {
+) -> Result<Json<feature_store::LabelInspection>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || {
@@ -325,14 +121,14 @@ pub(super) async fn dataset_label_value(
         )
     })?
     .map(Json)
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn dataset_objects(
     State(state): State<AppState>,
     AxumPath((dataset, objects)): AxumPath<(String, String)>,
     Query(query): Query<ObjectsQuery>,
-) -> Result<Json<feature_store::ObjectQueryResult>, ApiError> {
+) -> Result<Json<feature_store::ObjectQueryResult>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     let bounds = [
@@ -343,12 +139,7 @@ pub(super) async fn dataset_objects(
         query.z0.unwrap_or(f64::NEG_INFINITY),
         query.z1.unwrap_or(f64::INFINITY),
     ];
-    let gate = query
-        .gate
-        .as_deref()
-        .map(serde_json::from_str::<feature_store::GateDefinition>)
-        .transpose()
-        .map_err(|error| (StatusCode::BAD_REQUEST, format!("invalid gate: {error}")))?;
+    let gate = query.gate.map(|value| value.0);
     scoped_blocking(move || {
         features.query_objects_filtered(
             &root,
@@ -369,7 +160,7 @@ pub(super) async fn dataset_objects(
         )
     })?
     .map(Json)
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 /// Run a feature-store call for a dataset's feature root on the blocking pool, answering its
@@ -379,7 +170,7 @@ async fn tracking_call<T, F>(
     dataset: String,
     not_found: bool,
     call: F,
-) -> Result<Json<T>, ApiError>
+) -> Result<Json<T>, CanonicalApiError>
 where
     T: Send + 'static,
     F: FnOnce(&FeatureStore, &Path) -> Result<T, String> + Send + 'static,
@@ -396,21 +187,25 @@ where
         })?
         .map(Json)
         .map_err(|message| {
-            (
+            CanonicalApiError::from((
                 if not_found {
                     StatusCode::NOT_FOUND
                 } else {
                     StatusCode::BAD_REQUEST
                 },
                 message,
-            )
+            ))
         })
 }
 
 pub(super) async fn dataset_tracking_track(
     State(state): State<AppState>,
-    AxumPath((dataset, objects, track)): AxumPath<(String, String, u64)>,
-) -> Result<Json<tracking::TrackDetail>, ApiError> {
+    AxumPath(endpoints::DatasetTrackPath {
+        dataset,
+        objects,
+        track,
+    }): AxumPath<endpoints::DatasetTrackPath>,
+) -> Result<Json<tracking::TrackDetail>, CanonicalApiError> {
     tracking_call(state, dataset, true, move |features, root| {
         features.tracking_track(root, &objects, track)
     })
@@ -419,9 +214,11 @@ pub(super) async fn dataset_tracking_track(
 
 pub(super) async fn mutate_dataset_tracking(
     State(state): State<AppState>,
-    AxumPath((dataset, objects)): AxumPath<(String, String)>,
+    AxumPath(endpoints::DatasetTrackingPath { dataset, objects }): AxumPath<
+        endpoints::DatasetTrackingPath,
+    >,
     Json(request): Json<newvolim_protocol::TrackingEditRequest>,
-) -> Result<Json<newvolim_protocol::TrackingEditResponse>, ApiError> {
+) -> Result<Json<newvolim_protocol::TrackingEditResponse>, CanonicalApiError> {
     tracking_call(state, dataset, false, move |features, root| {
         features.mutate_tracking_identity(root, &objects, request)
     })
@@ -430,9 +227,13 @@ pub(super) async fn mutate_dataset_tracking(
 
 pub(super) async fn dataset_tracking_lineage(
     State(state): State<AppState>,
-    AxumPath((dataset, objects, track)): AxumPath<(String, String, u64)>,
+    AxumPath(endpoints::DatasetTrackPath {
+        dataset,
+        objects,
+        track,
+    }): AxumPath<endpoints::DatasetTrackPath>,
     Query(query): Query<newvolim_protocol::TrackingLineageQuery>,
-) -> Result<Json<tracking::LineageResponse>, ApiError> {
+) -> Result<Json<tracking::LineageResponse>, CanonicalApiError> {
     tracking_call(state, dataset, true, move |features, root| {
         features.tracking_lineage(root, &objects, track, query.up, query.down)
     })
@@ -441,8 +242,10 @@ pub(super) async fn dataset_tracking_lineage(
 
 pub(super) async fn dataset_lineage_annotations(
     State(state): State<AppState>,
-    AxumPath((dataset, objects)): AxumPath<(String, String)>,
-) -> Result<Json<newvolim_protocol::LineageAnnotationSnapshot>, ApiError> {
+    AxumPath(endpoints::DatasetTrackingPath { dataset, objects }): AxumPath<
+        endpoints::DatasetTrackingPath,
+    >,
+) -> Result<Json<newvolim_protocol::LineageAnnotationSnapshot>, CanonicalApiError> {
     tracking_call(state, dataset, false, move |features, root| {
         features.lineage_annotations(root, &objects)
     })
@@ -451,9 +254,11 @@ pub(super) async fn dataset_lineage_annotations(
 
 pub(super) async fn mutate_dataset_lineage_annotations(
     State(state): State<AppState>,
-    AxumPath((dataset, objects)): AxumPath<(String, String)>,
+    AxumPath(endpoints::DatasetTrackingPath { dataset, objects }): AxumPath<
+        endpoints::DatasetTrackingPath,
+    >,
     Json(request): Json<newvolim_protocol::LineageAnnotationMutation>,
-) -> Result<Json<newvolim_protocol::LineageAnnotationSnapshot>, ApiError> {
+) -> Result<Json<newvolim_protocol::LineageAnnotationSnapshot>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || features.mutate_lineage_annotations(&root, &objects, request))
@@ -471,15 +276,17 @@ pub(super) async fn mutate_dataset_lineage_annotations(
             } else {
                 StatusCode::BAD_REQUEST
             };
-            (status, message)
+            (status, message).into()
         })
 }
 
 pub(super) async fn dataset_tracking_overview(
     State(state): State<AppState>,
-    AxumPath((dataset, objects)): AxumPath<(String, String)>,
+    AxumPath(endpoints::DatasetTrackingPath { dataset, objects }): AxumPath<
+        endpoints::DatasetTrackingPath,
+    >,
     Query(query): Query<newvolim_protocol::TrackingOverviewQuery>,
-) -> Result<Json<Vec<tracking::LineageComponent>>, ApiError> {
+) -> Result<Json<Vec<tracking::LineageComponent>>, CanonicalApiError> {
     tracking_call(state, dataset, false, move |features, root| {
         features.tracking_overview(
             root,
@@ -495,8 +302,12 @@ pub(super) async fn dataset_tracking_overview(
 
 pub(super) async fn dataset_tracking_resolve(
     State(state): State<AppState>,
-    AxumPath((dataset, objects, id)): AxumPath<(String, String, u64)>,
-) -> Result<Json<tracking::Resolved>, ApiError> {
+    AxumPath(endpoints::DatasetTrackingObjectPath {
+        dataset,
+        objects,
+        id,
+    }): AxumPath<endpoints::DatasetTrackingObjectPath>,
+) -> Result<Json<tracking::Resolved>, CanonicalApiError> {
     tracking_call(state, dataset, true, move |features, root| {
         features.tracking_resolve(root, &objects, id)
     })
@@ -516,9 +327,11 @@ fn parse_ids(list: &str) -> Result<Vec<u64>, String> {
 
 pub(super) async fn dataset_tracking_trails(
     State(state): State<AppState>,
-    AxumPath((dataset, objects)): AxumPath<(String, String)>,
+    AxumPath(endpoints::DatasetTrackingPath { dataset, objects }): AxumPath<
+        endpoints::DatasetTrackingPath,
+    >,
     Query(query): Query<newvolim_protocol::TrackingTrailsQuery>,
-) -> Result<Json<tracking::TrailsResponse>, ApiError> {
+) -> Result<Json<tracking::TrailsResponse>, CanonicalApiError> {
     let bounds = [
         query.x0.min(query.x1),
         query.x0.max(query.x1),
@@ -532,7 +345,7 @@ pub(super) async fn dataset_tracking_trails(
         .as_deref()
         .map(parse_ids)
         .transpose()
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     tracking_call(state, dataset, false, move |features, root| {
         features.tracking_trails(
             root,
@@ -552,15 +365,18 @@ pub(super) async fn dataset_tracking_trails(
 
 pub(super) async fn dataset_tracking_series(
     State(state): State<AppState>,
-    AxumPath((dataset, objects)): AxumPath<(String, String)>,
+    AxumPath(endpoints::DatasetTrackingPath { dataset, objects }): AxumPath<
+        endpoints::DatasetTrackingPath,
+    >,
     Query(query): Query<newvolim_protocol::TrackingSeriesQuery>,
-) -> Result<Json<Vec<tracking::TrackSeries>>, ApiError> {
-    let tracks = parse_ids(&query.tracks).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+) -> Result<Json<Vec<tracking::TrackSeries>>, CanonicalApiError> {
+    let tracks = parse_ids(&query.tracks)
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     if tracks.len() > 2_000 {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "at most 2000 tracks per series request".into(),
-        ));
+        )));
     }
     tracking_call(state, dataset, false, move |features, root| {
         features.tracking_series(root, &objects, &tracks, &query.column)
@@ -570,14 +386,17 @@ pub(super) async fn dataset_tracking_series(
 
 pub(super) async fn dataset_tracking_series_batch(
     State(state): State<AppState>,
-    AxumPath((dataset, objects)): AxumPath<(String, String)>,
+    AxumPath(endpoints::DatasetTrackingPath { dataset, objects }): AxumPath<
+        endpoints::DatasetTrackingPath,
+    >,
     Json(query): Json<newvolim_protocol::TrackingSeriesBatchRequest>,
-) -> Result<Json<Vec<feature_store::FeatureSeries>>, ApiError> {
+) -> Result<Json<Vec<feature_store::FeatureSeries>>, CanonicalApiError> {
     if query.tracks.len() > 2_000 || query.columns.len() > 8 {
         return Err((
             StatusCode::BAD_REQUEST,
             "at most 2000 tracks and 8 features per request".into(),
-        ));
+        )
+            .into());
     }
     tracking_call(state, dataset, false, move |features, root| {
         query
@@ -596,9 +415,11 @@ pub(super) async fn dataset_tracking_series_batch(
 
 pub(super) async fn dataset_tracking_band(
     State(state): State<AppState>,
-    AxumPath((dataset, objects)): AxumPath<(String, String)>,
+    AxumPath(endpoints::DatasetTrackingPath { dataset, objects }): AxumPath<
+        endpoints::DatasetTrackingPath,
+    >,
     Query(query): Query<newvolim_protocol::TrackingBandQuery>,
-) -> Result<Json<tracking::BandResponse>, ApiError> {
+) -> Result<Json<tracking::BandResponse>, CanonicalApiError> {
     let bounds = [
         query.x0.min(query.x1),
         query.x0.max(query.x1),
@@ -607,12 +428,7 @@ pub(super) async fn dataset_tracking_band(
         query.z0.unwrap_or(f64::NEG_INFINITY),
         query.z1.unwrap_or(f64::INFINITY),
     ];
-    let gate = query
-        .gate
-        .as_deref()
-        .map(serde_json::from_str::<feature_store::GateDefinition>)
-        .transpose()
-        .map_err(|error| (StatusCode::BAD_REQUEST, format!("invalid gate: {error}")))?;
+    let gate = query.gate.map(|value| value.0);
     tracking_call(state, dataset, false, move |features, root| {
         features.tracking_band(
             root,
@@ -630,7 +446,7 @@ pub(super) async fn dataset_tracking_band(
 pub(super) async fn dataset_object_row(
     State(state): State<AppState>,
     AxumPath((dataset, objects, row)): AxumPath<(String, String, usize)>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<serde_json::Value>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || features.inspect_object(&root, &objects, row))
@@ -642,13 +458,13 @@ pub(super) async fn dataset_object_row(
             )
         })?
         .map(Json)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn dataset_object_item(
     State(state): State<AppState>,
     AxumPath((dataset, objects, id)): AxumPath<(String, String, u64)>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<serde_json::Value>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || features.inspect_object_id(&root, &objects, id))
@@ -660,13 +476,13 @@ pub(super) async fn dataset_object_item(
             )
         })?
         .map(Json)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
 }
 
 pub(super) async fn dataset_object_review(
     State(state): State<AppState>,
     AxumPath((dataset, objects)): AxumPath<(String, String)>,
-) -> Result<Json<feature_store::ReviewSummary>, ApiError> {
+) -> Result<Json<feature_store::ReviewSummary>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || features.review_summary(&root, &objects))
@@ -678,13 +494,13 @@ pub(super) async fn dataset_object_review(
             )
         })?
         .map(Json)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn dataset_label_review(
     State(state): State<AppState>,
     AxumPath((dataset, label)): AxumPath<(String, String)>,
-) -> Result<Json<feature_store::ReviewSummary>, ApiError> {
+) -> Result<Json<feature_store::ReviewSummary>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || features.label_review_summary(&root, &label))
@@ -696,13 +512,13 @@ pub(super) async fn dataset_label_review(
             )
         })?
         .map(Json)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn dataset_label_review_item(
     State(state): State<AppState>,
     AxumPath((dataset, label, id)): AxumPath<(String, String, u64)>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<serde_json::Value>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || features.label_review_item(&root, &label, id))
@@ -714,14 +530,14 @@ pub(super) async fn dataset_label_review_item(
             )
         })?
         .map(Json)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn mutate_dataset_label_review(
     State(state): State<AppState>,
     AxumPath((dataset, label)): AxumPath<(String, String)>,
     Json(mutation): Json<newvolim_protocol::ReviewMutation>,
-) -> Result<Json<feature_store::ReviewSummary>, ApiError> {
+) -> Result<Json<feature_store::ReviewSummary>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || features.mutate_label_review(&root, &label, mutation))
@@ -739,15 +555,15 @@ pub(super) async fn mutate_dataset_label_review(
             } else {
                 StatusCode::BAD_REQUEST
             };
-            (status, message)
+            (status, message).into()
         })
 }
 
 /// `GET .../labels/{label}/segment-map`: the fragment -> segment map's revision and undo state.
 pub(super) async fn dataset_segment_map(
     State(state): State<AppState>,
-    AxumPath((dataset, label)): AxumPath<(String, String)>,
-) -> Result<Json<feature_store::SegmentMapStatus>, ApiError> {
+    AxumPath(endpoints::DatasetLabelPath { dataset, label }): AxumPath<endpoints::DatasetLabelPath>,
+) -> Result<Json<feature_store::SegmentMapStatus>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || features.segment_map_status(&root, &label))
@@ -759,26 +575,26 @@ pub(super) async fn dataset_segment_map(
             )
         })?
         .map(Json)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 /// A segment map edit's error: 409 when the caller's revision is stale.
-fn segment_map_error(message: String) -> (StatusCode, String) {
+fn segment_map_error(message: String) -> CanonicalApiError {
     let status = if message.contains("revision conflict") {
         StatusCode::CONFLICT
     } else {
         StatusCode::BAD_REQUEST
     };
-    (status, message)
+    (status, message).into()
 }
 
 /// `POST .../labels/{label}/segment-map/merge`: merge segments `a` and `b`.
 pub(super) async fn merge_dataset_segments(
     State(state): State<AppState>,
     identity: Option<Extension<Identity>>,
-    AxumPath((dataset, label)): AxumPath<(String, String)>,
+    AxumPath(endpoints::DatasetLabelPath { dataset, label }): AxumPath<endpoints::DatasetLabelPath>,
     Json(request): Json<feature_store::SegmentMergeRequest>,
-) -> Result<Json<feature_store::SegmentMapEditResponse>, ApiError> {
+) -> Result<Json<feature_store::SegmentMapEditResponse>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     let author = identity.map(|Extension(identity)| identity.0);
@@ -798,9 +614,9 @@ pub(super) async fn merge_dataset_segments(
 pub(super) async fn undo_dataset_segment_map(
     State(state): State<AppState>,
     identity: Option<Extension<Identity>>,
-    AxumPath((dataset, label)): AxumPath<(String, String)>,
+    AxumPath(endpoints::DatasetLabelPath { dataset, label }): AxumPath<endpoints::DatasetLabelPath>,
     Json(request): Json<feature_store::SegmentUndoRequest>,
-) -> Result<Json<feature_store::SegmentMapEditResponse>, ApiError> {
+) -> Result<Json<feature_store::SegmentMapEditResponse>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     let author = identity.map(|Extension(identity)| identity.0);
@@ -820,9 +636,9 @@ pub(super) async fn undo_dataset_segment_map(
 pub(super) async fn redo_dataset_segment_map(
     State(state): State<AppState>,
     identity: Option<Extension<Identity>>,
-    AxumPath((dataset, label)): AxumPath<(String, String)>,
+    AxumPath(endpoints::DatasetLabelPath { dataset, label }): AxumPath<endpoints::DatasetLabelPath>,
     Json(request): Json<feature_store::SegmentUndoRequest>,
-) -> Result<Json<feature_store::SegmentMapEditResponse>, ApiError> {
+) -> Result<Json<feature_store::SegmentMapEditResponse>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     let author = identity.map(|Extension(identity)| identity.0);
@@ -843,9 +659,9 @@ pub(super) async fn redo_dataset_segment_map(
 pub(super) async fn split_dataset_segment(
     State(state): State<AppState>,
     identity: Option<Extension<Identity>>,
-    AxumPath((dataset, label)): AxumPath<(String, String)>,
+    AxumPath(endpoints::DatasetLabelPath { dataset, label }): AxumPath<endpoints::DatasetLabelPath>,
     Json(request): Json<feature_store::SegmentSplitRequest>,
-) -> Result<Json<feature_store::SegmentSplitResponse>, ApiError> {
+) -> Result<Json<feature_store::SegmentSplitResponse>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     let author = identity.map(|Extension(identity)| identity.0);
@@ -865,9 +681,9 @@ pub(super) async fn split_dataset_segment(
 pub(super) async fn detach_dataset_fragment(
     State(state): State<AppState>,
     identity: Option<Extension<Identity>>,
-    AxumPath((dataset, label)): AxumPath<(String, String)>,
+    AxumPath(endpoints::DatasetLabelPath { dataset, label }): AxumPath<endpoints::DatasetLabelPath>,
     Json(request): Json<feature_store::SegmentDetachRequest>,
-) -> Result<Json<feature_store::SegmentMapEditResponse>, ApiError> {
+) -> Result<Json<feature_store::SegmentMapEditResponse>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     let author = identity.map(|Extension(identity)| identity.0);
@@ -890,7 +706,7 @@ pub(super) async fn paint_dataset_label(
     identity: Option<Extension<Identity>>,
     AxumPath((dataset, label)): AxumPath<(String, String)>,
     Json(request): Json<newvolim_protocol::LabelPaintRequest>,
-) -> Result<Json<newvolim_protocol::LabelPaintResponse>, ApiError> {
+) -> Result<Json<newvolim_protocol::LabelPaintResponse>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     let author = identity.map(|Extension(identity)| identity.0);
@@ -909,8 +725,12 @@ pub(super) async fn paint_dataset_label(
 /// `GET .../labels/{label}/segment-map/segments/{segment}`: a segment's fragments.
 pub(super) async fn dataset_segment_info(
     State(state): State<AppState>,
-    AxumPath((dataset, label, segment)): AxumPath<(String, String, u64)>,
-) -> Result<Json<feature_store::SegmentInfo>, ApiError> {
+    AxumPath(endpoints::DatasetLabelSegmentPath {
+        dataset,
+        label,
+        segment,
+    }): AxumPath<endpoints::DatasetLabelSegmentPath>,
+) -> Result<Json<feature_store::SegmentInfo>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || features.segment_info(&root, &label, segment))
@@ -922,14 +742,14 @@ pub(super) async fn dataset_segment_info(
             )
         })?
         .map(Json)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn mutate_dataset_object_review(
     State(state): State<AppState>,
     AxumPath((dataset, objects)): AxumPath<(String, String)>,
     Json(mutation): Json<newvolim_protocol::ReviewMutation>,
-) -> Result<Json<feature_store::ReviewSummary>, ApiError> {
+) -> Result<Json<feature_store::ReviewSummary>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || features.mutate_review(&root, &objects, mutation))
@@ -950,15 +770,17 @@ pub(super) async fn mutate_dataset_object_review(
             } else {
                 StatusCode::BAD_REQUEST
             };
-            (status, message)
+            (status, message).into()
         })
 }
 
 pub(super) async fn dataset_object_gate_plot(
     State(state): State<AppState>,
-    AxumPath((dataset, objects)): AxumPath<(String, String)>,
+    AxumPath(endpoints::DatasetObjectsPath { dataset, objects }): AxumPath<
+        endpoints::DatasetObjectsPath,
+    >,
     Json(request): Json<feature_store::GatePlotRequest>,
-) -> Result<Json<feature_store::GatePlotResponse>, ApiError> {
+) -> Result<Json<feature_store::GatePlotResponse>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || features.gate_plot(&root, &objects, request))
@@ -970,14 +792,16 @@ pub(super) async fn dataset_object_gate_plot(
             )
         })?
         .map(Json)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn dataset_object_gate_evaluate(
     State(state): State<AppState>,
-    AxumPath((dataset, objects)): AxumPath<(String, String)>,
+    AxumPath(endpoints::DatasetObjectsPath { dataset, objects }): AxumPath<
+        endpoints::DatasetObjectsPath,
+    >,
     Json(request): Json<feature_store::GateEvaluateRequest>,
-) -> Result<Json<feature_store::GateEvaluateResponse>, ApiError> {
+) -> Result<Json<feature_store::GateEvaluateResponse>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || features.evaluate_gate(&root, &objects, request))
@@ -989,14 +813,16 @@ pub(super) async fn dataset_object_gate_evaluate(
             )
         })?
         .map(Json)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn dataset_object_export(
     State(state): State<AppState>,
-    AxumPath((dataset, objects)): AxumPath<(String, String)>,
+    AxumPath(endpoints::DatasetObjectsPath { dataset, objects }): AxumPath<
+        endpoints::DatasetObjectsPath,
+    >,
     Json(request): Json<feature_store::ExportRequest>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<BinaryRouteResponse<endpoints::ObjectExport>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     let filename = format!("{}-objects.csv", objects.replace(['\"', '\\'], "_"));
@@ -1008,7 +834,7 @@ pub(super) async fn dataset_object_export(
                 "object export task failed".into(),
             )
         })?
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
@@ -1016,17 +842,20 @@ pub(super) async fn dataset_object_export(
     );
     headers.insert(
         header::CONTENT_DISPOSITION,
-        HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
-            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?,
+        HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")).map_err(
+            |error| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+        )?,
     );
-    Ok((headers, bytes))
+    BinaryRouteResponse::<endpoints::ObjectExport>::from_response((headers, bytes).into_response())
 }
 
 pub(super) async fn mutate_dataset_object_review_from_gate(
     State(state): State<AppState>,
-    AxumPath((dataset, objects)): AxumPath<(String, String)>,
+    AxumPath(endpoints::DatasetObjectsPath { dataset, objects }): AxumPath<
+        endpoints::DatasetObjectsPath,
+    >,
     Json(mutation): Json<feature_store::GateReviewMutation>,
-) -> Result<Json<feature_store::ReviewSummary>, ApiError> {
+) -> Result<Json<feature_store::ReviewSummary>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || features.mutate_review_from_gate(&root, &objects, mutation))
@@ -1047,14 +876,14 @@ pub(super) async fn mutate_dataset_object_review_from_gate(
             } else {
                 StatusCode::BAD_REQUEST
             };
-            (status, message)
+            CanonicalApiError::from((status, message))
         })
 }
 
 pub(super) async fn trash_dataset_segmentation(
     State(state): State<AppState>,
     AxumPath((dataset, name)): AxumPath<(String, String)>,
-) -> Result<Json<feature_store::TrashEntry>, ApiError> {
+) -> Result<Json<feature_store::TrashEntry>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || features.trash_segmentation(&root, &name))
@@ -1066,13 +895,13 @@ pub(super) async fn trash_dataset_segmentation(
             )
         })?
         .map(Json)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn dataset_segmentation_trash(
     State(state): State<AppState>,
     AxumPath(dataset): AxumPath<String>,
-) -> Result<Json<Vec<feature_store::TrashEntry>>, ApiError> {
+) -> Result<Json<Vec<feature_store::TrashEntry>>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || features.trash_entries(&root))
@@ -1084,13 +913,13 @@ pub(super) async fn dataset_segmentation_trash(
             )
         })?
         .map(Json)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn restore_dataset_segmentation(
     State(state): State<AppState>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
-) -> Result<Json<feature_store::TrashEntry>, ApiError> {
+) -> Result<Json<feature_store::TrashEntry>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || features.restore_segmentation(&root, &id))
@@ -1102,14 +931,14 @@ pub(super) async fn restore_dataset_segmentation(
             )
         })?
         .map(Json)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn dataset_region_counts(
     State(state): State<AppState>,
     AxumPath(dataset): AxumPath<String>,
     Query(query): Query<RegionQuery>,
-) -> Result<Json<Vec<feature_store::RegionCount>>, ApiError> {
+) -> Result<Json<Vec<feature_store::RegionCount>>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || features.region_counts(&root, &query.label, &query.objects))
@@ -1121,32 +950,30 @@ pub(super) async fn dataset_region_counts(
             )
         })?
         .map(Json)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
-fn requested_tile_edge(query: &XyTileQuery) -> Result<u32, (StatusCode, String)> {
+fn requested_tile_edge(query: &XyTileQuery) -> Result<u32, CanonicalApiError> {
     let edge = query.edge.unwrap_or(XY_TILE_EDGE);
     if matches!(edge, 64 | 128 | 256 | 512) {
         Ok(edge)
     } else {
-        Err((
+        Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "tile edge must be one of 64, 128, 256, or 512".to_owned(),
-        ))
+        )))
     }
 }
 
 pub(super) fn apply_tile_recipe(
     session: &mut LocalSession,
-    encoded: Option<&str>,
+    recipe: Option<&TileDisplayRecipe>,
 ) -> Result<(), String> {
-    let Some(encoded) = encoded.filter(|value| !value.is_empty()) else {
+    let Some(recipe) = recipe else {
         return Ok(());
     };
-    let recipe: TileDisplayRecipe = serde_json::from_str(encoded)
-        .map_err(|error| format!("invalid tile display recipe: {error}"))?;
     let requested_order = recipe.layers.iter().map(|l| l.layer_id).collect::<Vec<_>>();
-    for layer in recipe.layers {
+    for layer in &recipe.layers {
         if let Some(revision) = layer.source_revision.as_deref() {
             let source = session
                 .layer_channels()
@@ -1165,12 +992,12 @@ pub(super) fn apply_tile_recipe(
         session
             .set_layer_visible(newvolim_scene::LayerId(layer.layer_id), layer.visible)
             .map_err(|error| error.to_string())?;
-        for channel in layer.channels {
+        for channel in &layer.channels {
             session
                 .set_channel_state(
                     newvolim_scene::LayerId(layer.layer_id),
                     channel.source_index,
-                    channel.state.into_state()?,
+                    channel.state.clone().into_state()?,
                 )
                 .map_err(|error| error.to_string())?;
         }
@@ -1207,20 +1034,20 @@ fn validate_tile_revision(
     dataset: &str,
     root: &Path,
     requested: Option<&str>,
-) -> Result<(), (StatusCode, String)> {
+) -> Result<(), CanonicalApiError> {
     let Some(requested) = requested else {
         return Ok(());
     };
     let current = sessions
         .revision_for(dataset, root)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     if requested == current {
         Ok(())
     } else {
-        Err((
+        Err(CanonicalApiError::from((
             StatusCode::CONFLICT,
             "dataset image revision changed; refresh its descriptor".to_owned(),
-        ))
+        )))
     }
 }
 
@@ -1231,7 +1058,7 @@ pub(super) async fn dataset_thumbnail(
     State(state): State<AppState>,
     AxumPath(dataset): AxumPath<String>,
     Query(query): Query<ThumbnailQuery>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
+) -> Result<BinaryRouteResponse<endpoints::LegacyDatasetsThumbnail>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let sessions = state.sessions.clone();
     let side = query.side.unwrap_or(144).clamp(48, 512);
@@ -1259,8 +1086,8 @@ pub(super) async fn dataset_thumbnail(
             "thumbnail task failed".to_owned(),
         )
     })?
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
-    Ok((
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+    BinaryRouteResponse::<endpoints::LegacyDatasetsThumbnail>::from_parts(
         [
             (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
             (
@@ -1269,7 +1096,7 @@ pub(super) async fn dataset_thumbnail(
             ),
         ],
         png,
-    ))
+    )
 }
 
 pub(super) fn parse_xy_tile_windows(
@@ -1306,18 +1133,18 @@ pub(super) async fn dataset_xy_tile(
     State(state): State<AppState>,
     AxumPath((dataset, level, tile_x, tile_y)): AxumPath<(String, u32, u32, u32)>,
     Query(query): Query<XyTileQuery>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
+) -> Result<BinaryRouteResponse<endpoints::LegacyDatasetTile>, CanonicalApiError> {
     let tile_edge = requested_tile_edge(&query)?;
     let root = state.resolve_dataset(&dataset)?;
     let windows = parse_xy_tile_windows(query.windows.as_deref())
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let sessions = state.sessions.clone();
     validate_tile_revision(&sessions, &dataset, &root, query.revision.as_deref())?;
     let recipe = query.recipe;
     let timepoint = query.t;
     let png = scoped_blocking(move || {
         let mut session = sessions.session_for(&dataset, &root)?;
-        apply_tile_recipe(&mut session, recipe.as_deref())?;
+        apply_tile_recipe(&mut session, recipe.as_ref().map(|value| &value.0))?;
         if let Some(timepoint) = timepoint {
             session
                 .set_timepoint(timepoint)
@@ -1333,8 +1160,8 @@ pub(super) async fn dataset_xy_tile(
             "tile task failed".to_owned(),
         )
     })?
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
-    Ok((
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+    BinaryRouteResponse::<endpoints::LegacyDatasetTile>::from_parts(
         [
             (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
             (
@@ -1343,7 +1170,7 @@ pub(super) async fn dataset_xy_tile(
             ),
         ],
         png,
-    ))
+    )
 }
 
 pub(super) async fn dataset_plane_tile(
@@ -1357,7 +1184,7 @@ pub(super) async fn dataset_plane_tile(
         u32,
     )>,
     Query(query): Query<XyTileQuery>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
+) -> Result<BinaryRouteResponse<endpoints::LegacyDatasetPlaneTile>, CanonicalApiError> {
     let tile_edge = requested_tile_edge(&query)?;
     let plane = OrthogonalPlane::from_route_token(&plane).ok_or_else(|| {
         (
@@ -1367,14 +1194,14 @@ pub(super) async fn dataset_plane_tile(
     })?;
     let root = state.resolve_dataset(&dataset)?;
     let windows = parse_xy_tile_windows(query.windows.as_deref())
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let sessions = state.sessions.clone();
     validate_tile_revision(&sessions, &dataset, &root, query.revision.as_deref())?;
     let recipe = query.recipe;
     let timepoint = query.t;
     let png = scoped_blocking(move || {
         let mut session = sessions.session_for(&dataset, &root)?;
-        apply_tile_recipe(&mut session, recipe.as_deref())?;
+        apply_tile_recipe(&mut session, recipe.as_ref().map(|value| &value.0))?;
         if let Some(timepoint) = timepoint {
             session
                 .set_timepoint(timepoint)
@@ -1392,8 +1219,8 @@ pub(super) async fn dataset_plane_tile(
             "tile task failed".to_owned(),
         )
     })?
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
-    Ok((
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+    BinaryRouteResponse::<endpoints::LegacyDatasetPlaneTile>::from_parts(
         [
             (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
             (
@@ -1402,7 +1229,7 @@ pub(super) async fn dataset_plane_tile(
             ),
         ],
         png,
-    ))
+    )
 }
 
 pub(super) fn parse_profile_channels(encoded: &str) -> Result<Vec<usize>, String> {
@@ -1427,7 +1254,7 @@ pub(super) async fn dataset_plane_profile(
     State(state): State<AppState>,
     AxumPath((dataset, plane)): AxumPath<(String, String)>,
     Query(query): Query<PlaneProfileQuery>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
+) -> Result<Json<newvolim_protocol::LineProfile>, CanonicalApiError> {
     let plane = OrthogonalPlane::from_route_token(&plane).ok_or_else(|| {
         (
             StatusCode::BAD_REQUEST,
@@ -1436,7 +1263,7 @@ pub(super) async fn dataset_plane_profile(
     })?;
     let root = state.resolve_dataset(&dataset)?;
     let channels = parse_profile_channels(&query.channels)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let sessions = state.sessions.clone();
     let profile = scoped_blocking(move || {
         let session = sessions.session_for(&dataset, &root)?;
@@ -1458,7 +1285,7 @@ pub(super) async fn dataset_plane_profile(
             "profile task failed".to_owned(),
         )
     })?
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     Ok(Json(profile))
 }
 
@@ -1468,10 +1295,10 @@ pub(super) async fn dataset_plane_profile(
 pub(super) async fn read_zarr_asset(
     State(state): State<AppState>,
     AxumPath((dataset, asset)): AxumPath<(String, String)>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
+) -> Result<BinaryRouteResponse<endpoints::LegacyDatasetZarr>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
-    let path =
-        zarr_asset_path(&root, &asset).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    let path = zarr_asset_path(&root, &asset)
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let metadata = std::fs::metadata(&path).map_err(|_| {
         (
             StatusCode::NOT_FOUND,
@@ -1479,13 +1306,16 @@ pub(super) async fn read_zarr_asset(
         )
     })?;
     if !metadata.is_file() {
-        return Err((StatusCode::NOT_FOUND, "Zarr asset is not a file".to_owned()));
+        return Err(CanonicalApiError::new(
+            StatusCode::NOT_FOUND,
+            "Zarr asset is not a file".to_owned(),
+        ));
     }
     if metadata.len() > MAX_ZARR_ASSET_BYTES {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::PAYLOAD_TOO_LARGE,
             format!("Zarr asset exceeds {MAX_ZARR_ASSET_BYTES}-byte service limit"),
-        ));
+        )));
     }
     let bytes = scoped_blocking(move || std::fs::read(path))
         .await
@@ -1506,5 +1336,8 @@ pub(super) async fn read_zarr_asset(
     } else {
         HeaderValue::from_static("application/octet-stream")
     };
-    Ok(([(header::CONTENT_TYPE, content_type)], bytes))
+    BinaryRouteResponse::<endpoints::LegacyDatasetZarr>::from_parts(
+        [(header::CONTENT_TYPE, content_type)],
+        bytes,
+    )
 }

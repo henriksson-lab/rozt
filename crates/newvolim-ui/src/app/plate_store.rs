@@ -31,23 +31,143 @@ impl From<PlateDisplayMode> for PlateDisplayKey {
 
 #[derive(Clone, Copy)]
 pub(super) struct PlateDomainStore {
-    pub selected: RwSignal<Option<PlateDetail>>,
-    pub selected_well: RwSignal<Option<(String, String)>>,
-    pub loading: RwSignal<bool>,
-    pub error: RwSignal<Option<String>>,
-    pub display: RwSignal<PlateDisplayMode>,
-    pub requests: StoredValue<PlateRequestStore>,
+    pub(super) selected: ReadSignal<Option<PlateDetail>>,
+    write_selected: WriteSignal<Option<PlateDetail>>,
+    pub(super) selected_well: ReadSignal<Option<(String, String)>>,
+    write_selected_well: WriteSignal<Option<(String, String)>>,
+    pub(super) loading: ReadSignal<bool>,
+    write_loading: WriteSignal<bool>,
+    pub(super) error: ReadSignal<Option<String>>,
+    write_error: WriteSignal<Option<String>>,
+    pub(super) display: ReadSignal<PlateDisplayMode>,
+    write_display: WriteSignal<PlateDisplayMode>,
+    requests: StoredValue<PlateRequestStore>,
+}
+
+pub(super) enum PlateCommand {
+    Closed,
+    OpenStarted,
+    PlateLoaded(PlateDetail),
+    OpenFailed(String),
+    WellSelected(Option<(String, String)>),
+    DisplayChosen(PlateDisplayMode),
+    ErrorCleared,
+    LoadingFinished,
 }
 
 impl PlateDomainStore {
     pub fn new() -> Self {
+        let (selected, write_selected) = signal(None);
+        let (selected_well, write_selected_well) = signal(None);
+        let (loading, write_loading) = signal(false);
+        let (error, write_error) = signal(None);
+        let (display, write_display) = signal(PlateDisplayMode::None);
         Self {
-            selected: RwSignal::new(None),
-            selected_well: RwSignal::new(None),
-            loading: RwSignal::new(false),
-            error: RwSignal::new(None),
-            display: RwSignal::new(PlateDisplayMode::None),
+            selected,
+            write_selected,
+            selected_well,
+            write_selected_well,
+            loading,
+            write_loading,
+            error,
+            write_error,
+            display,
+            write_display,
             requests: StoredValue::new(PlateRequestStore::default()),
         }
+    }
+    pub(super) fn apply(self, c: PlateCommand) {
+        match c {
+            PlateCommand::Closed => {
+                self.write_selected.set(None);
+                self.write_selected_well.set(None);
+                self.write_loading.set(false);
+                self.write_error.set(None);
+            }
+            PlateCommand::OpenStarted => {
+                self.write_loading.set(true);
+                self.write_error.set(None);
+                self.write_selected_well.set(None);
+            }
+            PlateCommand::PlateLoaded(v) => {
+                self.write_selected_well
+                    .set(v.wells.first().map(|w| (w.row.clone(), w.column.clone())));
+                self.write_selected.set(Some(v));
+            }
+            PlateCommand::OpenFailed(v) => self.write_error.set(Some(v)),
+            PlateCommand::WellSelected(v) => self.write_selected_well.set(v),
+            PlateCommand::DisplayChosen(v) => self.write_display.set(v),
+            PlateCommand::ErrorCleared => self.write_error.set(None),
+            PlateCommand::LoadingFinished => self.write_loading.set(false),
+        }
+    }
+    pub(super) fn request_list(
+        self,
+        origin: String,
+    ) -> (
+        crate::lifecycle::RequestToken,
+        crate::request_store::PlateQueryKey,
+    ) {
+        let mut request = None;
+        self.requests
+            .update_value(|store| request = Some(store.request_list(origin)));
+        request.expect("plate request store is mounted")
+    }
+    pub(super) fn finish_list(
+        self,
+        t: crate::lifecycle::RequestToken,
+        k: &crate::request_store::PlateQueryKey,
+    ) -> bool {
+        let mut accepted = false;
+        self.requests
+            .update_value(|store| accepted = store.finish_list(t, k));
+        accepted
+    }
+    pub(super) fn fail_list(
+        self,
+        t: crate::lifecycle::RequestToken,
+        k: &crate::request_store::PlateQueryKey,
+        e: String,
+    ) -> bool {
+        let mut accepted = false;
+        self.requests
+            .update_value(|store| accepted = store.fail_list(t, k, e));
+        accepted
+    }
+    pub(super) fn request_detail(
+        self,
+        origin: String,
+        id: String,
+        field: Option<u32>,
+        display: PlateDisplayKey,
+    ) -> (
+        crate::lifecycle::RequestToken,
+        crate::request_store::PlateQueryKey,
+    ) {
+        let mut request = None;
+        self.requests
+            .update_value(|store| request = Some(store.request_detail(origin, id, field, display)));
+        request.expect("plate request store is mounted")
+    }
+    pub(super) fn finish_detail(
+        self,
+        t: crate::lifecycle::RequestToken,
+        k: &crate::request_store::PlateQueryKey,
+    ) -> bool {
+        let mut accepted = false;
+        self.requests
+            .update_value(|store| accepted = store.finish_detail(t, k));
+        accepted
+    }
+    pub(super) fn fail_detail(
+        self,
+        t: crate::lifecycle::RequestToken,
+        k: &crate::request_store::PlateQueryKey,
+        e: String,
+    ) -> bool {
+        let mut accepted = false;
+        self.requests
+            .update_value(|store| accepted = store.fail_detail(t, k, e));
+        accepted
     }
 }

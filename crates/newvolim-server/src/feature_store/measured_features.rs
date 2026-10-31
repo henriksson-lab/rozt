@@ -1,8 +1,13 @@
 //! Optional, producer-neutral measurements attached to an existing detection population.
 //! Values are joined once at discovery, so every existing numeric-column consumer (including
 //! gates and population series) sees the same values. Never join on track ID or row position.
-use super::*;
+use super::{
+    table_region, BTreeMap, BTreeSet, ColumnValues, DatasetFeatures, FeatureMetadata, HashMap,
+    Path, PathBuf,
+};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::fs;
 
 pub use newvolim_protocol::FeatureSeries;
 

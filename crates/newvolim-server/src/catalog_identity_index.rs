@@ -1,5 +1,4 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{dataset_identity, DatasetId, HashMap, PathBuf};
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct CatalogIdentityIndex {

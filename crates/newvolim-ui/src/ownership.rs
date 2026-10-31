@@ -7,9 +7,7 @@ mod tests {
         let (_, tail) = source
             .split_once("pub struct Session {")
             .expect("Session declaration");
-        let (declaration, _) = tail
-            .split_once("\n}\n\nimpl Session")
-            .expect("Session body");
+        let (declaration, _) = tail.split_once("\n}\n").expect("Session body");
         declaration
     }
 
@@ -132,6 +130,113 @@ mod tests {
             assert!(
                 !declaration.contains(forbidden),
                 "Session reintroduced store-owned state: {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_navigation_and_annotation_gestures_have_private_writers() {
+        let workspace = include_str!("app/dataset_workspace.rs");
+        for field in [
+            "identity",
+            "layers",
+            "source_revision",
+            "voxel_shape",
+            "voxel_spacing",
+            "spatial_units",
+            "timepoint",
+            "timepoint_count",
+            "crosshair",
+            "focus",
+            "zoom_2d",
+            "pyramid_shapes_xyz",
+            "slice_windows",
+            "volume_channel_exclusions",
+            "volume_channel_isosurfaces",
+        ] {
+            assert!(
+                workspace.contains(&format!("pub {field}: ReadSignal")),
+                "workspace field {field} must expose a read projection"
+            );
+            assert!(
+                !workspace.contains(&format!("pub {field}: RwSignal")),
+                "workspace field {field} exposed a bypassable writer"
+            );
+        }
+
+        let annotations = include_str!("app/annotation_store.rs");
+        for field in ["tool", "selected", "draft", "draft_plane"] {
+            assert!(
+                annotations.contains(&format!("pub {field}: ReadSignal")),
+                "annotation field {field} must expose a read projection"
+            );
+            assert!(
+                !annotations.contains(&format!("pub {field}: RwSignal")),
+                "annotation field {field} exposed a bypassable writer"
+            );
+        }
+    }
+
+    #[test]
+    fn domain_stores_expose_commands_not_field_shaped_writers() {
+        for source in [
+            include_str!("app/dataset_workspace.rs"),
+            include_str!("app/annotation_store.rs"),
+            include_str!("app/measurement_store.rs"),
+            include_str!("app/segmentation_store.rs"),
+            include_str!("app/render_store.rs"),
+            include_str!("app/presentation_store.rs"),
+            include_str!("app/placement_store.rs"),
+            include_str!("app/dataset_tab_session.rs"),
+            include_str!("app/job_store.rs"),
+        ] {
+            for prefix in ["replace_", "edit_", "set_", "update_", "toggle_", "record_"] {
+                assert!(
+                    !source.contains(&format!("pub(super) fn {prefix}"))
+                        && !source.contains(&format!("pub fn {prefix}")),
+                    "domain store exported blanket mutation API {prefix}"
+                );
+            }
+        }
+
+        let render_store = include_str!("app/render_store.rs")
+            .split_once("pub(super) struct PaneRenderSession")
+            .unwrap()
+            .0;
+        for source in [
+            render_store,
+            include_str!("app/dataset_workspace.rs"),
+            include_str!("app/annotation_store.rs"),
+            include_str!("app/presentation_store.rs"),
+            include_str!("app/placement_store.rs"),
+            include_str!("app/dataset_tab_session.rs"),
+            include_str!("app/job_store.rs"),
+        ] {
+            let closure_payload = ["Box<dyn ", "Fn", "Once"].concat();
+            assert!(
+                !source.contains(&closure_payload),
+                "domain command carried an arbitrary mutation closure"
+            );
+            for line in source.lines().map(str::trim) {
+                assert!(
+                    !(line.starts_with("pub ") || line.starts_with("pub(super) "))
+                        || (!line.contains(": RwSignal<") && !line.contains(": StoredValue<")),
+                    "domain store exposed a writable field: {line}"
+                );
+            }
+        }
+
+        let segmentation = include_str!("app/segmentation_store.rs");
+        let closure_payload = ["Box<dyn ", "Fn", "Once"].concat();
+        assert!(
+            !segmentation.contains(&closure_payload),
+            "SegmentationCommand must not carry arbitrary mutation closures"
+        );
+        for prefix in ["Replace", "Edit"] {
+            let field_shaped_command = ["SegmentationCommand::", prefix].concat();
+            assert!(
+                !segmentation.contains(&field_shaped_command),
+                "SegmentationCommand reintroduced field-shaped {prefix} commands"
             );
         }
     }

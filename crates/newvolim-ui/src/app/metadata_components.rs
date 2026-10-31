@@ -1,5 +1,12 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::http_client::{get_route, patch_route, put_route};
+use super::{api, spawn_local, HashSet, MetadataDraftRow, Session};
+use crate::api::{
+    route_target, BulkImageMetadataPatchRequest, DatasetImageMetadata, ImageMetadataDocument,
+    ImageMetadataPatchOperation, ImageMetadataPatchStatus, ImageMetadataProperty,
+    ReplaceImageMetadataRequest,
+};
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
 
 fn metadata_draft(key: String, property: ImageMetadataProperty) -> MetadataDraftRow {
     let (kind, value, display_name, unit, description) = match property {
@@ -139,16 +146,34 @@ pub(super) fn ImageMetadataEditor(dataset: String, open: RwSignal<bool>) -> impl
     let rows = RwSignal::new(Vec::<MetadataDraftRow>::new());
     let error = RwSignal::new(None::<String>);
     let dataset = StoredValue::new(dataset);
+    let request_generation = StoredValue::new(0_u64);
     Effect::new(move |_| {
         if !open.get() {
             return;
         }
         snapshot.set(None);
         error.set(None);
-        let url = dataset_metadata_url(&session.origin.get_untracked(), &dataset.get_value());
+        let generation = request_generation.get_value().wrapping_add(1).max(1);
+        request_generation.set_value(generation);
+        let origin = session.origin.get_untracked();
+        let connection = session.connection_generation.get_value();
+        let target = api::route_target::<newvolim_api_contracts::endpoints::LegacyDatasetMetadataGet>(
+            &origin,
+            &newvolim_api_contracts::endpoints::DatasetPath {
+                dataset: dataset.get_value(),
+            },
+            &newvolim_protocol::NoParameters {},
+        );
         spawn_local(async move {
-            match get_json::<DatasetImageMetadata>(&url).await {
-                Ok(value) => {
+            match match target {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            } {
+                Ok(value)
+                    if session.accepts_connection(connection, &origin)
+                        && request_generation.get_value() == generation
+                        && open.get_untracked() =>
+                {
                     rows.set(
                         value
                             .document
@@ -160,7 +185,14 @@ pub(super) fn ImageMetadataEditor(dataset: String, open: RwSignal<bool>) -> impl
                     );
                     snapshot.set(Some(value));
                 }
-                Err(message) => error.set(Some(message)),
+                Err(message)
+                    if session.accepts_connection(connection, &origin)
+                        && request_generation.get_value() == generation
+                        && open.get_untracked() =>
+                {
+                    error.set(Some(message.to_string()))
+                }
+                _ => {}
             }
         });
     });
@@ -192,16 +224,37 @@ pub(super) fn ImageMetadataEditor(dataset: String, open: RwSignal<bool>) -> impl
                             let Some(current) = snapshot.get_untracked() else { return; };
                             let result = rows.get_untracked().into_iter().map(|row| Ok((row.key.trim().to_owned(), metadata_property(&row)?))).collect::<Result<std::collections::BTreeMap<_, _>, String>>();
                             match result {
-                                Err(message) => error.set(Some(message)),
+                                Err(message) => error.set(Some(message.to_string())),
                                 Ok(properties) => {
                                     if properties == current.document.properties {
                                         open.set(false);
                                         return;
                                     }
                                     let request = ReplaceImageMetadataRequest { expected_revision: current.revision, document: ImageMetadataDocument { schema_version: newvolim_protocol::IMAGE_METADATA_SCHEMA_VERSION, properties, provenance: Some(newvolim_protocol::ImageMetadataProvenance { writer: "rozt".into(), updated_at_ms: js_sys::Date::now() as u64 }) } };
-                                    let url = dataset_metadata_url(&session.origin.get_untracked(), &dataset.get_value());
                                     let origin = session.origin.get_untracked();
-                                    spawn_local(async move { match put_json::<DatasetImageMetadata, _>(&url, &request).await { Ok(value) => { snapshot.set(Some(value)); error.set(None); open.set(false); if let Ok(list) = get_json::<DatasetList>(&datasets_url(&origin)).await { session.apply_dataset_list(list); } }, Err(message) => error.set(Some(message)) } });
+                                    let connection = session.connection_generation.get_value();
+                                    let generation = request_generation.get_value().wrapping_add(1).max(1);
+                                    request_generation.set_value(generation);
+                                    let target = api::route_target::<newvolim_api_contracts::endpoints::LegacyDatasetMetadataReplace>(
+                                        &origin,
+                                        &newvolim_api_contracts::endpoints::DatasetPath { dataset: dataset.get_value() },
+                                        &newvolim_protocol::NoParameters {},
+                                    );
+                                    spawn_local(async move {
+                                        match match target { Ok(target) => put_route(&target, &request).await, Err(error) => Err(error.into()) } {
+                                            Ok(value) if session.accepts_connection(connection, &origin) && request_generation.get_value() == generation => {
+                                                snapshot.set(Some(value)); error.set(None); open.set(false);
+                                                if let Ok(list_target)=api::route_target::<newvolim_api_contracts::endpoints::ListDatasets>(&origin,&newvolim_protocol::NoParameters {},&newvolim_protocol::NoParameters {}) {
+                                                    if let Ok(list)=get_route(&list_target).await {
+                                                        if session.accepts_connection(connection, &origin) && request_generation.get_value() == generation { session.apply_dataset_list(list); }
+                                                    }
+                                                }
+                                            }
+                                            Ok(_) => {}
+                                            Err(message) if session.accepts_connection(connection, &origin) && request_generation.get_value() == generation => error.set(Some(message.to_string())),
+                                            Err(_) => {}
+                                        }
+                                    });
                                 }
                             }
                         }>"Save"</button>
@@ -229,6 +282,7 @@ pub(super) fn BulkMetadataEditor(
     });
     let busy = RwSignal::new(false);
     let message = RwSignal::new(None::<String>);
+    let request_generation = StoredValue::new(0_u64);
     view! {
         <Show when=move || open.get()>
             <div class="modal-backdrop" on:pointerdown=move |_| open.set(false)>
@@ -265,7 +319,7 @@ pub(super) fn BulkMetadataEditor(
                             } else {
                                 metadata_property(&draft).map(|property| ImageMetadataPatchOperation::Set { key: draft.key.trim().to_owned(), property })
                             };
-                            let operation = match operation { Ok(operation) => operation, Err(error) => { message.set(Some(error)); return; } };
+                            let operation = match operation { Ok(operation) => operation, Err(error) => { message.set(Some(error.to_string())); return; } };
                             let ids = selected.get_untracked().into_iter().collect::<Vec<_>>();
                             let entries = session.catalog.get_untracked().entries;
                             let affected = entries.iter().filter(|entry| ids.contains(&entry.name)).filter(|entry| {
@@ -278,22 +332,31 @@ pub(super) fn BulkMetadataEditor(
                             if affected > 0 && !window().confirm_with_message(&format!("This will replace or remove an existing value in {affected} image(s). Continue?")).unwrap_or(false) { return; }
                             let expected_revisions = ids.iter().filter_map(|id| entries.iter().find(|entry| &entry.name == id).and_then(|entry| entry.metadata.as_ref()).map(|metadata| (id.clone(), metadata.revision.clone()))).collect();
                             let request = BulkImageMetadataPatchRequest { dataset_ids: ids, operation, expected_revisions };
-                            let url = datasets_metadata_url(&session.origin.get_untracked());
                             let origin = session.origin.get_untracked();
+                            let connection = session.connection_generation.get_value();
+                            let generation = request_generation.get_value().wrapping_add(1).max(1);
+                            request_generation.set_value(generation);
+                            let target = api::route_target::<newvolim_api_contracts::endpoints::LegacyDatasetsMetadataPatch>(
+                                &origin,
+                                &newvolim_protocol::NoParameters {},
+                                &newvolim_protocol::NoParameters {},
+                            );
                             busy.set(true);
                             message.set(Some("Applying metadata…".into()));
                             spawn_local(async move {
-                                match patch_json::<BulkImageMetadataPatchResponse, _>(&url, &request).await {
-                                    Ok(response) => {
+                                match match target { Ok(target) => patch_route(&target, &request).await, Err(error) => Err(error.into()) } {
+                                    Ok(response) if session.accepts_connection(connection, &origin) && request_generation.get_value() == generation => {
                                         let changed = response.results.iter().filter(|result| matches!(result.status, ImageMetadataPatchStatus::Updated)).count();
                                         let unchanged = response.results.iter().filter(|result| matches!(result.status, ImageMetadataPatchStatus::Unchanged)).count();
                                         let failures = response.results.iter().filter(|result| !matches!(result.status, ImageMetadataPatchStatus::Updated | ImageMetadataPatchStatus::Unchanged)).map(|result| format!("{}: {}", result.dataset_id, result.message.clone().unwrap_or_else(|| "failed".into()))).collect::<Vec<_>>();
                                         message.set(Some(if failures.is_empty() { format!("Updated {changed}; {unchanged} already matched.") } else { format!("Updated {changed}; {unchanged} unchanged. {}", failures.join(" · ")) }));
-                                        if let Ok(list) = get_json::<DatasetList>(&datasets_url(&origin)).await { session.apply_dataset_list(list); }
+                                        if let Ok(list_target) = api::route_target::<newvolim_api_contracts::endpoints::ListDatasets>(&origin, &newvolim_protocol::NoParameters {}, &newvolim_protocol::NoParameters {}) { if let Ok(list) = get_route(&list_target).await { if session.accepts_connection(connection, &origin) && request_generation.get_value() == generation { session.apply_dataset_list(list); } } }
                                     }
-                                    Err(error) => message.set(Some(error)),
+                                    Ok(_) => {}
+                                    Err(error) if session.accepts_connection(connection, &origin) && request_generation.get_value() == generation => message.set(Some(error.to_string())),
+                                    Err(_) => {}
                                 }
-                                busy.set(false);
+                                if session.accepts_connection(connection, &origin) && request_generation.get_value() == generation { busy.set(false); }
                             });
                         }>{move || if busy.get() { "Applying…" } else { "Apply" }}</button>
                     </footer>

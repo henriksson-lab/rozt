@@ -7,10 +7,67 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoParameters {}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApiProblem {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_revision: Option<u64>,
+}
+
+impl ApiProblem {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            details: None,
+            current_revision: None,
+        }
+    }
+}
+
+/// Explicit versioned scalar codec for typed values carried by legacy GET query strings.
+/// Body-based endpoints serialize `T` directly; this adapter prevents consumers from treating
+/// nested JSON as an unvalidated string contract.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QueryValueV1<T>(pub T);
+
+impl<T: Serialize> QueryValueV1<T> {
+    pub fn encode(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(&self.0).map(|json| format!("json-v1:{json}"))
+    }
+}
+
+impl<T: Serialize> Serialize for QueryValueV1<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.encode()
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+}
+
+impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for QueryValueV1<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let encoded = String::deserialize(deserializer)?;
+        let json = encoded
+            .strip_prefix("json-v1:")
+            .ok_or_else(|| serde::de::Error::custom("expected json-v1 query value"))?;
+        serde_json::from_str(json)
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 mod annotation_contract;
 mod catalog;
 mod collection;
-mod endpoint;
 mod feature_contract;
 mod image_metadata;
 mod job_definition;
@@ -28,7 +85,6 @@ pub use annotation_contract::*;
 pub use blockflow_label_edit::ConflictPolicy as LabelPaintConflictPolicy;
 pub use catalog::*;
 pub use collection::*;
-pub use endpoint::*;
 pub use feature_contract::*;
 pub use image_metadata::*;
 pub use job_definition::*;
@@ -1894,6 +1950,38 @@ impl OrthogonalPlane {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct RenderStreamId(pub u64);
+
+impl RenderStreamId {
+    /// The single volume pane owned by one server-qualified dataset workspace.
+    pub const VOLUME: Self = Self(0);
+
+    /// Stable identity for one pane within a workspace.
+    pub const fn pane(pane: u8) -> Self {
+        Self(pane as u64 + 1)
+    }
+
+    pub const fn workspace_pane(workspace_token: u64, pane: u8) -> Self {
+        Self((workspace_token << 8) | pane as u64 + 1)
+    }
+
+    pub const fn workspace_volume(workspace_token: u64) -> Self {
+        Self((workspace_token << 8) | 0xff)
+    }
+
+    pub const fn analysis_pane(pane: u8) -> Self {
+        Self((1_u64 << 63) | pane as u64 + 1)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RenderStreamRetireQuery {
+    pub render_stream: RenderStreamId,
+}
+
 /// One immutable source-plane request shared by browser and server. Unknown fields are rejected:
 /// cache identity fields may never be lost through a permissive JSON spelling mismatch.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1902,6 +1990,8 @@ pub struct SourcePlaneChunksRequest {
     /// Monotonic generation within this browser view's plane stream. The server may stop a
     /// waiting older batch before decode when a newer generation has already arrived.
     pub batch_generation: u64,
+    /// Pane/controller whose generations may supersede one another.
+    pub render_stream: RenderStreamId,
     pub layer_id: u64,
     pub source: SourceIdentity,
     pub level: u32,
@@ -1919,6 +2009,8 @@ pub struct SourcePlaneChunksRequest {
 pub struct SceneChunksRequest {
     /// Monotonic generation within this browser view's volume stream.
     pub batch_generation: u64,
+    /// Volume controller whose generations may supersede one another.
+    pub render_stream: RenderStreamId,
     pub layer_id: u64,
     pub source: SourceIdentity,
     pub level: u32,
@@ -2690,7 +2782,7 @@ pub struct ObjectsQuery {
     #[serde(default)]
     pub toggled_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gate: Option<String>,
+    pub gate: Option<QueryValueV1<GateDefinition>>,
     /// Include every measurement column in every returned point. Plane overlays normally need
     /// only position/identity; gate highlighting opts in while its editor is open.
     #[serde(default)]
@@ -2900,10 +2992,9 @@ pub struct LabelTileQuery {
     pub outline: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected: Option<u64>,
-    /// JSON encoded `EntityKey`; new clients use this to select tracks or lineages as well as
-    /// the displayed numeric label. `selected` remains the legacy display-domain adapter.
+    /// Typed entity selection carried through the explicit legacy-query codec.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub selected_entity: Option<String>,
+    pub selected_entity: Option<QueryValueV1<ngff_label_map::EntityKey>>,
     #[serde(default = "default_label_opacity")]
     pub opacity: f32,
     #[serde(default)]
@@ -2932,17 +3023,17 @@ pub struct LabelTileQuery {
     /// Identity domain used to color the displayed label IDs, for example tracks or lineages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_domain: Option<ngff_label_map::DomainId>,
-    /// JSON encoded `ngff_label_map::Generation` for the complete stored-to-color path.
+    /// Typed generation for the complete stored-to-color path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity_generation: Option<String>,
+    pub identity_generation: Option<QueryValueV1<ngff_label_map::Generation>>,
     /// Also draw the boundaries between fragments of one segment (a label with a segment map),
     /// lighter than segment boundaries.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fragments: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gate: Option<String>,
+    pub gate: Option<QueryValueV1<GateDefinition>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub highlight_gate: Option<String>,
+    pub highlight_gate: Option<QueryValueV1<GateDefinition>>,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -2961,7 +3052,7 @@ pub struct ObjectOverlayRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gate: Option<String>,
+    pub gate: Option<GateDefinition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_by: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3035,6 +3126,24 @@ pub struct SelectedLabel3dRequest {
     /// Makes marker caches follow edits to the fragment -> segment map.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub segment_map_revision: Option<u64>,
+}
+
+/// Versioned query contract for the legacy binary 3D marker endpoint. Complex values use
+/// [`QueryValueV1`] so a query decoder produces the domain types directly; callers and handlers
+/// never exchange unvalidated JSON strings inside a URL.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ObjectMarkersQuery {
+    #[serde(rename = "render", default, skip_serializing_if = "Option::is_none")]
+    pub render: Option<String>,
+    pub overlays: QueryValueV1<Vec<ObjectOverlayRequest>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<QueryValueV1<Vec<SelectedLabel3dRequest>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<usize>,
+    /// Client cache generation; the server intentionally does not interpret it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u64>,
 }
 
 fn default_opacity() -> f32 {
@@ -3278,7 +3387,7 @@ mod tests {
             bounds: [0.0, 10.0, 0.0, 20.0, 0.0, 30.0],
             toggled_only: true,
             selected_id: Some(42),
-            gate: Some(r#"{"all":[]}"#.into()),
+            gate: Some(GateDefinition { all: Vec::new() }),
             color_by: Some(4),
             color_range: Some([2.0, 8.0]),
             size_by: Some(5),
@@ -3343,7 +3452,7 @@ mod tests {
             review_revision: Some(7),
             segment_map_revision: Some(4),
             color_domain: Some(ngff_label_map::DomainId::new("cells.tracks").unwrap()),
-            identity_generation: Some("[]".into()),
+            identity_generation: Some(QueryValueV1(ngff_label_map::Generation(Vec::new()))),
             fragments: true,
             gate: None,
             highlight_gate: None,
@@ -3682,6 +3791,7 @@ mod tests {
     fn source_plane_chunks_share_a_strict_request_and_binary_contract() {
         let request = SourcePlaneChunksRequest {
             batch_generation: 3,
+            render_stream: RenderStreamId::pane(2),
             layer_id: 7,
             source: SourceIdentity {
                 dataset_id: DatasetId("cells".into()),

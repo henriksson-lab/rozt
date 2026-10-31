@@ -1,5 +1,39 @@
 # ROZT post-refactor correctness and reuse audit
 
+## Final closure checkpoint (2026-10-31)
+
+All P0 and P1 findings recorded below are closed in the current tree. The original findings and
+line references are retained as audit history; they describe the pre-refactor implementation and
+are superseded by this checkpoint.
+
+- UI state is owned per server-qualified dataset tab. Workspace, annotation, feature,
+  segmentation, measurement, render, presentation, placement, analysis, catalogue, plate, route,
+  and job stores expose read projections and semantic reducers rather than writable signals or
+  generic closure mutation. Dropping/replacing a tab cancels its request scope.
+- The shared `newvolim-api-contracts` crate owns method, path, named DTOs, response/error shape,
+  access-policy operation, browser target construction, and route inventory. Server handlers return
+  `CanonicalApiError`, which owns the shared `ApiProblem`; there is no response-rewriting
+  middleware standing in for a typed error boundary.
+- One immutable catalogue generation contains datasets, collections, plates, overlays, metadata,
+  aliases, and its revision. Mutations persist before atomic installation. Job preview and
+  admission share resolved bindings and actor-bound compatibility tokens.
+- Render/cache identities are typed and authority-qualified, source plans include placement,
+  panes carry explicit render-stream identities and retirement, label/content revisions are split
+  from presentation revisions, progressive label/source loading shares scheduling policy, and plane
+  geometry is centralized in `PlaneViewport`.
+- `newvolim-cache` supplies the shared bounded LRU/claim/pin policy. Renderer backend order and
+  semantic ownership live in the renderer planner and produce typed receipts. Stream registries,
+  uploads, output reservations, and locks are bounded or durable as appropriate.
+- Job definitions own compatibility, validation, execution, artifacts, cleanup, and result decode;
+  the runner consumes that catalogue instead of maintaining parallel match trees. Retired render
+  authorities are removed or explicitly versioned compatibility routes.
+- Every non-generated production Rust file is below the 5,000-line ceiling enforced by
+  `scripts/check_module_sizes.sh`.
+
+Focused verification at closure: server binaries and the WASM UI compile; API-contract tests pass
+5/5, cache-policy tests 3/3, renderer-planner tests 2/2; `git diff --check` and the module-size guard
+pass. This deliberately avoids an exhaustive test run, per the requested batched workflow.
+
 Status: fresh audit of the 2026-10-31 tree. This document is additive to
 `ROZT_CORRECTNESS_BY_DESIGN_AUDIT.md` and `ROZT_UNIFICATION_AUDIT.md`. It records current bypasses
 found after the first implementation pass. The earlier status appendix overstates completion of

@@ -1,5 +1,26 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{
+    decimation_key, decimation_threshold, decode_ids, dense_label_edits, discover, hashed_color,
+    hashed_domain_color, logical_review_flags, normalize_review_overlay, object_measurement_color,
+    open_staged_label, point_in_polygon, read_array_info, rebuild_review_bitsets,
+    render_staged_label_plane_tile, segment_map, segmentation_summaries, splitmix64,
+    trail_event_color, Arc, BTreeMap, BTreeSet, BoundedLru, CachedLabelArray, ColumnValues,
+    DatasetFeatureSlot, DatasetFeatures, DaughterOutcome, DivisionAnnotation, DivisionOutcome,
+    DomainId, Duration, EntityKey, EvaluatedGate, ExportPopulation, ExportRequest, FeatureManifest,
+    File, FileExt, GateClause, GateDefinition, GateEvaluateRequest, GateEvaluateResponse,
+    GatePlotRequest, GatePlotResponse, GateReviewMutation, GateReviewOperation, HashMap, HashSet,
+    HistogramBin, IdScope, Instant, LabelIdentityResolver, LabelInspection, LabelLayer,
+    LabelSummary, LineageAnnotationMutation, LineageAnnotationOperation, LineageAnnotationSnapshot,
+    LineagePropertyTarget, LocalArrayReader, MarkerLayerStats, MarkerPoint, MarkerSegment,
+    MarkerSet, MaskVolume, MeasurementTable, Mutex, ObjectOverlayRequest, ObjectPoint,
+    ObjectQueryResult, ObjectTable, OpenOptions, Ordering, OrthogonalPlane, Path, PathBuf,
+    RegionCount, ReviewDisk, ReviewFlags, ReviewMutation, ReviewOperation, ReviewSummary,
+    ScatterPoint, ScopedId, SelectedLabel3dRequest, SystemTime, TrackingEditRequest,
+    TrackingEditResponse, TrackingIdentityState, TrashEntry, TypedPopulation, NEXT_MASK_CACHE_ID,
+    UNIX_EPOCH,
+};
+use newvolim_protocol::GatePlotKind;
+use ngff_label_map::IdentityResolver;
+use std::{fs, io::Write};
 
 #[derive(Clone)]
 pub struct FeatureStore {
@@ -415,18 +436,12 @@ impl FeatureStore {
         let mut selections = Vec::with_capacity(requests.len());
         for request in requests {
             let table = Self::table(data, &request.name)?;
-            let gate = request
-                .gate
-                .as_deref()
-                .map(serde_json::from_str::<GateDefinition>)
-                .transpose()
-                .map_err(|error| format!("invalid object overlay gate: {error}"))?;
             let mut rows = self.matching_rows(
                 root,
                 table,
                 request.bounds,
                 request.toggled_only,
-                gate.as_ref(),
+                request.gate.as_ref(),
                 request.t,
             )?;
             if let Some(selected_id) = request.selected_id {
@@ -1055,6 +1070,7 @@ impl FeatureStore {
 
     pub fn manifest(&self, root: &Path) -> Result<FeatureManifest, String> {
         let data = self.dataset(root)?;
+        let content_revision = crate::published_scientific_revision("", root)?;
         let segmentations = segmentation_summaries(root, &data);
         let labels = data
             .labels
@@ -1080,6 +1096,7 @@ impl FeatureStore {
                 }
                 Ok(LabelSummary {
                     name: label.name.clone(),
+                    content_revision: content_revision.clone(),
                     shape_xyz: label.levels[0],
                     levels: label.levels.clone(),
                     has_color_table: !label.colors.is_empty(),
@@ -1098,6 +1115,7 @@ impl FeatureStore {
                 .iter()
                 .map(|table| {
                     let mut summary = table.summary();
+                    summary.content_revision = content_revision.clone();
                     for column in &mut summary.columns {
                         column.feature = data
                             .feature_metadata
@@ -1115,18 +1133,17 @@ impl FeatureStore {
 
     /// Refuse a tile URL whose identity generation no longer names the current relation state.
     /// The token is exact JSON rather than a hash, so diagnostics identify the changed relation.
+    #[cfg(test)]
     pub fn validate_identity_generation(
         &self,
         root: &Path,
         name: &str,
         color_domain: Option<&DomainId>,
-        supplied: Option<&str>,
+        supplied: Option<&ngff_label_map::Generation>,
     ) -> Result<(), String> {
         let Some(supplied) = supplied else {
             return Ok(());
         };
-        let supplied: Generation = serde_json::from_str(supplied)
-            .map_err(|error| format!("invalid identity generation: {error}"))?;
         let data = self.dataset(root)?;
         let label = data
             .labels
@@ -1149,7 +1166,7 @@ impl FeatureStore {
             .graph()
             .generation(&path, |relation| resolver.relation_revision(relation))
             .map_err(|error| error.to_string())?;
-        if supplied != current {
+        if *supplied != current {
             return Err(format!(
                 "stale identity generation: supplied {}, current {}",
                 serde_json::to_string(&supplied).unwrap_or_default(),
@@ -2381,6 +2398,7 @@ impl FeatureStore {
     /// [`Self::label_tile`] at timepoint `t` of a label with a time axis (clamped to its extent;
     /// ignored by a label without one).
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub fn label_tile_at(
         &self,
         root: &Path,
@@ -2424,6 +2442,7 @@ impl FeatureStore {
     /// Render one source-aligned tile in any orthogonal label plane. `cut` is a level-zero
     /// coordinate and is scaled to the requested pyramid level here.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub fn label_plane_tile_at(
         &self,
         root: &Path,
@@ -2561,6 +2580,7 @@ impl FeatureStore {
     /// outlines and colours all see segments: an outline is drawn between segments, never
     /// between two fragments of one segment.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(super) fn label_plane_rgba_at(
         &self,
         root: &Path,

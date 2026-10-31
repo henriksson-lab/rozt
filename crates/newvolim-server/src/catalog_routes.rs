@@ -1,27 +1,35 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
-
+use super::{
+    build_incremental_registry, dataset_list_entries, endpoints, hydrate_dataset_metadata,
+    is_dataset_name, scoped_blocking, unified_dataset_name, unix_now_ms, walk_catalog_subtree,
+    with_overlay_entries, zarr_metadata_revision, AppState, AxumPath, BTreeMap, CanonicalApiError,
+    CatalogCreateDirectoryRequest, CatalogDirectoryList, CatalogIdentityIndex,
+    CatalogMoveDatasetsRequest, CatalogScanMode, CatalogScanStatus, Component, DatasetList,
+    DatasetListEntry, DatasetPublication, DatasetVersion, HashMap, HashSet, Json,
+    LiveCatalogSnapshot, LocalSourcePolicy, Path, PathBuf, PersistedCatalogSnapshot,
+    PersistedDatasetIdentity, PlateCatalog, PlateDetail, PlateField, PlateListEntry, PlateRecord,
+    PlateTrackingResult, PlateWell, Query, State, StatusCode,
+};
 pub(super) async fn list_datasets(
     State(state): State<AppState>,
-) -> Result<Json<DatasetList>, ApiError> {
-    state.dataset_list().map(Json)
+) -> Result<Json<DatasetList>, CanonicalApiError> {
+    state.dataset_list().map(Json).map_err(Into::into)
 }
 
 /// Publication boundary for writers outside ROZT. NGFF metadata cannot reveal an in-place chunk
 /// replacement, so external tools call this after atomically publishing pixel content.
 pub(super) async fn invalidate_dataset(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
-) -> Result<Json<DatasetVersion>, ApiError> {
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
+) -> Result<Json<DatasetVersion>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let (_, version) = state
         .sessions
         .evict_dataset(&dataset, &root)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     state
         .features
         .invalidate_roots(&HashSet::from([root]))
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     Ok(Json(version))
 }
 
@@ -29,7 +37,7 @@ fn catalog_source_root(
     state: &AppState,
     source_id: &str,
     require_writable: bool,
-) -> Result<PathBuf, ApiError> {
+) -> Result<PathBuf, CanonicalApiError> {
     let source = state
         .registry_config
         .sources
@@ -37,7 +45,10 @@ fn catalog_source_root(
         .find(|source| source.id == source_id)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown catalog source".into()))?;
     if require_writable && !source.writable {
-        return Err((StatusCode::FORBIDDEN, "catalog source is read-only".into()));
+        return Err(CanonicalApiError::new(
+            StatusCode::FORBIDDEN,
+            "catalog source is read-only".into(),
+        ));
     }
     let root = source.root.as_ref().ok_or_else(|| {
         (
@@ -46,16 +57,19 @@ fn catalog_source_root(
         )
     })?;
     root.canonicalize().map_err(|error| {
-        (
+        CanonicalApiError::from((
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("open catalog root: {error}"),
-        )
+        ))
     })
 }
 
-pub(super) fn validate_catalog_components(components: &[String]) -> Result<(), ApiError> {
+pub(super) fn validate_catalog_components(components: &[String]) -> Result<(), CanonicalApiError> {
     if components.len() > 128 {
-        return Err((StatusCode::BAD_REQUEST, "directory path is too deep".into()));
+        return Err(CanonicalApiError::new(
+            StatusCode::BAD_REQUEST,
+            "directory path is too deep".into(),
+        ));
     }
     for component in components {
         if component.is_empty()
@@ -66,16 +80,19 @@ pub(super) fn validate_catalog_components(components: &[String]) -> Result<(), A
             || component.contains('\\')
             || component.chars().any(char::is_control)
         {
-            return Err((
+            return Err(CanonicalApiError::from((
                 StatusCode::BAD_REQUEST,
                 format!("invalid directory component {component:?}"),
-            ));
+            )));
         }
     }
     Ok(())
 }
 
-pub(super) fn catalog_directory(root: &Path, components: &[String]) -> Result<PathBuf, ApiError> {
+pub(super) fn catalog_directory(
+    root: &Path,
+    components: &[String],
+) -> Result<PathBuf, CanonicalApiError> {
     validate_catalog_components(components)?;
     let joined = components
         .iter()
@@ -87,16 +104,16 @@ pub(super) fn catalog_directory(root: &Path, components: &[String]) -> Result<Pa
         )
     })?;
     if !canonical.starts_with(root) || !canonical.is_dir() {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "destination is outside the catalog root or is not a directory".into(),
-        ));
+        )));
     }
     if catalog_path_is_inside_zarr(root, &canonical) {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "destination is inside an OME-Zarr dataset".into(),
-        ));
+        )));
     }
     Ok(canonical)
 }
@@ -194,8 +211,8 @@ fn catalog_directory_branch(
 
 pub(super) async fn list_catalog_directories(
     State(state): State<AppState>,
-    AxumPath(source): AxumPath<String>,
-) -> Result<Json<CatalogDirectoryList>, ApiError> {
+    AxumPath(endpoints::CatalogSourcePath { source }): AxumPath<endpoints::CatalogSourcePath>,
+) -> Result<Json<CatalogDirectoryList>, CanonicalApiError> {
     let root = catalog_source_root(&state, &source, false)?;
     let listed = scoped_blocking(move || catalog_directories(&root))
         .await
@@ -205,7 +222,7 @@ pub(super) async fn list_catalog_directories(
                 "directory listing task failed".into(),
             )
         })?
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     Ok(Json(CatalogDirectoryList {
         source_id: source,
         directories: listed,
@@ -215,7 +232,7 @@ pub(super) async fn list_catalog_directories(
 pub(super) async fn create_catalog_directory(
     State(state): State<AppState>,
     Json(request): Json<CatalogCreateDirectoryRequest>,
-) -> Result<Json<CatalogDirectoryList>, ApiError> {
+) -> Result<Json<CatalogDirectoryList>, CanonicalApiError> {
     validate_catalog_components(std::slice::from_ref(&request.name))?;
     let root = catalog_source_root(&state, &request.source_id, true)?;
     let parent = catalog_directory(&root, &request.parent)?;
@@ -227,7 +244,10 @@ pub(super) async fn create_catalog_directory(
         )
     })?;
     if target.exists() {
-        return Err((StatusCode::CONFLICT, "directory already exists".into()));
+        return Err(CanonicalApiError::new(
+            StatusCode::CONFLICT,
+            "directory already exists".into(),
+        ));
     }
     std::fs::create_dir(&target).map_err(|error| {
         (
@@ -236,7 +256,7 @@ pub(super) async fn create_catalog_directory(
         )
     })?;
     let directories = catalog_directories(&root)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     Ok(Json(CatalogDirectoryList {
         source_id: request.source_id,
         directories,
@@ -274,12 +294,12 @@ pub(super) fn move_catalog_paths(pairs: &[(PathBuf, PathBuf)]) -> Result<(), Str
 pub(super) async fn move_catalog_datasets(
     State(state): State<AppState>,
     Json(request): Json<CatalogMoveDatasetsRequest>,
-) -> Result<Json<DatasetList>, ApiError> {
+) -> Result<Json<DatasetList>, CanonicalApiError> {
     if request.datasets.is_empty() || request.datasets.len() > 10_000 {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "select between one and 10,000 datasets".into(),
-        ));
+        )));
     }
     let root = catalog_source_root(&state, &request.source_id, true)?;
     let destination = catalog_directory(&root, &request.destination)?;
@@ -296,7 +316,8 @@ pub(super) async fn move_catalog_datasets(
             return Err((
                 StatusCode::BAD_REQUEST,
                 format!("dataset {name} is not a movable image in this source"),
-            ));
+            )
+                .into());
         }
         let source = datasets
             .get(name)
@@ -307,12 +328,18 @@ pub(super) async fn move_catalog_datasets(
                 )
             })?
             .canonicalize()
-            .map_err(|error| (StatusCode::BAD_REQUEST, format!("open {name}: {error}")))?;
+            .map_err(|error| {
+                CanonicalApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!("open {name}: {error}").into(),
+                )
+            })?;
         if source == root || !source.starts_with(&root) {
             return Err((
                 StatusCode::BAD_REQUEST,
                 format!("dataset {name} is not contained by its catalog root"),
-            ));
+            )
+                .into());
         }
         let mut ancestor = source.parent();
         while let Some(path) = ancestor {
@@ -323,7 +350,8 @@ pub(super) async fn move_catalog_datasets(
                 return Err((
                     StatusCode::BAD_REQUEST,
                     format!("dataset {name} is an image group inside another Zarr container"),
-                ));
+                )
+                    .into());
             }
             ancestor = path.parent();
         }
@@ -340,13 +368,15 @@ pub(super) async fn move_catalog_datasets(
             return Err((
                 StatusCode::BAD_REQUEST,
                 "selection contains nested dataset directories".into(),
-            ));
+            )
+                .into());
         }
         if destination.starts_with(left) {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "cannot move a dataset into itself".into(),
-            ));
+            )
+                .into());
         }
     }
     let mut targets = HashSet::new();
@@ -363,7 +393,8 @@ pub(super) async fn move_catalog_datasets(
             return Err((
                 StatusCode::CONFLICT,
                 "dataset is already in that directory".into(),
-            ));
+            )
+                .into());
         }
         if target.exists() || !targets.insert(target.clone()) {
             return Err((
@@ -372,7 +403,8 @@ pub(super) async fn move_catalog_datasets(
                     "destination already contains {}",
                     file_name.to_string_lossy()
                 ),
-            ));
+            )
+                .into());
         }
         pairs.push((source, target));
     }
@@ -390,14 +422,14 @@ pub(super) async fn move_catalog_datasets(
             "dataset move task failed".into(),
         )
     })?
-    .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     rescan_datasets_impl(state.clone(), true, false, CatalogScanMode::Publication).await?;
-    state.dataset_list().map(Json)
+    state.dataset_list().map(Json).map_err(Into::into)
 }
 
 pub(super) async fn refresh_dataset_metadata_catalog(
     State(state): State<AppState>,
-) -> Result<Json<DatasetList>, ApiError> {
+) -> Result<Json<DatasetList>, CanonicalApiError> {
     let worker_state = state.clone();
     scoped_blocking(move || {
         let _gate = worker_state.catalog_scan.gate.lock().map_err(|_| {
@@ -417,22 +449,27 @@ pub(super) async fn refresh_dataset_metadata_catalog(
         );
         let mut next = (*current).clone();
         next.entries = entries;
-        worker_state.install_catalog(next)?;
-        persist_live_catalog_snapshot(&worker_state).map_err(|message| {
+        next.revision = current.revision.saturating_add(1);
+        persist_catalog_generation(&worker_state, &next).map_err(|message| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("persist metadata catalog: {message}"),
             )
         })?;
+        worker_state.install_catalog(next)?;
+        if let Ok(mut status) = worker_state.catalog_scan.status.write() {
+            status.catalog_revision = current.revision.saturating_add(1);
+        }
         worker_state.dataset_list().map(Json)
     })
     .await
-    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    .map_err(|error| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    .map_err(Into::into)
 }
 
 pub(super) async fn list_plates(
     State(state): State<AppState>,
-) -> Result<Json<Vec<PlateListEntry>>, ApiError> {
+) -> Result<Json<Vec<PlateListEntry>>, CanonicalApiError> {
     let snapshot = state.catalog_snapshot()?;
     Ok(Json(
         snapshot
@@ -446,8 +483,8 @@ pub(super) async fn list_plates(
 
 pub(super) async fn get_plate(
     State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<PlateDetail>, ApiError> {
+    AxumPath(endpoints::PlatePath { id }): AxumPath<endpoints::PlatePath>,
+) -> Result<Json<PlateDetail>, CanonicalApiError> {
     let snapshot = state.catalog_snapshot()?;
     let record = snapshot
         .plates
@@ -455,7 +492,9 @@ pub(super) async fn get_plate(
         .iter()
         .find(|record| record.summary.id == id)
         .cloned()
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown plate".to_owned()))?;
+        .ok_or_else(|| {
+            CanonicalApiError::from((StatusCode::NOT_FOUND, "unknown plate".to_owned()))
+        })?;
     if let Some(detail) = record.detail {
         return Ok(Json(detail));
     }
@@ -470,19 +509,23 @@ pub(super) async fn get_plate(
                 "plate detail task failed".to_owned(),
             )
         })?;
-    let _gate = state.catalog_scan.gate.lock().ok();
-    if let Ok(current) = state.catalog_snapshot() {
-        let mut next = (*current).clone();
-        if let Some(record) = next
-            .plates
-            .records
-            .iter_mut()
-            .find(|record| record.summary.id == id)
-        {
-            record.detail = Some(detail.clone());
-        }
-        let _ = state.install_catalog(next);
+    let _gate = state.catalog_scan.gate.lock().map_err(|_| {
+        CanonicalApiError::from((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "catalog mutation gate failed".to_owned(),
+        ))
+    })?;
+    let current = state.catalog_snapshot()?;
+    let mut next = (*current).clone();
+    if let Some(record) = next
+        .plates
+        .records
+        .iter_mut()
+        .find(|record| record.summary.id == id)
+    {
+        record.detail = Some(detail.clone());
     }
+    state.install_catalog(next)?;
     Ok(Json(detail))
 }
 
@@ -651,7 +694,7 @@ pub(super) fn plate_detail(
 
 pub(super) async fn catalog_scan_status(
     State(state): State<AppState>,
-) -> Result<Json<CatalogScanStatus>, ApiError> {
+) -> Result<Json<CatalogScanStatus>, CanonicalApiError> {
     Ok(Json(state.catalog_scan.status()))
 }
 
@@ -670,9 +713,16 @@ pub(super) fn mark_catalog_scan_failed(state: &AppState, message: String) {
 
 pub(super) async fn rescan_datasets(
     State(state): State<AppState>,
-    Query(query): Query<CatalogRescanQuery>,
-) -> Result<(StatusCode, Json<CatalogScanStatus>), ApiError> {
-    let mode = if query.full {
+    Query(query): Query<newvolim_api_contracts::endpoints::CatalogRescanQuery>,
+) -> Result<(StatusCode, Json<CatalogScanStatus>), CanonicalApiError> {
+    let now = unix_now_ms();
+    let scheduled_full = state
+        .catalog_scan
+        .status()
+        .next_full_audit_due_ms
+        .is_none_or(|due| due <= now);
+    let full_audit = query.full || scheduled_full;
+    let mode = if full_audit {
         CatalogScanMode::FullAudit
     } else {
         CatalogScanMode::Incremental
@@ -690,17 +740,15 @@ pub(super) async fn rescan_datasets(
         status.running = true;
         status.mode = mode;
         status.phase = "queued".into();
-        status.started_at_ms = Some(unix_now_ms());
+        status.started_at_ms = Some(now);
         status.completed_at_ms = None;
         status.elapsed_ms = None;
         status.error = None;
     }
     let worker = state.clone();
     tokio::spawn(async move {
-        if let Err((_, message)) =
-            rescan_datasets_impl(worker.clone(), true, query.full, mode).await
-        {
-            mark_catalog_scan_failed(&worker, message);
+        if let Err(error) = rescan_datasets_impl(worker.clone(), true, full_audit, mode).await {
+            mark_catalog_scan_failed(&worker, error.into_message());
         }
     });
     Ok((StatusCode::ACCEPTED, Json(state.catalog_scan.status())))
@@ -711,7 +759,7 @@ pub(super) async fn rescan_datasets_impl(
     invalidate_features: bool,
     full_audit: bool,
     mode: CatalogScanMode,
-) -> Result<CatalogScanStatus, ApiError> {
+) -> Result<CatalogScanStatus, CanonicalApiError> {
     let task_state = scan_state.clone();
     let result = scoped_blocking(move || {
         let _gate = task_state.catalog_scan.gate.lock().map_err(|_| {
@@ -726,12 +774,15 @@ pub(super) async fn rescan_datasets_impl(
         let scan_state = &task_state;
         let config = &scan_state.registry_config;
         let (datasets, overlays, plate_catalog, manifests) =
-            build_incremental_registry(config, full_audit)
-                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-        config
+            build_incremental_registry(config, full_audit).map_err(|error| {
+                CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+            })?;
+        let collections = config
             .collections
-            .replace_from_manifests(&manifests)
-            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+            .generation_from_manifests(&manifests)
+            .map_err(|message| {
+                CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+            })?;
         if let Ok(mut status) = scan_state.catalog_scan.status.write() {
             status.phase = "metadata".into();
         }
@@ -783,7 +834,9 @@ pub(super) async fn rescan_datasets_impl(
                     scan_state
                         .sessions
                         .evict_dataset(name, root)
-                        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+                        .map_err(|message| {
+                            CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+                        })?;
                 }
             }
         }
@@ -797,13 +850,10 @@ pub(super) async fn rescan_datasets_impl(
         config
             .catalog_index
             .save_snapshot(revision, unix_now_ms(), &persisted)
-            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+            .map_err(|message| {
+                CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+            })?;
         let dataset_count = datasets.len();
-        if let Some(path) = config.snapshot_path.as_deref() {
-            if let Err(message) = save_catalog_snapshot(path, &datasets, &overlays) {
-                eprintln!("catalog snapshot was not saved: {message}");
-            }
-        }
         scan_state.install_catalog(LiveCatalogSnapshot {
             identity: CatalogIdentityIndex::default(),
             datasets,
@@ -811,6 +861,7 @@ pub(super) async fn rescan_datasets_impl(
             fingerprints,
             entries,
             plates: plate_catalog,
+            collections,
             revision,
         })?;
         if invalidate_features {
@@ -837,6 +888,15 @@ pub(super) async fn rescan_datasets_impl(
         completed.datasets = dataset_count;
         completed.metadata_reused = metadata_reused;
         completed.metadata_loaded = metadata_loaded;
+        match mode {
+            CatalogScanMode::FullAudit => {
+                completed.authoritative = true;
+                completed.last_full_audit_ms = Some(now);
+                completed.next_full_audit_due_ms = Some(now.saturating_add(24 * 60 * 60 * 1_000));
+            }
+            CatalogScanMode::Incremental => completed.authoritative = false,
+            CatalogScanMode::Publication => {}
+        }
         completed.error = None;
         *scan_state.catalog_scan.status.write().map_err(|_| {
             (
@@ -873,7 +933,7 @@ pub(super) fn dataset_publication_changed(
 pub(super) async fn publish_catalog_path(
     state: AppState,
     publication: DatasetPublication,
-) -> Result<CatalogScanStatus, ApiError> {
+) -> Result<CatalogScanStatus, CanonicalApiError> {
     let task_state = state.clone();
     scoped_blocking(move || {
         let _gate = task_state.catalog_scan.gate.lock().map_err(|_| {
@@ -886,7 +946,7 @@ pub(super) async fn publish_catalog_path(
             .registry_config
             .policy
             .authorize(&publication.root)
-            .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+            .map_err(|error| CanonicalApiError::new(StatusCode::BAD_REQUEST, error.to_string()))?;
         let source = task_state
             .registry_config
             .sources
@@ -924,14 +984,17 @@ pub(super) async fn publish_catalog_path(
                     .registry_config
                     .catalog_index
                     .remove_subtree(&source.id, &cached_subtree)
-                    .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+                    .map_err(|message| {
+                        CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+                    })?;
             }
         }
         if let Ok(mut status) = task_state.catalog_scan.status.write() {
             status.phase = "publishing".into();
         }
-        let discovered = walk_catalog_subtree(&root, &source)
-            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        let discovered = walk_catalog_subtree(&root, &source).map_err(|error| {
+            CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+        })?;
         let current_catalog = task_state.catalog_snapshot()?;
         let mut datasets = current_catalog.datasets.clone();
         let mut overlays = current_catalog.overlays.clone();
@@ -957,7 +1020,9 @@ pub(super) async fn publish_catalog_path(
                 .registry_config
                 .policy
                 .authorize(&overlay.source)
-                .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+                .map_err(|error| {
+                    CanonicalApiError::new(StatusCode::BAD_REQUEST, error.to_string())
+                })?;
             published_identities.insert(name.clone(), image.clone());
             datasets.insert(name.clone(), image);
             overlays.insert(name, overlay.root.clone());
@@ -968,7 +1033,9 @@ pub(super) async fn publish_catalog_path(
             task_state
                 .sessions
                 .evict_dataset(name, path)
-                .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+                .map_err(|message| {
+                    CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+                })?;
             if let Ok(fingerprint) = zarr_metadata_revision(path) {
                 fingerprints.insert(name.clone(), fingerprint);
             }
@@ -983,11 +1050,12 @@ pub(super) async fn publish_catalog_path(
         plate_catalog
             .records
             .sort_by(|left, right| left.summary.path.cmp(&right.summary.path));
-        task_state
-            .registry_config
+        let collections = current_catalog
             .collections
-            .upsert_manifests(&discovered.collection_manifests)
-            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+            .generation_with_upserts(&discovered.collection_manifests)
+            .map_err(|message| {
+                CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+            })?;
         let old_entries = current_catalog.entries.clone();
         let old_metadata = old_entries
             .iter()
@@ -1043,12 +1111,9 @@ pub(super) async fn publish_catalog_path(
             .registry_config
             .catalog_index
             .save_snapshot(revision, unix_now_ms(), &persisted)
-            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
-        if let Some(path) = task_state.registry_config.snapshot_path.as_deref() {
-            if let Err(message) = save_catalog_snapshot(path, &datasets, &overlays) {
-                eprintln!("catalog snapshot was not saved after publication: {message}");
-            }
-        }
+            .map_err(|message| {
+                CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+            })?;
         let dataset_count = datasets.len();
         task_state.install_catalog(LiveCatalogSnapshot {
             identity: CatalogIdentityIndex::default(),
@@ -1057,12 +1122,15 @@ pub(super) async fn publish_catalog_path(
             fingerprints,
             entries,
             plates: plate_catalog,
+            collections,
             revision,
         })?;
         task_state
             .features
             .invalidate_roots(&HashSet::from([root]))
-            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+            .map_err(|message| {
+                CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+            })?;
         let now = unix_now_ms();
         let mut completed = task_state.catalog_scan.status();
         completed.catalog_revision = revision;
@@ -1093,8 +1161,6 @@ pub(super) async fn publish_catalog_path(
         )
     })?
 }
-
-const CATALOG_SNAPSHOT_VERSION: u32 = 1;
 
 type RestoredCatalog = (
     HashMap<String, PathBuf>,
@@ -1183,18 +1249,11 @@ fn persisted_catalog_snapshot(
     }
 }
 
-pub(super) fn persist_live_catalog_snapshot(state: &AppState) -> Result<(), String> {
-    let live = state
-        .catalog
-        .read()
-        .map_err(|_| "catalog snapshot lock failed")?
-        .clone();
-    let manifests = state
-        .registry_config
-        .catalog_index
-        .load_snapshot::<PersistedCatalogSnapshot>()?
-        .map(|(_, snapshot)| snapshot.collection_manifests)
-        .unwrap_or_default();
+pub(super) fn persist_catalog_generation(
+    state: &AppState,
+    live: &LiveCatalogSnapshot,
+) -> Result<(), String> {
+    let manifests = live.collections.manifest_paths()?;
     let snapshot = persisted_catalog_snapshot(
         &live.datasets,
         &live.overlays,
@@ -1208,77 +1267,11 @@ pub(super) fn persist_live_catalog_snapshot(state: &AppState) -> Result<(), Stri
         .save_snapshot(live.revision, unix_now_ms(), &snapshot)
 }
 
-pub(super) fn load_catalog_snapshot(
-    path: &Path,
-    policy: &LocalSourcePolicy,
-) -> Result<(HashMap<String, PathBuf>, HashMap<String, PathBuf>), String> {
-    if !path.is_file() {
-        return Ok((HashMap::new(), HashMap::new()));
-    }
-    let snapshot: CatalogSnapshot = serde_json::from_reader(BufReader::new(
-        File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?,
-    ))
-    .map_err(|error| format!("parse {}: {error}", path.display()))?;
-    if snapshot.version != CATALOG_SNAPSHOT_VERSION {
-        return Err(format!(
-            "{} has version {}, expected {}",
-            path.display(),
-            snapshot.version,
-            CATALOG_SNAPSHOT_VERSION
-        ));
-    }
-    let load_paths = |paths: BTreeMap<String, String>| {
-        paths
-            .into_iter()
-            .filter_map(|(name, path)| {
-                if !is_dataset_name(&name) {
-                    return None;
-                }
-                policy
-                    .authorize(path)
-                    .ok()
-                    .filter(|path| path.is_dir())
-                    .map(|path| (name, path))
-            })
-            .collect::<HashMap<_, _>>()
-    };
-    Ok((load_paths(snapshot.datasets), load_paths(snapshot.overlays)))
-}
-
-fn save_catalog_snapshot(
-    path: &Path,
-    datasets: &HashMap<String, PathBuf>,
-    overlays: &HashMap<String, PathBuf>,
-) -> Result<(), String> {
-    let snapshot = CatalogSnapshot {
-        version: CATALOG_SNAPSHOT_VERSION,
-        datasets: datasets
-            .iter()
-            .map(|(name, path)| (name.clone(), path.display().to_string()))
-            .collect(),
-        overlays: overlays
-            .iter()
-            .map(|(name, path)| (name.clone(), path.display().to_string()))
-            .collect(),
-    };
-    let parent = path.parent().ok_or("catalog snapshot has no parent")?;
-    std::fs::create_dir_all(parent)
-        .map_err(|error| format!("create {}: {error}", parent.display()))?;
-    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
-    let file = File::create(&temporary)
-        .map_err(|error| format!("create {}: {error}", temporary.display()))?;
-    let mut writer = BufWriter::new(file);
-    serde_json::to_writer(&mut writer, &snapshot)
-        .map_err(|error| format!("write {}: {error}", temporary.display()))?;
-    writer
-        .flush()
-        .map_err(|error| format!("flush {}: {error}", temporary.display()))?;
-    drop(writer);
-    std::fs::rename(&temporary, path).map_err(|error| {
-        format!(
-            "replace {} with {}: {error}",
-            path.display(),
-            temporary.display()
-        )
-    })
+pub(super) fn persist_live_catalog_snapshot(state: &AppState) -> Result<(), String> {
+    let live = state
+        .catalog
+        .read()
+        .map_err(|_| "catalog snapshot lock failed")?
+        .clone();
+    persist_catalog_generation(state, &live)
 }

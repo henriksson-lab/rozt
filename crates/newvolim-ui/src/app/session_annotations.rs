@@ -1,5 +1,16 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::http_client::{delete_route, get_route, post_route, put_route, put_route_binary};
+use super::{
+    annotation_geometry, api, assign_distinct_colors, effective_placement, spawn_local, Annotation,
+    AnnotationCommand, AnnotationDomainStore, AnnotationPlane, AnnotationTool, AnnotationViewStyle,
+    Geometry, HashMap, LineProfileView, PanePreset, Plane, Session,
+};
+use crate::api::{
+    normalized_focus_xyz, route_target, AnnotationLayer, AnnotationLayerCreateRequest,
+    AnnotationLayerKind, Axis3, LandmarkCoordinateSpace, LandmarkCoordinateSystem, LandmarkData,
+    LandmarkPosition, LandmarkSurfacePickRequest, LandmarkSurfaceTarget,
+};
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
 
 impl Session {
     pub(super) fn refresh_annotations(self) {
@@ -7,22 +18,39 @@ impl Session {
             return;
         };
         self.refresh_peer_annotations();
-        let url = annotation_layers_url(&self.origin.get_untracked(), &dataset);
+        let origin = self.origin.get_untracked();
         let annotation_dataset = dataset.clone();
-        self.annotations.loading.set(true);
-        self.annotations.loading_count.set(None);
+        let annotations = self.annotation_store();
+        let Some(request_identity) = self.workspace_request_identity() else {
+            return;
+        };
+        annotations.change_loading_state(true);
+        annotations.change_loading_progress(None);
         self.update_busy();
         spawn_local(async move {
-            match get_json::<Vec<AnnotationLayer>>(&url).await {
+            let empty = newvolim_protocol::NoParameters {};
+            let target =
+                api::route_target::<newvolim_api_contracts::endpoints::LegacyAnnotationsLayers>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: annotation_dataset.clone(),
+                    },
+                    &empty,
+                );
+            match match target {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            } {
                 Ok(mut layers) => {
-                    if self.annotation_dataset_id().as_ref() != Some(&annotation_dataset) {
+                    if !self.accepts_workspace_request(&request_identity)
+                        || self.annotation_dataset_id().as_ref() != Some(&annotation_dataset)
+                    {
                         return;
                     }
                     // A tab switch retains unsaved annotation layers in memory. Fresh server
                     // metadata may update clean layers, but must never replace a dirty local
                     // layer merely because its tab was inactive while this request ran.
-                    let mut dirty = self
-                        .annotations
+                    let mut dirty = annotations
                         .layers
                         .get_untracked()
                         .into_iter()
@@ -39,7 +67,7 @@ impl Session {
                     layers.extend(dirty.into_values());
                     for layer in &mut layers {
                         layer.visible = self.annotation_visible_for(
-                            &self.annotations.instance.get_untracked(),
+                            &annotations.instance.get_untracked(),
                             layer.id,
                             layer.visible,
                         );
@@ -49,12 +77,10 @@ impl Session {
                     let has_annotations = layers
                         .iter()
                         .any(|layer| layer.visible && !layer.annotations.is_empty());
-                    let active = self.annotations.layer.get_untracked();
+                    let active = annotations.layer.get_untracked();
                     if let Some(id) = active {
                         let current = self.current_annotation_style();
-                        self.annotations.styles.update_value(|styles| {
-                            styles.insert(id, current);
-                        });
+                        annotations.change_style(id, current);
                     }
                     let color_keys = layers
                         .iter()
@@ -64,23 +90,23 @@ impl Session {
                         color_keys.iter().map(String::as_str),
                         self.reserved_overlay_colors(),
                     );
-                    self.annotations.styles.update_value(|styles| {
-                        for (layer, key) in layers.iter().zip(&color_keys) {
-                            styles
-                                .entry(layer.id)
-                                .or_insert_with(|| AnnotationViewStyle {
-                                    class_color: defaults[key],
-                                    ..AnnotationViewStyle::default()
-                                });
-                        }
-                    });
-                    self.select_annotation_layer(
+                    for (layer, key) in layers.iter().zip(&color_keys) {
+                        annotations.ensure_style(
+                            layer.id,
+                            AnnotationViewStyle {
+                                class_color: defaults[key],
+                                ..AnnotationViewStyle::default()
+                            },
+                        );
+                    }
+                    self.select_annotation_layer_store(
+                        annotations,
                         active
                             .filter(|id| {
                                 layers.iter().any(|layer| {
                                     layer.id == *id
                                         && (layer.kind == AnnotationLayerKind::Landmark)
-                                            == (self.annotations.editor_active.get_untracked() == 0)
+                                            == (annotations.editor_active.get_untracked() == 0)
                                 })
                             })
                             .or_else(|| {
@@ -88,16 +114,16 @@ impl Session {
                                     .iter()
                                     .find(|layer| {
                                         (layer.kind == AnnotationLayerKind::Landmark)
-                                            == (self.annotations.editor_active.get_untracked() == 0)
+                                            == (annotations.editor_active.get_untracked() == 0)
                                     })
                                     .map(|layer| layer.id)
                             }),
                     );
-                    self.annotations.layers.set(layers);
-                    self.annotations.loading_count.set(Some(annotation_count));
+                    annotations.load_layers(layers);
+                    annotations.change_loading_progress(Some(annotation_count));
                     if has_annotations
                         && self
-                            .workspace
+                            .workspace_store()
                             .voxel_shape
                             .get_untracked()
                             .is_some_and(|shape| shape[2] > 1)
@@ -106,64 +132,83 @@ impl Session {
                     }
                     request_animation_frame(move || {
                         request_animation_frame(move || {
-                            if self.annotation_dataset_id().as_ref() == Some(&annotation_dataset) {
-                                self.annotations.loading.set(false);
-                                self.annotations.loading_count.set(None);
+                            if self.accepts_workspace_request(&request_identity)
+                                && self.annotation_dataset_id().as_ref()
+                                    == Some(&annotation_dataset)
+                            {
+                                annotations.change_loading_state(false);
+                                annotations.change_loading_progress(None);
                                 self.update_busy();
                             }
                         })
                     });
                 }
                 Err(message) => {
-                    if self.annotation_dataset_id().as_ref() == Some(&annotation_dataset) {
-                        self.annotations.loading.set(false);
-                        self.annotations.loading_count.set(None);
+                    if self.accepts_workspace_request(&request_identity)
+                        && self.annotation_dataset_id().as_ref() == Some(&annotation_dataset)
+                    {
+                        annotations.change_loading_state(false);
+                        annotations.change_loading_progress(None);
                         self.update_busy();
-                        self.fail(message);
+                        self.fail(message.to_string());
                     }
                 }
             }
         });
-        let tables_url = annotation_roi_tables_url(&self.origin.get_untracked(), &dataset);
+        let origin = self.origin.get_untracked();
+        let annotations = self.annotation_store();
+        let request_identity = self.workspace_request_identity();
         spawn_local(async move {
-            if let Ok(tables) = get_json::<Vec<RoiTableSummary>>(&tables_url).await {
-                self.annotations.roi_tables.set(tables);
+            let empty = newvolim_protocol::NoParameters {};
+            let target =
+                api::route_target::<newvolim_api_contracts::endpoints::LegacyAnnotationsRoiTables>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath { dataset },
+                    &empty,
+                );
+            if let Ok(tables) = match target {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            } {
+                if request_identity
+                    .as_ref()
+                    .is_some_and(|identity| self.accepts_workspace_request(identity))
+                {
+                    annotations.load_roi_tables(tables);
+                }
             }
         });
     }
 
-    pub(super) fn set_annotation_layer_for(self, dataset: &str, mut updated: AnnotationLayer) {
-        self.annotations.peers.update(|sources| {
-            if let Some(source) = sources.iter_mut().find(|s| s.dataset_id == dataset) {
-                if let Some(layer) = source.layers.iter_mut().find(|l| l.id == updated.id) {
-                    *layer = updated.clone();
-                } else {
-                    source.layers.push(updated.clone());
-                }
-            }
-        });
+    fn set_annotation_layer_for_store(
+        self,
+        annotations: AnnotationDomainStore,
+        dataset: &str,
+        mut updated: AnnotationLayer,
+    ) {
+        annotations.upsert_peer_layer(dataset.to_string(), updated.clone());
         if self.annotation_dataset_id().as_deref() != Some(dataset) {
             return;
         }
-        updated.visible = self.annotation_visible_for(
-            &self.annotations.instance.get_untracked(),
-            updated.id,
-            updated.visible,
+        let key = format!(
+            "annotation:{}:{}",
+            annotations.instance.get_untracked(),
+            updated.id
         );
-        self.annotations.layers.update(|layers| {
-            if let Some(existing) = layers.iter_mut().find(|l| l.id == updated.id) {
-                *existing = updated;
-            } else {
-                layers.push(updated);
-            }
-        });
+        updated.visible = annotations
+            .visibility
+            .get_untracked()
+            .get(&key)
+            .copied()
+            .unwrap_or(updated.visible);
+        annotations.upsert_layer(updated);
     }
 
     /// Colours already carrying meaning in the current dataset. New analysis overlays are
     /// allocated around these rather than starting from a fixed yellow or cyan.
     pub(super) fn reserved_overlay_colors(self) -> Vec<[u8; 3]> {
         let mut colors = self
-            .workspace
+            .workspace_store()
             .layers
             .get_untracked()
             .into_iter()
@@ -171,16 +216,15 @@ impl Session {
             .map(|channel| channel.color_srgb)
             .collect::<Vec<_>>();
         colors.extend(
-            self.measurements
-                .object_layers
+            self.measurement_store()
+                .object_layers()
                 .get_untracked()
                 .into_iter()
                 .map(|layer| layer.color),
         );
         colors.extend(
-            self.annotations
-                .styles
-                .get_value()
+            self.annotation_store()
+                .styles()
                 .values()
                 .map(|style| style.class_color),
         );
@@ -188,8 +232,8 @@ impl Session {
     }
 
     pub(super) fn active_annotations(self) -> Vec<Annotation> {
-        let id = self.annotations.layer.get_untracked();
-        self.annotations
+        let id = self.annotation_store().layer.get_untracked();
+        self.annotation_store()
             .layers
             .get_untracked()
             .into_iter()
@@ -199,58 +243,67 @@ impl Session {
     }
 
     pub(super) fn current_annotation_style(self) -> AnnotationViewStyle {
+        self.current_annotation_style_for(self.annotation_store())
+    }
+
+    fn current_annotation_style_for(
+        self,
+        annotations: AnnotationDomainStore,
+    ) -> AnnotationViewStyle {
         AnnotationViewStyle {
-            class: self.annotations.class.get(),
-            class_color: self.annotations.class_color.get(),
-            object_type: self.annotations.object_type.get(),
-            stroke_width: self.annotations.stroke_width.get(),
-            dense_region: self.annotations.dense_region.get(),
-            filter: self.annotations.filter.get(),
-            world_radius: self.annotations.world_radius.get(),
-            radius: self.annotations.radius.get(),
-            class_radii: self.annotations.class_radii.get(),
-            filled: self.annotations.filled.get(),
-            color_by_class: self.annotations.color_by_class.get(),
-            opacity: self.annotations.opacity.get(),
-            point_size: self.annotations.point_size.get(),
-            slab: self.annotations.slab.get(),
+            class: annotations.class.get(),
+            class_color: annotations.class_color.get(),
+            object_type: annotations.object_type.get(),
+            stroke_width: annotations.stroke_width.get(),
+            dense_region: annotations.dense_region.get(),
+            filter: annotations.filter.get(),
+            world_radius: annotations.world_radius.get(),
+            radius: annotations.radius.get(),
+            class_radii: annotations.class_radii.get(),
+            filled: annotations.filled.get(),
+            color_by_class: annotations.color_by_class.get(),
+            opacity: annotations.opacity.get(),
+            point_size: annotations.point_size.get(),
+            slab: annotations.slab.get(),
         }
     }
 
     pub(super) fn select_annotation_layer(self, next: Option<u64>) {
-        let previous = self.annotations.layer.get_untracked();
+        self.select_annotation_layer_store(self.annotation_store(), next);
+    }
+
+    fn select_annotation_layer_store(self, annotations: AnnotationDomainStore, next: Option<u64>) {
+        let previous = annotations.layer.get_untracked();
         if previous == next {
             return;
         }
         if let Some(id) = previous {
-            let style = self.current_annotation_style();
-            self.annotations.styles.update_value(|styles| {
-                styles.insert(id, style);
-            });
+            let style = self.current_annotation_style_for(annotations);
+            annotations.change_style(id, style);
         }
         let style = next
-            .and_then(|id| self.annotations.styles.get_value().get(&id).cloned())
+            .and_then(|id| annotations.styles().get(&id).cloned())
             .unwrap_or_default();
-        self.annotations.class.set(style.class);
-        self.annotations.class_color.set(style.class_color);
-        self.annotations.object_type.set(style.object_type);
-        self.annotations.stroke_width.set(style.stroke_width);
-        self.annotations.dense_region.set(style.dense_region);
-        self.annotations.filter.set(style.filter);
-        self.annotations.world_radius.set(style.world_radius);
-        self.annotations.radius.set(style.radius);
-        self.annotations.class_radii.set(style.class_radii);
-        self.annotations.filled.set(style.filled);
-        self.annotations.color_by_class.set(style.color_by_class);
-        self.annotations.opacity.set(style.opacity);
-        self.annotations.point_size.set(style.point_size);
-        self.annotations.slab.set(style.slab);
-        self.annotations.layer.set(next);
-        self.annotations.selected.set(None);
+        annotations.select_class(style.class);
+        annotations.change_class_color(style.class_color);
+        annotations.select_object_type(style.object_type);
+        annotations.change_stroke_width(style.stroke_width);
+        annotations.change_dense_region(style.dense_region);
+        annotations.change_filter(style.filter);
+        annotations.change_world_radius_mode(style.world_radius);
+        annotations.change_radius(style.radius);
+        annotations.restore_class_radii(style.class_radii);
+        annotations.change_fill(style.filled);
+        annotations.change_color_by_class(style.color_by_class);
+        annotations.change_opacity(style.opacity);
+        annotations.change_point_size(style.point_size);
+        annotations.change_slab(style.slab);
+        annotations.select_layer(next);
+        annotations.dispatch(AnnotationCommand::SelectObject(None));
     }
 
     pub(super) fn edit_selected_annotation(self, edit: impl FnOnce(&mut Annotation)) {
-        let Some(id) = self.annotations.selected.get_untracked() else {
+        let Some(id) = self.annotation_store().selected.get_untracked() else {
             return;
         };
         let Some(mut annotation) = self
@@ -266,46 +319,57 @@ impl Session {
     }
 
     pub(super) fn remember_annotations(self) {
-        let Some(layer) = self.annotations.layer.get_untracked() else {
+        let Some(layer) = self.annotation_store().layer.get_untracked() else {
             return;
         };
         let rows = self.active_annotations();
-        self.annotations.undo.update_value(|history| {
-            history.push((layer, rows));
-            if history.len() > 50 {
-                history.remove(0);
-            }
-        });
+        self.annotation_store().remember_undo(layer, rows);
     }
 
     pub(super) fn undo_annotations(self) {
-        let Some((layer, rows)) = self.annotations.undo.get_value().last().cloned() else {
+        let Some((layer, rows)) = self.annotation_store().undo().last().cloned() else {
             return;
         };
         let Some(dataset) = self.annotation_dataset_id() else {
             return;
         };
-        let url = format!(
-            "{}/state",
-            annotation_layer_url(&self.origin.get_untracked(), &dataset, layer)
-        );
+        let origin = self.origin.get_untracked();
+        let Some(request_identity) = self.workspace_request_identity() else {
+            return;
+        };
+        let annotations = self.annotation_store();
         spawn_local(async move {
-            match put_json::<AnnotationLayer, _>(&url, &rows).await {
+            let empty = newvolim_protocol::NoParameters {};
+            let target = api::route_target::<
+                newvolim_api_contracts::endpoints::LegacyAnnotationsStateReplace,
+            >(
+                &origin,
+                &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                    dataset: dataset.clone(),
+                    layer,
+                },
+                &empty,
+            );
+            match match target {
+                Ok(target) => put_route(&target, &rows).await,
+                Err(error) => Err(error.into()),
+            } {
                 Ok(updated) => {
+                    if !self.accepts_workspace_request(&request_identity) {
+                        return;
+                    }
                     self.refresh_peer_annotations();
                     if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
                         return;
                     }
-                    self.annotations.undo.update_value(|history| {
-                        history.pop();
-                    });
-                    self.select_annotation_layer(Some(layer));
-                    self.set_annotation_layer_for(&dataset, updated);
-                    self.annotations.selected.set(None);
+                    annotations.pop_undo();
+                    self.select_annotation_layer_store(annotations, Some(layer));
+                    self.set_annotation_layer_for_store(annotations, &dataset, updated);
+                    annotations.dispatch(AnnotationCommand::SelectObject(None));
                     self.error.set(None);
                     self.request_volume();
                 }
-                Err(message) => self.fail(message),
+                Err(message) => self.fail(message.to_string()),
             }
         });
     }
@@ -315,22 +379,27 @@ impl Session {
             .annotation_image()
             .is_some_and(|i| i.layer_id != 0 || !effective_placement(&i).is_identity())
         {
-            self.annotations.draft.set(Vec::new());
+            self.annotation_store()
+                .dispatch(AnnotationCommand::ClearDraft);
             self.fail("Use source-owned 3D landmarks to annotate a placed image; planar ROI drawing needs its native view");
             return;
         }
-        let points = self.annotations.draft.get_untracked();
-        self.annotations.draft.set(Vec::new());
-        let tool = self.annotations.tool.get_untracked();
+        let points = self.annotation_store().draft.get_untracked();
+        self.annotation_store()
+            .dispatch(AnnotationCommand::ClearDraft);
+        let tool = self.annotation_store().tool.get_untracked();
         let Some((geometry, is_ellipse)) = annotation_geometry(tool, &points) else {
             return;
         };
-        let plane = self.annotations.draft_plane.get_untracked();
-        let cut = self.workspace.crosshair.get_untracked()[plane.axes().2] as i32;
+        let plane = self.annotation_store().draft_plane.get_untracked();
+        let cut = self.workspace_store().crosshair.get_untracked()[plane.axes().2] as i32;
         self.add_annotation(Annotation {
             geometry,
             is_ellipse,
-            plane: AnnotationPlane::at(cut, self.workspace.timepoint.get_untracked() as i32),
+            plane: AnnotationPlane::at(
+                cut,
+                self.workspace_store().timepoint.get_untracked() as i32,
+            ),
             orthogonal_plane: plane,
             ..Annotation::default()
         });
@@ -339,19 +408,25 @@ impl Session {
     pub(super) fn request_line_profile(self, plane: Plane, line: [[f64; 2]; 2], level: u32) {
         let (Some(dataset), Some(layer)) = (
             self.dataset.get_untracked(),
-            self.workspace.layers.get_untracked().into_iter().next(),
+            self.workspace_store()
+                .layers
+                .get_untracked()
+                .into_iter()
+                .next(),
         ) else {
             return;
         };
         if self
-            .workspace
+            .workspace_store()
             .voxel_shape
             .get_untracked()
             .is_some_and(|shape| shape[2] == 1)
-            && self.pane_preset.get_untracked() != PanePreset::TwoDProfile
+            && self.presentation_store().pane_preset().get_untracked() != PanePreset::TwoDProfile
         {
-            self.previous_preset
-                .set_value(Some(self.pane_preset.get_untracked()));
+            self.presentation_store()
+                .apply(super::PresentationCommand::PreviousPaneRemembered(Some(
+                    self.presentation_store().pane_preset().get_untracked(),
+                )));
             self.set_pane_preset(PanePreset::TwoDProfile);
         }
         let channels = layer
@@ -361,71 +436,96 @@ impl Session {
             .map(|channel| channel.source_index)
             .collect::<Vec<_>>();
         if channels.is_empty() {
-            self.measurements.line_profile.set(Some(LineProfileView {
-                plane,
-                line,
-                level,
-                response: None,
-                loading: false,
-                error: Some("No enabled image channels to sample".into()),
-            }));
+            self.measurement_store()
+                .apply(super::MeasurementCommand::Profile(
+                    super::ProfileTransition::Open(LineProfileView {
+                        plane,
+                        line,
+                        level,
+                        response: None,
+                        loading: false,
+                        error: Some("No enabled image channels to sample".into()),
+                    }),
+                ));
             return;
         }
         let generation = self
-            .measurements
-            .profile_generation
-            .get_value()
+            .measurement_store()
+            .profile_generation()
             .wrapping_add(1);
-        self.measurements.profile_generation.set_value(generation);
-        self.measurements.line_profile.set(Some(LineProfileView {
-            plane,
-            line,
+        self.measurement_store()
+            .apply(super::MeasurementCommand::Profile(
+                super::ProfileTransition::RequestStarted {
+                    generation,
+                    view: LineProfileView {
+                        plane,
+                        line,
+                        level,
+                        response: None,
+                        loading: true,
+                        error: None,
+                    },
+                },
+            ));
+        let origin = self.origin.get_untracked();
+        let path = newvolim_api_contracts::endpoints::DatasetPlanePath {
+            dataset,
+            plane: plane.route_token().into(),
+        };
+        let query = newvolim_api_contracts::endpoints::PlaneProfileQuery {
             level,
-            response: None,
-            loading: true,
-            error: None,
-        }));
-        let url = plane_profile_url(
-            &self.origin.get_untracked(),
-            &dataset,
-            plane,
-            level,
-            line[0],
-            line[1],
-            self.workspace.focus.get_untracked()[plane.axes().2],
-            &channels,
-        );
+            u0: line[0][0],
+            v0: line[0][1],
+            u1: line[1][0],
+            v1: line[1][1],
+            cut: self.workspace_store().focus.get_untracked()[plane.axes().2],
+            channels: channels
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        };
         spawn_local(async move {
-            let result = get_json::<LineProfileResponse>(&url).await;
-            if self.measurements.profile_generation.get_value() != generation {
+            let result = match api::route_target::<
+                newvolim_api_contracts::endpoints::LegacyDatasetPlaneProfile,
+            >(&origin, &path, &query)
+            {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            };
+            if self.measurement_store().profile_generation() != generation {
                 return;
             }
-            self.measurements.line_profile.update(|profile| {
-                let Some(profile) = profile else { return };
-                profile.loading = false;
-                match result {
-                    Ok(response) => profile.response = Some(response),
-                    Err(message) => profile.error = Some(message),
-                }
-            });
+            self.measurement_store()
+                .apply(super::MeasurementCommand::Profile(
+                    super::ProfileTransition::RequestFinished {
+                        generation,
+                        result: result.map_err(|message| message.to_string()),
+                    },
+                ));
         });
     }
 
     pub(super) fn close_line_profile(self) {
-        self.measurements.line_profile.set(None);
-        self.annotations.draft.set(Vec::new());
-        if self.pane_preset.get_untracked() == PanePreset::TwoDProfile {
+        self.measurement_store()
+            .apply(super::MeasurementCommand::Profile(
+                super::ProfileTransition::Close,
+            ));
+        self.annotation_store()
+            .dispatch(AnnotationCommand::ClearDraft);
+        if self.presentation_store().pane_preset().get_untracked() == PanePreset::TwoDProfile {
             self.set_pane_preset(
-                self.previous_preset
-                    .get_value()
+                self.presentation_store()
+                    .previous_preset()
                     .unwrap_or(PanePreset::TwoDReview),
             );
-            self.previous_preset.set_value(None);
+            self.presentation_store()
+                .apply(super::PresentationCommand::PreviousPaneRemembered(None));
         }
     }
 
     pub(super) fn refresh_line_profile(self) {
-        if let Some(profile) = self.measurements.line_profile.get_untracked() {
+        if let Some(profile) = self.measurement_store().line_profile().get_untracked() {
             self.request_line_profile(profile.plane, profile.line, profile.level);
         }
     }
@@ -434,15 +534,35 @@ impl Session {
         let Some(dataset) = self.annotation_dataset_id() else {
             return;
         };
-        let url = annotation_layers_url(&self.origin.get_untracked(), &dataset);
+        let origin = self.origin.get_untracked();
+        let Some(request_identity) = self.workspace_request_identity() else {
+            return;
+        };
+        let annotations = self.annotation_store();
         spawn_local(async move {
             let body = AnnotationLayerCreateRequest {
                 name,
                 kind: AnnotationLayerKind::Annotation,
                 coordinate_system: None,
             };
-            match post_json::<AnnotationLayer, _>(&url, &body).await {
+            let empty = newvolim_protocol::NoParameters {};
+            let target = api::route_target::<
+                newvolim_api_contracts::endpoints::LegacyAnnotationsLayerCreate,
+            >(
+                &origin,
+                &newvolim_api_contracts::endpoints::DatasetPath {
+                    dataset: dataset.clone(),
+                },
+                &empty,
+            );
+            match match target {
+                Ok(target) => post_route(&target, &body).await,
+                Err(error) => Err(error.into()),
+            } {
                 Ok(layer) => {
+                    if !self.accepts_workspace_request(&request_identity) {
+                        return;
+                    }
                     self.refresh_peer_annotations();
                     if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
                         return;
@@ -452,20 +572,18 @@ impl Session {
                         std::iter::once(key.as_str()),
                         self.reserved_overlay_colors(),
                     )[&key];
-                    self.annotations.styles.update_value(|styles| {
-                        styles.insert(
-                            layer.id,
-                            AnnotationViewStyle {
-                                class_color: color,
-                                ..AnnotationViewStyle::default()
-                            },
-                        );
-                    });
-                    self.select_annotation_layer(Some(layer.id));
-                    self.set_annotation_layer_for(&dataset, layer);
+                    annotations.change_style(
+                        layer.id,
+                        AnnotationViewStyle {
+                            class_color: color,
+                            ..AnnotationViewStyle::default()
+                        },
+                    );
+                    self.select_annotation_layer_store(annotations, Some(layer.id));
+                    self.set_annotation_layer_for_store(annotations, &dataset, layer);
                     self.error.set(None);
                 }
-                Err(message) => self.fail(message),
+                Err(message) => self.fail(message.to_string()),
             }
         });
     }
@@ -475,7 +593,7 @@ impl Session {
             return;
         };
         let dimensions = if self
-            .workspace
+            .workspace_store()
             .voxel_shape
             .get_untracked()
             .is_some_and(|shape| shape[2] > 1)
@@ -503,15 +621,35 @@ impl Session {
             units: vec![None; dimensions],
             space: LandmarkCoordinateSpace::LevelZeroVoxelCenter,
         };
-        let url = annotation_layers_url(&self.origin.get_untracked(), &dataset);
+        let origin = self.origin.get_untracked();
+        let Some(request_identity) = self.workspace_request_identity() else {
+            return;
+        };
+        let annotations = self.annotation_store();
         spawn_local(async move {
             let body = AnnotationLayerCreateRequest {
                 name,
                 kind: AnnotationLayerKind::Landmark,
                 coordinate_system: Some(coordinate_system),
             };
-            match post_json::<AnnotationLayer, _>(&url, &body).await {
+            let empty = newvolim_protocol::NoParameters {};
+            let target = api::route_target::<
+                newvolim_api_contracts::endpoints::LegacyAnnotationsLayerCreate,
+            >(
+                &origin,
+                &newvolim_api_contracts::endpoints::DatasetPath {
+                    dataset: dataset.clone(),
+                },
+                &empty,
+            );
+            match match target {
+                Ok(target) => post_route(&target, &body).await,
+                Err(error) => Err(error.into()),
+            } {
                 Ok(layer) => {
+                    if !self.accepts_workspace_request(&request_identity) {
+                        return;
+                    }
                     self.refresh_peer_annotations();
                     if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
                         return;
@@ -521,34 +659,33 @@ impl Session {
                         std::iter::once(key.as_str()),
                         self.reserved_overlay_colors(),
                     )[&key];
-                    self.annotations.styles.update_value(|styles| {
-                        styles.insert(
-                            layer.id,
-                            AnnotationViewStyle {
-                                class_color: color,
-                                point_size: 13.0,
-                                slab: 8.0,
-                                ..AnnotationViewStyle::default()
-                            },
-                        );
-                    });
-                    self.select_annotation_layer(Some(layer.id));
-                    self.set_annotation_layer_for(&dataset, layer);
-                    self.annotations.tool.set(AnnotationTool::LandmarkPlace);
+                    annotations.change_style(
+                        layer.id,
+                        AnnotationViewStyle {
+                            class_color: color,
+                            point_size: 13.0,
+                            slab: 8.0,
+                            ..AnnotationViewStyle::default()
+                        },
+                    );
+                    self.select_annotation_layer_store(annotations, Some(layer.id));
+                    self.set_annotation_layer_for_store(annotations, &dataset, layer);
+                    annotations
+                        .dispatch(AnnotationCommand::SelectTool(AnnotationTool::LandmarkPlace));
                     self.error.set(None);
                 }
-                Err(message) => self.fail(message),
+                Err(message) => self.fail(message.to_string()),
             }
         });
     }
 
     pub(super) fn add_landmark(self, plane: Plane, at: [f64; 2]) {
         let Some(layer) = self
-            .annotations
+            .annotation_store()
             .layers
             .get_untracked()
             .into_iter()
-            .find(|layer| Some(layer.id) == self.annotations.layer.get_untracked())
+            .find(|layer| Some(layer.id) == self.annotation_store().layer.get_untracked())
             .filter(|layer| layer.kind == AnnotationLayerKind::Landmark)
         else {
             self.fail("Select or create a landmark layer first");
@@ -558,7 +695,7 @@ impl Session {
             self.fail("The selected landmark layer has no coordinate-system metadata");
             return;
         };
-        let cut = self.workspace.crosshair.get_untracked()[plane.axes().2] as f64;
+        let cut = self.workspace_store().crosshair.get_untracked()[plane.axes().2] as f64;
         let native_xyz = self.annotation_pointer_xyz(plane, at);
         let position = if coordinate_system.axes.len() == 2 {
             LandmarkPosition::D2 {
@@ -570,13 +707,13 @@ impl Session {
             }
         };
         let name = self
-            .annotations
+            .annotation_store()
             .landmark_next_name
             .get_untracked()
             .trim()
             .to_owned();
         let landmark_type = self
-            .annotations
+            .annotation_store()
             .landmark_type
             .get_untracked()
             .trim()
@@ -585,7 +722,7 @@ impl Session {
             geometry: Geometry::Point(at),
             plane: AnnotationPlane::at(
                 cut.round() as i32,
-                self.workspace.timepoint.get_untracked() as i32,
+                self.workspace_store().timepoint.get_untracked() as i32,
             ),
             orthogonal_plane: plane,
             name: (!name.is_empty()).then_some(name),
@@ -610,7 +747,7 @@ impl Session {
         let is_2d = self
             .active_annotations()
             .into_iter()
-            .find(|a| Some(a.id) == self.annotations.selected.get_untracked())
+            .find(|a| Some(a.id) == self.annotation_store().selected.get_untracked())
             .is_some_and(|a| {
                 matches!(
                     a.semantic,
@@ -640,11 +777,11 @@ impl Session {
 
     pub(super) fn add_landmark_xyz(self, voxel_xyz: [f64; 3]) {
         let Some(layer) = self
-            .annotations
+            .annotation_store()
             .layers
             .get_untracked()
             .into_iter()
-            .find(|layer| Some(layer.id) == self.annotations.layer.get_untracked())
+            .find(|layer| Some(layer.id) == self.annotation_store().layer.get_untracked())
             .filter(|layer| layer.kind == AnnotationLayerKind::Landmark)
         else {
             self.fail("Select or create a landmark layer first");
@@ -659,13 +796,13 @@ impl Session {
             return;
         }
         let name = self
-            .annotations
+            .annotation_store()
             .landmark_next_name
             .get_untracked()
             .trim()
             .to_owned();
         let landmark_type = self
-            .annotations
+            .annotation_store()
             .landmark_type
             .get_untracked()
             .trim()
@@ -674,7 +811,7 @@ impl Session {
             geometry: Geometry::Point([voxel_xyz[0], voxel_xyz[1]]),
             plane: AnnotationPlane::at(
                 voxel_xyz[2].round().max(0.0) as i32,
-                self.workspace.timepoint.get_untracked() as i32,
+                self.workspace_store().timepoint.get_untracked() as i32,
             ),
             orthogonal_plane: Plane::Xy,
             name: (!name.is_empty()).then_some(name),
@@ -716,17 +853,17 @@ impl Session {
     }
 
     pub(super) fn request_landmark_surface_pick(self, pixel: [u32; 2], extent: [u32; 2]) {
-        let owner_instance = self.annotations.instance.get_untracked();
+        let owner_instance = self.annotation_store().instance.get_untracked();
         let pose_key = self.frame_presentation_key();
         let Some(dataset) = self.dataset.get_untracked() else {
             return;
         };
         let Some(landmark_layer) = self
-            .annotations
+            .annotation_store()
             .layers
             .get_untracked()
             .into_iter()
-            .find(|layer| Some(layer.id) == self.annotations.layer.get_untracked())
+            .find(|layer| Some(layer.id) == self.annotation_store().layer.get_untracked())
             .filter(|layer| layer.kind == AnnotationLayerKind::Landmark)
         else {
             self.fail("Select or create a landmark layer first");
@@ -740,8 +877,11 @@ impl Session {
             self.fail("The selected landmark layer stores 2D coordinates and cannot receive a 3D surface point");
             return;
         }
-        let isosurfaces = self.workspace.volume_channel_isosurfaces.get_untracked();
-        let layers = self.workspace.layers.get_untracked();
+        let isosurfaces = self
+            .workspace_store()
+            .volume_channel_isosurfaces
+            .get_untracked();
+        let layers = self.workspace_store().layers.get_untracked();
         let owner_id = self.annotation_image().map(|l| l.layer_id);
         let targets = isosurfaces
             .into_iter()
@@ -769,39 +909,55 @@ impl Session {
             );
             return;
         }
-        let Some(shape) = self.workspace.voxel_shape.get_untracked() else {
+        let Some(shape) = self.workspace_store().voxel_shape.get_untracked() else {
             self.fail("The volume geometry is not loaded yet");
             return;
         };
-        let generation = self
-            .annotations
-            .landmark_pick_generation
-            .get_value()
-            .wrapping_add(1);
-        self.annotations
-            .landmark_pick_generation
-            .set_value(generation);
+        let generation = self.annotation_store().bump_landmark_pick_generation();
         let request_id = format!("landmark-pick-{generation}");
-        let relocate = self.annotations.tool.get_untracked() == AnnotationTool::LandmarkRelocate;
+        let relocate =
+            self.annotation_store().tool.get_untracked() == AnnotationTool::LandmarkRelocate;
         let request = LandmarkSurfacePickRequest {
             request_id: request_id.clone(),
             width: extent[0],
             height: extent[1],
             pixel,
-            orientation: self.camera.get_untracked().orientation,
-            zoom: self.camera.get_untracked().zoom,
+            orientation: self
+                .presentation_store()
+                .camera()
+                .get_untracked()
+                .orientation,
+            zoom: self.presentation_store().camera().get_untracked().zoom,
             focus_xyz: Some(normalized_focus_xyz(self.effective_volume_focus(), shape)),
             targets,
         };
-        let url = landmark_surface_pick_url(&self.origin.get_untracked(), &dataset);
-        self.annotations.landmark_pick_inflight.set(true);
+        let origin = self.origin.get_untracked();
+        let Some(request_identity) = self.workspace_request_identity() else {
+            return;
+        };
+        let annotations = self.annotation_store();
+        annotations.change_landmark_pick_state(true);
         spawn_local(async move {
-            let result = post_json::<LandmarkSurfacePickResponse, _>(&url, &request).await;
-            if self.annotations.landmark_pick_generation.get_value() != generation {
+            let empty = newvolim_protocol::NoParameters {};
+            let target =
+                api::route_target::<newvolim_api_contracts::endpoints::LegacyLandmarksSurfacePick>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: dataset.clone(),
+                    },
+                    &empty,
+                );
+            let result = match target {
+                Ok(target) => post_route(&target, &request).await,
+                Err(error) => Err(error.into()),
+            };
+            if !self.accepts_workspace_request(&request_identity)
+                || annotations.landmark_pick_generation() != generation
+            {
                 return;
             }
-            self.annotations.landmark_pick_inflight.set(false);
-            if self.annotations.instance.get_untracked() != owner_instance
+            annotations.change_landmark_pick_state(false);
+            if annotations.instance.get_untracked() != owner_instance
                 || self.dataset.get_untracked().as_ref() != Some(&dataset)
                 || self.frame_presentation_key() != pose_key
             {
@@ -814,7 +970,9 @@ impl Session {
                     } else {
                         self.add_landmark_xyz(hit.voxel_xyz);
                     }
-                    self.annotations.tool.set(AnnotationTool::LandmarkSelect);
+                    annotations.dispatch(AnnotationCommand::SelectTool(
+                        AnnotationTool::LandmarkSelect,
+                    ));
                     self.status.set(format!(
                         "Landmark placed at x {:.2}, y {:.2}, z {:.2}",
                         hit.voxel_xyz[0], hit.voxel_xyz[1], hit.voxel_xyz[2]
@@ -829,12 +987,12 @@ impl Session {
     pub(super) fn remove_annotation_layer(self) {
         let (Some(dataset), Some(id)) = (
             self.annotation_dataset_id(),
-            self.annotations.layer.get_untracked(),
+            self.annotation_store().layer.get_untracked(),
         ) else {
             return;
         };
         let layer = self
-            .annotations
+            .annotation_store()
             .layers
             .get_untracked()
             .into_iter()
@@ -848,47 +1006,56 @@ impl Session {
         {
             return;
         }
-        let url = annotation_layer_url(&self.origin.get_untracked(), &dataset, id);
+        let origin = self.origin.get_untracked();
+        let Some(request_identity) = self.workspace_request_identity() else {
+            return;
+        };
+        let annotations = self.annotation_store();
         spawn_local(async move {
-            match delete_request(&url).await {
-                Ok(()) => {
-                    self.annotations.peers.update(|sources| {
-                        if let Some(source) = sources
-                            .iter_mut()
-                            .find(|source| source.dataset_id == dataset)
-                        {
-                            source.layers.retain(|layer| layer.id != id);
-                        }
-                    });
+            let empty = newvolim_protocol::NoParameters {};
+            let target = api::route_target::<
+                newvolim_api_contracts::endpoints::LegacyAnnotationsLayerDelete,
+            >(
+                &origin,
+                &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                    dataset: dataset.clone(),
+                    layer: id,
+                },
+                &empty,
+            );
+            match match target {
+                Ok(target) => delete_route(&target).await,
+                Err(error) => Err(error.into()),
+            } {
+                Ok(_) => {
+                    if !self.accepts_workspace_request(&request_identity) {
+                        return;
+                    }
+                    annotations.remove_peer_layer(dataset.clone(), id);
                     self.refresh_peer_annotations();
                     if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
                         return;
                     }
-                    self.annotations
-                        .layers
-                        .update(|layers| layers.retain(|layer| layer.id != id));
-                    self.select_annotation_layer(
-                        self.annotations
+                    annotations.remove_layer(id);
+                    self.select_annotation_layer_store(
+                        annotations,
+                        annotations
                             .layers
                             .get_untracked()
                             .iter()
                             .find(|layer| {
                                 (layer.kind == AnnotationLayerKind::Landmark)
-                                    == (self.annotations.editor_active.get_untracked() == 0)
+                                    == (annotations.editor_active.get_untracked() == 0)
                             })
                             .map(|layer| layer.id),
                     );
-                    self.annotations.styles.update_value(|styles| {
-                        styles.remove(&id);
-                    });
-                    self.annotations.selected.set(None);
-                    self.annotations
-                        .undo
-                        .update_value(|history| history.retain(|(layer, _)| *layer != id));
+                    annotations.remove_style(id);
+                    annotations.dispatch(AnnotationCommand::SelectObject(None));
+                    annotations.remove_layer_undo(id);
                     self.error.set(None);
                     self.request_volume();
                 }
-                Err(message) => self.fail(message),
+                Err(message) => self.fail(message.to_string()),
             }
         });
     }
@@ -898,47 +1065,72 @@ impl Session {
             return;
         };
         let origin = self.origin.get_untracked();
-        let Some(layer_id) = self.annotations.layer.get_untracked() else {
-            self.annotations
-                .queued
-                .update_value(|queue| queue.push(annotation));
-            if self.annotations.create_inflight.get_value() {
+        let annotations = self.annotation_store();
+        let Some(request_identity) = self.workspace_request_identity() else {
+            return;
+        };
+        let Some(layer_id) = self.annotation_store().layer.get_untracked() else {
+            self.annotation_store().queue_annotation(annotation);
+            if self.annotation_store().create_inflight() {
                 return;
             }
-            self.annotations.create_inflight.set_value(true);
+            self.annotation_store().change_creation_state(true);
             spawn_local(async move {
-                let url = annotation_layers_url(&origin, &dataset);
                 let name = format!("manual_{}", js_sys::Date::now() as u64);
-                match post_json::<AnnotationLayer, _>(&url, &serde_json::json!({"name": name}))
-                    .await
-                {
+                let empty = newvolim_protocol::NoParameters {};
+                let target = api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyAnnotationsLayerCreate,
+                >(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: dataset.clone(),
+                    },
+                    &empty,
+                );
+                let body = AnnotationLayerCreateRequest {
+                    name,
+                    kind: AnnotationLayerKind::Annotation,
+                    coordinate_system: None,
+                };
+                match match target {
+                    Ok(target) => post_route(&target, &body).await,
+                    Err(error) => Err(error.into()),
+                } {
                     Ok(layer) => {
+                        if !self.accepts_workspace_request(&request_identity) {
+                            return;
+                        }
                         self.refresh_peer_annotations();
                         if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
                             return;
                         }
-                        self.select_annotation_layer(Some(layer.id));
-                        self.set_annotation_layer_for(&dataset, layer);
-                        let queued = self.annotations.queued.get_value();
-                        self.annotations.queued.set_value(Vec::new());
+                        self.select_annotation_layer_store(annotations, Some(layer.id));
+                        self.set_annotation_layer_for_store(annotations, &dataset, layer);
+                        let queued = annotations.queued();
+                        annotations.restore_queued_annotations(Vec::new());
                         for item in queued {
                             self.add_annotation(item);
                         }
                     }
-                    Err(message) => self.fail(message),
+                    Err(message) => self.fail(message.to_string()),
                 }
-                self.annotations.create_inflight.set_value(false);
+                if self.accepts_workspace_request(&request_identity) {
+                    annotations.change_creation_state(false);
+                }
             });
             return;
         };
         self.remember_annotations();
         spawn_local(async move {
+            if !self.accepts_workspace_request(&request_identity) {
+                return;
+            }
             let id = layer_id;
             if annotation.semantic.is_none() {
-                annotation.label = self.annotations.class.get_untracked();
-                annotation.object_type = self.annotations.object_type.get_untracked();
+                annotation.label = annotations.class.get_untracked();
+                annotation.object_type = annotations.object_type.get_untracked();
             }
-            annotation.dense_region = self.annotations.dense_region.get_untracked()
+            annotation.dense_region = annotations.dense_region.get_untracked()
                 && matches!(
                     &annotation.geometry,
                     Geometry::Polygon(_) | Geometry::MultiPolygon(_)
@@ -947,26 +1139,35 @@ impl Session {
                 &annotation.geometry,
                 Geometry::LineString(_) | Geometry::MultiLineString(_)
             ) {
-                annotation.stroke_width = self.annotations.stroke_width.get_untracked();
+                annotation.stroke_width = annotations.stroke_width.get_untracked();
             }
-            let url = annotation_layer_url(&origin, &dataset, id);
-            match post_json::<Annotation, _>(&url, &annotation).await {
+            let empty = newvolim_protocol::NoParameters {};
+            let target = api::route_target::<newvolim_api_contracts::endpoints::LegacyAnnotationsAdd>(
+                &origin,
+                &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                    dataset: dataset.clone(),
+                    layer: id,
+                },
+                &empty,
+            );
+            match match target {
+                Ok(target) => post_route(&target, &annotation).await,
+                Err(error) => Err(error.into()),
+            } {
                 Ok(stored) => {
+                    if !self.accepts_workspace_request(&request_identity) {
+                        return;
+                    }
                     self.refresh_peer_annotations();
                     if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
                         return;
                     }
-                    self.annotations.layers.update(|layers| {
-                        if let Some(layer) = layers.iter_mut().find(|layer| layer.id == id) {
-                            layer.annotations.push(stored.clone());
-                            layer.dirty = true;
-                        }
-                    });
-                    self.annotations.selected.set(Some(stored.id));
+                    annotations.add_annotation(id, stored.clone());
+                    annotations.dispatch(AnnotationCommand::SelectObject(Some(stored.id)));
                     self.error.set(None);
                     self.request_volume();
                 }
-                Err(message) => self.fail(message),
+                Err(message) => self.fail(message.to_string()),
             }
         });
     }
@@ -974,38 +1175,44 @@ impl Session {
     pub(super) fn update_annotation(self, annotation: Annotation) {
         let (Some(dataset), Some(layer)) = (
             self.annotation_dataset_id(),
-            self.annotations.layer.get_untracked(),
+            self.annotation_store().layer.get_untracked(),
         ) else {
             return;
         };
-        let url = format!(
-            "{}/{}",
-            annotation_layer_url(&self.origin.get_untracked(), &dataset, layer),
-            annotation.id
-        );
+        let origin = self.origin.get_untracked();
+        let Some(request_identity) = self.workspace_request_identity() else {
+            return;
+        };
+        let annotations = self.annotation_store();
         spawn_local(async move {
-            match put_json::<Annotation, _>(&url, &annotation).await {
+            let empty = newvolim_protocol::NoParameters {};
+            let target =
+                api::route_target::<newvolim_api_contracts::endpoints::LegacyAnnotationsUpdate>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetAnnotationPath {
+                        dataset: dataset.clone(),
+                        layer,
+                        id: annotation.id,
+                    },
+                    &empty,
+                );
+            match match target {
+                Ok(target) => put_route(&target, &annotation).await,
+                Err(error) => Err(error.into()),
+            } {
                 Ok(stored) => {
+                    if !self.accepts_workspace_request(&request_identity) {
+                        return;
+                    }
                     self.refresh_peer_annotations();
                     if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
                         return;
                     }
-                    self.annotations.layers.update(|layers| {
-                        if let Some(layer) = layers.iter_mut().find(|item| item.id == layer) {
-                            if let Some(item) = layer
-                                .annotations
-                                .iter_mut()
-                                .find(|item| item.id == stored.id)
-                            {
-                                *item = stored;
-                            }
-                            layer.dirty = true;
-                        }
-                    });
+                    annotations.commit_annotation_edit(layer, stored);
                     self.error.set(None);
                     self.request_volume();
                 }
-                Err(message) => self.fail(message),
+                Err(message) => self.fail(message.to_string()),
             }
         });
     }
@@ -1013,33 +1220,46 @@ impl Session {
     pub(super) fn delete_annotation(self, id: u64) {
         let (Some(dataset), Some(layer)) = (
             self.annotation_dataset_id(),
-            self.annotations.layer.get_untracked(),
+            self.annotation_store().layer.get_untracked(),
         ) else {
             return;
         };
-        let url = format!(
-            "{}/{id}",
-            annotation_layer_url(&self.origin.get_untracked(), &dataset, layer)
-        );
+        let origin = self.origin.get_untracked();
         self.remember_annotations();
+        let Some(request_identity) = self.workspace_request_identity() else {
+            return;
+        };
+        let annotations = self.annotation_store();
         spawn_local(async move {
-            match delete_request(&url).await {
-                Ok(()) => {
+            let empty = newvolim_protocol::NoParameters {};
+            let target =
+                api::route_target::<newvolim_api_contracts::endpoints::LegacyAnnotationsDelete>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetAnnotationPath {
+                        dataset: dataset.clone(),
+                        layer,
+                        id,
+                    },
+                    &empty,
+                );
+            match match target {
+                Ok(target) => delete_route(&target).await,
+                Err(error) => Err(error.into()),
+            } {
+                Ok(_) => {
+                    if !self.accepts_workspace_request(&request_identity) {
+                        return;
+                    }
                     self.refresh_peer_annotations();
                     if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
                         return;
                     }
-                    self.annotations.layers.update(|layers| {
-                        if let Some(layer) = layers.iter_mut().find(|item| item.id == layer) {
-                            layer.annotations.retain(|item| item.id != id);
-                            layer.dirty = true;
-                        }
-                    });
-                    self.annotations.selected.set(None);
+                    annotations.remove_annotation(layer, id);
+                    annotations.dispatch(AnnotationCommand::SelectObject(None));
                     self.error.set(None);
                     self.request_volume();
                 }
-                Err(message) => self.fail(message),
+                Err(message) => self.fail(message.to_string()),
             }
         });
     }
@@ -1047,12 +1267,12 @@ impl Session {
     pub(super) fn save_annotations(self) {
         let (Some(dataset), Some(layer)) = (
             self.annotation_dataset_id(),
-            self.annotations.layer.get_untracked(),
+            self.annotation_store().layer.get_untracked(),
         ) else {
             return;
         };
         let Some(target) = self
-            .annotations
+            .annotation_store()
             .layers
             .get_untracked()
             .into_iter()
@@ -1061,24 +1281,33 @@ impl Session {
         else {
             return;
         };
-        let url = format!(
-            "{}/save-to",
-            annotation_layer_url(&self.origin.get_untracked(), &dataset, layer)
-        );
+        let origin = self.origin.get_untracked();
+        let Some(request_identity) = self.workspace_request_identity() else {
+            return;
+        };
+        let annotations = self.annotation_store();
         spawn_local(async move {
-            match post_json::<AnnotationSaveReport, _>(&url, &serde_json::json!({"target": target}))
-                .await
-            {
+            let empty = newvolim_protocol::NoParameters {};
+            let route =
+                api::route_target::<newvolim_api_contracts::endpoints::LegacyAnnotationsSaveTo>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                        dataset: dataset.clone(),
+                        layer,
+                    },
+                    &empty,
+                );
+            let body = newvolim_protocol::AnnotationSaveTarget { target };
+            match match route {
+                Ok(route) => post_route(&route, &body).await,
+                Err(error) => Err(error.into()),
+            } {
                 Ok(report) => {
-                    self.refresh_peer_annotations();
-                    if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
+                    if !self.accepts_workspace_request(&request_identity) {
                         return;
                     }
-                    self.annotations.layers.update(|layers| {
-                        if let Some(item) = layers.iter_mut().find(|item| item.id == layer) {
-                            item.dirty = false;
-                        }
-                    });
+                    self.refresh_peer_annotations();
+                    annotations.mark_layer_saved(layer);
                     self.status.set(format!(
                         "Saved {} annotations as {} to {}{}",
                         report.rows,
@@ -1092,56 +1321,71 @@ impl Session {
                     ));
                     self.error.set(None);
                 }
-                Err(message) => self.fail(message),
+                Err(message) if self.accepts_workspace_request(&request_identity) => {
+                    self.fail(message.to_string())
+                }
+                Err(_) => {}
             }
         });
     }
 
     pub(super) fn set_annotation_visibility(self, visible: bool) {
-        let Some(layer) = self.annotations.layer.get_untracked() else {
+        let Some(layer) = self.annotation_store().layer.get_untracked() else {
             return;
         };
         let key = format!(
             "annotation:{}:{}",
-            self.annotations.instance.get_untracked(),
+            self.annotation_store().instance.get_untracked(),
             layer
         );
-        self.annotations.visibility.update(|m| {
-            m.insert(key, visible);
-        });
-        self.annotations.layers.update(|layers| {
-            if let Some(l) = layers.iter_mut().find(|l| l.id == layer) {
-                l.visible = visible;
-            }
-        });
+        self.annotation_store()
+            .change_visibility_entry(key, visible);
+        self.annotation_store()
+            .change_layer_visibility(layer, visible);
         self.request_volume();
     }
 
     pub(super) fn save_annotation_roi(self) {
         let (Some(dataset), Some(layer)) = (
             self.annotation_dataset_id(),
-            self.annotations.layer.get_untracked(),
+            self.annotation_store().layer.get_untracked(),
         ) else {
             return;
         };
-        let url = format!(
-            "{}/save-roi",
-            annotation_layer_url(&self.origin.get_untracked(), &dataset, layer)
-        );
+        let origin = self.origin.get_untracked();
+        let Some(request_identity) = self.workspace_request_identity() else {
+            return;
+        };
         spawn_local(async move {
-            match post_json::<RoiSaveReport, _>(&url, &serde_json::json!({})).await {
+            let empty = newvolim_protocol::NoParameters {};
+            let route =
+                api::route_target::<newvolim_api_contracts::endpoints::LegacyAnnotationsSaveRoi>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                        dataset: dataset.clone(),
+                        layer,
+                    },
+                    &empty,
+                );
+            match match route {
+                Ok(route) => post_route(&route, &()).await,
+                Err(error) => Err(error.into()),
+            } {
                 Ok(report) => {
-                    self.refresh_peer_annotations();
-                    if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
+                    if !self.accepts_workspace_request(&request_identity) {
                         return;
                     }
+                    self.refresh_peer_annotations();
                     self.status.set(format!(
                         "ROI table saved to {}; {} shapes reduced to boxes",
                         report.target, report.flattened
                     ));
                     self.refresh_annotations();
                 }
-                Err(message) => self.fail(message),
+                Err(message) if self.accepts_workspace_request(&request_identity) => {
+                    self.fail(message.to_string())
+                }
+                Err(_) => {}
             }
         });
     }
@@ -1150,20 +1394,41 @@ impl Session {
         let Some(dataset) = self.annotation_dataset_id() else {
             return;
         };
-        let url = annotation_roi_import_url(&self.origin.get_untracked(), &dataset, &name);
+        let origin = self.origin.get_untracked();
+        let Some(request_identity) = self.workspace_request_identity() else {
+            return;
+        };
+        let annotations = self.annotation_store();
         spawn_local(async move {
-            match post_json::<AnnotationLayer, _>(&url, &serde_json::json!({})).await {
+            let empty = newvolim_protocol::NoParameters {};
+            let route =
+                api::route_target::<newvolim_api_contracts::endpoints::LegacyAnnotationsRoiImport>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetNamePath {
+                        dataset: dataset.clone(),
+                        name,
+                    },
+                    &empty,
+                );
+            match match route {
+                Ok(route) => post_route(&route, &()).await,
+                Err(error) => Err(error.into()),
+            } {
                 Ok(layer) => {
-                    self.refresh_peer_annotations();
-                    if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
+                    if !self.accepts_workspace_request(&request_identity) {
                         return;
                     }
-                    self.select_annotation_layer(Some(layer.id));
-                    self.set_annotation_layer_for(&dataset, layer);
+                    self.refresh_peer_annotations();
+                    self.select_annotation_layer_store(annotations, Some(layer.id));
+                    self.set_annotation_layer_for_store(annotations, &dataset, layer);
+                    debug_assert_eq!(annotations.identity().workspace, request_identity.workspace);
                     self.error.set(None);
                     self.request_volume();
                 }
-                Err(message) => self.fail(message),
+                Err(message) if self.accepts_workspace_request(&request_identity) => {
+                    self.fail(message.to_string())
+                }
+                Err(_) => {}
             }
         });
     }
@@ -1171,28 +1436,46 @@ impl Session {
     pub(super) fn import_annotations(self, text: String) {
         let (Some(dataset), Some(layer)) = (
             self.annotation_dataset_id(),
-            self.annotations.layer.get_untracked(),
+            self.annotation_store().layer.get_untracked(),
         ) else {
             return;
         };
-        let url = format!(
-            "{}/geojson",
-            annotation_layer_url(&self.origin.get_untracked(), &dataset, layer)
-        );
+        let origin = self.origin.get_untracked();
         self.remember_annotations();
+        let Some(request_identity) = self.workspace_request_identity() else {
+            return;
+        };
+        let annotations = self.annotation_store();
         spawn_local(async move {
-            match put_geojson(&url, text).await {
+            let empty = newvolim_protocol::NoParameters {};
+            let route = api::route_target::<
+                newvolim_api_contracts::endpoints::LegacyAnnotationsGeojsonImport,
+            >(
+                &origin,
+                &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                    dataset: dataset.clone(),
+                    layer,
+                },
+                &empty,
+            );
+            match match route {
+                Ok(route) => put_route_binary(&route, text.into_bytes()).await,
+                Err(error) => Err(error.into()),
+            } {
                 Ok(updated) => {
+                    if !self.accepts_workspace_request(&request_identity) {
+                        return;
+                    }
                     self.refresh_peer_annotations();
                     if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
                         return;
                     }
-                    self.set_annotation_layer_for(&dataset, updated);
-                    self.annotations.selected.set(None);
+                    self.set_annotation_layer_for_store(annotations, &dataset, updated);
+                    annotations.dispatch(AnnotationCommand::SelectObject(None));
                     self.error.set(None);
                     self.request_volume();
                 }
-                Err(message) => self.fail(message),
+                Err(message) => self.fail(message.to_string()),
             }
         });
     }
@@ -1200,27 +1483,61 @@ impl Session {
     pub(super) fn annotation_action(self, suffix: String) {
         let (Some(dataset), Some(layer)) = (
             self.annotation_dataset_id(),
-            self.annotations.layer.get_untracked(),
+            self.annotation_store().layer.get_untracked(),
         ) else {
             return;
         };
-        let url = format!(
-            "{}/{}",
-            annotation_layer_url(&self.origin.get_untracked(), &dataset, layer),
-            suffix
-        );
+        let origin = self.origin.get_untracked();
         self.remember_annotations();
+        let Some(request_identity) = self.workspace_request_identity() else {
+            return;
+        };
         spawn_local(async move {
-            match post_empty(&url).await {
-                Ok(()) => {
-                    self.refresh_peer_annotations();
-                    if self.annotation_dataset_id().as_deref() != Some(dataset.as_str()) {
+            let empty = newvolim_protocol::NoParameters {};
+            let result = if suffix == "renest" {
+                match api::route_target::<newvolim_api_contracts::endpoints::LegacyAnnotationsRenest>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                        dataset: dataset.clone(),
+                        layer,
+                    },
+                    &empty,
+                ) {
+                    Ok(route) => post_route(&route, &()).await,
+                    Err(error) => Err(error.into()),
+                }
+            } else if let Some(id) = suffix
+                .strip_suffix("/detach")
+                .and_then(|id| id.parse::<u64>().ok())
+            {
+                match api::route_target::<newvolim_api_contracts::endpoints::LegacyAnnotationsDetach>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetAnnotationPath {
+                        dataset: dataset.clone(),
+                        layer,
+                        id,
+                    },
+                    &empty,
+                ) {
+                    Ok(route) => post_route(&route, &()).await,
+                    Err(error) => Err(error.into()),
+                }
+            } else {
+                Err(format!("unknown annotation action: {suffix}").into())
+            };
+            match result {
+                Ok(_) => {
+                    if !self.accepts_workspace_request(&request_identity) {
                         return;
                     }
+                    self.refresh_peer_annotations();
                     self.refresh_annotations();
                     self.error.set(None);
                 }
-                Err(message) => self.fail(message),
+                Err(message) if self.accepts_workspace_request(&request_identity) => {
+                    self.fail(message.to_string())
+                }
+                Err(_) => {}
             }
         });
     }

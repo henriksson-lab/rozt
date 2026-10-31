@@ -13,8 +13,8 @@ use std::{
 
 use newvolim_portable::{
     routes::{
-        composite_scene_overlays, scene_route_frame_for_display_with_markers,
-        session_marker_camera, NativePortableDrawRequest,
+        composite_scene_overlays, planned_scene_route_frame, session_marker_camera,
+        NativePortableDrawRequest, RouteRenderer,
     },
     session::LocalSession,
 };
@@ -193,17 +193,23 @@ pub fn run(context: MovieJobContext<'_>, payload: MovieRenderJobPayload) -> Resu
                 focus_xyz: Some(normalized_focus),
                 orientation: Some(scene.camera.orientation),
             };
-            let (attachments, route) =
-                scene_route_frame_for_display_with_markers(&session, request, &markers)?;
-            let overlay_plan = route.overlay_plan();
+            let (plan, mut receipt) =
+                planned_scene_route_frame(&session, request, &markers, false, true)?;
+            let route = receipt.renderer;
             let attachments = composite_scene_overlays(
                 &session,
                 request,
-                attachments,
+                receipt.attachments,
                 &markers,
-                overlay_plan.composite_annotations,
-                overlay_plan.physical_surfaces_are_integrated,
+                route != RouteRenderer::Native,
+                receipt.physical_surfaces_are_integrated,
             )?;
+            let composition = plan.composition_for(&receipt.backend_composition);
+            crate::render_planner::finish_composition(
+                &composition,
+                &mut receipt.backend_composition,
+            )
+            .map_err(|error| format!("composition receipt failed: {error:?}"))?;
             let mut attachments = attachments;
             draw_export_overlays(
                 &session,

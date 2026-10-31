@@ -5311,6 +5311,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
+name = "newvolim-api-contracts"
+version = "0.1.0"
+dependencies = [
+ "newvolim-protocol",
+ "newvolim-scene",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+]
+
+[[package]]
 name = "newvolim-assistant-protocol"
 version = "0.1.0"
 dependencies = [
@@ -5318,6 +5330,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "newvolim-cache"
+version = "0.1.0"
 
 [[package]]
 name = "newvolim-decode-bench"
@@ -5419,6 +5435,7 @@ name = "newvolim-residency"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "newvolim-cache",
  "newvolim-protocol",
  "palace-core",
  "serde",
@@ -5455,6 +5472,8 @@ dependencies = [
  "img2omezarr",
  "libc",
  "ndarray 0.17.2",
+ "newvolim-api-contracts",
+ "newvolim-cache",
  "newvolim-io",
  "newvolim-portable",
  "newvolim-protocol",
@@ -5499,6 +5518,8 @@ dependencies = [
  "gloo-timers",
  "js-sys",
  "leptos",
+ "newvolim-api-contracts",
+ "newvolim-cache",
  "newvolim-protocol",
  "newvolim-residency",
  "newvolim-scene",

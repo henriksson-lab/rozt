@@ -23,7 +23,6 @@ pub mod ownership;
 pub mod plane_mapping;
 pub mod request_store;
 pub mod resource_cache;
-pub mod tab_workspace;
 pub mod workspace_route;
 
 #[cfg(target_arch = "wasm32")]

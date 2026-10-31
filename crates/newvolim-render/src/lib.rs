@@ -15,6 +15,8 @@ use newvolim_scene::{
 };
 use serde::Serialize;
 
+pub mod planner;
+
 /// A scientific frame semantic which must be consumed exactly once by a renderer or compositor.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum CompositionSemantic {
@@ -138,6 +140,14 @@ pub enum CompositionError {
         actual: CompositionOwner,
     },
 }
+
+impl std::fmt::Display for CompositionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+
+impl std::error::Error for CompositionError {}
 
 /// Compose scalar image-channel samples into premultiplied linear-light RGBA. Disabled channels
 /// contribute nothing; enabled channels use their declared native-unit display window and sRGB

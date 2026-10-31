@@ -1,9 +1,17 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{
+    demand_driven_scene_camera_draw_with_rays, depth_aware_annotation_pick, desktop_frame_size,
+    layer_world_box, native_portable_scene_camera_draw_for_session,
+    palace_annotated_scene_on_adapter, palace_annotation_primitives,
+    palace_annotation_primitives_for_route, palace_scalar_encoding, portable_opacity_reference,
+    portable_world_camera, render_palace_portable_camera_draw, scene_to_source_rows,
+    session_marker_camera, source_layer_world_box, Annotation, AnnotationPickPayload,
+    CameraControls, ExecutedRenderReceipt, FramePayload, FrameSize, LocalSession,
+    NativePortableDrawRequest, RouteBackendFailure, RouteFrame, RouteRenderer,
+};
 
-pub fn plan_direct_route(
+fn direct_route_candidates(
     packet: &newvolim_render::NativePortableCameraDrawInput,
-) -> DirectRoutePlan {
+) -> Vec<RouteRenderer> {
     // Palace's direct page renderer has no projected-annotation input.  Declaring that
     // capability here prevents an executor from accidentally dropping those records.
     let candidates = if packet.draw.annotation_words.is_empty() {
@@ -11,25 +19,12 @@ pub fn plan_direct_route(
     } else {
         vec![RouteRenderer::Native]
     };
-    DirectRoutePlan { candidates }
+    candidates
 }
 
 /// Build the complete portable fallback order before executing any renderer.  Store-specific
 /// admission can still reject an individual candidate, but an executor cannot silently choose a
 /// different backend.
-pub fn plan_scene_route(session: &LocalSession) -> Result<SceneRoutePlan, String> {
-    if let Some(reason) = session.three_d_unrenderable() {
-        return Err(reason);
-    }
-    Ok(SceneRoutePlan {
-        candidates: vec![
-            RouteRenderer::Demand,
-            RouteRenderer::Palace,
-            RouteRenderer::Native,
-        ],
-    })
-}
-
 /// Pick against a route frame at one pixel: the annotation nearest along that pixel's ray, no
 /// further than the frame's first-opacity distance there (`+infinity` where the ray found no
 /// volume, so nothing is occluded).
@@ -85,10 +80,9 @@ pub fn direct_route_frame(
     if physical_rays.len() != packet.rays.len() {
         return Err("direct route rays do not match the packet".into());
     }
-    let plan = plan_direct_route(packet);
     let mut failures = Vec::new();
-    for renderer in plan.candidates() {
-        match execute_direct_route_backend(session, packet, physical_rays, *renderer) {
+    for renderer in direct_route_candidates(packet) {
+        match execute_direct_route_backend(session, packet, physical_rays, renderer) {
             Ok(frame) => return Ok(frame),
             Err(failure) => failures.push(failure),
         }
@@ -159,6 +153,7 @@ fn execute_direct_route_backend(
 /// not consulted), then Palace's static-page scene over that region, then the native scene
 /// recorder. Annotation compositing is the render command's step on top; the pick needs only the
 /// volume surface, which compositing leaves untouched.
+#[cfg(test)]
 pub fn scene_route_frame(
     session: &LocalSession,
     request: NativePortableDrawRequest,
@@ -168,6 +163,7 @@ pub fn scene_route_frame(
 
 /// Render for display without constructing one `PickRay` per pixel. A pick calls
 /// [`scene_route_frame`] and receives the matching rays from that render instead.
+#[cfg(test)]
 pub fn scene_route_frame_for_display(
     session: &LocalSession,
     request: NativePortableDrawRequest,
@@ -178,6 +174,7 @@ pub fn scene_route_frame_for_display(
 
 /// Prepare detection geometry independently of the image attachments, then resolve it
 /// on the resident DVR output before vector annotations and the final readback.
+#[cfg(test)]
 pub fn scene_route_frame_for_display_with_markers(
     session: &LocalSession,
     request: NativePortableDrawRequest,
@@ -187,21 +184,26 @@ pub fn scene_route_frame_for_display_with_markers(
     Ok((frame.attachments, frame.renderer))
 }
 
+#[cfg(test)]
 pub fn scene_route_frame_for_display_with_markers_report(
     session: &LocalSession,
     request: NativePortableDrawRequest,
     markers: &newvolim_residency::points::MarkerSet,
-) -> Result<PortableExecutedFrame, String> {
+) -> Result<ExecutedRenderReceipt, String> {
     if markers.points.is_empty() && markers.segments.is_empty() && markers.masks.is_empty() {
-        let (attachments, renderer) = scene_route_frame_for_display(session, request)?;
+        let frame = scene_route_frame_inner(session, request, false)?;
+        let attachments = frame.attachments;
+        let renderer = frame.renderer;
         let backend_composition = backend_composition(session, markers, &attachments);
-        return Ok(PortableExecutedFrame {
+        return Ok(ExecutedRenderReceipt {
             attachments,
+            rays: frame.rays,
             renderer,
             backend_composition,
+            physical_surfaces_are_integrated: renderer.physical_surfaces_are_integrated(),
         });
     }
-    let (attachments, renderer) = if session.portable_recorder().is_some() {
+    let frame = if session.portable_recorder().is_some() {
         let controls = overlay_camera_controls(request)?;
         let camera = session_marker_camera(session, controls)?;
         let packet = newvolim_residency::points::prepare_scene_overlay_fragments(
@@ -210,15 +212,23 @@ pub fn scene_route_frame_for_display_with_markers_report(
             &camera,
             markers,
         )?;
-        scene_route_frame_for_display(&session.with_prepared_scene_overlay(packet), request)?
+        scene_route_frame_inner(&session.with_prepared_scene_overlay(packet), request, false)?
     } else {
-        scene_route_frame_for_display(&session.with_deferred_portable_annotations(), request)?
+        scene_route_frame_inner(
+            &session.with_deferred_portable_annotations(),
+            request,
+            false,
+        )?
     };
+    let attachments = frame.attachments;
+    let renderer = frame.renderer;
     let backend_composition = backend_composition(session, markers, &attachments);
-    Ok(PortableExecutedFrame {
+    Ok(ExecutedRenderReceipt {
         attachments,
+        rays: frame.rays,
         renderer,
         backend_composition,
+        physical_surfaces_are_integrated: renderer.physical_surfaces_are_integrated(),
     })
 }
 
@@ -229,34 +239,168 @@ pub fn execute_scene_route_frame_for_display_with_markers(
     session: &LocalSession,
     request: NativePortableDrawRequest,
     markers: &newvolim_residency::points::MarkerSet,
-    renderer: RouteRenderer,
-) -> Result<PortableExecutedFrame, RouteBackendFailure> {
-    let prepared_session =
-        if markers.points.is_empty() && markers.segments.is_empty() && markers.masks.is_empty() {
-            session.clone()
-        } else if session.portable_recorder().is_some() {
-            let controls = overlay_camera_controls(request)
-                .map_err(|message| RouteBackendFailure { renderer, message })?;
-            let camera = session_marker_camera(session, controls)
-                .map_err(|message| RouteBackendFailure { renderer, message })?;
-            let packet = newvolim_residency::points::prepare_scene_overlay_fragments(
-                request.width,
-                request.height,
-                &camera,
-                markers,
-            )
+    plan: &newvolim_render::planner::PlannedRender,
+) -> Result<ExecutedRenderReceipt, RouteBackendFailure> {
+    let renderer = match plan.backend {
+        newvolim_render::planner::RenderBackend::PortableDemandScene => RouteRenderer::Demand,
+        newvolim_render::planner::RenderBackend::PortableStaticScene => RouteRenderer::Palace,
+        newvolim_render::planner::RenderBackend::PortableWgpuScene => RouteRenderer::Native,
+        _ => {
+            return Err(RouteBackendFailure {
+                renderer: RouteRenderer::Native,
+                message: format!("{} is not a portable scene backend", plan.backend.name()),
+            });
+        }
+    };
+    let prepared_session = if plan.intent.overlay_free() {
+        session.with_deferred_portable_annotations()
+    } else if markers.points.is_empty() && markers.segments.is_empty() && markers.masks.is_empty() {
+        session.clone()
+    } else if session.portable_recorder().is_some() {
+        let controls = overlay_camera_controls(request)
             .map_err(|message| RouteBackendFailure { renderer, message })?;
-            session.with_prepared_scene_overlay(packet)
-        } else {
-            session.with_deferred_portable_annotations()
-        };
+        let camera = session_marker_camera(session, controls)
+            .map_err(|message| RouteBackendFailure { renderer, message })?;
+        let packet = newvolim_residency::points::prepare_scene_overlay_fragments(
+            request.width,
+            request.height,
+            &camera,
+            markers,
+        )
+        .map_err(|message| RouteBackendFailure { renderer, message })?;
+        session.with_prepared_scene_overlay(packet)
+    } else {
+        session.with_deferred_portable_annotations()
+    };
     let frame = execute_scene_route_backend_planned(&prepared_session, request, false, renderer)?;
     let backend_composition = backend_composition(session, markers, &frame.attachments);
-    Ok(PortableExecutedFrame {
+    let renderer = frame.renderer;
+    Ok(ExecutedRenderReceipt {
         attachments: frame.attachments,
-        renderer: frame.renderer,
+        rays: frame.rays,
+        renderer,
         backend_composition,
+        physical_surfaces_are_integrated: renderer.physical_surfaces_are_integrated(),
     })
+}
+
+impl newvolim_render::planner::RenderScene for LocalSession {
+    fn visible_image_layers(&self) -> usize {
+        self.layer_channels()
+            .into_iter()
+            .filter(|layer| layer.visible && layer.channels.iter().any(|channel| channel.enabled))
+            .count()
+    }
+
+    fn enabled_channels(&self) -> usize {
+        self.layer_channels()
+            .into_iter()
+            .filter(|layer| layer.visible)
+            .flat_map(|layer| layer.channels)
+            .filter(|channel| channel.enabled)
+            .count()
+    }
+
+    fn has_transformed_layers(&self) -> bool {
+        self.layer_channels()
+            .into_iter()
+            .filter(|layer| layer.visible && layer.channels.iter().any(|channel| channel.enabled))
+            .any(|layer| layer.transform != layer.source_transform)
+    }
+}
+
+/// Build the single renderer-core plan used by the native server scheduler and portable
+/// executors. This is the only translation from session/overlay state into renderer semantics.
+pub fn scene_render_plan(
+    session: &LocalSession,
+    markers: &newvolim_residency::points::MarkerSet,
+    wants_depth: bool,
+    include_session_overlays: bool,
+    palace_native_available: bool,
+) -> newvolim_render::planner::RenderPlan {
+    newvolim_render::planner::plan_scene_in_environment(
+        session,
+        newvolim_render::planner::OverlayIntent {
+            projected_annotations: include_session_overlays
+                && session.has_projected_annotation_fallback(),
+            world_annotations: include_session_overlays
+                && session.world_graph_annotations().is_some(),
+            marker_points: !markers.points.is_empty(),
+            marker_segments: !markers.segments.is_empty(),
+            mask_volumes: !markers.masks.is_empty(),
+            wants_depth,
+        },
+        if palace_native_available {
+            newvolim_render::planner::RenderEnvironment::ALL
+        } else {
+            newvolim_render::planner::RenderEnvironment::PORTABLE_ONLY
+        },
+    )
+}
+
+/// Execute only the portable attempts already admitted and ordered by renderer-core.
+pub fn execute_portable_render_plan(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    markers: &newvolim_residency::points::MarkerSet,
+    render_plan: &newvolim_render::planner::RenderPlan,
+) -> Result<
+    (
+        newvolim_render::planner::PlannedRender,
+        ExecutedRenderReceipt,
+    ),
+    String,
+> {
+    let mut failures = render_plan
+        .rejections
+        .iter()
+        .filter(|rejection| {
+            matches!(
+                rejection.backend,
+                newvolim_render::planner::RenderBackend::PortableDemandScene
+                    | newvolim_render::planner::RenderBackend::PortableStaticScene
+                    | newvolim_render::planner::RenderBackend::PortableWgpuScene
+            )
+        })
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    for plan in render_plan.portable_attempts() {
+        match execute_scene_route_frame_for_display_with_markers(session, request, markers, plan) {
+            Ok(receipt) => return Ok((plan.clone(), receipt)),
+            Err(failure) => failures.push(failure.to_string()),
+        }
+    }
+    Err(if failures.is_empty() {
+        "no portable backend was admitted".to_owned()
+    } else {
+        failures.join("; ")
+    })
+}
+
+/// Build the complete scientific intent once, then admit and execute portable backends in the
+/// renderer-core order. Callers cannot invoke fallback renderers without receiving both the
+/// selected plan and its execution receipt.
+pub fn planned_scene_route_frame(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    markers: &newvolim_residency::points::MarkerSet,
+    wants_depth: bool,
+    include_session_overlays: bool,
+) -> Result<
+    (
+        newvolim_render::planner::PlannedRender,
+        ExecutedRenderReceipt,
+    ),
+    String,
+> {
+    let render_plan = scene_render_plan(
+        session,
+        markers,
+        wants_depth,
+        include_session_overlays,
+        false,
+    );
+    execute_portable_render_plan(session, request, markers, &render_plan)
 }
 
 fn backend_composition(
@@ -311,26 +455,29 @@ pub(super) fn overlay_camera_controls(
     .map_err(|e| e.to_string())
 }
 
+#[cfg(test)]
 fn scene_route_frame_inner(
     session: &LocalSession,
     request: NativePortableDrawRequest,
     include_pick_rays: bool,
 ) -> Result<RouteFrame, String> {
-    let plan = plan_scene_route(session)?;
+    if let Some(reason) = session.three_d_unrenderable() {
+        return Err(reason);
+    }
     let mut packet = None;
     let mut failures = Vec::new();
-    for renderer in plan.candidates() {
-        if *renderer != RouteRenderer::Demand && packet.is_none() {
+    for renderer in RouteRenderer::FALLBACK_ORDER {
+        if renderer != RouteRenderer::Demand && packet.is_none() {
             match native_portable_scene_camera_draw_for_session(request, session) {
                 Ok(prepared) => packet = Some(prepared),
                 Err(message) => {
                     failures.push(RouteBackendFailure {
-                        renderer: *renderer,
+                        renderer,
                         message: format!("static scene preparation failed: {message}"),
                     });
                     // Palace and native WGPU consume the same immutable prepared packet. If its
                     // construction failed, neither executor can legally run.
-                    if *renderer == RouteRenderer::Palace {
+                    if renderer == RouteRenderer::Palace {
                         failures.push(RouteBackendFailure {
                             renderer: RouteRenderer::Native,
                             message: format!("static scene preparation failed: {message}"),
@@ -344,7 +491,7 @@ fn scene_route_frame_inner(
             session,
             request,
             include_pick_rays,
-            *renderer,
+            renderer,
             packet.as_ref(),
         ) {
             Ok(frame) => return Ok(frame),
@@ -616,21 +763,19 @@ pub fn render_native_portable_scene_camera_draw_for_session(
     // One frame decision for display and pick alike (`scene_route_frame`): renderer-driven
     // demand first — the scene pass decides which chunks it needs, so the webview-supplied chunk
     // region is not consulted — then the region-based Palace scene, then the native recorder.
-    let (attachments, renderer) = scene_route_frame_for_display(session, request)?;
-    let overlay_plan = renderer.overlay_plan();
-    let attachments = if overlay_plan.composite_annotations {
-        // A projected record Palace rejects is an error here rather than a quiet switch to the
-        // native recorder: that switch would put a different surface on screen from the one the
-        // pick command tests against.
-        composite_palace_scene_annotations_inner(
-            session,
-            request,
-            attachments,
-            overlay_plan.physical_surfaces_are_integrated,
-        )?
-    } else {
-        attachments
-    };
+    let markers = newvolim_residency::points::MarkerSet::default();
+    let (plan, mut receipt) = planned_scene_route_frame(session, request, &markers, false, true)?;
+    let attachments = composite_scene_overlays(
+        session,
+        request,
+        receipt.attachments,
+        &markers,
+        receipt.renderer != RouteRenderer::Native,
+        receipt.physical_surfaces_are_integrated,
+    )?;
+    let composition = plan.composition_for(&receipt.backend_composition);
+    newvolim_render::planner::finish_composition(&composition, &mut receipt.backend_composition)
+        .map_err(|error| format!("composition receipt failed: {error:?}"))?;
     FramePayload::portable_frame_attachments(attachments)
 }
 

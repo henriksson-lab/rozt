@@ -1,5 +1,11 @@
 //! Same-field image groups are presented as ordinary channels with independent source bindings.
-use super::*;
+use super::http_client::{get_route, post_route};
+use super::{api, spawn_local, ChannelRow, HashSet, LayerCard, Session};
+use crate::api::{
+    route_target, ChannelEdit, GroupImage, ImageInstanceAddRequest, LayerChannelSummary,
+};
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
 
 #[component]
 pub(super) fn ImageGroupControls() -> impl IntoView {
@@ -22,13 +28,25 @@ pub(super) fn ImageGroupControls() -> impl IntoView {
         error.set(None);
         let Some(dataset) = dataset else { return };
         spawn_local(async move {
-            let result = get_json::<Vec<GroupImage>>(&image_group_url(&origin, &dataset)).await;
+            let result = async {
+                let target = api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyDatasetImageGroup,
+                >(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: dataset.clone(),
+                    },
+                    &newvolim_protocol::NoParameters {},
+                )?;
+                get_route(&target).await
+            }
+            .await;
             if generation.get_value() != ticket {
                 return;
             }
             match result {
                 Ok(found) => images.set(found),
-                Err(message) => error.set(Some(message)),
+                Err(message) => error.set(Some(message.to_string())),
             }
         });
     });
@@ -37,7 +55,7 @@ pub(super) fn ImageGroupControls() -> impl IntoView {
     Effect::new(move |_| {
         let dataset = session.dataset.get();
         let origin = session.origin.get();
-        let layers = session.workspace.layers.get();
+        let layers = session.workspace_store().layers.get();
         let peers = images.get();
         let Some(dataset) = dataset else { return };
         if loading.get_value()
@@ -66,13 +84,22 @@ pub(super) fn ImageGroupControls() -> impl IntoView {
                 if generation.get_value() != ticket {
                     return;
                 }
-                let result = post_json::<Vec<LayerChannelSummary>, _>(
-                    &layers_url(&origin, &dataset),
-                    &ImageInstanceAddRequest {
-                        dataset_id: peer.dataset_id.clone(),
-                        instance_id: format!("channels-{}", peer.dataset_id),
-                    },
-                )
+                let request = ImageInstanceAddRequest {
+                    dataset_id: peer.dataset_id.clone(),
+                    instance_id: format!("channels-{}", peer.dataset_id),
+                };
+                let result = async {
+                    let target = api::route_target::<
+                        newvolim_api_contracts::endpoints::LegacyDisplayLayerAdd,
+                    >(
+                        &origin,
+                        &newvolim_api_contracts::endpoints::DatasetPath {
+                            dataset: dataset.clone(),
+                        },
+                        &newvolim_protocol::NoParameters {},
+                    )?;
+                    post_route(&target, &request).await
+                }
                 .await;
                 match result {
                     Ok(mut next) => {
@@ -91,19 +118,28 @@ pub(super) fn ImageGroupControls() -> impl IntoView {
                             for (layer_id, channel) in channels {
                                 let mut state = channel.to_input();
                                 state.enabled = false;
-                                match post_json::<Vec<LayerChannelSummary>, _>(
-                                    &channels_url(&origin, &dataset),
-                                    &ChannelEdit {
-                                        layer_id,
-                                        channel: channel.source_index,
-                                        state,
-                                    },
-                                )
-                                .await
-                                {
+                                let request = ChannelEdit {
+                                    layer_id,
+                                    channel: channel.source_index,
+                                    state,
+                                };
+                                let result = async {
+                                    let target = api::route_target::<
+                                        newvolim_api_contracts::endpoints::LegacyDisplayChannelEdit,
+                                    >(
+                                        &origin,
+                                        &newvolim_api_contracts::endpoints::DatasetPath {
+                                            dataset: dataset.clone(),
+                                        },
+                                        &newvolim_protocol::NoParameters {},
+                                    )?;
+                                    post_route(&target, &request).await
+                                }
+                                .await;
+                                match result {
                                     Ok(updated) => next = updated,
                                     Err(message) => {
-                                        error.set(Some(message));
+                                        error.set(Some(message.to_string()));
                                         break;
                                     }
                                 }
@@ -116,7 +152,7 @@ pub(super) fn ImageGroupControls() -> impl IntoView {
                     }
                     Err(message) => {
                         if generation.get_value() == ticket {
-                            error.set(Some(message));
+                            error.set(Some(message.to_string()));
                         }
                     }
                 }
@@ -128,7 +164,7 @@ pub(super) fn ImageGroupControls() -> impl IntoView {
     });
     let already_loaded = move || {
         session
-            .workspace
+            .workspace_store()
             .layers
             .get()
             .iter()
@@ -137,7 +173,7 @@ pub(super) fn ImageGroupControls() -> impl IntoView {
     view! {
         {move || {
             let companions=images.get().into_iter().filter(|p| p.same_field).map(|p| p.dataset_id).collect();
-            let groups=crate::channel_groups::display_groups(session.workspace.layers.get(),&companions);
+            let groups=crate::channel_groups::display_groups(session.workspace_store().layers.get(),&companions);
             let count=groups.len();
             groups.into_iter().enumerate().map(|(index,mut group)| {
                 if group.len()>1 { view! { <ChannelGroupCard layers=group/> }.into_any() }

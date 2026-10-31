@@ -1,0 +1,67 @@
+//! Typed semantic identities for volume presentation and adaptive quality.
+
+use super::feature_store::{LabelContentRevision, LabelPresentationRevision};
+use crate::api::DatasetId;
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct VolumePresentationKey {
+    pub dataset: Option<String>,
+    pub source_revision: String,
+    pub workspace_token: u64,
+    pub orientation: [u32; 4],
+    pub focus: [u64; 3],
+    pub zoom: u32,
+    pub projection: u8,
+    pub timepoint: u32,
+    pub depth_scale: u32,
+    pub tile_revision: u64,
+    pub label_content_revision: LabelContentRevision,
+    pub label_presentation_revision: LabelPresentationRevision,
+    pub object_presentation_revision: u64,
+    pub image_volume_visible: bool,
+    pub instance_overlay_revision: u64,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct VolumeProfileKey {
+    pub dataset: Option<String>,
+    pub browser: bool,
+    pub image_volume_visible: bool,
+    pub depth_scale: u32,
+    pub channels: Vec<VolumeChannelProfileKey>,
+    pub selected_labels: usize,
+    pub object_overlays: usize,
+    pub instance_overlays: usize,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct VolumeLayerProfileId(pub String);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum VolumeRenderingMode {
+    Hidden,
+    Volume,
+    Isosurface,
+}
+
+impl VolumeRenderingMode {
+    pub fn from_wire(value: &str) -> Self {
+        match value {
+            "hidden" => Self::Hidden,
+            "isosurface" => Self::Isosurface,
+            _ => Self::Volume,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct VolumeChannelProfileKey {
+    pub dataset_id: DatasetId,
+    pub layer: VolumeLayerProfileId,
+    pub source_index: usize,
+    pub rendering_mode: VolumeRenderingMode,
+    pub isosurface: Option<u32>,
+    pub opacity: u32,
+}

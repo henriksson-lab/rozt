@@ -45,7 +45,7 @@ pub trait CollectionQueryEngine {
 }
 
 /// Rebuildable discovery catalog. Large observation data remains in each collection artifact.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct CollectionCatalog {
     records: Arc<RwLock<HashMap<CollectionId, CollectionRecord>>>,
     /// Locators returned with embedding samples are authoritative for the pinned source revision.
@@ -55,6 +55,70 @@ pub struct CollectionCatalog {
 }
 
 impl CollectionCatalog {
+    fn with_records(
+        &self,
+        records: HashMap<CollectionId, CollectionRecord>,
+    ) -> Result<Self, String> {
+        self.persist_records(&records)?;
+        Ok(Self {
+            records: Arc::new(RwLock::new(records)),
+            locators: Arc::default(),
+            catalog_path: self.catalog_path.clone(),
+        })
+    }
+
+    /// Build an immutable catalogue generation without mutating the generation currently served
+    /// to readers. The caller installs the returned owner together with the matching dataset
+    /// catalogue snapshot.
+    pub fn generation_from_manifests(&self, manifests: &[PathBuf]) -> Result<Self, String> {
+        let mut records = HashMap::new();
+        for manifest_path in manifests {
+            let record = load_collection_record(manifest_path)?;
+            if records.insert(record.manifest.id.clone(), record).is_some() {
+                return Err("duplicate collection ID across configured analysis roots".into());
+            }
+        }
+        self.with_records(records)
+    }
+
+    /// Produce a successor generation for an incremental publication.
+    pub fn generation_with_upserts(&self, manifests: &[PathBuf]) -> Result<Self, String> {
+        let additions = manifests
+            .iter()
+            .map(|path| load_collection_record(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut records = self
+            .records
+            .read()
+            .map_err(|_| "collection catalog lock was poisoned".to_owned())?
+            .clone();
+        for record in additions {
+            records.insert(record.manifest.id.clone(), record);
+        }
+        self.with_records(records)
+    }
+
+    pub fn detached_generation(&self) -> Result<Self, String> {
+        let records = self
+            .records
+            .read()
+            .map_err(|_| "collection catalog lock was poisoned".to_owned())?
+            .clone();
+        self.with_records(records)
+    }
+
+    pub fn manifest_paths(&self) -> Result<Vec<PathBuf>, String> {
+        let mut paths = self
+            .records
+            .read()
+            .map_err(|_| "collection catalog lock was poisoned".to_owned())?
+            .values()
+            .map(|record| record.manifest_path.clone())
+            .collect::<Vec<_>>();
+        paths.sort_unstable();
+        Ok(paths)
+    }
+
     pub fn open(state_root: Option<&Path>) -> Result<Self, String> {
         let catalog_path = if let Some(root) = state_root {
             std::fs::create_dir_all(root)
@@ -198,14 +262,12 @@ impl CollectionCatalog {
     /// here so collection semantics retain one owner; only redundant directory traversal moves
     /// out of this module.
     pub fn replace_from_manifests(&self, manifests: &[PathBuf]) -> Result<(), String> {
-        let mut records = HashMap::new();
-        for manifest_path in manifests {
-            let record = load_collection_record(manifest_path)?;
-            if records.insert(record.manifest.id.clone(), record).is_some() {
-                return Err("duplicate collection ID across configured analysis roots".into());
-            }
-        }
-        self.persist_records(&records)?;
+        let generation = self.generation_from_manifests(manifests)?;
+        let records = generation
+            .records
+            .read()
+            .map_err(|_| "collection catalog lock was poisoned".to_owned())?
+            .clone();
         *self
             .records
             .write()
@@ -218,19 +280,12 @@ impl CollectionCatalog {
     }
 
     pub fn upsert_manifests(&self, manifests: &[PathBuf]) -> Result<(), String> {
-        let additions = manifests
-            .iter()
-            .map(|path| load_collection_record(path))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut records = self
+        let generation = self.generation_with_upserts(manifests)?;
+        let records = generation
             .records
             .read()
             .map_err(|_| "collection catalog lock was poisoned".to_owned())?
             .clone();
-        for record in additions {
-            records.insert(record.manifest.id.clone(), record);
-        }
-        self.persist_records(&records)?;
         *self
             .records
             .write()

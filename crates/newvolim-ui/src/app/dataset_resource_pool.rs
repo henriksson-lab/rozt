@@ -1,54 +1,57 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{DatasetResource, DatasetResourceKey, HashMap};
+use crate::api::DatasetImageDescriptor;
+use crate::dataset_workspace::DatasetAuthority;
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
 
-#[derive(Default)]
 pub(super) struct DatasetResourcePool {
     pub(super) resources: HashMap<DatasetResourceKey, DatasetResource>,
-    pub(super) current_by_dataset: HashMap<String, DatasetResourceKey>,
-    pub(super) clock: u64,
+    pub(super) current_by_authority: HashMap<DatasetAuthority, DatasetResourceKey>,
+    policy: newvolim_cache::BoundedCachePolicy<DatasetResourceKey>,
+}
+
+impl Default for DatasetResourcePool {
+    fn default() -> Self {
+        Self {
+            resources: HashMap::new(),
+            current_by_authority: HashMap::new(),
+            policy: newvolim_cache::BoundedCachePolicy::new(12),
+        }
+    }
 }
 
 impl DatasetResourcePool {
-    pub(super) fn bind(&mut self, descriptor: DatasetImageDescriptor) -> DatasetResourceKey {
-        self.clock = self.clock.wrapping_add(1);
+    pub(super) fn bind(
+        &mut self,
+        authority: DatasetAuthority,
+        descriptor: DatasetImageDescriptor,
+    ) -> DatasetResourceKey {
         let key = DatasetResourceKey {
-            dataset_id: descriptor.dataset_id.clone(),
+            authority: authority.clone(),
             source_revision: descriptor.source_revision.clone(),
         };
-        self.current_by_dataset
-            .insert(descriptor.dataset_id.clone(), key.clone());
+        self.current_by_authority.insert(authority, key.clone());
         self.resources
             .entry(key.clone())
             .and_modify(|resource| {
                 resource.descriptor = descriptor.clone();
-                resource.last_used = self.clock;
             })
-            .or_insert(DatasetResource {
-                descriptor,
-                last_used: self.clock,
-            });
-        while self.resources.len() > 12 {
-            let Some(evict) = self
-                .resources
-                .iter()
-                .filter(|(candidate, _)| *candidate != &key)
-                .min_by_key(|(_, resource)| resource.last_used)
-                .map(|(candidate, _)| candidate.clone())
-            else {
-                break;
-            };
+            .or_insert(DatasetResource { descriptor });
+        for evict in self.policy.preload(key.clone(), 1) {
             self.resources.remove(&evict);
-            self.current_by_dataset
+            self.current_by_authority
                 .retain(|_, current| current != &evict);
         }
         key
     }
 
-    pub(super) fn descriptor(&mut self, dataset: &str) -> Option<DatasetImageDescriptor> {
-        let key = self.current_by_dataset.get(dataset)?.clone();
-        self.clock = self.clock.wrapping_add(1);
-        let resource = self.resources.get_mut(&key)?;
-        resource.last_used = self.clock;
+    pub(super) fn descriptor(
+        &mut self,
+        authority: &DatasetAuthority,
+    ) -> Option<DatasetImageDescriptor> {
+        let key = self.current_by_authority.get(authority)?.clone();
+        self.policy.touch(&key);
+        let resource = self.resources.get(&key)?;
         Some(resource.descriptor.clone())
     }
 }

@@ -1,5 +1,19 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::http_client::{get_route, post_route};
+use super::{
+    api, catalog_job_definition, is_unrenderable_message, job_dataset_inputs,
+    job_kind_for_definition, metadata_property_text, open_jobs_launch_url,
+    save_catalog_expanded_paths, save_catalog_source, save_metadata_columns,
+    selected_image_dataset_ids, spawn_local, BulkMetadataEditor, CatalogProjection, CatalogQuery,
+    CatalogRowKind, CatalogTreeState, HashSet, ImageMetadataEditor, MetadataOperator,
+    MetadataPredicate, Session, WorkspacePage,
+};
+use crate::api::{
+    route_target, CatalogCreateDirectoryRequest, CatalogMoveDatasetsRequest, CatalogSourceKind,
+    CompatibleJobDefinitionsRequest, CreateJobLaunchDraftRequest, JobDefinitionContractSummary,
+    JobLaunchSource,
+};
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
 
 /// The opened dataset's first view was refused for its storage (or its storage rules out every
 /// view): the loading overlay then shows why and how to fix it instead of waiting.
@@ -8,7 +22,7 @@ pub(super) fn dataset_refused(session: Session) -> bool {
         .error
         .get()
         .is_some_and(|error| is_unrenderable_message(&error))
-        || session.workspace.layers.get().iter().any(|layer| {
+        || session.workspace_store().layers.get().iter().any(|layer| {
             layer
                 .storage
                 .as_ref()
@@ -88,6 +102,9 @@ pub(super) fn FrontPage() -> impl IntoView {
     let compatible_jobs_loading = RwSignal::new(false);
     let launch_status = RwSignal::new(None::<String>);
     let compatibility_generation = RwSignal::new(0_u64);
+    let directories_generation = StoredValue::new(0_u64);
+    let launch_generation = StoredValue::new(0_u64);
+    let move_generation = StoredValue::new(0_u64);
     let active_selection_count = Memo::new(move |_| {
         let source = active_source.get();
         session
@@ -146,7 +163,9 @@ pub(super) fn FrontPage() -> impl IntoView {
             sources.first().map(|source| source.id.clone())
         };
         if next != current {
-            active_source.set(next.clone());
+            session
+                .catalog_view
+                .apply(super::CatalogViewCommand::SourceSelected(next.clone()));
         }
         if let Some(source) = next {
             save_catalog_source(&source);
@@ -155,9 +174,13 @@ pub(super) fn FrontPage() -> impl IntoView {
     Effect::new(move |_| {
         let source = active_source.get();
         let origin = session.origin.get();
-        catalog_directories.set(Vec::new());
+        session
+            .catalog_view
+            .apply(super::CatalogViewCommand::DirectoriesCleared);
         let Some(source) = source else {
-            directories_loading.set(false);
+            session
+                .catalog_view
+                .apply(super::CatalogViewCommand::DirectoriesLoadingFinished);
             return;
         };
         if !session
@@ -168,27 +191,55 @@ pub(super) fn FrontPage() -> impl IntoView {
             .find(|catalog| catalog.id == source)
             .is_some_and(|catalog| catalog.capabilities.organize)
         {
-            directories_loading.set(false);
+            session
+                .catalog_view
+                .apply(super::CatalogViewCommand::DirectoriesLoadingFinished);
             return;
         }
-        directories_loading.set(true);
-        let url = catalog_directories_url(&origin, &source);
+        session
+            .catalog_view
+            .apply(super::CatalogViewCommand::DirectoriesLoading);
+        let connection = session.connection_generation.get_value();
+        let generation = directories_generation.get_value().wrapping_add(1).max(1);
+        directories_generation.set_value(generation);
+        let target = api::route_target::<newvolim_api_contracts::endpoints::CatalogDirectories>(
+            &origin,
+            &newvolim_api_contracts::endpoints::CatalogSourcePath {
+                source: source.clone(),
+            },
+            &newvolim_protocol::NoParameters {},
+        );
         spawn_local(async move {
-            let result = get_json::<CatalogDirectoryList>(&url).await;
+            let result = match target {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            };
             // The front page can unmount while its catalog request is in flight.
             let Some(current_source) = active_source.try_get_untracked() else {
                 return;
             };
             match result {
-                Ok(list) if current_source.as_ref() == Some(&list.source_id) => {
-                    catalog_directories.set(list.directories);
-                    directories_loading.set(false);
+                Ok(list)
+                    if current_source.as_ref() == Some(&list.source_id)
+                        && session.accepts_connection(connection, &origin)
+                        && directories_generation.get_value() == generation =>
+                {
+                    session
+                        .catalog_view
+                        .apply(super::CatalogViewCommand::DirectoriesLoaded(
+                            list.directories,
+                        ));
                 }
                 Ok(_) => {}
                 Err(message) => {
-                    if current_source.as_ref() == Some(&source) {
-                        session.fail(message);
-                        directories_loading.set(false);
+                    if current_source.as_ref() == Some(&source)
+                        && session.accepts_connection(connection, &origin)
+                        && directories_generation.get_value() == generation
+                    {
+                        session.fail(message.to_string());
+                        session
+                            .catalog_view
+                            .apply(super::CatalogViewCommand::DirectoriesLoadingFinished);
                     }
                 }
             }
@@ -205,7 +256,9 @@ pub(super) fn FrontPage() -> impl IntoView {
                 .map(|summary| summary.key)
                 .collect::<HashSet<_>>();
             if !defaults.is_empty() {
-                visible_columns.set(defaults);
+                session
+                    .catalog_view
+                    .apply(super::CatalogViewCommand::DefaultColumnsChosen(defaults));
             }
         }
     });
@@ -222,7 +275,7 @@ pub(super) fn FrontPage() -> impl IntoView {
         let dataset_ids = selected_image_dataset_ids(&entries, &selected_now);
         // Refresh when the installed definition registry changes; the compatibility endpoint is
         // authoritative for contracts and catalog advertising.
-        let _definitions_revision = session.job_store.definitions.get();
+        let _definitions_revision = session.job_store.definitions().get();
         compatibility_generation.update(|generation| *generation += 1);
         let generation = compatibility_generation.get_untracked();
         compatible_jobs.set(Vec::new());
@@ -233,15 +286,22 @@ pub(super) fn FrontPage() -> impl IntoView {
         }
         compatible_jobs_loading.set(true);
         let origin = session.origin.get_untracked();
+        let connection = session.connection_generation.get_value();
         spawn_local(async move {
             let request = CompatibleJobDefinitionsRequest {
                 inputs: job_dataset_inputs("", &dataset_ids),
             };
-            let compatible = post_json::<CompatibleJobDefinitions, _>(
-                &compatible_job_definitions_url(&origin),
-                &request,
-            )
-            .await
+            let target = api::route_target::<
+                newvolim_api_contracts::endpoints::CompatibleJobDefinitionsRoute,
+            >(
+                &origin,
+                &newvolim_protocol::NoParameters {},
+                &newvolim_protocol::NoParameters {},
+            );
+            let compatible = match target {
+                Ok(target) => post_route(&target, &request).await,
+                Err(error) => Err(error.into()),
+            }
             .map(|response| {
                 response
                     .definitions
@@ -255,7 +315,9 @@ pub(super) fn FrontPage() -> impl IntoView {
                     .collect()
             })
             .unwrap_or_default();
-            if compatibility_generation.try_get_untracked() == Some(generation) {
+            if compatibility_generation.try_get_untracked() == Some(generation)
+                && session.accepts_connection(connection, &origin)
+            {
                 compatible_jobs.set(compatible);
                 compatible_jobs_loading.set(false);
             }
@@ -273,7 +335,7 @@ pub(super) fn FrontPage() -> impl IntoView {
                             <button role="tab" class:active=move || active_source.get().as_ref() == Some(&source_id.get_value())
                                 aria-selected=move || (active_source.get().as_ref() == Some(&source_id.get_value())).to_string()
                                 title=source.error.clone().unwrap_or_else(|| format!("{} source", match source.kind { CatalogSourceKind::Local => "Local", CatalogSourceKind::S3 => "S3", CatalogSourceKind::RemoteCatalog => "Remote catalog" }))
-                                on:click=move |_| active_source.set(Some(source_id.get_value()))>
+                                on:click=move |_| session.catalog_view.apply(super::CatalogViewCommand::SourceSelected(Some(source_id.get_value())))>
                                 <span>{source.display_name}</span>
                                 <small>{move || session.catalog.get().entries.iter().filter(|entry| entry.source_id == count_id && entry.overlay_of.is_none()).count()}</small>
                             </button>
@@ -281,18 +343,18 @@ pub(super) fn FrontPage() -> impl IntoView {
                     }/>
                 </div>
                 <div class="catalog-toolbar">
-                    <input class="catalog-search" type="search" placeholder="Search names and paths" prop:value=move || search.get() on:input=move |event| search.set(event_target_value(&event))/>
-                    <select prop:value=move || filter_key.get() on:change=move |event| filter_key.set(event_target_value(&event))>
+                    <input class="catalog-search" type="search" placeholder="Search names and paths" prop:value=move || search.get() on:input=move |event| session.catalog_view.apply(super::CatalogViewCommand::SearchEntered(event_target_value(&event)))/>
+                    <select prop:value=move || filter_key.get() on:change=move |event| session.catalog_view.apply(super::CatalogViewCommand::DraftFilterKeyChosen(event_target_value(&event)))>
                         <option value="">"Metadata key"</option>
                         {move || session.catalog.get().metadata_keys.into_iter().map(|summary| view! { <option value=summary.key.clone()>{summary.key.clone()}</option> }).collect_view()}
                     </select>
-                    <select prop:value=move || filter_mode.get() on:change=move |event| filter_mode.set(event_target_value(&event))>
+                    <select prop:value=move || filter_mode.get() on:change=move |event| session.catalog_view.apply(super::CatalogViewCommand::DraftFilterModeChosen(event_target_value(&event)))>
                         <option value="has">"is present"</option>
                         <option value="equals">"equals"</option>
                         <option value="absent">"is absent"</option>
                     </select>
                     <Show when=move || filter_mode.get() == "equals">
-                        <input class="catalog-filter-value" list="metadata-filter-values" placeholder="value" prop:value=move || filter_value.get() on:input=move |event| filter_value.set(event_target_value(&event))/>
+                        <input class="catalog-filter-value" list="metadata-filter-values" placeholder="value" prop:value=move || filter_value.get() on:input=move |event| session.catalog_view.apply(super::CatalogViewCommand::DraftFilterValueEntered(event_target_value(&event)))/>
                         <datalist id="metadata-filter-values">{move || session.catalog.get().metadata_keys.into_iter().find(|summary| summary.key == filter_key.get()).map(|summary| summary.values.into_iter().map(|value| view! { <option value=value/> }).collect_view())}</datalist>
                     </Show>
                     <button class="plain-button" disabled=move || filter_key.get().is_empty() on:click=move |_| {
@@ -304,9 +366,7 @@ pub(super) fn FrontPage() -> impl IntoView {
                             "absent" => MetadataOperator::Absent,
                             _ => MetadataOperator::Present,
                         };
-                        filters.update(|items| items.push(MetadataPredicate { key, operator, value }));
-                        filter_key.set(String::new());
-                        filter_value.set(String::new());
+                        session.catalog_view.apply(super::CatalogViewCommand::FilterAdded(MetadataPredicate { key, operator, value }));
                     }>"Add filter"</button>
                     <details class="catalog-columns">
                         <summary>"Columns"</summary>
@@ -315,7 +375,7 @@ pub(super) fn FrontPage() -> impl IntoView {
                                 let key = StoredValue::new(summary.key.clone());
                                 view! { <label><input type="checkbox" prop:checked=move || visible_columns.get().contains(&key.get_value()) on:change=move |_| {
                                     let key = key.get_value();
-                                    visible_columns.update(|columns| { if !columns.remove(&key) { columns.insert(key); } });
+                                    session.catalog_view.apply(super::CatalogViewCommand::VisibleColumnToggled(key));
                                     save_metadata_columns(&visible_columns.get_untracked());
                                 }/>{summary.key}</label> }
                             }).collect_view()}
@@ -324,7 +384,7 @@ pub(super) fn FrontPage() -> impl IntoView {
                 </div>
                 <div class="catalog-filter-chips">
                     {move || filters.get().into_iter().enumerate().map(|(index, filter)| view! {
-                        <button class="filter-chip" title="Remove filter" on:click=move |_| filters.update(|items| { items.remove(index); })>
+                        <button class="filter-chip" title="Remove filter" on:click=move |_| session.catalog_view.apply(super::CatalogViewCommand::FilterRemoved(index))>
                             {filter.label()}" ×"
                         </button>
                     }).collect_view()}
@@ -340,13 +400,13 @@ pub(super) fn FrontPage() -> impl IntoView {
                     }}</span>
                     <button class="plain-button" on:click=move |_| {
                         let visible = catalog_rows.get_untracked().matching_images;
-                        selected.update(|selection| selection.extend(visible));
+                        session.catalog_view.apply(super::CatalogViewCommand::SelectionExtended(visible));
                     }>"Select visible"</button>
                     <Show when=move || { active_selection_count.get() > 0 }>
                         <button class="plain-button" on:click=move |_| {
                             let source = active_source.get_untracked();
                             let names = session.catalog.get_untracked().entries.into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref()).map(|entry| entry.name).collect::<HashSet<_>>();
-                            selected.update(|selection| selection.retain(|name| !names.contains(name)));
+                            session.catalog_view.apply(super::CatalogViewCommand::SelectionRemoved(names.into_iter().collect()));
                         }>"Clear selection"</button>
                     </Show>
                     <Show when=move || { active_selection_count.get() > 0 }>
@@ -363,6 +423,9 @@ pub(super) fn FrontPage() -> impl IntoView {
                             if dataset_ids.is_empty() { return; }
                             launch_status.set(Some("Preparing job…".into()));
                             let origin = session.origin.get_untracked();
+                            let connection = session.connection_generation.get_value();
+                            let generation = launch_generation.get_value().wrapping_add(1).max(1);
+                            launch_generation.set_value(generation);
                             let request = CreateJobLaunchDraftRequest {
                                 definition_id: definition.id.clone(),
                                 definition_version: definition.version,
@@ -372,19 +435,22 @@ pub(super) fn FrontPage() -> impl IntoView {
                                 output: None,
                             };
                             spawn_local(async move {
-                                match post_json::<JobLaunchDraft, _>(&job_launch_drafts_url(&origin), &request).await {
-                                    Ok(draft) => {
+                                let target = api::route_target::<newvolim_api_contracts::endpoints::CreateJobLaunchDraft>(&origin, &newvolim_protocol::NoParameters {}, &newvolim_protocol::NoParameters {});
+                                match match target { Ok(target) => post_route(&target, &request).await, Err(error) => Err(error.into()) } {
+                                    Ok(draft) if session.accepts_connection(connection, &origin) && launch_generation.get_value() == generation => {
                                         if let Some(kind) = job_kind_for_definition(&draft.definition_id.0) {
-                                            session.job_store.new_kind.set(kind.to_owned());
-                                            session.job_store.selected.set(None);
+                                            session.job_store.select_form(kind.to_owned());
+                                            session.job_store.clear_selection();
                                             open_jobs_launch_url(&draft.id.0);
-                                            session.route.page.set(WorkspacePage::Jobs);
+                                            session.route.apply(super::RouteCommand::PageOpened(WorkspacePage::Jobs));
                                             session.refresh_jobs();
                                         } else {
                                             launch_status.set(Some("This job does not have a Jobs-page form.".into()));
                                         }
                                     }
-                                    Err(message) => launch_status.set(Some(message)),
+                                    Ok(_) => {}
+                                    Err(message) if session.accepts_connection(connection, &origin) && launch_generation.get_value() == generation => launch_status.set(Some(message.to_string())),
+                                    Err(_) => {}
                                 }
                             });
                         }>
@@ -458,17 +524,12 @@ pub(super) fn FrontPage() -> impl IntoView {
                                             let checked = event_target_checked(&event);
                                             let source = active_source.get_untracked();
                                             let descendants = source.as_ref().map(|source| session.catalog.get_untracked().descendant_images(source, &folder_key.get_value())).unwrap_or_default();
-                                            selected.update(|selection| for name in descendants { if checked { selection.insert(name); } else { selection.remove(&name); } });
+                                            session.catalog_view.apply(super::CatalogViewCommand::DescendantsToggled { names: descendants, selected: checked });
                                         }/>
                                         <button class="browser-folder-main" on:click=move |_| {
                                             let source = folder_source.get_value();
                                             if !search.get_untracked().trim().is_empty() || !filters.get_untracked().is_empty() {
-                                                catalog_filter_collapsed_paths.update(|sources| {
-                                                    let folders = sources.entry(source).or_default();
-                                                    if !folders.remove(&key) {
-                                                        folders.insert(key.clone());
-                                                    }
-                                                });
+                                                session.catalog_view.apply(super::CatalogViewCommand::CollapsedPathToggled { source, path: key.clone() });
                                             } else {
                                                 session.catalog.update(|catalog| catalog.toggle_folder(&source, &key));
                                                 save_catalog_expanded_paths(&session.catalog.get_untracked().expanded_paths);
@@ -509,7 +570,7 @@ pub(super) fn FrontPage() -> impl IntoView {
                                         <div class="browser-dataset-row catalog-row" class:no-metadata=columns.is_empty() style=format!("--tree-indent:{}px;--metadata-columns:{}", depth * 14, columns.len())>
                                             <input type="checkbox" disabled=!selectable prop:checked=move || selected.get().contains(&select_name.get_value()) on:change=move |event| {
                                                 let name = select_name.get_value();
-                                                selected.update(|selection| { if event_target_checked(&event) { selection.insert(name); } else { selection.remove(&name); } });
+                                                session.catalog_view.apply(super::CatalogViewCommand::DatasetToggled { name, selected: event_target_checked(&event) });
                                             }/>
                                             <button class="browser-row" style=format!("--tree-indent:{}px", depth * 14) title=title on:click=move |_| session.open(open_name.clone())>
                                                 <span class="icon">{if entry.overlay_of.is_some() { "◫" } else { "▣" }}</span>
@@ -558,19 +619,25 @@ pub(super) fn FrontPage() -> impl IntoView {
                             let mut created_components=parent.clone();
                             created_components.push(name.clone());
                             let origin=session.origin.get_untracked();
+                            let connection_generation=session.connection_generation.get_value();
+                            let request_generation=session.catalog_refresh_generation.get_value().wrapping_add(1).max(1);
+                            session.catalog_refresh_generation.set_value(request_generation);
                             organizing.set(true);
                             session.error.set(None);
                             spawn_local(async move {
-                                let result=post_json::<CatalogDirectoryList,_>(&catalog_create_directory_url(&origin),&CatalogCreateDirectoryRequest{source_id:source_id.clone(),parent,name:name.clone()}).await;
+                                let target=api::route_target::<newvolim_api_contracts::endpoints::CatalogCreateDirectory>(&origin,&newvolim_protocol::NoParameters {},&newvolim_protocol::NoParameters {});
+                                let result=match target { Ok(target) => post_route(&target,&CatalogCreateDirectoryRequest{source_id:source_id.clone(),parent,name:name.clone()}).await, Err(error) => Err(error.into()) };
                                 match result {
-                                    Ok(list)=>{
+                                    Ok(list) if session.accepts_connection(connection_generation,&origin) && session.catalog_refresh_generation.get_value()==request_generation=>{
                                         let path=Some(created_components.join("/"));
-                                        catalog_directories.set(list.directories);
+                                        session.catalog_view.apply(super::CatalogViewCommand::DirectoriesLoaded(list.directories));
                                         if let Some(path)=path {session.catalog.update(|catalog|catalog.expand_ancestors(&source_id,&path));save_catalog_expanded_paths(&session.catalog.get_untracked().expanded_paths);}
                                         create_directory_open.set(false);
                                         session.status.set(format!("Created folder {name}"));
                                     }
-                                    Err(message)=>session.fail(message),
+                                    Ok(_)=>{}
+                                    Err(message) if session.accepts_connection(connection_generation,&origin) && session.catalog_refresh_generation.get_value()==request_generation=>session.fail(message.to_string()),
+                                    Err(_)=>{}
                                 }
                                 organizing.set(false);
                             });
@@ -595,21 +662,27 @@ pub(super) fn FrontPage() -> impl IntoView {
                             if datasets.is_empty(){return;}
                             let destination=move_destination.get_untracked().split('/').filter(|part|!part.is_empty()).map(str::to_owned).collect();
                             let origin=session.origin.get_untracked();
+                            let connection_generation=session.connection_generation.get_value();
+                            let request_generation=move_generation.get_value().wrapping_add(1).max(1);
+                            move_generation.set_value(request_generation);
                             organizing.set(true);
                             session.error.set(None);
                             session.status.set(format!("Moving {} image{}…",datasets.len(),if datasets.len()==1{""}else{"s"}));
                             spawn_local(async move {
-                                match post_json::<DatasetList,_>(&catalog_move_url(&origin),&CatalogMoveDatasetsRequest{source_id:source_id.clone(),datasets,destination}).await {
-                                    Ok(list)=>{
+                                let target=api::route_target::<newvolim_api_contracts::endpoints::CatalogMove>(&origin,&newvolim_protocol::NoParameters {},&newvolim_protocol::NoParameters {});
+                                match match target { Ok(target) => post_route(&target,&CatalogMoveDatasetsRequest{source_id:source_id.clone(),datasets,destination}).await, Err(error) => Err(error.into()) } {
+                                    Ok(list) if session.accepts_connection(connection_generation,&origin) && move_generation.get_value()==request_generation=>{
                                         session.apply_dataset_list(list);
-                                        selected.set(HashSet::new());
+                                        session.catalog_view.apply(super::CatalogViewCommand::SelectionCleared);
                                         move_open.set(false);
                                         session.status.set("Images moved".into());
-                                        if let Ok(list)=get_json::<CatalogDirectoryList>(&catalog_directories_url(&origin,&source_id)).await {catalog_directories.set(list.directories);}
+                                        if let Ok(target)=api::route_target::<newvolim_api_contracts::endpoints::CatalogDirectories>(&origin,&newvolim_api_contracts::endpoints::CatalogSourcePath{source:source_id.clone()},&newvolim_protocol::NoParameters {}) { if let Ok(list)=get_route(&target).await { if session.accepts_connection(connection_generation,&origin) && move_generation.get_value()==request_generation {session.catalog_view.apply(super::CatalogViewCommand::DirectoriesLoaded(list.directories));} } }
                                     }
-                                    Err(message)=>session.fail(message),
+                                    Ok(_)=>{}
+                                    Err(message) if session.accepts_connection(connection_generation,&origin) && move_generation.get_value()==request_generation=>session.fail(message.to_string()),
+                                    Err(_)=>{}
                                 }
-                                organizing.set(false);
+                                if session.accepts_connection(connection_generation,&origin) && move_generation.get_value()==request_generation {organizing.set(false);}
                             });
                         }>
                         <header><h3>{move||{let source=active_source.get();let count=session.catalog.get().entries.iter().filter(|entry|Some(&entry.source_id)==source.as_ref()&&selected.get().contains(&entry.name)).count();format!("Move {count} image{}",if count==1{""}else{"s"})}}</h3></header>

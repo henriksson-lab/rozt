@@ -3,7 +3,9 @@
 //! through hand-maintained field names or Base64 envelopes. The remaining JSON is camelCase and
 //! its spelling is pinned by native tests.
 
+use newvolim_api_contracts::endpoints;
 pub use newvolim_protocol::decode_source_chunks_binary as source_chunks_from_le_bytes;
+use newvolim_protocol::ObjectsQuery;
 pub use newvolim_protocol::{
     decode_sam_preview_binary, encode_sam_mask_patch, AnalysisView, AnnotationClassDefinition,
     AnnotationClassSchema, AnnotationDataSplit, AnnotationLayerCreateRequest, AnnotationLayerKind,
@@ -77,29 +79,238 @@ pub use newvolim_protocol::{
     UploadSessionSummary, Vec3Keyframe, ViewerSnapshot, WorkspaceView, COLLECTION_MANIFEST_VERSION,
     MOVIE_SCHEMA_VERSION, SAM_MASK_PATCH_CONTENT_TYPE, SAM_MASK_TILE_SIDE, VIEWER_SNAPSHOT_VERSION,
 };
-use newvolim_protocol::{endpoints, LabelTileQuery, ObjectsQuery};
 pub use newvolim_protocol::{
     AnnotationSaveReport, FeatureMetadata, LabelInspection, LabelSummary, MeasurementSummary,
     ObjectColumn, ObjectPoint, ObjectQueryResult, ObjectSummary, RegionCount, RoiSaveReport,
     RoiTableSummary, SegmentationSummary, TrashEntry,
 };
 use newvolim_scene::qupath::Annotation;
+use serde::{de::DeserializeOwned, Serialize};
+use std::{fmt, marker::PhantomData};
 
-pub(crate) fn route_url<R: newvolim_protocol::RouteContract, const N: usize>(
+/// A URL whose path and query were constructed from one shared route contract.
+///
+/// Keeping the marker in the type lets the HTTP adapter bind the request body and
+/// decoded response to the same declaration; a plain `String` is deliberately not
+/// accepted by the typed adapter.
+pub(crate) struct RouteTarget<R: newvolim_api_contracts::RouteContract> {
+    url: String,
+    _route: PhantomData<fn() -> R>,
+}
+
+impl<R: newvolim_api_contracts::RouteContract> Clone for RouteTarget<R> {
+    fn clone(&self) -> Self {
+        Self {
+            url: self.url.clone(),
+            _route: PhantomData,
+        }
+    }
+}
+
+impl<R: newvolim_api_contracts::RouteContract> fmt::Display for RouteTarget<R> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.url.fmt(formatter)
+    }
+}
+
+impl<R: newvolim_api_contracts::RouteContract> RouteTarget<R> {
+    pub(crate) fn as_str(&self) -> &str {
+        &self.url
+    }
+}
+
+/// Build a URL from the exact path and query DTOs declared by `R`.
+pub(crate) fn route_target<R>(
     origin: &str,
-    parameters: [(&str, String); N],
+    path: &R::Path,
+    query: &R::Query,
+) -> Result<RouteTarget<R>, String>
+where
+    R: newvolim_api_contracts::RouteContract,
+    R::Query: Serialize,
+{
+    let path = newvolim_api_contracts::render_path::<R>(path)?;
+    let query = serde_urlencoded::to_string(query).map_err(|error| error.to_string())?;
+    let mut url = format!("{}{path}", origin.trim_end_matches('/'));
+    if !query.is_empty() {
+        url.push('?');
+        url.push_str(&query);
+    }
+    Ok(RouteTarget {
+        url,
+        _route: PhantomData,
+    })
+}
+
+pub(crate) fn websocket_target<R>(
+    origin: &str,
+    path: &R::Path,
+    query: &R::Query,
+) -> Result<RouteTarget<R>, String>
+where
+    R: newvolim_api_contracts::WebSocketRouteContract,
+    R::Query: Serialize,
+{
+    let mut target = route_target::<R>(origin, path, query)?;
+    target.url = if let Some(rest) = target.url.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = target.url.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        return Err("WebSocket route requires an HTTP(S) origin".into());
+    };
+    Ok(target)
+}
+
+pub(crate) fn decode_websocket_text<R>(text: &str) -> Result<R::ServerTextMessage, String>
+where
+    R: newvolim_api_contracts::WebSocketRouteContract,
+    R::ServerTextMessage: DeserializeOwned,
+{
+    serde_json::from_str(text).map_err(|error| error.to_string())
+}
+
+pub(crate) fn encode_websocket_text<R>(message: &R::ClientTextMessage) -> Result<String, String>
+where
+    R: newvolim_api_contracts::WebSocketRouteContract,
+    R::ClientTextMessage: Serialize,
+{
+    serde_json::to_string(message).map_err(|error| error.to_string())
+}
+
+pub(crate) trait WebSocketBinaryEncode {
+    fn encode_for_socket(&self) -> Result<Vec<u8>, String>;
+}
+
+pub(crate) trait WebSocketBinaryDecode: Sized {
+    fn decode_from_socket(bytes: &[u8]) -> Result<Self, String>;
+}
+
+impl WebSocketBinaryEncode for newvolim_protocol::FrameSocketBinaryCommand {
+    fn encode_for_socket(&self) -> Result<Vec<u8>, String> {
+        self.encode()
+    }
+}
+
+impl WebSocketBinaryDecode for newvolim_protocol::BinaryVolumeFrame {
+    fn decode_from_socket(bytes: &[u8]) -> Result<Self, String> {
+        Self::decode(bytes)
+    }
+}
+
+pub(crate) fn encode_websocket_binary<R>(
+    message: &R::ClientBinaryMessage,
+) -> Result<Vec<u8>, String>
+where
+    R: newvolim_api_contracts::WebSocketRouteContract,
+    R::ClientBinaryMessage: WebSocketBinaryEncode,
+{
+    message.encode_for_socket()
+}
+
+pub(crate) fn decode_websocket_binary<R>(bytes: &[u8]) -> Result<R::ServerBinaryMessage, String>
+where
+    R: newvolim_api_contracts::WebSocketRouteContract,
+    R::ServerBinaryMessage: WebSocketBinaryDecode,
+{
+    R::ServerBinaryMessage::decode_from_socket(bytes)
+}
+
+pub(crate) trait JsonRoute: newvolim_api_contracts::RouteContract
+where
+    Self::Path: Serialize,
+    Self::Query: Serialize,
+    Self::Body: Serialize,
+    Self::Response: DeserializeOwned,
+{
+}
+
+impl<R> JsonRoute for R
+where
+    R: newvolim_api_contracts::TypedJsonRouteContract,
+    R::Path: Serialize,
+    R::Query: Serialize,
+    R::Body: Serialize,
+    R::Response: DeserializeOwned,
+{
+}
+
+pub(crate) fn route_path<R: newvolim_api_contracts::RouteContract>(
+    origin: &str,
+    parameters: &R::Path,
 ) -> String {
-    let borrowed = parameters
-        .iter()
-        .map(|(name, value)| (*name, value.as_str()))
-        .collect::<Vec<_>>();
-    let path = newvolim_protocol::render_path_values::<R>(&borrowed)
+    let path = newvolim_api_contracts::render_path::<R>(parameters)
         .expect("browser route parameters match the contract");
     format!("{}{path}", origin.trim_end_matches('/'))
 }
 
+fn empty_route_path<R>(origin: &str) -> String
+where
+    R: newvolim_api_contracts::RouteContract<Path = newvolim_protocol::NoParameters>,
+{
+    route_path::<R>(origin, &newvolim_protocol::NoParameters {})
+}
+
+fn dataset_route_path<R>(origin: &str, dataset: &str) -> String
+where
+    R: newvolim_api_contracts::RouteContract<Path = endpoints::DatasetPath>,
+{
+    route_path::<R>(
+        origin,
+        &endpoints::DatasetPath {
+            dataset: dataset.into(),
+        },
+    )
+}
+
+fn dataset_label_route_path<R>(origin: &str, dataset: &str, label: &str) -> String
+where
+    R: newvolim_api_contracts::RouteContract<Path = endpoints::DatasetLabelPath>,
+{
+    route_path::<R>(
+        origin,
+        &endpoints::DatasetLabelPath {
+            dataset: dataset.into(),
+            label: label.into(),
+        },
+    )
+}
+
+fn dataset_objects_route_path<R>(origin: &str, dataset: &str, objects: &str) -> String
+where
+    R: newvolim_api_contracts::RouteContract<Path = endpoints::DatasetObjectsPath>,
+{
+    route_path::<R>(
+        origin,
+        &endpoints::DatasetObjectsPath {
+            dataset: dataset.into(),
+            objects: objects.into(),
+        },
+    )
+}
+
+fn dataset_layer_route_path<R>(origin: &str, dataset: &str, layer: u64) -> String
+where
+    R: newvolim_api_contracts::RouteContract<Path = endpoints::DatasetLayerPath>,
+{
+    route_path::<R>(
+        origin,
+        &endpoints::DatasetLayerPath {
+            dataset: dataset.into(),
+            layer,
+        },
+    )
+}
+
+fn job_route_path<R>(origin: &str, id: &str) -> String
+where
+    R: newvolim_api_contracts::RouteContract<Path = endpoints::JobPath>,
+{
+    route_path::<R>(origin, &endpoints::JobPath { id: id.into() })
+}
+
 pub fn jobs_url(origin: &str) -> String {
-    format!("{origin}{}", endpoints::LIST_JOBS.path)
+    empty_route_path::<endpoints::ListJobs>(origin)
 }
 
 pub fn completed_jobs_url(origin: &str) -> String {
@@ -107,7 +318,7 @@ pub fn completed_jobs_url(origin: &str) -> String {
 }
 
 pub fn collections_url(origin: &str) -> String {
-    route_url::<endpoints::LegacyCollectionsList, 0>(origin, [])
+    empty_route_path::<endpoints::LegacyCollectionsList>(origin)
 }
 
 pub fn collection_url(origin: &str, id: &str) -> String {
@@ -185,18 +396,15 @@ pub fn collection_object_crop_url(
 }
 
 pub fn label_paint_url(origin: &str, dataset: &str, label: &str) -> String {
-    route_url::<endpoints::LegacyLabelsPaint, 2>(
-        origin,
-        [("dataset", dataset.into()), ("label", label.into())],
-    )
+    dataset_label_route_path::<endpoints::LegacyLabelsPaint>(origin, dataset, label)
 }
 
 pub fn movies_url(origin: &str, dataset: &str) -> String {
-    route_url::<endpoints::LegacyMoviesList, 1>(origin, [("dataset", dataset.into())])
+    dataset_route_path::<endpoints::LegacyMoviesList>(origin, dataset)
 }
 
 pub fn bookmarks_url(origin: &str, dataset: &str) -> String {
-    route_url::<endpoints::LegacyBookmarksList, 1>(origin, [("dataset", dataset.into())])
+    dataset_route_path::<endpoints::LegacyBookmarksList>(origin, dataset)
 }
 
 pub fn bookmark_url(origin: &str, dataset: &str, id: &str) -> String {
@@ -212,11 +420,16 @@ pub fn bookmark_share_url(origin: &str, dataset: &str, id: &str) -> String {
 }
 
 pub fn shared_views_url(origin: &str, dataset: &str) -> String {
-    route_url::<endpoints::LegacySharedViewsList, 1>(origin, [("dataset", dataset.into())])
+    dataset_route_path::<endpoints::LegacySharedViewsList>(origin, dataset)
 }
 
 pub fn shared_view_url(origin: &str, token: &str) -> String {
-    route_url::<endpoints::LegacySharedViewsGet, 1>(origin, [("token", token.into())])
+    route_path::<endpoints::LegacySharedViewsGet>(
+        origin,
+        &endpoints::TokenPath {
+            token: token.into(),
+        },
+    )
 }
 
 pub fn movie_url(origin: &str, dataset: &str, id: &str) -> String {
@@ -239,7 +452,7 @@ pub fn movie_keyframe_thumbnail_url(
 }
 
 pub fn job_label_preview_url(origin: &str, id: &str) -> String {
-    route_url::<endpoints::LegacyJobsPreview, 1>(origin, [("id", id.into())])
+    job_route_path::<endpoints::LegacyJobsPreview>(origin, id)
 }
 
 pub fn job_label_preview_tile_url(
@@ -253,14 +466,14 @@ pub fn job_label_preview_tile_url(
 ) -> String {
     format!(
         "{}?v={generation}&opacity=1&z={z}",
-        route_url::<endpoints::LegacyJobsPreviewTile, 4>(
+        route_path::<endpoints::LegacyJobsPreviewTile>(
             origin,
-            [
-                ("id", id.into()),
-                ("level", level.to_string()),
-                ("tile_x", tile_x.to_string()),
-                ("tile_y", tile_y.to_string()),
-            ],
+            &endpoints::JobPreviewTilePath {
+                id: id.into(),
+                level: level as usize,
+                tile_x,
+                tile_y
+            },
         )
     )
 }
@@ -277,33 +490,33 @@ pub fn job_label_preview_plane_tile_url(
 ) -> String {
     format!(
         "{}?v={generation}&opacity=1",
-        route_url::<endpoints::LegacyJobsPreviewPlaneTile, 6>(
+        route_path::<endpoints::LegacyJobsPreviewPlaneTile>(
             origin,
-            [
-                ("id", id.into()),
-                ("plane", plane.route_token().into()),
-                ("level", level.to_string()),
-                ("cut", cut.to_string()),
-                ("tile_u", tile_u.to_string()),
-                ("tile_v", tile_v.to_string()),
-            ],
+            &endpoints::JobPreviewPlaneTilePath {
+                id: id.into(),
+                plane: plane.route_token().into(),
+                level: level as usize,
+                cut,
+                tile_u,
+                tile_v
+            },
         )
     )
 }
 
 pub fn jobs_socket_url(origin: &str) -> String {
-    let host = origin.trim_end_matches('/');
-    match host.strip_prefix("https://") {
-        Some(rest) => format!("wss://{rest}/v2/jobs/projections"),
-        None => format!(
-            "ws://{}/v2/jobs/projections",
-            host.trim_start_matches("http://")
-        ),
-    }
+    let empty = newvolim_protocol::NoParameters {};
+    websocket_target::<endpoints::LegacyJobsProjections>(origin, &empty, &empty)
+        .expect("job WebSocket route")
+        .to_string()
 }
 
 pub fn job_projection_url(origin: &str) -> String {
-    format!("{}/v2/jobs/projection", origin.trim_end_matches('/'))
+    let path = newvolim_api_contracts::render_path::<endpoints::JobProjection>(
+        &newvolim_protocol::NoParameters {},
+    )
+    .expect("parameter-free projection route");
+    format!("{}{path}", origin.trim_end_matches('/'))
 }
 
 pub fn job_url(origin: &str, id: &str) -> String {
@@ -319,7 +532,13 @@ pub fn job_progress_url(origin: &str, id: &str) -> String {
 }
 
 pub fn job_artifact_url(origin: &str, id: &str, name: &str) -> String {
-    format!("{}/artifacts/{}", job_url(origin, id), encode_path(name))
+    route_path::<endpoints::LegacyJobsArtifact>(
+        origin,
+        &endpoints::JobArtifactPath {
+            id: id.into(),
+            name: name.into(),
+        },
+    )
 }
 
 pub fn job_events_url(origin: &str, id: &str, since: u64, limit: usize) -> String {
@@ -334,19 +553,23 @@ pub fn job_log_url(origin: &str, id: &str, stream: &str, offset: u64, limit: usi
 }
 
 pub fn job_definitions_url(origin: &str) -> String {
-    format!("{origin}{}", endpoints::JOB_DEFINITIONS.path)
+    empty_route_path::<endpoints::JobDefinitions>(origin)
 }
 
 pub fn job_compatibility_url(origin: &str) -> String {
-    format!("{origin}/v2/job-definitions/compatibility")
+    let path = newvolim_api_contracts::render_path::<endpoints::LegacyJobsCompatibility>(
+        &newvolim_protocol::NoParameters {},
+    )
+    .expect("parameter-free compatibility route");
+    format!("{}{path}", origin.trim_end_matches('/'))
 }
 
 pub fn compatible_job_definitions_url(origin: &str) -> String {
-    format!("{origin}{}", endpoints::COMPATIBLE_JOB_DEFINITIONS.path)
+    empty_route_path::<endpoints::CompatibleJobDefinitionsRoute>(origin)
 }
 
 pub fn job_launch_drafts_url(origin: &str) -> String {
-    format!("{origin}{}", endpoints::CREATE_JOB_LAUNCH_DRAFT.path)
+    empty_route_path::<endpoints::CreateJobLaunchDraft>(origin)
 }
 
 pub fn job_launch_draft_url(origin: &str, id: &str) -> String {
@@ -354,57 +577,57 @@ pub fn job_launch_draft_url(origin: &str, id: &str) -> String {
 }
 
 pub fn job_batches_url(origin: &str) -> String {
-    format!("{origin}{}", endpoints::SUBMIT_JOB_BATCH.path)
+    empty_route_path::<endpoints::SubmitJobBatch>(origin)
 }
 
 pub fn job_output_roots_url(origin: &str) -> String {
-    route_url::<endpoints::LegacyJobsOutputRoots, 0>(origin, [])
+    empty_route_path::<endpoints::LegacyJobsOutputRoots>(origin)
 }
 
 pub fn auth_session_url(origin: &str) -> String {
-    route_url::<endpoints::AuthSessionRoute, 0>(origin, [])
+    empty_route_path::<endpoints::AuthSessionRoute>(origin)
 }
 
 pub fn auth_login_url(origin: &str) -> String {
-    route_url::<endpoints::AuthLogin, 0>(origin, [])
+    empty_route_path::<endpoints::AuthLogin>(origin)
 }
 
 pub fn auth_guest_url(origin: &str) -> String {
-    route_url::<endpoints::AuthGuest, 0>(origin, [])
+    empty_route_path::<endpoints::AuthGuest>(origin)
 }
 
 pub fn auth_logout_url(origin: &str) -> String {
-    route_url::<endpoints::AuthLogout, 0>(origin, [])
+    empty_route_path::<endpoints::AuthLogout>(origin)
 }
 
 pub fn models_url(origin: &str) -> String {
-    route_url::<endpoints::LegacyModelsList, 0>(origin, [])
+    empty_route_path::<endpoints::LegacyModelsList>(origin)
 }
 
 pub fn model_aliases_url(origin: &str) -> String {
-    route_url::<endpoints::LegacyModelsAliasSet, 0>(origin, [])
+    empty_route_path::<endpoints::LegacyModelsAliasSet>(origin)
 }
 
 pub fn model_archive_url(origin: &str, model_id: &str, revision_id: &str) -> String {
-    route_url::<endpoints::LegacyModelsArchiveSet, 2>(
+    route_path::<endpoints::LegacyModelsArchiveSet>(
         origin,
-        [
-            ("model_id", model_id.into()),
-            ("revision_id", revision_id.into()),
-        ],
+        &endpoints::ModelRevisionPath {
+            model_id: model_id.into(),
+            revision_id: revision_id.into(),
+        },
     )
 }
 
 pub fn annotation_snapshots_url(origin: &str, dataset: &str) -> String {
-    route_url::<endpoints::LegacyAnnotationSnapshotsList, 1>(origin, [("dataset", dataset.into())])
+    dataset_route_path::<endpoints::LegacyAnnotationSnapshotsList>(origin, dataset)
 }
 
 pub fn sam_preview_url(origin: &str, dataset: &str) -> String {
-    route_url::<endpoints::LegacySamPreview, 1>(origin, [("dataset", dataset.into())])
+    dataset_route_path::<endpoints::LegacySamPreview>(origin, dataset)
 }
 
 pub fn sam_work_areas_url(origin: &str, dataset: &str) -> String {
-    route_url::<endpoints::LegacySamWorkAreaList, 1>(origin, [("dataset", dataset.into())])
+    dataset_route_path::<endpoints::LegacySamWorkAreaList>(origin, dataset)
 }
 
 pub fn sam_work_area_url(origin: &str, dataset: &str, id: &str) -> String {
@@ -424,11 +647,11 @@ pub fn sam_work_area_prompts_url(origin: &str, dataset: &str, id: &str) -> Strin
 }
 
 pub fn sam_accept_url(origin: &str, dataset: &str) -> String {
-    route_url::<endpoints::LegacySamAccept, 1>(origin, [("dataset", dataset.into())])
+    dataset_route_path::<endpoints::LegacySamAccept>(origin, dataset)
 }
 
 pub fn sam_mask_sessions_url(origin: &str, dataset: &str) -> String {
-    route_url::<endpoints::LegacySamMaskSessionCreate, 1>(origin, [("dataset", dataset.into())])
+    dataset_route_path::<endpoints::LegacySamMaskSessionCreate>(origin, dataset)
 }
 
 pub fn sam_mask_session_url(origin: &str, dataset: &str, id: &str) -> String {
@@ -440,7 +663,7 @@ pub fn sam_mask_session_url(origin: &str, dataset: &str, id: &str) -> String {
 }
 
 pub fn sam_propagations_url(origin: &str, dataset: &str) -> String {
-    route_url::<endpoints::LegacySamPropagationStart, 1>(origin, [("dataset", dataset.into())])
+    dataset_route_path::<endpoints::LegacySamPropagationStart>(origin, dataset)
 }
 
 pub fn sam_propagation_url(origin: &str, dataset: &str, id: &str) -> String {
@@ -466,11 +689,11 @@ pub fn sam_propagation_commit_url(origin: &str, dataset: &str, id: &str) -> Stri
 pub type AnnotationLayer = newvolim_protocol::AnnotationLayerWire<Vec<Annotation>>;
 
 pub fn physical_objects_url(origin: &str, dataset: &str) -> String {
-    route_url::<endpoints::LegacyPhysicalObjectsList, 1>(origin, [("dataset", dataset.into())])
+    dataset_route_path::<endpoints::LegacyPhysicalObjectsList>(origin, dataset)
 }
 
 pub fn annotation_layers_url(origin: &str, dataset: &str) -> String {
-    route_url::<endpoints::LegacyAnnotationsLayers, 1>(origin, [("dataset", dataset.into())])
+    dataset_route_path::<endpoints::LegacyAnnotationsLayers>(origin, dataset)
 }
 
 pub fn annotation_layer_url(origin: &str, dataset: &str, layer: u64) -> String {
@@ -478,7 +701,7 @@ pub fn annotation_layer_url(origin: &str, dataset: &str, layer: u64) -> String {
 }
 
 pub fn landmark_surface_pick_url(origin: &str, dataset: &str) -> String {
-    route_url::<endpoints::LegacyLandmarksSurfacePick, 1>(origin, [("dataset", dataset.into())])
+    dataset_route_path::<endpoints::LegacyLandmarksSurfacePick>(origin, dataset)
 }
 
 pub fn annotation_projection_url(
@@ -523,27 +746,27 @@ pub fn object_markers_url(
     budget: usize,
     generation: u64,
 ) -> String {
+    let query = serde_urlencoded::to_string(newvolim_protocol::ObjectMarkersQuery {
+        render: Some("markers-v6".into()),
+        overlays: newvolim_protocol::QueryValueV1(overlays.to_vec()),
+        labels: (!labels.is_empty()).then(|| newvolim_protocol::QueryValueV1(labels.to_vec())),
+        budget: Some(budget),
+        v: Some(generation),
+    })
+    .expect("typed marker query serializes");
     format!(
-        "{}?render=markers-v6&budget={budget}&v={generation}&overlays={}&labels={}",
-        route_url::<endpoints::LegacyObjectsMarkers3d, 1>(origin, [("dataset", dataset.into())]),
-        encode_path(&serde_json::to_string(overlays).unwrap_or_default()),
-        encode_path(&serde_json::to_string(labels).unwrap_or_default())
+        "{}?{query}",
+        dataset_route_path::<endpoints::LegacyObjectsMarkers3d>(origin, dataset)
     )
 }
 
 /// `PUT /v1/datasets/{d}/layers/{layer}/visibility` with `{"visible": bool}`.
 pub fn layer_visibility_url(origin: &str, dataset: &str, layer_id: u64) -> String {
-    route_url::<endpoints::LegacyDisplayLayerVisibility, 2>(
-        origin,
-        [("dataset", dataset.into()), ("layer", layer_id.to_string())],
-    )
+    dataset_layer_route_path::<endpoints::LegacyDisplayLayerVisibility>(origin, dataset, layer_id)
 }
 
 pub fn layer_url(origin: &str, dataset: &str, layer_id: u64) -> String {
-    route_url::<endpoints::LegacyDisplayLayerRemove, 2>(
-        origin,
-        [("dataset", dataset.into()), ("layer", layer_id.to_string())],
-    )
+    dataset_layer_route_path::<endpoints::LegacyDisplayLayerRemove>(origin, dataset, layer_id)
 }
 
 pub fn layer_order_url(origin: &str, dataset: &str, layer_id: u64) -> String {
@@ -585,29 +808,6 @@ pub fn annotation_roi_import_url(origin: &str, dataset: &str, name: &str) -> Str
         annotation_roi_tables_url(origin, dataset),
         encode_path(name)
     )
-}
-
-pub fn with_annotation_visibility(url: String, layers: &[MovieLayerState]) -> String {
-    let layers = layers
-        .iter()
-        .filter(|l| l.kind == MovieLayerKind::Annotation)
-        .collect::<Vec<_>>();
-    let separator = if url.contains('?') { '&' } else { '?' };
-    let query = serde_urlencoded::to_string([(
-        "annotationVisibility",
-        serde_json::to_string(&layers).expect("annotation visibility"),
-    )])
-    .expect("annotation query");
-    format!("{url}{separator}{query}")
-}
-pub fn with_image_recipe(url: String, recipe: &TileDisplayRecipe) -> String {
-    let separator = if url.contains('?') { '&' } else { '?' };
-    let query = serde_urlencoded::to_string([(
-        "recipe",
-        serde_json::to_string(recipe).expect("image recipe"),
-    )])
-    .expect("image recipe query");
-    format!("{url}{separator}{query}")
 }
 
 /// The source manifest deliberately lists hidden channels so toggling one does not require a
@@ -696,7 +896,7 @@ pub fn default_size_column(summary: &ObjectSummary) -> Option<usize> {
 pub fn segment_map_url(origin: &str, dataset: &str, label: &str) -> String {
     format!(
         "{origin}{}",
-        newvolim_protocol::render_path::<endpoints::SegmentMapStatusRoute>(
+        newvolim_api_contracts::render_path::<endpoints::SegmentMapStatusRoute>(
             &endpoints::DatasetLabelPath {
                 dataset: dataset.into(),
                 label: label.into()
@@ -707,93 +907,66 @@ pub fn segment_map_url(origin: &str, dataset: &str, label: &str) -> String {
 }
 
 pub fn features_url(origin: &str, dataset: &str) -> String {
-    route_url::<endpoints::LegacyDatasetFeatures, 1>(origin, [("dataset", dataset.into())])
+    dataset_route_path::<endpoints::LegacyDatasetFeatures>(origin, dataset)
 }
-pub fn label_plane_tile_url(
+
+pub(crate) fn features_target(
+    origin: &str,
+    dataset: &str,
+) -> Result<RouteTarget<endpoints::LegacyDatasetFeatures>, String> {
+    route_target::<endpoints::LegacyDatasetFeatures>(
+        origin,
+        &endpoints::DatasetPath {
+            dataset: dataset.into(),
+        },
+        &newvolim_protocol::NoParameters {},
+    )
+}
+
+pub(crate) fn segment_map_target(
     origin: &str,
     dataset: &str,
     label: &str,
-    plane: OrthogonalPlane,
-    level: u32,
-    tile_x: u32,
-    tile_y: u32,
-    generation: u64,
-    outline: bool,
-    selected: Option<u64>,
-    selected_entity: Option<&ngff_label_map::EntityKey>,
-    opacity: f64,
-    z: u32,
-    t: u32,
-    measurement: Option<(&str, usize, [f64; 2])>,
-    review: Option<(
-        &str,
-        bool,
-        u64,
-        Option<&GateDefinition>,
-        Option<&GateDefinition>,
-    )>,
-    segment_map_revision: Option<u64>,
-    color_domain: Option<&ngff_label_map::DomainId>,
-    identity_generation: Option<&ngff_label_map::Generation>,
-    fragments: bool,
-) -> String {
-    let (table, column, min, max) = measurement
-        .map(|(table, column, [min, max])| {
-            (Some(table.to_owned()), Some(column), Some(min), Some(max))
-        })
-        .unwrap_or((None, None, None, None));
-    let (objects, toggled_only, review_revision, gate, highlight_gate) = review
-        .map(|(objects, toggled_only, revision, gate, highlight_gate)| {
-            (
-                Some(objects.to_owned()),
-                toggled_only,
-                Some(revision),
-                gate.and_then(|gate| serde_json::to_string(gate).ok()),
-                highlight_gate.and_then(|gate| serde_json::to_string(gate).ok()),
-            )
-        })
-        .unwrap_or((None, false, None, None, None));
-    let query = serde_urlencoded::to_string(LabelTileQuery {
-        v: generation,
-        source_revision: None,
-        label_revision: None,
-        outline,
-        selected,
-        selected_entity: selected_entity.and_then(|value| serde_json::to_string(value).ok()),
-        opacity: opacity as f32,
-        z,
-        t,
-        table,
-        column,
-        min,
-        max,
-        objects,
-        toggled_only,
-        review_revision,
-        segment_map_revision,
-        color_domain: color_domain.cloned(),
-        identity_generation: identity_generation
-            .and_then(|value| serde_json::to_string(value).ok()),
-        fragments,
-        gate,
-        highlight_gate,
-    })
-    .expect("label tile query contains only serializable scalar values");
-    let route = route_url::<endpoints::LegacyLabelsPlaneTile, 7>(
+) -> Result<RouteTarget<endpoints::SegmentMapStatusRoute>, String> {
+    route_target::<endpoints::SegmentMapStatusRoute>(
         origin,
-        [
-            ("dataset", dataset.into()),
-            ("label", label.into()),
-            ("plane", plane.route_token().into()),
-            ("level", level.to_string()),
-            ("cut", z.to_string()),
-            ("tile_u", tile_x.to_string()),
-            ("tile_v", tile_y.to_string()),
-        ],
-    );
-    format!("{route}?{query}")
+        &endpoints::DatasetLabelPath {
+            dataset: dataset.into(),
+            label: label.into(),
+        },
+        &newvolim_protocol::NoParameters {},
+    )
 }
 
+pub(crate) fn object_review_target(
+    origin: &str,
+    dataset: &str,
+    objects: &str,
+) -> Result<RouteTarget<endpoints::LegacyObjectsReview>, String> {
+    route_target::<endpoints::LegacyObjectsReview>(
+        origin,
+        &endpoints::DatasetObjectsPath {
+            dataset: dataset.into(),
+            objects: objects.into(),
+        },
+        &newvolim_protocol::NoParameters {},
+    )
+}
+
+pub(crate) fn label_review_target(
+    origin: &str,
+    dataset: &str,
+    label: &str,
+) -> Result<RouteTarget<endpoints::LegacyLabelsReview>, String> {
+    route_target::<endpoints::LegacyLabelsReview>(
+        origin,
+        &endpoints::DatasetLabelPath {
+            dataset: dataset.into(),
+            label: label.into(),
+        },
+        &newvolim_protocol::NoParameters {},
+    )
+}
 pub fn raw_label_plane_tile_url(
     origin: &str,
     dataset: &str,
@@ -806,34 +979,26 @@ pub fn raw_label_plane_tile_url(
     timepoint: u32,
     source_revision: &str,
     label_revision: u64,
-    color_domain: Option<&ngff_label_map::DomainId>,
-    identity_generation: Option<&str>,
 ) -> String {
-    let mut query = vec![
+    let query = vec![
         ("t", timepoint.to_string()),
         ("sourceRevision", source_revision.to_owned()),
         ("labelRevision", label_revision.to_string()),
     ];
-    if let Some(domain) = color_domain {
-        query.push(("colorDomain", domain.as_str().to_owned()));
-    }
-    if let Some(generation) = identity_generation {
-        query.push(("identityGeneration", generation.to_owned()));
-    }
     let query = serde_urlencoded::to_string(query).expect("raw label query is scalar");
     format!(
         "{}?{query}",
-        route_url::<endpoints::LegacyLabelsRawPlaneTile, 7>(
+        route_path::<endpoints::LegacyLabelsRawPlaneTile>(
             origin,
-            [
-                ("dataset", dataset.into()),
-                ("label", label.into()),
-                ("plane", plane.route_token().into()),
-                ("level", level.to_string()),
-                ("cut", cut.to_string()),
-                ("tile_u", tile_u.to_string()),
-                ("tile_v", tile_v.to_string()),
-            ],
+            &endpoints::DatasetLabelTilePath {
+                dataset: dataset.into(),
+                label: label.into(),
+                plane: plane.route_token().into(),
+                level: level as usize,
+                cut,
+                tile_u,
+                tile_v
+            },
         )
     )
 }
@@ -848,10 +1013,25 @@ pub fn label_value_url(
 ) -> String {
     format!(
         "{}?x={x}&y={y}&z={z}&t={t}",
-        route_url::<endpoints::LegacyLabelsValue, 2>(
-            origin,
-            [("dataset", dataset.into()), ("label", label.into())],
-        )
+        dataset_label_route_path::<endpoints::LegacyLabelsValue>(origin, dataset, label)
+    )
+}
+pub(crate) fn label_value_target(
+    origin: &str,
+    dataset: &str,
+    label: &str,
+    x: u32,
+    y: u32,
+    z: u32,
+    t: u32,
+) -> Result<RouteTarget<endpoints::LegacyLabelsValue>, String> {
+    route_target::<endpoints::LegacyLabelsValue>(
+        origin,
+        &endpoints::DatasetLabelPath {
+            dataset: dataset.into(),
+            label: label.into(),
+        },
+        &endpoints::LabelValueQuery { x, y, z, t },
     )
 }
 pub fn objects_url(
@@ -872,50 +1052,103 @@ pub fn objects_url(
         z1: Some(b[5]),
         max: newvolim_protocol::DEFAULT_OBJECT_LIMIT,
         toggled_only,
-        gate: gate.and_then(|gate| serde_json::to_string(gate).ok()),
+        gate: gate.cloned().map(newvolim_protocol::QueryValueV1),
         include_values: gate.is_some(),
         t,
     })
     .expect("object query contains only serializable scalar values");
     format!(
         "{}?{query}",
-        route_url::<endpoints::LegacyObjectsQuery, 2>(
-            origin,
-            [("dataset", dataset.into()), ("objects", objects.into())],
-        )
+        dataset_objects_route_path::<endpoints::LegacyObjectsQuery>(origin, dataset, objects)
+    )
+}
+pub(crate) fn objects_target(
+    origin: &str,
+    dataset: &str,
+    objects: &str,
+    bounds: [f64; 6],
+    toggled_only: bool,
+    gate: Option<&GateDefinition>,
+    t: Option<u32>,
+) -> Result<RouteTarget<endpoints::LegacyObjectsQuery>, String> {
+    route_target::<endpoints::LegacyObjectsQuery>(
+        origin,
+        &endpoints::DatasetObjectsPath {
+            dataset: dataset.into(),
+            objects: objects.into(),
+        },
+        &ObjectsQuery {
+            x0: bounds[0],
+            x1: bounds[1],
+            y0: bounds[2],
+            y1: bounds[3],
+            z0: Some(bounds[4]),
+            z1: Some(bounds[5]),
+            max: newvolim_protocol::DEFAULT_OBJECT_LIMIT,
+            toggled_only,
+            gate: gate.cloned().map(newvolim_protocol::QueryValueV1),
+            include_values: gate.is_some(),
+            t,
+        },
     )
 }
 pub fn object_row_url(origin: &str, dataset: &str, objects: &str, row: usize) -> String {
-    route_url::<endpoints::LegacyObjectsRow, 3>(
+    route_path::<endpoints::LegacyObjectsRow>(
         origin,
-        [
-            ("dataset", dataset.into()),
-            ("objects", objects.into()),
-            ("row", row.to_string()),
-        ],
+        &endpoints::DatasetObjectRowPath {
+            dataset: dataset.into(),
+            objects: objects.into(),
+            row,
+        },
+    )
+}
+pub(crate) fn object_row_target(
+    origin: &str,
+    dataset: &str,
+    objects: &str,
+    row: usize,
+) -> Result<RouteTarget<endpoints::LegacyObjectsRow>, String> {
+    route_target::<endpoints::LegacyObjectsRow>(
+        origin,
+        &endpoints::DatasetObjectRowPath {
+            dataset: dataset.into(),
+            objects: objects.into(),
+            row,
+        },
+        &newvolim_protocol::NoParameters {},
     )
 }
 pub fn object_item_url(origin: &str, dataset: &str, objects: &str, id: u64) -> String {
-    route_url::<endpoints::LegacyObjectsItem, 3>(
+    route_path::<endpoints::LegacyObjectsItem>(
         origin,
-        [
-            ("dataset", dataset.into()),
-            ("objects", objects.into()),
-            ("id", id.to_string()),
-        ],
+        &endpoints::DatasetObjectItemPath {
+            dataset: dataset.into(),
+            objects: objects.into(),
+            id,
+        },
+    )
+}
+pub(crate) fn object_item_target(
+    origin: &str,
+    dataset: &str,
+    objects: &str,
+    id: u64,
+) -> Result<RouteTarget<endpoints::LegacyObjectsItem>, String> {
+    route_target::<endpoints::LegacyObjectsItem>(
+        origin,
+        &endpoints::DatasetObjectItemPath {
+            dataset: dataset.into(),
+            objects: objects.into(),
+            id,
+        },
+        &newvolim_protocol::NoParameters {},
     )
 }
 pub fn object_review_url(origin: &str, dataset: &str, objects: &str) -> String {
-    route_url::<endpoints::LegacyObjectsReview, 2>(
-        origin,
-        [("dataset", dataset.into()), ("objects", objects.into())],
-    )
+    dataset_objects_route_path::<endpoints::LegacyObjectsReview>(origin, dataset, objects)
 }
 pub fn label_review_url(origin: &str, dataset: &str, label: &str) -> String {
-    route_url::<endpoints::LegacyLabelsReview, 2>(
-        origin,
-        [("dataset", dataset.into()), ("label", label.into())],
-    )
+    dataset_label_route_path::<endpoints::LegacyLabelsReview>(origin, dataset, label)
 }
 pub fn label_review_item_url(origin: &str, dataset: &str, label: &str, id: u64) -> String {
     format!("{}/{id}", label_review_url(origin, dataset, label))
@@ -935,9 +1168,9 @@ pub fn object_review_from_gate_url(origin: &str, dataset: &str, objects: &str) -
 
 fn object_contract_url<R>(origin: &str, dataset: &str, objects: &str) -> String
 where
-    R: newvolim_protocol::RouteContract<Path = endpoints::DatasetObjectsPath>,
+    R: newvolim_api_contracts::RouteContract<Path = endpoints::DatasetObjectsPath>,
 {
-    let path = newvolim_protocol::render_path::<R>(&endpoints::DatasetObjectsPath {
+    let path = newvolim_api_contracts::render_path::<R>(&endpoints::DatasetObjectsPath {
         dataset: dataset.into(),
         objects: objects.into(),
     })
@@ -945,24 +1178,30 @@ where
     format!("{origin}{path}")
 }
 pub fn segmentation_url(origin: &str, dataset: &str, name: &str) -> String {
-    route_url::<endpoints::LegacySegmentationsTrash, 2>(
+    route_path::<endpoints::LegacySegmentationsTrash>(
         origin,
-        [("dataset", dataset.into()), ("name", name.into())],
+        &endpoints::DatasetSegmentationPath {
+            dataset: dataset.into(),
+            name: name.into(),
+        },
     )
 }
 pub fn segmentation_trash_url(origin: &str, dataset: &str) -> String {
-    route_url::<endpoints::LegacySegmentationsTrashList, 1>(origin, [("dataset", dataset.into())])
+    dataset_route_path::<endpoints::LegacySegmentationsTrashList>(origin, dataset)
 }
 pub fn segmentation_restore_url(origin: &str, dataset: &str, id: &str) -> String {
-    route_url::<endpoints::LegacySegmentationsRestore, 2>(
+    route_path::<endpoints::LegacySegmentationsRestore>(
         origin,
-        [("dataset", dataset.into()), ("id", id.into())],
+        &endpoints::DatasetItemPath {
+            dataset: dataset.into(),
+            id: id.into(),
+        },
     )
 }
 pub fn regions_url(origin: &str, dataset: &str, label: &str, objects: &str) -> String {
     format!(
         "{}?label={}&objects={}",
-        route_url::<endpoints::LegacyDatasetRegions, 1>(origin, [("dataset", dataset.into())]),
+        dataset_route_path::<endpoints::LegacyDatasetRegions>(origin, dataset),
         encode_path(label),
         encode_path(objects)
     )
@@ -1000,63 +1239,65 @@ pub fn api_origin(
 
 /// The frame socket for an origin: same host, `ws`/`wss`.
 pub fn frames_socket_url(origin: &str) -> String {
-    let host = origin.trim_end_matches('/');
-    scoped_url(match host.strip_prefix("https://") {
-        Some(rest) => format!("wss://{rest}{}", endpoints::FRAME_SOCKET.path),
-        None => format!(
-            "ws://{}{}",
-            host.trim_start_matches("http://"),
-            endpoints::FRAME_SOCKET.path
-        ),
-    })
+    let empty = newvolim_protocol::NoParameters {};
+    scoped_url(
+        websocket_target::<endpoints::FrameSocket>(origin, &empty, &empty)
+            .expect("frame WebSocket route")
+            .to_string(),
+    )
 }
 
 pub fn datasets_url(origin: &str) -> String {
-    route_url::<endpoints::ListDatasets, 0>(origin, [])
+    empty_route_path::<endpoints::ListDatasets>(origin)
 }
 
 pub fn datasets_rescan_url(origin: &str, full: bool) -> String {
     format!(
         "{}{}",
-        route_url::<endpoints::LegacyDatasetsScanStatus, 0>(origin, []),
+        empty_route_path::<endpoints::LegacyDatasetsScanStatus>(origin),
         if full { "?full=true" } else { "" }
     )
 }
 
 pub fn catalog_directories_url(origin: &str, source: &str) -> String {
-    route_url::<endpoints::CatalogDirectories, 1>(origin, [("source", source.into())])
+    route_path::<endpoints::CatalogDirectories>(
+        origin,
+        &endpoints::CatalogSourcePath {
+            source: source.into(),
+        },
+    )
 }
 
 pub fn catalog_create_directory_url(origin: &str) -> String {
-    route_url::<endpoints::CatalogCreateDirectory, 0>(origin, [])
+    empty_route_path::<endpoints::CatalogCreateDirectory>(origin)
 }
 
 pub fn catalog_move_url(origin: &str) -> String {
-    route_url::<endpoints::CatalogMove, 0>(origin, [])
+    empty_route_path::<endpoints::CatalogMove>(origin)
 }
 
 pub fn channels_url(origin: &str, dataset: &str) -> String {
-    route_url::<endpoints::LegacyDisplayChannels, 1>(origin, [("dataset", dataset.into())])
+    dataset_route_path::<endpoints::LegacyDisplayChannels>(origin, dataset)
 }
 
 pub fn image_group_url(origin: &str, dataset: &str) -> String {
-    route_url::<endpoints::LegacyDatasetImageGroup, 1>(origin, [("dataset", dataset.into())])
+    dataset_route_path::<endpoints::LegacyDatasetImageGroup>(origin, dataset)
 }
 
 pub fn dataset_image_url(origin: &str, dataset: &str) -> String {
-    route_url::<endpoints::LegacyDatasetImageDescriptor, 1>(origin, [("dataset", dataset.into())])
+    dataset_route_path::<endpoints::LegacyDatasetImageDescriptor>(origin, dataset)
 }
 
 pub fn dataset_metadata_url(origin: &str, dataset: &str) -> String {
-    route_url::<endpoints::LegacyDatasetMetadataGet, 1>(origin, [("dataset", dataset.into())])
+    dataset_route_path::<endpoints::LegacyDatasetMetadataGet>(origin, dataset)
 }
 
 pub fn datasets_metadata_url(origin: &str) -> String {
-    route_url::<endpoints::LegacyDatasetsMetadataPatch, 0>(origin, [])
+    empty_route_path::<endpoints::LegacyDatasetsMetadataPatch>(origin)
 }
 
 pub fn datasets_metadata_refresh_url(origin: &str) -> String {
-    route_url::<endpoints::LegacyDatasetsMetadataRefresh, 0>(origin, [])
+    empty_route_path::<endpoints::LegacyDatasetsMetadataRefresh>(origin)
 }
 
 pub fn xy_tile_url(
@@ -1076,14 +1317,14 @@ pub fn xy_tile_url(
         .join(",");
     format!(
         "{}?render=scalar-v2&t={timepoint}&v={generation}&windows={windows}",
-        route_url::<endpoints::LegacyDatasetTile, 4>(
+        route_path::<endpoints::LegacyDatasetTile>(
             origin,
-            [
-                ("dataset", dataset.into()),
-                ("level", level.to_string()),
-                ("tile_x", tile_x.to_string()),
-                ("tile_y", tile_y.to_string()),
-            ],
+            &endpoints::DatasetTilePath {
+                dataset: dataset.into(),
+                level,
+                tile_x,
+                tile_y
+            },
         )
     )
 }
@@ -1103,29 +1344,26 @@ pub fn plane_tile_url(
 ) -> String {
     // Render semantics are part of the immutable HTTP cache key. Older releases
     // interpreted float/signed words as integers; never reuse their cached white tiles.
-    let query = serde_urlencoded::to_string([
-        ("render", "scalar-v2".to_owned()),
-        ("t", timepoint.to_string()),
-        ("edge", tile_edge.to_string()),
-        ("revision", source_revision.to_owned()),
-        (
-            "recipe",
-            serde_json::to_string(recipe).expect("tile display recipe serializes"),
-        ),
-    ])
-    .expect("tile query serializes");
+    let query = serde_urlencoded::to_string(&endpoints::XyTileQuery {
+        windows: None,
+        edge: Some(tile_edge),
+        revision: Some(source_revision.to_owned()),
+        recipe: Some(newvolim_protocol::QueryValueV1(recipe.clone())),
+        t: Some(timepoint),
+    })
+    .expect("typed tile query serializes");
     scoped_url(format!(
         "{}?{query}",
-        route_url::<endpoints::LegacyDatasetPlaneTile, 6>(
+        route_path::<endpoints::LegacyDatasetPlaneTile>(
             origin,
-            [
-                ("dataset", dataset.into()),
-                ("plane", plane.route_token().into()),
-                ("level", level.to_string()),
-                ("cut", cut.to_string()),
-                ("tile_u", tile_u.to_string()),
-                ("tile_v", tile_v.to_string()),
-            ],
+            &endpoints::DatasetPlaneTilePath {
+                dataset: dataset.into(),
+                plane: plane.route_token().into(),
+                level,
+                cut,
+                tile_u,
+                tile_v
+            },
         )
     ))
 }
@@ -1177,12 +1415,12 @@ pub fn plane_profile_url(
         .join(",");
     format!(
         "{}?level={level}&u0={}&v0={}&u1={}&v1={}&cut={cut}&channels={channels}",
-        route_url::<endpoints::LegacyDatasetPlaneProfile, 2>(
+        route_path::<endpoints::LegacyDatasetPlaneProfile>(
             origin,
-            [
-                ("dataset", dataset.into()),
-                ("plane", plane.route_token().into()),
-            ],
+            &endpoints::DatasetPlanePath {
+                dataset: dataset.into(),
+                plane: plane.route_token().into()
+            }
         ),
         from[0],
         from[1],
@@ -1240,7 +1478,7 @@ pub fn plane_tile_level(
 }
 
 pub fn layers_url(origin: &str, dataset: &str) -> String {
-    route_url::<endpoints::LegacyDisplayLayerAdd, 1>(origin, [("dataset", dataset.into())])
+    dataset_route_path::<endpoints::LegacyDisplayLayerAdd>(origin, dataset)
 }
 
 pub fn layers_state_url(origin: &str, dataset: &str) -> String {
@@ -1250,9 +1488,11 @@ pub fn layers_state_url(origin: &str, dataset: &str) -> String {
 pub fn settings_url(origin: &str, dataset: &str) -> String {
     format!(
         "{origin}{}",
-        newvolim_protocol::render_path::<endpoints::GetSceneSettings>(&endpoints::DatasetPath {
-            dataset: dataset.into()
-        })
+        newvolim_api_contracts::render_path::<endpoints::GetSceneSettings>(
+            &endpoints::DatasetPath {
+                dataset: dataset.into()
+            }
+        )
         .expect("settings path contract")
     )
 }
@@ -1326,7 +1566,7 @@ pub fn scene_plan_url(
 ) -> String {
     let mut url = format!(
         "{}?width={width}&height={height}&orbitX={orbit_x}&orbitY={orbit_y}&zoom={zoom}",
-        route_url::<endpoints::LegacyPortablePlan, 1>(origin, [("dataset", dataset.into())])
+        dataset_route_path::<endpoints::LegacyPortablePlan>(origin, dataset)
     );
     if let Some(levels) = levels {
         url.push_str("&levels=");
@@ -1391,7 +1631,7 @@ pub fn source_plan_url(
 ) -> String {
     format!(
         "{}?width={width}&height={height}&levels={}&timepoint={timepoint}",
-        route_url::<endpoints::LegacyPortableSourcePlan, 1>(origin, [("dataset", dataset.into())]),
+        dataset_route_path::<endpoints::LegacyPortableSourcePlan>(origin, dataset),
         levels
             .iter()
             .map(u32::to_string)
@@ -1462,11 +1702,25 @@ pub fn roll_orientation(orientation: [f32; 4], delta_radians: f32) -> [f32; 4] {
 }
 
 pub fn scene_chunks_url(origin: &str, dataset: &str) -> String {
-    route_url::<endpoints::LegacyPortableChunks, 1>(origin, [("dataset", dataset.into())])
+    dataset_route_path::<endpoints::LegacyPortableChunks>(origin, dataset)
 }
 
 pub fn source_chunks_url(origin: &str, dataset: &str) -> String {
-    route_url::<endpoints::LegacyPortableSourceChunks, 1>(origin, [("dataset", dataset.into())])
+    dataset_route_path::<endpoints::LegacyPortableSourceChunks>(origin, dataset)
+}
+
+pub fn retire_source_stream_url(
+    origin: &str,
+    dataset: &str,
+    render_stream: newvolim_protocol::RenderStreamId,
+) -> String {
+    let query =
+        serde_urlencoded::to_string(newvolim_protocol::RenderStreamRetireQuery { render_stream })
+            .expect("stream retirement query serializes");
+    format!(
+        "{}?{query}",
+        dataset_route_path::<endpoints::LegacyPortableSourceStreamRetire>(origin, dataset)
+    )
 }
 
 /// Little-endian bytes to words; the server's binary routes are whole `u32`s.
@@ -1534,36 +1788,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn label_tiles_carry_the_segment_map_revision_as_cache_identity() {
-        let url = |revision| {
-            label_plane_tile_url(
-                "http://h",
-                "em",
-                "frag",
-                OrthogonalPlane::Xy,
-                0,
-                1,
-                2,
-                3,
-                true,
-                None,
-                None,
-                1.0,
-                4,
-                0,
-                None,
-                None,
-                revision,
-                None,
-                None,
-                revision == Some(9),
-            )
-        };
-        assert!(url(Some(7)).contains("segmentMapRevision=7"));
-        assert_ne!(url(Some(7)), url(Some(8)));
-        assert!(!url(None).contains("segmentMapRevision"));
-        assert!(url(Some(9)).contains("fragments=true"));
-        assert!(!url(Some(7)).contains("fragments"));
+    fn segment_map_route_uses_the_typed_contract() {
         assert_eq!(
             segment_map_url("http://h", "em", "frag"),
             "http://h/v1/datasets/em/labels/frag/segment-map"
@@ -1995,6 +2220,7 @@ mod tests {
         assert_eq!(adaptive_plane_tile_edge([20.0, 10.0]), 64);
         let body = serde_json::to_value(SceneChunksRequest {
             batch_generation: 9,
+            render_stream: newvolim_protocol::RenderStreamId::VOLUME,
             source: newvolim_protocol::SourceIdentity {
                 dataset_id: newvolim_protocol::DatasetId("image".into()),
                 publication: newvolim_protocol::PinnedDatasetVersion::try_from(
@@ -2013,7 +2239,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             body,
-            serde_json::json!({"batchGeneration":9,"source":{"datasetId":"image","publication":1,"sourceRevision":"rev-1","layerInstance":"primary","timepoint":0},"layerId":1,"level":2,"sourceIndex":0,"chunks":[[0,0,5]]})
+            serde_json::json!({"batchGeneration":9,"renderStream":0,"source":{"datasetId":"image","publication":1,"sourceRevision":"rev-1","layerInstance":"primary","timepoint":0},"layerId":1,"level":2,"sourceIndex":0,"chunks":[[0,0,5]]})
         );
         let mut bytes = Vec::new();
         for words in [[2_u32, 7, 9].as_slice(), [1, 4].as_slice()] {
@@ -2151,9 +2377,12 @@ mod tests {
 }
 
 pub fn tracking_base(origin: &str, dataset: &str, objects: &str) -> String {
-    let path = route_url::<endpoints::TrackingAnnotations, 2>(
+    let path = route_path::<endpoints::TrackingAnnotations>(
         origin,
-        [("dataset", dataset.into()), ("objects", objects.into())],
+        &endpoints::DatasetTrackingPath {
+            dataset: dataset.into(),
+            objects: objects.into(),
+        },
     );
     path.strip_suffix("/annotations")
         .unwrap_or(&path)
@@ -2163,25 +2392,57 @@ pub fn tracking_base(origin: &str, dataset: &str, objects: &str) -> String {
 pub fn tracking_track_url(origin: &str, dataset: &str, objects: &str, track: u64) -> String {
     format!(
         "{origin}{}",
-        newvolim_protocol::render_path::<endpoints::TrackingTrack>(&endpoints::DatasetTrackPath {
+        newvolim_api_contracts::render_path::<endpoints::TrackingTrack>(
+            &endpoints::DatasetTrackPath {
+                dataset: dataset.into(),
+                objects: objects.into(),
+                track,
+            }
+        )
+        .expect("tracking track path contract")
+    )
+}
+pub(crate) fn tracking_track_target(
+    origin: &str,
+    dataset: &str,
+    objects: &str,
+    track: u64,
+) -> Result<RouteTarget<endpoints::TrackingTrack>, String> {
+    route_target::<endpoints::TrackingTrack>(
+        origin,
+        &endpoints::DatasetTrackPath {
             dataset: dataset.into(),
             objects: objects.into(),
             track,
-        })
-        .expect("tracking track path contract")
+        },
+        &newvolim_protocol::NoParameters {},
     )
 }
 
 pub fn tracking_annotations_url(origin: &str, dataset: &str, objects: &str) -> String {
     format!(
         "{origin}{}",
-        newvolim_protocol::render_path::<endpoints::TrackingAnnotations>(
+        newvolim_api_contracts::render_path::<endpoints::TrackingAnnotations>(
             &endpoints::DatasetTrackingPath {
                 dataset: dataset.into(),
                 objects: objects.into(),
             }
         )
         .expect("tracking annotations path contract")
+    )
+}
+pub(crate) fn tracking_annotations_target(
+    origin: &str,
+    dataset: &str,
+    objects: &str,
+) -> Result<RouteTarget<endpoints::TrackingAnnotations>, String> {
+    route_target::<endpoints::TrackingAnnotations>(
+        origin,
+        &endpoints::DatasetTrackingPath {
+            dataset: dataset.into(),
+            objects: objects.into(),
+        },
+        &newvolim_protocol::NoParameters {},
     )
 }
 
@@ -2193,7 +2454,7 @@ pub fn tracking_lineage_url(
     up: Option<u32>,
     down: Option<u32>,
 ) -> String {
-    let path = newvolim_protocol::render_path::<endpoints::TrackingLineage>(
+    let path = newvolim_api_contracts::render_path::<endpoints::TrackingLineage>(
         &endpoints::DatasetTrackPath {
             dataset: dataset.into(),
             objects: objects.into(),
@@ -2205,6 +2466,24 @@ pub fn tracking_lineage_url(
         .expect("tracking lineage query contract");
     format!("{origin}{path}?{query}")
 }
+pub(crate) fn tracking_lineage_target(
+    origin: &str,
+    dataset: &str,
+    objects: &str,
+    track: u64,
+    up: Option<u32>,
+    down: Option<u32>,
+) -> Result<RouteTarget<endpoints::TrackingLineage>, String> {
+    route_target::<endpoints::TrackingLineage>(
+        origin,
+        &endpoints::DatasetTrackPath {
+            dataset: dataset.into(),
+            objects: objects.into(),
+            track,
+        },
+        &TrackingLineageQuery { up, down },
+    )
+}
 
 pub fn tracking_overview_url(
     origin: &str,
@@ -2214,7 +2493,7 @@ pub fn tracking_overview_url(
     bubbles: bool,
     bubble_frames: u32,
 ) -> String {
-    let path = newvolim_protocol::render_path::<endpoints::TrackingOverview>(
+    let path = newvolim_api_contracts::render_path::<endpoints::TrackingOverview>(
         &endpoints::DatasetTrackingPath {
             dataset: dataset.into(),
             objects: objects.into(),
@@ -2234,7 +2513,7 @@ pub fn tracking_overview_url(
 pub fn tracking_resolve_url(origin: &str, dataset: &str, objects: &str, id: u64) -> String {
     format!(
         "{origin}{}",
-        newvolim_protocol::render_path::<endpoints::TrackingResolve>(
+        newvolim_api_contracts::render_path::<endpoints::TrackingResolve>(
             &endpoints::DatasetTrackingObjectPath {
                 dataset: dataset.into(),
                 objects: objects.into(),
@@ -2242,6 +2521,22 @@ pub fn tracking_resolve_url(origin: &str, dataset: &str, objects: &str, id: u64)
             },
         )
         .expect("tracking resolve path contract")
+    )
+}
+pub(crate) fn tracking_resolve_target(
+    origin: &str,
+    dataset: &str,
+    objects: &str,
+    id: u64,
+) -> Result<RouteTarget<endpoints::TrackingResolve>, String> {
+    route_target::<endpoints::TrackingResolve>(
+        origin,
+        &endpoints::DatasetTrackingObjectPath {
+            dataset: dataset.into(),
+            objects: objects.into(),
+            id,
+        },
+        &newvolim_protocol::NoParameters {},
     )
 }
 
@@ -2259,7 +2554,7 @@ pub fn tracking_trails_url(
     any_time: bool,
     max: u32,
 ) -> String {
-    let path = newvolim_protocol::render_path::<endpoints::TrackingTrails>(
+    let path = newvolim_api_contracts::render_path::<endpoints::TrackingTrails>(
         &endpoints::DatasetTrackingPath {
             dataset: dataset.into(),
             objects: objects.into(),
@@ -2284,6 +2579,43 @@ pub fn tracking_trails_url(
     .expect("tracking trails query contract");
     format!("{origin}{path}?{query}")
 }
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tracking_trails_target(
+    origin: &str,
+    dataset: &str,
+    objects: &str,
+    t: u32,
+    back: u32,
+    forward: u32,
+    bounds: [f64; 6],
+    drift: bool,
+    tracks: Option<&[u64]>,
+    any_time: bool,
+    max: u32,
+) -> Result<RouteTarget<endpoints::TrackingTrails>, String> {
+    route_target::<endpoints::TrackingTrails>(
+        origin,
+        &endpoints::DatasetTrackingPath {
+            dataset: dataset.into(),
+            objects: objects.into(),
+        },
+        &TrackingTrailsQuery {
+            t,
+            back,
+            forward,
+            x0: bounds[0],
+            x1: bounds[1],
+            y0: bounds[2],
+            y1: bounds[3],
+            z0: Some(bounds[4]),
+            z1: Some(bounds[5]),
+            drift,
+            max: max as usize,
+            tracks: tracks.map(|ids| ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",")),
+            any_time,
+        },
+    )
+}
 
 pub fn tracking_series_url(
     origin: &str,
@@ -2301,7 +2633,7 @@ pub fn tracking_series_url(
         column: column.to_owned(),
     })
     .expect("series query serializes");
-    let path = newvolim_protocol::render_path::<endpoints::TrackingSeries>(
+    let path = newvolim_api_contracts::render_path::<endpoints::TrackingSeries>(
         &endpoints::DatasetTrackingPath {
             dataset: dataset.into(),
             objects: objects.into(),
@@ -2309,6 +2641,29 @@ pub fn tracking_series_url(
     )
     .expect("tracking series path contract");
     format!("{origin}{path}?{query}")
+}
+pub(crate) fn tracking_series_target(
+    origin: &str,
+    dataset: &str,
+    objects: &str,
+    tracks: &[u64],
+    column: &str,
+) -> Result<RouteTarget<endpoints::TrackingSeries>, String> {
+    route_target::<endpoints::TrackingSeries>(
+        origin,
+        &endpoints::DatasetTrackingPath {
+            dataset: dataset.into(),
+            objects: objects.into(),
+        },
+        &TrackingSeriesQuery {
+            tracks: tracks
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+            column: column.to_owned(),
+        },
+    )
 }
 
 pub fn tracking_band_url(
@@ -2329,11 +2684,11 @@ pub fn tracking_band_url(
         y1: bounds[3],
         z0: Some(bounds[4]),
         z1: Some(bounds[5]),
-        gate: gate.and_then(|gate| serde_json::to_string(gate).ok()),
+        gate: gate.cloned().map(newvolim_protocol::QueryValueV1),
         lines: 60,
     })
     .expect("band query serializes");
-    let path = newvolim_protocol::render_path::<endpoints::TrackingBand>(
+    let path = newvolim_api_contracts::render_path::<endpoints::TrackingBand>(
         &endpoints::DatasetTrackingPath {
             dataset: dataset.into(),
             objects: objects.into(),
@@ -2342,15 +2697,44 @@ pub fn tracking_band_url(
     .expect("tracking band path contract");
     format!("{origin}{path}?{query}")
 }
+pub(crate) fn tracking_band_target(
+    origin: &str,
+    dataset: &str,
+    objects: &str,
+    column: &str,
+    t: u32,
+    bounds: [f64; 6],
+    gate: Option<&GateDefinition>,
+) -> Result<RouteTarget<endpoints::TrackingBand>, String> {
+    route_target::<endpoints::TrackingBand>(
+        origin,
+        &endpoints::DatasetTrackingPath {
+            dataset: dataset.into(),
+            objects: objects.into(),
+        },
+        &TrackingBandQuery {
+            column: column.to_owned(),
+            t,
+            x0: bounds[0],
+            x1: bounds[1],
+            y0: bounds[2],
+            y1: bounds[3],
+            z0: Some(bounds[4]),
+            z1: Some(bounds[5]),
+            gate: gate.cloned().map(newvolim_protocol::QueryValueV1),
+            lines: 60,
+        },
+    )
+}
 
 pub fn plates_url(origin: &str) -> String {
-    format!("{origin}{}", endpoints::LIST_PLATES.path)
+    empty_route_path::<endpoints::ListPlates>(origin)
 }
 
 pub fn plate_url(origin: &str, id: &str) -> String {
     format!(
         "{origin}{}",
-        newvolim_protocol::render_path::<endpoints::GetPlate>(&endpoints::PlatePath {
+        newvolim_api_contracts::render_path::<endpoints::GetPlate>(&endpoints::PlatePath {
             id: id.into()
         })
         .expect("plate path contract")
@@ -2360,7 +2744,7 @@ pub fn plate_url(origin: &str, id: &str) -> String {
 pub fn dataset_thumbnail_url(origin: &str, dataset: &str, side: u32) -> String {
     format!(
         "{}?side={side}",
-        route_url::<endpoints::LegacyDatasetsThumbnail, 1>(origin, [("dataset", dataset.into())])
+        dataset_route_path::<endpoints::LegacyDatasetsThumbnail>(origin, dataset)
     )
 }
 

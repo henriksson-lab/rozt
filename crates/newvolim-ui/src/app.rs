@@ -15,21 +15,34 @@ use std::{
     sync::Arc,
 };
 
+use self::feature_store::{FeatureCommand, FeatureDomainCommand, FeatureEffects};
 use futures::StreamExt;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_protocol::{
     BinaryRenderVolume, BinarySetVolumeScene, BinaryVolumeFrame, BuildCollectionJob,
-    BuildPyramidJob, CellposeJob, ConvertOmeZarrJob, JobDefinition, JobProjectionEvent,
-    RegisterMergeJob, RenderMovieJob, SamWholeImageJob, StardistJob, TrainSamDecoderJob,
-    VolumeScene,
+    BuildPyramidJob, CellposeJob, ConvertOmeZarrJob, FrameSocketBinaryCommand, JobDefinition,
+    JobProjectionEvent, RegisterMergeJob, RenderMovieJob, SamWholeImageJob, StardistJob,
+    TrainSamDecoderJob, VolumeScene,
 };
 use newvolim_scene::qupath::{self, Annotation, Geometry, ObjectType, Plane as AnnotationPlane};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::api;
-use crate::api::*;
+use crate::api::{
+    api_origin, color_hex, drag_orientation, normalize_profile_channels, normalized_focus_xyz,
+    roll_orientation, route_target, scale_bar_spec, view_scope, AnnotationClassDefinition,
+    AnnotationClassSchema, AuthSession, Axis3, ChannelEdit, ChannelStateInput, ChannelSummary,
+    CollectionRangePredicate, ConversionCompression, ConversionDownsampling,
+    ConvertOmeZarrJobPayload, DatasetImageDescriptor, FrameGate, GateClause, GateDefinition,
+    GatePlotKind, GatePlotResponse, ImageInstanceAddRequest, ImageInstanceOrderEdit,
+    JobLifecycleState, JobOutputTarget, JobSubmission, JobSummary, LabelSummary,
+    LayerChannelSummary, LayerVisibility, LineProfileResponse, ObjectRef, OrthogonalPlane,
+    PaneTrails, PerPlane, PolygonGate, ProfileSample, RangeGate, ReviewOperation, SavedGateClause,
+    SavedGateDefinition, SavedPanePreset, SceneSettings, SourceChunkValues, TimeSelectionPolicy,
+    TrackGate, TrackStat, UploadCreateRequest, UploadFileSpec, UploadSessionSummary,
+};
 use crate::catalog::{
     CatalogProjection, CatalogQuery, CatalogRowKind, CatalogStore, CatalogTreeState,
     MetadataOperator, MetadataPredicate,
@@ -39,24 +52,28 @@ use crate::catalog_choices::{
     selected_image_dataset_ids,
 };
 use crate::cube::CubeView;
-use crate::dataset_workspace::{DatasetCommand, DatasetWorkspaceIdentity};
+use crate::dataset_workspace::{
+    DatasetCommand, DatasetTabId, DatasetTabKey, DatasetWorkspaceIdentity, DomainCommandIdentity,
+    WorkspaceDomain,
+};
 use crate::lifecycle::{CancellationToken, RequestToken, ResourceLifecycle, ResourcePhase};
 use crate::navigation::{VoxelFocus, VoxelIndex};
 use crate::request_store::{AnalysisQueryKey, AnalysisStore, PlateDisplayKey};
 use crate::resource_cache::{FetchClaim, PinGuard, ResourceCache};
-use crate::tab_workspace::{MetadataPart, TabWorkspaceStore, WorkspaceToken};
 use crate::workspace_route::{WorkspacePage, WorkspaceRoute};
 
 mod image_group;
 use image_group::ImageGroupControls;
 mod catalog_view_store;
-use catalog_view_store::CatalogViewStore;
+use catalog_view_store::{CatalogViewCommand, CatalogViewStore};
 mod placement_store;
 mod plate_store;
-use placement_store::PlacementDomainStore;
-use plate_store::{PlateDisplayMode, PlateDomainStore};
+use placement_store::{PlacementCommand, PlacementDomainStore};
+use plate_store::{PlateCommand, PlateDisplayMode, PlateDomainStore};
 mod route_store;
-use route_store::RouteStore;
+use route_store::{RouteCommand, RouteStore};
+mod http_client;
+use http_client::*;
 mod dataset_workspace;
 mod feature_store;
 use dataset_workspace::DatasetWorkspace;
@@ -64,15 +81,20 @@ use feature_store::FeatureDomainStore;
 mod annotation_store;
 use annotation_store::{AnnotationCommand, AnnotationDomainStore};
 mod render_store;
-use render_store::{PaneRenderSession, RenderStore};
+use render_store::{PaneRenderSession, RenderCommand, RenderStore};
+mod plane_cache;
+use plane_cache::{RawLabelTileCache, RawLabelTileKey, RawSourcePlanCache, SourcePlanKey};
 mod analysis_store;
-use analysis_store::AnalysisDomainStore;
+use analysis_store::{AnalysisCommand, AnalysisDomainStore};
 mod segmentation_store;
-use segmentation_store::SegmentationDomainStore;
+use segmentation_store::{SamPromptEdit, SegmentationCommand, SegmentationDomainStore};
 mod measurement_store;
-use measurement_store::MeasurementDomainStore;
+use measurement_store::{
+    GateTransition, MeasurementCommand, MeasurementDomainStore, ProfileTransition,
+    ProofreadTransition,
+};
 mod presentation_store;
-use presentation_store::PresentationDomainStore;
+use presentation_store::{PresentationCommand, PresentationDomainStore};
 mod job_store;
 use job_store::{JobStore, PendingJobSubmission};
 mod instance_overlays;
@@ -90,11 +112,12 @@ mod ribbon;
 mod tracking_view;
 use crate::overlay_colors::assign_distinct_colors;
 use crate::plane_mapping::PlaneLayerMapping;
-use proofread::{ProofContext, ProofreadState};
+use newvolim_protocol::LabelPaintConflictPolicy;
+use proofread::{ProofContext, ProofTool, ProofreadState, SeedSide};
 use ribbon::Ribbon;
 use tracking_view::{
-    is_identity_column, GateScopeControls, LineagePanel, SeriesState, TimeSeriesPanel, TrackScope,
-    TrackSelection, TrackingControls, TrailSettings,
+    is_identity_column, GateScopeControls, LineagePanel, SeriesMode, SeriesState, TimeSeriesPanel,
+    TrackScope, TrackSelection, TrackingControls, TrailSettings,
 };
 
 const MAX_FRAME_SIDE: u32 = 4096;
@@ -165,162 +188,6 @@ const CHUNKS_PER_REQUEST: usize = 256;
 /// Coalesce wheel/pan bursts before starting immutable chunk I/O. Cached tiles are still drawn
 /// immediately; only a generation which remains current may create new server work.
 const PLANE_FETCH_SETTLE_MS: u32 = 12;
-const LABEL_TILE_CACHE_BYTES: usize = 256 * 1024 * 1024;
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct SourcePlanLayerKey {
-    layer_id: u64,
-    instance_id: String,
-    dataset_id: String,
-    source_revision: String,
-    rotation_xyzw: [u64; 4],
-    translation_xyz: [u64; 3],
-    /// Display-neutral source manifests contain all channels. Presentation settings deliberately
-    /// do not participate in this key so WebGL-only LUT changes remain network-free.
-    channels: Vec<usize>,
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct SourcePlanKey {
-    origin: String,
-    dataset: String,
-    source_revision: String,
-    timepoint: u32,
-    levels: Vec<u32>,
-    layers: Vec<SourcePlanLayerKey>,
-}
-
-impl SourcePlanKey {
-    fn new(
-        origin: &str,
-        dataset: &str,
-        source_revision: &str,
-        timepoint: u32,
-        levels: Vec<u32>,
-        layers: &[LayerChannelSummary],
-    ) -> Self {
-        Self {
-            origin: origin.to_owned(),
-            dataset: dataset.to_owned(),
-            source_revision: source_revision.to_owned(),
-            timepoint,
-            levels,
-            layers: layers
-                .iter()
-                .filter(|layer| layer.visible)
-                .map(|layer| {
-                    let placement = layer.canonical_placement();
-                    SourcePlanLayerKey {
-                        layer_id: layer.layer_id,
-                        instance_id: layer.instance_id.clone(),
-                        dataset_id: layer.dataset_id.clone(),
-                        source_revision: layer.source_revision.clone(),
-                        rotation_xyzw: placement.rotation_xyzw.map(f64::to_bits),
-                        translation_xyz: placement.translation_xyz.map(f64::to_bits),
-                        channels: layer
-                            .channels
-                            .iter()
-                            .map(|channel| channel.source_index)
-                            .collect(),
-                    }
-                })
-                .collect(),
-        }
-    }
-}
-
-struct RawSourcePlanCache {
-    resources: ResourceCache<SourcePlanKey, Arc<newvolim_residency::SourcePlan>>,
-}
-
-impl Default for RawSourcePlanCache {
-    fn default() -> Self {
-        Self {
-            resources: ResourceCache::new(64, |_| 1),
-        }
-    }
-}
-
-impl RawSourcePlanCache {
-    fn get(&mut self, key: &SourcePlanKey) -> Option<Arc<newvolim_residency::SourcePlan>> {
-        self.resources.get_cloned(key)
-    }
-
-    fn insert(
-        &mut self,
-        key: SourcePlanKey,
-        plan: newvolim_residency::SourcePlan,
-    ) -> Arc<newvolim_residency::SourcePlan> {
-        let plan = Arc::new(plan);
-        self.resources.insert(key, plan.clone());
-        plan
-    }
-}
-
-struct RawLabelTileCache {
-    resources: ResourceCache<String, Arc<newvolim_protocol::BinaryLabelTile>>,
-}
-
-struct LabelFetchClaim {
-    cache: std::rc::Weak<RefCell<RawLabelTileCache>>,
-    key: String,
-}
-
-impl Drop for LabelFetchClaim {
-    fn drop(&mut self) {
-        if let Some(cache) = self.cache.upgrade() {
-            cache.borrow_mut().abandon_fetch(&self.key);
-        }
-    }
-}
-
-impl Default for RawLabelTileCache {
-    fn default() -> Self {
-        Self {
-            resources: ResourceCache::new(LABEL_TILE_CACHE_BYTES, |tile| tile.ids.len() * 8),
-        }
-    }
-}
-
-impl RawLabelTileCache {
-    fn get(&mut self, key: &str) -> Option<Arc<newvolim_protocol::BinaryLabelTile>> {
-        self.resources.get_cloned(&key.to_owned())
-    }
-
-    fn insert(
-        &mut self,
-        key: String,
-        tile: newvolim_protocol::BinaryLabelTile,
-    ) -> Arc<newvolim_protocol::BinaryLabelTile> {
-        let tile = Arc::new(tile);
-        self.resources.insert(key, tile.clone());
-        tile
-    }
-
-    fn claim_fetch(cache: &Rc<RefCell<Self>>, key: &str) -> Option<LabelFetchClaim> {
-        cache
-            .borrow_mut()
-            .resources
-            .claim_fetch(key.to_owned())
-            .then(|| LabelFetchClaim {
-                cache: Rc::downgrade(cache),
-                key: key.to_owned(),
-            })
-    }
-
-    fn abandon_fetch(&mut self, key: &str) {
-        self.resources.release_fetch(&key.to_owned());
-    }
-
-    async fn wait_for_fetch(cache: &Rc<RefCell<Self>>, key: &str) -> bool {
-        let receiver = cache.borrow_mut().resources.subscribe_fetch(key.to_owned());
-        match receiver {
-            Some(receiver) => receiver.await.unwrap_or(false),
-            None => cache.borrow().resources.contains(&key.to_owned()),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ViewMode {
     Grid,
@@ -599,7 +466,7 @@ fn is_sam_tool(tool: AnnotationTool) -> bool {
     )
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct AnnotationViewStyle {
     class: String,
     class_color: [u8; 3],
@@ -948,6 +815,7 @@ pub struct SamAreaContextMenu {
 
 mod label_ui_state;
 pub use label_ui_state::LabelUiState;
+use label_ui_state::{FeatureManifestSnapshot, LayerPresentation, LayerRuntime};
 
 /// The two clicks of the segment merge tool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -960,6 +828,7 @@ pub enum MergePick {
 
 mod object_ui_state;
 pub use object_ui_state::ObjectUiState;
+use object_ui_state::{ObjectManifestSnapshot, ObjectPresentation, ObjectRuntime};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ObjectDisplayMode {
@@ -1020,8 +889,8 @@ fn label_tile_measurement_style(
     layer: &LabelUiState,
 ) -> Option<(String, usize, [f64; 2])> {
     session
-        .measurements
-        .measurement_tables
+        .measurement_store()
+        .measurement_tables()
         .get()
         .into_iter()
         .find(|table| {
@@ -1043,23 +912,23 @@ fn label_tile_measurement_style(
 
 fn label_tile_review_style(session: Session, layer: &LabelUiState) -> Option<LabelTileReviewStyle> {
     let paired_objects = session
-        .features
-        .segmentations
+        .feature_store()
+        .segmentations()
         .get()
         .into_iter()
         .find(|result| result.label.as_deref() == Some(&layer.summary.name))
         .and_then(|result| result.objects);
     session
-        .measurements
-        .object_layers
+        .measurement_store()
+        .object_layers()
         .get()
         .into_iter()
         .find(|objects| Some(&objects.summary.name) == paired_objects.as_ref())
         .and_then(|objects| {
             objects.review.map(|review| {
                 let current_gate = session
-                    .measurements
-                    .gate_editor
+                    .measurement_store()
+                    .gate_editor()
                     .get()
                     .filter(|editor| editor.object_name == objects.summary.name)
                     .map(|editor| editor.gate);
@@ -1091,18 +960,19 @@ fn label_tile_review_style(session: Session, layer: &LabelUiState) -> Option<Lab
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct DatasetResourceKey {
-    dataset_id: String,
+    authority: crate::dataset_workspace::DatasetAuthority,
     source_revision: String,
 }
 
 #[derive(Clone)]
 struct DatasetResource {
     descriptor: DatasetImageDescriptor,
-    last_used: u64,
 }
 
 mod dataset_resource_pool;
 use dataset_resource_pool::DatasetResourcePool;
+mod render_identity;
+use render_identity::*;
 
 #[derive(Clone)]
 struct PendingImageView {
@@ -1200,8 +1070,43 @@ struct CachedVolumeFrame {
     codec: newvolim_protocol::FrameCodec,
     width: u32,
     height: u32,
-    presentation_key: String,
+    presentation_key: VolumePresentationKey,
     markers: Option<(u64, u64)>,
+}
+
+/// Exact display recipe of a raw plane, distinct from source-chunk identity.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct PlaneDisplayKey {
+    channels: Vec<PlaneChannelDisplayKey>,
+    labels: Vec<PlaneLabelDisplayKey>,
+    label_content_revision: u64,
+    label_presentation_revision: u64,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct PlaneChannelDisplayKey {
+    layer_id: u64,
+    source_index: usize,
+    visible: bool,
+    enabled: bool,
+    color: [u8; 3],
+    window: [u64; 2],
+    opacity: u32,
+    inverted: bool,
+    rotation: [u64; 4],
+    translation: [u64; 3],
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct PlaneLabelDisplayKey {
+    name: String,
+    opacity: u32,
+    outline: bool,
+    isolate: bool,
+    selected: Vec<u64>,
+    hovered: Vec<u64>,
+    color_domain: Option<ngff_label_map::DomainId>,
+    identity_generation: Vec<(String, u64)>,
 }
 
 enum VolumeFramePresentation {
@@ -1210,55 +1115,27 @@ enum VolumeFramePresentation {
     CanvasPending,
 }
 
-/// The expensive, dataset-specific part of an inactive workspace tab. Durable bookmarks and
-/// tab switching deliberately share [`ViewerSnapshot`] for semantic state; this private cache
-/// also retains already rendered pixels and decoded browser chunks for an immediate repaint.
-struct DatasetWorkspaceCache {
-    viewer: ViewerSnapshot,
-    renderer: Renderer,
-    voxel_shape: Option<[u32; 3]>,
-    voxel_spacing: [f64; 3],
-    spatial_units: [Option<String>; 3],
-    pyramid_shapes_xyz: Vec<[u32; 3]>,
-    layers: Vec<LayerChannelSummary>,
-    annotation_layers: Vec<AnnotationLayer>,
-    annotation_instance: String,
-    annotation_editors: annotation_editors::EditorWorkspace,
-    annotation_visibility: HashMap<String, bool>,
-    peer_annotations: Vec<instance_annotations::AnnotationDatasetSource>,
-    annotation_layer: Option<u64>,
-    annotation_styles: HashMap<u64, AnnotationViewStyle>,
-    annotation_tool: AnnotationTool,
-    label_layers: Vec<LabelUiState>,
-    object_layers: Vec<ObjectUiState>,
-    measurement_tables: Vec<MeasurementUiState>,
-    segmentations: Vec<SegmentationSummary>,
-    tracking: Vec<TrackingSummary>,
-    volume_focus: [f64; 3],
-    volume_center_locked: bool,
-    volume_frame: Option<CachedVolumeFrame>,
-    chunk_cache: Option<newvolim_residency::ChunkCache>,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct WorkspaceRequestIdentity {
     origin: String,
-    token: WorkspaceToken,
     route_name: String,
     workspace: DatasetWorkspaceIdentity,
+    tab_id: DatasetTabId,
+    owner_token: CancellationToken,
 }
 
 #[derive(Clone, Debug)]
 struct VolumeRequestStart {
     request_id: u64,
     lifecycle_token: RequestToken,
-    presentation_key: String,
+    owner_token: CancellationToken,
+    presentation_key: VolumePresentationKey,
     /// Timestamp of the most recent input which selected this camera, before RAF coalescing.
     input_started_ms: f64,
     started_ms: f64,
     interactive: bool,
     scale: f64,
-    profile_key: String,
+    profile_key: VolumeProfileKey,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1314,15 +1191,7 @@ fn default_sam_label_schema() -> AnnotationClassSchema {
 pub struct Session {
     /// Active-tab scientific state is owned by domain stores. Components address these owners
     /// directly; the composition root does not mirror their projections as compatibility fields.
-    workspace: DatasetWorkspace,
-    annotations: AnnotationDomainStore,
-    render: RenderStore,
     analysis: AnalysisDomainStore,
-    segmentation: SegmentationDomainStore,
-    measurements: MeasurementDomainStore,
-    features: FeatureDomainStore,
-    placement: PlacementDomainStore,
-    presentation: PresentationDomainStore,
     pub origin: RwSignal<String>,
     pub origin_entry: RwSignal<String>,
     pub datasets: RwSignal<Vec<String>>,
@@ -1333,48 +1202,32 @@ pub struct Session {
     catalog_view: CatalogViewStore,
     pub dataset: RwSignal<Option<String>>,
     pub open_datasets: RwSignal<Vec<String>>,
-    /// Owns both inactive tab resources and the tokened open/metadata/restore lifecycle.
-    tab_workspaces: StoredValue<TabWorkspaceStore<DatasetWorkspaceCache, ViewerSnapshot>>,
+    /// Live per-tab owners. The legacy snapshot store remains only while domain call sites are
+    /// migrated; new request scopes are always attached to these owners.
+    tab_owners: StoredValue<dataset_tab_session::DatasetTabRegistry, LocalStorage>,
     route: RouteStore,
     pub auth_session: RwSignal<Option<AuthSession>>,
     pub auth_checked: RwSignal<bool>,
     /// Identifies the currently authoritative connect attempt, including A -> B -> A races.
     connection_generation: StoredValue<u64>,
+    auth_request_generation: StoredValue<u64>,
+    catalog_refresh_generation: StoredValue<u64>,
+    pyramid_submit_generation: StoredValue<u64>,
     job_store: JobStore,
     /// A dataset may publish a bookmark named `Default view` as its canonical multi-image
     /// presentation. Apply it only on a genuinely fresh open; cached tabs and explicit shared
     /// links always take precedence.
-    image_resources: StoredValue<DatasetResourcePool>,
     next_pane_id: StoredValue<u8>,
     pending_image_view: StoredValue<Option<PendingImageView>>,
 
     /// Plate workspace state and request identity share one lifecycle owner.
     plate: PlateDomainStore,
-    pub tile_generation: RwSignal<u64>,
     /// False until the first dataset response has selected its final 2D or 3D layout and the
     /// browser has had a frame to apply it.
-    pub dataset_layout_ready: RwSignal<bool>,
     /// Explicit navigation lifecycle. Dataset metadata may provide a shape before any view has
     /// chosen a focus, so shape availability cannot stand in for initialized navigation.
-    navigation_seeded: StoredValue<bool>,
     /// Bumped on window resize so pane geometry recomputes.
     pub layout_tick: RwSignal<u32>,
-    pub camera: RwSignal<Camera>,
-    pub view_mode: RwSignal<ViewMode>,
-    pub pane_preset: RwSignal<PanePreset>,
-    previous_preset: StoredValue<Option<PanePreset>>,
-    pub analysis_split_ratio: RwSignal<f64>,
-    pub grid_split_ratio: RwSignal<[f64; 2]>,
-    /// Keep linked orthogonal panes spatially stable while wheel zooming. Enabled by default.
-    pub centered_2d_zoom: RwSignal<bool>,
-    /// The 3D camera target when it has been panned independently of the slice crosshair.
-    pub volume_focus: RwSignal<[f64; 3]>,
-    /// Follow the linked slice focus in 3D. A manual 3D pan turns this off.
-    pub volume_center_locked: RwSignal<bool>,
-    /// Whether image intensity volumes participate in 3D rendering. Overlays remain visible.
-    pub image_volume_visible: RwSignal<bool>,
-    pub lossy_interactive_volume: RwSignal<bool>,
-    pub renderer: RwSignal<Renderer>,
     pub status: RwSignal<String>,
     pub error: RwSignal<Option<String>>,
     /// A sticky note in the status line (why the renderer fell back), cleared on the next
@@ -1382,12 +1235,10 @@ pub struct Session {
     pub notice: RwSignal<Option<String>>,
     /// Why no renderer can draw this dataset in 3D (its chunks exceed a GPU page at every
     /// level), shown in the volume pane instead of a frame. No 3D request is sent while set.
-    pub volume_unrenderable: RwSignal<Option<String>>,
     pub panel_open: RwSignal<bool>,
     pub busy: RwSignal<bool>,
     /// Scene-wide see-through depth (the server's `depthScale`), shown at once and sent
     /// latest-only.
-    pub depth_scale: RwSignal<f32>,
     pub time_selection_policy: RwSignal<TimeSelectionPolicy>,
 }
 
@@ -1413,7 +1264,54 @@ mod session_analysis;
 
 mod session_lifecycle;
 
+mod dataset_tab_session;
+use dataset_tab_session::DatasetRuntimeCommand;
+
 impl Session {
+    fn annotation_store(self) -> AnnotationDomainStore {
+        self.tab_owners
+            .with_value(|owners| owners.current().annotations)
+    }
+
+    fn workspace_store(self) -> DatasetWorkspace {
+        self.tab_owners
+            .with_value(|owners| owners.current().workspace)
+    }
+
+    fn segmentation_store(self) -> SegmentationDomainStore {
+        self.tab_owners
+            .with_value(|owners| owners.current().segmentation)
+    }
+
+    fn measurement_store(self) -> MeasurementDomainStore {
+        self.tab_owners
+            .with_value(|owners| owners.current().measurements)
+    }
+
+    fn feature_store(self) -> FeatureDomainStore {
+        self.tab_owners
+            .with_value(|owners| owners.current().features)
+    }
+
+    fn placement_store(self) -> PlacementDomainStore {
+        self.tab_owners
+            .with_value(|owners| owners.current().placement)
+    }
+
+    fn presentation_store(self) -> PresentationDomainStore {
+        self.tab_owners
+            .with_value(|owners| owners.current().presentation)
+    }
+
+    fn render_store(self) -> RenderStore {
+        self.tab_owners.with_value(|owners| owners.current().render)
+    }
+
+    fn dataset_runtime(self) -> dataset_tab_session::DatasetRuntimeStore {
+        self.tab_owners
+            .with_value(|owners| owners.current().runtime)
+    }
+
     fn accepts_connection(self, generation: u64, origin: &str) -> bool {
         self.connection_generation.get_value() == generation
             && self.origin.get_untracked() == origin
@@ -1426,7 +1324,7 @@ impl Session {
         let page_origin = location.origin().unwrap_or_default();
         let origin = match api_origin(&protocol, &page_origin, &self.origin_entry.get_untracked()) {
             Ok(origin) => origin,
-            Err(message) => return self.fail(message),
+            Err(message) => return self.fail(message.to_string()),
         };
         let previous_origin = self.origin.get_untracked();
         let authority_changed = !previous_origin.is_empty() && previous_origin != origin;
@@ -1434,15 +1332,15 @@ impl Session {
             if !self.close_inner(false) {
                 return;
             }
-            self.tab_workspaces.update_value(TabWorkspaceStore::clear);
-            self.image_resources
-                .set_value(DatasetResourcePool::default());
+            self.tab_owners.update_value(|owners| owners.clear());
             self.pending_image_view.set_value(None);
             self.open_datasets.set(Vec::new());
-            self.render.reset_authority();
+            self.render_store().reset_authority();
             self.auth_session.set(None);
-            self.segmentation.models.set(Vec::new());
-            self.segmentation.model_revision_id.set(None);
+            self.segmentation_store()
+                .apply(SegmentationCommand::ModelsLoaded(Vec::new()));
+            self.segmentation_store()
+                .apply(SegmentationCommand::ModelSelected(None));
         }
         self.job_store.reset_authority(authority_changed);
         let connection_generation = self
@@ -1456,12 +1354,20 @@ impl Session {
         self.auth_checked.set(false);
         self.status.set(format!("Connecting to {origin}…"));
         spawn_local(async move {
-            let auth = match get_json::<AuthSession>(&auth_session_url(&origin)).await {
+            let empty = newvolim_protocol::NoParameters {};
+            let auth_target = api::route_target::<
+                newvolim_api_contracts::endpoints::AuthSessionRoute,
+            >(&origin, &empty, &empty);
+            let auth_result = match auth_target {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            };
+            let auth = match auth_result {
                 Ok(auth) if self.accepts_connection(connection_generation, &origin) => auth,
                 Ok(_) => return,
                 Err(message) if self.accepts_connection(connection_generation, &origin) => {
                     self.auth_checked.set(true);
-                    return self.fail(message);
+                    return self.fail(message.to_string());
                 }
                 Err(_) => return,
             };
@@ -1472,9 +1378,19 @@ impl Session {
                 return;
             }
             self.open_jobs_socket();
-            match get_json::<Vec<SegmentationModelRevision>>(&models_url(&origin)).await {
+            let models_result = async {
+                let target = api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyModelsList,
+                >(&origin, &empty, &empty)?;
+                get_route(&target).await
+            }
+            .await;
+            match models_result {
                 Ok(models) if self.accepts_connection(connection_generation, &origin) => {
-                    let selected = self.segmentation.model_revision_id.get_untracked();
+                    let selected = self
+                        .segmentation_store()
+                        .model_revision_id()
+                        .get_untracked();
                     if !selected
                         .as_ref()
                         .is_some_and(|id| models.iter().any(|model| &model.revision_id == id))
@@ -1488,21 +1404,31 @@ impl Session {
                             .find(|model| model.model_id == "sam2.1-hiera-tiny")
                             .or_else(|| models.first())
                             .map(|model| model.revision_id.clone());
-                        self.segmentation.model_revision_id.set(default);
+                        self.segmentation_store()
+                            .apply(SegmentationCommand::ModelSelected(default));
                     }
-                    self.segmentation.models.set(models);
+                    self.segmentation_store()
+                        .apply(SegmentationCommand::ModelsLoaded(models));
                 }
                 Ok(_) => return,
                 Err(message) if self.accepts_connection(connection_generation, &origin) => {
-                    self.segmentation.models.set(Vec::new());
-                    self.segmentation.model_revision_id.set(None);
-                    self.fail(message);
+                    self.segmentation_store()
+                        .apply(SegmentationCommand::ModelsLoaded(Vec::new()));
+                    self.segmentation_store()
+                        .apply(SegmentationCommand::ModelSelected(None));
+                    self.fail(message.to_string());
                     return;
                 }
                 Err(_) => return,
             }
             self.status.set(format!("Listing datasets at {origin}…"));
-            match get_json::<DatasetList>(&datasets_url(&origin)).await {
+            let datasets = match api::route_target::<newvolim_api_contracts::endpoints::ListDatasets>(
+                &origin, &empty, &empty,
+            ) {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            };
+            match datasets {
                 Ok(list) if self.accepts_connection(connection_generation, &origin) => {
                     self.status
                         .set(format!("{} datasets at {origin}", list.entries.len()));
@@ -1512,7 +1438,19 @@ impl Session {
                     self.apply_dataset_list(list);
                     if let Some(token) = wanted_route.shared_view.clone() {
                         self.status.set("Opening shared view…".into());
-                        match get_json::<SharedView>(&shared_view_url(&origin, &token)).await {
+                        let shared = match api::route_target::<
+                            newvolim_api_contracts::endpoints::LegacySharedViewsGet,
+                        >(
+                            &origin,
+                            &newvolim_api_contracts::endpoints::TokenPath {
+                                token: token.clone(),
+                            },
+                            &empty,
+                        ) {
+                            Ok(target) => get_route(&target).await,
+                            Err(error) => Err(error.into()),
+                        };
+                        match shared {
                             Ok(shared)
                                 if self.accepts_connection(connection_generation, &origin)
                                     && self
@@ -1521,9 +1459,8 @@ impl Session {
                                         .contains(&shared.dataset_id) =>
                             {
                                 let dataset = shared.dataset_id.clone();
-                                self.presentation
-                                    .pending_shared_view
-                                    .set_value(Some(shared));
+                                self.presentation_store()
+                                    .apply(PresentationCommand::SharedViewStaged(Some(shared)));
                                 self.open(dataset);
                             }
                             Ok(_) if self.accepts_connection(connection_generation, &origin) => {
@@ -1535,7 +1472,7 @@ impl Session {
                             Err(message)
                                 if self.accepts_connection(connection_generation, &origin) =>
                             {
-                                self.fail(message)
+                                self.fail(message.to_string())
                             }
                             Err(_) => return,
                         }
@@ -1555,7 +1492,7 @@ impl Session {
                 }
                 Ok(_) => {}
                 Err(message) if self.accepts_connection(connection_generation, &origin) => {
-                    self.fail(message)
+                    self.fail(message.to_string())
                 }
                 Err(_) => {}
             }
@@ -1564,30 +1501,80 @@ impl Session {
 
     pub fn rescan_datasets(self, full: bool) {
         let origin = self.origin.get_untracked();
+        let connection_generation = self.connection_generation.get_value();
+        let request_generation = self
+            .catalog_refresh_generation
+            .get_value()
+            .wrapping_add(1)
+            .max(1);
+        self.catalog_refresh_generation
+            .set_value(request_generation);
         self.status.set(if full {
             "Starting full catalog audit…".into()
         } else {
             "Starting incremental catalog scan…".into()
         });
         spawn_local(async move {
-            match post_json::<CatalogScanStatus, _>(&datasets_rescan_url(&origin, full), &()).await
-            {
+            let empty = newvolim_protocol::NoParameters {};
+            let rescan = api::route_target::<newvolim_api_contracts::endpoints::LegacyDatasetsRescan>(
+                &origin,
+                &empty,
+                &newvolim_api_contracts::endpoints::CatalogRescanQuery { full },
+            );
+            let result = match rescan {
+                Ok(target) => post_route(&target, &()).await,
+                Err(error) => Err(error.into()),
+            };
+            match result {
                 Ok(mut scan) => {
                     while scan.running {
+                        if !self.accepts_connection(connection_generation, &origin)
+                            || self.catalog_refresh_generation.get_value() != request_generation
+                        {
+                            return;
+                        }
                         self.status.set(format!("Catalog: {}…", scan.phase));
                         gloo_timers::future::TimeoutFuture::new(250).await;
-                        match get_json::<CatalogScanStatus>(&datasets_rescan_url(&origin, false))
-                            .await
-                        {
-                            Ok(next) => scan = next,
-                            Err(message) => return self.fail(message),
+                        let status = api::route_target::<
+                            newvolim_api_contracts::endpoints::LegacyDatasetsScanStatus,
+                        >(&origin, &empty, &empty);
+                        match match status {
+                            Ok(target) => get_route(&target).await,
+                            Err(error) => Err(error.into()),
+                        } {
+                            Ok(next)
+                                if self.accepts_connection(connection_generation, &origin)
+                                    && self.catalog_refresh_generation.get_value()
+                                        == request_generation =>
+                            {
+                                scan = next
+                            }
+                            Ok(_) | Err(_)
+                                if !self.accepts_connection(connection_generation, &origin)
+                                    || self.catalog_refresh_generation.get_value()
+                                        != request_generation =>
+                            {
+                                return
+                            }
+                            Ok(_) => return,
+                            Err(message) => return self.fail(message.to_string()),
                         }
                     }
                     if let Some(message) = scan.error {
-                        return self.fail(message);
+                        return self.fail(message.to_string());
                     }
-                    match get_json::<DatasetList>(&datasets_url(&origin)).await {
-                        Ok(list) => {
+                    let datasets = api::route_target::<
+                        newvolim_api_contracts::endpoints::ListDatasets,
+                    >(&origin, &empty, &empty);
+                    match match datasets {
+                        Ok(target) => get_route(&target).await,
+                        Err(error) => Err(error.into()),
+                    } {
+                        Ok(list)
+                            if self.accepts_connection(connection_generation, &origin)
+                                && self.catalog_refresh_generation.get_value()
+                                    == request_generation =>
+                        {
                             let count = list.entries.len();
                             self.apply_dataset_list(list);
                             self.status.set(format!(
@@ -1597,10 +1584,21 @@ impl Session {
                                 scan.metadata_loaded,
                             ));
                         }
-                        Err(message) => self.fail(message),
+                        Ok(_) | Err(_)
+                            if !self.accepts_connection(connection_generation, &origin)
+                                || self.catalog_refresh_generation.get_value()
+                                    != request_generation => {}
+                        Ok(_) => {}
+                        Err(message) => self.fail(message.to_string()),
                     }
                 }
-                Err(message) => self.fail(message),
+                Err(message)
+                    if self.accepts_connection(connection_generation, &origin)
+                        && self.catalog_refresh_generation.get_value() == request_generation =>
+                {
+                    self.fail(message.to_string())
+                }
+                Err(_) => {}
             }
         });
     }
@@ -1608,15 +1606,16 @@ impl Session {
     pub fn open(self, name: String) {
         if self.dataset.get_untracked().as_ref() == Some(&name) {
             let remount = self.route.page.get_untracked() != WorkspacePage::Dataset;
-            self.route.page.set(WorkspacePage::Dataset);
+            self.route
+                .apply(RouteCommand::PageOpened(WorkspacePage::Dataset));
             update_workspace_url(WorkspacePage::Dataset, Some(&name), None);
             if remount {
                 // `<Show>` replaces the complete viewer subtree on workspace-page changes. Its
                 // new canvas has no pixels even though semantic presentation state survived.
-                self.render.volume_presented_key.set(None);
+                self.render_store()
+                    .apply(RenderCommand::PresentedKeyChanged(None));
                 request_animation_frame(move || {
                     self.repaint_cached_volume_frame();
-                    self.request_orthogonal();
                     self.request_volume();
                 });
             }
@@ -1640,27 +1639,48 @@ impl Session {
             }
         });
         save_open_datasets(&self.open_datasets.get_untracked());
-        self.route.page.set(WorkspacePage::Dataset);
+        self.route
+            .apply(RouteCommand::PageOpened(WorkspacePage::Dataset));
         self.dataset.set(Some(name.clone()));
-        self.workspace
-            .activate(record.id, record.publication_version, record.fingerprint);
+        let authority = crate::dataset_workspace::DatasetAuthority {
+            origin: self.origin.get_untracked(),
+            dataset_id: record.id,
+            publication: record.publication_version,
+            source_revision: record.fingerprint,
+        };
+        let mut next_generation = None;
+        self.tab_owners.update_value(|owners| {
+            next_generation = Some(owners.next_generation(&authority));
+        });
+        let tab_id = DatasetTabId {
+            authority,
+            tab_generation: next_generation.expect("tab owner registry is live"),
+        };
+        self.tab_owners.update_value(|owners| {
+            owners.activate(tab_id);
+        });
+        let had_cached = self.workspace_store().voxel_shape.get_untracked().is_some();
         update_workspace_url(WorkspacePage::Dataset, Some(&name), None);
         // The first orthogonal response decides whether this dataset has a volume. Starting from
         // Grid makes a later 3D dataset predictable without speculatively rendering one now.
-        self.view_mode.set(ViewMode::Grid);
-        self.pane_preset.set(PanePreset::VolumeReview);
-        self.previous_preset.set_value(None);
+        if !had_cached {
+            self.presentation_store()
+                .apply(PresentationCommand::ViewSelected(ViewMode::Grid));
+            self.presentation_store()
+                .apply(PresentationCommand::PaneLayoutSelected(
+                    PanePreset::VolumeReview,
+                ));
+            self.presentation_store()
+                .apply(PresentationCommand::PreviousPaneRemembered(None));
+        }
         self.error.set(None);
-        self.volume_unrenderable.set(None);
+        self.dataset_runtime()
+            .apply(DatasetRuntimeCommand::VolumeAvailabilityChanged(None));
         self.status.set(format!("Opening {name}…"));
-        let cached = self.restore_cached_tab(&name);
-        let had_cached = cached.is_some();
-        self.presentation
-            .pending_default_view
-            .set_value(!had_cached && self.presentation.pending_shared_view.get_value().is_none());
-        self.tab_workspaces.update_value(|tabs| {
-            tabs.begin_open(name.clone(), cached.clone());
-        });
+        self.presentation_store()
+            .apply(PresentationCommand::DefaultViewPending(
+                !had_cached && self.presentation_store().pending_shared_view().is_none(),
+            ));
         self.refresh_layers();
         self.refresh_movies();
         self.refresh_bookmarks();
@@ -1671,8 +1691,7 @@ impl Session {
             self.refresh_settings();
         }
         self.open_socket();
-        if let Some(snapshot) = cached {
-            self.apply_viewer_snapshot(snapshot);
+        if had_cached {
             self.status.set(format!(
                 "Restored cached view for {name}; refreshing metadata…"
             ));
@@ -1680,7 +1699,6 @@ impl Session {
         // The panes mount on the next frame; ask for the first frames at their real sizes. The
         // first orthogonal reply brings the voxel shape and a centred crosshair.
         request_animation_frame(move || {
-            self.request_orthogonal();
             if had_cached {
                 self.repaint_cached_volume_frame();
                 self.request_volume();
@@ -1700,13 +1718,12 @@ impl Session {
         self.open_datasets
             .update(|datasets| datasets.retain(|dataset| dataset != &name));
         save_open_datasets(&self.open_datasets.get_untracked());
-        self.tab_workspaces
-            .update_value(|tabs| tabs.remove_cached(&name));
         if active {
             if let Some(next) = self.open_datasets.get_untracked().last().cloned() {
                 self.open(next);
             } else {
-                self.route.page.set(WorkspacePage::Datasets);
+                self.route
+                    .apply(RouteCommand::PageOpened(WorkspacePage::Datasets));
                 update_workspace_url(WorkspacePage::Datasets, None, None);
             }
         }
@@ -1715,35 +1732,56 @@ impl Session {
     /// Submit `dataset.build-pyramid` for `dataset` and follow it from the viewer.
     pub fn build_pyramid_job(self, dataset: String) {
         let origin = self.origin.get_untracked();
+        let connection_generation = self.connection_generation.get_value();
+        let submit_generation = self
+            .pyramid_submit_generation
+            .get_value()
+            .wrapping_add(1)
+            .max(1);
+        self.pyramid_submit_generation.set_value(submit_generation);
         let request = JobSubmission::typed::<BuildPyramidJob>(
             dataset.clone(),
             &newvolim_protocol::BuildPyramidJobPayload::default(),
             JobOutputTarget::default(),
         )
         .expect("the built-in pyramid payload is serializable");
-        self.job_store.pyramid.set(Some(PyramidJobView {
+        self.job_store.track_pyramid(PyramidJobView {
             id: String::new(),
             dataset: dataset.clone(),
             state: JobLifecycleState::Accepted,
             percent: None,
             message: "Submitting…".into(),
-        }));
+        });
         spawn_local(async move {
-            match post_json::<JobSummary, _>(&jobs_url(&origin), &request).await {
-                Ok(summary) => {
-                    self.job_store.pyramid.set(Some(PyramidJobView {
+            let empty = newvolim_protocol::NoParameters {};
+            let submit = api::route_target::<newvolim_api_contracts::endpoints::SubmitJob>(
+                &origin, &empty, &empty,
+            );
+            match match submit {
+                Ok(target) => post_route(&target, &request).await,
+                Err(error) => Err(error.into()),
+            } {
+                Ok(summary)
+                    if self.accepts_connection(connection_generation, &origin)
+                        && self.pyramid_submit_generation.get_value() == submit_generation =>
+                {
+                    self.job_store.track_pyramid(PyramidJobView {
                         id: summary.id,
                         dataset,
                         state: summary.state,
                         percent: None,
                         message: summary.progress.message,
-                    }));
+                    });
                     self.refresh_jobs();
                 }
-                Err(message) => {
-                    self.job_store.pyramid.set(None);
-                    self.fail(message);
+                Err(message)
+                    if self.accepts_connection(connection_generation, &origin)
+                        && self.pyramid_submit_generation.get_value() == submit_generation =>
+                {
+                    self.job_store.clear_pyramid();
+                    self.fail(message.to_string());
                 }
+                _ => {}
             }
         });
     }
@@ -1760,30 +1798,29 @@ impl Session {
 
     /// The see-through depth: shown at once, sent latest-only, then the volume follows.
     pub fn set_depth_scale(self, scale: f32) {
-        self.depth_scale.set(scale);
+        self.dataset_runtime()
+            .apply(DatasetRuntimeCommand::DepthScaleChanged(scale));
         self.queue_settings();
     }
 
     pub fn set_timepoint(self, timepoint: u32) {
         let timepoint = timepoint.min(
-            self.workspace
+            self.workspace_store()
                 .timepoint_count
                 .get_untracked()
                 .saturating_sub(1),
         );
-        if timepoint == self.workspace.timepoint.get_untracked() {
+        if timepoint == self.workspace_store().timepoint.get_untracked() {
             return;
         }
-        self.workspace
-            .dispatch(DatasetCommand::SetTimepoint(timepoint));
-        self.tile_generation
-            .update(|generation| *generation = generation.wrapping_add(1));
+        self.workspace_store()
+            .commands()
+            .dispatch(DatasetCommand::TimepointSelected(timepoint));
+        self.dataset_runtime()
+            .apply(DatasetRuntimeCommand::TilesInvalidated);
         // Decoded chunks are immutable and keyed by source revision + timepoint. Retaining them
         // is safe and makes returning to a timepoint or another tab immediate.
         self.close_line_profile();
-        self.measurements
-            .profile_generation
-            .update_value(|generation| *generation = generation.wrapping_add(1));
         self.queue_settings();
         self.reload_timed_objects();
         self.on_tracking_timepoint();
@@ -1797,28 +1834,103 @@ impl Session {
         self.queue_settings();
     }
 
-    /// Plane canvases react directly to navigation and fetch raw source chunks. Kept as a narrow
-    /// invalidation hook while callers are migrated away from the old socket-frame vocabulary.
-    pub fn request_orthogonal(self) {
-        self.render.ortho_dirty.set_value(false);
-        self.tile_generation
-            .update(|generation| *generation = generation.wrapping_add(1));
+    /// Apply a feature presentation transition and execute its coalescible render effects in one
+    /// place. UI controls must not reproduce this invalidation sequence themselves.
+    pub(super) fn dispatch_feature(self, command: FeatureCommand) {
+        let Some(identity) = self.workspace_request_identity() else {
+            return;
+        };
+        let measurement = self.measurement_store();
+        let effects = self
+            .feature_store()
+            .dispatch(&command)
+            .merge(measurement.dispatch(&command));
+        if !measurement.enqueue_effects(effects) {
+            return;
+        }
+        spawn_local(async move {
+            // One browser turn coalesces pointer/slider bursts. Render and persistence paths are
+            // themselves generation guarded, so only this latest joined state can be published.
+            gloo_timers::future::TimeoutFuture::new(0).await;
+            if self.accepts_workspace_metadata(&identity) {
+                self.execute_feature_effects(measurement.take_effects());
+            } else {
+                measurement.take_effects();
+            }
+        });
+    }
+
+    fn execute_feature_effects(self, effects: FeatureEffects) {
+        if effects.label_presentation {
+            self.feature_store()
+                .dispatch_domain(FeatureDomainCommand::LabelPresentationChanged);
+        }
+        if effects.object_presentation {
+            self.measurement_store()
+                .apply(MeasurementCommand::ObjectPresentationChanged);
+        }
+        if effects.content_invalidation {
+            self.feature_store()
+                .dispatch_domain(FeatureDomainCommand::LabelPixelsChanged);
+        }
+        if effects.plane_redraw {
+            self.measurement_store()
+                .apply(MeasurementCommand::FeatureGenerationChanged);
+        }
+        if effects.marker_refresh {
+            self.measurement_store()
+                .apply(MeasurementCommand::ObjectMarkerCacheUpdated(None));
+        }
+        if effects.tracking_objects_reveal {
+            self.reveal_tracking_objects();
+        }
+        if effects.tracking_isolation_sync {
+            self.sync_tracking_isolation();
+        }
+        if effects.tracking_highlight {
+            self.highlight_track_label();
+        }
+        if effects.trail_reload {
+            self.reload_trails();
+        }
+        if effects.series_reload {
+            self.load_series();
+        }
+        if effects.lineage_series_reload
+            && self.feature_store().series().get_untracked().mode == SeriesMode::Lineage
+        {
+            self.load_series();
+        }
+        if effects.volume_rebuild {
+            self.request_volume();
+        }
+        if effects.persistence {
+            // queue_settings is generation based: rapid slider input persists only the newest
+            // joined presentation instead of spawning one write per DOM event.
+            self.queue_settings();
+        }
     }
 
     pub fn request_volume(self) {
         let Some(dataset) = self.dataset.get_untracked() else {
             return;
         };
-        if !self.view_mode.get_untracked().shows_volume() {
+        if !self
+            .presentation_store()
+            .view_mode()
+            .get_untracked()
+            .shows_volume()
+        {
             return;
         }
         // The server's storage assessment already says no route can draw this; trying the
         // browser, then each server route, only takes minutes to fail.
         let unrenderable = self
-            .image_volume_visible
+            .presentation_store()
+            .image_volume_visible()
             .get_untracked()
             .then(|| {
-                self.workspace
+                self.workspace_store()
                     .layers
                     .get_untracked()
                     .iter()
@@ -1826,20 +1938,22 @@ impl Session {
                     .find_map(|layer| layer.storage.as_ref()?.three_d_error.clone())
             })
             .flatten();
-        if self.volume_unrenderable.get_untracked() != unrenderable {
-            self.volume_unrenderable.set(unrenderable.clone());
+        if self.dataset_runtime().volume_unrenderable().get_untracked() != unrenderable {
+            self.dataset_runtime()
+                .apply(DatasetRuntimeCommand::VolumeAvailabilityChanged(
+                    unrenderable.clone(),
+                ));
         }
         if unrenderable.is_some() {
             return;
         }
-        if self.renderer.get_untracked() == Renderer::Browser {
+        if self.presentation_store().renderer().get_untracked() == Renderer::Browser {
             return self.render_in_browser(dataset);
         }
-        let interactive = self.render.volume_preview.get_value();
+        let interactive = self.render_store().volume_preview();
         let in_flight_interactive = self
-            .render
-            .volume_request_start
-            .get_value()
+            .render_store()
+            .volume_request_start()
             .filter(|request| self.active_volume_request_id() == Some(request.request_id))
             .is_some_and(|request| request.interactive);
         if self.active_volume_request_id().is_some()
@@ -1847,14 +1961,13 @@ impl Session {
             && !interactive
             && !in_flight_interactive
         {
-            self.render.volume_dirty.set_value(true);
+            self.render_store().apply(RenderCommand::VolumeInvalidated);
             return;
         }
         let profile_key = self.volume_interaction_profile_key();
         let profile = self
-            .render
-            .volume_interaction_profiles
-            .get_value()
+            .render_store()
+            .volume_interaction_profiles()
             .get(&profile_key)
             .copied()
             .unwrap_or(VolumeInteractionProfile {
@@ -1867,36 +1980,35 @@ impl Session {
         } else {
             1.0
         };
-        self.render
-            .volume_interactive_scale
-            .set_value(interactive_scale);
-        self.render
-            .volume_interaction_telemetry
-            .set_value(profile.telemetry);
+        self.render_store()
+            .apply(RenderCommand::InteractionProfileSelected {
+                scale: interactive_scale,
+                telemetry: profile.telemetry,
+            });
         let (width, height) = self
-            .render
-            .volume_pane
+            .render_store()
+            .volume_pane()
             .get_untracked()
             .map(|pane| {
                 // A server image is displayed by CSS and gains no additional information from
                 // device-pixel oversampling. On a 2× display the old policy rendered, encoded,
                 // transferred and decoded four times as many pixels. Browser WebGPU still needs
                 // the physical backing-store extent.
-                let size = match self.renderer.get_untracked() {
+                let size = match self.presentation_store().renderer().get_untracked() {
                     Renderer::Server => css_display_size(&pane),
                     Renderer::Browser => physical_size(&pane),
                 };
-                let size = self
-                    .presentation
-                    .movie
-                    .get_untracked()
-                    .map_or(size, |movie| {
-                        fit_size_to_aspect(
-                            size,
-                            movie.default_render.width,
-                            movie.default_render.height,
-                        )
-                    });
+                let size =
+                    self.presentation_store()
+                        .movie()
+                        .get_untracked()
+                        .map_or(size, |movie| {
+                            fit_size_to_aspect(
+                                size,
+                                movie.default_render.width,
+                                movie.default_render.height,
+                            )
+                        });
                 if interactive {
                     scaled_preview_size(size, interactive_scale)
                 } else {
@@ -1904,35 +2016,41 @@ impl Session {
                 }
             })
             .unwrap_or((256, 256));
-        let camera = self.camera.get_untracked();
+        let camera = self.presentation_store().camera().get_untracked();
         let focus_xyz = self
-            .workspace
+            .workspace_store()
             .voxel_shape
             .get_untracked()
             .map(|shape| normalized_focus_xyz(self.effective_volume_focus(), shape));
         let request_id = self.next_request_id();
         let presentation_key = self.frame_presentation_key();
-        let preview_already_presented = self.render.volume_presented_key.get_untracked().as_deref()
-            == Some(presentation_key.as_str());
+        let preview_already_presented = self
+            .render_store()
+            .volume_presented_key()
+            .get_untracked()
+            .as_ref()
+            == Some(&presentation_key);
         let started_ms = js_sys::Date::now();
         let input_started_ms = self
-            .render
-            .volume_input_started_ms
-            .get_value()
+            .render_store()
+            .volume_input_started_ms()
             .unwrap_or(started_ms);
         if !interactive {
-            self.render.volume_input_started_ms.set_value(None);
+            self.render_store()
+                .apply(RenderCommand::SettledInputStarted);
         }
         let lifecycle_token = self
-            .render
-            .volume_lifecycle
-            .try_update_value(|lifecycle| lifecycle.request(presentation_key.clone(), "server"))
-            .expect("volume lifecycle exists while the viewer is mounted");
-        self.render
-            .volume_request_start
-            .set_value(Some(VolumeRequestStart {
+            .render_store()
+            .request_volume(presentation_key.clone(), "server");
+        let owner_token = self
+            .tab_owners
+            .with_value(|owners| owners.active().map(|owner| owner.request_token()))
+            .expect("volume requests require an active dataset tab");
+        self.render_store()
+            .apply(RenderCommand::RequestTrackingStarted(VolumeRequestStart {
                 request_id,
                 lifecycle_token,
+                owner_token,
                 presentation_key: presentation_key.clone(),
                 input_started_ms,
                 started_ms,
@@ -1940,7 +2058,8 @@ impl Session {
                 scale: if interactive { interactive_scale } else { 1.0 },
                 profile_key,
             }));
-        self.render.volume_dirty.set_value(false);
+        self.render_store()
+            .apply(RenderCommand::VolumeSchedulingStarted);
         self.update_busy();
         let mut movie_scene = self.frame_volume_scene();
         // Camera is carried by the fixed render message. Keeping it out of scene identity is what
@@ -1957,31 +2076,30 @@ impl Session {
             instance_overlays: self.instance_overlay_requests(),
             movie_scene,
         };
-        let scene_revision = match self.render.volume_wire_scene.get_value() {
+        let scene_revision = match self.render_store().volume_wire_scene() {
             Some((revision, installed)) if installed == scene => revision,
             _ => {
-                let revision = self.render.next_volume_scene_revision.get_value().max(1);
-                self.render
-                    .next_volume_scene_revision
-                    .set_value(revision.wrapping_add(1).max(1));
+                let revision = self.render_store().allocate_scene_revision();
                 let message = BinarySetVolumeScene {
                     scene_revision: revision,
                     scene: scene.clone(),
                 };
-                match message.encode() {
-                    Ok(bytes) => self.socket_send_binary(bytes),
+                match self.socket_send_binary(FrameSocketBinaryCommand::SetVolumeScene(message)) {
+                    Ok(()) => {}
                     Err(error) => {
-                        self.render.volume_lifecycle.update_value(|lifecycle| {
-                            lifecycle.fail(lifecycle_token, &presentation_key, error.clone());
-                        });
-                        self.render.volume_request_start.set_value(None);
+                        self.render_store().apply(RenderCommand::LifecycleFailed(
+                            lifecycle_token,
+                            presentation_key.clone(),
+                            error.clone(),
+                        ));
+                        self.render_store()
+                            .apply(RenderCommand::RequestTrackingFinished);
                         self.update_busy();
-                        return self.fail(error);
+                        return self.fail(error.to_string());
                     }
                 }
-                self.render
-                    .volume_wire_scene
-                    .set_value(Some((revision, scene)));
+                self.render_store()
+                    .apply(RenderCommand::SocketSceneInstalled(revision, scene));
                 revision
             }
         };
@@ -2003,17 +2121,24 @@ impl Session {
             orientation: camera.orientation,
             render_intent,
             depth: false,
-            lossy_interactive: interactive && self.lossy_interactive_volume.get_untracked(),
+            lossy_interactive: interactive
+                && self
+                    .presentation_store()
+                    .lossy_interactive_volume()
+                    .get_untracked(),
         };
-        match request.encode() {
-            Ok(bytes) => self.socket_send_binary(bytes),
+        match self.socket_send_binary(FrameSocketBinaryCommand::RenderVolume(request)) {
+            Ok(()) => {}
             Err(error) => {
-                self.render.volume_lifecycle.update_value(|lifecycle| {
-                    lifecycle.fail(lifecycle_token, &presentation_key, error.clone());
-                });
-                self.render.volume_request_start.set_value(None);
+                self.render_store().apply(RenderCommand::LifecycleFailed(
+                    lifecycle_token,
+                    presentation_key.clone(),
+                    error.clone(),
+                ));
+                self.render_store()
+                    .apply(RenderCommand::RequestTrackingFinished);
                 self.update_busy();
-                self.fail(error);
+                self.fail(error.to_string());
             }
         }
     }
@@ -2021,24 +2146,30 @@ impl Session {
     /// Move the crosshair to a voxel (from the sliders or the orientation box): the focus goes
     /// to that voxel's centre.
     pub fn move_crosshair(self, next: [u32; 3]) {
-        let Some(shape) = self.workspace.voxel_shape.get_untracked() else {
+        let Some(shape) = self.workspace_store().voxel_shape.get_untracked() else {
             return;
         };
         let clamped = VoxelIndex::clamped(next, shape);
         let next_focus = clamped.center().into_array();
         let clamped = clamped.into_array();
-        let moved = self.workspace.focus.get_untracked() != next_focus;
-        self.workspace
-            .dispatch(DatasetCommand::SetFocus(next_focus));
-        if clamped != self.workspace.crosshair.get_untracked() {
-            self.workspace
-                .dispatch(DatasetCommand::SetCrosshair(clamped));
+        let moved = self.workspace_store().focus.get_untracked() != next_focus;
+        self.workspace_store()
+            .commands()
+            .dispatch(DatasetCommand::FocusMoved(next_focus));
+        if clamped != self.workspace_store().crosshair.get_untracked() {
+            self.workspace_store()
+                .commands()
+                .dispatch(DatasetCommand::CrosshairMoved(clamped));
             self.show_cached_sam_propagation_slice(clamped[2]);
-            if !self.uses_plane_tile_cache() {
-                self.request_orthogonal();
-            }
+            if !self.uses_plane_tile_cache() {}
         }
-        if moved && self.view_mode.get_untracked().shows_volume() {
+        if moved
+            && self
+                .presentation_store()
+                .view_mode()
+                .get_untracked()
+                .shows_volume()
+        {
             self.request_interactive_volume();
         }
     }
@@ -2046,34 +2177,51 @@ impl Session {
     /// Move the focus continuously (a pan): the crosshair follows as its floor, and the slices
     /// are re-cut only when that integer changes.
     pub fn set_focus(self, next: [f64; 3]) {
-        let Some(shape) = self.workspace.voxel_shape.get_untracked() else {
+        let Some(shape) = self.workspace_store().voxel_shape.get_untracked() else {
             return;
         };
         let clamped = VoxelFocus::clamped(next, shape);
         let crosshair = clamped.containing_voxel(shape).into_array();
         let clamped = clamped.into_array();
-        let moved = self.workspace.focus.get_untracked() != clamped;
-        self.workspace.focus.set(clamped);
-        if crosshair != self.workspace.crosshair.get_untracked() {
-            self.workspace.crosshair.set(crosshair);
+        let moved = self.workspace_store().focus.get_untracked() != clamped;
+        self.workspace_store()
+            .commands()
+            .dispatch(DatasetCommand::FocusMoved(clamped));
+        if crosshair != self.workspace_store().crosshair.get_untracked() {
+            self.workspace_store()
+                .commands()
+                .dispatch(DatasetCommand::CrosshairMoved(crosshair));
             self.show_cached_sam_propagation_slice(crosshair[2]);
-            if !self.uses_plane_tile_cache() {
-                self.request_orthogonal();
-            }
+            if !self.uses_plane_tile_cache() {}
         }
-        if moved && self.view_mode.get_untracked().shows_volume() {
+        if moved
+            && self
+                .presentation_store()
+                .view_mode()
+                .get_untracked()
+                .shows_volume()
+        {
             self.request_interactive_volume();
         }
     }
 
     pub fn set_volume_center_locked(self, locked: bool) {
-        if locked == self.volume_center_locked.get_untracked() {
+        if locked
+            == self
+                .presentation_store()
+                .volume_center_locked()
+                .get_untracked()
+        {
             return;
         }
         // Seed the independent target from the point that is currently on screen. Re-enabling
         // the lock deliberately snaps the volume back to the linked slice crosshair.
-        self.volume_focus.set(self.effective_volume_focus());
-        self.volume_center_locked.set(locked);
+        self.presentation_store()
+            .apply(PresentationCommand::VolumeFocusChanged(
+                self.effective_volume_focus(),
+            ));
+        self.presentation_store()
+            .apply(PresentationCommand::VolumeCenterLockChanged(locked));
         self.request_interactive_volume();
     }
 
@@ -2084,20 +2232,20 @@ impl Session {
         if dx == 0 && dy == 0 {
             return;
         }
-        let Some(shape) = self.workspace.voxel_shape.get_untracked() else {
+        let Some(shape) = self.workspace_store().voxel_shape.get_untracked() else {
             return;
         };
         let (width, height) = self
-            .render
-            .volume_pane
+            .render_store()
+            .volume_pane()
             .get_untracked()
             .map(|pane| physical_size(&pane))
             .unwrap_or((256, 256));
         let short_side = width.min(height).max(1) as f64;
-        let camera = self.camera.get_untracked();
+        let camera = self.presentation_store().camera().get_untracked();
         let right = rotate_xyz(camera.orientation, [1.0, 0.0, 0.0]);
         let up = rotate_xyz(camera.orientation, [0.0, 1.0, 0.0]);
-        let spacing = self.workspace.voxel_spacing.get_untracked();
+        let spacing = self.workspace_store().voxel_spacing.get_untracked();
         let physical_extent: [f64; 3] =
             std::array::from_fn(|axis| f64::from(shape[axis].max(1)) * spacing[axis].max(1e-12));
         let longest_extent = physical_extent.iter().copied().fold(0.0_f64, f64::max);
@@ -2116,8 +2264,10 @@ impl Session {
         if next == current {
             return;
         }
-        self.volume_focus.set(next);
-        self.volume_center_locked.set(false);
+        self.presentation_store()
+            .apply(PresentationCommand::VolumeFocusChanged(next));
+        self.presentation_store()
+            .apply(PresentationCommand::VolumeCenterLockChanged(false));
         self.request_interactive_volume();
     }
 
@@ -2125,8 +2275,10 @@ impl Session {
         if dx == 0 && dy == 0 {
             return;
         }
-        self.camera
-            .update(|camera| camera.orientation = drag_orientation(camera.orientation, dx, dy));
+        let mut camera = self.presentation_store().camera().get_untracked();
+        camera.orientation = drag_orientation(camera.orientation, dx, dy);
+        self.presentation_store()
+            .apply(PresentationCommand::CameraChanged(camera));
         self.request_interactive_volume();
     }
 
@@ -2135,85 +2287,86 @@ impl Session {
             return;
         }
         let degrees = degrees.clamp(-180.0, 180.0);
-        self.camera.update(|camera| {
-            let delta = (degrees - camera.roll_degrees).to_radians();
-            camera.orientation = roll_orientation(camera.orientation, delta);
-            camera.roll_degrees = degrees;
-        });
+        let mut camera = self.presentation_store().camera().get_untracked();
+        let delta = (degrees - camera.roll_degrees).to_radians();
+        camera.orientation = roll_orientation(camera.orientation, delta);
+        camera.roll_degrees = degrees;
+        self.presentation_store()
+            .apply(PresentationCommand::CameraChanged(camera));
         self.request_interactive_volume();
     }
 
     pub fn zoom_by(self, factor: f32) {
-        self.camera
-            .update(|camera| camera.zoom = (camera.zoom * factor).max(MIN_VOLUME_ZOOM));
+        let mut camera = self.presentation_store().camera().get_untracked();
+        camera.zoom = (camera.zoom * factor).max(MIN_VOLUME_ZOOM);
+        self.presentation_store()
+            .apply(PresentationCommand::CameraChanged(camera));
         self.request_interactive_volume();
     }
 
     pub fn set_renderer(self, renderer: Renderer) {
         self.notice.set(None);
-        if self.renderer.get_untracked() != renderer {
-            self.renderer.set(renderer);
+        if self.presentation_store().renderer().get_untracked() != renderer {
+            self.presentation_store()
+                .apply(PresentationCommand::RendererSelected(renderer));
             self.request_volume();
         }
     }
 
     pub fn set_view_mode(self, mode: ViewMode) {
         self.notice.set(None);
-        self.view_mode.set(mode);
-        if self.measurements.gate_editor.get_untracked().is_none()
-            && self.pane_preset.get_untracked() != PanePreset::TwoDProfile
+        self.presentation_store()
+            .apply(PresentationCommand::ViewSelected(mode));
+        if self
+            .measurement_store()
+            .gate_editor()
+            .get_untracked()
+            .is_none()
+            && self.presentation_store().pane_preset().get_untracked() != PanePreset::TwoDProfile
         {
             if matches!(mode, ViewMode::Grid | ViewMode::Volume) {
-                self.pane_preset.set(PanePreset::VolumeReview);
+                self.presentation_store()
+                    .apply(PresentationCommand::PaneLayoutSelected(
+                        PanePreset::VolumeReview,
+                    ));
             } else if mode == ViewMode::Xy
                 && self
-                    .workspace
+                    .workspace_store()
                     .voxel_shape
                     .get_untracked()
                     .is_some_and(|shape| shape[2] == 1)
             {
-                self.pane_preset.set(PanePreset::TwoDReview);
+                self.presentation_store()
+                    .apply(PresentationCommand::PaneLayoutSelected(
+                        PanePreset::TwoDReview,
+                    ));
             }
         }
         // The mode's classes and hidden panes must reach browser layout before anything reads
         // clientWidth/clientHeight for the replacement geometry.
         request_animation_frame(move || {
             self.layout_tick.update(|tick| *tick += 1);
-            self.request_orthogonal();
             self.request_volume();
         });
     }
 
     /// One channel edit: shown at once, sent latest-only, then both frames follow.
     pub fn set_channel(self, layer_id: u64, channel: usize, state: ChannelStateInput) {
-        self.workspace.layers.update(|layers| {
-            if let Some(slot) = layers
-                .iter_mut()
-                .find(|layer| layer.layer_id == layer_id)
-                .and_then(|layer| layer.channels.get_mut(channel))
-            {
-                if slot.enabled != state.enabled
-                    || slot.color_srgb != state.color_srgb
-                    || slot.opacity != state.opacity
-                    || slot.inverted != state.inverted
-                {
-                    self.render.channel_tile_dirty.set_value(true);
-                }
-                slot.enabled = state.enabled;
-                slot.color_srgb = state.color_srgb;
-                slot.window_start = state.window_start;
-                slot.window_end = state.window_end;
-                slot.opacity = state.opacity;
-                slot.inverted = state.inverted;
-            }
-        });
+        if self
+            .workspace_store()
+            .channel_changed(layer_id, channel, state.clone())
+        {
+            self.render_store()
+                .apply(RenderCommand::ChannelTilesInvalidated);
+        }
         let edit = ChannelEdit {
             layer_id,
             channel,
             state,
         };
-        if self.render.channel_inflight.get_value() {
-            self.render.channel_dirty.set_value(Some(edit));
+        if self.render_store().channel_inflight() {
+            self.render_store()
+                .apply(RenderCommand::ChannelQueued(edit));
             return;
         }
         self.post_channel(edit);
@@ -2225,60 +2378,59 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        self.workspace.layers.update(|layers| {
-            if let Some(layer) = layers.iter_mut().find(|layer| layer.layer_id == layer_id) {
-                layer.visible = visible;
-            }
-        });
-        let url =
-            layer_visibility_url(&self.origin.get_untracked(), &identity.route_name, layer_id);
+        self.workspace_store()
+            .layer_visibility_changed(layer_id, visible);
         spawn_local(async move {
-            match put_json::<Vec<LayerChannelSummary>, _>(&url, &LayerVisibility { visible }).await
-            {
+            let result = async {
+                let target = api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyDisplayLayerVisibility,
+                >(
+                    &identity.origin,
+                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                        dataset: identity.route_name.clone(),
+                        layer: layer_id,
+                    },
+                    &newvolim_protocol::NoParameters {},
+                )?;
+                put_route(&target, &LayerVisibility { visible }).await
+            }
+            .await;
+            match result {
                 Ok(layers) => {
                     if self.accepts_workspace_request(&identity) {
-                        self.workspace.layers.set(layers);
+                        self.workspace_store().image_layers_loaded(layers);
                         self.error.set(None);
                     }
                 }
-                Err(message) if self.accepts_workspace_request(&identity) => self.fail(message),
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.fail(message.to_string())
+                }
                 Err(_) => return,
             }
             if !self.accepts_workspace_request(&identity) {
                 return;
             }
-            self.volume_unrenderable.set(None);
-            self.tile_generation
-                .update(|generation| *generation = generation.wrapping_add(1));
+            self.dataset_runtime()
+                .apply(DatasetRuntimeCommand::VolumeAvailabilityChanged(None));
+            self.dataset_runtime()
+                .apply(DatasetRuntimeCommand::TilesInvalidated);
             self.queue_sam_work_area_save();
-            self.request_orthogonal();
             self.request_volume();
         });
-    }
-
-    /// Whether any image layer is shown with at least one enabled channel; with none, panes
-    /// draw overlays alone (a layer whose channels are all switched off counts as hidden).
-    pub fn any_image_visible(self) -> bool {
-        self.workspace.layers.with(|layers| {
-            layers
-                .iter()
-                .any(|layer| layer.visible && layer.channels.iter().any(|channel| channel.enabled))
-        })
     }
 
     pub fn set_slice_window(self, layer_id: u64, channel: usize, window: [f64; 2]) {
         if !window.iter().all(|value| value.is_finite()) || window[0] >= window[1] {
             return;
         }
-        self.workspace.slice_windows.update(|windows| {
-            windows.insert((layer_id, channel), window);
-        });
-        self.tile_generation
-            .update(|generation| *generation = generation.wrapping_add(1));
+        self.workspace_store()
+            .slice_window_changed((layer_id, channel), window);
+        self.dataset_runtime()
+            .apply(DatasetRuntimeCommand::TilesInvalidated);
         self.queue_sam_work_area_save();
         // The same transfer function drives slices and volumes. Persist it through the normal
         // channel edit path so the server renderer and browser scene planner see the same LUT.
-        let state = self.workspace.layers.with_untracked(|layers| {
+        let state = self.workspace_store().layers.with_untracked(|layers| {
             layers
                 .iter()
                 .find(|layer| layer.layer_id == layer_id)
@@ -2306,33 +2458,18 @@ impl Session {
         mode: &str,
         default_isovalue: f32,
     ) {
-        let key = (layer_id, channel);
-        self.workspace.volume_channel_exclusions.update(|excluded| {
-            if mode == "hidden" {
-                excluded.insert(key);
-            } else {
-                excluded.remove(&key);
-            }
-        });
-        self.workspace
-            .volume_channel_isosurfaces
-            .update(|isosurfaces| {
-                if mode == "isosurface" {
-                    isosurfaces.entry(key).or_insert(default_isovalue);
-                } else {
-                    isosurfaces.remove(&key);
-                }
-            });
+        self.workspace_store().volume_channel_mode_changed(
+            (layer_id, channel),
+            mode,
+            default_isovalue,
+        );
         self.request_volume();
     }
 
     pub fn set_volume_channel_isovalue(self, layer_id: u64, channel: usize, value: f32) {
         if value.is_finite() {
-            self.workspace
-                .volume_channel_isosurfaces
-                .update(|isosurfaces| {
-                    isosurfaces.insert((layer_id, channel), value);
-                });
+            self.workspace_store()
+                .volume_isosurface_changed((layer_id, channel), value);
             self.request_volume();
         }
     }
@@ -2341,29 +2478,38 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let url = layers_url(&self.origin.get_untracked(), &identity.route_name);
         let instance_id = format!(
             "image-{:.0}-{}",
             js_sys::Date::now(),
-            self.workspace.layers.get_untracked().len()
+            self.workspace_store().layers.get_untracked().len()
         );
         self.status.set(format!("Adding layer {layer_dataset}…"));
         spawn_local(async move {
-            match post_json::<Vec<LayerChannelSummary>, _>(
-                &url,
-                &ImageInstanceAddRequest {
-                    dataset_id: layer_dataset,
-                    instance_id,
-                },
-            )
-            .await
-            {
+            let request = ImageInstanceAddRequest {
+                dataset_id: layer_dataset,
+                instance_id,
+            };
+            let result = async {
+                let target =
+                    api::route_target::<newvolim_api_contracts::endpoints::LegacyDisplayLayerAdd>(
+                        &identity.origin,
+                        &newvolim_api_contracts::endpoints::DatasetPath {
+                            dataset: identity.route_name.clone(),
+                        },
+                        &newvolim_protocol::NoParameters {},
+                    )?;
+                post_route(&target, &request).await
+            }
+            .await;
+            match result {
                 Ok(layers) => {
                     if self.accepts_workspace_request(&identity) {
                         self.image_layers_changed(layers, "Layer added");
                     }
                 }
-                Err(message) if self.accepts_workspace_request(&identity) => self.fail(message),
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.fail(message.to_string())
+                }
                 Err(_) => {}
             }
         });
@@ -2373,14 +2519,29 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let url = layer_url(&self.origin.get_untracked(), &identity.route_name, layer_id);
         spawn_local(async move {
-            match delete_json::<Vec<LayerChannelSummary>>(&url).await {
+            let result = async {
+                let target = api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyDisplayLayerRemove,
+                >(
+                    &identity.origin,
+                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                        dataset: identity.route_name.clone(),
+                        layer: layer_id,
+                    },
+                    &newvolim_protocol::NoParameters {},
+                )?;
+                delete_route(&target).await
+            }
+            .await;
+            match result {
                 Ok(layers) if self.accepts_workspace_request(&identity) => {
                     self.image_layers_changed(layers, "Image removed")
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => self.fail(message),
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.fail(message.to_string())
+                }
                 Err(_) => {}
             }
         });
@@ -2390,45 +2551,29 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let url = layer_order_url(&self.origin.get_untracked(), &identity.route_name, layer_id);
         spawn_local(async move {
-            match put_json::<Vec<LayerChannelSummary>, _>(
-                &url,
-                &ImageInstanceOrderEdit { direction },
-            )
-            .await
-            {
+            let result = async {
+                let target = api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyDisplayLayerOrder,
+                >(
+                    &identity.origin,
+                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                        dataset: identity.route_name.clone(),
+                        layer: layer_id,
+                    },
+                    &newvolim_protocol::NoParameters {},
+                )?;
+                put_route(&target, &ImageInstanceOrderEdit { direction }).await
+            }
+            .await;
+            match result {
                 Ok(layers) if self.accepts_workspace_request(&identity) => {
                     self.image_layers_changed(layers, "Image order changed")
                 }
                 Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => self.fail(message),
-                Err(_) => {}
-            }
-        });
-    }
-
-    pub fn set_image_layer_translation(self, layer_id: u64, translation_xyz: [f64; 3]) {
-        let Some(identity) = self.workspace_request_identity() else {
-            return;
-        };
-        if translation_xyz.iter().any(|value| !value.is_finite()) {
-            self.fail("Image translation must contain three finite numbers");
-            return;
-        }
-        let url = layer_transform_url(&self.origin.get_untracked(), &identity.route_name, layer_id);
-        spawn_local(async move {
-            match put_json::<Vec<LayerChannelSummary>, _>(
-                &url,
-                &ImageInstanceTransformEdit { translation_xyz },
-            )
-            .await
-            {
-                Ok(layers) if self.accepts_workspace_request(&identity) => {
-                    self.image_layers_changed(layers, "Image placement changed")
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.fail(message.to_string())
                 }
-                Ok(_) => {}
-                Err(message) if self.accepts_workspace_request(&identity) => self.fail(message),
                 Err(_) => {}
             }
         });
@@ -2497,8 +2642,17 @@ async fn fetch_chunks(
     client: &mut newvolim_residency::ClientResidency,
     missing: &[newvolim_residency::ChunkRequest],
     batch_generation: u64,
+    render_stream: newvolim_protocol::RenderStreamId,
 ) -> Result<(), String> {
-    fetch_chunk_requests(origin, dataset, client.cache(), missing, batch_generation).await
+    fetch_chunk_requests(
+        origin,
+        dataset,
+        client.cache(),
+        missing,
+        batch_generation,
+        render_stream,
+    )
+    .await
 }
 
 /// The server's storage refusals (`newvolim_portable::render_budget`) start with these; an HTTP
@@ -2568,131 +2722,6 @@ fn projected_annotations_from_words(
         .collect()
 }
 
-// ---- HTTP -------------------------------------------------------------------------------
-
-fn csrf_token() -> Option<String> {
-    window()
-        .document()?
-        .dyn_into::<web_sys::HtmlDocument>()
-        .ok()?
-        .cookie()
-        .ok()?
-        .split(';')
-        .map(str::trim)
-        .find_map(|item| item.strip_prefix("rozt_csrf=").map(str::to_owned))
-}
-
-fn view_get(url: &str) -> gloo_net::http::RequestBuilder {
-    gloo_net::http::Request::get(url).header("x-rozt-view", &view_scope())
-}
-
-fn mutation_request(request: gloo_net::http::RequestBuilder) -> gloo_net::http::RequestBuilder {
-    let request = request.header("x-rozt-view", &view_scope());
-    match csrf_token() {
-        Some(token) => request.header("x-rozt-csrf", &token),
-        None => request,
-    }
-}
-
-fn download_bytes(bytes: &[u8], filename: &str) -> Result<(), String> {
-    let array = js_sys::Uint8Array::from(bytes);
-    let parts = js_sys::Array::new();
-    parts.push(&array);
-    let blob = web_sys::Blob::new_with_u8_array_sequence(&parts).map_err(js_error)?;
-    let url = web_sys::Url::create_object_url_with_blob(&blob).map_err(js_error)?;
-    let document = window().document().ok_or("browser has no document")?;
-    let anchor = document
-        .create_element("a")
-        .map_err(js_error)?
-        .dyn_into::<web_sys::HtmlAnchorElement>()
-        .map_err(|_| "could not create a download link".to_owned())?;
-    anchor.set_href(&url);
-    anchor.set_download(filename);
-    anchor.click();
-    web_sys::Url::revoke_object_url(&url).map_err(js_error)
-}
-
-async fn post_bytes<B: serde::Serialize>(url: &str, body: &B) -> Result<Vec<u8>, String> {
-    let request = mutation_request(gloo_net::http::Request::post(url))
-        .json(body)
-        .map_err(|error| format!("POST {url}: {error}"))?;
-    let response = request
-        .send()
-        .await
-        .map_err(|error| format!("POST {url}: {error}"))?;
-    if !response.ok() {
-        return Err(format!(
-            "POST {url}: {} {}",
-            response.status(),
-            response.text().await.unwrap_or_default()
-        ));
-    }
-    response
-        .binary()
-        .await
-        .map_err(|error| format!("POST {url}: {error}"))
-}
-
-async fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
-    let response = view_get(url)
-        .send()
-        .await
-        .map_err(|error| format!("GET {url}: {error}"))?;
-    if !response.ok() {
-        return Err(format!(
-            "GET {url}: {} {}",
-            response.status(),
-            response.text().await.unwrap_or_default()
-        ));
-    }
-    response
-        .json::<T>()
-        .await
-        .map_err(|error| format!("GET {url}: {error}"))
-}
-
-async fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let response = view_get(url)
-        .send()
-        .await
-        .map_err(|error| format!("GET {url}: {error}"))?;
-    if !response.ok() {
-        return Err(format!(
-            "GET {url}: {} {}",
-            response.status(),
-            response.text().await.unwrap_or_default()
-        ));
-    }
-    response
-        .binary()
-        .await
-        .map_err(|error| format!("GET {url}: {error}"))
-}
-
-async fn post_json<T: serde::de::DeserializeOwned, B: serde::Serialize>(
-    url: &str,
-    body: &B,
-) -> Result<T, String> {
-    let request = mutation_request(gloo_net::http::Request::post(url))
-        .json(body)
-        .map_err(|error| format!("POST {url}: {error}"))?;
-    let response = request
-        .send()
-        .await
-        .map_err(|error| format!("POST {url}: {error}"))?;
-    if !response.ok() {
-        return Err(format!(
-            "POST {url}: {} {}",
-            response.status(),
-            response.text().await.unwrap_or_default()
-        ));
-    }
-    response
-        .json::<T>()
-        .await
-        .map_err(|error| format!("POST {url}: {error}"))
-}
-
 async fn upload_and_submit_conversion(
     origin: String,
     file: web_sys::File,
@@ -2707,9 +2736,13 @@ async fn upload_and_submit_conversion(
             size: file.size() as u64,
         }],
     };
-    let upload_url =
-        api::route_url::<newvolim_protocol::endpoints::LegacyUploadsCreate, 0>(&origin, []);
-    let upload = post_json::<UploadSessionSummary, _>(&upload_url, &request).await?;
+    let empty = newvolim_protocol::NoParameters {};
+    let upload_url = api::route_target::<newvolim_api_contracts::endpoints::LegacyUploadsCreate>(
+        &origin, &empty, &empty,
+    )?;
+    let upload = post_route(&upload_url, &request)
+        .await
+        .map_err(|error| error.to_string())?;
     let total = (file.size() as u64).max(1);
     let mut sent = 0_u64;
     let mut offset = 0_u64;
@@ -2723,26 +2756,17 @@ async fn upload_and_submit_conversion(
             .await
             .map_err(js_error)?;
         let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
-        let url = format!(
-            "{}?offset={offset}",
-            api::route_url::<newvolim_protocol::endpoints::LegacyUploadsAppend, 2>(
-                &origin,
-                [("id", upload.id.clone()), ("index", "0".into())],
-            )
-        );
-        let response = mutation_request(gloo_net::http::Request::put(&url))
-            .body(bytes)
-            .map_err(|error| format!("PUT {url}: {error}"))?
-            .send()
+        let target = api::route_target::<newvolim_api_contracts::endpoints::LegacyUploadsAppend>(
+            &origin,
+            &newvolim_api_contracts::endpoints::UploadChunkPath {
+                id: upload.id.clone(),
+                index: 0,
+            },
+            &newvolim_api_contracts::endpoints::UploadOffsetQuery { offset },
+        )?;
+        let _: UploadSessionSummary = put_route_binary(&target, bytes)
             .await
-            .map_err(|error| format!("PUT {url}: {error}"))?;
-        if !response.ok() {
-            return Err(format!(
-                "PUT {url}: {} {}",
-                response.status(),
-                response.text().await.unwrap_or_default()
-            ));
-        }
+            .map_err(|error| error.to_string())?;
         offset = end;
         sent += chunk_len;
         let percent = (100.0 * sent as f64 / total as f64).min(100.0);
@@ -2751,21 +2775,16 @@ async fn upload_and_submit_conversion(
             file.name()
         ));
     }
-    let complete_url = api::route_url::<newvolim_protocol::endpoints::LegacyUploadsComplete, 1>(
+    let complete_url = api::route_target::<newvolim_api_contracts::endpoints::LegacyUploadsComplete>(
         &origin,
-        [("id", upload.id.clone())],
-    );
-    let response = mutation_request(gloo_net::http::Request::post(&complete_url))
-        .send()
+        &newvolim_api_contracts::endpoints::UploadPath {
+            id: upload.id.clone(),
+        },
+        &empty,
+    )?;
+    let _: UploadSessionSummary = post_route(&complete_url, &())
         .await
-        .map_err(|error| format!("POST {complete_url}: {error}"))?;
-    if !response.ok() {
-        return Err(format!(
-            "POST {complete_url}: {} {}",
-            response.status(),
-            response.text().await.unwrap_or_default()
-        ));
-    }
+        .map_err(|error| error.to_string())?;
     let input_file = file.name();
     progress.set(format!(
         "Image {batch_index}/{batch_total}: upload complete · submitting conversion…"
@@ -2783,7 +2802,11 @@ async fn upload_and_submit_conversion(
     };
     let request = JobSubmission::typed::<ConvertOmeZarrJob>(input_dataset, &payload, output)
         .map_err(|error| error.to_string())?;
-    post_json(&jobs_url(&origin), &request).await
+    let submit_url =
+        api::route_target::<newvolim_api_contracts::endpoints::SubmitJob>(&origin, &empty, &empty)?;
+    post_route(&submit_url, &request)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 fn conversion_dataset_name(source_name: &str) -> String {
@@ -2846,174 +2869,6 @@ fn unique_conversion_output_paths(names: &[String], directory: &str) -> bool {
     names
         .iter()
         .all(|name| paths.insert(conversion_output_path(directory, name)))
-}
-
-async fn post_json_abortable<T: serde::de::DeserializeOwned, B: serde::Serialize>(
-    url: &str,
-    body: &B,
-    signal: &web_sys::AbortSignal,
-) -> Result<T, String> {
-    let request = mutation_request(gloo_net::http::Request::post(url))
-        .abort_signal(Some(signal))
-        .json(body)
-        .map_err(|error| format!("POST {url}: {error}"))?;
-    let response = request
-        .send()
-        .await
-        .map_err(|error| format!("POST {url}: {error}"))?;
-    if !response.ok() {
-        return Err(format!(
-            "POST {url}: {} {}",
-            response.status(),
-            response.text().await.unwrap_or_default()
-        ));
-    }
-    response
-        .json::<T>()
-        .await
-        .map_err(|error| format!("POST {url}: {error}"))
-}
-
-async fn put_json<T: serde::de::DeserializeOwned, B: serde::Serialize>(
-    url: &str,
-    body: &B,
-) -> Result<T, String> {
-    let request = mutation_request(gloo_net::http::Request::put(url))
-        .json(body)
-        .map_err(|error| format!("PUT {url}: {error}"))?;
-    let response = request
-        .send()
-        .await
-        .map_err(|error| format!("PUT {url}: {error}"))?;
-    if !response.ok() {
-        return Err(format!(
-            "PUT {url}: {} {}",
-            response.status(),
-            response.text().await.unwrap_or_default()
-        ));
-    }
-    response
-        .json::<T>()
-        .await
-        .map_err(|error| format!("PUT {url}: {error}"))
-}
-
-async fn patch_json<T: serde::de::DeserializeOwned, B: serde::Serialize>(
-    url: &str,
-    body: &B,
-) -> Result<T, String> {
-    let request = mutation_request(gloo_net::http::Request::patch(url))
-        .json(body)
-        .map_err(|error| format!("PATCH {url}: {error}"))?;
-    let response = request
-        .send()
-        .await
-        .map_err(|error| format!("PATCH {url}: {error}"))?;
-    if !response.ok() {
-        return Err(format!(
-            "PATCH {url}: {} {}",
-            response.status(),
-            response.text().await.unwrap_or_default()
-        ));
-    }
-    response
-        .json::<T>()
-        .await
-        .map_err(|error| format!("PATCH {url}: {error}"))
-}
-
-async fn delete_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
-    let response = mutation_request(gloo_net::http::Request::delete(url))
-        .send()
-        .await
-        .map_err(|error| format!("DELETE {url}: {error}"))?;
-    if !response.ok() {
-        return Err(format!(
-            "DELETE {url}: {} {}",
-            response.status(),
-            response.text().await.unwrap_or_default()
-        ));
-    }
-    response
-        .json::<T>()
-        .await
-        .map_err(|error| format!("DELETE {url}: {error}"))
-}
-
-async fn patch_binary<T: serde::de::DeserializeOwned>(
-    url: &str,
-    content_type: &str,
-    body: Vec<u8>,
-) -> Result<T, String> {
-    let response = mutation_request(gloo_net::http::Request::patch(url))
-        .header("Content-Type", content_type)
-        .body(body)
-        .map_err(|error| format!("PATCH {url}: {error}"))?
-        .send()
-        .await
-        .map_err(|error| format!("PATCH {url}: {error}"))?;
-    if !response.ok() {
-        return Err(format!(
-            "PATCH {url}: {} {}",
-            response.status(),
-            response.text().await.unwrap_or_default()
-        ));
-    }
-    response
-        .json::<T>()
-        .await
-        .map_err(|error| format!("PATCH {url}: {error}"))
-}
-
-async fn put_geojson(url: &str, text: String) -> Result<AnnotationLayer, String> {
-    let response = mutation_request(gloo_net::http::Request::put(url))
-        .header("Content-Type", "application/geo+json")
-        .body(text)
-        .map_err(|error| format!("PUT {url}: {error}"))?
-        .send()
-        .await
-        .map_err(|error| format!("PUT {url}: {error}"))?;
-    if !response.ok() {
-        return Err(format!(
-            "PUT {url}: {} {}",
-            response.status(),
-            response.text().await.unwrap_or_default()
-        ));
-    }
-    response
-        .json::<AnnotationLayer>()
-        .await
-        .map_err(|error| format!("PUT {url}: {error}"))
-}
-
-async fn delete_request(url: &str) -> Result<(), String> {
-    let response = mutation_request(gloo_net::http::Request::delete(url))
-        .send()
-        .await
-        .map_err(|error| format!("DELETE {url}: {error}"))?;
-    if !response.ok() {
-        return Err(format!(
-            "DELETE {url}: {} {}",
-            response.status(),
-            response.text().await.unwrap_or_default()
-        ));
-    }
-    Ok(())
-}
-
-async fn post_empty(url: &str) -> Result<(), String> {
-    let response = mutation_request(gloo_net::http::Request::post(url))
-        .send()
-        .await
-        .map_err(|error| format!("POST {url}: {error}"))?;
-    if !response.ok() {
-        return Err(format!(
-            "POST {url}: {} {}",
-            response.status(),
-            response.text().await.unwrap_or_default()
-        ));
-    }
-    Ok(())
 }
 
 fn save_pane_preset(preset: PanePreset, mode: ViewMode) -> SavedPanePreset {
@@ -3259,51 +3114,53 @@ pub fn App() -> impl IntoView {
     session.connect();
     Effect::new(move |_| {
         let page = session.route.page.get();
-        session.route.current.set(WorkspaceRoute {
-            page,
-            dataset: (page == WorkspacePage::Dataset)
-                .then(|| session.dataset.get())
-                .flatten(),
-            job: (page == WorkspacePage::Jobs)
-                .then(|| {
-                    session
-                        .job_store
-                        .selected
-                        .get()
-                        .map(|detail| detail.summary.id)
-                })
-                .flatten(),
-            plate: (page == WorkspacePage::Plates)
-                .then(|| session.plate.selected.get().map(|plate| plate.id))
-                .flatten(),
-            collection: (page == WorkspacePage::Analysis)
-                .then(|| {
-                    session
-                        .analysis
-                        .selected_collection
-                        .get()
-                        .map(|collection| collection.id.0)
-                })
-                .flatten(),
-            ..WorkspaceRoute::default()
-        });
+        session
+            .route
+            .apply(RouteCommand::RouteSynchronized(WorkspaceRoute {
+                page,
+                dataset: (page == WorkspacePage::Dataset)
+                    .then(|| session.dataset.get())
+                    .flatten(),
+                job: (page == WorkspacePage::Jobs)
+                    .then(|| {
+                        session
+                            .job_store
+                            .selected()
+                            .get()
+                            .map(|detail| detail.summary.id)
+                    })
+                    .flatten(),
+                plate: (page == WorkspacePage::Plates)
+                    .then(|| session.plate.selected.get().map(|plate| plate.id))
+                    .flatten(),
+                collection: (page == WorkspacePage::Analysis)
+                    .then(|| {
+                        session
+                            .analysis
+                            .selected_collection
+                            .get()
+                            .map(|collection| collection.id.0)
+                    })
+                    .flatten(),
+                ..WorkspaceRoute::default()
+            }));
     });
     window_event_listener(leptos::ev::popstate, move |_| {
         let route = WorkspaceRoute::parse(&window().location().search().unwrap_or_default());
         session.restore_workspace_route(route);
     });
     Effect::new(move |_| {
-        let _ = session.workspace.layers.get();
-        let _ = session.placement.overlay_states.get();
-        let _ = session.workspace.timepoint.get();
+        let _ = session.workspace_store().layers.get();
+        let _ = session.placement_store().overlay_states().get();
+        let _ = session.workspace_store().timepoint.get();
         session.refresh_instance_overlays();
     });
     Effect::new(move |_| {
-        let _ = session.measurements.feature_generation.get();
+        let _ = session.measurement_store().feature_generation().get();
         if session.dataset.get_untracked().is_some()
             && session
-                .measurements
-                .object_layers
+                .measurement_store()
+                .object_layers()
                 .get_untracked()
                 .iter()
                 .any(|layer| layer.visible)
@@ -3324,16 +3181,15 @@ pub fn App() -> impl IntoView {
     window_event_listener(leptos::ev::resize, move |_| {
         session.layout_tick.update(|tick| *tick += 1);
         if session.dataset.get_untracked().is_some() {
-            session.request_orthogonal();
             session.request_volume();
         }
     });
     // Leaving the Select annotation tool (Pan, a drawing tool, Esc) ends proofreading clicks.
     Effect::new(move |_| {
-        if session.annotations.tool.get() != AnnotationTool::Select
+        if session.annotation_store().tool.get() != AnnotationTool::Select
             && session
-                .measurements
-                .proofread
+                .measurement_store()
+                .proofread()
                 .with_untracked(|s| s.tool.is_some())
         {
             session.set_proof_tool(None);
@@ -3355,32 +3211,32 @@ pub fn App() -> impl IntoView {
             match ev.key().to_ascii_lowercase().as_str() {
                 "a" => session.set_timepoint(
                     session
-                        .workspace
+                        .workspace_store()
                         .timepoint
                         .get_untracked()
                         .saturating_sub(1),
                 ),
                 "d" => session.set_timepoint(
                     session
-                        .workspace
+                        .workspace_store()
                         .timepoint
                         .get_untracked()
                         .saturating_add(1)
                         .min(
                             session
-                                .workspace
+                                .workspace_store()
                                 .timepoint_count
                                 .get_untracked()
                                 .saturating_sub(1),
                         ),
                 ),
                 "w" => {
-                    let mut next = session.workspace.crosshair.get_untracked();
+                    let mut next = session.workspace_store().crosshair.get_untracked();
                     next[2] = next[2].saturating_add(1);
                     session.move_crosshair(next);
                 }
                 "s" => {
-                    let mut next = session.workspace.crosshair.get_untracked();
+                    let mut next = session.workspace_store().crosshair.get_untracked();
                     next[2] = next[2].saturating_sub(1);
                     session.move_crosshair(next);
                 }
@@ -3411,10 +3267,10 @@ pub fn App() -> impl IntoView {
             }
         } else if ev.key() == " " {
             ev.prevent_default();
-            session.annotations.temporary_pan.set(true);
+            session.annotation_store().change_temporary_pan(true);
         } else if (ev.ctrl_key() || ev.meta_key()) && ev.key().eq_ignore_ascii_case("z") {
             ev.prevent_default();
-            if is_sam_tool(session.annotations.tool.get_untracked()) {
+            if is_sam_tool(session.annotation_store().tool.get_untracked()) {
                 if ev.shift_key() {
                     session.redo_sam_prompt();
                 } else {
@@ -3425,11 +3281,11 @@ pub fn App() -> impl IntoView {
             }
         } else if (ev.ctrl_key() || ev.meta_key()) && ev.key().eq_ignore_ascii_case("y") {
             ev.prevent_default();
-            if is_sam_tool(session.annotations.tool.get_untracked()) {
+            if is_sam_tool(session.annotation_store().tool.get_untracked()) {
                 session.redo_sam_prompt();
             }
         } else if matches!(ev.key().as_str(), "[" | "]" | "{" | "}")
-            && is_sam_brush_tool(session.annotations.tool.get_untracked())
+            && is_sam_brush_tool(session.annotation_store().tool.get_untracked())
         {
             ev.prevent_default();
             let factor = if matches!(ev.key().as_str(), "[" | "{") {
@@ -3438,11 +3294,14 @@ pub fn App() -> impl IntoView {
                 1.25
             };
             session
-                .segmentation
-                .brush_diameter
-                .update(|diameter| *diameter = (*diameter * factor).clamp(2.0, 512.0));
+                .segmentation_store()
+                .apply(SegmentationCommand::BrushDiameterScaled(factor));
         } else if matches!(ev.key().as_str(), "[" | "]" | "{" | "}")
-            && session.features.selected_track.get_untracked().is_some()
+            && session
+                .feature_store()
+                .selected_track()
+                .get_untracked()
+                .is_some()
         {
             ev.prevent_default();
             match ev.key().as_str() {
@@ -3452,54 +3311,63 @@ pub fn App() -> impl IntoView {
                 _ => session.jump_lineage(true),
             }
         } else if ev.key() == "Escape" {
-            session.annotations.dispatch(AnnotationCommand::ClearDraft);
-            session.measurements.gate_polygon_draft.set(Vec::new());
             session
-                .annotations
+                .annotation_store()
+                .dispatch(AnnotationCommand::ClearDraft);
+            session
+                .measurement_store()
+                .apply(MeasurementCommand::GateDraftCleared);
+            session
+                .annotation_store()
                 .dispatch(AnnotationCommand::SelectTool(AnnotationTool::Pan));
         } else if ev.key() == "Enter"
             && session
-                .measurements
-                .gate_polygon_draft
+                .measurement_store()
+                .gate_polygon_draft()
                 .get_untracked()
                 .len()
                 >= 3
         {
             session.set_polygon_gate(
-                session.measurements.gate_polygon_draft.get_untracked(),
+                session
+                    .measurement_store()
+                    .gate_polygon_draft()
+                    .get_untracked(),
                 ev.shift_key(),
             );
-            session.measurements.gate_polygon_draft.set(Vec::new());
+            session
+                .measurement_store()
+                .apply(MeasurementCommand::GateDraftCleared);
         } else if ev.key() == "Enter"
-            && session.annotations.tool.get_untracked() == AnnotationTool::SamPolygon
+            && session.annotation_store().tool.get_untracked() == AnnotationTool::SamPolygon
         {
             session.finish_sam_polygon();
         } else if ev.key() == "Enter"
             && matches!(
-                session.annotations.tool.get_untracked(),
+                session.annotation_store().tool.get_untracked(),
                 AnnotationTool::Polygon | AnnotationTool::Polyline
             )
         {
             session.finish_annotation_draft();
         } else if ev.key() == "Delete"
-            && session.annotations.tool.get_untracked() == AnnotationTool::Select
+            && session.annotation_store().tool.get_untracked() == AnnotationTool::Select
         {
-            if let Some(id) = session.annotations.selected.get_untracked() {
+            if let Some(id) = session.annotation_store().selected.get_untracked() {
                 session.delete_annotation(id);
             }
         }
     });
     window_event_listener(leptos::ev::keyup, move |ev| {
         if ev.key() == " " {
-            session.annotations.temporary_pan.set(false);
+            session.annotation_store().change_temporary_pan(false);
         }
     });
     window_event_listener(leptos::ev::blur, move |_| {
-        session.annotations.temporary_pan.set(false);
+        session.annotation_store().change_temporary_pan(false);
     });
     window_event_listener(leptos::ev::beforeunload, move |ev| {
         if session
-            .annotations
+            .annotation_store()
             .layers
             .get_untracked()
             .iter()
@@ -3516,7 +3384,7 @@ pub fn App() -> impl IntoView {
         <div class="workspace" class:auth-blocked=move || auth_blocked(session)>
             <nav class="workspace-tabs">
                 <button class="brand" title="Show datasets" on:click=move |_| {
-                    session.route.page.set(WorkspacePage::Datasets);
+                    session.route.apply(RouteCommand::PageOpened(WorkspacePage::Datasets));
                     update_workspace_url(WorkspacePage::Datasets, None, None);
                 }>"ROZT"</button>
                 <button class="tab" class:active=move || session.route.page.get() == WorkspacePage::Plates on:click=move |_| session.show_plates()>
@@ -3527,7 +3395,7 @@ pub fn App() -> impl IntoView {
                 </button>
                 <button class="tab" class:active=move || session.route.page.get() == WorkspacePage::Jobs on:click=move |_| session.show_jobs()>
                     {move || {
-                        let jobs = session.job_store.jobs.get();
+                        let jobs = session.job_store.jobs().get();
                         let active = jobs.iter().filter(|job| !job.state.terminal()).count();
                         let failed = jobs.iter().filter(|job| matches!(job.state,
                             JobLifecycleState::Failed | JobLifecycleState::Lost | JobLifecycleState::CleanupFailed)).count();
@@ -3569,7 +3437,7 @@ pub fn App() -> impl IntoView {
                 <Show when=move || session.route.page.get() == WorkspacePage::Analysis fallback=move || view! {
                 <Show when=move || session.route.page.get() == WorkspacePage::Plates fallback=move || view! {
                     <Show when=move || session.dataset.get().is_some() && session.route.page.get() == WorkspacePage::Dataset fallback=move || view! { <FrontPage/> }>
-                        <div class="app-container" class:probing=move || !session.dataset_layout_ready.get()>
+                        <div class="app-container" class:probing=move || !session.dataset_runtime().layout_ready().get()>
                         <ViewerShell/>
                         <button
                             class="panel-toggle"
@@ -3580,7 +3448,7 @@ pub fn App() -> impl IntoView {
                             {move || if session.panel_open.get() { "»" } else { "«" }}
                         </button>
                         <Sidebar/>
-                        <Show when=move || !session.dataset_layout_ready.get()>
+                        <Show when=move || !session.dataset_runtime().layout_ready().get()>
                             <div class="dataset-loading">
                                 // A refused first view is an answer, not a wait: no busy dot,
                                 // and the action that fixes the store.
@@ -3597,7 +3465,7 @@ pub fn App() -> impl IntoView {
                                 // what its storage allows in 3D as well.
                                 {move || {
                                     let shown = session.error.get().unwrap_or_default();
-                                    session.workspace.layers.get().into_iter()
+                                    session.workspace_store().layers.get().into_iter()
                                         .filter_map(|layer| layer.storage?.three_d_error)
                                         .filter(|error| *error != shown)
                                         .map(|error| view! { <span class="error">{error}</span> })
@@ -3914,9 +3782,29 @@ fn PaneSplitDivider(axis: SplitAxis, id: PaneSplitId) -> impl IntoView {
         }
         .clamp(0.2, 0.8);
         match id {
-            PaneSplitId::Analysis => session.analysis_split_ratio.set(ratio),
-            PaneSplitId::GridX => session.grid_split_ratio.update(|ratios| ratios[0] = ratio),
-            PaneSplitId::GridY => session.grid_split_ratio.update(|ratios| ratios[1] = ratio),
+            PaneSplitId::Analysis => session
+                .presentation_store()
+                .apply(PresentationCommand::AnalysisSplitResized(ratio)),
+            PaneSplitId::GridX => {
+                let mut ratios = session
+                    .presentation_store()
+                    .grid_split_ratio()
+                    .get_untracked();
+                ratios[0] = ratio;
+                session
+                    .presentation_store()
+                    .apply(PresentationCommand::GridSplitResized(ratios));
+            }
+            PaneSplitId::GridY => {
+                let mut ratios = session
+                    .presentation_store()
+                    .grid_split_ratio()
+                    .get_untracked();
+                ratios[1] = ratio;
+                session
+                    .presentation_store()
+                    .apply(PresentationCommand::GridSplitResized(ratios));
+            }
         }
     };
     let persist = move || {
@@ -3927,11 +3815,18 @@ fn PaneSplitDivider(axis: SplitAxis, id: PaneSplitId) -> impl IntoView {
             PaneSplitId::Analysis => {
                 let _ = storage.set_item(
                     "rozt.analysisSplitRatio",
-                    &session.analysis_split_ratio.get_untracked().to_string(),
+                    &session
+                        .presentation_store()
+                        .analysis_split_ratio()
+                        .get_untracked()
+                        .to_string(),
                 );
             }
             PaneSplitId::GridX | PaneSplitId::GridY => {
-                let ratios = session.grid_split_ratio.get_untracked();
+                let ratios = session
+                    .presentation_store()
+                    .grid_split_ratio()
+                    .get_untracked();
                 let _ = storage.set_item("rozt.gridSplitX", &ratios[0].to_string());
                 let _ = storage.set_item("rozt.gridSplitY", &ratios[1].to_string());
             }
@@ -3950,7 +3845,9 @@ fn pane_layout_view(layout: PaneLayout) -> AnyView {
     match layout {
         PaneLayout::Leaf { id, content } => {
             let content = match content {
-                PaneContent::Slice(plane) => view! { <OrthoPaneLeaf plane=plane/> }.into_any(),
+                PaneContent::Slice(plane) => {
+                    view! { <OrthoPaneLeaf plane=plane pane_id=id/> }.into_any()
+                }
                 PaneContent::Volume3D => view! { <VolumePane/> }.into_any(),
                 PaneContent::GateEditor => view! { <GatePanel/> }.into_any(),
                 PaneContent::LineProfile => view! { <LineProfilePanel/> }.into_any(),
@@ -3986,12 +3883,13 @@ fn ViewerShell() -> impl IntoView {
     let session = expect_context::<Session>();
     let is_2d = move || {
         session
-            .workspace
+            .workspace_store()
             .voxel_shape
             .get()
             .is_some_and(|shape| shape[2] == 1)
     };
-    let pane_axis_sliders = move || session.pane_preset.get() == PanePreset::VolumeReview;
+    let pane_axis_sliders =
+        move || session.presentation_store().pane_preset().get() == PanePreset::VolumeReview;
     view! {
         <div class="viewer-shell">
             <Ribbon/>
@@ -4007,43 +3905,43 @@ fn ViewerShell() -> impl IntoView {
                     <YAxisSlider/>
                 </Show>
             </div>
-            <Show when=move || !pane_axis_sliders() || session.workspace.timepoint_count.get().gt(&1)>
+            <Show when=move || !pane_axis_sliders() || session.workspace_store().timepoint_count.get().gt(&1)>
                 <AxisSliders/>
             </Show>
-            <Show when=move || session.pane_preset.get() != PanePreset::TwoDProfile>
+            <Show when=move || session.presentation_store().pane_preset().get() != PanePreset::TwoDProfile>
                 <LineProfilePanel/>
             </Show>
-            <Show when=move||session.measurements.review_undo_toast.get().is_some()>
-                {move||session.measurements.review_undo_toast.get().map(|(name,id)|{let restore_name=name.clone();view!{<div class="undo-toast"><span>{format!("Deleted {name} ID {id}")}</span><button on:click=move|_|session.mutate_object_review(restore_name.clone(),vec![id],ReviewOperation::Restore)>"Undo"</button><button aria-label="Dismiss" on:click=move|_|session.measurements.review_undo_toast.set(None)>"×"</button></div>}})}
+            <Show when=move||session.measurement_store().review_undo_toast().get().is_some()>
+                {move||session.measurement_store().review_undo_toast().get().map(|(name,id)|{let restore_name=name.clone();view!{<div class="undo-toast"><span>{format!("Deleted {name} ID {id}")}</span><button on:click=move|_|session.mutate_object_review(restore_name.clone(),vec![id],ReviewOperation::Restore)>"Undo"</button><button aria-label="Dismiss" on:click=move|_|session.measurement_store().apply(MeasurementCommand::ReviewUndoDismissed)>"×"</button></div>}})}
             </Show>
             <div class="status-bar">
                 <span class:busy=move || session.busy.get()>{move || if session.busy.get() { "●" } else { "○" }}</span>
                 <span>{move || session.status.get()}</span>
-                <Show when=move || session.measurements.feature_loading.get()>
+                <Show when=move || session.measurement_store().feature_loading().get()>
                     <span class="readout busy">"Loading labels and detections…"</span>
                 </Show>
-                <Show when=move || session.annotations.loading.get()>
-                    <span class="readout busy">{move || session.annotations.loading_count.get().map(|count| format!("Drawing {count} annotations…")).unwrap_or_else(|| "Loading annotations…".into())}</span>
+                <Show when=move || session.annotation_store().loading.get()>
+                    <span class="readout busy">{move || session.annotation_store().loading_count.get().map(|count| format!("Drawing {count} annotations…")).unwrap_or_else(|| "Loading annotations…".into())}</span>
                 </Show>
                 <span class="readout">{move || {
-                    let c = session.workspace.crosshair.get();
-                    match session.workspace.voxel_shape.get() {
+                    let c = session.workspace_store().crosshair.get();
+                    match session.workspace_store().voxel_shape.get() {
                         Some(s) => format!("crosshair {} {} {} of {}×{}×{}", c[0], c[1], c[2], s[0], s[1], s[2]),
                         None => String::new(),
                     }
                 }}</span>
-                <Show when=move || !session.features.hovered_labels.get().is_empty()>
+                <Show when=move || !session.feature_store().hovered_labels().get().is_empty()>
                     <span class="readout">{move || {
-                        let position = session.features.hovered_label_position.get().map(|(plane, xyz)| {
+                        let position = session.feature_store().hovered_label_position().get().map(|(plane, xyz)| {
                             format!("{} ({}, {}, {}) · ", plane.label(), xyz[0], xyz[1], xyz[2])
                         }).unwrap_or_default();
-                        format!("{position}{}", session.features.hovered_labels.get().into_iter().map(|(layer, value)| {
+                        format!("{position}{}", session.feature_store().hovered_labels().get().into_iter().map(|(layer, value)| {
                         let region = value.acronym.or(value.name).map(|name| format!(" {name}")).unwrap_or_default();
                         format!("{layer}{region} · ID {}", value.id)
                     }).collect::<Vec<_>>().join(" | "))}}</span>
                 </Show>
                 <Show when=move || !is_2d()>
-                    <span class="readout">{move || format!("3D zoom {:.2}", session.camera.get().zoom)}</span>
+                    <span class="readout">{move || format!("3D zoom {:.2}", session.presentation_store().camera().get().zoom)}</span>
                 </Show>
                 <Show when=move || session.notice.get().is_some()>
                     <span class="error">{move || session.notice.get().unwrap_or_default()}</span>
@@ -4075,20 +3973,26 @@ fn AnalysisDivider() -> impl IntoView {
             return;
         };
         let rect = parent.get_bounding_client_rect();
-        let ratio = if session.pane_preset.get_untracked() == PanePreset::TwoDProfile {
+        let ratio = if session.presentation_store().pane_preset().get_untracked()
+            == PanePreset::TwoDProfile
+        {
             (ev.client_y() as f64 - rect.top()) / rect.height().max(1.0)
         } else {
             (ev.client_x() as f64 - rect.left()) / rect.width().max(1.0)
         };
-        session.analysis_split_ratio.set(ratio.clamp(0.2, 0.8));
+        session
+            .presentation_store()
+            .apply(PresentationCommand::AnalysisSplitResized(
+                ratio.clamp(0.2, 0.8),
+            ));
     };
     view! {
         <div class="analysis-divider"
-            class:horizontal=move||session.pane_preset.get()==PanePreset::TwoDProfile
-            style=move||format!("--divider-position:{}%",session.analysis_split_ratio.get()*100.0)
+            class:horizontal=move||session.presentation_store().pane_preset().get()==PanePreset::TwoDProfile
+            style=move||format!("--divider-position:{}%",session.presentation_store().analysis_split_ratio().get()*100.0)
             on:pointerdown=move |ev| { dragging.set_value(true); if let Some(target) = ev.current_target().and_then(|target| target.dyn_into::<web_sys::Element>().ok()) { let _ = target.set_pointer_capture(ev.pointer_id()); } }
             on:pointermove=move |ev| update(&ev)
-            on:pointerup=move |_| { dragging.set_value(false); if let Ok(Some(storage)) = window().local_storage() { let _ = storage.set_item("rozt.analysisSplitRatio", &session.analysis_split_ratio.get_untracked().to_string()); } session.relayout(); }
+            on:pointerup=move |_| { dragging.set_value(false); if let Ok(Some(storage)) = window().local_storage() { let _ = storage.set_item("rozt.analysisSplitRatio", &session.presentation_store().analysis_split_ratio().get_untracked().to_string()); } session.relayout(); }
             on:pointercancel=move |_| dragging.set_value(false)></div>
     }
 }
@@ -4117,16 +4021,21 @@ fn GridDivider(axis: usize) -> impl IntoView {
         } else {
             (ev.client_y() as f64 - rect.top()) / rect.height().max(1.0)
         };
+        let mut ratios = session
+            .presentation_store()
+            .grid_split_ratio()
+            .get_untracked();
+        ratios[axis] = ratio.clamp(0.2, 0.8);
         session
-            .grid_split_ratio
-            .update(|ratios| ratios[axis] = ratio.clamp(0.2, 0.8));
+            .presentation_store()
+            .apply(PresentationCommand::GridSplitResized(ratios));
     };
     view! {
         <div class="grid-divider" class:horizontal=axis==1
-            style=move||format!("--divider-position:{}%",session.grid_split_ratio.get()[axis]*100.0)
+            style=move||format!("--divider-position:{}%",session.presentation_store().grid_split_ratio().get()[axis]*100.0)
             on:pointerdown=move |ev| { dragging.set_value(true); if let Some(target) = ev.current_target().and_then(|target| target.dyn_into::<web_sys::Element>().ok()) { let _ = target.set_pointer_capture(ev.pointer_id()); } }
             on:pointermove=move |ev| update(&ev)
-            on:pointerup=move |_| { dragging.set_value(false); if let Ok(Some(storage)) = window().local_storage() { let ratios=session.grid_split_ratio.get_untracked(); let _=storage.set_item("rozt.gridSplitX",&ratios[0].to_string()); let _=storage.set_item("rozt.gridSplitY",&ratios[1].to_string()); } session.relayout(); }
+            on:pointerup=move |_| { dragging.set_value(false); if let Ok(Some(storage)) = window().local_storage() { let ratios=session.presentation_store().grid_split_ratio().get_untracked(); let _=storage.set_item("rozt.gridSplitX",&ratios[0].to_string()); let _=storage.set_item("rozt.gridSplitY",&ratios[1].to_string()); } session.relayout(); }
             on:pointercancel=move |_| dragging.set_value(false)></div>
     }
 }
@@ -4134,35 +4043,35 @@ fn GridDivider(axis: usize) -> impl IntoView {
 #[component]
 fn ObjectContextMenuView() -> impl IntoView {
     let session = expect_context::<Session>();
-    view! { <Show when=move||session.measurements.object_context_menu.get().is_some()>
-        {move||session.measurements.object_context_menu.get().map(|menu|{let toggle_name=menu.object_name.clone();let inspect_name=menu.object_name.clone();let delete_name=menu.object_name.clone();let centroid=menu.centroid;let toggle_label=menu.label_only;let delete_label=menu.label_only;view!{
-            <div class="object-context-menu" style:left=format!("{}px",menu.client[0]) style:top=format!("{}px",menu.client[1]) on:pointerleave=move|_|session.measurements.object_context_menu.set(None)>
+    view! { <Show when=move||session.measurement_store().object_context_menu().get().is_some()>
+        {move||session.measurement_store().object_context_menu().get().map(|menu|{let toggle_name=menu.object_name.clone();let inspect_name=menu.object_name.clone();let delete_name=menu.object_name.clone();let centroid=menu.centroid;let toggle_label=menu.label_only;let delete_label=menu.label_only;view!{
+            <div class="object-context-menu" style:left=format!("{}px",menu.client[0]) style:top=format!("{}px",menu.client[1]) on:pointerleave=move|_|session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)>
                 <div class="context-title">{format!("{} · ID {}",menu.object_name,menu.id)}</div>
-                <button on:click=move|_|{let operation=if menu.toggled{ReviewOperation::Exclude}else{ReviewOperation::Include};if toggle_label {session.mutate_label_review(toggle_name.clone(),vec![menu.id],operation)} else {session.mutate_object_review(toggle_name.clone(),vec![menu.id],operation)};session.measurements.object_context_menu.set(None)}>{if menu.toggled{"Exclude"}else{"Include"}}</button>
-                <button on:click=move|_|{session.centre_object(centroid);session.measurements.object_context_menu.set(None)}>"Centre in views"</button>
-                <button disabled=menu.label_only on:click=move|_|{session.inspect_object_id(inspect_name.clone(),menu.id);session.measurements.object_context_menu.set(None)}>"Inspect measurements"</button>
-                {(!menu.label_only&&session.features.tracking.get_untracked().iter().any(|set|set.detections==menu.object_name)).then(||{let include_name=menu.object_name.clone();let exclude_name=menu.object_name.clone();let select_name=menu.object_name.clone();view!{
-                    <button on:click=move|_|{session.select_track_by_detection(select_name.clone(),menu.id);session.measurements.object_context_menu.set(None)}>"Select track"</button>
-                    <button on:click=move|_|{session.review_whole_track(include_name.clone(),menu.id,ReviewOperation::Include);session.measurements.object_context_menu.set(None)}>"Include whole track"</button>
-                    <button on:click=move|_|{session.review_whole_track(exclude_name.clone(),menu.id,ReviewOperation::Exclude);session.measurements.object_context_menu.set(None)}>"Exclude whole track"</button>
+                <button on:click=move|_|{let operation=if menu.toggled{ReviewOperation::Exclude}else{ReviewOperation::Include};if toggle_label {session.mutate_label_review(toggle_name.clone(),vec![menu.id],operation)} else {session.mutate_object_review(toggle_name.clone(),vec![menu.id],operation)};session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>{if menu.toggled{"Exclude"}else{"Include"}}</button>
+                <button on:click=move|_|{session.centre_object(centroid);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Centre in views"</button>
+                <button disabled=menu.label_only on:click=move|_|{session.inspect_object_id(inspect_name.clone(),menu.id);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Inspect measurements"</button>
+                {(!menu.label_only&&session.feature_store().tracking().get_untracked().iter().any(|set|set.detections==menu.object_name)).then(||{let include_name=menu.object_name.clone();let exclude_name=menu.object_name.clone();let select_name=menu.object_name.clone();view!{
+                    <button on:click=move|_|{session.select_track_by_detection(select_name.clone(),menu.id);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Select track"</button>
+                    <button on:click=move|_|{session.review_whole_track(include_name.clone(),menu.id,ReviewOperation::Include);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Include whole track"</button>
+                    <button on:click=move|_|{session.review_whole_track(exclude_name.clone(),menu.id,ReviewOperation::Exclude);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Exclude whole track"</button>
                 }})}
                 {menu.proof.clone().map(|proof|{
-                    let selected=session.measurements.proofread.get_untracked().selected;
+                    let selected=session.measurement_store().proofread().get_untracked().selected;
                     let readonly=session.readonly();
-                    let can_split=session.features.label_layers.get_untracked().iter().find(|l|l.summary.name==proof.layer).is_some_and(|l|l.summary.has_region_graph||l.segment_map.as_ref().is_some_and(|m|m.region_graph));
+                    let can_split=session.feature_store().label_layers().get_untracked().iter().find(|l|l.summary.name==proof.layer).is_some_and(|l|l.summary.has_region_graph||l.segment_map.as_ref().is_some_and(|m|m.region_graph));
                     let (p1,p2,p3,p4,p5)=(proof.clone(),proof.clone(),proof.clone(),proof.clone(),proof.clone());
                     view!{
                     <div class="context-title">{format!("Edit label · segment {}",proof.segment)}</div>
-                    <button on:click=move|_|{session.measurements.proofread.update(|s|s.layer=Some(p1.layer.clone()));session.select_proof_segment(p1.layer.clone(),p1.segment);session.measurements.object_context_menu.set(None)}>"Select segment"</button>
-                    <button on:click=move|_|{session.measurements.proofread.update(|s|s.layer=Some(p2.layer.clone()));session.isolate_proof_segment(p2.layer.clone(),p2.segment);session.measurements.object_context_menu.set(None)}>"Isolate segment"</button>
+                    <button on:click=move|_|{session.measurement_store().apply(MeasurementCommand::Proofread(ProofreadTransition::LayerSelected { layer: p1.layer.clone(), id: Some(p1.segment) }));session.select_proof_segment(p1.layer.clone(),p1.segment);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Select segment"</button>
+                    <button on:click=move|_|{session.measurement_store().apply(MeasurementCommand::Proofread(ProofreadTransition::LayerSelected { layer: p2.layer.clone(), id: Some(p2.segment) }));session.isolate_proof_segment(p2.layer.clone(),p2.segment);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Isolate segment"</button>
                     <button disabled=readonly||selected.is_none_or(|s|s==proof.segment) title=selected.map_or("Select a segment first".to_owned(),|s|format!("Merge segment {} into selected segment {s}",proof.segment))
-                        on:click=move|_|{session.merge_with_selected(p3.layer.clone(),p3.segment);session.measurements.object_context_menu.set(None)}>"Merge with selected segment"</button>
+                        on:click=move|_|{session.merge_with_selected(p3.layer.clone(),p3.segment);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Merge with selected segment"</button>
                     <button disabled=readonly||!can_split title="Start splitting this segment with this point as a part A seed"
-                        on:click=move|_|{session.start_split_at(p4.layer.clone(),p4.segment,p4.xyz);session.measurements.object_context_menu.set(None)}>"Split segment here…"</button>
+                        on:click=move|_|{session.start_split_at(p4.layer.clone(),p4.segment,p4.xyz);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Split segment here…"</button>
                     <button disabled=readonly title="Move the fragment under the pointer into a new segment"
-                        on:click=move|_|{session.proof_detach(p5.layer.clone(),p5.xyz);session.measurements.object_context_menu.set(None)}>"Detach this fragment"</button>
+                        on:click=move|_|{session.proof_detach(p5.layer.clone(),p5.xyz);session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Detach this fragment"</button>
                 }})}
-                <button class="danger" on:click=move|_|{if delete_label {session.mutate_label_review(delete_name.clone(),vec![menu.id],ReviewOperation::Delete)} else {session.mutate_object_review(delete_name.clone(),vec![menu.id],ReviewOperation::Delete)};session.measurements.object_context_menu.set(None)}>"Delete object"</button>
+                <button class="danger" on:click=move|_|{if delete_label {session.mutate_label_review(delete_name.clone(),vec![menu.id],ReviewOperation::Delete)} else {session.mutate_object_review(delete_name.clone(),vec![menu.id],ReviewOperation::Delete)};session.measurement_store().apply(MeasurementCommand::ObjectContextClosed)}>"Delete object"</button>
             </div>
         }})}
     </Show> }
@@ -4171,34 +4080,34 @@ fn ObjectContextMenuView() -> impl IntoView {
 #[component]
 fn SamAreaContextMenuView() -> impl IntoView {
     let session = expect_context::<Session>();
-    view! { <Show when=move || session.segmentation.area_context_menu.get().is_some()>
-        {move || session.segmentation.area_context_menu.get().map(|menu| {
+    view! { <Show when=move || session.segmentation_store().area_context_menu().get().is_some()>
+        {move || session.segmentation_store().area_context_menu().get().map(|menu| {
             let activate_id = menu.id.clone();
             let delete_id = menu.id.clone();
             let point_index = menu.point_index;
             let active = session
-                .segmentation.work_area
+                .segmentation_store().work_area()
                 .get_untracked()
                 .is_some_and(|area| area.id == menu.id);
             view! {
                 <div class="object-context-menu" style:left=format!("{}px", menu.client[0])
                     style:top=format!("{}px", menu.client[1])
-                    on:pointerleave=move |_| session.segmentation.area_context_menu.set(None)>
+                    on:pointerleave=move |_| session.segmentation_store().apply(SegmentationCommand::AreaContextMenuChanged(None))>
                     <div class="context-title">{format!("SAM area · {}", menu.name)}</div>
                     <Show when=move || point_index.is_some()>
                         <button class="danger" on:click=move |_| {
                             if let Some(index) = point_index {
                                 session.delete_sam_point(index);
                             }
-                            session.segmentation.area_context_menu.set(None);
+                            session.segmentation_store().apply(SegmentationCommand::AreaContextMenuChanged(None));
                         }>"Delete point"</button>
                     </Show>
                     <button disabled=active on:click=move |_| {
                         session.select_sam_work_area(Some(activate_id.clone()));
-                        session.segmentation.area_context_menu.set(None);
+                        session.segmentation_store().apply(SegmentationCommand::AreaContextMenuChanged(None));
                     }>{if active { "Active work area" } else { "Make active" }}</button>
                     <button class="danger" on:click=move |_| {
-                        session.segmentation.area_context_menu.set(None);
+                        session.segmentation_store().apply(SegmentationCommand::AreaContextMenuChanged(None));
                         session.delete_sam_work_area_by_id(delete_id.clone());
                     }>"Delete area"</button>
                 </div>
@@ -4330,12 +4239,12 @@ fn profile_length_label(response: &LineProfileResponse) -> String {
 fn LineProfilePanel() -> impl IntoView {
     let session = expect_context::<Session>();
     view! {
-        <Show when=move || session.measurements.line_profile.get().is_some()>
+        <Show when=move || session.measurement_store().line_profile().get().is_some()>
             {move || {
-                let Some(profile) = session.measurements.line_profile.get() else {
+                let Some(profile) = session.measurement_store().line_profile().get() else {
                     return view! { <span></span> }.into_any();
                 };
-                let channel_views = session.workspace.layers.get().first().map(|layer| layer.channels.clone())
+                let channel_views = session.workspace_store().layers.get().first().map(|layer| layer.channels.clone())
                     .unwrap_or_default();
                 let legend = channel_views.iter().filter(|channel| channel.enabled).map(|channel| {
                     let color = color_hex(channel.color_srgb);
@@ -4353,7 +4262,7 @@ fn LineProfilePanel() -> impl IntoView {
                 } else if let Some(error) = profile.error {
                     view! { <div class="profile-error">{error}</div> }.into_any()
                 } else if let Some(mut response) = profile.response {
-                    let normalized = session.measurements.profile_normalize.get();
+                    let normalized = session.measurement_store().profile_normalize().get();
                     if normalized {
                         normalize_profile_channels(&mut response.channels);
                     }
@@ -4412,10 +4321,10 @@ fn LineProfilePanel() -> impl IntoView {
                                 <div class="profile-channels">{legend}</div>
                             </div>
                             <div class="profile-actions">
-                                <button class="profile-normalize" class:active=move || session.measurements.profile_normalize.get()
-                                    aria-pressed=move || session.measurements.profile_normalize.get().to_string()
+                                <button class="profile-normalize" class:active=move || session.measurement_store().profile_normalize().get()
+                                    aria-pressed=move || session.measurement_store().profile_normalize().get().to_string()
                                     title="Scale each channel by its own largest profile intensity"
-                                    on:click=move |_| session.measurements.profile_normalize.update(|value| *value = !*value)>
+                                    on:click=move |_| session.measurement_store().apply(MeasurementCommand::Profile(ProfileTransition::NormalizeToggled))>
                                     "Normalize"
                                 </button>
                                 <button class="profile-close" title="Close profile" on:click=move |_| session.close_line_profile()>"×"</button>
@@ -4539,11 +4448,6 @@ impl RawChunkCache {
         self.0.borrow().is_in_flight(&Self::key(request))
     }
 
-    fn insert(&self, request: &RawChunkRequest, values: SourceChunkValues) {
-        let key = Self::key(request);
-        self.0.borrow_mut().insert(key, Arc::new(values));
-    }
-
     async fn wait_for_fetch(&self, request: &RawChunkRequest) -> bool {
         ResourceCache::wait_shared(&self.0, Self::key(request)).await
     }
@@ -4555,7 +4459,7 @@ impl RawChunkCache {
 
 #[derive(Clone)]
 struct RawPlaneTile {
-    key: String,
+    key: RawTextureKey,
     values: RawTextureValues,
     width: u32,
     height: u32,
@@ -4573,14 +4477,183 @@ struct RawPlaneTile {
     outline: bool,
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum RawTextureKey {
+    Source {
+        chunk: RawChunkKey,
+        local_cut: u32,
+    },
+    Label {
+        tile: RawLabelTileKey,
+        selected: Vec<u64>,
+        hovered: Vec<u64>,
+        isolate: bool,
+    },
+}
+
+impl RawTextureKey {
+    fn webgl_key(&self) -> String {
+        format!("{self:?}")
+    }
+}
+
+/// Immutable geometry authority shared by plane fetching, tile projection, overlays and pointer
+/// conversion. Coordinates are reference level-zero voxel centres; device pixels are pane-local.
+#[derive(Clone, Copy, Debug)]
+struct PlaneViewport {
+    plane: Plane,
+    cut: u32,
+    pane_size: [f64; 2],
+    shape_xyz: [u32; 3],
+    spacing_xyz: [f64; 3],
+    focus_xyz: [f64; 3],
+    zoom: f64,
+    scale: [f64; 2],
+}
+
+impl PlaneViewport {
+    fn new(
+        plane: Plane,
+        cut: u32,
+        pane_size: [f64; 2],
+        shape_xyz: [u32; 3],
+        spacing_xyz: [f64; 3],
+        focus_xyz: [f64; 3],
+        zoom: f64,
+    ) -> Option<Self> {
+        let (h, v, _) = plane.axes();
+        let physical = [
+            f64::from(shape_xyz[h].max(1)) * spacing_xyz[h].max(f64::EPSILON),
+            f64::from(shape_xyz[v].max(1)) * spacing_xyz[v].max(f64::EPSILON),
+        ];
+        let fit = (pane_size[0] / physical[0]).min(pane_size[1] / physical[1]);
+        let scale = [fit * spacing_xyz[h] * zoom, fit * spacing_xyz[v] * zoom];
+        (pane_size.into_iter().all(|n| n.is_finite() && n > 0.0)
+            && zoom.is_finite()
+            && zoom > 0.0
+            && scale.into_iter().all(|n| n.is_finite() && n > 0.0))
+        .then_some(Self {
+            plane,
+            cut,
+            pane_size,
+            shape_xyz,
+            spacing_xyz,
+            focus_xyz,
+            zoom,
+            scale,
+        })
+    }
+
+    fn axes(self) -> (usize, usize, usize) {
+        self.plane.axes()
+    }
+
+    fn base_scale(self) -> [f64; 2] {
+        self.scale.map(|n| n / self.zoom)
+    }
+
+    fn voxel_to_screen(self, voxel: [f64; 2]) -> [f64; 2] {
+        let (h, v, _) = self.axes();
+        [
+            self.pane_size[0] * 0.5 + (voxel[0] - self.focus_xyz[h]) * self.scale[0],
+            self.pane_size[1] * 0.5 + (voxel[1] - self.focus_xyz[v]) * self.scale[1],
+        ]
+    }
+
+    fn screen_to_voxel(self, screen: [f64; 2]) -> [f64; 2] {
+        let (h, v, _) = self.axes();
+        [
+            self.focus_xyz[h] + (screen[0] - self.pane_size[0] * 0.5) / self.scale[0],
+            self.focus_xyz[v] + (screen[1] - self.pane_size[1] * 0.5) / self.scale[1],
+        ]
+    }
+
+    fn focus_after_pan(self, screen_delta: [f64; 2]) -> [f64; 3] {
+        let (h, v, _) = self.axes();
+        let mut focus = self.focus_xyz;
+        focus[h] -= screen_delta[0] / self.scale[0];
+        focus[v] -= screen_delta[1] / self.scale[1];
+        focus
+    }
+
+    fn focus_for_zoom_at(self, offset_from_center: [f64; 2], new_zoom: f64) -> [f64; 3] {
+        let (h, v, _) = self.axes();
+        let new_scale = self.base_scale().map(|value| value * new_zoom);
+        let mut focus = self.focus_xyz;
+        focus[h] += offset_from_center[0] / self.scale[0] - offset_from_center[0] / new_scale[0];
+        focus[v] += offset_from_center[1] / self.scale[1] - offset_from_center[1] / new_scale[1];
+        focus
+    }
+
+    fn visible_bounds(self) -> [f64; 4] {
+        let (h, v, _) = self.axes();
+        let lo = self.screen_to_voxel([0.0, 0.0]);
+        let hi = self.screen_to_voxel(self.pane_size);
+        [
+            lo[0].max(0.0),
+            lo[1].max(0.0),
+            hi[0].min(f64::from(self.shape_xyz[h])),
+            hi[1].min(f64::from(self.shape_xyz[v])),
+        ]
+    }
+
+    fn project_frame(self, world: [f64; 6]) -> [f32; 6] {
+        let origin = self.voxel_to_screen([world[0], world[1]]);
+        [
+            origin[0] as f32,
+            origin[1] as f32,
+            (world[2] * self.scale[0]) as f32,
+            (world[3] * self.scale[1]) as f32,
+            (world[4] * self.scale[0]) as f32,
+            (world[5] * self.scale[1]) as f32,
+        ]
+    }
+
+    fn hit_radius_voxels(self, pixels: f64) -> [f64; 2] {
+        [pixels / self.scale[0], pixels / self.scale[1]]
+    }
+
+    fn isotropic_pixel_radius(self, pixels: f64) -> f64 {
+        self.hit_radius_voxels(pixels)
+            .into_iter()
+            .fold(0.0, f64::max)
+    }
+
+    fn backing_size(self) -> [u32; 2] {
+        let ratio = window().device_pixel_ratio().max(0.5);
+        self.pane_size
+            .map(|length| (length * ratio).round().max(1.0) as u32)
+    }
+
+    fn scale_bar(self, spatial_units: &[Option<String>; 3]) -> Option<(f64, String)> {
+        let (horizontal, _, _) = self.axes();
+        scale_bar_spec(
+            self.scale[0],
+            self.spacing_xyz[horizontal],
+            spatial_units[horizontal].as_deref(),
+        )
+    }
+
+    fn content_bounds(self) -> [f64; 4] {
+        let (h, v, _) = self.axes();
+        let origin = self.voxel_to_screen([0.0, 0.0]);
+        [
+            origin[0],
+            origin[1],
+            f64::from(self.shape_xyz[h]) * self.scale[0],
+            f64::from(self.shape_xyz[v]) * self.scale[1],
+        ]
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct RawPlaneIdentity {
-    dataset: String,
+    tab_id: DatasetTabId,
     source_revision: String,
     plane: Plane,
     timepoint: u32,
     cut: u32,
-    display_key: String,
+    display_key: PlaneDisplayKey,
 }
 
 #[derive(Clone)]
@@ -4591,10 +4664,12 @@ struct PresentedRawPlane {
 
 #[derive(Clone)]
 struct RawPlaneState {
+    tab_id: DatasetTabId,
     origin: String,
     dataset: String,
     source_revision: String,
-    label_revision: u64,
+    label_content_revision: u64,
+    label_presentation_revision: u64,
     shape_xyz: [u32; 3],
     pyramid_shapes_xyz: Vec<[u32; 3]>,
     spacing_xyz: [f64; 3],
@@ -4604,10 +4679,12 @@ struct RawPlaneState {
     zoom: f64,
     timepoint: u32,
     batch_generation: u64,
+    render_stream: newvolim_protocol::RenderStreamId,
+    owner_token: Option<CancellationToken>,
     cache: RawChunkCache,
     labels: Vec<RawLabelLayer>,
-    label_cache: Rc<RefCell<RawLabelTileCache>>,
-    source_plan_cache: Rc<RefCell<RawSourcePlanCache>>,
+    label_cache: RawLabelTileCache,
+    source_plan_cache: RawSourcePlanCache,
 }
 
 #[derive(Clone)]
@@ -4619,7 +4696,7 @@ struct RawLabelLayer {
     selected: HashSet<u64>,
     hovered: HashSet<u64>,
     color_domain: Option<ngff_label_map::DomainId>,
-    identity_generation: Option<String>,
+    identity_generation: Option<ngff_label_map::Generation>,
 }
 
 mod ortho_components;

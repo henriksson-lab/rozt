@@ -1,5 +1,18 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{
+    apply_binary_mask_strokes, decode_sam_mask_patch, encode_sam_preview_binary, endpoints, header,
+    portable_plane_crop_rgba, portable_xy_crop_rgba, rgba_over_black_rgb, scoped_blocking,
+    AppState, AxumPath, BinaryRouteResponse, Bytes, CanonicalApiError, ChannelStateInput,
+    Extension, HeaderMap, HeaderValue, Identity, Json, LocalSession, MaskRasterShape,
+    OrthogonalPlane, OwnedSamXySlice, SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamImage,
+    SamMaskCandidate, SamMaskMode, SamMaskSessionCreate, SamMaskSessionState, SamMaskShape,
+    SamMaskStroke, SamPreviewRequest, SamPreviewResponse, SamPromptSet,
+    SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationRequest,
+    SamPropagationStatus, SamRleMask, SamWorkArea, SamWorkAreaCreate, SamWorkAreaImageRecipe,
+    SamWorkAreaPublishedResult, SamWorkAreaUpdate, SegmentationPromptCapability, Sha256, State,
+    StatusCode, SAM_MASK_PATCH_CONTENT_TYPE, SAM_PREVIEW_BINARY_CONTENT_TYPE,
+};
+use newvolim_portable::routes::ChannelStateInputExt;
+use sha2::Digest;
 
 /// Deterministic phase-1 predictor. It exercises the complete prompt transport and stale-revision
 /// handling without coupling the editor to a model runtime. The real SAM worker implements this
@@ -8,13 +21,13 @@ pub(super) async fn list_sam_work_areas(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
-) -> Result<Json<Vec<SamWorkArea>>, ApiError> {
+) -> Result<Json<Vec<SamWorkArea>>, CanonicalApiError> {
     state.resolve_dataset(&dataset)?;
     state
         .sam_masks
         .list_work_areas(&identity.0, &dataset)
         .map(Json)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))
 }
 
 pub(super) async fn create_sam_work_area(
@@ -22,12 +35,12 @@ pub(super) async fn create_sam_work_area(
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
     Json(request): Json<SamWorkAreaCreate>,
-) -> Result<(StatusCode, Json<SamWorkArea>), ApiError> {
+) -> Result<(StatusCode, Json<SamWorkArea>), CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let session = state
         .sessions
         .session_for(&dataset, &root)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     let shape = session.summary().voxel_shape_xyz.ok_or_else(|| {
         (
             StatusCode::BAD_REQUEST,
@@ -39,29 +52,29 @@ pub(super) async fn create_sam_work_area(
         || u64::from(request.bounds[3]) > shape[v_axis]
         || u64::from(request.z) >= shape[cut_axis]
     {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "SAM work area lies outside the dataset".into(),
-        ));
+        )));
     }
     state
         .sam_masks
         .create_work_area(identity.0, dataset, request)
         .map(|area| (StatusCode::CREATED, Json(area)))
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn get_sam_work_area(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
-) -> Result<Json<SamWorkArea>, ApiError> {
+) -> Result<Json<SamWorkArea>, CanonicalApiError> {
     state.resolve_dataset(&dataset)?;
     state
         .sam_masks
         .work_area(&identity.0, &dataset, &id)
         .map(Json)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
 }
 
 pub(super) async fn update_sam_work_area(
@@ -69,7 +82,7 @@ pub(super) async fn update_sam_work_area(
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
     Json(request): Json<SamWorkAreaUpdate>,
-) -> Result<Json<SamWorkArea>, ApiError> {
+) -> Result<Json<SamWorkArea>, CanonicalApiError> {
     state.resolve_dataset(&dataset)?;
     state
         .sam_masks
@@ -81,7 +94,7 @@ pub(super) async fn update_sam_work_area(
             } else {
                 StatusCode::BAD_REQUEST
             };
-            (status, message)
+            CanonicalApiError::new(status, message)
         })
 }
 
@@ -89,12 +102,12 @@ pub(super) async fn delete_sam_work_area(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<StatusCode, CanonicalApiError> {
     state.resolve_dataset(&dataset)?;
     state
         .sam_masks
         .delete_work_area(&identity.0, &dataset, &id)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
     state
         .auth
         .audit(
@@ -102,7 +115,7 @@ pub(super) async fn delete_sam_work_area(
             "sam.work_area_delete",
             &format!("{dataset}/{id}"),
         )
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -110,32 +123,32 @@ pub(super) async fn get_sam_work_area_preview(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<BinaryRouteResponse<endpoints::LegacySamWorkAreaPreview>, CanonicalApiError> {
     state.resolve_dataset(&dataset)?;
     let bytes = state
         .sam_masks
         .preview(&identity.0, &dataset, &id)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
-    Ok((
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
+    BinaryRouteResponse::<endpoints::LegacySamWorkAreaPreview>::from_parts(
         [(
             header::CONTENT_TYPE,
             HeaderValue::from_static(SAM_PREVIEW_BINARY_CONTENT_TYPE),
         )],
         bytes,
-    ))
+    )
 }
 
 pub(super) async fn clear_sam_work_area(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
-) -> Result<Json<SamWorkArea>, ApiError> {
+) -> Result<Json<SamWorkArea>, CanonicalApiError> {
     state.resolve_dataset(&dataset)?;
     state
         .sam_masks
         .clear_work_area(&identity.0, &dataset, &id)
         .map(Json)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn create_sam_mask_session(
@@ -143,13 +156,13 @@ pub(super) async fn create_sam_mask_session(
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
     Json(request): Json<SamMaskSessionCreate>,
-) -> Result<(StatusCode, Json<SamMaskSessionState>), ApiError> {
+) -> Result<(StatusCode, Json<SamMaskSessionState>), CanonicalApiError> {
     state.resolve_dataset(&dataset)?;
     state
         .sam_masks
         .create(identity.0, dataset, request.z)
         .map(|session| (StatusCode::CREATED, Json(session)))
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn patch_sam_mask_session(
@@ -158,20 +171,20 @@ pub(super) async fn patch_sam_mask_session(
     AxumPath((dataset, id)): AxumPath<(String, String)>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<SamMaskSessionState>, ApiError> {
+) -> Result<Json<SamMaskSessionState>, CanonicalApiError> {
     state.resolve_dataset(&dataset)?;
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
     if content_type != SAM_MASK_PATCH_CONTENT_TYPE {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             format!("SAM mask patches require {SAM_MASK_PATCH_CONTENT_TYPE}"),
-        ));
+        )));
     }
-    let patch =
-        decode_sam_mask_patch(&body).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    let patch = decode_sam_mask_patch(&body)
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     state
         .sam_masks
         .patch(&identity.0, &dataset, &id, patch)
@@ -182,7 +195,7 @@ pub(super) async fn patch_sam_mask_session(
             } else {
                 StatusCode::BAD_REQUEST
             };
-            (status, message)
+            CanonicalApiError::new(status, message)
         })
 }
 
@@ -190,12 +203,12 @@ pub(super) async fn delete_sam_mask_session(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<StatusCode, CanonicalApiError> {
     state.resolve_dataset(&dataset)?;
     state
         .sam_masks
         .delete(&identity.0, &dataset, &id)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -204,7 +217,7 @@ pub(super) async fn sam_preview(
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
     Json(request): Json<SamPreviewRequest>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<BinaryRouteResponse<endpoints::LegacySamPreview>, CanonicalApiError> {
     let response = compute_sam_preview(&state, &identity.0, &dataset, request).await?;
     let bytes = encode_sam_preview_binary(&response).map_err(|message| {
         (
@@ -212,13 +225,13 @@ pub(super) async fn sam_preview(
             format!("could not encode SAM preview: {message}"),
         )
     })?;
-    Ok((
+    BinaryRouteResponse::<endpoints::LegacySamPreview>::from_parts(
         [(
             header::CONTENT_TYPE,
             HeaderValue::from_static(SAM_PREVIEW_BINARY_CONTENT_TYPE),
         )],
         bytes,
-    ))
+    )
 }
 
 async fn compute_sam_preview(
@@ -226,74 +239,74 @@ async fn compute_sam_preview(
     owner: &str,
     dataset: &str,
     request: SamPreviewRequest,
-) -> Result<SamPreviewResponse, ApiError> {
+) -> Result<SamPreviewResponse, CanonicalApiError> {
     let selected_model = match request.model_revision_id.as_deref() {
-        Some(revision) => match state
-            .model_catalog
-            .get(revision)
-            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?
-        {
-            Some(model) => Some(model),
-            None => {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "selected segmentation model revision is not installed".into(),
-                ));
+        Some(revision) => {
+            match state.model_catalog.get(revision).map_err(|message| {
+                CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+            })? {
+                Some(model) => Some(model),
+                None => {
+                    return Err(CanonicalApiError::from((
+                        StatusCode::BAD_REQUEST,
+                        "selected segmentation model revision is not installed".into(),
+                    )));
+                }
             }
-        },
+        }
         None if !state
             .model_catalog
             .list()
-            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?
+            .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?
             .is_empty() =>
         {
-            return Err((
+            return Err(CanonicalApiError::from((
                 StatusCode::BAD_REQUEST,
                 "a segmentation model revision must be selected".into(),
-            ));
+            )));
         }
         None => None,
     };
     if let Some(model) = &selected_model {
         if !model.interactive_planes.contains(&request.plane) {
-            return Err((
+            return Err(CanonicalApiError::from((
                 StatusCode::BAD_REQUEST,
                 format!(
                     "selected model does not accept {} interactive crops",
                     request.plane.label()
                 ),
-            ));
+            )));
         }
         let supports = |capability| model.prompts.contains(&capability);
         if request.prompts.points.iter().any(|point| point.positive)
             && !supports(SegmentationPromptCapability::PositivePoints)
         {
-            return Err((
+            return Err(CanonicalApiError::from((
                 StatusCode::BAD_REQUEST,
                 "selected model does not accept positive points".into(),
-            ));
+            )));
         }
         if request.prompts.points.iter().any(|point| !point.positive)
             && !supports(SegmentationPromptCapability::NegativePoints)
         {
-            return Err((
+            return Err(CanonicalApiError::from((
                 StatusCode::BAD_REQUEST,
                 "selected model does not accept negative points".into(),
-            ));
+            )));
         }
         if !request.prompts.boxes.is_empty() && !supports(SegmentationPromptCapability::Boxes) {
-            return Err((
+            return Err(CanonicalApiError::from((
                 StatusCode::BAD_REQUEST,
                 "selected model does not accept box prompts".into(),
-            ));
+            )));
         }
         if request.prompts.mask_session.is_some()
             && !supports(SegmentationPromptCapability::DenseMask)
         {
-            return Err((
+            return Err(CanonicalApiError::from((
                 StatusCode::BAD_REQUEST,
                 "selected model does not accept drawn mask prompts".into(),
-            ));
+            )));
         }
     }
     let root = state.resolve_dataset(&dataset)?;
@@ -302,19 +315,19 @@ async fn compute_sam_preview(
         .as_deref()
         .map(|id| state.sam_masks.work_area(owner, dataset, id))
         .transpose()
-        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
     if let Some(area) = &work_area {
         if area.plane != request.plane {
-            return Err((
+            return Err(CanonicalApiError::from((
                 StatusCode::CONFLICT,
                 "SAM work-area plane changed before preview".into(),
-            ));
+            )));
         }
         if area.model_revision_id != request.model_revision_id {
-            return Err((
+            return Err(CanonicalApiError::from((
                 StatusCode::CONFLICT,
                 "selected model revision differs from the SAM work area".into(),
-            ));
+            )));
         }
         if area.prompts.revision != request.prompts.revision
             || area.prompts.z != request.prompts.z
@@ -323,10 +336,10 @@ async fn compute_sam_preview(
             || area.prompts.mask_session != request.prompts.mask_session
             || area.image_recipe.revision != request.image_recipe_revision
         {
-            return Err((
+            return Err(CanonicalApiError::from((
                 StatusCode::CONFLICT,
                 "SAM work area changed before preview".into(),
-            ));
+            )));
         }
     }
     let mask_bounds = request
@@ -339,13 +352,13 @@ async fn compute_sam_preview(
                 .bounds(owner, dataset, reference, request.prompts.z)
         })
         .transpose()
-        .map_err(|message| (StatusCode::CONFLICT, message))?
+        .map_err(|message| CanonicalApiError::new(StatusCode::CONFLICT, message))?
         .flatten();
     if !sam_prompts_have_seed(&request.prompts) && mask_bounds.is_none() {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "add a positive point, box, or mask stroke before preview".into(),
-        ));
+        )));
     }
     let prompt_bounds =
         merge_bounds(sam_prompt_bounds(&request), mask_bounds).ok_or_else(|| {
@@ -359,13 +372,15 @@ async fn compute_sam_preview(
         .as_deref()
         .map(|revision| state.model_catalog.worker(revision))
         .transpose()
-        .map_err(|message| (StatusCode::SERVICE_UNAVAILABLE, message))?
+        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
         .flatten();
     let response = if let Some(worker) = selected_worker {
         let session = state
             .sessions
             .session_for(&dataset, &root)
-            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+            .map_err(|message| {
+                CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+            })?;
         let z = request.prompts.z;
         let cut_axis = request.plane.axes().2;
         let recipe_revision = request.image_recipe_revision;
@@ -417,7 +432,7 @@ async fn compute_sam_preview(
                 format!("SAM image preparation stopped: {error}"),
             )
         })?
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
         // Every durable work area owns a mask session, including a newly created area with no
         // painted tiles. SAM's "no mask prompt" embedding is not equivalent to supplying a
         // 256x256 plane of zero logits, so only materialize mask input when the sparse mask has
@@ -438,14 +453,14 @@ async fn compute_sam_preview(
                     )
                 })
                 .transpose()
-                .map_err(|message| (StatusCode::CONFLICT, message))?
+                .map_err(|message| CanonicalApiError::new(StatusCode::CONFLICT, message))?
         } else {
             None
         };
         worker
             .preview(image, request.prompts, mask_input, recipe_revision)
             .await
-            .map_err(|message| (StatusCode::SERVICE_UNAVAILABLE, message))?
+            .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
     } else {
         let candidates = [0.84_f32, 0.91, 0.87]
             .into_iter()
@@ -475,7 +490,9 @@ async fn compute_sam_preview(
                 request.model_revision_id.clone(),
                 &response,
             )
-            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+            .map_err(|message| {
+                CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+            })?;
     }
     Ok(response)
 }
@@ -559,7 +576,7 @@ pub(super) async fn sam_start_propagation(
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
     Json(request): Json<SamPropagationRequest>,
-) -> Result<(StatusCode, Json<SamPropagationStatus>), ApiError> {
+) -> Result<(StatusCode, Json<SamPropagationStatus>), CanonicalApiError> {
     let worker = state.sam.clone().ok_or_else(|| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -568,10 +585,10 @@ pub(super) async fn sam_start_propagation(
     })?;
     let root = state.resolve_dataset(&dataset)?;
     if !sam_prompts_have_seed(&request.prompts) {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "add a positive point, box, or mask stroke before propagation".into(),
-        ));
+        )));
     }
     let bounds = sam_prompt_bounds_for(&request.prompts).ok_or_else(|| {
         (
@@ -583,12 +600,15 @@ pub(super) async fn sam_start_propagation(
         || request.prompts.z < request.z_start
         || request.prompts.z > request.z_end
     {
-        return Err((StatusCode::BAD_REQUEST, "invalid SAM z range".into()));
+        return Err(CanonicalApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid SAM z range".into(),
+        ));
     }
     let session = state
         .sessions
         .session_for(&dataset, &root)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     let shape_z = session
         .summary()
         .voxel_shape_xyz
@@ -600,10 +620,10 @@ pub(super) async fn sam_start_propagation(
             )
         })?;
     if u64::from(request.z_end) >= shape_z {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             format!("SAM z range exceeds dataset depth {shape_z}"),
-        ));
+        )));
     }
     let image_dataset = dataset.clone();
     let image_revision = request.image_recipe_revision;
@@ -642,7 +662,7 @@ pub(super) async fn sam_start_propagation(
             format!("SAM z-stack preparation stopped: {error}"),
         )
     })?
-    .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     let status = worker
         .start_propagation(dataset, identity.0, images, request)
         .map_err(sam_propagation_error)?;
@@ -653,7 +673,7 @@ pub(super) async fn sam_propagation_status(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
-) -> Result<Json<SamPropagationStatus>, ApiError> {
+) -> Result<Json<SamPropagationStatus>, CanonicalApiError> {
     let worker = state.sam.as_ref().ok_or_else(|| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -671,7 +691,7 @@ pub(super) async fn sam_propagation_slice(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id, z)): AxumPath<(String, String, u32)>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<BinaryRouteResponse<endpoints::LegacySamPropagationSlice>, CanonicalApiError> {
     let worker = state.sam.as_ref().ok_or_else(|| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -691,13 +711,13 @@ pub(super) async fn sam_propagation_slice(
             format!("could not encode SAM propagation slice: {message}"),
         )
     })?;
-    Ok((
+    BinaryRouteResponse::<endpoints::LegacySamPropagationSlice>::from_parts(
         [(
             header::CONTENT_TYPE,
             HeaderValue::from_static(SAM_PREVIEW_BINARY_CONTENT_TYPE),
         )],
         bytes,
-    ))
+    )
 }
 
 pub(super) async fn sam_correct_propagation(
@@ -705,7 +725,7 @@ pub(super) async fn sam_correct_propagation(
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
     Json(correction): Json<SamPropagationCorrection>,
-) -> Result<Json<SamPropagationStatus>, ApiError> {
+) -> Result<Json<SamPropagationStatus>, CanonicalApiError> {
     let worker = state.sam.clone().ok_or_else(|| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -728,12 +748,12 @@ pub(super) async fn sam_commit_propagation(
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
     Json(request): Json<SamPropagationCommitRequest>,
-) -> Result<Json<SamAcceptResponse>, ApiError> {
+) -> Result<Json<SamAcceptResponse>, CanonicalApiError> {
     if request.result_name.trim().is_empty() || request.label_id == 0 {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "propagated SAM result requires a name and nonzero label ID".into(),
-        ));
+        )));
     }
     let worker = state.sam.clone().ok_or_else(|| {
         (
@@ -804,11 +824,12 @@ pub(super) async fn sam_commit_propagation(
         Ok(published) => {
             worker
                 .finish_propagation_commit(&id, &identity.0, Ok(()))
-                .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
-            state
-                .features
-                .invalidate_discovery()
-                .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+                .map_err(|message| {
+                    CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+                })?;
+            state.features.invalidate_discovery().map_err(|message| {
+                CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+            })?;
             state
                 .auth
                 .audit(
@@ -816,7 +837,9 @@ pub(super) async fn sam_commit_propagation(
                     "sam.propagation.commit",
                     &format!("{dataset}/{}", published.name),
                 )
-                .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+                .map_err(|message| {
+                    CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+                })?;
             Ok(Json(SamAcceptResponse {
                 result_name: published.name,
                 label_id: published.label_id,
@@ -825,7 +848,7 @@ pub(super) async fn sam_commit_propagation(
         }
         Err(message) => {
             let _ = worker.finish_propagation_commit(&id, &identity.0, Err(message.clone()));
-            Err((StatusCode::BAD_REQUEST, message))
+            Err(CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
         }
     }
 }
@@ -834,7 +857,7 @@ pub(super) async fn sam_cancel_propagation(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
-) -> Result<Json<SamPropagationStatus>, ApiError> {
+) -> Result<Json<SamPropagationStatus>, CanonicalApiError> {
     let worker = state.sam.as_ref().ok_or_else(|| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -854,18 +877,18 @@ pub(super) async fn sam_cancel_propagation(
 fn require_propagation_dataset(
     status: &SamPropagationStatus,
     dataset: &str,
-) -> Result<(), ApiError> {
+) -> Result<(), CanonicalApiError> {
     if status.dataset == dataset {
         Ok(())
     } else {
-        Err((
+        Err(CanonicalApiError::from((
             StatusCode::NOT_FOUND,
             "SAM propagation session does not exist for this dataset".into(),
-        ))
+        )))
     }
 }
 
-fn sam_propagation_error(message: String) -> ApiError {
+fn sam_propagation_error(message: String) -> CanonicalApiError {
     let status = if message.contains("does not exist") {
         StatusCode::NOT_FOUND
     } else if message.contains("stale") || message.contains("not ready") {
@@ -875,7 +898,7 @@ fn sam_propagation_error(message: String) -> ApiError {
     } else {
         StatusCode::BAD_REQUEST
     };
-    (status, message)
+    CanonicalApiError::new(status, message)
 }
 
 fn apply_sam_corrections(
@@ -1092,30 +1115,30 @@ pub(super) async fn sam_accept(
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
     Json(request): Json<SamAcceptRequest>,
-) -> Result<Json<SamAcceptResponse>, ApiError> {
+) -> Result<Json<SamAcceptResponse>, CanonicalApiError> {
     if let Some(class) = &request.annotation_class {
         if class.class_id == 0 || class.name.trim().is_empty() {
-            return Err((
+            return Err(CanonicalApiError::from((
                 StatusCode::BAD_REQUEST,
                 "an annotation type needs a nonzero ID and a name".into(),
-            ));
+            )));
         }
         if request
             .label_schema_revision_id
             .as_deref()
             .is_none_or(str::is_empty)
         {
-            return Err((
+            return Err(CanonicalApiError::from((
                 StatusCode::BAD_REQUEST,
                 "a named annotation type requires a schema revision".into(),
-            ));
+            )));
         }
     }
     if let Some(work_area_id) = request.preview.work_area_id.as_deref() {
         let area = state
             .sam_masks
             .work_area(&identity.0, &dataset, work_area_id)
-            .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+            .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
         let expected_class = area.active_class_id.and_then(|class_id| {
             area.label_schema
                 .as_ref()?
@@ -1131,10 +1154,10 @@ pub(super) async fn sam_accept(
         if expected_class != request.annotation_class
             || expected_schema != request.label_schema_revision_id.as_deref()
         {
-            return Err((
+            return Err(CanonicalApiError::from((
                 StatusCode::CONFLICT,
                 "annotation type differs from the SAM work area".into(),
-            ));
+            )));
         }
     }
     let label_id = match request.mode {
@@ -1154,7 +1177,10 @@ pub(super) async fn sam_accept(
     if preview.prompt_revision != request.preview.prompts.revision
         || preview.image_recipe_revision != request.preview.image_recipe_revision
     {
-        return Err((StatusCode::CONFLICT, "SAM preview inputs changed".into()));
+        return Err(CanonicalApiError::new(
+            StatusCode::CONFLICT,
+            "SAM preview inputs changed".into(),
+        ));
     }
     let candidate = preview
         .candidates
@@ -1174,9 +1200,9 @@ pub(super) async fn sam_accept(
         )
     })?;
     let mask = apply_sam_corrections(&proposal_mask, &request.corrections)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let (added_pixels, removed_pixels) = sam_correction_counts(&proposal_mask, &mask)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let final_mask_sha256 = sam_mask_digest(&mask);
     let accepted_mask = mask.clone();
     let correction_revision = request.corrections.len() as u64;
@@ -1354,11 +1380,11 @@ pub(super) async fn sam_accept(
             format!("SAM publication stopped: {error}"),
         )
     })?
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     state
         .features
         .invalidate_discovery()
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     if let Some(work_area_id) = request.preview.work_area_id.as_deref() {
         state
             .sam_masks
@@ -1382,7 +1408,9 @@ pub(super) async fn sam_accept(
                 },
                 &accepted_mask,
             )
-            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+            .map_err(|message| {
+                CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+            })?;
     }
     state
         .auth
@@ -1391,7 +1419,7 @@ pub(super) async fn sam_accept(
             "sam.accept",
             &format!("{dataset}/{}", published.name),
         )
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     Ok(Json(SamAcceptResponse {
         result_name: published.name,
         label_id: published.label_id,

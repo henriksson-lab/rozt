@@ -1,9 +1,21 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::http_client::{get_route, post_route};
+use super::{
+    analysis_workspace_cache_key, api, load_analysis_workspace_cache, spawn_local,
+    update_workspace_url, AnalysisQueryKey, AnalysisWorkspaceCache, Arc, FeatureCommand, HashSet,
+    RequestToken, Session, WorkspacePage, ANALYSIS_WORKSPACE_CACHE_VERSION,
+};
+use crate::api::{
+    route_target, CollectionColumnRole, CollectionColumnType, CollectionEmbeddingQuery,
+    CollectionHistogramRequest, CollectionId, CollectionRangePredicate, EmbeddingId,
+    EmbeddingPoint, ObservationLookupRequest,
+};
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
 
 impl Session {
     pub(super) fn show_analysis(self) {
-        self.route.page.set(WorkspacePage::Analysis);
+        self.route
+            .apply(super::RouteCommand::PageOpened(WorkspacePage::Analysis));
         let selected = self
             .analysis
             .selected_collection
@@ -11,19 +23,31 @@ impl Session {
             .map(|collection| collection.id.0);
         update_workspace_url(WorkspacePage::Analysis, selected.as_deref(), None);
         let origin = self.origin.get_untracked();
+        let connection_generation = self.connection_generation.get_value();
         spawn_local(async move {
-            match get_json::<Vec<CollectionSummary>>(&collections_url(&origin)).await {
-                Ok(collections) => self.analysis.collections.set(collections),
-                Err(message) => self.fail(message),
+            let target =
+                api::route_target::<newvolim_api_contracts::endpoints::LegacyCollectionsList>(
+                    &origin,
+                    &newvolim_protocol::NoParameters {},
+                    &newvolim_protocol::NoParameters {},
+                );
+            match match target {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            } {
+                Ok(collections) if self.accepts_connection(connection_generation, &origin) => self
+                    .analysis
+                    .apply(super::AnalysisCommand::CollectionsLoaded(collections)),
+                Err(message) if self.accepts_connection(connection_generation, &origin) => {
+                    self.fail(message.to_string())
+                }
+                Ok(_) | Err(_) => {}
             }
         });
     }
 
     pub(super) fn begin_analysis_request(self, key: AnalysisQueryKey) -> RequestToken {
-        self.analysis
-            .requests
-            .try_update_value(|store| store.request(key))
-            .expect("analysis request store is live")
+        self.analysis.begin_request(key)
     }
 
     pub(super) fn accepts_analysis_request(
@@ -31,10 +55,7 @@ impl Session {
         token: RequestToken,
         key: &AnalysisQueryKey,
     ) -> bool {
-        self.analysis
-            .requests
-            .try_with_value(|store| store.accepts(token, key))
-            .unwrap_or(false)
+        self.analysis.accepts_request(token, key)
     }
 
     pub(super) fn finish_analysis_request(
@@ -42,10 +63,7 @@ impl Session {
         token: RequestToken,
         key: &AnalysisQueryKey,
     ) -> bool {
-        self.analysis
-            .requests
-            .try_update_value(|store| store.finish(token, key))
-            .unwrap_or(false)
+        self.analysis.finish_request(token, key)
     }
 
     pub(super) fn fail_analysis_request(
@@ -54,51 +72,81 @@ impl Session {
         key: &AnalysisQueryKey,
         message: String,
     ) -> bool {
-        let accepted = self
-            .analysis
-            .requests
-            .try_update_value(|store| store.fail(token, key, message.clone()))
-            .unwrap_or(false);
+        let accepted = self.analysis.fail_request(token, key, message.clone());
         if accepted {
-            self.fail(message);
+            self.fail(message.to_string());
         }
         accepted
     }
 
     pub(super) fn open_collection(self, id: String) {
-        self.route.page.set(WorkspacePage::Analysis);
+        self.route
+            .apply(super::RouteCommand::PageOpened(WorkspacePage::Analysis));
         update_workspace_url(WorkspacePage::Analysis, Some(&id), None);
         self.status.set(format!("Opening analysis {id}…"));
-        self.analysis.embedding.set(None);
-        self.analysis.selected_object.set(None);
-        self.analysis.located_object.set(None);
-        self.analysis.selected_objects.set(Vec::new());
-        self.analysis.predicates.set(Vec::new());
-        self.analysis.histogram.set(None);
-        self.analysis.grouped_histogram.set(None);
-        self.analysis.histogram_column.set(None);
-        self.analysis.color_column.set(None);
-        self.analysis.pending_selection.set_value(Vec::new());
-        self.analysis.embedding_axes.set(Vec::new());
-        self.analysis.embedding_3d.set(false);
-        self.analysis.embedding_camera.set([0.65, -0.45, 1.0]);
-        self.analysis.scree_open.set(false);
+        self.analysis
+            .apply(super::AnalysisCommand::DisplayEmbedding(None));
+        self.analysis
+            .apply(super::AnalysisCommand::FocusPrimaryObject(None));
+        self.analysis
+            .apply(super::AnalysisCommand::ResolveLocatedObject(None));
+        self.analysis
+            .apply(super::AnalysisCommand::CommitObjectSelection(Vec::new()));
+        self.analysis
+            .apply(super::AnalysisCommand::CommitGates(Vec::new()));
+        self.analysis
+            .apply(super::AnalysisCommand::PresentHistogram(None));
+        self.analysis
+            .apply(super::AnalysisCommand::GroupedPresentHistogram(None));
+        self.analysis
+            .apply(super::AnalysisCommand::HistogramColumnChosen(None));
+        self.analysis
+            .apply(super::AnalysisCommand::ColorColumnChosen(None));
+        self.analysis
+            .apply(super::AnalysisCommand::RestorePendingSelection(Vec::new()));
+        self.analysis
+            .apply(super::AnalysisCommand::ChooseAxes(Vec::new()));
+        self.analysis
+            .apply(super::AnalysisCommand::ChooseProjectionMode(false));
+        self.analysis
+            .apply(super::AnalysisCommand::MoveCamera([0.65, -0.45, 1.0]));
+        self.analysis
+            .apply(super::AnalysisCommand::ShowScree(false));
         if let Some(cache) = load_analysis_workspace_cache(&id) {
-            self.analysis.predicates.set(cache.predicates);
-            self.analysis.color_column.set(cache.color_column);
-            self.analysis.histogram_column.set(cache.histogram_column);
             self.analysis
-                .pending_selection
-                .set_value(cache.selected_objects);
-            self.analysis.embedding_axes.set(cache.axes);
-            self.analysis.embedding_3d.set(cache.view_3d);
+                .apply(super::AnalysisCommand::CommitGates(cache.predicates));
+            self.analysis
+                .apply(super::AnalysisCommand::ColorColumnChosen(
+                    cache.color_column,
+                ));
+            self.analysis
+                .apply(super::AnalysisCommand::HistogramColumnChosen(
+                    cache.histogram_column,
+                ));
+            self.analysis
+                .apply(super::AnalysisCommand::RestorePendingSelection(
+                    cache.selected_objects,
+                ));
+            self.analysis
+                .apply(super::AnalysisCommand::ChooseAxes(cache.axes));
+            self.analysis
+                .apply(super::AnalysisCommand::ChooseProjectionMode(cache.view_3d));
         }
-        self.analysis.embedding_loading.set(true);
+        self.analysis
+            .apply(super::AnalysisCommand::MarkEmbeddingLoading(true));
         let origin = self.origin.get_untracked();
         let request_key = AnalysisQueryKey::collection(origin.clone(), CollectionId(id.clone()));
         let request_token = self.begin_analysis_request(request_key.clone());
         spawn_local(async move {
-            match get_json::<CollectionManifest>(&collection_url(&origin, &id)).await {
+            let target = api::route_target::<newvolim_api_contracts::endpoints::LegacyCollectionsGet>(
+                &origin,
+                &newvolim_api_contracts::endpoints::CollectionPath { id: id.clone() },
+                &newvolim_protocol::NoParameters {},
+            );
+            match match target {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            } {
                 Ok(manifest) => {
                     if !self.accepts_analysis_request(request_token, &request_key) {
                         return;
@@ -113,8 +161,9 @@ impl Session {
                         .map(|column| column.name.clone());
                     if self.analysis.histogram_column.get_untracked().is_none() {
                         self.analysis
-                            .histogram_column
-                            .set(first_measurement.clone());
+                            .apply(super::AnalysisCommand::HistogramColumnChosen(
+                                first_measurement.clone(),
+                            ));
                     }
                     let stored_axes = manifest
                         .embeddings
@@ -134,10 +183,13 @@ impl Session {
                         axes = stored_axes.iter().take(wanted).cloned().collect();
                     }
                     if axes.len() < 3 {
-                        self.analysis.embedding_3d.set(false);
+                        self.analysis
+                            .apply(super::AnalysisCommand::ChooseProjectionMode(false));
                     }
-                    self.analysis.embedding_axes.set(axes.clone());
-                    self.analysis.selected_collection.set(Some(manifest));
+                    self.analysis
+                        .apply(super::AnalysisCommand::ChooseAxes(axes.clone()));
+                    self.analysis
+                        .apply(super::AnalysisCommand::DisplayCollection(Some(manifest)));
                     if let Some(embedding) = embedding {
                         let request = CollectionEmbeddingQuery {
                             embedding_id: EmbeddingId(embedding),
@@ -152,34 +204,47 @@ impl Session {
                             &request,
                         );
                         let embedding_token = self.begin_analysis_request(embedding_key.clone());
-                        match post_json::<EmbeddingSample, _>(
-                            &collection_embedding_query_url(&origin, &id),
-                            &request,
-                        )
-                        .await
-                        {
+                        let target = api::route_target::<
+                            newvolim_api_contracts::endpoints::LegacyCollectionsQueryEmbedding,
+                        >(
+                            &origin,
+                            &newvolim_api_contracts::endpoints::CollectionPath { id: id.clone() },
+                            &newvolim_protocol::NoParameters {},
+                        );
+                        match match target {
+                            Ok(target) => post_route(&target, &request).await,
+                            Err(error) => Err(error.into()),
+                        } {
                             Ok(sample) => {
                                 if !self.finish_analysis_request(embedding_token, &embedding_key) {
                                     return;
                                 }
-                                let pending = self.analysis.pending_selection.get_value();
+                                let pending = self.analysis.pending_selection();
                                 let selected = sample
                                     .points
                                     .iter()
                                     .filter(|point| pending.contains(&point.object))
                                     .cloned()
                                     .collect::<Vec<_>>();
-                                self.analysis.selected_object.set(selected.last().cloned());
-                                self.analysis.selected_objects.set(selected);
-                                self.analysis.embedding.set(Some(Arc::new(sample)));
+                                self.analysis
+                                    .apply(super::AnalysisCommand::FocusPrimaryObject(
+                                        selected.last().cloned(),
+                                    ));
+                                self.analysis
+                                    .apply(super::AnalysisCommand::CommitObjectSelection(selected));
+                                self.analysis
+                                    .apply(super::AnalysisCommand::DisplayEmbedding(Some(
+                                        Arc::new(sample),
+                                    )));
                             }
                             Err(message) => {
                                 if self.fail_analysis_request(
                                     embedding_token,
                                     &embedding_key,
-                                    message,
+                                    message.to_string(),
                                 ) {
-                                    self.analysis.embedding_loading.set(false);
+                                    self.analysis
+                                        .apply(super::AnalysisCommand::MarkEmbeddingLoading(false));
                                 }
                                 return;
                             }
@@ -195,14 +260,17 @@ impl Session {
                     }
                 }
                 Err(message) => {
-                    if self.fail_analysis_request(request_token, &request_key, message) {
-                        self.analysis.embedding_loading.set(false);
+                    if self.fail_analysis_request(request_token, &request_key, message.to_string())
+                    {
+                        self.analysis
+                            .apply(super::AnalysisCommand::MarkEmbeddingLoading(false));
                     }
                     return;
                 }
             }
             if self.finish_analysis_request(request_token, &request_key) {
-                self.analysis.embedding_loading.set(false);
+                self.analysis
+                    .apply(super::AnalysisCommand::MarkEmbeddingLoading(false));
             }
         });
     }
@@ -222,12 +290,25 @@ impl Session {
             axes: self.analysis.embedding_axes.get_untracked(),
         };
         let origin = self.origin.get_untracked();
-        let url = collection_embedding_query_url(&origin, &collection.id.0);
-        let request_key = AnalysisQueryKey::embedding(origin, collection.id.clone(), &request);
+        let request_key =
+            AnalysisQueryKey::embedding(origin.clone(), collection.id.clone(), &request);
+        let target = api::route_target::<
+            newvolim_api_contracts::endpoints::LegacyCollectionsQueryEmbedding,
+        >(
+            &origin,
+            &newvolim_api_contracts::endpoints::CollectionPath {
+                id: collection.id.0.clone(),
+            },
+            &newvolim_protocol::NoParameters {},
+        );
         let request_token = self.begin_analysis_request(request_key.clone());
-        self.analysis.embedding_loading.set(true);
+        self.analysis
+            .apply(super::AnalysisCommand::MarkEmbeddingLoading(true));
         spawn_local(async move {
-            match post_json::<EmbeddingSample, _>(&url, &request).await {
+            match match target {
+                Ok(target) => post_route(&target, &request).await,
+                Err(error) => Err(error.into()),
+            } {
                 Ok(sample) => {
                     if !self.accepts_analysis_request(request_token, &request_key) {
                         return;
@@ -245,19 +326,29 @@ impl Session {
                         .filter(|point| selected_objects.contains(&point.object))
                         .cloned()
                         .collect::<Vec<_>>();
-                    self.analysis.selected_object.set(selected.last().cloned());
-                    self.analysis.selected_objects.set(selected);
-                    self.analysis.embedding.set(Some(Arc::new(sample)));
+                    self.analysis
+                        .apply(super::AnalysisCommand::FocusPrimaryObject(
+                            selected.last().cloned(),
+                        ));
+                    self.analysis
+                        .apply(super::AnalysisCommand::CommitObjectSelection(selected));
+                    self.analysis
+                        .apply(super::AnalysisCommand::DisplayEmbedding(Some(Arc::new(
+                            sample,
+                        ))));
                 }
                 Err(message) => {
-                    if self.fail_analysis_request(request_token, &request_key, message) {
-                        self.analysis.embedding_loading.set(false);
+                    if self.fail_analysis_request(request_token, &request_key, message.to_string())
+                    {
+                        self.analysis
+                            .apply(super::AnalysisCommand::MarkEmbeddingLoading(false));
                     }
                     return;
                 }
             }
             if self.finish_analysis_request(request_token, &request_key) {
-                self.analysis.embedding_loading.set(false);
+                self.analysis
+                    .apply(super::AnalysisCommand::MarkEmbeddingLoading(false));
             }
         });
     }
@@ -303,9 +394,12 @@ impl Session {
                 axes[index] = axis;
             }
         }
-        self.analysis.embedding_3d.set(wanted == 3);
-        self.analysis.embedding_axes.set(axes);
-        self.analysis.embedding_camera.set([0.65, -0.45, 1.0]);
+        self.analysis
+            .apply(super::AnalysisCommand::ChooseProjectionMode(wanted == 3));
+        self.analysis
+            .apply(super::AnalysisCommand::ChooseAxes(axes));
+        self.analysis
+            .apply(super::AnalysisCommand::MoveCamera([0.65, -0.45, 1.0]));
         self.refresh_analysis_query();
         self.save_analysis_workspace();
     }
@@ -316,22 +410,32 @@ impl Session {
         };
         let origin = self.origin.get_untracked();
         let id = collection.id.0.clone();
-        let url = collection_refresh_metadata_url(&origin, &id);
-        let request_key = AnalysisQueryKey::metadata(origin, collection.id);
+        let request_key = AnalysisQueryKey::metadata(origin.clone(), collection.id);
+        let target = api::route_target::<
+            newvolim_api_contracts::endpoints::LegacyCollectionsRefreshMetadata,
+        >(
+            &origin,
+            &newvolim_api_contracts::endpoints::CollectionPath { id },
+            &newvolim_protocol::NoParameters {},
+        );
         let request_token = self.begin_analysis_request(request_key.clone());
         self.status.set("Refreshing image metadata…".into());
         spawn_local(async move {
-            match post_json::<CollectionManifest, _>(&url, &serde_json::json!({})).await {
+            match match target {
+                Ok(target) => post_route(&target, &()).await,
+                Err(error) => Err(error.into()),
+            } {
                 Ok(manifest) => {
                     if !self.finish_analysis_request(request_token, &request_key) {
                         return;
                     }
-                    self.analysis.selected_collection.set(Some(manifest));
+                    self.analysis
+                        .apply(super::AnalysisCommand::DisplayCollection(Some(manifest)));
                     self.status.set("Image metadata refreshed".into());
                     self.refresh_analysis_query();
                 }
                 Err(message) => {
-                    self.fail_analysis_request(request_token, &request_key, message);
+                    self.fail_analysis_request(request_token, &request_key, message.to_string());
                 }
             }
         });
@@ -341,7 +445,10 @@ impl Session {
         let Some(collection) = self.analysis.selected_collection.get_untracked() else {
             return;
         };
-        self.analysis.histogram_column.set(Some(column.clone()));
+        self.analysis
+            .apply(super::AnalysisCommand::HistogramColumnChosen(Some(
+                column.clone(),
+            )));
         self.refresh_analysis_split_histograms();
         let histogram_column = column.clone();
         let request = CollectionHistogramRequest {
@@ -357,17 +464,29 @@ impl Session {
             group_by: None,
         };
         let origin = self.origin.get_untracked();
-        let url = collection_histogram_query_url(&origin, &collection.id.0);
-        let request_key = AnalysisQueryKey::histogram(origin, collection.id.clone(), &request);
+        let request_key =
+            AnalysisQueryKey::histogram(origin.clone(), collection.id.clone(), &request);
+        let target = api::route_target::<
+            newvolim_api_contracts::endpoints::LegacyCollectionsQueryHistogram,
+        >(
+            &origin,
+            &newvolim_api_contracts::endpoints::CollectionPath {
+                id: collection.id.0.clone(),
+            },
+            &newvolim_protocol::NoParameters {},
+        );
         let request_token = self.begin_analysis_request(request_key.clone());
         spawn_local(async move {
-            match post_json::<CollectionHistogram, _>(&url, &request).await {
-                Ok(histogram) if self.finish_analysis_request(request_token, &request_key) => {
-                    self.analysis.histogram.set(Some(histogram))
-                }
+            match match target {
+                Ok(target) => post_route(&target, &request).await,
+                Err(error) => Err(error.into()),
+            } {
+                Ok(histogram) if self.finish_analysis_request(request_token, &request_key) => self
+                    .analysis
+                    .apply(super::AnalysisCommand::PresentHistogram(Some(histogram))),
                 Ok(_) => {}
                 Err(message) => {
-                    self.fail_analysis_request(request_token, &request_key, message);
+                    self.fail_analysis_request(request_token, &request_key, message.to_string());
                 }
             }
         });
@@ -399,7 +518,8 @@ impl Session {
         {
             self.load_analysis_grouped_histogram();
         } else {
-            self.analysis.grouped_histogram.set(None);
+            self.analysis
+                .apply(super::AnalysisCommand::GroupedPresentHistogram(None));
         }
     }
 
@@ -424,61 +544,80 @@ impl Session {
             group_by: Some(group_by),
         };
         let origin = self.origin.get_untracked();
-        let url = collection_histogram_query_url(&origin, &collection.id.0);
-        let request_key = AnalysisQueryKey::histogram(origin, collection.id.clone(), &request);
+        let request_key =
+            AnalysisQueryKey::histogram(origin.clone(), collection.id.clone(), &request);
+        let target = api::route_target::<
+            newvolim_api_contracts::endpoints::LegacyCollectionsQueryHistogram,
+        >(
+            &origin,
+            &newvolim_api_contracts::endpoints::CollectionPath {
+                id: collection.id.0.clone(),
+            },
+            &newvolim_protocol::NoParameters {},
+        );
         let request_token = self.begin_analysis_request(request_key.clone());
-        self.analysis.grouped_histogram_loading.set(true);
-        self.analysis.grouped_histogram.set(None);
+        self.analysis
+            .apply(super::AnalysisCommand::MarkGroupedHistogramLoading(true));
+        self.analysis
+            .apply(super::AnalysisCommand::GroupedPresentHistogram(None));
         spawn_local(async move {
-            match post_json::<CollectionHistogram, _>(&url, &request).await {
-                Ok(histogram) if self.finish_analysis_request(request_token, &request_key) => {
-                    self.analysis.grouped_histogram.set(Some(histogram))
-                }
+            match match target {
+                Ok(target) => post_route(&target, &request).await,
+                Err(error) => Err(error.into()),
+            } {
+                Ok(histogram) if self.finish_analysis_request(request_token, &request_key) => self
+                    .analysis
+                    .apply(super::AnalysisCommand::GroupedPresentHistogram(Some(
+                        histogram,
+                    ))),
                 Ok(_) => return,
                 Err(message) => {
-                    if self.fail_analysis_request(request_token, &request_key, message) {
-                        self.analysis.grouped_histogram_loading.set(false);
+                    if self.fail_analysis_request(request_token, &request_key, message.to_string())
+                    {
+                        self.analysis
+                            .apply(super::AnalysisCommand::MarkGroupedHistogramLoading(false));
                     }
                     return;
                 }
             }
             if self.accepts_analysis_request(request_token, &request_key) {
-                self.analysis.grouped_histogram_loading.set(false);
+                self.analysis
+                    .apply(super::AnalysisCommand::MarkGroupedHistogramLoading(false));
             }
         });
     }
 
     pub(super) fn clear_label_selection(self) {
-        self.features.label_layers.update(|layers| {
-            for layer in layers {
-                layer.selected = None;
-                layer.additional_selected.clear();
-                layer.isolate = false;
-                layer.merge_pick = None;
-            }
-        });
-        self.measurements.proofread.update(|state| {
-            state.selected = None;
-            state.selected_fragments = None;
-        });
-        self.measurements
-            .feature_generation
-            .update(|value| *value = value.wrapping_add(1));
-        self.measurements.object_marker_cache.set_value(None);
-        self.request_volume();
+        for layer in self.feature_store().label_layers().get_untracked() {
+            let id = layer.id().clone();
+            self.dispatch_feature(FeatureCommand::ClearLabelSelection { layer: id.clone() });
+            self.dispatch_feature(FeatureCommand::SetIsolate {
+                layer: id.clone(),
+                value: false,
+            });
+            self.dispatch_feature(FeatureCommand::SetMergePick {
+                layer: id,
+                value: None,
+            });
+        }
+        self.measurement_store()
+            .apply(super::MeasurementCommand::Proofread(
+                super::ProofreadTransition::SelectionCleared,
+            ));
     }
 
     pub(super) fn set_analysis_range(self, column: String, range: Option<[f64; 2]>) {
-        self.analysis.predicates.update(|predicates| {
-            predicates.retain(|predicate| predicate.column != column);
-            if let Some([minimum, maximum]) = range.filter(|range| range[0] <= range[1]) {
-                predicates.push(CollectionRangePredicate {
-                    column: column.clone(),
-                    minimum,
-                    maximum,
-                });
-            }
-        });
+        let mut predicates = self.analysis.predicates.get_untracked();
+        predicates.retain(|predicate| predicate.column != column);
+        if let Some([minimum, maximum]) = range.filter(|range| range[0] <= range[1]) {
+            predicates.push(CollectionRangePredicate {
+                column: column.clone(),
+                minimum,
+                maximum,
+            });
+        }
+        self.analysis
+            .apply(super::AnalysisCommand::CommitGates(predicates));
         self.refresh_analysis_query();
         self.load_analysis_histogram(column);
         self.save_analysis_workspace();
@@ -492,23 +631,23 @@ impl Session {
         y_range: [f64; 2],
         additive: bool,
     ) {
-        self.analysis.predicates.update(|predicates| {
-            if !additive {
-                predicates.clear();
-            }
-            predicates
-                .retain(|predicate| predicate.column != x_column && predicate.column != y_column);
-            predicates.push(CollectionRangePredicate {
-                column: x_column,
-                minimum: x_range[0].min(x_range[1]),
-                maximum: x_range[0].max(x_range[1]),
-            });
-            predicates.push(CollectionRangePredicate {
-                column: y_column,
-                minimum: y_range[0].min(y_range[1]),
-                maximum: y_range[0].max(y_range[1]),
-            });
+        let mut predicates = self.analysis.predicates.get_untracked();
+        if !additive {
+            predicates.clear();
+        }
+        predicates.retain(|predicate| predicate.column != x_column && predicate.column != y_column);
+        predicates.push(CollectionRangePredicate {
+            column: x_column,
+            minimum: x_range[0].min(x_range[1]),
+            maximum: x_range[0].max(x_range[1]),
         });
+        predicates.push(CollectionRangePredicate {
+            column: y_column,
+            minimum: y_range[0].min(y_range[1]),
+            maximum: y_range[0].max(y_range[1]),
+        });
+        self.analysis
+            .apply(super::AnalysisCommand::CommitGates(predicates));
         self.refresh_analysis_query();
         if let Some(column) = self.analysis.histogram_column.get_untracked() {
             self.load_analysis_histogram(column);
@@ -518,18 +657,22 @@ impl Session {
 
     pub(super) fn select_analysis_point(self, point: EmbeddingPoint, additive: bool) {
         if additive {
-            self.analysis.selected_objects.update(|selected| {
-                if let Some(index) = selected
-                    .iter()
-                    .position(|candidate| candidate.object == point.object)
-                {
-                    selected.remove(index);
-                } else {
-                    selected.push(point.clone());
-                }
-            });
+            let mut selected = self.analysis.selected_objects.get_untracked();
+            if let Some(index) = selected
+                .iter()
+                .position(|candidate| candidate.object == point.object)
+            {
+                selected.remove(index);
+            } else {
+                selected.push(point.clone());
+            }
+            self.analysis
+                .apply(super::AnalysisCommand::CommitObjectSelection(selected));
         } else {
-            self.analysis.selected_objects.set(vec![point.clone()]);
+            self.analysis
+                .apply(super::AnalysisCommand::CommitObjectSelection(vec![
+                    point.clone()
+                ]));
         }
         let primary = self
             .analysis
@@ -537,8 +680,10 @@ impl Session {
             .get_untracked()
             .last()
             .cloned();
-        self.analysis.selected_object.set(primary.clone());
-        self.analysis.located_object.set(None);
+        self.analysis
+            .apply(super::AnalysisCommand::FocusPrimaryObject(primary.clone()));
+        self.analysis
+            .apply(super::AnalysisCommand::ResolveLocatedObject(None));
         self.save_analysis_workspace();
         let (Some(primary), Some(collection)) =
             (primary, self.analysis.selected_collection.get_untracked())
@@ -546,20 +691,34 @@ impl Session {
             return;
         };
         let origin = self.origin.get_untracked();
-        let url = collection_object_lookup_url(&origin, &collection.id.0);
         let request = ObservationLookupRequest {
             objects: vec![primary.object],
         };
-        let request_key = AnalysisQueryKey::object_lookup(origin, collection.id.clone(), &request);
+        let request_key =
+            AnalysisQueryKey::object_lookup(origin.clone(), collection.id.clone(), &request);
+        let target =
+            api::route_target::<newvolim_api_contracts::endpoints::LegacyCollectionsLookupObjects>(
+                &origin,
+                &newvolim_api_contracts::endpoints::CollectionPath {
+                    id: collection.id.0.clone(),
+                },
+                &newvolim_protocol::NoParameters {},
+            );
         let request_token = self.begin_analysis_request(request_key.clone());
         spawn_local(async move {
-            match post_json::<Vec<LocatedObject>, _>(&url, &request).await {
+            match match target {
+                Ok(target) => post_route(&target, &request).await,
+                Err(error) => Err(error.into()),
+            } {
                 Ok(located) if self.finish_analysis_request(request_token, &request_key) => {
-                    self.analysis.located_object.set(located.into_iter().next());
+                    self.analysis
+                        .apply(super::AnalysisCommand::ResolveLocatedObject(
+                            located.into_iter().next(),
+                        ));
                 }
                 Ok(_) => {}
                 Err(message) => {
-                    self.fail_analysis_request(request_token, &request_key, message);
+                    self.fail_analysis_request(request_token, &request_key, message.to_string());
                 }
             }
         });

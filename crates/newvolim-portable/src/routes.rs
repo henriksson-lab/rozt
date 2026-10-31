@@ -507,7 +507,7 @@ pub fn native_portable_scene_camera_draw_for_session(
         [size.width, size.height],
         annotations,
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| format!("composition receipt failed: {error:?}"))?;
     let rays = portable_scene_world_rays(session, &root, size, controls)?;
     newvolim_render::NativePortableSceneCameraDrawInput::new(draw, rays)
         .map_err(|error| error.to_string())
@@ -1257,31 +1257,9 @@ pub enum RouteRenderer {
 /// An ordered, explicit renderer policy for one portable scene request.  Execution functions are
 /// deliberately single-backend: only this plan owner may advance to another candidate.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SceneRoutePlan {
-    candidates: Vec<RouteRenderer>,
-}
-
-impl SceneRoutePlan {
-    pub fn candidates(&self) -> &[RouteRenderer] {
-        &self.candidates
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RouteBackendFailure {
     pub renderer: RouteRenderer,
     pub message: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DirectRoutePlan {
-    candidates: Vec<RouteRenderer>,
-}
-
-impl DirectRoutePlan {
-    pub fn candidates(&self) -> &[RouteRenderer] {
-        &self.candidates
-    }
 }
 
 mod scene_route;
@@ -1289,19 +1267,24 @@ pub use scene_route::composite_palace_scene_annotations;
 pub use scene_route::composite_scene_overlays;
 pub use scene_route::direct_route_frame;
 pub use scene_route::direct_route_physical_rays;
+pub use scene_route::execute_portable_render_plan;
 pub use scene_route::execute_scene_route_frame_for_display_with_markers;
 #[cfg(test)]
 use scene_route::overlay_camera_controls;
 pub use scene_route::palace_annotation_composite_on_adapter;
 pub use scene_route::palace_dvr_scene_from_native_camera;
 pub use scene_route::pick_in_route_frame;
-pub use scene_route::plan_direct_route;
-pub use scene_route::plan_scene_route;
+pub use scene_route::planned_scene_route_frame;
 pub use scene_route::render_native_portable_scene_camera_draw_for_session;
 pub use scene_route::scene_overlays_need_depth;
+pub use scene_route::scene_render_plan;
+#[cfg(test)]
 pub use scene_route::scene_route_frame;
+#[cfg(test)]
 pub use scene_route::scene_route_frame_for_display;
+#[cfg(test)]
 pub use scene_route::scene_route_frame_for_display_with_markers;
+#[cfg(test)]
 pub use scene_route::scene_route_frame_for_display_with_markers_report;
 
 impl std::fmt::Display for RouteBackendFailure {
@@ -1314,31 +1297,11 @@ impl std::fmt::Display for RouteBackendFailure {
     }
 }
 
-/// Ownership of overlays after a route has produced its image attachment. Keep this decision
-/// beside the renderer identity: callers must not independently guess which annotations were
-/// already drawn or which physical surfaces were integrated into the ray march.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RouteOverlayPlan {
-    pub composite_annotations: bool,
-    pub physical_surfaces_are_integrated: bool,
-}
-
 impl RouteRenderer {
-    pub const fn overlay_plan(self) -> RouteOverlayPlan {
-        match self {
-            Self::Demand => RouteOverlayPlan {
-                composite_annotations: true,
-                physical_surfaces_are_integrated: true,
-            },
-            Self::Palace => RouteOverlayPlan {
-                composite_annotations: true,
-                physical_surfaces_are_integrated: false,
-            },
-            Self::Native => RouteOverlayPlan {
-                composite_annotations: false,
-                physical_surfaces_are_integrated: false,
-            },
-        }
+    pub const FALLBACK_ORDER: [Self; 3] = [Self::Demand, Self::Palace, Self::Native];
+
+    pub const fn physical_surfaces_are_integrated(self) -> bool {
+        matches!(self, Self::Demand)
     }
 }
 
@@ -1359,10 +1322,14 @@ pub struct RouteFrame {
 
 /// Backend attachments plus a typed proof of the scientific overlay groups already consumed.
 /// The final compositor extends this proof and verifies it against the admitted composition plan.
-pub struct PortableExecutedFrame {
+pub struct ExecutedRenderReceipt {
     pub attachments: palace_core::gpu::PortableFrameAttachments,
+    pub rays: Vec<newvolim_render::PickRay>,
     pub renderer: RouteRenderer,
     pub backend_composition: newvolim_render::ExecutedComposition,
+    /// Executor receipt: true only when physical masks/surfaces participated in this backend's
+    /// ray march. Callers consume this receipt rather than reconstructing overlay policy.
+    pub physical_surfaces_are_integrated: bool,
 }
 
 /// Render the scene through renderer-driven demand: the scene pass reports the chunks it misses,
@@ -4526,7 +4493,17 @@ pub fn pick_native_portable_scene_annotation_for_session(
     // The frame the scene render command displays for this request, in its own order of
     // preference — the demand-driven frame over the whole level when it is available, which a
     // region-bounded static packet is not the same surface as.
-    let frame = scene_route_frame(session, request.draw)?;
+    let markers = newvolim_residency::points::MarkerSet::default();
+    let (plan, mut receipt) =
+        planned_scene_route_frame(session, request.draw, &markers, true, false)?;
+    let composition = plan.composition_for(&receipt.backend_composition);
+    newvolim_render::planner::finish_composition(&composition, &mut receipt.backend_composition)
+        .map_err(|error| format!("composition receipt failed: {error:?}"))?;
+    let frame = RouteFrame {
+        attachments: receipt.attachments,
+        rays: receipt.rays,
+        renderer: receipt.renderer,
+    };
     pick_in_route_frame(&frame, index, session.annotations())
 }
 

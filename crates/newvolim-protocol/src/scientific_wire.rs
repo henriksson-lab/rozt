@@ -6,11 +6,145 @@
 
 use std::collections::BTreeMap;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     LabelSummary, LineagePropertyValue, MeasurementSummary, ObjectSummary, SegmentationSummary,
+    SourceIdentity,
 };
+
+fn identity_scene_to_source() -> [[f32; 4]; 3] {
+    [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]]
+}
+
+fn identity_voxel_to_world() -> [[f64; 4]; 3] {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+    ]
+}
+
+/// Display-neutral browser volume plan. Keeping this wire type below residency avoids pulling
+/// native GPU dependencies into clients which only need the HTTP schema.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScenePlan {
+    pub width: u32,
+    pub height: u32,
+    pub camera: RayCamera,
+    pub levels: Vec<u32>,
+    pub level_counts: Vec<usize>,
+    pub step: f32,
+    pub opacity_reference: f32,
+    pub layers: Vec<PlanLayer>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RayCamera {
+    pub origin_zyx: [f32; 3],
+    pub forward_zyx: [f32; 3],
+    pub right_zyx: [f32; 3],
+    pub up_zyx: [f32; 3],
+    pub focal_scale: f32,
+    pub translation_xyz: [f64; 3],
+    pub minimum: [f32; 3],
+    pub maximum: [f32; 3],
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanLayer {
+    pub layer_id: u64,
+    pub source: SourceIdentity,
+    #[serde(default)]
+    pub scalar_encoding: u32,
+    pub level: u32,
+    pub dimensions_xyz: [u32; 3],
+    pub chunk_shape_xyz: [u32; 3],
+    pub minimum: [f32; 3],
+    pub maximum: [f32; 3],
+    pub channels: Vec<PlanChannel>,
+    #[serde(default = "identity_scene_to_source")]
+    pub scene_to_source: [[f32; 4]; 3],
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanChannel {
+    pub source_index: u32,
+    pub ordinal: u32,
+    pub tag: u32,
+    pub owner_base: u64,
+    pub transfer_min: f32,
+    pub transfer_max: f32,
+    pub transfer_entries: Vec<[u8; 4]>,
+    #[serde(default)]
+    pub render_mode: u32,
+    #[serde(default)]
+    pub isosurface_value: f32,
+}
+
+/// Display-neutral source metadata used by the raw 2-D compositor.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourcePlan {
+    pub layers: Vec<SourcePlanLayer>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourcePlanLayer {
+    pub layer_id: u64,
+    pub source: SourceIdentity,
+    pub scalar_encoding: u32,
+    pub level: u32,
+    pub dimensions_xyz: [u32; 3],
+    pub chunk_shape_xyz: [u32; 3],
+    #[serde(default = "identity_voxel_to_world")]
+    pub voxel_to_world: [[f64; 4]; 3],
+    pub channels: Vec<SourcePlanChannel>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourcePlanChannel {
+    pub source_index: u32,
+    pub ordinal: u32,
+}
+
+fn default_scene_zoom() -> f32 {
+    1.0
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScenePlanQuery {
+    #[serde(default)]
+    pub recipe: Option<crate::QueryValueV1<TileDisplayRecipe>>,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub timepoint: Option<u32>,
+    #[serde(default)]
+    pub orbit_x: i32,
+    #[serde(default)]
+    pub orbit_y: i32,
+    #[serde(default = "default_scene_zoom")]
+    pub zoom: f32,
+    #[serde(default)]
+    pub orientation: Option<crate::QueryValueV1<[f32; 4]>>,
+    #[serde(default)]
+    pub focus_xyz: Option<crate::QueryValueV1<[f32; 3]>>,
+    #[serde(default)]
+    pub levels: Option<crate::QueryValueV1<Vec<u32>>>,
+    #[serde(default)]
+    pub excluded_channels: Option<crate::QueryValueV1<Vec<(u64, usize)>>>,
+    #[serde(default)]
+    pub isosurfaces: Option<crate::QueryValueV1<Vec<(u64, usize, f32)>>>,
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -492,7 +626,7 @@ pub struct FrameRequest {
     pub instance_overlays: Vec<crate::ImageInstanceOverlays>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TrackStat {
     Mean,
@@ -540,14 +674,14 @@ impl std::str::FromStr for TrackStat {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GateDefinition {
     #[serde(default)]
     pub all: Vec<GateClause>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum GateClause {
     Range { range: RangeGate },
@@ -556,7 +690,7 @@ pub enum GateClause {
     Track { track: TrackGate },
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrackGate {
     #[serde(default)]
@@ -566,13 +700,13 @@ pub struct TrackGate {
     pub max: f64,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FrameGate {
     pub t: u32,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RangeGate {
     pub column: String,
@@ -580,7 +714,7 @@ pub struct RangeGate {
     pub max: f64,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolygonGate {
     pub x: String,
@@ -1087,7 +1221,7 @@ pub struct TrackingBandQuery {
     pub y1: f64,
     pub z0: Option<f64>,
     pub z1: Option<f64>,
-    pub gate: Option<String>,
+    pub gate: Option<crate::QueryValueV1<GateDefinition>>,
     #[serde(default = "default_band_lines")]
     pub lines: usize,
 }

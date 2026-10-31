@@ -3,7 +3,17 @@
 
 use std::collections::HashSet;
 
-use super::*;
+use super::feature_store::LayerId;
+use super::{
+    annotation_tool_icon, sam_prompts_can_preview, AnnotationCommand, AnnotationTool, Camera,
+    FeatureCommand, PanePreset, Renderer, Session, TrackScope, ViewMode,
+};
+use crate::api::{
+    AnnotationLayerKind, OrthogonalPlane, SamAcceptMode, SamPropagationDirection,
+    SamPropagationState,
+};
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum RibbonTab {
@@ -49,13 +59,13 @@ pub fn Ribbon() -> impl IntoView {
     let collapsed = RwSignal::new(false);
     let is_2d = move || {
         session
-            .workspace
+            .workspace_store()
             .voxel_shape
             .get()
             .is_some_and(|shape| shape[2] == 1)
     };
-    let has_tracking = move || !session.features.tracking.get().is_empty();
-    let has_labels = move || !session.features.label_layers.get().is_empty();
+    let has_tracking = move || !session.feature_store().tracking().get().is_empty();
+    let has_labels = move || !session.feature_store().label_layers().get().is_empty();
     // A tab that disappears (no tracking result any more) falls back to View.
     Effect::new(move |_| {
         if tab.get() == RibbonTab::Tracking && !has_tracking() {
@@ -77,16 +87,12 @@ pub fn Ribbon() -> impl IntoView {
                         session.set_proof_tool(Some(super::proofread::ProofTool::Select));
                         if let Some(layer) = session.proof_layer() {
                             let name = layer.summary.name;
-                            session.measurements.proofread.update(|state| {
-                                state.layer = Some(name.clone());
-                                state.selected = layer.selected.as_ref().map(|selected| selected.id);
+                            session.measurement_store().apply(super::MeasurementCommand::Proofread(
+                                super::ProofreadTransition::LayerSelected { layer: name.clone(), id: layer.selected.as_ref().map(|selected| selected.id) },
+                            ));
+                            session.dispatch_feature(FeatureCommand::SetVisible {
+                                layer: LayerId::new(name), value: true,
                             });
-                            session.features.label_layers.update(|layers| {
-                                if let Some(layer) = layers.iter_mut().find(|layer| layer.summary.name == name) {
-                                    layer.visible = true;
-                                }
-                            });
-                            session.measurements.feature_generation.update(|generation| *generation = generation.wrapping_add(1));
                         }
                     }
                 }>{which.label()}</button>
@@ -98,10 +104,10 @@ pub fn Ribbon() -> impl IntoView {
                 <span class="ribbon-global-tools">
                     <button class="ribbon-pan" title="Pan the image (hold Space to pan temporarily)"
                         aria-label="Pan image"
-                        class:active=move || session.annotations.tool.get() == AnnotationTool::Pan || session.annotations.temporary_pan.get()
+                        class:active=move || session.annotation_store().tool.get() == AnnotationTool::Pan || session.annotation_store().temporary_pan.get()
                         on:click=move |_| {
-                            session.annotations.tool.set(AnnotationTool::Pan);
-                            session.annotations.draft.set(Vec::new());
+                            session.annotation_store().dispatch(AnnotationCommand::SelectTool(AnnotationTool::Pan));
+                            session.annotation_store().dispatch(AnnotationCommand::ClearDraft);
                         }>{annotation_tool_icon(AnnotationTool::Pan)}</button>
                 </span>
                 {tab_button(RibbonTab::View)}
@@ -146,7 +152,7 @@ fn LandmarksTab() -> impl IntoView {
             <select aria-label="Active landmark layer" on:change=move |ev| {
                 session.activate_annotation_editor(true);
                 session.select_annotation_layer(event_target_value(&ev).parse().ok());
-                session.annotations.tool.set(AnnotationTool::LandmarkSelect);
+                session.annotation_store().dispatch(AnnotationCommand::SelectTool(AnnotationTool::LandmarkSelect));
             }>
                 <option value="" prop:selected=move || !has_layer()>"Select layer…"</option>
                 {move || session.editor_layers(true).into_iter()
@@ -173,34 +179,34 @@ fn LandmarksTab() -> impl IntoView {
                         disabled=move || !has_layer()
                             || (tool != AnnotationTool::LandmarkSelect && session.readonly())
                             || (tool == AnnotationTool::LandmarkRelocate && session.editor_target(true).selected.is_none())
-                        class:active=move || session.annotations.tool.get() == tool
+                        class:active=move || session.annotation_store().tool.get() == tool
                         on:click=move |_| {
                             if matches!(tool,AnnotationTool::LandmarkPlace|AnnotationTool::LandmarkSelect|AnnotationTool::LandmarkRelocate) {session.activate_annotation_editor(true);} else if matches!(tool,AnnotationTool::Select|AnnotationTool::Point|AnnotationTool::Rectangle|AnnotationTool::Ellipse|AnnotationTool::Polygon|AnnotationTool::Polyline) {session.activate_annotation_editor(false);}
-                            session.annotations.tool.set(tool);
-                            session.annotations.draft.set(Vec::new());
+                            session.annotation_store().dispatch(AnnotationCommand::SelectTool(tool));
+                            session.annotation_store().dispatch(AnnotationCommand::ClearDraft);
                         }>{annotation_tool_icon(tool)}</button>
                 }).collect_view()}
             <button class="tool-button" title="Delete selected landmark"
                 disabled=move || session.readonly() || session.editor_target(true).selected.is_none()
-                on:click=move |_| if let Some(id) = session.annotations.selected.get_untracked() {
+                on:click=move |_| if let Some(id) = session.annotation_store().selected.get_untracked() {
                     session.delete_annotation(id);
                 }>"⌫"</button>
         </RibbonGroup>
         <RibbonGroup label="New landmark">
             <label class="ribbon-number">"Name"
                 <input type="text" aria-label="Name for the next landmark"
-                    prop:value=move || session.annotations.landmark_next_name.get()
-                    on:input=move |ev| session.annotations.landmark_next_name.set(event_target_value(&ev))/>
+                    prop:value=move || session.annotation_store().landmark_next_name.get()
+                    on:input=move |ev| session.annotation_store().change_landmark_next_name(event_target_value(&ev))/>
             </label>
             <label class="ribbon-number">"Type"
                 <input type="text" aria-label="Type for new landmarks"
-                    prop:value=move || session.annotations.landmark_type.get()
-                    on:input=move |ev| session.annotations.landmark_type.set(event_target_value(&ev))/>
+                    prop:value=move || session.annotation_store().landmark_type.get()
+                    on:input=move |ev| session.annotation_store().change_landmark_type(event_target_value(&ev))/>
             </label>
         </RibbonGroup>
         <RibbonGroup label="3D">
             <span class="ribbon-note">"Displayed isosurfaces"</span>
-            <Show when=move || session.annotations.landmark_pick_inflight.get()>
+            <Show when=move || session.annotation_store().landmark_pick_inflight.get()>
                 <span class="ribbon-note busy">"Picking…"</span>
             </Show>
         </RibbonGroup>
@@ -217,7 +223,7 @@ fn ViewTab(is_2d: Signal<bool>) -> impl IntoView {
     let session = expect_context::<Session>();
     let renderer_button = move |renderer: Renderer, label: &'static str, title: &'static str| {
         view! {
-            <button class="tool-button" title=title class:active=move || session.renderer.get() == renderer on:click=move |_| session.set_renderer(renderer)>{label}</button>
+            <button class="tool-button" title=title class:active=move || session.presentation_store().renderer().get() == renderer on:click=move |_| session.set_renderer(renderer)>{label}</button>
         }
     };
     view! {
@@ -236,33 +242,33 @@ fn ViewTab(is_2d: Signal<bool>) -> impl IntoView {
                 "3d"=>session.set_view_mode(ViewMode::Volume),
                 _=>session.set_pane_preset(PanePreset::TwoDReview),
             }>
-                <Show when=move||!is_2d.get()><option value="grid" prop:selected=move||session.pane_preset.get()==PanePreset::VolumeReview&&session.view_mode.get()==ViewMode::Grid>"2×2 review"</option></Show>
-                <Show when=move||!is_2d.get()><option value="volume-gate" prop:selected=move||session.pane_preset.get()==PanePreset::VolumeGate>"Volume + gate"</option></Show>
-                <Show when=move||!is_2d.get()><option value="volume-movie" prop:selected=move||session.pane_preset.get()==PanePreset::VolumeMovie>"3D + movie"</option></Show>
-                <option value="xy" prop:selected=move||session.pane_preset.get()==PanePreset::TwoDReview&&session.view_mode.get()==ViewMode::Xy>"XY"</option>
+                <Show when=move||!is_2d.get()><option value="grid" prop:selected=move||session.presentation_store().pane_preset().get()==PanePreset::VolumeReview&&session.presentation_store().view_mode().get()==ViewMode::Grid>"2×2 review"</option></Show>
+                <Show when=move||!is_2d.get()><option value="volume-gate" prop:selected=move||session.presentation_store().pane_preset().get()==PanePreset::VolumeGate>"Volume + gate"</option></Show>
+                <Show when=move||!is_2d.get()><option value="volume-movie" prop:selected=move||session.presentation_store().pane_preset().get()==PanePreset::VolumeMovie>"3D + movie"</option></Show>
+                <option value="xy" prop:selected=move||session.presentation_store().pane_preset().get()==PanePreset::TwoDReview&&session.presentation_store().view_mode().get()==ViewMode::Xy>"XY"</option>
                 <Show when=move||!is_2d.get()>
-                    <option value="xz" prop:selected=move||session.view_mode.get()==ViewMode::Xz>"XZ"</option>
-                    <option value="yz" prop:selected=move||session.view_mode.get()==ViewMode::Yz>"YZ"</option>
-                    <option value="3d" prop:selected=move||session.view_mode.get()==ViewMode::Volume>"3D"</option>
+                    <option value="xz" prop:selected=move||session.presentation_store().view_mode().get()==ViewMode::Xz>"XZ"</option>
+                    <option value="yz" prop:selected=move||session.presentation_store().view_mode().get()==ViewMode::Yz>"YZ"</option>
+                    <option value="3d" prop:selected=move||session.presentation_store().view_mode().get()==ViewMode::Volume>"3D"</option>
                 </Show>
-                <option value="2d-gate" prop:selected=move||session.pane_preset.get()==PanePreset::TwoDGate>"XY + gate"</option>
-                <option value="2d-movie" prop:selected=move||session.pane_preset.get()==PanePreset::TwoDMovie>"XY + movie"</option>
-                <Show when=move||session.measurements.line_profile.get().is_some()><option value="2d-profile" prop:selected=move||session.pane_preset.get()==PanePreset::TwoDProfile>"XY + profile"</option></Show>
-                <Show when=move||!session.features.tracking.get().is_empty()><option value="2d-lineage" prop:selected=move||session.pane_preset.get()==PanePreset::TwoDLineage>"XY + lineage"</option><option value="2d-series" prop:selected=move||session.pane_preset.get()==PanePreset::TwoDSeries>"XY + time series"</option></Show>
+                <option value="2d-gate" prop:selected=move||session.presentation_store().pane_preset().get()==PanePreset::TwoDGate>"XY + gate"</option>
+                <option value="2d-movie" prop:selected=move||session.presentation_store().pane_preset().get()==PanePreset::TwoDMovie>"XY + movie"</option>
+                <Show when=move||session.measurement_store().line_profile().get().is_some()><option value="2d-profile" prop:selected=move||session.presentation_store().pane_preset().get()==PanePreset::TwoDProfile>"XY + profile"</option></Show>
+                <Show when=move||!session.feature_store().tracking().get().is_empty()><option value="2d-lineage" prop:selected=move||session.presentation_store().pane_preset().get()==PanePreset::TwoDLineage>"XY + lineage"</option><option value="2d-series" prop:selected=move||session.presentation_store().pane_preset().get()==PanePreset::TwoDSeries>"XY + time series"</option></Show>
             </select>
         </RibbonGroup>
         <RibbonGroup label="Measure">
             <button class="tool-button" title="Draw a line intensity profile" aria-label="Line profile"
-                class:active=move || session.annotations.tool.get() == AnnotationTool::Profile
+                class:active=move || session.annotation_store().tool.get() == AnnotationTool::Profile
                 on:click=move |_| {
-                    session.annotations.tool.set(AnnotationTool::Profile);
-                    session.annotations.draft.set(Vec::new());
+                    session.annotation_store().dispatch(AnnotationCommand::SelectTool(AnnotationTool::Profile));
+                    session.annotation_store().dispatch(AnnotationCommand::ClearDraft);
                 }>{annotation_tool_icon(AnnotationTool::Profile)}</button>
         </RibbonGroup>
         <RibbonGroup label="Navigation">
             <label class="ribbon-check" title="Keep the shared crosshair fixed while wheel zooming linked orthogonal panes">
-                <input type="checkbox" prop:checked=move || session.centered_2d_zoom.get()
-                    on:change=move |ev| session.centered_2d_zoom.set(event_target_checked(&ev))/>
+                <input type="checkbox" prop:checked=move || session.presentation_store().centered_2d_zoom().get()
+                    on:change=move |ev| session.presentation_store().apply(super::PresentationCommand::CenteredZoomChanged(event_target_checked(&ev)))/>
                 "Centre zoom"
             </label>
         </RibbonGroup>
@@ -272,7 +278,7 @@ fn ViewTab(is_2d: Signal<bool>) -> impl IntoView {
                 {renderer_button(Renderer::Browser, "WebGPU", "Volume rendered in this browser: it plans residency itself and fetches only the chunks it misses")}
             </RibbonGroup>
             <RibbonGroup label="Camera">
-                <button class="tool-button" title="Reset only the 3D camera" on:click=move |_| { session.camera.set(Camera::default()); session.request_volume(); }>"Reset 3D camera"</button>
+                <button class="tool-button" title="Reset only the 3D camera" on:click=move |_| { session.presentation_store().apply(super::PresentationCommand::CameraChanged(Camera::default())); session.request_volume(); }>"Reset 3D camera"</button>
             </RibbonGroup>
         </Show>
     }
@@ -290,11 +296,11 @@ fn AnnotateTab() -> impl IntoView {
         view! {
             <button class="tool-button" title=tool.label() aria-label=tool.label()
                 disabled=move || writes && session.readonly()
-                class:active=move || session.annotations.tool.get() == tool
+                class:active=move || session.annotation_store().tool.get() == tool
                 on:click=move |_| {
                     if matches!(tool,AnnotationTool::LandmarkPlace|AnnotationTool::LandmarkSelect|AnnotationTool::LandmarkRelocate) {session.activate_annotation_editor(true);} else if matches!(tool,AnnotationTool::Select|AnnotationTool::Point|AnnotationTool::Rectangle|AnnotationTool::Ellipse|AnnotationTool::Polygon|AnnotationTool::Polyline) {session.activate_annotation_editor(false);}
-                            session.annotations.tool.set(tool);
-                    session.annotations.draft.set(Vec::new());
+                    session.annotation_store().dispatch(AnnotationCommand::SelectTool(tool));
+                    session.annotation_store().dispatch(AnnotationCommand::ClearDraft);
                 }>{annotation_tool_icon(tool)}</button>
         }
     };
@@ -318,19 +324,19 @@ fn AnnotateTab() -> impl IntoView {
 fn SamTab() -> impl IntoView {
     let session = expect_context::<Session>();
     let can_preview = move || {
-        sam_prompts_can_preview(&session.segmentation.prompts.get())
+        sam_prompts_can_preview(&session.segmentation_store().prompts().get())
             || session
-                .segmentation
-                .mask_session
+                .segmentation_store()
+                .mask_session()
                 .get()
                 .is_some_and(|mask| mask.tile_count > 0)
     };
     view! {
         <RibbonGroup label="Work area">
-            <button class="tool-button" class:active=move || session.annotations.tool.get() == AnnotationTool::SamArea
+            <button class="tool-button" class:active=move || session.annotation_store().tool.get() == AnnotationTool::SamArea
                 disabled=move || session.readonly()
                 title="Draw a new bounded SAM work area in XY" aria-label="New SAM work area"
-                on:click=move |_| { session.annotations.tool.set(AnnotationTool::SamArea); session.annotations.draft.set(Vec::new()); }>{annotation_tool_icon(AnnotationTool::SamArea)}</button>
+                on:click=move |_| { session.annotation_store().dispatch(AnnotationCommand::SelectTool(AnnotationTool::SamArea)); session.annotation_store().dispatch(AnnotationCommand::ClearDraft); }>{annotation_tool_icon(AnnotationTool::SamArea)}</button>
         </RibbonGroup>
             <RibbonGroup label="Annotation type">
                 <select class="sam-type-select" aria-label="Current SAM annotation type" title="Type assigned when the displayed label is saved"
@@ -339,35 +345,35 @@ fn SamTab() -> impl IntoView {
                             session.set_sam_annotation_type(class_id);
                         }
                     }>
-                    {move || session.segmentation.label_schema.get().classes.into_iter()
+                    {move || session.segmentation_store().label_schema().get().classes.into_iter()
                         .filter(|class| !class.disabled)
                         .map(|class| {
                             let class_id = class.class_id;
-                            view! { <option value=class_id prop:selected=move || session.segmentation.active_class_id.get() == class_id>{class.name}</option> }
+                            view! { <option value=class_id prop:selected=move || session.segmentation_store().active_class_id().get() == class_id>{class.name}</option> }
                         }).collect_view()}
                 </select>
             </RibbonGroup>
             <RibbonGroup label="Prompts">
-                <Show when=move || session.segmentation.work_area.get().is_none()
-                    && !session.segmentation.work_areas.get().is_empty()>
+                <Show when=move || session.segmentation_store().work_area().get().is_none()
+                    && !session.segmentation_store().work_areas().get().is_empty()>
                     <span class="ribbon-note">"Select a SAM work area in the sidebar"</span>
                 </Show>
                 {[AnnotationTool::SamPositive, AnnotationTool::SamNegative, AnnotationTool::SamBox, AnnotationTool::SamPolygon,
                     AnnotationTool::SamBrushAdd, AnnotationTool::SamBrushSubtract, AnnotationTool::SamBrushErase]
                     .into_iter().map(|tool| view! {
                         <button class="tool-button" title=tool.label() aria-label=tool.label()
-                            disabled=move || session.segmentation.work_area.get().is_none() || !session.sam_tool_supported(tool)
-                            class:active=move || session.annotations.tool.get() == tool
+                            disabled=move || session.segmentation_store().work_area().get().is_none() || !session.sam_tool_supported(tool)
+                            class:active=move || session.annotation_store().tool.get() == tool
                             on:click=move |_| { if matches!(tool,AnnotationTool::LandmarkPlace|AnnotationTool::LandmarkSelect|AnnotationTool::LandmarkRelocate) {session.activate_annotation_editor(true);} else if matches!(tool,AnnotationTool::Select|AnnotationTool::Point|AnnotationTool::Rectangle|AnnotationTool::Ellipse|AnnotationTool::Polygon|AnnotationTool::Polyline) {session.activate_annotation_editor(false);}
-                            session.annotations.tool.set(tool); session.annotations.draft.set(Vec::new()); }>{annotation_tool_icon(tool)}</button>
+                            session.annotation_store().dispatch(AnnotationCommand::SelectTool(tool)); session.annotation_store().dispatch(AnnotationCommand::ClearDraft); }>{annotation_tool_icon(tool)}</button>
                     }).collect_view()}
                 <label class="sam-brush-size" title="Brush diameter in screen pixels; [ and ] or Shift+wheel resize it">"Size"
                     <input type="range" min="2" max="256" step="1" aria-label="SAM brush diameter"
-                        prop:value=move || session.segmentation.brush_diameter.get().to_string()
-                        on:input=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<f64>() { session.segmentation.brush_diameter.set(value.clamp(2.0,512.0)); } }/>
+                        prop:value=move || session.segmentation_store().brush_diameter().get().to_string()
+                        on:input=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<f64>() { session.segmentation_store().apply(super::SegmentationCommand::BrushDiameterSet(value.clamp(2.0,512.0))); } }/>
                     <input class="sam-brush-number" type="number" min="2" max="512" step="1" aria-label="SAM brush diameter in screen pixels"
-                        prop:value=move || format!("{:.0}", session.segmentation.brush_diameter.get())
-                        on:change=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<f64>() { session.segmentation.brush_diameter.set(value.clamp(2.0,512.0)); } }/>
+                        prop:value=move || format!("{:.0}", session.segmentation_store().brush_diameter().get())
+                        on:change=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<f64>() { session.segmentation_store().apply(super::SegmentationCommand::BrushDiameterSet(value.clamp(2.0,512.0))); } }/>
                     <span>"px"</span>
                 </label>
             </RibbonGroup>
@@ -380,51 +386,43 @@ fn SamTab() -> impl IntoView {
                 {[AnnotationTool::SamCorrectionPick, AnnotationTool::SamCorrectionAdd, AnnotationTool::SamCorrectionRemove]
                     .into_iter().map(|tool| view! {
                         <button class="tool-button" title=tool.label() aria-label=tool.label()
-                            disabled=move || session.segmentation.preview.get().is_none()
-                            class:active=move || session.annotations.tool.get() == tool
+                            disabled=move || session.segmentation_store().preview().get().is_none()
+                            class:active=move || session.annotation_store().tool.get() == tool
                             on:click=move |_| { if matches!(tool,AnnotationTool::LandmarkPlace|AnnotationTool::LandmarkSelect|AnnotationTool::LandmarkRelocate) {session.activate_annotation_editor(true);} else if matches!(tool,AnnotationTool::Select|AnnotationTool::Point|AnnotationTool::Rectangle|AnnotationTool::Ellipse|AnnotationTool::Polygon|AnnotationTool::Polyline) {session.activate_annotation_editor(false);}
-                            session.annotations.tool.set(tool); session.annotations.draft.set(Vec::new()); }>{annotation_tool_icon(tool)}</button>
+                            session.annotation_store().dispatch(AnnotationCommand::SelectTool(tool)); session.annotation_store().dispatch(AnnotationCommand::ClearDraft); }>{annotation_tool_icon(tool)}</button>
                     }).collect_view()}
-                <button class="tool-button" disabled=move || session.segmentation.corrections.get().is_empty()
+                <button class="tool-button" disabled=move || session.segmentation_store().corrections().get().is_empty()
                     title="Undo the last direct label correction"
-                    on:click=move |_| {
-                        if let Some(stroke) = session.segmentation.corrections.write().pop() {
-                            session.segmentation.correction_redo.write().push(stroke);
-                        }
-                    }>"↶"</button>
-                <button class="tool-button" disabled=move || session.segmentation.correction_redo.get().is_empty()
+                    on:click=move |_| session.segmentation_store().apply(super::SegmentationCommand::CorrectionUndo)>"↶"</button>
+                <button class="tool-button" disabled=move || session.segmentation_store().correction_redo().get().is_empty()
                     title="Redo the last direct label correction"
-                    on:click=move |_| {
-                        if let Some(stroke) = session.segmentation.correction_redo.write().pop() {
-                            session.segmentation.corrections.write().push(stroke);
-                        }
-                    }>"↷"</button>
-                <button class="tool-button" disabled=move || session.segmentation.corrections.get().is_empty()
+                    on:click=move |_| session.segmentation_store().apply(super::SegmentationCommand::CorrectionRedo)>"↷"</button>
+                <button class="tool-button" disabled=move || session.segmentation_store().corrections().get().is_empty()
                     title="Remove every direct correction and reveal the model proposal"
-                    on:click=move |_| { session.segmentation.corrections.set(Vec::new()); session.segmentation.correction_redo.set(Vec::new()); }>"Clear"</button>
+                    on:click=move |_| session.segmentation_store().apply(super::SegmentationCommand::CorrectionsCleared)>"Clear"</button>
             </RibbonGroup>
             <RibbonGroup label="Preview · Save label">
-                <button class="tool-button primary" disabled=move || session.segmentation.inference.get()
-                    || session.segmentation.work_area.get().is_none() || !can_preview()
+                <button class="tool-button primary" disabled=move || session.segmentation_store().inference().get()
+                    || session.segmentation_store().work_area().get().is_none() || !can_preview()
                     title="Run SAM for the current prompts" on:click=move |_| session.request_sam_preview()>"Preview"</button>
-                <Show when=move || session.segmentation.inference.get()><span class="busy">"●"</span></Show>
+                <Show when=move || session.segmentation_store().inference().get()><span class="busy">"●"</span></Show>
                 <Show when=move || !can_preview()>
                     <span class="ribbon-note">"Place a positive point, box, or label first"</span>
                 </Show>
-                {move || session.segmentation.preview.get().map(|preview| view! {
+                {move || session.segmentation_store().preview().get().map(|preview| view! {
                     <span class="sam-candidates">
                         {preview.candidates.into_iter().map(|candidate| {
                             let id = candidate.candidate;
                             let score = candidate.score;
                             view! {
-                                <button class="tool-button" class:active=move || session.segmentation.candidate.get() == id
+                                <button class="tool-button" class:active=move || session.segmentation_store().candidate().get() == id
                                     title=format!("Candidate {} score {:.3}",id+1,score)
-                                    on:click=move |_| session.segmentation.candidate.set(id)>{format!("{score:.2}")}</button>
+                                    on:click=move |_| session.segmentation_store().apply(super::SegmentationCommand::CandidateSelected(id))>{format!("{score:.2}")}</button>
                             }
                         }).collect_view()}
                     </span>
                 })}
-                <Show when=move || session.segmentation.preview.get().is_some() && session.segmentation.propagation.get().is_none()>
+                <Show when=move || session.segmentation_store().preview().get().is_some() && session.segmentation_store().propagation().get().is_none()>
                     <select aria-label="SAM commit operation" title="How the selected candidate changes the label result"
                         on:change=move |ev| {
                             let mode = match event_target_value(&ev).as_str() {
@@ -433,43 +431,43 @@ fn SamTab() -> impl IntoView {
                                 "subtract" => SamAcceptMode::Subtract,
                                 _ => SamAcceptMode::NewResult,
                             };
-                            session.segmentation.accept_mode.set(mode);
+                            session.segmentation_store().apply(super::SegmentationCommand::AcceptModeSelected(mode));
                             if mode != SamAcceptMode::NewResult {
-                                let current = session.segmentation.result_name.get_untracked();
-                                let labels = session.features.label_layers.get_untracked();
+                                let current = session.segmentation_store().result_name().get_untracked();
+                                let labels = session.feature_store().label_layers().get_untracked();
                                 if !labels.iter().any(|label| label.summary.name == current) {
                                     if let Some(label) = labels.first() {
-                                        session.segmentation.result_name.set(label.summary.name.clone());
+                                        session.segmentation_store().apply(super::SegmentationCommand::ResultNamed(label.summary.name.clone()));
                                     }
                                 }
                             }
                         }>
-                        <option value="new" prop:selected=move || session.segmentation.accept_mode.get() == SamAcceptMode::NewResult>"New label layer"</option>
-                        <option value="replace" prop:selected=move || session.segmentation.accept_mode.get() == SamAcceptMode::Replace>"Replace label ID"</option>
-                        <option value="add" prop:selected=move || session.segmentation.accept_mode.get() == SamAcceptMode::Add>"Add to label ID"</option>
-                        <option value="subtract" prop:selected=move || session.segmentation.accept_mode.get() == SamAcceptMode::Subtract>"Erase from label ID"</option>
+                        <option value="new" prop:selected=move || session.segmentation_store().accept_mode().get() == SamAcceptMode::NewResult>"New label layer"</option>
+                        <option value="replace" prop:selected=move || session.segmentation_store().accept_mode().get() == SamAcceptMode::Replace>"Replace label ID"</option>
+                        <option value="add" prop:selected=move || session.segmentation_store().accept_mode().get() == SamAcceptMode::Add>"Add to label ID"</option>
+                        <option value="subtract" prop:selected=move || session.segmentation_store().accept_mode().get() == SamAcceptMode::Subtract>"Erase from label ID"</option>
                     </select>
-                    <Show when=move || session.segmentation.accept_mode.get() == SamAcceptMode::NewResult
+                    <Show when=move || session.segmentation_store().accept_mode().get() == SamAcceptMode::NewResult
                         fallback=move || view! {
                             <select class="sam-result-name" aria-label="Existing label result"
-                                on:change=move |ev| session.segmentation.result_name.set(event_target_value(&ev))>
-                                {move || session.features.label_layers.get().into_iter().map(|label| {
+                                on:change=move |ev| session.segmentation_store().apply(super::SegmentationCommand::ResultNamed(event_target_value(&ev)))>
+                                {move || session.feature_store().label_layers().get().into_iter().map(|label| {
                                     let name = label.summary.name;
-                                    view! { <option value=name.clone() prop:selected=move || session.segmentation.result_name.get() == name>{name.clone()}</option> }
+                                    view! { <option value=name.clone() prop:selected=move || session.segmentation_store().result_name().get() == name>{name.clone()}</option> }
                                 }).collect_view()}
                             </select>
                             <label class="sam-label-id" title="Nonzero label ID to edit">"ID"
-                                <input type="number" min="1" step="1" prop:value=move || session.segmentation.label_id.get().to_string()
-                                    on:change=move |ev| { if let Ok(value) = event_target_value(&ev).parse::<u64>() { session.segmentation.label_id.set(value.max(1)); } }/>
+                                <input type="number" min="1" step="1" prop:value=move || session.segmentation_store().label_id().get().to_string()
+                                    on:change=move |ev| { if let Ok(value) = event_target_value(&ev).parse::<u64>() { session.segmentation_store().apply(super::SegmentationCommand::LabelIdSelected(value.max(1))); } }/>
                             </label>
                         }>
                         <input class="sam-result-name" aria-label="SAM result name" title="New label result name"
-                            prop:value=move || session.segmentation.result_name.get()
-                            on:input=move |ev| session.segmentation.result_name.set(event_target_value(&ev))/>
+                            prop:value=move || session.segmentation_store().result_name().get()
+                            on:input=move |ev| session.segmentation_store().apply(super::SegmentationCommand::ResultNamed(event_target_value(&ev)))/>
                     </Show>
-                    <button class="tool-button primary" disabled=move || session.segmentation.inference.get() || session.segmentation.result_name.get().trim().is_empty()
+                    <button class="tool-button primary" disabled=move || session.segmentation_store().inference().get() || session.segmentation_store().result_name().get().trim().is_empty()
                         title="Write the displayed label to the chosen label layer"
-                        on:click=move |_| session.accept_sam_preview()>{move || match session.segmentation.accept_mode.get() {
+                        on:click=move |_| session.accept_sam_preview()>{move || match session.segmentation_store().accept_mode().get() {
                             SamAcceptMode::NewResult => "Save new label",
                             SamAcceptMode::Add => "Add label",
                             SamAcceptMode::Replace => "Replace label",
@@ -480,47 +478,47 @@ fn SamTab() -> impl IntoView {
             <RibbonGroup label="Propagate through z">
                 <label class="sam-z-range" title="Inclusive z range for SAM propagation">"z"
                     <input type="number" min="0" aria-label="SAM propagation first z"
-                        prop:value=move || session.segmentation.z_start.get().to_string()
-                        on:change=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<u32>() { session.segmentation.z_start.set(value); } }/>
+                        prop:value=move || session.segmentation_store().z_start().get().to_string()
+                        on:change=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<u32>() { session.segmentation_store().apply(super::SegmentationCommand::PropagationRangeStart(value)); } }/>
                     <span>"–"</span>
                     <input type="number" min="0" aria-label="SAM propagation last z"
-                        prop:value=move || session.segmentation.z_end.get().to_string()
-                        on:change=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<u32>() { session.segmentation.z_end.set(value); } }/>
+                        prop:value=move || session.segmentation_store().z_end().get().to_string()
+                        on:change=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<u32>() { session.segmentation_store().apply(super::SegmentationCommand::PropagationRangeEnd(value)); } }/>
                 </label>
                 <select aria-label="SAM propagation direction" title="Direction from the prompted slice"
-                    on:change=move |ev| session.segmentation.direction.set(match event_target_value(&ev).as_str() {
+                    on:change=move |ev| session.segmentation_store().apply(super::SegmentationCommand::PropagationDirectionSelected(match event_target_value(&ev).as_str() {
                         "forward" => SamPropagationDirection::Forward,
                         "reverse" => SamPropagationDirection::Reverse,
                         _ => SamPropagationDirection::Both,
-                    })>
-                    <option value="both" prop:selected=move || session.segmentation.direction.get() == SamPropagationDirection::Both>"Both"</option>
-                    <option value="forward" prop:selected=move || session.segmentation.direction.get() == SamPropagationDirection::Forward>"Forward"</option>
-                    <option value="reverse" prop:selected=move || session.segmentation.direction.get() == SamPropagationDirection::Reverse>"Reverse"</option>
+                    }))>
+                    <option value="both" prop:selected=move || session.segmentation_store().direction().get() == SamPropagationDirection::Both>"Both"</option>
+                    <option value="forward" prop:selected=move || session.segmentation_store().direction().get() == SamPropagationDirection::Forward>"Forward"</option>
+                    <option value="reverse" prop:selected=move || session.segmentation_store().direction().get() == SamPropagationDirection::Reverse>"Reverse"</option>
                 </select>
-                <button class="tool-button primary" disabled=move || { session.segmentation.inference.get() || session.segmentation.z_start.get() > session.segmentation.z_end.get()
-                        || session.segmentation.work_area.get().is_some_and(|area| area.plane != OrthogonalPlane::Xy) }
+                <button class="tool-button primary" disabled=move || { session.segmentation_store().inference().get() || session.segmentation_store().z_start().get() > session.segmentation_store().z_end().get()
+                        || session.segmentation_store().work_area().get().is_some_and(|area| area.plane != OrthogonalPlane::Xy) }
                     title="Propagate an XY label through the z stack" on:click=move |_| session.start_sam_propagation()>"Propagate z"</button>
-                <Show when=move || session.segmentation.propagation.get().is_some_and(|status| status.state == SamPropagationState::Ready)>
+                <Show when=move || session.segmentation_store().propagation().get().is_some_and(|status| status.state == SamPropagationState::Ready)>
                     <input class="sam-result-name" aria-label="Propagated SAM result name"
-                        title="New 3D label result name" prop:value=move || session.segmentation.result_name.get()
-                        on:input=move |ev| session.segmentation.result_name.set(event_target_value(&ev))/>
+                        title="New 3D label result name" prop:value=move || session.segmentation_store().result_name().get()
+                        on:input=move |ev| session.segmentation_store().apply(super::SegmentationCommand::ResultNamed(event_target_value(&ev)))/>
                     <label class="sam-label-id" title="Nonzero label ID for the propagated object">"ID"
-                        <input type="number" min="1" step="1" prop:value=move || session.segmentation.label_id.get().to_string()
-                            on:change=move |ev| { if let Ok(value) = event_target_value(&ev).parse::<u64>() { session.segmentation.label_id.set(value.max(1)); } }/>
+                        <input type="number" min="1" step="1" prop:value=move || session.segmentation_store().label_id().get().to_string()
+                            on:change=move |ev| { if let Ok(value) = event_target_value(&ev).parse::<u64>() { session.segmentation_store().apply(super::SegmentationCommand::LabelIdSelected(value.max(1))); } }/>
                     </label>
-                    <button class="tool-button" disabled=move || session.segmentation.inference.get()
+                    <button class="tool-button" disabled=move || session.segmentation_store().inference().get()
                         title="Correct the propagated object from prompts on this slice"
                         on:click=move |_| session.correct_sam_propagation()>"Correct z"</button>
                     <button class="tool-button primary"
-                        disabled=move || session.segmentation.inference.get() || session.segmentation.result_name.get().trim().is_empty()
+                        disabled=move || session.segmentation_store().inference().get() || session.segmentation_store().result_name().get().trim().is_empty()
                         title="Publish all propagated slices as one 3D label object and measurement row"
                         on:click=move |_| session.commit_sam_propagation()>"Save 3D label"</button>
                 </Show>
-                <Show when=move || session.segmentation.propagation.get().is_some_and(|status| !status.state.terminal())>
+                <Show when=move || session.segmentation_store().propagation().get().is_some_and(|status| !status.state.terminal())>
                     <button class="tool-button" title="Cancel z propagation"
                         on:click=move |_| session.cancel_sam_propagation()>"Cancel"</button>
                 </Show>
-                {move || session.segmentation.propagation.get().map(|status| view! {
+                {move || session.segmentation_store().propagation().get().map(|status| view! {
                     <span class="sam-propagation-progress" title=format!("{:?}", status.state)>
                         {format!("{}/{} z", status.completed, status.total)}
                     </span>
@@ -532,40 +530,47 @@ fn SamTab() -> impl IntoView {
 #[component]
 fn TrackingTab() -> impl IntoView {
     let session = expect_context::<Session>();
-    let has_drift = move || session.features.tracking.get().iter().any(|s| s.has_drift);
-    let has_track = move || session.features.selected_track.get().is_some();
+    let has_drift = move || {
+        session
+            .feature_store()
+            .tracking()
+            .get()
+            .iter()
+            .any(|s| s.has_drift)
+    };
+    let has_track = move || session.feature_store().selected_track().get().is_some();
     view! {
         <RibbonGroup label="Display">
             <label class="ribbon-check" title="Show trajectory paths in XY and 3D">
-                <input type="checkbox" prop:checked=move || session.features.trail_settings.get().enabled
+                <input type="checkbox" prop:checked=move || session.feature_store().trail_settings().get().enabled
                     on:change=move |ev| session.set_tracking_paths(event_target_checked(&ev))/>
                 "Paths"
             </label>
             <label class="ribbon-check" title="Show only cells and paths in the selected track or lineage, in XY and 3D">
-                <input type="checkbox" disabled=move || !has_track() prop:checked=move || session.features.trail_settings.get().selected_only
+                <input type="checkbox" disabled=move || !has_track() prop:checked=move || session.feature_store().trail_settings().get().selected_only
                     on:change=move |ev| session.set_tracking_isolation(event_target_checked(&ev))/>
                 "Show selected only"
             </label>
             <label class="ribbon-check" title="Align paths with the current frame using the estimated image drift">
-                <input type="checkbox" disabled=move || !has_drift() prop:checked=move || session.features.trail_settings.get().drift
-                    on:change=move |ev| {let v=event_target_checked(&ev);session.features.trail_settings.update(|s|s.drift=v);session.reload_trails();session.request_volume();}/>
+                <input type="checkbox" disabled=move || !has_drift() prop:checked=move || session.feature_store().trail_settings().get().drift
+                    on:change=move |ev| session.set_tracking_drift_compensation(event_target_checked(&ev))/>
                 "Correct drift"
             </label>
             <label class="ribbon-number">"Selection"
                 <select disabled=move || !has_track() on:change=move |ev|session.set_tracking_scope(match event_target_value(&ev).as_str(){"lineage"=>TrackScope::Lineage,"ancestors"=>TrackScope::Ancestors,"descendants"=>TrackScope::Descendants,_=>TrackScope::Track})>
                     {[(TrackScope::Track,"track","Track"),(TrackScope::Lineage,"lineage","Whole lineage"),(TrackScope::Ancestors,"ancestors","Ancestors"),(TrackScope::Descendants,"descendants","Descendants")].into_iter().map(|(scope,value,name)|view!{
-                        <option value=value prop:selected=move ||session.features.selected_track.get().is_some_and(|s|s.scope==scope)>{name}</option>
+                        <option value=value prop:selected=move ||session.feature_store().selected_track().get().is_some_and(|s|s.scope==scope)>{name}</option>
                     }).collect_view()}
                 </select>
             </label>
-            <span class="ribbon-note">{move || {let n=session.features.trails.with(|trails|trails.get(OrthogonalPlane::Xy).segments.iter().map(|s|s.track).collect::<HashSet<_>>().len());if session.features.trail_settings.get().enabled{format!("{n} paths")}else{String::new()}}}</span>
+            <span class="ribbon-note">{move || {let n=session.feature_store().trails().with(|trails|trails.get(OrthogonalPlane::Xy).segments.iter().map(|s|s.track).collect::<HashSet<_>>().len());if session.feature_store().trail_settings().get().enabled{format!("{n} paths")}else{String::new()}}}</span>
         </RibbonGroup>
         <RibbonGroup label="Track">
-            <span class="ribbon-note">{move || session.features.selected_track.get().map(|s| format!("track {}", s.track_id)).unwrap_or_else(|| "click a cell".into())}</span>
-            <button class="tool-button" class:active=move || session.annotations.tool.get() == AnnotationTool::Select
+            <span class="ribbon-note">{move || session.feature_store().selected_track().get().map(|s| format!("track {}", s.track_id)).unwrap_or_else(|| "click a cell".into())}</span>
+            <button class="tool-button" class:active=move || session.annotation_store().tool.get() == AnnotationTool::Select
                 title="Inspect a cell or annotation in the XY view" on:click=move |_| {
-                    session.annotations.tool.set(AnnotationTool::Select);
-                    session.annotations.draft.set(Vec::new());
+                    session.annotation_store().dispatch(AnnotationCommand::SelectTool(AnnotationTool::Select));
+                    session.annotation_store().dispatch(AnnotationCommand::ClearDraft);
                 }>"Inspect"</button>
             <button class="tool-button" disabled=move || !has_track() title="Previous frame of the track ([)" on:click=move |_| session.step_track(-1)>"◀"</button>
             <button class="tool-button" disabled=move || !has_track() title="Next frame of the track (])" on:click=move |_| session.step_track(1)>"▶"</button>
@@ -574,11 +579,11 @@ fn TrackingTab() -> impl IntoView {
             <button class="tool-button" disabled=move || !has_track() title="Clear the selected track" on:click=move |_| session.clear_track()>"×"</button>
         </RibbonGroup>
         <RibbonGroup label="Panels">
-            <button class="tool-button" class:active=move || session.pane_preset.get() == PanePreset::TwoDLineage
+            <button class="tool-button" class:active=move || session.presentation_store().pane_preset().get() == PanePreset::TwoDLineage
                 title="XY slice with the lineage tree" on:click=move |_| session.set_pane_preset(PanePreset::TwoDLineage)>"Lineage"</button>
-            <button class="tool-button" class:active=move || session.pane_preset.get() == PanePreset::TwoDSeries
+            <button class="tool-button" class:active=move || session.presentation_store().pane_preset().get() == PanePreset::TwoDSeries
                 title="XY slice with measurements over time" on:click=move |_| session.set_pane_preset(PanePreset::TwoDSeries)>"Time series"</button>
-            <button class="tool-button" class:active=move || session.pane_preset.get() == PanePreset::TwoDReview
+            <button class="tool-button" class:active=move || session.presentation_store().pane_preset().get() == PanePreset::TwoDReview
                 title="XY slice only" on:click=move |_| session.set_pane_preset(PanePreset::TwoDReview)>"XY only"</button>
         </RibbonGroup>
     }

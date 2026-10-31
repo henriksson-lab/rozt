@@ -1,62 +1,93 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{
+    endpoints, header, object_table_revision, portable_xy_crop_rgba, protocol_metadata_document,
+    rescan_datasets_impl, resolved_image_group, scoped_blocking, AppState, AxumPath,
+    BinaryRouteResponse, CanonicalApiError, CatalogScanMode, ChannelStateInput, HeaderValue, Json,
+    LocalSession, Query, State, StatusCode,
+};
+use crate::catalog_routes::persist_catalog_generation;
+use crate::collection_store::CollectionQueryEngine;
+use newvolim_portable::routes::ChannelStateInputExt;
 
 pub(super) async fn list_collections(
     State(state): State<AppState>,
-) -> Result<Json<Vec<newvolim_protocol::CollectionSummary>>, ApiError> {
+) -> Result<Json<Vec<newvolim_protocol::CollectionSummary>>, CanonicalApiError> {
     state
-        .registry_config
-        .collections
+        .collection_catalog()?
         .summaries()
         .map(Json)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))
 }
 
 pub(super) async fn get_collection(
     State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<newvolim_protocol::CollectionManifest>, ApiError> {
+    AxumPath(endpoints::CollectionPath { id }): AxumPath<endpoints::CollectionPath>,
+) -> Result<Json<newvolim_protocol::CollectionManifest>, CanonicalApiError> {
     state
-        .registry_config
-        .collections
+        .collection_catalog()?
         .manifest(&newvolim_protocol::CollectionId(id))
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?
         .map(Json)
-        .ok_or((StatusCode::NOT_FOUND, "collection not found".into()))
+        .ok_or_else(|| CanonicalApiError::new(StatusCode::NOT_FOUND, "collection not found".into()))
 }
 
 pub(super) async fn refresh_collection_metadata(
     State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<newvolim_protocol::CollectionManifest>, ApiError> {
-    let catalog = state.registry_config.collections.clone();
+    AxumPath(endpoints::CollectionPath { id }): AxumPath<endpoints::CollectionPath>,
+) -> Result<Json<newvolim_protocol::CollectionManifest>, CanonicalApiError> {
+    let worker = state.clone();
     scoped_blocking(move || {
-        catalog.refresh_image_metadata(&newvolim_protocol::CollectionId(id), |dataset| {
-            let root = state
-                .resolve_dataset(dataset)
-                .map_err(|(_, message)| message)?;
-            let image_group = resolved_image_group(&root)?;
-            let snapshot = blockflow::image_metadata::read_image_metadata(&image_group)
-                .map_err(|error| error.to_string())?;
-            Ok((
-                snapshot.revision,
-                protocol_metadata_document(snapshot.document).properties,
-            ))
-        })
+        let _gate = worker
+            .catalog_scan
+            .gate
+            .lock()
+            .map_err(|_| "catalog gate failed".to_owned())?;
+        let current = worker
+            .catalog_snapshot()
+            .map_err(CanonicalApiError::into_message)?;
+        let catalog = current.collections.detached_generation()?;
+        let manifest =
+            catalog.refresh_image_metadata(&newvolim_protocol::CollectionId(id), |dataset| {
+                let root = worker
+                    .resolve_dataset(dataset)
+                    .map_err(CanonicalApiError::into_message)?;
+                let image_group = resolved_image_group(&root)?;
+                let snapshot = blockflow::image_metadata::read_image_metadata(&image_group)
+                    .map_err(|error| error.to_string())?;
+                Ok((
+                    snapshot.revision,
+                    protocol_metadata_document(snapshot.document).properties,
+                ))
+            })?;
+        let Some(manifest) = manifest else {
+            return Ok(None);
+        };
+        let mut next = (*current).clone();
+        next.collections = catalog;
+        next.revision = current.revision.saturating_add(1);
+        persist_catalog_generation(&worker, &next)?;
+        worker
+            .install_catalog(next)
+            .map_err(CanonicalApiError::into_message)?;
+        if let Ok(mut status) = worker.catalog_scan.status.write() {
+            status.catalog_revision = current.revision.saturating_add(1);
+        }
+        Ok(Some(manifest))
     })
     .await
-    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))?
+    .map_err(|error| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?
     .map(Json)
-    .ok_or((StatusCode::NOT_FOUND, "collection not found".into()))
+    .ok_or_else(|| CanonicalApiError::new(StatusCode::NOT_FOUND, "collection not found".into()))
 }
 
 pub(super) async fn get_collection_embedding(
     State(state): State<AppState>,
-    AxumPath((id, embedding_id)): AxumPath<(String, String)>,
-    Query(query): Query<EmbeddingLimitQuery>,
-) -> Result<Json<newvolim_protocol::EmbeddingSample>, ApiError> {
-    let catalog = state.registry_config.collections.clone();
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::CollectionEmbeddingPath>,
+    Query(query): Query<newvolim_api_contracts::endpoints::EmbeddingLimitQuery>,
+) -> Result<Json<newvolim_protocol::EmbeddingSample>, CanonicalApiError> {
+    let id = path.id;
+    let embedding_id = path.embedding_id;
+    let catalog = state.collection_catalog()?;
     scoped_blocking(move || {
         catalog.embedding_sample(
             &newvolim_protocol::CollectionId(id),
@@ -71,17 +102,18 @@ pub(super) async fn get_collection_embedding(
             "embedding query task failed".into(),
         )
     })?
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))?
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?
     .map(Json)
-    .ok_or((StatusCode::NOT_FOUND, "collection not found".into()))
+    .ok_or_else(|| CanonicalApiError::new(StatusCode::NOT_FOUND, "collection not found".into()))
 }
 
 pub(super) async fn query_collection_embedding(
     State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::CollectionPath>,
     Json(request): Json<newvolim_protocol::CollectionEmbeddingQuery>,
-) -> Result<Json<newvolim_protocol::EmbeddingSample>, ApiError> {
-    let catalog = state.registry_config.collections.clone();
+) -> Result<Json<newvolim_protocol::EmbeddingSample>, CanonicalApiError> {
+    let id = path.id;
+    let catalog = state.collection_catalog()?;
     scoped_blocking(move || catalog.embedding(&newvolim_protocol::CollectionId(id), &request))
         .await
         .map_err(|_| {
@@ -90,17 +122,18 @@ pub(super) async fn query_collection_embedding(
                 "collection query task failed".into(),
             )
         })?
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?
         .map(Json)
-        .ok_or((StatusCode::NOT_FOUND, "collection not found".into()))
+        .ok_or_else(|| CanonicalApiError::new(StatusCode::NOT_FOUND, "collection not found".into()))
 }
 
 pub(super) async fn query_collection_histogram(
     State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::CollectionPath>,
     Json(request): Json<newvolim_protocol::CollectionHistogramRequest>,
-) -> Result<Json<newvolim_protocol::CollectionHistogram>, ApiError> {
-    let catalog = state.registry_config.collections.clone();
+) -> Result<Json<newvolim_protocol::CollectionHistogram>, CanonicalApiError> {
+    let id = path.id;
+    let catalog = state.collection_catalog()?;
     scoped_blocking(move || catalog.histogram(&newvolim_protocol::CollectionId(id), &request))
         .await
         .map_err(|_| {
@@ -109,23 +142,24 @@ pub(super) async fn query_collection_histogram(
                 "histogram query task failed".into(),
             )
         })?
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?
         .map(Json)
-        .ok_or((StatusCode::NOT_FOUND, "collection not found".into()))
+        .ok_or_else(|| CanonicalApiError::new(StatusCode::NOT_FOUND, "collection not found".into()))
 }
 
 pub(super) async fn lookup_collection_objects(
     State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::CollectionPath>,
     Json(request): Json<newvolim_protocol::ObservationLookupRequest>,
-) -> Result<Json<Vec<newvolim_protocol::LocatedObject>>, ApiError> {
+) -> Result<Json<Vec<newvolim_protocol::LocatedObject>>, CanonicalApiError> {
+    let id = path.id;
     if request.objects.len() > 1_000 {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::PAYLOAD_TOO_LARGE,
             "at most 1000 objects may be resolved at once".into(),
-        ));
+        )));
     }
-    let catalog = state.registry_config.collections.clone();
+    let catalog = state.collection_catalog()?;
     let roots = request
         .objects
         .iter()
@@ -158,14 +192,15 @@ pub(super) async fn lookup_collection_objects(
         )
     })?
     .map(Json)
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn get_collection_object_crop(
     State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-    Query(query): Query<CollectionObjectCropQuery>,
-) -> Result<impl IntoResponse, ApiError> {
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::CollectionPath>,
+    Query(query): Query<newvolim_api_contracts::endpoints::CollectionObjectCropQuery>,
+) -> Result<BinaryRouteResponse<endpoints::LegacyCollectionsObjectCrop>, CanonicalApiError> {
+    let id = path.id;
     let collection_id = newvolim_protocol::CollectionId(id);
     let object = newvolim_protocol::ObjectRef {
         dataset_id: newvolim_protocol::DatasetId(query.dataset_id),
@@ -174,26 +209,26 @@ pub(super) async fn get_collection_object_crop(
         object_id: query.object_id,
         timepoint: query.timepoint,
     };
-    let catalog = state.registry_config.collections.clone();
+    let catalog = state.collection_catalog()?;
     let located = catalog
         .locate(&collection_id, &object)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?
         .ok_or((StatusCode::NOT_FOUND, "collection not found".into()))?;
     if located.source_revision != query.source_revision {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::CONFLICT,
             "the collection changed after this crop was requested; select the object again".into(),
-        ));
+        )));
     }
     let manifest = catalog
         .manifest(&collection_id)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?
         .ok_or((StatusCode::NOT_FOUND, "collection not found".into()))?;
     if manifest.provenance.created_at_ms != query.collection_created_at_ms {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::CONFLICT,
             "the collection changed after this crop was requested; reload the collection".into(),
-        ));
+        )));
     }
     let source = manifest
         .sources
@@ -218,10 +253,10 @@ pub(super) async fn get_collection_object_crop(
         || query.contrast_high > 1.0
         || query.contrast_low >= query.contrast_high
     {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "crop contrast must be an increasing range inside [0, 1]".into(),
-        ));
+        )));
     }
     let contrast = [query.contrast_low, query.contrast_high];
     let invert = query.invert;
@@ -279,8 +314,8 @@ pub(super) async fn get_collection_object_crop(
             "collection crop task failed".into(),
         )
     })?
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
-    Ok((
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+    BinaryRouteResponse::<endpoints::LegacyCollectionsObjectCrop>::from_parts(
         [
             (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
             (
@@ -289,7 +324,7 @@ pub(super) async fn get_collection_object_crop(
             ),
         ],
         png,
-    ))
+    )
 }
 
 /// Estimate each visible channel's local intensity range from an isolated probe render, then
@@ -484,20 +519,13 @@ fn apply_collection_display_recipe(
 
 pub(super) async fn rescan_collections(
     State(state): State<AppState>,
-) -> Result<Json<Vec<newvolim_protocol::CollectionSummary>>, ApiError> {
-    let catalog = state.registry_config.collections.clone();
-    let roots = state.registry_config.analysis_roots.clone();
-    scoped_blocking(move || {
-        catalog.replace_from_roots(&roots)?;
-        catalog.summaries()
-    })
-    .await
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "collection rescan task failed".into(),
-        )
-    })?
-    .map(Json)
-    .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
+) -> Result<Json<Vec<newvolim_protocol::CollectionSummary>>, CanonicalApiError> {
+    // Collections and datasets are one publication. Reusing the unified scan prevents this
+    // compatibility endpoint from exposing new collection manifests beside an old dataset map.
+    rescan_datasets_impl(state.clone(), false, true, CatalogScanMode::FullAudit).await?;
+    state
+        .collection_catalog()?
+        .summaries()
+        .map(Json)
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))
 }

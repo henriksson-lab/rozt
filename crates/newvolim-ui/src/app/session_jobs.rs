@@ -1,5 +1,21 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::http_client::{delete_route, download_bytes, get_route, post_route};
+use super::{
+    api, close_job_diagnostic_sections, dataset_ids_from_inputs, job_dataset_inputs,
+    job_kind_for_definition, spawn_local, update_workspace_url, BuildCollectionJob, CellposeJob,
+    HashSet, JobDefinition, JobProjectionEvent, PendingJobSubmission, PyramidJobView, Rc, RefCell,
+    RegisterMergeJob, SamWholeImageJob, Session, Socket, StardistJob, TrainSamDecoderJob,
+    WorkspacePage,
+};
+use crate::api::{
+    decode_websocket_text, jobs_socket_url, route_target, BuildCollectionJobPayload,
+    CellposeJobPayload, JobBatchSubmission, JobDefinitionId, JobDefinitionVersion, JobLaunchDraft,
+    JobLifecycleState, JobOutputConflictPolicy, JobOutputTarget, JobSubmission, JobSummary,
+    ModelAliasRequest, ModelArchiveRequest, RegisterMergeJobPayload, RequestedJobResources,
+    RequestedOutputPlacement, SamWholeImageJobPayload, StardistJobPayload,
+    TrainSamDecoderJobPayload,
+};
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
 
 impl Session {
     pub(super) fn refresh_jobs(self) {
@@ -9,15 +25,43 @@ impl Session {
         let origin = self.origin.get_untracked();
         let connection_generation = self.connection_generation.get_value();
         spawn_local(async move {
-            let definitions =
-                get_json::<Vec<JobDefinitionSummary>>(&job_definitions_url(&origin)).await;
-            let output_roots =
-                get_json::<Vec<JobOutputRootSummary>>(&job_output_roots_url(&origin)).await;
-            let datasets = get_json::<DatasetList>(&datasets_url(&origin)).await;
-            let models = get_json::<Vec<SegmentationModelRevision>>(&models_url(&origin)).await;
+            let empty = newvolim_protocol::NoParameters {};
+            let definitions = match api::route_target::<
+                newvolim_api_contracts::endpoints::JobDefinitions,
+            >(&origin, &empty, &empty)
+            {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            };
+            let output_roots = match api::route_target::<
+                newvolim_api_contracts::endpoints::LegacyJobsOutputRoots,
+            >(&origin, &empty, &empty)
+            {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            };
+            let datasets = match api::route_target::<newvolim_api_contracts::endpoints::ListDatasets>(
+                &origin, &empty, &empty,
+            ) {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            };
+            let models = match api::route_target::<
+                newvolim_api_contracts::endpoints::LegacyModelsList,
+            >(&origin, &empty, &empty)
+            {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            };
             // Fetch volatile summaries last. Definitions, the catalog and models can take much
             // longer, and an early job snapshot must not overwrite newer websocket state.
-            let projection = get_json::<JobProjectionEvent>(&job_projection_url(&origin)).await;
+            let projection = match api::route_target::<
+                newvolim_api_contracts::endpoints::JobProjection,
+            >(&origin, &empty, &empty)
+            {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            };
             if !self.accepts_connection(connection_generation, &origin) {
                 return;
             }
@@ -26,10 +70,10 @@ impl Session {
                     let jobs = self
                         .job_store
                         .apply_projection(projection)
-                        .unwrap_or_else(|| self.job_store.jobs.get_untracked());
+                        .unwrap_or_else(|| self.job_store.jobs().get_untracked());
                     let active_preview = self
                         .job_store
-                        .label_preview
+                        .label_preview()
                         .get_untracked()
                         .map(|preview| preview.job_id);
                     let active_preview_state = active_preview
@@ -37,7 +81,7 @@ impl Session {
                         .and_then(|id| jobs.iter().find(|job| &job.id == id).map(|job| job.state));
                     if self
                         .job_store
-                        .pending_submission
+                        .pending_submission()
                         .get_untracked()
                         .is_some_and(|pending| {
                             !pending.expected_job_ids.is_empty()
@@ -47,13 +91,13 @@ impl Session {
                                     .all(|id| jobs.iter().any(|job| &job.id == id))
                         })
                     {
-                        self.job_store.pending_submission.set(None);
+                        self.job_store.clear_submission();
                     }
                     self.track_pyramid_job(&jobs);
                     self.refresh_completed_in_place_job_outputs(&jobs);
-                    self.job_store.definitions.set(definitions);
-                    self.job_store.output_roots.set(output_roots);
-                    self.segmentation.models.set(models);
+                    self.job_store.catalog_loaded(definitions, output_roots);
+                    self.segmentation_store()
+                        .apply(super::SegmentationCommand::ModelsLoaded(models));
                     self.apply_dataset_list(datasets);
                     if let Some(id) = active_preview {
                         if matches!(
@@ -66,22 +110,28 @@ impl Session {
                             )
                         ) {
                             if active_preview_state == Some(JobLifecycleState::AwaitingReview) {
-                                if let Ok(preview) = get_json::<JobLabelPreviewSummary>(
-                                    &job_label_preview_url(&origin, &id),
-                                )
-                                .await
-                                {
+                                let preview = api::route_target::<
+                                    newvolim_api_contracts::endpoints::LegacyJobsPreview,
+                                >(
+                                    &origin,
+                                    &newvolim_api_contracts::endpoints::JobPath { id: id.clone() },
+                                    &newvolim_protocol::NoParameters {},
+                                );
+                                if let Ok(preview) = match preview {
+                                    Ok(target) => get_route(&target).await,
+                                    Err(error) => Err(error.into()),
+                                } {
                                     if self.accepts_connection(connection_generation, &origin) {
-                                        self.job_store.label_preview.set(Some(preview));
+                                        self.job_store.label_preview_opened(preview);
                                     } else {
                                         return;
                                     }
                                 }
                             }
-                            self.tile_generation
-                                .update(|value| *value = value.wrapping_add(1));
+                            self.dataset_runtime()
+                                .apply(super::DatasetRuntimeCommand::TilesInvalidated);
                         } else {
-                            self.job_store.label_preview.set(None);
+                            self.job_store.clear_label_preview();
                         }
                     }
                     // A selected job has its own lightweight progress/detail poll. Re-selecting it
@@ -91,7 +141,7 @@ impl Session {
                 | (_, Err(message), _, _, _)
                 | (_, _, Err(message), _, _)
                 | (_, _, _, Err(message), _)
-                | (_, _, _, _, Err(message)) => self.fail(message),
+                | (_, _, _, _, Err(message)) => self.fail(message.to_string()),
             }
             self.job_store.finish_refresh();
         });
@@ -101,10 +151,21 @@ impl Session {
     /// websocket deltas and never trigger a list/detail poll.
     pub(super) fn refresh_job_projection(self) {
         let origin = self.origin.get_untracked();
+        let connection_generation = self.connection_generation.get_value();
         spawn_local(async move {
-            match get_json::<JobProjectionEvent>(&job_projection_url(&origin)).await {
+            let empty = newvolim_protocol::NoParameters {};
+            let result = match api::route_target::<newvolim_api_contracts::endpoints::JobProjection>(
+                &origin, &empty, &empty,
+            ) {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            };
+            if !self.accepts_connection(connection_generation, &origin) {
+                return;
+            }
+            match result {
                 Ok(event) => self.apply_job_projection(event),
-                Err(message) => self.fail(message),
+                Err(message) => self.fail(message.to_string()),
             }
         });
     }
@@ -115,7 +176,7 @@ impl Session {
         };
         if self
             .job_store
-            .pending_submission
+            .pending_submission()
             .get_untracked()
             .is_some_and(|pending| {
                 !pending.expected_job_ids.is_empty()
@@ -125,7 +186,7 @@ impl Session {
                         .all(|id| jobs.iter().any(|job| &job.id == id))
             })
         {
-            self.job_store.pending_submission.set(None);
+            self.job_store.clear_submission();
         }
         self.track_pyramid_job(&jobs);
         self.refresh_completed_in_place_job_outputs(&jobs);
@@ -142,13 +203,11 @@ impl Session {
             if job.state != JobLifecycleState::Succeeded
                 || job.input_dataset.0 != active
                 || !matches!(job.output, JobOutputTarget::InInputDataset { .. })
-                || self.job_store.outputs_seen.get_value().contains(&job.id)
+                || self.job_store.output_seen(&job.id)
             {
                 continue;
             }
-            self.job_store.outputs_seen.update_value(|seen| {
-                seen.insert(job.id.clone());
-            });
+            self.job_store.mark_output_seen(job.id.clone());
             refresh = true;
         }
         if !refresh {
@@ -172,14 +231,18 @@ impl Session {
         let origin = self.origin.get_untracked();
         self.error.set(None);
         spawn_local(async move {
-            match post_json::<Vec<SegmentationModelRevision>, _>(
-                &model_aliases_url(&origin),
-                &ModelAliasRequest { alias, revision_id },
-            )
-            .await
-            {
-                Ok(models) => self.segmentation.models.set(models),
-                Err(message) => self.fail(message),
+            let empty = newvolim_protocol::NoParameters {};
+            let target = api::route_target::<newvolim_api_contracts::endpoints::LegacyModelsAliasSet>(
+                &origin, &empty, &empty,
+            );
+            match match target {
+                Ok(target) => post_route(&target, &ModelAliasRequest { alias, revision_id }).await,
+                Err(error) => Err(error.into()),
+            } {
+                Ok(models) => self
+                    .segmentation_store()
+                    .apply(super::SegmentationCommand::ModelsLoaded(models)),
+                Err(message) => self.fail(message.to_string()),
             }
         });
     }
@@ -188,24 +251,31 @@ impl Session {
         let origin = self.origin.get_untracked();
         self.error.set(None);
         spawn_local(async move {
-            match post_json::<Vec<SegmentationModelRevision>, _>(
-                &model_archive_url(&origin, &model_id, &revision_id),
-                &ModelArchiveRequest { archived },
-            )
-            .await
-            {
-                Ok(models) => self.segmentation.models.set(models),
-                Err(message) => self.fail(message),
+            let empty = newvolim_protocol::NoParameters {};
+            let target =
+                api::route_target::<newvolim_api_contracts::endpoints::LegacyModelsArchiveSet>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::ModelRevisionPath {
+                        model_id,
+                        revision_id,
+                    },
+                    &empty,
+                );
+            match match target {
+                Ok(target) => post_route(&target, &ModelArchiveRequest { archived }).await,
+                Err(error) => Err(error.into()),
+            } {
+                Ok(models) => self
+                    .segmentation_store()
+                    .apply(super::SegmentationCommand::ModelsLoaded(models)),
+                Err(message) => self.fail(message.to_string()),
             }
         });
     }
 
     pub(super) fn open_jobs_socket(self) {
-        let generation = self.job_store.socket_generation.get_value().wrapping_add(1);
-        self.job_store.socket_generation.set_value(generation);
-        if let Some(socket) = self.job_store.socket.get_value() {
-            let _ = socket.borrow().ws.close();
-        }
+        let generation = self.job_store.advance_socket_generation();
+        self.job_store.disconnect_socket();
         let origin = self.origin.get_untracked();
         let connection_generation = self.connection_generation.get_value();
         let url = jobs_socket_url(&origin);
@@ -224,7 +294,7 @@ impl Session {
         closures.push(on_open);
         let message_origin = origin.clone();
         let on_message = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
-            if self.job_store.socket_generation.get_value() != generation
+            if self.job_store.socket_generation() != generation
                 || !self.accepts_connection(connection_generation, &message_origin)
             {
                 return;
@@ -232,25 +302,26 @@ impl Session {
             let Ok(event) = event.dyn_into::<web_sys::MessageEvent>() else {
                 return;
             };
-            if let Some(projection) = event
-                .data()
-                .as_string()
-                .and_then(|text| serde_json::from_str::<JobProjectionEvent>(&text).ok())
-            {
+            if let Some(projection) = event.data().as_string().and_then(|text| {
+                api::decode_websocket_text::<
+                        newvolim_api_contracts::endpoints::LegacyJobsProjections,
+                    >(&text)
+                    .ok()
+            }) {
                 self.apply_job_projection(projection);
             }
         });
         ws.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
         closures.push(on_message);
         let on_close = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
-            if self.job_store.socket_generation.get_value() != generation {
+            if self.job_store.socket_generation() != generation {
                 return;
             }
-            self.job_store.socket.set_value(None);
+            self.job_store.socket_closed();
             let origin = origin.clone();
             spawn_local(async move {
                 gloo_timers::future::TimeoutFuture::new(1_500).await;
-                if self.job_store.socket_generation.get_value() == generation
+                if self.job_store.socket_generation() == generation
                     && self.accepts_connection(connection_generation, &origin)
                     && self
                         .auth_session
@@ -264,7 +335,7 @@ impl Session {
         ws.set_onclose(Some(on_close.as_ref().unchecked_ref()));
         closures.push(on_close);
         socket.borrow_mut()._closures = closures;
-        self.job_store.socket.set_value(Some(socket));
+        self.job_store.install_socket(socket);
     }
 
     pub(super) fn invalidate_selected_job_request(self) {
@@ -275,12 +346,17 @@ impl Session {
     /// network request starts. Returning false makes repeated clicks harmless even if a browser
     /// delivers two click events before it redraws the disabled button.
     pub(super) fn begin_job_submission(self, definition_id: &str, count: usize) -> bool {
-        if self.job_store.pending_submission.get_untracked().is_some() {
+        if self
+            .job_store
+            .pending_submission()
+            .get_untracked()
+            .is_some()
+        {
             return false;
         }
         let display_name = self
             .job_store
-            .definitions
+            .definitions()
             .get_untracked()
             .into_iter()
             .find(|definition| definition.id == definition_id)
@@ -289,40 +365,33 @@ impl Session {
         let form_kind = job_kind_for_definition(definition_id)
             .unwrap_or_default()
             .to_owned();
-        self.job_store
-            .pending_submission
-            .set(Some(PendingJobSubmission {
-                display_name,
-                message: format!(
-                    "Submitting {count} job{}…",
-                    if count == 1 { "" } else { "s" }
-                ),
-                count,
-                expected_job_ids: Vec::new(),
-                form_kind,
-            }));
-        self.job_store.new_kind.set(String::new());
-        self.job_store.selected.set(None);
-        self.invalidate_selected_job_request();
+        self.job_store.begin_submission(PendingJobSubmission {
+            display_name,
+            message: format!(
+                "Submitting {count} job{}…",
+                if count == 1 { "" } else { "s" }
+            ),
+            count,
+            expected_job_ids: Vec::new(),
+            form_kind,
+        });
+        self.job_store.close_form();
+        self.job_store.clear_selection();
         self.error.set(None);
         true
     }
 
     pub(super) fn job_submission_failed(self, message: String) {
-        if let Some(pending) = self.job_store.pending_submission.get_untracked() {
-            self.job_store.new_kind.set(pending.form_kind);
+        if let Some(pending) = self.job_store.pending_submission().get_untracked() {
+            self.job_store.select_form(pending.form_kind);
         }
-        self.job_store.pending_submission.set(None);
-        self.fail(message);
+        self.job_store.clear_submission();
+        self.fail(message.to_string());
     }
 
     pub(super) fn job_submission_accepted(self, summary: JobSummary) {
-        self.job_store.jobs.update(|jobs| {
-            if !jobs.iter().any(|job| job.id == summary.id) {
-                jobs.insert(0, summary);
-            }
-        });
-        self.job_store.pending_submission.set(None);
+        self.job_store.job_submitted(summary);
+        self.job_store.clear_submission();
         self.refresh_job_projection();
     }
 
@@ -338,7 +407,7 @@ impl Session {
     ) {
         let Some(definition) = self
             .job_store
-            .definitions
+            .definitions()
             .get_untracked()
             .into_iter()
             .find(|definition| definition.id == definition_id)
@@ -381,25 +450,31 @@ impl Session {
             },
         };
         let origin = self.origin.get_untracked();
+        let connection_generation = self.connection_generation.get_value();
         spawn_local(async move {
-            match post_json::<JobBatchSubmissionResult, _>(&job_batches_url(&origin), &request)
-                .await
-            {
+            let empty = newvolim_protocol::NoParameters {};
+            let result = match api::route_target::<newvolim_api_contracts::endpoints::SubmitJobBatch>(
+                &origin, &empty, &empty,
+            ) {
+                Ok(target) => post_route(&target, &request).await,
+                Err(error) => Err(error.into()),
+            };
+            if !self.accepts_connection(connection_generation, &origin) {
+                return;
+            }
+            match result {
                 Ok(batch) => {
-                    self.job_store.pending_submission.update(|pending| {
-                        if let Some(pending) = pending {
-                            pending.expected_job_ids =
-                                batch.jobs.iter().map(|job| job.job_id.0.clone()).collect();
-                            pending.message = format!(
-                                "Accepted {} job{}; loading status…",
-                                batch.jobs.len(),
-                                if batch.jobs.len() == 1 { "" } else { "s" }
-                            );
-                        }
-                    });
+                    self.job_store.accept_submission(
+                        batch.jobs.iter().map(|job| job.job_id.0.clone()).collect(),
+                        format!(
+                            "Accepted {} job{}; loading status…",
+                            batch.jobs.len(),
+                            if batch.jobs.len() == 1 { "" } else { "s" }
+                        ),
+                    );
                     self.refresh_job_projection();
                 }
-                Err(message) => self.job_submission_failed(message),
+                Err(message) => self.job_submission_failed(message.to_string()),
             }
         });
     }
@@ -407,14 +482,14 @@ impl Session {
     /// Follow the viewer's pyramid job through a fresh job list: progress while it runs, and on
     /// success reopen the dataset (the server has already dropped its cached session).
     pub(super) fn track_pyramid_job(self, jobs: &[JobSummary]) {
-        let Some(tracked) = self.job_store.pyramid.get_untracked() else {
+        let Some(tracked) = self.job_store.pyramid().get_untracked() else {
             return;
         };
         let Some(job) = jobs.iter().find(|job| job.id == tracked.id) else {
             return;
         };
         if job.state == JobLifecycleState::Succeeded {
-            self.job_store.pyramid.set(None);
+            self.job_store.clear_pyramid();
             self.notice
                 .set(Some(format!("Pyramid built: {}", job.progress.message)));
             if self.dataset.get_untracked().as_deref() == Some(tracked.dataset.as_str()) {
@@ -422,7 +497,7 @@ impl Session {
             }
             return;
         }
-        self.job_store.pyramid.set(Some(PyramidJobView {
+        self.job_store.track_pyramid(PyramidJobView {
             state: job.state,
             percent: (job.progress.total > 0)
                 .then(|| job.progress.completed as f64 / job.progress.total as f64),
@@ -431,7 +506,7 @@ impl Session {
                 .clone()
                 .unwrap_or_else(|| job.progress.message.clone()),
             ..tracked
-        }));
+        });
     }
 
     pub(super) fn whole_image_sam_job(
@@ -494,6 +569,7 @@ impl Session {
             return;
         }
         let origin = self.origin.get_untracked();
+        let connection_generation = self.connection_generation.get_value();
         let request = match JobSubmission::typed::<D>(dataset, &payload, output) {
             Ok(request) => request,
             Err(error) => {
@@ -504,9 +580,19 @@ impl Session {
             }
         };
         spawn_local(async move {
-            match post_json::<JobSummary, _>(&jobs_url(&origin), &request).await {
+            let empty = newvolim_protocol::NoParameters {};
+            let result = match api::route_target::<newvolim_api_contracts::endpoints::SubmitJob>(
+                &origin, &empty, &empty,
+            ) {
+                Ok(target) => post_route(&target, &request).await,
+                Err(error) => Err(error.into()),
+            };
+            if !self.accepts_connection(connection_generation, &origin) {
+                return;
+            }
+            match result {
                 Ok(summary) => self.job_submission_accepted(summary),
-                Err(message) => self.job_submission_failed(message),
+                Err(message) => self.job_submission_failed(message.to_string()),
             }
         });
     }
@@ -514,45 +600,48 @@ impl Session {
     pub(super) fn select_job(self, id: String) {
         update_workspace_url(WorkspacePage::Jobs, None, Some(&id));
         close_job_diagnostic_sections();
-        self.job_store.selected_target.set_value(Some(id.clone()));
-        let generation = self
-            .job_store
-            .selected_generation
-            .try_update_value(|generation| {
-                *generation = generation.wrapping_add(1);
-                *generation
-            })
-            .unwrap_or_default();
-        self.job_store.selected.set(None);
-        self.job_store.selected_events.set(Vec::new());
-        self.job_store.selected_stdout.set(String::new());
-        self.job_store.selected_stderr.set(String::new());
-        self.job_store.diagnostics_loaded_for.set_value(None);
+        let generation = self.job_store.begin_selected_request(id.clone());
+        self.job_store.clear_selected_detail();
         let origin = self.origin.get_untracked();
         let detail_id = id.clone();
         spawn_local(async move {
-            match get_json::<JobDetail>(&job_url(&origin, &detail_id)).await {
+            let empty = newvolim_protocol::NoParameters {};
+            let result = match api::route_target::<newvolim_api_contracts::endpoints::JobDetailRoute>(
+                &origin,
+                &newvolim_api_contracts::endpoints::JobPath {
+                    id: detail_id.clone(),
+                },
+                &empty,
+            ) {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            };
+            match result {
                 Ok(mut detail)
-                    if self.job_store.selected_generation.get_value() == generation
-                        && self.job_store.selected_target.get_value().as_deref()
-                            == Some(detail_id.as_str()) =>
+                    if self
+                        .job_store
+                        .selected_request_matches(generation, &detail_id) =>
                 {
                     // The projection can advance while static detail is in flight. Never let its
                     // embedded snapshot roll lifecycle/progress/capabilities back.
                     if let Some(summary) = self
                         .job_store
-                        .jobs
+                        .jobs()
                         .get_untracked()
                         .into_iter()
                         .find(|summary| summary.id == detail_id)
                     {
                         detail.summary = summary;
                     }
-                    self.job_store.selected.set(Some(detail));
+                    self.job_store.selected_detail_loaded(detail);
                     request_animation_frame(close_job_diagnostic_sections);
                 }
-                Err(message) if self.job_store.selected_generation.get_value() == generation => {
-                    self.fail(message)
+                Err(message)
+                    if self
+                        .job_store
+                        .selected_request_matches(generation, &detail_id) =>
+                {
+                    self.fail(message.to_string())
                 }
                 _ => {}
             }
@@ -562,35 +651,53 @@ impl Session {
     /// Diagnostics are intentionally lazy. Merely selecting a job transfers only its static
     /// detail; logs and Blockflow events load when the user opens the corresponding panel.
     pub(super) fn load_job_diagnostics(self, id: String) {
-        if self.job_store.selected_target.get_value().as_deref() != Some(id.as_str()) {
+        if !self.job_store.selection_targets(&id) {
             return;
         }
-        if self.job_store.diagnostics_loaded_for.get_value().as_deref() == Some(id.as_str()) {
+        if self.job_store.diagnostics_loaded(&id) {
             return;
         }
-        self.job_store
-            .diagnostics_loaded_for
-            .set_value(Some(id.clone()));
-        let generation = self.job_store.selected_generation.get_value();
+        self.job_store.claim_diagnostics(id.clone());
+        let generation = self.job_store.selected_request_generation();
         let origin = self.origin.get_untracked();
         spawn_local(async move {
-            let events = get_json::<JobEventPage>(&job_events_url(&origin, &id, 0, 200)).await;
-            let stdout =
-                get_json::<JobLogSlice>(&job_log_url(&origin, &id, "stdout", 0, 1024 * 1024)).await;
-            let stderr =
-                get_json::<JobLogSlice>(&job_log_url(&origin, &id, "stderr", 0, 1024 * 1024)).await;
-            if self.job_store.selected_generation.get_value() == generation
-                && self.job_store.selected_target.get_value().as_deref() == Some(id.as_str())
+            let path = newvolim_api_contracts::endpoints::JobPath { id: id.clone() };
+            let events =
+                match api::route_target::<newvolim_api_contracts::endpoints::LegacyJobsEvents>(
+                    &origin,
+                    &path,
+                    &newvolim_api_contracts::endpoints::JobEventsQuery {
+                        since: 0,
+                        limit: 200,
+                    },
+                ) {
+                    Ok(target) => get_route(&target).await,
+                    Err(error) => Err(error.into()),
+                };
+            let log_query = newvolim_api_contracts::endpoints::JobLogQuery {
+                offset: 0,
+                limit: 1024 * 1024,
+            };
+            let stdout = match api::route_target::<
+                newvolim_api_contracts::endpoints::LegacyJobsStdout,
+            >(&origin, &path, &log_query)
             {
-                self.job_store
-                    .selected_events
-                    .set(events.map(|page| page.events).unwrap_or_default());
-                self.job_store
-                    .selected_stdout
-                    .set(stdout.map(|slice| slice.text).unwrap_or_default());
-                self.job_store
-                    .selected_stderr
-                    .set(stderr.map(|slice| slice.text).unwrap_or_default());
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            };
+            let stderr = match api::route_target::<
+                newvolim_api_contracts::endpoints::LegacyJobsStderr,
+            >(&origin, &path, &log_query)
+            {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            };
+            if self.job_store.selected_request_matches(generation, &id) {
+                self.job_store.diagnostics_completed(
+                    events.map(|page| page.events).unwrap_or_default(),
+                    stdout.map(|slice| slice.text).unwrap_or_default(),
+                    stderr.map(|slice| slice.text).unwrap_or_default(),
+                );
             }
         });
     }
@@ -598,89 +705,190 @@ impl Session {
     pub(super) fn download_job_log(self, id: String, stream: &'static str) {
         let origin = self.origin.get_untracked();
         spawn_local(async move {
-            match get_json::<JobLogSlice>(&job_log_url(&origin, &id, stream, 0, 1024 * 1024)).await
-            {
+            let path = newvolim_api_contracts::endpoints::JobPath { id: id.clone() };
+            let query = newvolim_api_contracts::endpoints::JobLogQuery {
+                offset: 0,
+                limit: 1024 * 1024,
+            };
+            let result = if stream == "stderr" {
+                match api::route_target::<newvolim_api_contracts::endpoints::LegacyJobsStderr>(
+                    &origin, &path, &query,
+                ) {
+                    Ok(target) => get_route(&target).await,
+                    Err(error) => Err(error.into()),
+                }
+            } else {
+                match api::route_target::<newvolim_api_contracts::endpoints::LegacyJobsStdout>(
+                    &origin, &path, &query,
+                ) {
+                    Ok(target) => get_route(&target).await,
+                    Err(error) => Err(error.into()),
+                }
+            };
+            match result {
                 Ok(slice) => {
                     if let Err(message) = download_bytes(
                         slice.text.as_bytes(),
                         &format!("rozt-job-{id}-{stream}.log"),
                     ) {
-                        self.fail(message);
+                        self.fail(message.to_string());
                     }
                 }
-                Err(message) => self.fail(message),
+                Err(message) => self.fail(message.to_string()),
             }
         });
     }
 
     pub(super) fn open_job_label_preview(self, id: String) {
         let origin = self.origin.get_untracked();
+        let connection_generation = self.connection_generation.get_value();
         spawn_local(async move {
-            match get_json::<JobLabelPreviewSummary>(&job_label_preview_url(&origin, &id)).await {
+            let empty = newvolim_protocol::NoParameters {};
+            let result =
+                match api::route_target::<newvolim_api_contracts::endpoints::LegacyJobsPreview>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::JobPath { id: id.clone() },
+                    &empty,
+                ) {
+                    Ok(target) => get_route(&target).await,
+                    Err(error) => Err(error.into()),
+                };
+            if !self.accepts_connection(connection_generation, &origin) {
+                return;
+            }
+            match result {
                 Ok(preview) => {
                     let level_zero_tiles = preview.shape_xyz[0].div_ceil(512) as u64
                         * preview.shape_xyz[1].div_ceil(512) as u64;
                     self.open(preview.input_dataset.0.clone());
-                    self.job_store.label_preview.set(Some(preview));
-                    self.tile_generation
-                        .update(|value| *value = value.wrapping_add(1));
+                    self.job_store.label_preview_opened(preview);
+                    self.dataset_runtime()
+                        .apply(super::DatasetRuntimeCommand::TilesInvalidated);
                     self.status.set(if level_zero_tiles > 64 {
                         "SAM preview opened; zoom in to load completed regions (at most 64 live tiles at once)".into()
                     } else {
                         "Showing the staged SAM result; Publish or Reject it from Jobs".into()
                     });
                 }
-                Err(message) => self.fail(message),
+                Err(message) => self.fail(message.to_string()),
             }
         });
     }
 
     pub(super) fn job_action(self, id: String, action: &'static str) {
         let origin = self.origin.get_untracked();
+        let connection_generation = self.connection_generation.get_value();
         spawn_local(async move {
-            let result =
-                post_json::<JobSummary, _>(&job_action_url(&origin, &id, action), &()).await;
+            let path = newvolim_api_contracts::endpoints::JobPath { id: id.clone() };
+            let empty = newvolim_protocol::NoParameters {};
+            let result = match action {
+                "cancel" => match api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyJobsCancel,
+                >(&origin, &path, &empty)
+                {
+                    Ok(target) => post_route(&target, &()).await,
+                    Err(error) => Err(error.into()),
+                },
+                "pause" => match api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyJobsPause,
+                >(&origin, &path, &empty)
+                {
+                    Ok(target) => post_route(&target, &()).await,
+                    Err(error) => Err(error.into()),
+                },
+                "resume" => match api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyJobsResume,
+                >(&origin, &path, &empty)
+                {
+                    Ok(target) => post_route(&target, &()).await,
+                    Err(error) => Err(error.into()),
+                },
+                "approve" => match api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyJobsApprove,
+                >(&origin, &path, &empty)
+                {
+                    Ok(target) => post_route(&target, &()).await,
+                    Err(error) => Err(error.into()),
+                },
+                "reject" => match api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyJobsReject,
+                >(&origin, &path, &empty)
+                {
+                    Ok(target) => post_route(&target, &()).await,
+                    Err(error) => Err(error.into()),
+                },
+                "retry" => match api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyJobsRetry,
+                >(&origin, &path, &empty)
+                {
+                    Ok(target) => post_route(&target, &()).await,
+                    Err(error) => Err(error.into()),
+                },
+                "retry-cleanup" => match api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyJobsRetryCleanup,
+                >(&origin, &path, &empty)
+                {
+                    Ok(target) => post_route(&target, &()).await,
+                    Err(error) => Err(error.into()),
+                },
+                _ => Err(format!("unsupported job action {action:?}").into()),
+            };
+            if !self.accepts_connection(connection_generation, &origin) {
+                return;
+            }
             match result {
                 Ok(_) => {
                     if self
                         .job_store
-                        .label_preview
+                        .label_preview()
                         .get_untracked()
                         .as_ref()
                         .is_some_and(|preview| preview.job_id == id)
                     {
-                        self.job_store.label_preview.set(None);
-                        self.tile_generation
-                            .update(|value| *value = value.wrapping_add(1));
+                        self.job_store.clear_label_preview();
+                        self.dataset_runtime()
+                            .apply(super::DatasetRuntimeCommand::TilesInvalidated);
                     }
-                    self.job_store.selected.set(None);
-                    self.invalidate_selected_job_request();
+                    self.job_store.clear_selection();
                     self.refresh_jobs();
                 }
-                Err(message) => self.fail(message),
+                Err(message) => self.fail(message.to_string()),
             }
         });
     }
 
     pub(super) fn clear_job(self, id: String) {
         let origin = self.origin.get_untracked();
+        let connection_generation = self.connection_generation.get_value();
         spawn_local(async move {
-            match delete_request(&job_url(&origin, &id)).await {
-                Ok(()) => {
-                    self.job_store.selected.set(None);
-                    self.invalidate_selected_job_request();
+            let empty = newvolim_protocol::NoParameters {};
+            let result = match api::route_target::<newvolim_api_contracts::endpoints::LegacyJobsClear>(
+                &origin,
+                &newvolim_api_contracts::endpoints::JobPath { id },
+                &empty,
+            ) {
+                Ok(target) => delete_route(&target).await,
+                Err(error) => Err(error.into()),
+            };
+            if !self.accepts_connection(connection_generation, &origin) {
+                return;
+            }
+            match result {
+                Ok(_) => {
+                    self.job_store.clear_selection();
                     self.refresh_jobs();
                 }
-                Err(message) => self.fail(message),
+                Err(message) => self.fail(message.to_string()),
             }
         });
     }
 
     pub(super) fn clear_completed_jobs(self) {
         let origin = self.origin.get_untracked();
+        let connection_generation = self.connection_generation.get_value();
         let completed = self
             .job_store
-            .jobs
+            .jobs()
             .get_untracked()
             .iter()
             .filter(|job| job.capabilities.can_clear)
@@ -693,50 +901,54 @@ impl Session {
         // Clearing job directories can involve substantial diagnostic output. Reflect the
         // requested state immediately; the DELETE response is authoritative and carries the IDs
         // that were actually retired, so a second broad jobs/datasets/models refresh is needless.
-        self.job_store
-            .jobs
-            .update(|jobs| jobs.retain(|job| !completed.contains(&job.id)));
+        self.job_store.jobs_retired(&completed);
         let selected_was_cleared = self
             .job_store
-            .selected
+            .selected()
             .get_untracked()
             .as_ref()
             .is_some_and(|detail| completed.contains(&detail.summary.id));
         if selected_was_cleared {
-            self.job_store.selected.set(None);
-            self.invalidate_selected_job_request();
-            self.job_store.selected_events.set(Vec::new());
-            self.job_store.selected_stdout.set(String::new());
-            self.job_store.selected_stderr.set(String::new());
+            self.job_store.clear_selection();
+            self.job_store.clear_selected_detail();
         }
         let preview_was_cleared = self
             .job_store
-            .label_preview
+            .label_preview()
             .get_untracked()
             .as_ref()
             .is_some_and(|preview| completed.contains(&preview.job_id));
         if preview_was_cleared {
-            self.job_store.label_preview.set(None);
-            self.tile_generation
-                .update(|value| *value = value.wrapping_add(1));
+            self.job_store.clear_label_preview();
+            self.dataset_runtime()
+                .apply(super::DatasetRuntimeCommand::TilesInvalidated);
         }
         self.error.set(None);
         self.status
             .set(format!("Clearing {} completed jobs…", completed.len()));
         spawn_local(async move {
-            match delete_json::<Vec<String>>(&completed_jobs_url(&origin)).await {
+            let empty = newvolim_protocol::NoParameters {};
+            let result = match api::route_target::<
+                newvolim_api_contracts::endpoints::LegacyJobsClearCompleted,
+            >(&origin, &empty, &empty)
+            {
+                Ok(target) => delete_route(&target).await,
+                Err(error) => Err(error.into()),
+            };
+            if !self.accepts_connection(connection_generation, &origin) {
+                return;
+            }
+            match result {
                 Ok(cleared) => {
                     let cleared = cleared.into_iter().collect::<HashSet<_>>();
-                    self.job_store
-                        .jobs
-                        .update(|jobs| jobs.retain(|job| !cleared.contains(&job.id)));
+                    self.job_store.jobs_retired(&cleared);
                     self.status
                         .set(format!("Cleared {} completed jobs", cleared.len()));
                 }
                 Err(message) => {
                     // The request may have failed after a partial server-side change. Re-read
                     // authoritative state instead of restoring a stale optimistic snapshot.
-                    self.fail(message);
+                    self.fail(message.to_string());
                     self.refresh_jobs();
                 }
             }

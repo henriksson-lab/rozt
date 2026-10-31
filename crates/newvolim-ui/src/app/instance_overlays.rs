@@ -1,5 +1,14 @@
 //! Basic source-owned label/object inspection for a placed image; no resampled store.
-use super::*;
+use super::http_client::{get_route, post_route_bytes};
+use super::{api, effective_placement, placement, spawn_local, Arc, Plane, Session};
+use crate::api::{
+    route_target, FeatureManifest, ImageInstanceOverlays, LayerChannelSummary,
+    ObjectOverlayRequest, SelectedLabel3dRequest,
+};
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct InstanceOverlayKey(pub Vec<ImageInstanceOverlays>);
 #[derive(Clone)]
 pub(super) struct SourceOverlaySelection {
     pub labels: Vec<String>,
@@ -17,8 +26,8 @@ impl Default for SourceOverlaySelection {
 }
 impl Session {
     pub(super) fn instance_overlay_requests(self) -> Vec<ImageInstanceOverlays> {
-        let states = self.placement.overlay_states.get_untracked();
-        self.workspace
+        let states = self.placement_store().overlay_states().get_untracked();
+        self.workspace_store()
             .layers
             .get_untracked()
             .into_iter()
@@ -54,7 +63,7 @@ impl Session {
                             opacity: s.opacity,
                             surface_only: false,
                             exclude_volume_boundary: false,
-                            t: self.workspace.timepoint.get_untracked(),
+                            t: self.workspace_store().timepoint.get_untracked(),
                             segment_map_revision: None,
                         })
                         .collect(),
@@ -80,7 +89,7 @@ impl Session {
                             color_range: None,
                             size_by: None,
                             radius_pixels: Some(4.),
-                            t: Some(self.workspace.timepoint.get_untracked()),
+                            t: Some(self.workspace_store().timepoint.get_untracked()),
                             categorical: false,
                             trails: None,
                         })
@@ -89,65 +98,85 @@ impl Session {
             })
             .collect()
     }
-    pub(super) fn instance_overlay_key(self) -> String {
-        serde_json::to_string(&self.instance_overlay_requests()).unwrap_or_default()
+    pub(super) fn instance_overlay_key(self) -> InstanceOverlayKey {
+        InstanceOverlayKey(self.instance_overlay_requests())
     }
     pub(super) fn refresh_instance_overlays(self) {
-        let Some(dataset) = self.dataset.get_untracked() else {
+        let Some(identity) = self.workspace_request_identity() else {
             return;
         };
         let requests = self.instance_overlay_requests();
         if requests.is_empty() {
-            self.placement.display_markers.set(None);
+            self.placement_store()
+                .apply(super::PlacementCommand::DisplayMarkersCleared);
             return;
         }
-        let key = serde_json::to_string(&requests).unwrap();
+        let key = InstanceOverlayKey(requests.clone());
         if self
-            .placement
-            .display_markers
+            .placement_store()
+            .display_markers()
             .get_untracked()
             .is_some_and(|(held, _)| held == key)
         {
             return;
         }
-        self.placement.display_markers.set(None);
-        let url = crate::api::route_url::<
-            newvolim_protocol::endpoints::LegacyDisplayInstanceOverlays,
-            1,
-        >(&self.origin.get_untracked(), [("dataset", dataset.clone())]);
+        self.placement_store()
+            .apply(super::PlacementCommand::DisplayMarkersCleared);
+        let target = crate::api::route_target::<
+            newvolim_api_contracts::endpoints::LegacyDisplayInstanceOverlays,
+        >(
+            &self.origin.get_untracked(),
+            &newvolim_api_contracts::endpoints::DatasetPath {
+                dataset: identity.route_name.clone(),
+            },
+            &newvolim_protocol::NoParameters {},
+        );
         spawn_local(async move {
-            let result = post_bytes(&url, &requests)
-                .await
-                .and_then(|b| newvolim_residency::points::MarkerSet::decode(&b));
-            if self.dataset.get_untracked().as_ref() != Some(&dataset)
-                || self.instance_overlay_key() != key
-            {
+            let result = match target {
+                Ok(target) => post_route_bytes(&target, &requests).await,
+                Err(error) => Err(error.into()),
+            }
+            .and_then(|b| newvolim_residency::points::MarkerSet::decode(&b).map_err(Into::into));
+            if !self.accepts_workspace_metadata(&identity) || self.instance_overlay_key() != key {
                 return;
             }
             match result {
                 Ok(markers) => {
-                    self.placement
-                        .display_markers
-                        .set(Some((key, Arc::new(markers))));
+                    self.placement_store()
+                        .apply(super::PlacementCommand::DisplayMarkersLoaded {
+                            key,
+                            markers: Arc::new(markers),
+                        });
                     self.request_volume();
                 }
-                Err(e) => self.fail(e),
+                Err(e) => self.fail(e.to_string()),
             }
         });
     }
     fn set_instance_overlay(self, instance: &str, name: String, label: bool, enabled: bool) {
-        self.placement.overlay_states.update(|states| {
-            let state = states.entry(instance.to_owned()).or_default();
-            let list = if label {
-                &mut state.labels
-            } else {
-                &mut state.objects
-            };
-            list.retain(|v| v != &name);
-            if enabled {
-                list.push(name);
-            }
-        });
+        let mut state = self
+            .placement_store()
+            .overlay_states()
+            .get_untracked()
+            .get(instance)
+            .cloned()
+            .unwrap_or_default();
+        let list = if label {
+            &mut state.labels
+        } else {
+            &mut state.objects
+        };
+        list.retain(|v| v != &name);
+        if enabled {
+            list.push(name);
+        }
+        self.placement_store()
+            .apply(super::PlacementCommand::OverlaySelectionChanged {
+                source: instance.to_owned(),
+                selection: Some(state),
+            });
+        self.placement_store()
+            .apply(super::PlacementCommand::OverlayRevisionAdvanced);
         self.request_volume();
     }
 }
@@ -161,14 +190,21 @@ pub(super) fn InstanceOverlaysControl(layer: LayerChannelSummary) -> impl IntoVi
         if !open.get() || manifest.get_untracked().is_some() {
             return;
         }
-        let url = features_url(
+        let target = api::route_target::<newvolim_api_contracts::endpoints::LegacyDatasetFeatures>(
             &session.origin.get_untracked(),
-            &source.get_value().dataset_id,
+            &newvolim_api_contracts::endpoints::DatasetPath {
+                dataset: source.get_value().dataset_id,
+            },
+            &newvolim_protocol::NoParameters {},
         );
         spawn_local(async move {
-            match get_json::<FeatureManifest>(&url).await {
+            let result = match target {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            };
+            match result {
                 Ok(m) => manifest.set(Some(m)),
-                Err(e) => session.fail(e),
+                Err(e) => session.fail(e.to_string()),
             }
         });
     });
@@ -179,7 +215,7 @@ pub(super) fn InstanceOverlaysControl(layer: LayerChannelSummary) -> impl IntoVi
             let mut rows=Vec::new(); for l in m.labels {rows.push((l.name,true));} for o in m.objects {rows.push((o.name,false));}
             if rows.is_empty() {return view!{<div class="hint">"No source labels or objects found."</div>}.into_any();}
             rows.into_iter().map(|(name,label)| {let check=name.clone();let edit=name.clone();view!{
-                <label><input type="checkbox" prop:checked=move || session.placement.overlay_states.get().get(&source.get_value().instance_id).is_some_and(|s|(if label {&s.labels} else {&s.objects}).contains(&check))
+                <label><input type="checkbox" prop:checked=move || session.placement_store().overlay_states().get().get(&source.get_value().instance_id).is_some_and(|s|(if label {&s.labels} else {&s.objects}).contains(&check))
                     on:change=move |e|session.set_instance_overlay(&source.get_value().instance_id,edit.clone(),label,event_target_checked(&e))/>{format!("{}: {}",if label {"Labels"} else {"Objects"},name)}</label>
             }}).collect_view().into_any()
         })}
@@ -229,10 +265,10 @@ pub(super) fn InstanceOverlayPlane(
     let session = expect_context::<Session>();
     let canvas = NodeRef::<leptos::html::Canvas>::new();
     Effect::new(move |_| {
-        let markers = session.placement.display_markers.get();
-        let layers = session.workspace.layers.get();
-        let cut = session.workspace.crosshair.get()[plane.axes().2] as f64;
-        let shape = session.workspace.voxel_shape.get();
+        let markers = session.placement_store().display_markers().get();
+        let layers = session.workspace_store().layers.get();
+        let cut = session.workspace_store().crosshair.get()[plane.axes().2] as f64;
+        let shape = session.workspace_store().voxel_shape.get();
         let Some(canvas) = canvas.get() else {
             return;
         };
@@ -291,7 +327,7 @@ pub(super) fn InstanceOverlayPlane(
             ];
             let voxel =
                 std::array::from_fn::<_, 3, _>(|d| xyz[d] / reference.source_transform.scale[d]);
-            if (voxel[c] - cut).abs() > session.annotations.slab.get().max(0.5) {
+            if (voxel[c] - cut).abs() > session.annotation_store().slab.get().max(0.5) {
                 continue;
             }
             let u = ((voxel[h] + 0.5 - extent[0]) * factor) as i32;
@@ -323,8 +359,8 @@ pub(super) fn InstanceOverlayPlane(
             }
         }
     });
-    view! { <canvas class="object-overlay" node_ref=canvas style=move || bounds.get().zip(session.workspace.voxel_shape.get()).map(|([l,t,w,h],shape)| {
-        let (u,v,_)=plane.axes();let e=overlay_extent(&session.workspace.layers.get(),shape,plane);
+    view! { <canvas class="object-overlay" node_ref=canvas style=move || bounds.get().zip(session.workspace_store().voxel_shape.get()).map(|([l,t,w,h],shape)| {
+        let (u,v,_)=plane.axes();let e=overlay_extent(&session.workspace_store().layers.get(),shape,plane);
         let sx=w/shape[u].max(1) as f64;let sy=h/shape[v].max(1) as f64;
         format!("left:{}px;top:{}px;width:{}px;height:{}px;pointer-events:none",l+e[0]*sx,t+e[1]*sy,e[2]*sx,e[3]*sy)
     }).unwrap_or_else(||"display:none".into())></canvas> }

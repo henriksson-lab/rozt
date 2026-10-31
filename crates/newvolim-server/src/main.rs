@@ -1,13 +1,13 @@
-//! Frame service for authorized local datasets.
-//!
-//! This is intentionally bound to loopback by default and accepts only canonicalized paths below
-//! explicitly configured roots. Remote stores, credentials, and multi-tenant authorization are
-//! separate Stage-3/4 work; they must not be silently inferred from this local service.
+// Frame service for authorized local datasets.
+//
+// This is intentionally bound to loopback by default and accepts only canonicalized paths below
+// explicitly configured roots. Remote stores, credentials, and multi-tenant authorization are
+// separate Stage-3/4 work; they must not be silently inferred from this local service.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    fs::File,
-    io::{BufReader, BufWriter, Read, Write},
+    convert::Infallible,
+    future::Future,
     net::SocketAddr,
     path::{Component, Path, PathBuf},
     sync::{
@@ -29,8 +29,10 @@ mod dataset_version_store;
 mod feature_store;
 mod image_group;
 mod inspect_job;
+pub mod job_definition_catalog;
 mod job_review;
-mod job_store;
+pub mod job_runner;
+pub mod job_store;
 mod model_catalog;
 mod movie_job;
 mod movie_store;
@@ -44,6 +46,7 @@ mod tracking;
 mod upload_store;
 mod vessel_tracing;
 mod view_store;
+mod websocket_contract;
 use annotation_snapshot_store::AnnotationSnapshotStore;
 use annotation_store::{
     AnnotationLayer, AnnotationSaveReport, AnnotationStore, RoiSaveReport, RoiTableSummary,
@@ -51,15 +54,14 @@ use annotation_store::{
 use auth_store::{AuthStore, Identity};
 use batch_backend::SlurmBackendConfig;
 use catalog_index::CatalogIndex;
-use collection_store::{CollectionCatalog, CollectionQueryEngine};
+use collection_store::CollectionCatalog;
 use dataset_version_store::DatasetVersionStore;
 use feature_store::FeatureStore;
 use job_store::{DatasetPublication, JobOutputRoot, JobStore, ModelJobConfig};
 use model_catalog::{BaseModelRuntime, ModelCatalog};
 use movie_store::MovieStore;
 use render_planner::{
-    admit as admit_render_backend, composition_plan_after_backend, finish_composition,
-    CompositionSemantic, ExecutedComposition, OverlayOwner, RenderBackend, RenderSemantics,
+    finish_composition, CompositionSemantic, ExecutedComposition, OverlayOwner, RenderBackend,
 };
 use sam_mask_store::SamMaskStore;
 use sam_worker::{SamImage, SamWorker};
@@ -69,51 +71,678 @@ use view_store::ViewStore;
 use axum::{
     body::Body,
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{WebSocket, WebSocketUpgrade},
         DefaultBodyLimit, Extension, MatchedPath, Path as AxumPath, Query, State,
     },
+    handler::{Handler, HandlerService},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, patch, post, put, MethodRouter},
+    routing::{delete, get, patch, post, put},
     Json, Router,
 };
 
 trait ContractRouterExt<S> {
-    fn contract_route<R: newvolim_protocol::RouteContract>(self, handler: MethodRouter<S>) -> Self;
+    fn bound_json_route<R, H, T>(self, handler: H) -> Self
+    where
+        R: newvolim_api_contracts::TypedJsonRouteContract<Error = newvolim_protocol::ApiProblem>,
+        R::Query: serde::de::DeserializeOwned,
+        R::Body: serde::de::DeserializeOwned,
+        R::Response: serde::Serialize,
+        H: TypedContractHandler<R, S, T>,
+        T: 'static;
+
+    fn bound_transport_route<R, H, T>(self, handler: H) -> Self
+    where
+        R: newvolim_api_contracts::RouteContract<Error = newvolim_protocol::ApiProblem>,
+        H: TypedContractHandler<R, S, T>,
+        T: 'static;
+
+    fn bound_transport_layered_route<R, H, T, L>(self, handler: H, layer: L) -> Self
+    where
+        R: newvolim_api_contracts::RouteContract<Error = newvolim_protocol::ApiProblem>,
+        H: TypedContractHandler<R, S, T>,
+        T: 'static,
+        L: tower::Layer<HandlerService<H, T, S>> + Clone + Send + Sync + 'static,
+        L::Service:
+            tower::Service<axum::extract::Request, Error = Infallible> + Clone + Send + 'static,
+        <L::Service as tower::Service<axum::extract::Request>>::Response: IntoResponse,
+        <L::Service as tower::Service<axum::extract::Request>>::Future: Send;
+}
+
+/// The only method/path registration primitive. It is intentionally not a `Router` extension:
+/// production call sites can register contracts only through one of the signature-binding
+/// adapters above.
+fn register_contract_method<R, H, T, S>(router: Router<S>, handler: H) -> Router<S>
+where
+    R: newvolim_api_contracts::RouteContract,
+    H: Handler<T, S>,
+    T: 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    use newvolim_api_contracts::HttpMethod;
+    let method = match R::METHOD {
+        HttpMethod::Get => get(handler),
+        HttpMethod::Post => post(handler),
+        HttpMethod::Put => put(handler),
+        HttpMethod::Patch => patch(handler),
+        HttpMethod::Delete => delete(handler),
+    };
+    router.route(R::PATH, method)
 }
 
 impl<S> ContractRouterExt<S> for Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
-    fn contract_route<R: newvolim_protocol::RouteContract>(self, handler: MethodRouter<S>) -> Self {
-        self.route(R::PATH, handler)
+    fn bound_json_route<R, H, T>(self, handler: H) -> Self
+    where
+        R: newvolim_api_contracts::TypedJsonRouteContract<Error = newvolim_protocol::ApiProblem>,
+        R::Query: serde::de::DeserializeOwned,
+        R::Body: serde::de::DeserializeOwned,
+        R::Response: serde::Serialize,
+        H: TypedContractHandler<R, S, T>,
+        T: 'static,
+    {
+        register_contract_method::<R, H, T, S>(self, handler)
+    }
+
+    fn bound_transport_route<R, H, T>(self, handler: H) -> Self
+    where
+        R: newvolim_api_contracts::RouteContract<Error = newvolim_protocol::ApiProblem>,
+        H: TypedContractHandler<R, S, T>,
+        T: 'static,
+    {
+        register_contract_method::<R, H, T, S>(self, handler)
+    }
+
+    fn bound_transport_layered_route<R, H, T, L>(self, handler: H, layer: L) -> Self
+    where
+        R: newvolim_api_contracts::RouteContract<Error = newvolim_protocol::ApiProblem>,
+        H: TypedContractHandler<R, S, T>,
+        T: 'static,
+        L: tower::Layer<HandlerService<H, T, S>> + Clone + Send + Sync + 'static,
+        L::Service:
+            tower::Service<axum::extract::Request, Error = Infallible> + Clone + Send + 'static,
+        <L::Service as tower::Service<axum::extract::Request>>::Response: IntoResponse,
+        <L::Service as tower::Service<axum::extract::Request>>::Future: Send,
+    {
+        register_contract_method::<R, _, T, S>(self, Handler::layer(handler, layer))
     }
 }
-use base64::{engine::general_purpose::STANDARD, Engine};
+
+trait ContractOutput<R: newvolim_api_contracts::RouteContract> {}
+
+/// A binary HTTP response whose media type is checked against the route's shared contract.
+///
+/// Keeping the route marker in the output type makes a contract media-type change break (or,
+/// for wildcard contracts, reject) the handler at the response construction boundary.  It also
+/// supports streaming bodies without reopening the old `Response` escape hatch.
+struct BinaryRouteResponse<R: newvolim_api_contracts::RouteContract<Response = Vec<u8>>> {
+    response: Response,
+    route: std::marker::PhantomData<R>,
+}
+
+impl<R> BinaryRouteResponse<R>
+where
+    R: newvolim_api_contracts::RouteContract<Response = Vec<u8>>,
+{
+    fn from_parts<const N: usize>(
+        headers: [(HeaderName, HeaderValue); N],
+        bytes: Vec<u8>,
+    ) -> Result<Self, CanonicalApiError> {
+        let mut response = Response::new(Body::from(bytes));
+        for (name, value) in headers {
+            response.headers_mut().insert(name, value);
+        }
+        Self::from_response(response)
+    }
+
+    fn from_response(response: Response) -> Result<Self, CanonicalApiError> {
+        let actual = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(|| {
+                canonical_internal(format!(
+                    "{} binary response omitted Content-Type",
+                    R::OPERATION_ID
+                ))
+            })?;
+        let newvolim_api_contracts::WireContentType::Binary(declared) = R::RESPONSE_CONTENT else {
+            return Err(canonical_internal(format!(
+                "{} is not declared as a binary response",
+                R::OPERATION_ID
+            )));
+        };
+        let matches = declared == "*/*"
+            || declared.strip_suffix('*').map_or_else(
+                || actual.eq_ignore_ascii_case(declared),
+                |prefix| actual.starts_with(prefix),
+            );
+        if !matches {
+            return Err(canonical_internal(format!(
+                "{} returned {actual}, but its contract declares {declared}",
+                R::OPERATION_ID
+            )));
+        }
+        Ok(Self {
+            response,
+            route: std::marker::PhantomData,
+        })
+    }
+}
+
+impl<R> IntoResponse for BinaryRouteResponse<R>
+where
+    R: newvolim_api_contracts::RouteContract<Response = Vec<u8>>,
+{
+    fn into_response(self) -> Response {
+        self.response
+    }
+}
+
+impl<R> ContractOutput<R> for Json<R::Response> where R: newvolim_api_contracts::RouteContract {}
+
+impl<R> ContractOutput<R> for Result<Json<R::Response>, CanonicalApiError> where
+    R: newvolim_api_contracts::RouteContract<Error = newvolim_protocol::ApiProblem>
+{
+}
+
+impl<R> ContractOutput<R> for (StatusCode, Json<R::Response>) where
+    R: newvolim_api_contracts::RouteContract
+{
+}
+
+impl<R> ContractOutput<R> for Result<(StatusCode, Json<R::Response>), CanonicalApiError> where
+    R: newvolim_api_contracts::RouteContract<Error = newvolim_protocol::ApiProblem>
+{
+}
+
+impl<R> ContractOutput<R> for (HeaderMap, Json<R::Response>) where
+    R: newvolim_api_contracts::RouteContract
+{
+}
+
+impl<R> ContractOutput<R> for Result<(HeaderMap, Json<R::Response>), CanonicalApiError> where
+    R: newvolim_api_contracts::RouteContract<Error = newvolim_protocol::ApiProblem>
+{
+}
+
+impl<R> ContractOutput<R> for Result<StatusCode, CanonicalApiError> where
+    R: newvolim_api_contracts::RouteContract<
+        Response = newvolim_protocol::NoParameters,
+        Error = newvolim_protocol::ApiProblem,
+    >
+{
+}
+
+impl<R> ContractOutput<R> for Result<BinaryRouteResponse<R>, CanonicalApiError> where
+    R: newvolim_api_contracts::RouteContract<Response = Vec<u8>>
+{
+}
+
+impl<R> ContractOutput<R> for Response where R: newvolim_api_contracts::WebSocketRouteContract {}
+
+trait TypedContractHandler<R, S, T>: Handler<T, S>
+where
+    R: newvolim_api_contracts::RouteContract,
+{
+}
+
+impl<R, S, F, Fut, Out, M> TypedContractHandler<R, S, (M, WebSocketUpgrade, State<S>)> for F
+where
+    R: newvolim_api_contracts::RouteContract<
+        Path = newvolim_protocol::NoParameters,
+        Query = newvolim_protocol::NoParameters,
+    >,
+    S: Clone + Send + Sync + 'static,
+    F: FnOnce(WebSocketUpgrade, State<S>) -> Fut
+        + Clone
+        + Send
+        + Sync
+        + 'static
+        + Handler<(M, WebSocketUpgrade, State<S>), S>,
+    Fut: Future<Output = Out> + Send + 'static,
+    Out: ContractOutput<R> + IntoResponse,
+    M: 'static,
+{
+}
+
+impl<R, S, F, Fut, Out, M>
+    TypedContractHandler<
+        R,
+        S,
+        (
+            M,
+            State<S>,
+            Extension<Identity>,
+            AxumPath<R::HandlerPath>,
+            Query<R::Query>,
+            Bytes,
+        ),
+    > for F
+where
+    R: newvolim_api_contracts::RouteContract<Body = Vec<u8>>,
+    S: Clone + Send + Sync + 'static,
+    F: FnOnce(
+            State<S>,
+            Extension<Identity>,
+            AxumPath<R::HandlerPath>,
+            Query<R::Query>,
+            Bytes,
+        ) -> Fut
+        + Clone
+        + Send
+        + Sync
+        + 'static
+        + Handler<
+            (
+                M,
+                State<S>,
+                Extension<Identity>,
+                AxumPath<R::HandlerPath>,
+                Query<R::Query>,
+                Bytes,
+            ),
+            S,
+        >,
+    Fut: Future<Output = Out> + Send + 'static,
+    Out: ContractOutput<R> + IntoResponse,
+    M: 'static,
+{
+}
+
+impl<R, S, F, Fut, Out, M>
+    TypedContractHandler<R, S, (M, State<S>, AxumPath<R::HandlerPath>, Bytes)> for F
+where
+    R: newvolim_api_contracts::RouteContract<
+        Query = newvolim_protocol::NoParameters,
+        Body = Vec<u8>,
+    >,
+    S: Clone + Send + Sync + 'static,
+    F: FnOnce(State<S>, AxumPath<R::HandlerPath>, Bytes) -> Fut
+        + Clone
+        + Send
+        + Sync
+        + 'static
+        + Handler<(M, State<S>, AxumPath<R::HandlerPath>, Bytes), S>,
+    Fut: Future<Output = Out> + Send + 'static,
+    Out: ContractOutput<R> + IntoResponse,
+    M: 'static,
+{
+}
+
+impl<R, S, F, Fut, Out, M>
+    TypedContractHandler<
+        R,
+        S,
+        (
+            M,
+            State<S>,
+            Extension<Identity>,
+            AxumPath<R::HandlerPath>,
+            HeaderMap,
+            Bytes,
+        ),
+    > for F
+where
+    R: newvolim_api_contracts::RouteContract<
+        Query = newvolim_protocol::NoParameters,
+        Body = Vec<u8>,
+    >,
+    S: Clone + Send + Sync + 'static,
+    F: FnOnce(State<S>, Extension<Identity>, AxumPath<R::HandlerPath>, HeaderMap, Bytes) -> Fut
+        + Clone
+        + Send
+        + Sync
+        + 'static
+        + Handler<
+            (
+                M,
+                State<S>,
+                Extension<Identity>,
+                AxumPath<R::HandlerPath>,
+                HeaderMap,
+                Bytes,
+            ),
+            S,
+        >,
+    Fut: Future<Output = Out> + Send + 'static,
+    Out: ContractOutput<R> + IntoResponse,
+    M: 'static,
+{
+}
+
+impl<R, S, F, Fut, Out> TypedContractHandler<R, S, ((),)> for F
+where
+    R: newvolim_api_contracts::RouteContract<
+        Path = newvolim_protocol::NoParameters,
+        Query = newvolim_protocol::NoParameters,
+        Body = (),
+    >,
+    S: Clone + Send + Sync + 'static,
+    F: FnOnce() -> Fut + Clone + Send + Sync + 'static + Handler<((),), S>,
+    Fut: Future<Output = Out> + Send + 'static,
+    Out: ContractOutput<R> + IntoResponse,
+{
+}
+
+impl<R, S, F, Fut, Out, M> TypedContractHandler<R, S, (M, State<S>)> for F
+where
+    R: newvolim_api_contracts::RouteContract<
+        Path = newvolim_protocol::NoParameters,
+        Query = newvolim_protocol::NoParameters,
+        Body = (),
+    >,
+    S: Clone + Send + Sync + 'static,
+    F: FnOnce(State<S>) -> Fut + Clone + Send + Sync + 'static + Handler<(M, State<S>), S>,
+    Fut: Future<Output = Out> + Send + 'static,
+    Out: ContractOutput<R> + IntoResponse,
+    M: 'static,
+{
+}
+
+impl<R, S, F, Fut, Out, M> TypedContractHandler<R, S, (M, State<S>, HeaderMap)> for F
+where
+    R: newvolim_api_contracts::RouteContract<
+        Path = newvolim_protocol::NoParameters,
+        Query = newvolim_protocol::NoParameters,
+        Body = (),
+    >,
+    S: Clone + Send + Sync + 'static,
+    F: FnOnce(State<S>, HeaderMap) -> Fut
+        + Clone
+        + Send
+        + Sync
+        + 'static
+        + Handler<(M, State<S>, HeaderMap), S>,
+    Fut: Future<Output = Out> + Send + 'static,
+    Out: ContractOutput<R> + IntoResponse,
+    M: 'static,
+{
+}
+
+impl<R, S, F, Fut, Out, M> TypedContractHandler<R, S, (M, State<S>, Extension<Identity>)> for F
+where
+    R: newvolim_api_contracts::RouteContract<
+        Path = newvolim_protocol::NoParameters,
+        Query = newvolim_protocol::NoParameters,
+        Body = (),
+    >,
+    S: Clone + Send + Sync + 'static,
+    F: FnOnce(State<S>, Extension<Identity>) -> Fut
+        + Clone
+        + Send
+        + Sync
+        + 'static
+        + Handler<(M, State<S>, Extension<Identity>), S>,
+    Fut: Future<Output = Out> + Send + 'static,
+    Out: ContractOutput<R> + IntoResponse,
+    M: 'static,
+{
+}
+
+impl<R, S, F, Fut, Out, M>
+    TypedContractHandler<R, S, (M, State<S>, Extension<Identity>, Json<R::Body>)> for F
+where
+    R: newvolim_api_contracts::RouteContract<
+        Path = newvolim_protocol::NoParameters,
+        Query = newvolim_protocol::NoParameters,
+    >,
+    S: Clone + Send + Sync + 'static,
+    F: FnOnce(State<S>, Extension<Identity>, Json<R::Body>) -> Fut
+        + Clone
+        + Send
+        + Sync
+        + 'static
+        + Handler<(M, State<S>, Extension<Identity>, Json<R::Body>), S>,
+    Fut: Future<Output = Out> + Send + 'static,
+    Out: ContractOutput<R> + IntoResponse,
+    M: 'static,
+{
+}
+
+impl<R, S, F, Fut, Out, M>
+    TypedContractHandler<R, S, (M, State<S>, Extension<Identity>, AxumPath<R::HandlerPath>)> for F
+where
+    R: newvolim_api_contracts::RouteContract<Query = newvolim_protocol::NoParameters, Body = ()>,
+    S: Clone + Send + Sync + 'static,
+    F: FnOnce(State<S>, Extension<Identity>, AxumPath<R::HandlerPath>) -> Fut
+        + Clone
+        + Send
+        + Sync
+        + 'static
+        + Handler<(M, State<S>, Extension<Identity>, AxumPath<R::HandlerPath>), S>,
+    Fut: Future<Output = Out> + Send + 'static,
+    Out: ContractOutput<R> + IntoResponse,
+    M: 'static,
+{
+}
+
+impl<R, S, F, Fut, Out, M>
+    TypedContractHandler<
+        R,
+        S,
+        (
+            M,
+            State<S>,
+            Extension<Identity>,
+            AxumPath<R::HandlerPath>,
+            Json<R::Body>,
+        ),
+    > for F
+where
+    R: newvolim_api_contracts::RouteContract<Query = newvolim_protocol::NoParameters>,
+    S: Clone + Send + Sync + 'static,
+    F: FnOnce(State<S>, Extension<Identity>, AxumPath<R::HandlerPath>, Json<R::Body>) -> Fut
+        + Clone
+        + Send
+        + Sync
+        + 'static
+        + Handler<
+            (
+                M,
+                State<S>,
+                Extension<Identity>,
+                AxumPath<R::HandlerPath>,
+                Json<R::Body>,
+            ),
+            S,
+        >,
+    Fut: Future<Output = Out> + Send + 'static,
+    Out: ContractOutput<R> + IntoResponse,
+    M: 'static,
+{
+}
+
+impl<R, S, F, Fut, Out, M>
+    TypedContractHandler<
+        R,
+        S,
+        (
+            M,
+            State<S>,
+            Option<Extension<Identity>>,
+            AxumPath<R::HandlerPath>,
+            Json<R::Body>,
+        ),
+    > for F
+where
+    R: newvolim_api_contracts::RouteContract<Query = newvolim_protocol::NoParameters>,
+    S: Clone + Send + Sync + 'static,
+    F: FnOnce(
+            State<S>,
+            Option<Extension<Identity>>,
+            AxumPath<R::HandlerPath>,
+            Json<R::Body>,
+        ) -> Fut
+        + Clone
+        + Send
+        + Sync
+        + 'static
+        + Handler<
+            (
+                M,
+                State<S>,
+                Option<Extension<Identity>>,
+                AxumPath<R::HandlerPath>,
+                Json<R::Body>,
+            ),
+            S,
+        >,
+    Fut: Future<Output = Out> + Send + 'static,
+    Out: ContractOutput<R> + IntoResponse,
+    M: 'static,
+{
+}
+
+impl<R, S, F, Fut, Out, M> TypedContractHandler<R, S, (M, State<S>, AxumPath<R::HandlerPath>)> for F
+where
+    R: newvolim_api_contracts::RouteContract<Query = newvolim_protocol::NoParameters, Body = ()>,
+    S: Clone + Send + Sync + 'static,
+    F: FnOnce(State<S>, AxumPath<R::HandlerPath>) -> Fut
+        + Clone
+        + Send
+        + Sync
+        + 'static
+        + Handler<(M, State<S>, AxumPath<R::HandlerPath>), S>,
+    Fut: Future<Output = Out> + Send + 'static,
+    Out: ContractOutput<R> + IntoResponse,
+    M: 'static,
+{
+}
+
+impl<R, S, F, Fut, Out, M> TypedContractHandler<R, S, (M, State<S>, Query<R::Query>)> for F
+where
+    R: newvolim_api_contracts::RouteContract<Path = newvolim_protocol::NoParameters, Body = ()>,
+    S: Clone + Send + Sync + 'static,
+    F: FnOnce(State<S>, Query<R::Query>) -> Fut
+        + Clone
+        + Send
+        + Sync
+        + 'static
+        + Handler<(M, State<S>, Query<R::Query>), S>,
+    Fut: Future<Output = Out> + Send + 'static,
+    Out: ContractOutput<R> + IntoResponse,
+    M: 'static,
+{
+}
+
+impl<R, S, F, Fut, Out, M>
+    TypedContractHandler<R, S, (M, State<S>, AxumPath<R::HandlerPath>, Query<R::Query>)> for F
+where
+    R: newvolim_api_contracts::RouteContract<Body = ()>,
+    S: Clone + Send + Sync + 'static,
+    F: FnOnce(State<S>, AxumPath<R::HandlerPath>, Query<R::Query>) -> Fut
+        + Clone
+        + Send
+        + Sync
+        + 'static
+        + Handler<(M, State<S>, AxumPath<R::HandlerPath>, Query<R::Query>), S>,
+    Fut: Future<Output = Out> + Send + 'static,
+    Out: ContractOutput<R> + IntoResponse,
+    M: 'static,
+{
+}
+
+impl<R, S, F, Fut, Out, M> TypedContractHandler<R, S, (M, State<S>, Json<R::Body>)> for F
+where
+    R: newvolim_api_contracts::RouteContract<
+        Path = newvolim_protocol::NoParameters,
+        Query = newvolim_protocol::NoParameters,
+    >,
+    S: Clone + Send + Sync + 'static,
+    F: FnOnce(State<S>, Json<R::Body>) -> Fut
+        + Clone
+        + Send
+        + Sync
+        + 'static
+        + Handler<(M, State<S>, Json<R::Body>), S>,
+    Fut: Future<Output = Out> + Send + 'static,
+    Out: ContractOutput<R> + IntoResponse,
+    M: 'static,
+{
+}
+
+impl<R, S, F, Fut, Out, M>
+    TypedContractHandler<R, S, (M, State<S>, AxumPath<R::HandlerPath>, Json<R::Body>)> for F
+where
+    R: newvolim_api_contracts::RouteContract<Query = newvolim_protocol::NoParameters>,
+    S: Clone + Send + Sync + 'static,
+    F: FnOnce(State<S>, AxumPath<R::HandlerPath>, Json<R::Body>) -> Fut
+        + Clone
+        + Send
+        + Sync
+        + 'static
+        + Handler<(M, State<S>, AxumPath<R::HandlerPath>, Json<R::Body>), S>,
+    Fut: Future<Output = Out> + Send + 'static,
+    Out: ContractOutput<R> + IntoResponse,
+    M: 'static,
+{
+}
+
+impl<R, S, F, Fut, Out, M>
+    TypedContractHandler<
+        R,
+        S,
+        (
+            M,
+            State<S>,
+            AxumPath<R::HandlerPath>,
+            Query<R::Query>,
+            Json<R::Body>,
+        ),
+    > for F
+where
+    R: newvolim_api_contracts::RouteContract,
+    S: Clone + Send + Sync + 'static,
+    F: FnOnce(State<S>, AxumPath<R::HandlerPath>, Query<R::Query>, Json<R::Body>) -> Fut
+        + Clone
+        + Send
+        + Sync
+        + 'static
+        + Handler<
+            (
+                M,
+                State<S>,
+                AxumPath<R::HandlerPath>,
+                Query<R::Query>,
+                Json<R::Body>,
+            ),
+            S,
+        >,
+    Fut: Future<Output = Out> + Send + 'static,
+    Out: ContractOutput<R> + IntoResponse,
+    M: 'static,
+{
+}
 use blockflow::sam::{apply_binary_mask_strokes, MaskRasterShape, Sam2Variant};
 use bytes::Bytes;
 use clap::{Parser, Subcommand, ValueEnum};
+use newvolim_api_contracts::endpoints;
+use newvolim_api_contracts::endpoints::{
+    AnnotationDatasetSource, AnnotationImageInstance, AnnotationVisibility,
+    InstanceAnnotationQuery, InstanceAnnotationSources,
+};
 use newvolim_io::{read_array_info, read_dataset_metadata, LocalSourcePolicy};
-use newvolim_portable::routes::scene_route_frame;
 use newvolim_portable::{
     render_budget::is_unrenderable,
     routes::{
-        composite_scene_overlays, demand_scene_plan, demand_scene_plan_only, empty_scene_frame,
-        execute_scene_route_frame_for_display_with_markers, full_level_scene_inputs_fitting,
-        palace_annotation_primitives, portable_orthogonal_slice_pngs_for_view,
-        portable_plane_crop_rgba, portable_plane_line_profile, portable_plane_tile_png,
-        portable_pyramid_shapes_xyz, portable_xy_crop_rgba, portable_xy_tile_png,
-        rgba_over_black_rgb, source_chunk_plan_only, ChannelStateInput, ChannelStateInputExt,
-        NativePortableDrawRequest, RouteRenderer,
+        composite_scene_overlays, demand_scene_plan_only, empty_scene_frame,
+        execute_portable_render_plan, palace_annotation_primitives, planned_scene_route_frame,
+        portable_orthogonal_slice_pngs_for_view, portable_plane_crop_rgba,
+        portable_plane_line_profile, portable_plane_tile_png, portable_pyramid_shapes_xyz,
+        portable_xy_crop_rgba, portable_xy_tile_png, rgba_over_black_rgb, scene_render_plan,
+        source_chunk_plan_only, ChannelStateInput, ChannelStateInputExt, NativePortableDrawRequest,
+        RouteRenderer,
     },
     session::{DatasetPixels, LayerChannelSummary, LocalSession, PortableRendererContext},
 };
 use newvolim_protocol::{
-    decode_sam_mask_patch, encode_sam_preview_binary, encode_source_chunks_binary, endpoints,
-    AccessClass, AnnotationLayerCreateRequest, AnnotationSnapshot, AnnotationSnapshotCreate,
-    AnnotationSnapshotSummary, AuthSession, BinaryVolumeFrame, BuiltinJobDefinition,
+    decode_sam_mask_patch, encode_sam_preview_binary, encode_source_chunks_binary, AccessClass,
+    AnnotationLayerCreateRequest, AnnotationSaveTarget, AnnotationSceneQuery, AnnotationSnapshot,
+    AnnotationSnapshotCreate, AnnotationSnapshotSummary, AuthSession, BinaryVolumeFrame,
     BulkImageMetadataPatchRequest, BulkImageMetadataPatchResponse, CatalogCreateDirectoryRequest,
     CatalogDirectoryList, CatalogMoveDatasetsRequest, CatalogScanMode, CatalogScanStatus,
     CatalogSource, CatalogSourceCapabilities, CatalogSourceKind, ChannelEdit, CompatibilityIssue,
@@ -128,25 +757,24 @@ use newvolim_protocol::{
     JobBatchSubmission, JobBatchSubmissionResult, JobBatchSummary, JobCompatibilityRequest,
     JobCompatibilityResult, JobDefinitionContractSummary, JobDefinitionId, JobDefinitionVersion,
     JobDetail, JobEventPage, JobInputContract, JobInputSelection, JobLabelPreviewSummary,
-    JobLaunchDraft, JobLogSlice, JobNotification, JobNotificationReason, JobOutputContract,
-    JobOutputRootSummary, JobOutputTarget, JobRunProgress, JobSubmission, JobSummary,
-    LabelTileQuery, LayerVisibility, LoginRequest, ModelAliasRequest, ModelArchiveRequest,
-    ModelTrainingScope, MovieProject, MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate,
-    MovieRenderJobPayload, ObjectOverlayRequest, ObjectsQuery, OperationPolicy, OrthogonalPlane,
-    PatchJobLaunchDraftRequest, PlateDetail, PlateField, PlateListEntry, PlateTrackingResult,
-    PlateWell, RenderView, RequestedOutputPlacement, ResolvedDatasetBindings, SamAcceptMode,
-    SamAcceptRequest, SamAcceptResponse, SamMaskCandidate, SamMaskMode, SamMaskSessionCreate,
-    SamMaskSessionState, SamMaskShape, SamMaskStroke, SamPreviewRequest, SamPreviewResponse,
-    SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationRequest,
+    JobLaunchDraft, JobLogSlice, JobOutputContract, JobOutputRootSummary, JobOutputTarget,
+    JobRunProgress, JobSubmission, JobSummary, LabelTileQuery, LayerVisibility, LoginRequest,
+    ModelAliasRequest, ModelArchiveRequest, ModelTrainingScope, MovieProject, MovieProjectCreate,
+    MovieProjectSummary, MovieProjectUpdate, MovieRenderJobPayload, ObjectOverlayRequest,
+    ObjectsQuery, OperationPolicy, OrthogonalPlane, PatchJobLaunchDraftRequest, PlateDetail,
+    PlateField, PlateListEntry, PlateTrackingResult, PlateWell, RenderView,
+    RequestedOutputPlacement, ResolvedDatasetBindings, SamAcceptMode, SamAcceptRequest,
+    SamAcceptResponse, SamMaskCandidate, SamMaskMode, SamMaskSessionCreate, SamMaskSessionState,
+    SamMaskShape, SamMaskStroke, SamPreviewRequest, SamPreviewResponse, SamPromptSet,
+    SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationRequest,
     SamPropagationStatus, SamRleMask, SamWorkArea, SamWorkAreaCreate, SamWorkAreaImageRecipe,
-    SamWorkAreaPublishedResult, SamWorkAreaUpdate, SceneChunksRequest, SceneSettings,
-    SegmentationDimensionality, SegmentationModelRevision, SegmentationPromptCapability,
-    SegmentationTaskKind, SelectedLabel3dRequest, SourceChunkScalar, SourcePlaneChunksRequest,
-    TileDisplayRecipe, TrainSamDecoderJobPayload, UploadCreateRequest, UploadSessionSummary,
-    VolumeRenderIntent, MAX_SAM_MASK_PATCH_BYTES, SAM_MASK_PATCH_CONTENT_TYPE,
-    SAM_PREVIEW_BINARY_CONTENT_TYPE,
+    SamWorkAreaPublishedResult, SamWorkAreaUpdate, SceneChunksRequest, ScenePlanQuery,
+    SceneSettings, SegmentationDimensionality, SegmentationModelRevision,
+    SegmentationPromptCapability, SegmentationTaskKind, SelectedLabel3dRequest, SourceChunkScalar,
+    SourcePlaneChunksRequest, TileDisplayRecipe, TrainSamDecoderJobPayload, UploadCreateRequest,
+    UploadSessionSummary, VolumeRenderIntent, MAX_SAM_MASK_PATCH_BYTES,
+    SAM_MASK_PATCH_CONTENT_TYPE, SAM_PREVIEW_BINARY_CONTENT_TYPE,
 };
-use newvolim_render::{ColorEncoding, ColorFormat, DepthAttachment, PhysicalExtent, RenderTarget};
 use newvolim_residency::points::MarkerSet;
 use newvolim_scene::{qupath::Annotation as QuPathAnnotation, qupath_geojson, LayerId};
 use palace_frame::{
@@ -156,7 +784,7 @@ use palace_frame::{
     ScalarRenderMode, ScalarTransfer, ScalarVolumeSelection, ScalarVolumeSource,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::io::ReaderStream;
 use tower_http::{
@@ -590,9 +1218,6 @@ struct RegistryConfig {
     collections: CollectionCatalog,
     catalog_index: CatalogIndex,
     policy: LocalSourcePolicy,
-    /// Last successful path registry. It makes hundreds of known images available immediately;
-    /// the background walk remains authoritative and atomically replaces it.
-    snapshot_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -605,6 +1230,9 @@ struct LiveCatalogSnapshot {
     fingerprints: HashMap<String, String>,
     entries: Vec<DatasetListEntry>,
     plates: PlateCatalog,
+    /// Collection manifests belong to the same immutable generation as datasets and metadata.
+    /// A rescan constructs a detached catalogue and installs both owners in one pointer swap.
+    collections: CollectionCatalog,
     revision: u64,
 }
 
@@ -658,21 +1286,23 @@ fn unix_now_ms() -> u64 {
 }
 
 impl AppState {
-    fn catalog_snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, ApiError> {
+    fn catalog_snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, CanonicalApiError> {
         self.catalog
             .read()
             .map(|snapshot| snapshot.clone())
             .map_err(|_| {
-                (
+                CanonicalApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "catalog snapshot lock failed".into(),
                 )
             })
     }
 
-    fn install_catalog(&self, mut snapshot: LiveCatalogSnapshot) -> Result<(), ApiError> {
+    fn install_catalog(&self, mut snapshot: LiveCatalogSnapshot) -> Result<(), CanonicalApiError> {
         snapshot.identity = CatalogIdentityIndex::build(&snapshot.datasets, &snapshot.overlays)
-            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+            .map_err(|message| {
+                CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+            })?;
         *self.catalog.write().map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -682,10 +1312,15 @@ impl AppState {
         Ok(())
     }
 
+    fn collection_catalog(&self) -> Result<CollectionCatalog, CanonicalApiError> {
+        self.catalog_snapshot()
+            .map(|snapshot| snapshot.collections.clone())
+    }
+
     fn resolve_dataset_record(
         &self,
         locator: impl AsRef<str>,
-    ) -> Result<(DatasetId, String, PathBuf), ApiError> {
+    ) -> Result<(DatasetId, String, PathBuf), CanonicalApiError> {
         let locator = locator.as_ref();
         let snapshot = self.catalog_snapshot()?;
         let id = snapshot
@@ -697,19 +1332,19 @@ impl AppState {
         if let Some((legacy_name, image_root, _)) = snapshot.identity.by_id.get(&id) {
             return Ok((id, legacy_name.clone(), image_root.clone()));
         }
-        Err((
+        Err(CanonicalApiError::from((
             StatusCode::NOT_FOUND,
             "unknown configured dataset identity or legacy name".into(),
-        ))
+        )))
     }
 
-    fn resolve_dataset(&self, name: impl AsRef<str>) -> Result<PathBuf, ApiError> {
+    fn resolve_dataset(&self, name: impl AsRef<str>) -> Result<PathBuf, CanonicalApiError> {
         self.resolve_dataset_record(name).map(|(_, _, root)| root)
     }
 
     /// The root a dataset's labels, tables and review state live under: an overlay dataset's
     /// own root, otherwise the image root.
-    fn resolve_features(&self, name: impl AsRef<str>) -> Result<PathBuf, ApiError> {
+    fn resolve_features(&self, name: impl AsRef<str>) -> Result<PathBuf, CanonicalApiError> {
         let snapshot = self.catalog_snapshot()?;
         let (id, _, _) = self.resolve_dataset_record(name)?;
         snapshot
@@ -717,10 +1352,12 @@ impl AppState {
             .by_id
             .get(&id)
             .map(|(_, _, feature_root)| feature_root.clone())
-            .ok_or((StatusCode::NOT_FOUND, "unknown dataset identity".into()))
+            .ok_or_else(|| {
+                CanonicalApiError::new(StatusCode::NOT_FOUND, "unknown dataset identity".into())
+            })
     }
 
-    fn dataset_list(&self) -> Result<DatasetList, ApiError> {
+    fn dataset_list(&self) -> Result<DatasetList, CanonicalApiError> {
         let snapshot = self.catalog_snapshot()?;
         let mut entries = snapshot.entries.clone();
         let entry_by_name = entries
@@ -742,7 +1379,9 @@ impl AppState {
                 .sessions
                 .dataset_versions
                 .version(id.as_str())
-                .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?
+                .map_err(|message| {
+                    CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+                })?
                 .try_into()
                 .map_err(|message: &'static str| {
                     (StatusCode::INTERNAL_SERVER_ERROR, message.to_owned())
@@ -1271,33 +1910,15 @@ fn render_volume_frame(
     stage: &mut RenderStageRelease,
 ) -> Result<VolumeRenderFrame, String> {
     if let Some(session) = session {
-        let layer_summaries = session.layer_channels();
-        let visible_layers = layer_summaries
-            .iter()
-            .filter(|layer| layer.visible && layer.channels.iter().any(|channel| channel.enabled))
-            .collect::<Vec<_>>();
-        let semantics = RenderSemantics {
-            visible_image_layers: visible_layers.len(),
-            enabled_channels: visible_layers
-                .iter()
-                .map(|layer| {
-                    layer
-                        .channels
-                        .iter()
-                        .filter(|channel| channel.enabled)
-                        .count()
-                })
-                .sum(),
-            transformed_layers: visible_layers
-                .iter()
-                .any(|layer| layer.transform != layer.source_transform),
-            projected_annotations: session.has_projected_annotation_fallback(),
-            world_annotations: session.world_graph_annotations().is_some(),
-            marker_points: !markers.points.is_empty(),
-            marker_segments: !markers.segments.is_empty(),
-            mask_volumes: !markers.masks.is_empty(),
+        let native_request = palace_native_scalar_request(session);
+        let render_plan = scene_render_plan(
+            session,
+            markers,
             wants_depth,
-        };
+            true,
+            palace_native.is_some() && native_request.is_some(),
+        );
+        let semantics = render_plan.intent;
         let request = NativePortableDrawRequest {
             orientation: controls.orientation,
             focus_xyz: controls.focus_xyz,
@@ -1310,11 +1931,9 @@ fn render_volume_frame(
             zoom: controls.zoom,
         };
         // Every image layer hidden: overlays over an empty frame of the same camera geometry.
-        if !session.has_visible_image_layer() {
-            let _empty_plan = admit_render_backend(RenderBackend::EmptyScene, semantics)
-                .map_err(|rejection| rejection.to_string())?;
+        if let Some(empty_plan) = render_plan.attempt(RenderBackend::EmptyScene) {
             let mut executed_composition = ExecutedComposition::default();
-            let composition = composition_plan_after_backend(semantics, &executed_composition);
+            let composition = empty_plan.composition_for(&executed_composition);
             let attachments = composite_scene_overlays(
                 session,
                 request,
@@ -1354,10 +1973,9 @@ fn render_volume_frame(
         // The portable renderer can integrate those triangles as ray events, but making that
         // exact translucent ordering the default turned every graph-bearing dataset into a
         // multi-second CPU preparation path even when the graph was modest.
-        let native_request = palace_native_scalar_request(session);
-        let native_admitted = admit_render_backend(RenderBackend::PalaceNativeScene, semantics);
-        if let (Some(service), Some((native_root, transfers)), Ok(_plan)) =
-            (palace_native, native_request, native_admitted.as_ref())
+        let native_admitted = render_plan.attempt(RenderBackend::PalaceNativeScene);
+        if let (Some(service), Some((native_root, transfers)), Some(plan)) =
+            (palace_native, native_request, native_admitted)
         {
             let annotation_projection_started = Instant::now();
             let annotations = palace_annotation_primitives(session, root, size, controls)?;
@@ -1444,8 +2062,7 @@ fn render_volume_frame(
                         executed_composition
                             .consumed(CompositionSemantic::MaskVolumes, OverlayOwner::Backend);
                     }
-                    let composition =
-                        composition_plan_after_backend(semantics, &executed_composition);
+                    let composition = plan.composition_for(&executed_composition);
                     // Palace has returned CPU-resident attachments and its dedicated Vulkan
                     // worker is free. Permit the next camera now; overlays and encoding below
                     // run concurrently on this blocking worker.
@@ -1507,9 +2124,11 @@ fn render_volume_frame(
                         });
                     }
                     if !read_depth {
-                        composition.verify(&executed_composition).map_err(|error| {
-                            format!("native backend omitted required composition: {error:?}")
-                        })?;
+                        finish_composition(&composition, &mut executed_composition).map_err(
+                            |error| {
+                                format!("native backend omitted required composition: {error:?}")
+                            },
+                        )?;
                         let attachment_ms = attachment_started.elapsed().as_secs_f64() * 1_000.0;
                         let encode_started = Instant::now();
                         let (png, pfm) = encode_palace_volume_transport(
@@ -1555,49 +2174,12 @@ fn render_volume_frame(
         let portable_gpu_before = session.portable_gpu_total_ms();
         let portable_phases_before = session.portable_host_phase_totals();
         let portable_started = Instant::now();
-        // The server planner owns fallback order and admits one fully concrete renderer at a
-        // time.  Each executor below can only execute or reject that renderer; it cannot choose a
-        // scientifically different backend behind the planner's back.
-        let portable_candidates = [
-            (RenderBackend::PortableDemandScene, RouteRenderer::Demand),
-            (RenderBackend::PortableStaticScene, RouteRenderer::Palace),
-            (RenderBackend::PortableWgpuScene, RouteRenderer::Native),
-        ];
-        let mut portable_failures = Vec::new();
-        let mut portable_result = None;
-        for (backend, renderer) in portable_candidates {
-            match admit_render_backend(backend, semantics) {
-                Ok(_plan) => match execute_scene_route_frame_for_display_with_markers(
-                    session, request, markers, renderer,
-                ) {
-                    Ok(frame) => {
-                        portable_result = Some(Ok(frame));
-                        break;
-                    }
-                    Err(failure) => {
-                        let message = failure.to_string();
-                        if is_unrenderable(&message) {
-                            portable_result = Some(Err(message));
-                            break;
-                        }
-                        portable_failures.push(message);
-                    }
-                },
-                Err(rejection) => portable_failures.push(rejection.to_string()),
-            }
-        }
-        let portable_result = portable_result.unwrap_or_else(|| {
-            Err(if portable_failures.is_empty() {
-                "no portable backend was admitted".to_owned()
-            } else {
-                portable_failures.join("; ")
-            })
-        });
+        let portable_result = execute_portable_render_plan(session, request, markers, &render_plan);
         match portable_result {
-            Ok(executed_frame) => {
+            Ok((plan, executed_frame)) => {
                 let route = executed_frame.renderer;
                 let mut executed_composition = executed_frame.backend_composition;
-                let composition = composition_plan_after_backend(semantics, &executed_composition);
+                let composition = plan.composition_for(&executed_composition);
                 let route_ms = portable_started.elapsed().as_secs_f64() * 1_000.0;
                 let portable_gpu_ms =
                     (session.portable_gpu_total_ms() - portable_gpu_before).max(0.0);
@@ -1631,7 +2213,6 @@ fn render_volume_frame(
                     RouteRenderer::Native => "portable-native",
                 };
                 let overlay_started = Instant::now();
-                let executor_overlays = route.overlay_plan();
                 let composite_annotations = !executed_composition
                     .is_consumed(CompositionSemantic::ProjectedAnnotations)
                     || !executed_composition.is_consumed(CompositionSemantic::WorldAnnotations);
@@ -1641,7 +2222,7 @@ fn render_volume_frame(
                     executed_frame.attachments,
                     markers,
                     composite_annotations,
-                    executor_overlays.physical_surfaces_are_integrated,
+                    executed_frame.physical_surfaces_are_integrated,
                 )?;
                 finish_composition(&composition, &mut executed_composition)
                     .map_err(|error| format!("portable composition contract failed: {error:?}"))?;
@@ -1730,6 +2311,17 @@ fn render_palace_native(
     }
 }
 
+struct RenderedRefinement {
+    render_ms: f64,
+    renderer: &'static str,
+    progress: &'static str,
+    native_timings: palace_frame::PersistentRenderTimings,
+    queue_ms: f64,
+}
+
+// Orthogonal movie/export work still uses the serialized render worker even though interactive
+// panes use raw source chunks. Keep this internal result distinct from the removed legacy HTTP
+// slice contract.
 struct RenderedOrthogonal {
     png: [Vec<u8>; 3],
     render_ms: f64,
@@ -1744,14 +2336,6 @@ struct RenderedOrthogonal {
     timepoint_count: u32,
     queue_ms: f64,
     session_prepare_ms: f64,
-}
-
-struct RenderedRefinement {
-    render_ms: f64,
-    renderer: &'static str,
-    progress: &'static str,
-    native_timings: palace_frame::PersistentRenderTimings,
-    queue_ms: f64,
 }
 
 enum RenderOutput {
@@ -1809,28 +2393,8 @@ const MAX_SOCKET_REQUEST_BYTES: usize = 64 * 1024;
 /// local service into an unbounded file reader.
 const MAX_ZARR_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 
-// Defaults are also part of the canonical `FrameRequest`; these local helpers remain for the
-// legacy query adapters and binary socket decoder that do not deserialize that DTO directly.
-fn default_zoom() -> f32 {
-    1.0
-}
-
 fn default_slice_axis() -> u32 {
     2
-}
-
-fn png_target(width: u32, height: u32, has_ray_distance: bool) -> RenderTarget {
-    RenderTarget::new(
-        PhysicalExtent::new(width, height).expect("render extent was validated before encoding"),
-        ColorFormat::Rgba8Unorm,
-        ColorEncoding::Srgb,
-        if has_ray_distance {
-            DepthAttachment::RayDistanceF32
-        } else {
-            DepthAttachment::None
-        },
-    )
-    .expect("sRGB RGBA8 PNG transport target is valid")
 }
 
 #[tokio::main]
@@ -1933,9 +2497,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         collections: collection_catalog,
         catalog_index: catalog_index.clone(),
         policy: policy.clone(),
-        snapshot_path: state_root
-            .as_ref()
-            .map(|root| root.join("catalog-snapshot.json")),
     };
     // Bind the service without waiting for a recursive walk of every configured data root.
     // The rescan task below performs full dataset and overlay discovery off the async runtime
@@ -1971,22 +2532,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         Ok(None) => {}
         Err(message) => eprintln!("persistent catalog ignored: {message}"),
-    }
-    if catalog_revision == 0 {
-        if let Some(path) = registry_config.snapshot_path.as_deref() {
-            match load_catalog_snapshot(path, &policy) {
-                Ok((cached_datasets, cached_overlays)) => {
-                    for (name, root) in cached_datasets {
-                        datasets.entry(name).or_insert(root);
-                    }
-                    overlays = cached_overlays
-                        .into_iter()
-                        .filter(|(name, _)| datasets.contains_key(name))
-                        .collect();
-                }
-                Err(message) => eprintln!("catalog snapshot ignored: {message}"),
-            }
-        }
     }
     if !persisted_manifests.is_empty() {
         if let Err(message) = registry_config
@@ -2179,6 +2724,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             fingerprints: HashMap::new(),
             entries: dataset_entries,
             plates: plate_catalog,
+            collections: registry_config.collections.clone(),
             revision: catalog_revision,
         }))),
         catalog_scan,
@@ -2236,7 +2782,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             status.phase = "queued".into();
             status.started_at_ms = Some(unix_now_ms());
         }
-        if let Err((_, message)) = rescan_datasets_impl(
+        if let Err(error) = rescan_datasets_impl(
             registry_state.clone(),
             false,
             false,
@@ -2244,7 +2790,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await
         {
-            mark_catalog_scan_failed(&registry_state, message);
+            mark_catalog_scan_failed(&registry_state, error.into_message());
         }
         let mut retry_publications = tokio::time::interval(Duration::from_secs(5));
         loop {
@@ -2275,7 +2821,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             mark_catalog_scan_failed(&registry_state, message);
                         }
                     }
-                    Err((_, message)) => mark_catalog_scan_failed(&registry_state, message),
+                    Err(error) => mark_catalog_scan_failed(&registry_state, error.into_message()),
                 }
             }
         }
@@ -2366,313 +2912,330 @@ fn app_router(
 ) -> Router {
     let auth = state.auth.clone();
     let router = Router::new()
-        .contract_route::<endpoints::Health>(get(health))
-        .contract_route::<endpoints::LegacyVesselTracingPreview>(post(vessel_tracing::preview))
-        .contract_route::<endpoints::AuthSessionRoute>(get(auth_session))
-        .contract_route::<endpoints::AuthLogin>(post(auth_login))
-        .contract_route::<endpoints::AuthGuest>(post(auth_guest_login))
-        .contract_route::<endpoints::AuthLogout>(post(auth_logout))
-        .contract_route::<endpoints::AuthPolicy>(get(auth_policy))
-        .contract_route::<endpoints::LegacyModelsList>(get(list_models))
-        .contract_route::<endpoints::LegacyModelsAliasSet>(post(set_model_alias))
-        .contract_route::<endpoints::LegacyModelsArchiveSet>(post(set_model_archived))
-        .contract_route::<endpoints::LegacyModelsPreviewArtifact>(get(get_model_preview_artifact))
-        .contract_route::<endpoints::LegacyAnnotationSnapshotsGet>(get(get_annotation_snapshot))
-        .contract_route::<endpoints::RenderFrame>(post(render_frame))
-        .contract_route::<endpoints::FrameSocket>(get(frame_socket))
-        .contract_route::<endpoints::ListDatasets>(get(list_datasets))
-        .contract_route::<endpoints::InvalidateDataset>(post(invalidate_dataset))
-        .contract_route::<endpoints::CatalogDirectories>(get(list_catalog_directories))
-        .contract_route::<endpoints::CatalogCreateDirectory>(post(create_catalog_directory))
-        .contract_route::<endpoints::CatalogMove>(post(move_catalog_datasets))
-        .contract_route::<endpoints::LegacyDatasetsScanStatus>(
-            get(catalog_scan_status).post(rescan_datasets),
+        .bound_json_route::<endpoints::Health, _, _>(health)
+        .bound_json_route::<endpoints::LegacyVesselTracingPreview, _, _>(vessel_tracing::preview)
+        .bound_json_route::<endpoints::AuthSessionRoute, _, _>(auth_session)
+        .bound_json_route::<endpoints::AuthLogin, _, _>(auth_login)
+        .bound_json_route::<endpoints::AuthGuest, _, _>(auth_guest_login)
+        .bound_json_route::<endpoints::AuthLogout, _, _>(auth_logout)
+        .bound_json_route::<endpoints::AuthPolicy, _, _>(auth_policy)
+        .bound_json_route::<endpoints::LegacyModelsList, _, _>(list_models)
+        .bound_json_route::<endpoints::LegacyModelsAliasSet, _, _>(set_model_alias)
+        .bound_json_route::<endpoints::LegacyModelsArchiveSet, _, _>(set_model_archived)
+        .bound_transport_route::<endpoints::LegacyModelsPreviewArtifact, _, _>(
+            get_model_preview_artifact,
         )
-        .contract_route::<endpoints::LegacyDatasetsMetadataRefresh>(post(
+        .bound_json_route::<endpoints::LegacyAnnotationSnapshotsGet, _, _>(get_annotation_snapshot)
+        .bound_transport_route::<endpoints::RenderFrame, _, _>(render_frame)
+        .bound_transport_route::<endpoints::FrameSocket, _, _>(frame_socket)
+        .bound_json_route::<endpoints::ListDatasets, _, _>(list_datasets)
+        .bound_json_route::<endpoints::InvalidateDataset, _, _>(invalidate_dataset)
+        .bound_json_route::<endpoints::CatalogDirectories, _, _>(list_catalog_directories)
+        .bound_json_route::<endpoints::CatalogCreateDirectory, _, _>(create_catalog_directory)
+        .bound_json_route::<endpoints::CatalogMove, _, _>(move_catalog_datasets)
+        .bound_json_route::<endpoints::LegacyDatasetsScanStatus, _, _>(catalog_scan_status)
+        .bound_json_route::<endpoints::LegacyDatasetsRescan, _, _>(rescan_datasets)
+        .bound_json_route::<endpoints::LegacyDatasetsMetadataRefresh, _, _>(
             refresh_dataset_metadata_catalog,
-        ))
-        .contract_route::<endpoints::LegacyDatasetsMetadataPatch>(patch(patch_dataset_metadata))
-        .contract_route::<endpoints::LegacyCollectionsList>(get(list_collections))
-        .contract_route::<endpoints::LegacyCollectionsRescan>(post(rescan_collections))
-        .contract_route::<endpoints::LegacyCollectionsGet>(get(get_collection))
-        .contract_route::<endpoints::LegacyCollectionsRefreshMetadata>(post(
+        )
+        .bound_json_route::<endpoints::LegacyDatasetsMetadataPatch, _, _>(patch_dataset_metadata)
+        .bound_json_route::<endpoints::LegacyCollectionsList, _, _>(list_collections)
+        .bound_json_route::<endpoints::LegacyCollectionsRescan, _, _>(rescan_collections)
+        .bound_json_route::<endpoints::LegacyCollectionsGet, _, _>(get_collection)
+        .bound_json_route::<endpoints::LegacyCollectionsRefreshMetadata, _, _>(
             refresh_collection_metadata,
-        ))
-        .contract_route::<endpoints::LegacyCollectionsEmbedding>(get(get_collection_embedding))
-        .contract_route::<endpoints::LegacyCollectionsQueryEmbedding>(post(
+        )
+        .bound_json_route::<endpoints::LegacyCollectionsEmbedding, _, _>(get_collection_embedding)
+        .bound_json_route::<endpoints::LegacyCollectionsQueryEmbedding, _, _>(
             query_collection_embedding,
-        ))
-        .contract_route::<endpoints::LegacyCollectionsQueryHistogram>(post(
+        )
+        .bound_json_route::<endpoints::LegacyCollectionsQueryHistogram, _, _>(
             query_collection_histogram,
-        ))
-        .contract_route::<endpoints::LegacyCollectionsLookupObjects>(post(
+        )
+        .bound_json_route::<endpoints::LegacyCollectionsLookupObjects, _, _>(
             lookup_collection_objects,
-        ))
-        .contract_route::<endpoints::LegacyCollectionsObjectCrop>(get(get_collection_object_crop))
-        .contract_route::<endpoints::ListPlates>(get(list_plates))
-        .contract_route::<endpoints::GetPlate>(get(get_plate))
-        .contract_route::<endpoints::JobDefinitions>(get(job_definitions))
-        .contract_route::<endpoints::LegacyJobsDefinitionsV2>(get(job_definitions_v2))
-        .contract_route::<endpoints::LegacyJobsCompatibility>(post(job_definition_compatibility))
-        .contract_route::<endpoints::CompatibleJobDefinitionsRoute>(post(
+        )
+        .bound_transport_route::<endpoints::LegacyCollectionsObjectCrop, _, _>(
+            get_collection_object_crop,
+        )
+        .bound_json_route::<endpoints::ListPlates, _, _>(list_plates)
+        .bound_json_route::<endpoints::GetPlate, _, _>(get_plate)
+        .bound_json_route::<endpoints::JobDefinitions, _, _>(job_definitions)
+        .bound_json_route::<endpoints::LegacyJobsCompatibility, _, _>(job_definition_compatibility)
+        .bound_json_route::<endpoints::CompatibleJobDefinitionsRoute, _, _>(
             compatible_job_definitions,
-        ))
-        .contract_route::<endpoints::CreateJobLaunchDraft>(post(create_job_launch_draft))
-        .contract_route::<endpoints::LegacyJobsDraftsGet>(
-            get(get_job_launch_draft)
-                .patch(patch_job_launch_draft)
-                .delete(delete_job_launch_draft),
         )
-        .contract_route::<endpoints::SubmitJobBatch>(post(submit_job_batch))
-        .contract_route::<endpoints::LegacyJobsBatchGet>(get(job_batch_summary))
-        .contract_route::<endpoints::LegacyJobsBatchCancel>(post(cancel_job_batch))
-        .contract_route::<endpoints::LegacyJobsOutputRoots>(get(job_output_roots))
-        .contract_route::<endpoints::LegacyUploadsCreate>(post(create_upload))
-        .contract_route::<endpoints::LegacyUploadsStatus>(get(get_upload).delete(delete_upload))
-        .contract_route::<endpoints::LegacyUploadsComplete>(post(complete_upload))
-        .contract_route::<endpoints::LegacyUploadsAppend>(
-            put(append_upload).layer(DefaultBodyLimit::max(UPLOAD_CHUNK_SIZE)),
+        .bound_json_route::<endpoints::CreateJobLaunchDraft, _, _>(create_job_launch_draft)
+        .bound_json_route::<endpoints::LegacyJobsDraftsGet, _, _>(get_job_launch_draft)
+        .bound_json_route::<endpoints::LegacyJobsDraftsPatch, _, _>(patch_job_launch_draft)
+        .bound_json_route::<endpoints::LegacyJobsDraftsDelete, _, _>(delete_job_launch_draft)
+        .bound_json_route::<endpoints::SubmitJobBatch, _, _>(submit_job_batch)
+        .bound_json_route::<endpoints::LegacyJobsBatchGet, _, _>(job_batch_summary)
+        .bound_json_route::<endpoints::LegacyJobsBatchCancel, _, _>(cancel_job_batch)
+        .bound_json_route::<endpoints::LegacyJobsOutputRoots, _, _>(job_output_roots)
+        .bound_json_route::<endpoints::LegacyUploadsCreate, _, _>(create_upload)
+        .bound_json_route::<endpoints::LegacyUploadsStatus, _, _>(get_upload)
+        .bound_json_route::<endpoints::LegacyUploadsDelete, _, _>(delete_upload)
+        .bound_json_route::<endpoints::LegacyUploadsComplete, _, _>(complete_upload)
+        .bound_transport_layered_route::<endpoints::LegacyUploadsAppend, _, _, _>(
+            append_upload,
+            DefaultBodyLimit::max(UPLOAD_CHUNK_SIZE),
         )
-        .contract_route::<endpoints::ListJobs>(get(list_jobs))
-        .contract_route::<endpoints::SubmitJob>(post(submit_job))
-        .contract_route::<endpoints::JobProjection>(get(job_projection))
-        .contract_route::<endpoints::LegacyJobsProjections>(get(job_projection_notifications))
-        .contract_route::<endpoints::LegacyJobsNotifications>(get(job_notifications))
-        .contract_route::<endpoints::LegacyJobsClearCompleted>(delete(clear_completed_jobs))
-        .contract_route::<endpoints::JobDetailRoute>(get(job_detail).delete(clear_job))
-        .contract_route::<endpoints::LegacyJobsProgress>(get(job_progress))
-        .contract_route::<endpoints::LegacyJobsEvents>(get(job_events))
-        .contract_route::<endpoints::LegacyJobsStdout>(get(job_stdout))
-        .contract_route::<endpoints::LegacyJobsStderr>(get(job_stderr))
-        .contract_route::<endpoints::LegacyJobsArtifact>(get(job_artifact))
-        .contract_route::<endpoints::LegacyJobsCancel>(post(cancel_job))
-        .contract_route::<endpoints::LegacyJobsPause>(post(pause_job))
-        .contract_route::<endpoints::LegacyJobsResume>(post(resume_job))
-        .contract_route::<endpoints::LegacyJobsApprove>(post(approve_job_review))
-        .contract_route::<endpoints::LegacyJobsReject>(post(reject_job_review))
-        .contract_route::<endpoints::LegacyJobsPreview>(get(job_label_preview))
-        .contract_route::<endpoints::LegacyJobsPreviewTile>(get(job_label_preview_tile))
-        .contract_route::<endpoints::LegacyJobsPreviewPlaneTile>(get(job_label_preview_plane_tile))
-        .contract_route::<endpoints::LegacyJobsRetryCleanup>(post(retry_job_cleanup))
-        .contract_route::<endpoints::LegacyJobsRetry>(post(retry_job))
-        .contract_route::<endpoints::LegacyDatasetZarr>(get(read_zarr_asset))
-        .contract_route::<endpoints::LegacyDatasetTile>(get(dataset_xy_tile))
-        .contract_route::<endpoints::LegacyDatasetsThumbnail>(get(dataset_thumbnail))
-        .contract_route::<endpoints::LegacyDatasetImageDescriptor>(get(dataset_image_descriptor))
-        .contract_route::<endpoints::LegacyDatasetMetadataGet>(
-            get(dataset_image_metadata).put(replace_dataset_image_metadata),
+        .bound_json_route::<endpoints::ListJobs, _, _>(list_jobs)
+        .bound_json_route::<endpoints::SubmitJob, _, _>(submit_job)
+        .bound_json_route::<endpoints::JobProjection, _, _>(job_projection)
+        .bound_transport_route::<endpoints::LegacyJobsProjections, _, _>(
+            job_projection_notifications,
         )
-        .contract_route::<endpoints::LegacyDatasetPlaneTile>(get(dataset_plane_tile))
-        .contract_route::<endpoints::LegacyDatasetFeatures>(get(dataset_features))
-        .contract_route::<endpoints::LegacyAnnotationSnapshotsList>(
-            get(list_annotation_snapshots).post(create_annotation_snapshot),
+        .bound_json_route::<endpoints::LegacyJobsClearCompleted, _, _>(clear_completed_jobs)
+        .bound_json_route::<endpoints::JobDetailRoute, _, _>(job_detail)
+        .bound_json_route::<endpoints::LegacyJobsClear, _, _>(clear_job)
+        .bound_json_route::<endpoints::LegacyJobsProgress, _, _>(job_progress)
+        .bound_json_route::<endpoints::LegacyJobsEvents, _, _>(job_events)
+        .bound_json_route::<endpoints::LegacyJobsStdout, _, _>(job_stdout)
+        .bound_json_route::<endpoints::LegacyJobsStderr, _, _>(job_stderr)
+        .bound_transport_route::<endpoints::LegacyJobsArtifact, _, _>(job_artifact)
+        .bound_json_route::<endpoints::LegacyJobsCancel, _, _>(cancel_job)
+        .bound_json_route::<endpoints::LegacyJobsPause, _, _>(pause_job)
+        .bound_json_route::<endpoints::LegacyJobsResume, _, _>(resume_job)
+        .bound_json_route::<endpoints::LegacyJobsApprove, _, _>(approve_job_review)
+        .bound_json_route::<endpoints::LegacyJobsReject, _, _>(reject_job_review)
+        .bound_json_route::<endpoints::LegacyJobsPreview, _, _>(job_label_preview)
+        .bound_transport_route::<endpoints::LegacyJobsPreviewTile, _, _>(job_label_preview_tile)
+        .bound_transport_route::<endpoints::LegacyJobsPreviewPlaneTile, _, _>(
+            job_label_preview_plane_tile,
         )
-        .contract_route::<endpoints::LegacyMoviesList>(get(list_movies).post(create_movie))
-        .contract_route::<endpoints::LegacyMoviesGet>(
-            get(get_movie).put(update_movie).delete(delete_movie),
+        .bound_json_route::<endpoints::LegacyJobsRetryCleanup, _, _>(retry_job_cleanup)
+        .bound_json_route::<endpoints::LegacyJobsRetry, _, _>(retry_job)
+        .bound_transport_route::<endpoints::LegacyDatasetZarr, _, _>(read_zarr_asset)
+        .bound_transport_route::<endpoints::LegacyDatasetTile, _, _>(dataset_xy_tile)
+        .bound_transport_route::<endpoints::LegacyDatasetsThumbnail, _, _>(dataset_thumbnail)
+        .bound_json_route::<endpoints::LegacyDatasetImageDescriptor, _, _>(dataset_image_descriptor)
+        .bound_json_route::<endpoints::LegacyDatasetMetadataGet, _, _>(dataset_image_metadata)
+        .bound_json_route::<endpoints::LegacyDatasetMetadataReplace, _, _>(
+            replace_dataset_image_metadata,
         )
-        .contract_route::<endpoints::LegacyMoviesThumbnail>(get(movie_keyframe_thumbnail))
-        .contract_route::<endpoints::LegacyBookmarksList>(get(list_bookmarks).post(create_bookmark))
-        .contract_route::<endpoints::LegacyBookmarksGet>(
-            get(get_bookmark)
-                .put(update_bookmark)
-                .delete(delete_bookmark),
+        .bound_transport_route::<endpoints::LegacyDatasetPlaneTile, _, _>(dataset_plane_tile)
+        .bound_json_route::<endpoints::LegacyDatasetFeatures, _, _>(dataset_features)
+        .bound_json_route::<endpoints::LegacyAnnotationSnapshotsList, _, _>(
+            list_annotation_snapshots,
         )
-        .contract_route::<endpoints::LegacyBookmarksShare>(post(share_bookmark))
-        .contract_route::<endpoints::LegacySharedViewsList>(
-            get(list_shared_views).post(share_current_view),
+        .bound_json_route::<endpoints::LegacyAnnotationSnapshotsCreate, _, _>(
+            create_annotation_snapshot,
         )
-        .contract_route::<endpoints::LegacySharedViewsGet>(
-            get(get_shared_view).delete(revoke_shared_view),
+        .bound_json_route::<endpoints::LegacyMoviesList, _, _>(list_movies)
+        .bound_json_route::<endpoints::LegacyMoviesCreate, _, _>(create_movie)
+        .bound_json_route::<endpoints::LegacyMoviesGet, _, _>(get_movie)
+        .bound_json_route::<endpoints::LegacyMoviesUpdate, _, _>(update_movie)
+        .bound_json_route::<endpoints::LegacyMoviesDelete, _, _>(delete_movie)
+        .bound_transport_route::<endpoints::LegacyMoviesThumbnail, _, _>(movie_keyframe_thumbnail)
+        .bound_json_route::<endpoints::LegacyBookmarksList, _, _>(list_bookmarks)
+        .bound_json_route::<endpoints::LegacyBookmarksCreate, _, _>(create_bookmark)
+        .bound_json_route::<endpoints::LegacyBookmarksGet, _, _>(get_bookmark)
+        .bound_json_route::<endpoints::LegacyBookmarksUpdate, _, _>(update_bookmark)
+        .bound_json_route::<endpoints::LegacyBookmarksDelete, _, _>(delete_bookmark)
+        .bound_json_route::<endpoints::LegacyBookmarksShare, _, _>(share_bookmark)
+        .bound_json_route::<endpoints::LegacySharedViewsList, _, _>(list_shared_views)
+        .bound_json_route::<endpoints::LegacySharedViewsCreate, _, _>(share_current_view)
+        .bound_json_route::<endpoints::LegacySharedViewsGet, _, _>(get_shared_view)
+        .bound_json_route::<endpoints::LegacySharedViewsRevoke, _, _>(revoke_shared_view)
+        .bound_json_route::<endpoints::LegacySamWorkAreaList, _, _>(list_sam_work_areas)
+        .bound_json_route::<endpoints::LegacySamWorkAreaCreate, _, _>(create_sam_work_area)
+        .bound_json_route::<endpoints::LegacySamWorkAreaRead, _, _>(get_sam_work_area)
+        .bound_json_route::<endpoints::LegacySamWorkAreaEdit, _, _>(update_sam_work_area)
+        .bound_json_route::<endpoints::LegacySamWorkAreaDelete, _, _>(delete_sam_work_area)
+        .bound_transport_route::<endpoints::LegacySamWorkAreaPreview, _, _>(
+            get_sam_work_area_preview,
         )
-        .contract_route::<endpoints::LegacySamWorkAreaList>(
-            get(list_sam_work_areas).post(create_sam_work_area),
+        .bound_json_route::<endpoints::LegacySamWorkAreaClear, _, _>(clear_sam_work_area)
+        .bound_transport_route::<endpoints::LegacySamPreview, _, _>(sam_preview)
+        .bound_json_route::<endpoints::LegacySamMaskSessionCreate, _, _>(create_sam_mask_session)
+        .bound_transport_layered_route::<endpoints::LegacySamMaskSessionEdit, _, _, _>(
+            patch_sam_mask_session,
+            DefaultBodyLimit::max(MAX_SAM_MASK_PATCH_BYTES),
         )
-        .contract_route::<endpoints::LegacySamWorkAreaRead>(
-            get(get_sam_work_area)
-                .patch(update_sam_work_area)
-                .delete(delete_sam_work_area),
+        .bound_transport_layered_route::<endpoints::LegacySamMaskSessionDelete, _, _, _>(
+            delete_sam_mask_session,
+            DefaultBodyLimit::max(MAX_SAM_MASK_PATCH_BYTES),
         )
-        .contract_route::<endpoints::LegacySamWorkAreaPreview>(get(get_sam_work_area_preview))
-        .contract_route::<endpoints::LegacySamWorkAreaClear>(delete(clear_sam_work_area))
-        .contract_route::<endpoints::LegacySamPreview>(post(sam_preview))
-        .contract_route::<endpoints::LegacySamMaskSessionCreate>(post(create_sam_mask_session))
-        .contract_route::<endpoints::LegacySamMaskSessionEdit>(
-            patch(patch_sam_mask_session)
-                .delete(delete_sam_mask_session)
-                .layer(DefaultBodyLimit::max(MAX_SAM_MASK_PATCH_BYTES)),
+        .bound_json_route::<endpoints::LegacySamAccept, _, _>(sam_accept)
+        .bound_json_route::<endpoints::LegacySamPropagationStart, _, _>(sam_start_propagation)
+        .bound_json_route::<endpoints::LegacySamPropagationStatus, _, _>(sam_propagation_status)
+        .bound_json_route::<endpoints::LegacySamPropagationCancel, _, _>(sam_cancel_propagation)
+        .bound_transport_route::<endpoints::LegacySamPropagationSlice, _, _>(sam_propagation_slice)
+        .bound_json_route::<endpoints::LegacySamPropagationCorrect, _, _>(sam_correct_propagation)
+        .bound_json_route::<endpoints::LegacySamPropagationCommit, _, _>(sam_commit_propagation)
+        .bound_transport_layered_route::<endpoints::LegacyLabelsRawPlaneTile, _, _, _>(
+            dataset_label_plane_ids,
+            CompressionLayer::new()
+                .gzip(true)
+                .zstd(true)
+                .quality(CompressionLevel::Fastest),
         )
-        .contract_route::<endpoints::LegacySamAccept>(post(sam_accept))
-        .contract_route::<endpoints::LegacySamPropagationStart>(post(sam_start_propagation))
-        .contract_route::<endpoints::LegacySamPropagationStatus>(
-            get(sam_propagation_status).delete(sam_cancel_propagation),
+        .bound_json_route::<endpoints::LegacyLabelsValue, _, _>(dataset_label_value)
+        .bound_transport_layered_route::<endpoints::LegacyObjectsQuery, _, _, _>(
+            dataset_objects,
+            CompressionLayer::new()
+                .gzip(true)
+                .zstd(true)
+                .quality(CompressionLevel::Fastest),
         )
-        .contract_route::<endpoints::LegacySamPropagationSlice>(get(sam_propagation_slice))
-        .contract_route::<endpoints::LegacySamPropagationCorrect>(post(sam_correct_propagation))
-        .contract_route::<endpoints::LegacySamPropagationCommit>(post(sam_commit_propagation))
-        .contract_route::<endpoints::LegacyLabelsTile>(get(dataset_label_tile))
-        .contract_route::<endpoints::LegacyLabelsPlaneTile>(get(dataset_label_plane_tile))
-        .contract_route::<endpoints::LegacyLabelsRawPlaneTile>(
-            get(dataset_label_plane_ids).layer(
-                CompressionLayer::new()
-                    .gzip(true)
-                    .zstd(true)
-                    .quality(CompressionLevel::Fastest),
-            ),
-        )
-        .contract_route::<endpoints::LegacyLabelsValue>(get(dataset_label_value))
-        .contract_route::<endpoints::LegacyObjectsQuery>(
-            get(dataset_objects).layer(
-                CompressionLayer::new()
-                    .gzip(true)
-                    .zstd(true)
-                    .quality(CompressionLevel::Fastest),
-            ),
-        )
-        .contract_route::<endpoints::LegacyObjectsRow>(get(dataset_object_row))
-        .contract_route::<endpoints::TrackingTrack>(get(dataset_tracking_track))
-        .contract_route::<endpoints::TrackingLineage>(get(dataset_tracking_lineage))
-        .contract_route::<endpoints::TrackingOverview>(get(dataset_tracking_overview))
-        .contract_route::<endpoints::TrackingAnnotations>(get(dataset_lineage_annotations))
-        .contract_route::<endpoints::TrackingAnnotationsMutate>(patch(
+        .bound_json_route::<endpoints::LegacyObjectsRow, _, _>(dataset_object_row)
+        .bound_json_route::<endpoints::TrackingTrack, _, _>(dataset_tracking_track)
+        .bound_json_route::<endpoints::TrackingLineage, _, _>(dataset_tracking_lineage)
+        .bound_json_route::<endpoints::TrackingOverview, _, _>(dataset_tracking_overview)
+        .bound_json_route::<endpoints::TrackingAnnotations, _, _>(dataset_lineage_annotations)
+        .bound_json_route::<endpoints::TrackingAnnotationsMutate, _, _>(
             mutate_dataset_lineage_annotations,
-        ))
-        .contract_route::<endpoints::TrackingResolve>(get(dataset_tracking_resolve))
-        .contract_route::<endpoints::TrackingTrails>(get(dataset_tracking_trails))
-        .contract_route::<endpoints::TrackingSeries>(get(dataset_tracking_series))
-        .contract_route::<endpoints::TrackingSeriesBatch>(post(dataset_tracking_series_batch))
-        .contract_route::<endpoints::TrackingBand>(get(dataset_tracking_band))
-        .contract_route::<endpoints::TrackingEdits>(post(mutate_dataset_tracking))
-        .contract_route::<endpoints::LegacyObjectsItem>(get(dataset_object_item))
-        .contract_route::<endpoints::LegacyObjectsReview>(
-            get(dataset_object_review).patch(mutate_dataset_object_review),
         )
-        .contract_route::<endpoints::ObjectGatePlot>(post(dataset_object_gate_plot))
-        .contract_route::<endpoints::ObjectGateEvaluate>(post(dataset_object_gate_evaluate))
-        .contract_route::<endpoints::ObjectExport>(post(dataset_object_export))
-        .contract_route::<endpoints::ObjectReviewFromGate>(post(
+        .bound_json_route::<endpoints::TrackingResolve, _, _>(dataset_tracking_resolve)
+        .bound_json_route::<endpoints::TrackingTrails, _, _>(dataset_tracking_trails)
+        .bound_json_route::<endpoints::TrackingSeries, _, _>(dataset_tracking_series)
+        .bound_json_route::<endpoints::TrackingSeriesBatch, _, _>(dataset_tracking_series_batch)
+        .bound_json_route::<endpoints::TrackingBand, _, _>(dataset_tracking_band)
+        .bound_json_route::<endpoints::TrackingEdits, _, _>(mutate_dataset_tracking)
+        .bound_json_route::<endpoints::LegacyObjectsItem, _, _>(dataset_object_item)
+        .bound_json_route::<endpoints::LegacyObjectsReview, _, _>(dataset_object_review)
+        .bound_json_route::<endpoints::LegacyObjectsReviewEdit, _, _>(mutate_dataset_object_review)
+        .bound_json_route::<endpoints::ObjectGatePlot, _, _>(dataset_object_gate_plot)
+        .bound_json_route::<endpoints::ObjectGateEvaluate, _, _>(dataset_object_gate_evaluate)
+        .bound_transport_route::<endpoints::ObjectExport, _, _>(dataset_object_export)
+        .bound_json_route::<endpoints::ObjectReviewFromGate, _, _>(
             mutate_dataset_object_review_from_gate,
-        ))
-        .contract_route::<endpoints::LegacySegmentationsTrash>(axum::routing::delete(
-            trash_dataset_segmentation,
-        ))
-        .contract_route::<endpoints::LegacyLabelsReview>(
-            get(dataset_label_review).patch(mutate_dataset_label_review),
         )
-        .contract_route::<endpoints::LegacyLabelsReviewItem>(get(dataset_label_review_item))
-        .contract_route::<endpoints::SegmentMapStatusRoute>(get(dataset_segment_map))
-        .contract_route::<endpoints::SegmentMapMerge>(post(merge_dataset_segments))
-        .contract_route::<endpoints::SegmentMapUndo>(post(undo_dataset_segment_map))
-        .contract_route::<endpoints::SegmentMapRedo>(post(redo_dataset_segment_map))
-        .contract_route::<endpoints::SegmentMapSplit>(post(split_dataset_segment))
-        .contract_route::<endpoints::SegmentMapDetach>(post(detach_dataset_fragment))
-        .contract_route::<endpoints::LegacyLabelsPaint>(post(paint_dataset_label))
-        .contract_route::<endpoints::SegmentInfoRoute>(get(dataset_segment_info))
-        .contract_route::<endpoints::LegacySegmentationsTrashList>(get(dataset_segmentation_trash))
-        .contract_route::<endpoints::LegacySegmentationsRestore>(post(restore_dataset_segmentation))
-        .contract_route::<endpoints::LegacyDatasetRegions>(get(dataset_region_counts))
-        .contract_route::<endpoints::LegacyDatasetPlaneProfile>(get(dataset_plane_profile))
-        .contract_route::<endpoints::LegacyDisplayChannels>(
-            get(dataset_channels).post(set_dataset_channel),
+        .bound_json_route::<endpoints::LegacySegmentationsTrash, _, _>(trash_dataset_segmentation)
+        .bound_json_route::<endpoints::LegacyLabelsReview, _, _>(dataset_label_review)
+        .bound_json_route::<endpoints::LegacyLabelsReviewEdit, _, _>(mutate_dataset_label_review)
+        .bound_json_route::<endpoints::LegacyLabelsReviewItem, _, _>(dataset_label_review_item)
+        .bound_json_route::<endpoints::SegmentMapStatusRoute, _, _>(dataset_segment_map)
+        .bound_json_route::<endpoints::SegmentMapMerge, _, _>(merge_dataset_segments)
+        .bound_json_route::<endpoints::SegmentMapUndo, _, _>(undo_dataset_segment_map)
+        .bound_json_route::<endpoints::SegmentMapRedo, _, _>(redo_dataset_segment_map)
+        .bound_json_route::<endpoints::SegmentMapSplit, _, _>(split_dataset_segment)
+        .bound_json_route::<endpoints::SegmentMapDetach, _, _>(detach_dataset_fragment)
+        .bound_json_route::<endpoints::LegacyLabelsPaint, _, _>(paint_dataset_label)
+        .bound_json_route::<endpoints::SegmentInfoRoute, _, _>(dataset_segment_info)
+        .bound_json_route::<endpoints::LegacySegmentationsTrashList, _, _>(
+            dataset_segmentation_trash,
         )
-        .contract_route::<endpoints::LegacyAnnotationsInstanceSources>(get(
+        .bound_json_route::<endpoints::LegacySegmentationsRestore, _, _>(
+            restore_dataset_segmentation,
+        )
+        .bound_json_route::<endpoints::LegacyDatasetRegions, _, _>(dataset_region_counts)
+        .bound_json_route::<endpoints::LegacyDatasetPlaneProfile, _, _>(dataset_plane_profile)
+        .bound_json_route::<endpoints::LegacyDisplayChannels, _, _>(dataset_channels)
+        .bound_json_route::<endpoints::LegacyDisplayChannelEdit, _, _>(set_dataset_channel)
+        .bound_json_route::<endpoints::LegacyAnnotationsInstanceSources, _, _>(
             instance_annotation_layers,
-        ))
-        .contract_route::<endpoints::LegacyAnnotationsInstanceOwners>(get(
+        )
+        .bound_json_route::<endpoints::LegacyAnnotationsInstanceOwners, _, _>(
             instance_annotation_owners,
-        ))
-        .contract_route::<endpoints::LegacyDatasetImageGroup>(get(dataset_image_group))
-        .contract_route::<endpoints::LegacyDisplayLayerAdd>(post(add_dataset_layer))
-        .contract_route::<endpoints::LegacyDisplayLayersState>(put(set_dataset_image_display_state))
-        .contract_route::<endpoints::LegacyDisplayLayerRemove>(axum::routing::delete(
-            remove_dataset_layer,
-        ))
-        .contract_route::<endpoints::LegacyDisplayLayerVisibility>(put(
+        )
+        .bound_json_route::<endpoints::LegacyDatasetImageGroup, _, _>(dataset_image_group)
+        .bound_json_route::<endpoints::LegacyDisplayLayerAdd, _, _>(add_dataset_layer)
+        .bound_json_route::<endpoints::LegacyDisplayLayersState, _, _>(
+            set_dataset_image_display_state,
+        )
+        .bound_json_route::<endpoints::LegacyDisplayLayerRemove, _, _>(remove_dataset_layer)
+        .bound_json_route::<endpoints::LegacyDisplayLayerVisibility, _, _>(
             set_dataset_layer_visibility,
-        ))
-        .contract_route::<endpoints::LegacyDisplayLayerOrder>(put(move_dataset_layer))
-        .contract_route::<endpoints::LegacyDisplayLayerTransform>(put(set_dataset_layer_transform))
-        .contract_route::<endpoints::LegacyDisplayLayerPlacement>(put(set_dataset_layer_placement))
-        .contract_route::<endpoints::LegacyDisplayComparisonRestore>(post(restore_image_comparison))
-        .contract_route::<endpoints::LegacyDisplayInstanceOverlays>(post(dataset_instance_overlays))
-        .contract_route::<endpoints::LegacyObjectsMarkers3d>(get(dataset_object_markers))
-        .contract_route::<endpoints::LegacyPhysicalObjectsList>(
-            get(physical_objects)
-                .post(import_physical_objects)
-                .delete(clear_physical_objects)
-                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
-        .contract_route::<endpoints::LegacyPhysicalObjectsDisplay>(
-            patch(edit_physical_object).delete(remove_physical_object),
+        .bound_json_route::<endpoints::LegacyDisplayLayerOrder, _, _>(move_dataset_layer)
+        .bound_json_route::<endpoints::LegacyDisplayLayerTransform, _, _>(
+            set_dataset_layer_transform,
         )
-        .contract_route::<endpoints::LegacyAnnotationsLayers>(
-            get(annotation_layers).post(create_annotation_layer),
+        .bound_json_route::<endpoints::LegacyDisplayLayerPlacement, _, _>(
+            set_dataset_layer_placement,
         )
-        .contract_route::<endpoints::LegacyAnnotationsProjection>(get(annotation_projection))
-        .contract_route::<endpoints::LegacyLandmarksSurfacePick>(post(landmark_surface_pick))
-        .contract_route::<endpoints::LegacyAnnotationsRoiTables>(get(annotation_roi_tables))
-        .contract_route::<endpoints::LegacyAnnotationsRoiImport>(post(import_annotation_roi))
-        .contract_route::<endpoints::LegacyAnnotationsLayer>(
-            get(annotation_layer)
-                .post(add_annotation)
-                .delete(delete_annotation_layer)
-                .layer(DefaultBodyLimit::max(
-                    annotation_store::MAX_ANNOTATION_BYTES,
-                )),
+        .bound_json_route::<endpoints::LegacyDisplayComparisonRestore, _, _>(
+            restore_image_comparison,
         )
-        .contract_route::<endpoints::LegacyAnnotationsGeojsonExport>(
-            get(export_annotation_geojson)
-                .put(import_annotation_geojson)
-                .layer(DefaultBodyLimit::max(
-                    annotation_store::MAX_ANNOTATION_BYTES,
-                )),
+        .bound_transport_route::<endpoints::LegacyDisplayInstanceOverlays, _, _>(
+            dataset_instance_overlays,
         )
-        .contract_route::<endpoints::LegacyAnnotationsStateReplace>(
-            put(replace_annotation_state).layer(DefaultBodyLimit::max(
-                annotation_store::MAX_ANNOTATION_BYTES,
-            )),
+        .bound_transport_route::<endpoints::LegacyObjectsMarkers3d, _, _>(dataset_object_markers)
+        .bound_transport_layered_route::<endpoints::LegacyPhysicalObjectsList, _, _, _>(
+            physical_objects,
+            DefaultBodyLimit::max(16 * 1024 * 1024),
         )
-        .contract_route::<endpoints::LegacyDisplayAnnotationVisibility>(put(
+        .bound_transport_layered_route::<endpoints::LegacyPhysicalObjectsImport, _, _, _>(
+            import_physical_objects,
+            DefaultBodyLimit::max(16 * 1024 * 1024),
+        )
+        .bound_transport_layered_route::<endpoints::LegacyPhysicalObjectsClear, _, _, _>(
+            clear_physical_objects,
+            DefaultBodyLimit::max(16 * 1024 * 1024),
+        )
+        .bound_json_route::<endpoints::LegacyPhysicalObjectsDisplay, _, _>(edit_physical_object)
+        .bound_json_route::<endpoints::LegacyPhysicalObjectsDelete, _, _>(remove_physical_object)
+        .bound_json_route::<endpoints::LegacyAnnotationsLayers, _, _>(annotation_layers)
+        .bound_json_route::<endpoints::LegacyAnnotationsLayerCreate, _, _>(create_annotation_layer)
+        .bound_json_route::<endpoints::LegacyAnnotationsProjection, _, _>(annotation_projection)
+        .bound_json_route::<endpoints::LegacyLandmarksSurfacePick, _, _>(landmark_surface_pick)
+        .bound_json_route::<endpoints::LegacyAnnotationsRoiTables, _, _>(annotation_roi_tables)
+        .bound_json_route::<endpoints::LegacyAnnotationsRoiImport, _, _>(import_annotation_roi)
+        .bound_transport_layered_route::<endpoints::LegacyAnnotationsLayer, _, _, _>(
+            annotation_layer,
+            DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
+        )
+        .bound_transport_layered_route::<endpoints::LegacyAnnotationsAdd, _, _, _>(
+            add_annotation,
+            DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
+        )
+        .bound_transport_layered_route::<endpoints::LegacyAnnotationsLayerDelete, _, _, _>(
+            delete_annotation_layer,
+            DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
+        )
+        .bound_transport_layered_route::<endpoints::LegacyAnnotationsGeojsonExport, _, _, _>(
+            export_annotation_geojson,
+            DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
+        )
+        .bound_transport_layered_route::<endpoints::LegacyAnnotationsGeojsonImport, _, _, _>(
+            import_annotation_geojson,
+            DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
+        )
+        .bound_transport_layered_route::<endpoints::LegacyAnnotationsStateReplace, _, _, _>(
+            replace_annotation_state,
+            DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
+        )
+        .bound_json_route::<endpoints::LegacyDisplayAnnotationVisibility, _, _>(
             set_annotation_visibility,
-        ))
-        .contract_route::<endpoints::LegacyAnnotationsSave>(post(save_annotation_layer))
-        .contract_route::<endpoints::LegacyAnnotationsSaveTo>(post(save_annotation_to))
-        .contract_route::<endpoints::LegacyAnnotationsSaveRoi>(post(save_annotation_roi))
-        .contract_route::<endpoints::LegacyAnnotationsRenest>(post(renest_annotation_layer))
-        .contract_route::<endpoints::LegacyAnnotationsUpdate>(
-            put(update_annotation)
-                .delete(delete_annotation)
-                .layer(DefaultBodyLimit::max(
-                    annotation_store::MAX_ANNOTATION_BYTES,
-                )),
         )
-        .contract_route::<endpoints::LegacyAnnotationsDetach>(post(detach_annotation))
-        .contract_route::<endpoints::GetSceneSettings>(get(dataset_settings))
-        .contract_route::<endpoints::SetSceneSettings>(post(set_dataset_settings))
-        .contract_route::<endpoints::LegacyPortableScene>(get(browser_scene))
-        .contract_route::<endpoints::LegacyPortablePlan>(get(browser_scene_plan))
-        .contract_route::<endpoints::LegacyPortableSourcePlan>(get(browser_source_plan))
-        .contract_route::<endpoints::LegacyPortableRays>(get(browser_scene_rays))
-        .contract_route::<endpoints::LegacyPortableChunks>(
-            post(browser_scene_chunks).layer(
-                CompressionLayer::new()
-                    .gzip(true)
-                    .zstd(true)
-                    .quality(CompressionLevel::Fastest),
-            ),
+        .bound_json_route::<endpoints::LegacyAnnotationsSave, _, _>(save_annotation_layer)
+        .bound_json_route::<endpoints::LegacyAnnotationsSaveTo, _, _>(save_annotation_to)
+        .bound_json_route::<endpoints::LegacyAnnotationsSaveRoi, _, _>(save_annotation_roi)
+        .bound_json_route::<endpoints::LegacyAnnotationsRenest, _, _>(renest_annotation_layer)
+        .bound_transport_layered_route::<endpoints::LegacyAnnotationsUpdate, _, _, _>(
+            update_annotation,
+            DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
         )
-        .contract_route::<endpoints::LegacyPortableSourceChunks>(
-            post(browser_source_chunks).layer(
-                CompressionLayer::new()
-                    .gzip(true)
-                    .zstd(true)
-                    .quality(CompressionLevel::Fastest),
-            ),
-            // A route layer, so the gate sees the matched route pattern it looks the policy up by.
+        .bound_transport_layered_route::<endpoints::LegacyAnnotationsDelete, _, _, _>(
+            delete_annotation,
+            DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
         )
+        .bound_json_route::<endpoints::LegacyAnnotationsDetach, _, _>(detach_annotation)
+        .bound_json_route::<endpoints::GetSceneSettings, _, _>(dataset_settings)
+        .bound_json_route::<endpoints::SetSceneSettings, _, _>(set_dataset_settings)
+        .bound_json_route::<endpoints::LegacyPortablePlan, _, _>(browser_scene_plan)
+        .bound_json_route::<endpoints::LegacyPortableSourcePlan, _, _>(browser_source_plan)
+        .bound_transport_layered_route::<endpoints::LegacyPortableChunks, _, _, _>(
+            browser_scene_chunks,
+            CompressionLayer::new()
+                .gzip(true)
+                .zstd(true)
+                .quality(CompressionLevel::Fastest),
+        )
+        .bound_transport_layered_route::<endpoints::LegacyPortableSourceChunks, _, _, _>(
+            browser_source_chunks,
+            CompressionLayer::new()
+                .gzip(true)
+                .zstd(true)
+                .quality(CompressionLevel::Fastest),
+        )
+        .bound_json_route::<endpoints::LegacyPortableSourceStreamRetire, _, _>(retire_source_stream)
+        // A route layer, so the gate sees the matched route pattern it looks the policy up by.
         .route_layer(middleware::from_fn_with_state(auth, auth_gate))
         .route_layer(middleware::from_fn(isolate_view_recipe))
-        .route_layer(middleware::from_fn(canonicalize_api_error_response))
         .with_state(state)
         .layer(
             CorsLayer::new()
@@ -2706,55 +3269,55 @@ fn app_router(
     }
 }
 
-type ApiError = (StatusCode, String);
+/// Handler-side representation of the shared, machine-readable error contract.
+#[derive(Debug)]
+struct CanonicalApiError {
+    status: StatusCode,
+    problem: newvolim_protocol::ApiProblem,
+}
 
-/// Legacy handlers still return `(StatusCode, String)`. Normalize that single remaining adapter
-/// boundary so every HTTP API failure has the canonical, machine-readable protocol shape while
-/// handlers are migrated independently. JSON failures already produced by typed handlers pass
-/// through unchanged.
-async fn canonicalize_api_error_response(request: Request<Body>, next: Next) -> Response {
-    let response = next.run(request).await;
-    if !(response.status().is_client_error() || response.status().is_server_error())
-        || response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.starts_with("application/json"))
-    {
-        return response;
+impl CanonicalApiError {
+    fn new(status: StatusCode, message: String) -> Self {
+        Self::from((status, message))
     }
 
-    let status = response.status();
-    let (mut parts, body) = response.into_parts();
-    let message = axum::body::to_bytes(body, 1024 * 1024)
-        .await
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok())
-        .filter(|message| !message.trim().is_empty())
-        .unwrap_or_else(|| {
-            status
-                .canonical_reason()
-                .unwrap_or("request failed")
-                .to_owned()
-        });
-    let code = match status {
-        StatusCode::BAD_REQUEST => "badRequest",
-        StatusCode::UNAUTHORIZED => "unauthorized",
-        StatusCode::FORBIDDEN => "forbidden",
-        StatusCode::NOT_FOUND => "notFound",
-        StatusCode::CONFLICT => "conflict",
-        StatusCode::PAYLOAD_TOO_LARGE => "payloadTooLarge",
-        StatusCode::TOO_MANY_REQUESTS => "tooManyRequests",
-        status if status.is_server_error() => "serverError",
-        _ => "requestFailed",
-    };
-    let body = serde_json::to_vec(&newvolim_protocol::ApiProblem::new(code, message))
-        .expect("ApiProblem is serializable");
-    parts.headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    Response::from_parts(parts, Body::from(body))
+    fn into_message(self) -> String {
+        self.problem.message
+    }
+
+    fn into_parts(self) -> (StatusCode, String) {
+        (self.status, self.problem.message)
+    }
+}
+
+impl From<(StatusCode, String)> for CanonicalApiError {
+    fn from((status, message): (StatusCode, String)) -> Self {
+        let code = match status {
+            StatusCode::BAD_REQUEST => "badRequest",
+            StatusCode::UNAUTHORIZED => "unauthorized",
+            StatusCode::FORBIDDEN => "forbidden",
+            StatusCode::NOT_FOUND => "notFound",
+            StatusCode::CONFLICT => "conflict",
+            StatusCode::PAYLOAD_TOO_LARGE => "payloadTooLarge",
+            StatusCode::TOO_MANY_REQUESTS => "tooManyRequests",
+            status if status.is_server_error() => "serverError",
+            _ => "requestFailed",
+        };
+        Self {
+            status,
+            problem: newvolim_protocol::ApiProblem::new(code, message),
+        }
+    }
+}
+
+impl IntoResponse for CanonicalApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(self.problem)).into_response()
+    }
+}
+
+fn canonical_internal(message: impl Into<String>) -> CanonicalApiError {
+    CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message.into())
 }
 
 mod dataset_api;
@@ -2769,12 +3332,8 @@ use dataset_api::annotation_roi_tables;
 use dataset_api::apply_channel_edit;
 use dataset_api::apply_layer_visibility;
 use dataset_api::bind_instance_annotations;
-use dataset_api::browser_scene;
 use dataset_api::browser_scene_chunks;
-#[cfg(test)]
-use dataset_api::browser_scene_packet;
 use dataset_api::browser_scene_plan;
-use dataset_api::browser_scene_rays;
 use dataset_api::browser_source_chunks;
 use dataset_api::browser_source_plan;
 use dataset_api::catalog_metadata;
@@ -2816,6 +3375,7 @@ use dataset_api::replace_annotation_state;
 use dataset_api::replace_dataset_image_metadata;
 use dataset_api::resolved_image_group;
 use dataset_api::restore_image_comparison;
+use dataset_api::retire_source_stream;
 use dataset_api::save_annotation_layer;
 use dataset_api::save_annotation_roi;
 use dataset_api::save_annotation_to;
@@ -2829,136 +3389,6 @@ use dataset_api::set_dataset_layer_visibility;
 use dataset_api::set_dataset_settings;
 use dataset_api::update_annotation;
 use dataset_api::validated_image_placement;
-
-#[derive(Deserialize)]
-struct AnnotationVisibility {
-    visible: bool,
-}
-
-#[derive(Deserialize)]
-struct AnnotationSaveTarget {
-    target: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AnnotationDatasetSource {
-    dataset_id: String,
-    source_revision: String,
-    layers: Vec<annotation_store::AnnotationLayer>,
-}
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AnnotationImageInstance {
-    layer_id: u64,
-    instance_id: String,
-    dataset_id: String,
-}
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct InstanceAnnotationSources {
-    sources: Vec<AnnotationDatasetSource>,
-    instances: Vec<AnnotationImageInstance>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct InstanceAnnotationQuery {
-    recipe: Option<String>,
-    annotation_visibility: Option<String>,
-}
-
-/// The camera for a browser scene packet; the same controls a frame request carries.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SceneQuery {
-    #[serde(default)]
-    annotation_visibility: Option<String>,
-    #[serde(default)]
-    recipe: Option<String>,
-    width: u32,
-    height: u32,
-    #[serde(default)]
-    orbit_x: i32,
-    #[serde(default)]
-    orbit_y: i32,
-    #[serde(default = "default_zoom")]
-    zoom: f32,
-    #[serde(default)]
-    orientation: Option<String>,
-    #[serde(default)]
-    focus_xyz: Option<String>,
-}
-
-/// Everything a browser uploads to run the desktop's scene shader itself, byte for byte what
-/// the desktop's recorder would upload for the same session and camera: the WGSL, the four
-/// static pages (bindings 0–3), the metadata + LUT + residency words (4), the rays (5), the
-/// 16-word uniform (7), the request-table capacity whose buffer starts as all `0xFFFFFFFF` (8),
-/// and the output word count (6) with the workgroup count. Word arrays are little-endian `u32`,
-/// base64. Every chunk of each layer's level is resident, so one dispatch renders the whole
-/// scene; the levels are the ones the demand route would choose for this camera.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct BrowserScenePacket {
-    shader: &'static str,
-    width: u32,
-    height: u32,
-    levels: Vec<u32>,
-    params: [u32; 16],
-    pages: [String; 4],
-    scene_data: String,
-    rays: String,
-    request_capacity: u32,
-    output_words: u32,
-    workgroups: u32,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ScenePlanQuery {
-    #[serde(default)]
-    recipe: Option<String>,
-    width: u32,
-    height: u32,
-    #[serde(default)]
-    timepoint: Option<u32>,
-    #[serde(default)]
-    orbit_x: i32,
-    #[serde(default)]
-    orbit_y: i32,
-    #[serde(default = "default_zoom")]
-    zoom: f32,
-    #[serde(default)]
-    orientation: Option<String>,
-    #[serde(default)]
-    focus_xyz: Option<String>,
-    /// Comma-separated pyramid levels per visible layer; omitted, the camera chooses.
-    #[serde(default)]
-    levels: Option<String>,
-    /// `layer_id:source_index` pairs disabled only in this volume request.
-    #[serde(default)]
-    excluded_channels: Option<String>,
-    /// `layer_id:source_index:raw_isovalue` entries.
-    #[serde(default)]
-    isosurfaces: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ObjectMarkersQuery {
-    #[serde(rename = "render", default)]
-    _render: Option<String>,
-    /// JSON array of `ObjectOverlayRequest`.
-    overlays: String,
-    /// JSON array of selected label masks to surface in 3D.
-    #[serde(default)]
-    labels: Option<String>,
-    #[serde(default)]
-    budget: Option<usize>,
-    /// Client cache generation; not interpreted.
-    #[serde(default)]
-    v: Option<u64>,
-}
 
 mod view_routes;
 use view_routes::auth_gate;
@@ -3012,13 +3442,11 @@ use job_routes::job_artifact;
 use job_routes::job_batch_summary;
 use job_routes::job_definition_compatibility;
 use job_routes::job_definitions;
-use job_routes::job_definitions_v2;
 use job_routes::job_detail;
 use job_routes::job_events;
 use job_routes::job_label_preview;
 use job_routes::job_label_preview_plane_tile;
 use job_routes::job_label_preview_tile;
-use job_routes::job_notifications;
 use job_routes::job_output_roots;
 use job_routes::job_progress;
 use job_routes::job_projection;
@@ -3035,46 +3463,6 @@ use job_routes::retry_job_cleanup;
 use job_routes::submit_job;
 use job_routes::submit_job_batch;
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct JobDefinitionV2 {
-    #[serde(flatten)]
-    summary: newvolim_protocol::JobDefinitionSummary,
-    input_contract: JobInputContract,
-    output_contract: JobOutputContract,
-}
-
-#[derive(Deserialize)]
-struct UploadOffsetQuery {
-    offset: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct JobEventsQuery {
-    #[serde(default)]
-    since: u64,
-    #[serde(default = "default_job_event_limit")]
-    limit: usize,
-}
-
-const fn default_job_event_limit() -> usize {
-    200
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct JobLogQuery {
-    #[serde(default)]
-    offset: u64,
-    #[serde(default = "default_job_log_limit")]
-    limit: usize,
-}
-
-const fn default_job_log_limit() -> usize {
-    64 * 1024
-}
-
 mod catalog_routes;
 #[cfg(test)]
 use catalog_routes::catalog_directories;
@@ -3089,12 +3477,10 @@ use catalog_routes::invalidate_dataset;
 use catalog_routes::list_catalog_directories;
 use catalog_routes::list_datasets;
 use catalog_routes::list_plates;
-use catalog_routes::load_catalog_snapshot;
 use catalog_routes::mark_catalog_scan_failed;
 use catalog_routes::move_catalog_datasets;
 #[cfg(test)]
 use catalog_routes::move_catalog_paths;
-use catalog_routes::persist_live_catalog_snapshot;
 #[cfg(test)]
 use catalog_routes::plate_detail;
 use catalog_routes::publish_catalog_path;
@@ -3149,21 +3535,6 @@ struct PlateCatalog {
     records: Vec<PlateRecord>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CatalogRescanQuery {
-    #[serde(default)]
-    full: bool,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CatalogSnapshot {
-    version: u32,
-    datasets: BTreeMap<String, String>,
-    overlays: BTreeMap<String, String>,
-}
-
 mod collection_routes;
 use collection_routes::get_collection;
 use collection_routes::get_collection_embedding;
@@ -3175,54 +3546,12 @@ use collection_routes::query_collection_histogram;
 use collection_routes::refresh_collection_metadata;
 use collection_routes::rescan_collections;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct EmbeddingLimitQuery {
-    #[serde(default = "default_collection_sample_limit")]
-    limit: u32,
-}
-
-const fn default_collection_sample_limit() -> u32 {
-    50_000
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CollectionObjectCropQuery {
-    collection_created_at_ms: u64,
-    dataset_id: String,
-    table_id: String,
-    identity_domain: String,
-    object_id: u64,
-    source_revision: String,
-    #[serde(default)]
-    timepoint: Option<u32>,
-    #[serde(default = "default_collection_crop_side")]
-    side: u32,
-    #[serde(default)]
-    contrast_low: f64,
-    #[serde(default = "default_collection_contrast_high")]
-    contrast_high: f64,
-    #[serde(default)]
-    invert: bool,
-}
-
-const fn default_collection_crop_side() -> u32 {
-    768
-}
-
-const fn default_collection_contrast_high() -> f64 {
-    1.0
-}
-
 mod dataset_routes;
 use dataset_routes::apply_tile_recipe;
 use dataset_routes::dataset_features;
 use dataset_routes::dataset_label_plane_ids;
-use dataset_routes::dataset_label_plane_tile;
 use dataset_routes::dataset_label_review;
 use dataset_routes::dataset_label_review_item;
-use dataset_routes::dataset_label_tile;
 use dataset_routes::dataset_label_value;
 use dataset_routes::dataset_lineage_annotations;
 use dataset_routes::dataset_object_export;
@@ -3268,57 +3597,11 @@ use dataset_routes::trash_dataset_segmentation;
 use dataset_routes::undo_dataset_segment_map;
 use dataset_routes::XY_TILE_EDGE;
 
-#[derive(Deserialize)]
-struct LabelValueQuery {
-    x: u32,
-    y: u32,
-    #[serde(default)]
-    z: u32,
-    #[serde(default)]
-    t: u32,
-}
-
-#[derive(Deserialize)]
-struct RegionQuery {
-    label: String,
-    objects: String,
-}
-
-#[derive(Default, Deserialize)]
-struct XyTileQuery {
-    windows: Option<String>,
-    /// Source pixels along one side of a square tile. Smaller source tiles avoid decoding and
-    /// encoding mostly off-screen pixels after level zero has been magnified substantially.
-    /// Restricting this to a small stable set keeps cache identities predictable.
-    #[serde(default)]
-    edge: Option<u32>,
-    /// Metadata revision and complete display recipe make a tile URL immutable. Both are
-    /// optional only for compatibility with older clients during the protocol transition.
-    revision: Option<String>,
-    recipe: Option<String>,
-    /// The source timepoint is part of the immutable tile address. It must not be inferred from
-    /// mutable dataset session settings because another tab or a delayed settings request can
-    /// otherwise make the same URL return different pixels.
-    #[serde(default)]
-    t: Option<u32>,
-}
-
-#[derive(Default, Deserialize)]
-struct ThumbnailQuery {
-    side: Option<u32>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PlaneProfileQuery {
-    level: u32,
-    u0: f64,
-    v0: f64,
-    u1: f64,
-    v1: f64,
-    cut: f64,
-    channels: String,
-}
+type LabelValueQuery = endpoints::LabelValueQuery;
+type RegionQuery = endpoints::RegionQuery;
+type XyTileQuery = endpoints::XyTileQuery;
+type ThumbnailQuery = endpoints::ThumbnailQuery;
+type PlaneProfileQuery = endpoints::PlaneProfileQuery;
 
 mod catalog_discovery;
 use catalog_discovery::build_incremental_registry;
@@ -3469,7 +3752,7 @@ struct SocketRenderCompletion {
     refinement: RefinementTelemetry,
     work: VolumeRenderWork,
     prepared_scene: Arc<std::sync::OnceLock<Result<PreparedScientificScene, String>>>,
-    result: Result<RenderOutput, (StatusCode, String)>,
+    result: Result<RenderOutput, CanonicalApiError>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

@@ -1,5 +1,15 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{
+    css_display_size, format_gate_axis_value, is_identity_column, measurement_lut_color,
+    measurement_lut_gradient, physical_size, sam_mask_svg_path, selected_object_id, AnnotationTool,
+    BuildPyramidAction, CubeView, GateEditorState, GateScopeControls, MeasurementLut,
+    ObjectDisplayMode, ObjectUiState, PanePreset, Renderer, Session, VOLUME_WHEEL_ZOOM_FACTOR,
+};
+use crate::api::{
+    depth_scale_from_slider, slider_from_depth_scale, GateClause, GatePlotKind, GatePlotResponse,
+    GateReviewOperation, ObjectPoint, TimeSelectionPolicy, TrackStat, TrackingSummary,
+};
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
 
 pub(super) fn object_point_matches_gate(
     layer: &ObjectUiState,
@@ -138,8 +148,8 @@ fn GateScatterCanvas(
             return;
         };
         let selected_id = session
-            .measurements
-            .object_layers
+            .measurement_store()
+            .object_layers()
             .get()
             .into_iter()
             .find(|layer| layer.summary.name == object_name)
@@ -253,7 +263,7 @@ fn select_nearest_gate_point(
 pub(super) fn GatePanel() -> impl IntoView {
     let session = expect_context::<Session>();
     let tool = RwSignal::new("rectangle".to_string());
-    let polygon_draft = session.measurements.gate_polygon_draft;
+    let polygon_draft = session.measurement_store().gate_polygon_draft();
     let drag_start = StoredValue::new(None::<[f64; 2]>);
     let drag_moved = StoredValue::new(false);
     let gate_additive = StoredValue::new(false);
@@ -262,15 +272,15 @@ pub(super) fn GatePanel() -> impl IntoView {
     view! {
         <section class="pane gate-pane">
             {move || {
-                let tracking = session.features.tracking.get();
-                let gateable = session.measurements.object_layers.get().into_iter()
+                let tracking = session.feature_store().tracking().get();
+                let gateable = session.measurement_store().object_layers().get().into_iter()
                     .filter(|layer| !gateable_columns(layer, &tracking).is_empty())
                     .map(|layer| layer.summary.name)
                     .collect::<Vec<_>>();
-                session.measurements.gate_editor.get().map(|editor| {
-                let columns = session.measurements.object_layers.get().into_iter().find(|layer| layer.summary.name == editor.object_name)
+                session.measurement_store().gate_editor().get().map(|editor| {
+                let columns = session.measurement_store().object_layers().get().into_iter().find(|layer| layer.summary.name == editor.object_name)
                     .map(|layer| gateable_columns(&layer, &tracking)).unwrap_or_default();
-                let display_mode = session.measurements.object_layers.get().into_iter().find(|layer| layer.summary.name == editor.object_name)
+                let display_mode = session.measurement_store().object_layers().get().into_iter().find(|layer| layer.summary.name == editor.object_name)
                     .map(|layer|match layer.display_mode { ObjectDisplayMode::All=>"All", ObjectDisplayMode::Toggled=>"Toggled", ObjectDisplayMode::Gated=>"Gated" }).unwrap_or("All");
                 let response = editor.response.clone();
                 let replace_label = response.as_ref().map(|response|format!("Set toggled = gate ({})",response.matching)).unwrap_or_else(||"Set toggled = gate".into());
@@ -331,15 +341,15 @@ pub(super) fn GatePanel() -> impl IntoView {
                             on:pointerdown=move|ev|{ev.stop_propagation();vertex_drag.set_value(Some(index));if let Some(target)=ev.current_target().and_then(|target|target.dyn_into::<web_sys::Element>().ok()){let _=target.set_pointer_capture(ev.pointer_id());}}/>}
                     }).collect_view();
                     view! { <div class="gate-plot">
-                        <div class="gate-tools"><button class:active=move||tool.get()=="rectangle" on:click=move|_|{tool.set("rectangle".into());polygon_draft.set(Vec::new())}>"Rectangle"</button><button class:active=move||tool.get()=="polygon" on:click=move|_|{tool.set("polygon".into());polygon_draft.set(Vec::new())}>"Polygon"</button><button disabled=move||polygon_draft.get().len()<3 on:click=move|_|{session.set_polygon_gate(polygon_draft.get_untracked(),gate_additive.get_value());polygon_draft.set(Vec::new())}>"Finish polygon"</button></div>
+                        <div class="gate-tools"><button class:active=move||tool.get()=="rectangle" on:click=move|_|{tool.set("rectangle".into());session.measurement_store().apply(super::MeasurementCommand::GateDraftCleared)}>"Rectangle"</button><button class:active=move||tool.get()=="polygon" on:click=move|_|{tool.set("polygon".into());session.measurement_store().apply(super::MeasurementCommand::GateDraftCleared)}>"Polygon"</button><button disabled=move||polygon_draft.get().len()<3 on:click=move|_|{session.set_polygon_gate(polygon_draft.get_untracked(),gate_additive.get_value());session.measurement_store().apply(super::MeasurementCommand::GateDraftCleared)}>"Finish polygon"</button></div>
                         <div class="gate-scatter-stack"
                             on:click=move |ev| if tool.get_untracked() == "rectangle" && !drag_moved.get_value() {
                                 if let Some(response) = click_response.as_ref() {
                                     select_nearest_gate_point(session, &ev, response, &click_object_name, x_range, y_range);
                                 }
                             }
-                            on:pointerdown=move|ev|if tool.get_untracked()=="rectangle"{gate_additive.set_value(ev.shift_key());drag_moved.set_value(false);drag_start.set_value(gate_pointer_value(&ev,x_range,y_range))}else if let Some(point)=gate_pointer_value(&ev,x_range,y_range){if polygon_draft.get_untracked().is_empty(){gate_additive.set_value(ev.shift_key())}polygon_draft.update(|vertices|vertices.push(point))}
-                            on:pointermove=move|ev|if let(Some(index),Some(point))=(vertex_drag.get_value(),gate_pointer_value(&ev,x_range,y_range)){let mut vertices=session.measurements.gate_editor.get_untracked().map(|editor|current_polygon_vertices(&editor)).unwrap_or_default();if let Some(vertex)=vertices.get_mut(index){*vertex=point;session.set_polygon_gate(vertices,true)}}else if let(Some(start),Some(point))=(drag_start.get_value(),gate_pointer_value(&ev,x_range,y_range)){if start!=point{drag_moved.set_value(true)}}
+                            on:pointerdown=move|ev|if tool.get_untracked()=="rectangle"{gate_additive.set_value(ev.shift_key());drag_moved.set_value(false);drag_start.set_value(gate_pointer_value(&ev,x_range,y_range))}else if let Some(point)=gate_pointer_value(&ev,x_range,y_range){if polygon_draft.get_untracked().is_empty(){gate_additive.set_value(ev.shift_key())}session.measurement_store().apply(super::MeasurementCommand::GateDraftPointAdded(point))}
+                            on:pointermove=move|ev|if let(Some(index),Some(point))=(vertex_drag.get_value(),gate_pointer_value(&ev,x_range,y_range)){let mut vertices=session.measurement_store().gate_editor().get_untracked().map(|editor|current_polygon_vertices(&editor)).unwrap_or_default();if let Some(vertex)=vertices.get_mut(index){*vertex=point;session.set_polygon_gate(vertices,true)}}else if let(Some(start),Some(point))=(drag_start.get_value(),gate_pointer_value(&ev,x_range,y_range)){if start!=point{drag_moved.set_value(true)}}
                             on:pointerup=move|ev|if vertex_drag.get_value().is_some(){vertex_drag.set_value(None)}else if tool.get_untracked()=="rectangle"{if let(Some(start),Some(end))=(drag_start.get_value(),gate_pointer_value(&ev,x_range,y_range)){if drag_moved.get_value(){session.set_polygon_gate(vec![[start[0],start[1]],[end[0],start[1]],[end[0],end[1]],[start[0],end[1]]],gate_additive.get_value())}}drag_start.set_value(None)}
                             on:pointercancel=move|_|{vertex_drag.set_value(None);drag_start.set_value(None)}>
                         <GateScatterCanvas response=canvas_response x_range=x_range y_range=y_range object_name=editor.object_name.clone() lut=editor.lut/>
@@ -376,7 +386,7 @@ pub(super) fn GatePanel() -> impl IntoView {
                         let name = event_target_value(&event);
                         if !name.is_empty() { session.open_gate_editor(name); }
                     }><option value="">"Select objects…"</option>{gateable.into_iter().map(|name| view! { <option value=name.clone()>{name.clone()}</option> }).collect_view()}</select></label>
-                    <Show when=move || session.measurements.object_layers.get().is_empty()><div class="hint">"This dataset has no object measurements."</div></Show>
+                    <Show when=move || session.measurement_store().object_layers().get().is_empty()><div class="hint">"This dataset has no object measurements."</div></Show>
                 </div>
             }.into_any())}}
         </section>
@@ -386,36 +396,49 @@ pub(super) fn GatePanel() -> impl IntoView {
 #[component]
 pub(super) fn VolumePane() -> impl IntoView {
     let session = expect_context::<Session>();
-    let hidden = move || !session.view_mode.get().shows_volume();
+    let hidden = move || {
+        !session
+            .presentation_store()
+            .view_mode()
+            .get()
+            .shows_volume()
+    };
     let panning = RwSignal::new(false);
     // Rendering and DOM mounting are independent asynchronous state machines. Whenever this pane
     // becomes a real server canvas, converge them: repaint a matching frame that arrived early,
     // or ensure a request exists. Camera interaction must never be the recovery mechanism.
     Effect::new(move |_| {
         let dataset = session.dataset.get();
-        let shows_volume = session.view_mode.get().shows_volume();
-        let renderer = session.renderer.get();
-        let _ = session.workspace.layers.get();
+        let shows_volume = session
+            .presentation_store()
+            .view_mode()
+            .get()
+            .shows_volume();
+        let renderer = session.presentation_store().renderer().get();
+        let _ = session.workspace_store().layers.get();
         let _ = session.layout_tick.get();
-        let canvas_mounted = session.render.volume_server_canvas.get().is_some();
+        let canvas_mounted = session
+            .render_store()
+            .volume_server_canvas()
+            .get()
+            .is_some();
         if dataset.is_none() || !shows_volume || renderer != Renderer::Server || !canvas_mounted {
             return;
         }
         request_animation_frame(move || {
             let wanted = session.frame_presentation_key();
             if session
-                .render
-                .volume_presented_key
+                .render_store()
+                .volume_presented_key()
                 .get_untracked()
-                .as_deref()
-                == Some(wanted.as_str())
+                .as_ref()
+                == Some(&wanted)
             {
                 return;
             }
             if session
-                .render
-                .volume_cached_frame
-                .get_value()
+                .render_store()
+                .volume_cached_frame()
                 .is_some_and(|frame| frame.presentation_key == wanted)
             {
                 session.repaint_cached_volume_frame();
@@ -462,7 +485,7 @@ pub(super) fn VolumePane() -> impl IntoView {
         last.set_value(Some((x, y, pan, sx, sy, moved)));
         if !moved
             && matches!(
-                session.annotations.tool.get_untracked(),
+                session.annotation_store().tool.get_untracked(),
                 AnnotationTool::LandmarkPlace | AnnotationTool::LandmarkRelocate
             )
         {
@@ -483,20 +506,20 @@ pub(super) fn VolumePane() -> impl IntoView {
         };
         if moved
             || !matches!(
-                session.annotations.tool.get_untracked(),
+                session.annotation_store().tool.get_untracked(),
                 AnnotationTool::LandmarkPlace | AnnotationTool::LandmarkRelocate
             )
         {
             return;
         }
-        let Some(pane) = session.render.volume_pane.get_untracked() else {
+        let Some(pane) = session.render_store().volume_pane().get_untracked() else {
             return;
         };
         let rect = pane.get_bounding_client_rect();
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
             return;
         }
-        let (width, height) = match session.renderer.get_untracked() {
+        let (width, height) = match session.presentation_store().renderer().get_untracked() {
             Renderer::Server => css_display_size(&pane),
             Renderer::Browser => physical_size(&pane),
         };
@@ -525,21 +548,21 @@ pub(super) fn VolumePane() -> impl IntoView {
         <div
             class="pane volume"
             class:panning=move || panning.get()
-            class:movie-framing=move || session.presentation.movie.get().is_some()
+            class:movie-framing=move || session.presentation_store().movie().get().is_some()
             class:hidden-pane=hidden
-            node_ref=session.render.volume_pane
+            node_ref=session.render_store().volume_pane()
             on:pointerdown=on_down
             on:pointermove=on_move
             on:pointerup=on_up
             on:pointercancel=on_cancel
             on:wheel=on_wheel
         >
-            <canvas class="pane-canvas" node_ref=session.render.volume_canvas hidden=move || session.renderer.get() != Renderer::Browser || session.volume_unrenderable.get().is_some()></canvas>
-            <canvas class="pane-canvas" node_ref=session.render.volume_server_canvas hidden=move || session.renderer.get() != Renderer::Server || session.volume_unrenderable.get().is_some()></canvas>
-            {move || match (session.renderer.get(), session.render.volume_presented_key.get()) {
-                _ if session.volume_unrenderable.get().is_some() => view! {
+            <canvas class="pane-canvas" node_ref=session.render_store().volume_canvas() hidden=move || session.presentation_store().renderer().get() != Renderer::Browser || session.dataset_runtime().volume_unrenderable().get().is_some()></canvas>
+            <canvas class="pane-canvas" node_ref=session.render_store().volume_server_canvas() hidden=move || session.presentation_store().renderer().get() != Renderer::Server || session.dataset_runtime().volume_unrenderable().get().is_some()></canvas>
+            {move || match (session.presentation_store().renderer().get(), session.render_store().volume_presented_key().get()) {
+                _ if session.dataset_runtime().volume_unrenderable().get().is_some() => view! {
                     <div class="pane-empty pane-unrenderable">
-                        <div class="error">{session.volume_unrenderable.get().unwrap_or_default()}</div>
+                        <div class="error">{session.dataset_runtime().volume_unrenderable().get().unwrap_or_default()}</div>
                         {session.dataset.get().map(|dataset| view! { <BuildPyramidAction dataset=dataset/> })}
                     </div>
                 }.into_any(),
@@ -547,7 +570,7 @@ pub(super) fn VolumePane() -> impl IntoView {
                 (Renderer::Server, None) => view! { <div class="pane-empty">"waiting for the volume frame…"</div> }.into_any(),
                 (Renderer::Browser, _) => view! { <span></span> }.into_any(),
             }}
-            {move || session.presentation.movie.get().map(|movie| view! {
+            {move || session.presentation_store().movie().get().map(|movie| view! {
                 <svg class="movie-frame-boundary"
                     viewBox=format!("0 0 {} {}", movie.default_render.width, movie.default_render.height)
                     preserveAspectRatio="xMidYMid meet" aria-hidden="true">
@@ -556,17 +579,17 @@ pub(super) fn VolumePane() -> impl IntoView {
                         height=movie.default_render.height.saturating_sub(2)/>
                 </svg>
             })}
-            {move || session.presentation.movie_frame_scene.get().map(|scene| view! {
+            {move || session.presentation_store().movie_frame_scene().get().map(|scene| view! {
                 <div class="movie-preview-overlays">
                     {scene.overlays.title.map(|title|view!{<strong class="movie-preview-title">{title}</strong>})}
-                    {scene.overlays.timestamp.then(||view!{<span class="movie-preview-time">{format!("T {} · {:.2} s",scene.timepoint,session.presentation.movie_time.get())}</span>})}
+                    {scene.overlays.timestamp.then(||view!{<span class="movie-preview-time">{format!("T {} · {:.2} s",scene.timepoint,session.presentation_store().movie_time().get())}</span>})}
                     {scene.overlays.scale_bar.then(||view!{<span class="movie-preview-scale-note">"Scale bar is calibrated in export"</span>})}
                 </div>
             })}
             {move || {
-                let masks = session.segmentation.propagation_masks.get();
-                let status = session.segmentation.propagation.get();
-                let shape = session.workspace.voxel_shape.get().unwrap_or([1; 3]);
+                let masks = session.segmentation_store().propagation_masks().get();
+                let status = session.segmentation_store().propagation().get();
+                let shape = session.workspace_store().voxel_shape.get().unwrap_or([1; 3]);
                 if masks.is_empty() || status.is_none() {
                     return view! { <span></span> }.into_any();
                 }
@@ -607,22 +630,22 @@ pub(super) fn VolumePane() -> impl IntoView {
                 <div class="pane-menu-popover">
                     <strong>"3D view"</strong>
                     <label title="Keep the 3D camera target at the same point as the linked slice views. Shift-dragging the 3D view turns this off.">
-                        <input type="checkbox" prop:checked=move || session.volume_center_locked.get()
+                        <input type="checkbox" prop:checked=move || session.presentation_store().volume_center_locked().get()
                             on:change=move |ev| session.set_volume_center_locked(event_target_checked(&ev))/>
                         " Lock center to other views"
                     </label>
                     <label title="Show intensity image volumes while retaining segmentation and object overlays">
-                        <input type="checkbox" prop:checked=move || session.image_volume_visible.get()
+                        <input type="checkbox" prop:checked=move || session.presentation_store().image_volume_visible().get()
                             on:change=move |ev| {
-                                session.image_volume_visible.set(event_target_checked(&ev));
-                                session.measurements.object_marker_cache.set_value(None);
+                                session.presentation_store().apply(super::PresentationCommand::ImageVolumeVisibilityChanged(event_target_checked(&ev)));
+                                session.measurement_store().apply(super::MeasurementCommand::ObjectMarkerCacheUpdated(None));
                                 session.request_volume();
                             }/>
                         " Show image volumes"
                     </label>
                     <label title="Use smaller lossy WebP frames only while the camera is moving. This can help on slow links but costs more server CPU; settled frames remain lossless.">
-                        <input type="checkbox" prop:checked=move || session.lossy_interactive_volume.get()
-                            on:change=move |ev| session.lossy_interactive_volume.set(event_target_checked(&ev))/>
+                        <input type="checkbox" prop:checked=move || session.presentation_store().lossy_interactive_volume().get()
+                            on:change=move |ev| session.presentation_store().apply(super::PresentationCommand::InteractiveCompressionChanged(event_target_checked(&ev)))/>
                         " Lossy motion frames"
                     </label>
                     <label class="volume-depth-control"
@@ -634,7 +657,7 @@ pub(super) fn VolumePane() -> impl IntoView {
                             min="-1.30103"
                             max="2"
                             step="0.01"
-                            prop:value=move || slider_from_depth_scale(session.depth_scale.get()).to_string()
+                            prop:value=move || slider_from_depth_scale(session.dataset_runtime().depth_scale().get()).to_string()
                             on:input=move |ev| {
                                 if let Ok(position) = event_target_value(&ev).parse::<f32>() {
                                     session.set_depth_scale(depth_scale_from_slider(position));
@@ -651,14 +674,14 @@ pub(super) fn VolumePane() -> impl IntoView {
                             min="-180"
                             max="180"
                             step="1"
-                            prop:value=move || session.camera.get().roll_degrees.to_string()
+                            prop:value=move || session.presentation_store().camera().get().roll_degrees.to_string()
                             on:input=move |ev| {
                                 if let Ok(degrees) = event_target_value(&ev).parse::<f32>() {
                                     session.set_camera_roll(degrees);
                                 }
                             }
                         />
-                        <output>{move || format!("{:.0}°", session.camera.get().roll_degrees)}</output>
+                        <output>{move || format!("{:.0}°", session.presentation_store().camera().get().roll_degrees)}</output>
                     </label>
                     <div class="pane-menu-actions">
                         <button type="button" on:click=move |_| session.copy_view_position(None)>
@@ -687,7 +710,7 @@ fn CubePane() -> impl IntoView {
 
     let view_for = move |canvas: &web_sys::HtmlCanvasElement| {
         let shape = session
-            .workspace
+            .workspace_store()
             .voxel_shape
             .get_untracked()
             .unwrap_or([1; 3]);
@@ -699,11 +722,11 @@ fn CubePane() -> impl IntoView {
     };
     let cut_fractions = move || {
         let shape = session
-            .workspace
+            .workspace_store()
             .voxel_shape
             .get_untracked()
             .unwrap_or([1; 3]);
-        let c = session.workspace.crosshair.get_untracked();
+        let c = session.workspace_store().crosshair.get_untracked();
         [0, 1, 2].map(|axis| (c[axis] as f32 + 0.5) / shape[axis].max(1) as f32)
     };
     let pointer = move |ev: &web_sys::MouseEvent| -> Option<(f32, f32)> {
@@ -718,11 +741,11 @@ fn CubePane() -> impl IntoView {
     // Redraw whenever the crosshair, shape or hover changes.
     Effect::new(move |_| {
         let _ = (
-            session.workspace.crosshair.get(),
-            session.workspace.voxel_shape.get(),
+            session.workspace_store().crosshair.get(),
+            session.workspace_store().voxel_shape.get(),
             hover.get(),
-            session.view_mode.get(),
-            session.render.volume_presented_key.get(),
+            session.presentation_store().view_mode().get(),
+            session.render_store().volume_presented_key().get(),
         );
         let Some(canvas) = canvas_ref.get() else {
             return;
@@ -764,11 +787,11 @@ fn CubePane() -> impl IntoView {
                     view.drag_fraction(axis, start, (at.0 - from.0, at.1 - from.1))
                 {
                     let shape = session
-                        .workspace
+                        .workspace_store()
                         .voxel_shape
                         .get_untracked()
                         .unwrap_or([1; 3]);
-                    let mut next = session.workspace.crosshair.get_untracked();
+                    let mut next = session.workspace_store().crosshair.get_untracked();
                     next[axis] = ((fraction * shape[axis] as f32).floor() as u32)
                         .min(shape[axis].saturating_sub(1));
                     session.move_crosshair(next);
@@ -893,7 +916,7 @@ pub(super) fn axis_slider(
 ) -> impl IntoView {
     let max = move || {
         session
-            .workspace
+            .workspace_store()
             .voxel_shape
             .get()
             .map(|s| s[axis].saturating_sub(1))
@@ -907,17 +930,17 @@ pub(super) fn axis_slider(
                 min="0"
                 max=move || max().to_string()
                 step="1"
-                prop:value=move || session.workspace.crosshair.get()[axis].to_string()
+                prop:value=move || session.workspace_store().crosshair.get()[axis].to_string()
                 on:input=move |ev| {
                     if let Ok(value) = event_target_value(&ev).parse::<u32>() {
-                        let mut next = session.workspace.crosshair.get_untracked();
+                        let mut next = session.workspace_store().crosshair.get_untracked();
                         next[axis] = value;
                         session.move_crosshair(next);
                     }
                 }
             />
             <Show when=move || show_value>
-                <span class="slider-value">{move || format!("{} / {}", session.workspace.crosshair.get()[axis], max())}</span>
+                <span class="slider-value">{move || format!("{} / {}", session.workspace_store().crosshair.get()[axis], max())}</span>
             </Show>
         </div>
     }
@@ -935,8 +958,9 @@ pub(super) fn YAxisSlider() -> impl IntoView {
 #[component]
 pub(super) fn AxisSliders() -> impl IntoView {
     let session = expect_context::<Session>();
-    let has_time = move || session.workspace.timepoint_count.get() > 1;
-    let uses_pane_sliders = move || session.pane_preset.get() == PanePreset::VolumeReview;
+    let has_time = move || session.workspace_store().timepoint_count.get() > 1;
+    let uses_pane_sliders =
+        move || session.presentation_store().pane_preset().get() == PanePreset::VolumeReview;
     let slider = move |axis: usize, label: &'static str, class: &'static str, show_value: bool| {
         axis_slider(session, axis, label, class, show_value)
     };
@@ -949,16 +973,16 @@ pub(super) fn AxisSliders() -> impl IntoView {
                         aria-label="Timepoint"
                         type="range"
                         min="0"
-                        max=move || session.workspace.timepoint_count.get().saturating_sub(1).to_string()
+                        max=move || session.workspace_store().timepoint_count.get().saturating_sub(1).to_string()
                         step="1"
-                        prop:value=move || session.workspace.timepoint.get().to_string()
+                        prop:value=move || session.workspace_store().timepoint.get().to_string()
                         on:input=move |ev| {
                             if let Ok(value) = event_target_value(&ev).parse::<u32>() {
                                 session.set_timepoint(value);
                             }
                         }
                     />
-                    <span class="slider-value">{move || format!("{} / {}", session.workspace.timepoint.get(), session.workspace.timepoint_count.get().saturating_sub(1))}</span>
+                    <span class="slider-value">{move || format!("{} / {}", session.workspace_store().timepoint.get(), session.workspace_store().timepoint_count.get().saturating_sub(1))}</span>
                     <select
                         aria-label="Layer time selection"
                         title="How each image layer chooses an acquired stack at the scene time"
@@ -984,7 +1008,7 @@ pub(super) fn AxisSliders() -> impl IntoView {
             </Show>
             <Show when=move || !uses_pane_sliders()>
                 {slider(0, "X", "x-axis", false)}
-                <Show when=move || session.workspace.voxel_shape.get().is_some_and(|shape| shape[2] > 1)>
+                <Show when=move || session.workspace_store().voxel_shape.get().is_some_and(|shape| shape[2] > 1)>
                     {slider(2, "Z", "z-axis", true)}
                 </Show>
             </Show>

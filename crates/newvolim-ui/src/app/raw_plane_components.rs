@@ -1,5 +1,34 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::http_client::{get_route, get_route_bytes, post_route_bytes};
+use super::{
+    api, js_error, label_supports_plane, physical_size, placement, plane_webgl_draw,
+    plane_webgl_has_texture, Annotation, AnnotationDrag, AnnotationHandle, AnnotationTool, Arc,
+    CancellationToken, Geometry, HashMap, PaneId, PanePreset, Plane, PlaneChannelDisplayKey,
+    PlaneDisplayKey, PlaneLabelDisplayKey, PlaneLayerMapping, PlaneViewport, RawChunkCache,
+    RawChunkRequest, RawLabelLayer, RawLabelTileKey, RawPlaneState, RawPlaneSurface, RawPlaneTile,
+    RawTextureKey, RawTextureValues, Rc, RefCell, Session, SourcePlanKey, CHUNKS_PER_REQUEST,
+};
+use crate::api::source_chunks_from_le_bytes;
+use crate::api::{
+    chunks_from_le_bytes, plane_tile_level, raw_plane_channel_enabled, route_target, RouteTarget,
+    SceneChunksRequest, SourceChunkValues, SourcePlaneChunksRequest, TileDisplayRecipe,
+};
+use futures::StreamExt;
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
+
+/// Shared centre-first policy for intensity chunks and label tiles. Payload planning/decoding
+/// remains format-specific; batching and concurrency do not.
+#[derive(Clone, Copy)]
+struct ProgressivePlaneFetchPolicy {
+    concurrency: usize,
+}
+
+impl ProgressivePlaneFetchPolicy {
+    const SHARED: Self = Self { concurrency: 4 };
+    fn count(self, available: usize, limit: Option<usize>) -> usize {
+        limit.unwrap_or(available).min(available)
+    }
+}
 
 /// One slice pane as a 2-D camera: the slice image is placed so the session's focus sits at
 /// the pane's centre at the pane's zoom; drag pans (moving the focus, hence the other panes'
@@ -231,7 +260,33 @@ pub(super) fn move_annotation_drag(drag: &AnnotationDrag, at: [f64; 2]) -> Annot
     next
 }
 
-pub(super) fn raw_plane_display_key(state: &RawPlaneState) -> String {
+pub(super) fn raw_plane_display_key(state: &RawPlaneState) -> PlaneDisplayKey {
+    let channels = state
+        .layers
+        .iter()
+        .flat_map(|layer| {
+            let placement = layer.canonical_placement();
+            layer.channels.iter().map(move |channel| {
+                let window = state
+                    .windows
+                    .get(&(layer.layer_id, channel.source_index))
+                    .copied()
+                    .unwrap_or([channel.window_start, channel.window_end]);
+                PlaneChannelDisplayKey {
+                    layer_id: layer.layer_id,
+                    source_index: channel.source_index,
+                    visible: layer.visible,
+                    enabled: channel.enabled,
+                    color: channel.color_srgb,
+                    window: window.map(f64::to_bits),
+                    opacity: channel.opacity.to_bits(),
+                    inverted: channel.inverted,
+                    rotation: placement.rotation_xyzw.map(f64::to_bits),
+                    translation: placement.translation_xyz.map(f64::to_bits),
+                }
+            })
+        })
+        .collect();
     let labels = state
         .labels
         .iter()
@@ -240,54 +295,84 @@ pub(super) fn raw_plane_display_key(state: &RawPlaneState) -> String {
             selected.sort_unstable();
             let mut hovered = layer.hovered.iter().copied().collect::<Vec<_>>();
             hovered.sort_unstable();
-            (
-                &layer.summary.name,
-                layer.opacity.to_bits(),
-                layer.outline,
-                layer.isolate,
+            PlaneLabelDisplayKey {
+                name: layer.summary.name.clone(),
+                opacity: layer.opacity.to_bits(),
+                outline: layer.outline,
+                isolate: layer.isolate,
                 selected,
                 hovered,
-                &layer.color_domain,
-                &layer.identity_generation,
-            )
+                color_domain: layer.color_domain.clone(),
+                identity_generation: layer
+                    .identity_generation
+                    .as_ref()
+                    .map(|generation| {
+                        generation
+                            .0
+                            .iter()
+                            .map(|part| (part.relation.clone(), part.revision))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            }
         })
         .collect::<Vec<_>>();
-    serde_json::to_string(&(
-        TileDisplayRecipe::from_layers(&state.layers, &state.windows),
-        state.label_revision,
+    PlaneDisplayKey {
+        channels,
         labels,
-    ))
-    .expect("raw plane presentation identity is serializable")
+        label_content_revision: state.label_content_revision,
+        label_presentation_revision: state.label_presentation_revision,
+    }
 }
 
 #[component]
-pub(super) fn RawPlaneCanvas(plane: Plane, cut: Signal<u32>) -> impl IntoView {
+pub(super) fn RawPlaneCanvas(plane: Plane, cut: Signal<u32>, pane_id: PaneId) -> impl IntoView {
     let session = expect_context::<Session>();
-    let cache = session.render.raw_chunk_cache.get_value();
+    let cache = session.render_store().raw_chunk_cache();
     let source = Signal::derive_local(move || {
         // This is the semantic render input. Presentation/fetch lifecycle is owned by the shared
         // RawPlaneSurface used by both the main and analysis viewers.
         let dataset = session.dataset.get()?;
-        let shape_xyz = session.workspace.voxel_shape.get()?;
-        let current_label_layers = session.features.label_layers.get();
-        let current_hovered_labels = session.features.hovered_labels.get();
+        let shape_xyz = session.workspace_store().voxel_shape.get()?;
+        let current_label_layers = session.feature_store().label_layers().get();
+        let current_hovered_labels = session.feature_store().hovered_labels().get();
         let _ = session.layout_tick.get();
-        let batch_generation = session.tile_generation.get();
+        let batch_generation = session.dataset_runtime().tile_generation().get();
+        let render_stream = newvolim_protocol::RenderStreamId::workspace_pane(
+            session.workspace_store().identity.get()?.token,
+            pane_id.0,
+        );
         Some((
             RawPlaneState {
+                tab_id: session
+                    .tab_owners
+                    .with_value(|owners| owners.current().id.clone()),
                 origin: session.origin.get(),
                 dataset,
-                source_revision: session.workspace.source_revision.get(),
-                label_revision: session.measurements.feature_generation.get(),
+                source_revision: session.workspace_store().source_revision.get(),
+                label_content_revision: session
+                    .feature_store()
+                    .label_content_revision()
+                    .get()
+                    .value(),
+                label_presentation_revision: session
+                    .feature_store()
+                    .label_presentation_revision()
+                    .get()
+                    .0,
                 shape_xyz,
-                pyramid_shapes_xyz: session.workspace.pyramid_shapes_xyz.get(),
-                spacing_xyz: session.workspace.voxel_spacing.get(),
-                layers: session.workspace.layers.get(),
-                windows: session.workspace.slice_windows.get(),
-                focus: session.workspace.focus.get(),
-                zoom: *session.workspace.zoom_2d.get().get(plane),
-                timepoint: session.workspace.timepoint.get(),
+                pyramid_shapes_xyz: session.workspace_store().pyramid_shapes_xyz.get(),
+                spacing_xyz: session.workspace_store().voxel_spacing.get(),
+                layers: session.workspace_store().layers.get(),
+                windows: session.workspace_store().slice_windows.get(),
+                focus: session.workspace_store().focus.get(),
+                zoom: *session.workspace_store().zoom_2d.get().get(plane),
+                timepoint: session.workspace_store().timepoint.get(),
                 batch_generation,
+                render_stream,
+                owner_token: session
+                    .tab_owners
+                    .with_value(|owners| owners.active().map(|owner| owner.request_token())),
                 cache: cache.clone(),
                 labels: current_label_layers
                     .into_iter()
@@ -295,8 +380,7 @@ pub(super) fn RawPlaneCanvas(plane: Plane, cut: Signal<u32>) -> impl IntoView {
                         layer.visible && label_supports_plane(layer.summary.shape_xyz, plane)
                     })
                     .map(|layer| RawLabelLayer {
-                        identity_generation: Session::identity_generation(&layer)
-                            .and_then(|value| serde_json::to_string(value).ok()),
+                        identity_generation: Session::identity_generation(&layer).cloned(),
                         selected: layer.selections().map(|value| value.id).collect(),
                         hovered: current_hovered_labels
                             .iter()
@@ -304,15 +388,15 @@ pub(super) fn RawPlaneCanvas(plane: Plane, cut: Signal<u32>) -> impl IntoView {
                             .map(|(_, value)| value.id)
                             .filter(|id| *id != 0)
                             .collect(),
-                        summary: layer.summary,
+                        summary: layer.summary.clone(),
                         opacity: layer.opacity as f32,
                         outline: layer.outline,
                         isolate: layer.isolate,
-                        color_domain: layer.color_domain,
+                        color_domain: layer.color_domain.clone(),
                     })
                     .collect(),
-                label_cache: session.render.label_tile_cache.get_value(),
-                source_plan_cache: session.render.source_plan_cache.get_value(),
+                label_cache: session.render_store().label_tile_cache(),
+                source_plan_cache: session.render_store().source_plan_cache(),
             },
             cut.get(),
         ))
@@ -350,13 +434,14 @@ pub(super) fn present_raw_plane_tiles(
 ) -> Result<(), String> {
     let js_tiles = js_sys::Array::new();
     for tile in tiles {
+        let webgl_key = tile.key.webgl_key();
         let object = js_sys::Object::new();
         let set = |name: &str, value: &JsValue| {
             js_sys::Reflect::set(&object, &JsValue::from_str(name), value)
                 .expect("plain WebGL tile property is writable");
         };
-        set("key", &JsValue::from_str(&tile.key));
-        let needs_upload = upload && !plane_webgl_has_texture(canvas, &tile.key);
+        set("key", &JsValue::from_str(&webgl_key));
+        let needs_upload = upload && !plane_webgl_has_texture(canvas, &webgl_key);
         match &tile.values {
             RawTextureValues::Source(values) => match values.as_ref() {
                 SourceChunkValues::U8(values) => {
@@ -426,30 +511,23 @@ pub(super) fn present_raw_plane_tiles(
 pub(super) fn reproject_raw_plane_tiles(
     state: &RawPlaneState,
     plane: Plane,
+    cut: u32,
     pane_size: [u32; 2],
     tiles: &mut [RawPlaneTile],
 ) {
-    let (h_axis, v_axis, _) = plane.axes();
-    let spacing = state.spacing_xyz;
-    let fit = (f64::from(pane_size[0])
-        / (f64::from(state.shape_xyz[h_axis].max(1)) * spacing[h_axis]))
-        .min(
-            f64::from(pane_size[1]) / (f64::from(state.shape_xyz[v_axis].max(1)) * spacing[v_axis]),
-        );
-    let scale = [
-        fit * spacing[h_axis] * state.zoom,
-        fit * spacing[v_axis] * state.zoom,
-    ];
+    let Some(viewport) = PlaneViewport::new(
+        plane,
+        cut,
+        pane_size.map(f64::from),
+        state.shape_xyz,
+        state.spacing_xyz,
+        state.focus,
+        state.zoom,
+    ) else {
+        return;
+    };
     for tile in tiles {
-        tile.screen_frame = [
-            f64::from(pane_size[0]) * 0.5 + (tile.world_frame[0] - state.focus[h_axis]) * scale[0],
-            f64::from(pane_size[1]) * 0.5 + (tile.world_frame[1] - state.focus[v_axis]) * scale[1],
-            tile.world_frame[2] * scale[0],
-            tile.world_frame[3] * scale[1],
-            tile.world_frame[4] * scale[0],
-            tile.world_frame[5] * scale[1],
-        ]
-        .map(|value| value as f32);
+        tile.screen_frame = viewport.project_frame(tile.world_frame);
     }
 }
 
@@ -463,6 +541,9 @@ pub(super) async fn build_raw_plane_tiles(
     cancellation: &CancellationToken,
 ) -> Result<(u32, u32, Vec<RawPlaneTile>, Vec<RawChunkRequest>, bool), String> {
     cancellation.check()?;
+    if let Some(owner) = state.owner_token.as_ref() {
+        owner.check()?;
+    }
     let dataset = state.dataset.clone();
     let shape0 = state.shape_xyz;
     let pyramid = state.pyramid_shapes_xyz.clone();
@@ -512,45 +593,58 @@ pub(super) async fn build_raw_plane_tiles(
     // End the RefCell borrow before a cache miss awaits the network. The three plane effects
     // start together; retaining the match scrutinee's temporary borrow across this `await` makes
     // the other panes panic even though JavaScript executes them on one thread.
-    let cached_plan = {
-        let mut cache = state.source_plan_cache.borrow_mut();
-        cache.get(&plan_key)
-    };
-    let plan = match cached_plan {
-        Some(plan) => plan,
-        None => {
+    let plan = loop {
+        if let Some(plan) = state.source_plan_cache.get(&plan_key) {
+            break plan;
+        }
+        if let Some(claim) = state.source_plan_cache.claim(plan_key.clone()) {
             let recipe = TileDisplayRecipe::from_layers(&layers, &state.windows);
-            let fetched: newvolim_residency::SourcePlan = get_json(&with_image_recipe(
-                source_plan_url(
+            let target =
+                api::route_target::<newvolim_api_contracts::endpoints::LegacyPortableSourcePlan>(
                     &state.origin,
-                    &dataset,
-                    width,
-                    height,
-                    &levels,
-                    state.timepoint,
-                ),
-                &recipe,
-            ))
-            .await?;
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: dataset.clone(),
+                    },
+                    &newvolim_protocol::ScenePlanQuery {
+                        recipe: Some(newvolim_protocol::QueryValueV1(recipe)),
+                        width,
+                        height,
+                        timepoint: Some(state.timepoint),
+                        orbit_x: 0,
+                        orbit_y: 0,
+                        zoom: 1.0,
+                        orientation: None,
+                        focus_xyz: None,
+                        levels: Some(newvolim_protocol::QueryValueV1(levels.clone())),
+                        excluded_channels: None,
+                        isosurfaces: None,
+                    },
+                )?;
+            let fetched: newvolim_residency::SourcePlan = get_route(&target)
+                .await
+                .map_err(|error| error.to_string())?;
             cancellation.check()?;
-            state
-                .source_plan_cache
-                .borrow_mut()
-                .insert(plan_key, fetched)
+            let fetched = Arc::new(fetched);
+            claim.complete(fetched.clone());
+            break fetched;
+        }
+        if !state.source_plan_cache.wait(plan_key.clone()).await {
+            cancellation.check()?;
         }
     };
     let (h_axis, v_axis, cut_axis) = plane.axes();
-    let spacing = state.spacing_xyz;
-    let fit = (f64::from(width) / (f64::from(shape0[h_axis].max(1)) * spacing[h_axis]))
-        .min(f64::from(height) / (f64::from(shape0[v_axis].max(1)) * spacing[v_axis]));
-    let scale = [fit * spacing[h_axis] * zoom, fit * spacing[v_axis] * zoom];
     let focus = state.focus;
-    let world_bounds = [
-        (focus[h_axis] - f64::from(width) * 0.5 / scale[0]).max(0.0),
-        (focus[v_axis] - f64::from(height) * 0.5 / scale[1]).max(0.0),
-        (focus[h_axis] + f64::from(width) * 0.5 / scale[0]).min(f64::from(shape0[h_axis])),
-        (focus[v_axis] + f64::from(height) * 0.5 / scale[1]).min(f64::from(shape0[v_axis])),
-    ];
+    let viewport = PlaneViewport::new(
+        plane,
+        cut,
+        [f64::from(width), f64::from(height)],
+        shape0,
+        state.spacing_xyz,
+        focus,
+        zoom,
+    )
+    .ok_or("invalid plane viewport")?;
+    let world_bounds = viewport.visible_bounds();
     let cache = state.cache.clone();
     let reference_transform = layers
         .iter()
@@ -654,13 +748,14 @@ pub(super) async fn build_raw_plane_tiles(
     needed.sort_by(|left, right| left.priority.total_cmp(&right.priority));
     let intensity_complete = needed.is_empty();
     if fetch_missing {
-        let count = fetch_limit.unwrap_or(needed.len()).min(needed.len());
+        let count = ProgressivePlaneFetchPolicy::SHARED.count(needed.len(), fetch_limit);
         fetch_source_chunk_requests(
             &state.origin,
             &dataset,
             &cache,
             &needed[..count],
             state.batch_generation,
+            state.render_stream,
             cancellation,
         )
         .await?;
@@ -723,14 +818,7 @@ pub(super) async fn build_raw_plane_tiles(
                     pv[h_axis] - p0[h_axis],
                     pv[v_axis] - p0[v_axis],
                 ];
-                let screen_frame = [
-                    f64::from(width) * 0.5 + (world_frame[0] - focus[h_axis]) * scale[0],
-                    f64::from(height) * 0.5 + (world_frame[1] - focus[v_axis]) * scale[1],
-                    world_frame[2] * scale[0],
-                    world_frame[3] * scale[1],
-                    world_frame[4] * scale[0],
-                    world_frame[5] * scale[1],
-                ];
+                let screen_frame = viewport.project_frame(world_frame).map(f64::from);
                 let screen_points = [
                     [screen_frame[0], screen_frame[1]],
                     [
@@ -775,15 +863,10 @@ pub(super) async fn build_raw_plane_tiles(
                     .copied()
                     .unwrap_or([display.window_start, display.window_end]);
                 output.push(RawPlaneTile {
-                    key: format!(
-                        "{}:{}:{}:{}:{}:{}:{local_cut}",
-                        layer.source.cache_key(),
-                        layer.level,
-                        channel.source_index,
-                        layer.scalar_encoding,
-                        chunk_index,
-                        plane.route_token()
-                    ),
+                    key: RawTextureKey::Source {
+                        chunk: RawChunkCache::key(&request),
+                        local_cut,
+                    },
                     values,
                     width: extent[h_axis],
                     height: extent[v_axis],
@@ -803,11 +886,9 @@ pub(super) async fn build_raw_plane_tiles(
         &state,
         plane,
         cut,
-        [width, height],
-        scale,
-        focus,
-        world_bounds,
+        viewport,
         fetch_missing,
+        fetch_limit,
         canvas,
         cancellation,
     )
@@ -827,20 +908,31 @@ async fn build_raw_label_tiles(
     state: &RawPlaneState,
     plane: Plane,
     cut: u32,
-    pane_size: [u32; 2],
-    scale: [f64; 2],
-    focus: [f64; 3],
-    world_bounds: [f64; 4],
+    viewport: PlaneViewport,
     fetch_missing: bool,
+    fetch_limit: Option<usize>,
     canvas: &web_sys::HtmlCanvasElement,
     cancellation: &CancellationToken,
 ) -> Result<(Vec<RawPlaneTile>, bool), String> {
     cancellation.check()?;
     const EDGE: u32 = 512;
+    let pane_size = viewport.pane_size.map(|n| n as u32);
+    let focus = viewport.focus_xyz;
+    let world_bounds = viewport.visible_bounds();
     let (h_axis, v_axis, _) = plane.axes();
-    let mut output = Vec::new();
-    let mut complete = true;
-    for layer in &state.labels {
+    #[derive(Clone)]
+    struct PlannedLabelTile {
+        layer: usize,
+        level_shape: [u32; 3],
+        tile_u: u32,
+        tile_v: u32,
+        target: api::RouteTarget<newvolim_api_contracts::endpoints::LegacyLabelsRawPlaneTile>,
+        key: RawLabelTileKey,
+        priority: f64,
+    }
+
+    let mut planned = Vec::new();
+    for (layer_index, layer) in state.labels.iter().enumerate() {
         cancellation.check()?;
         if !label_supports_plane(layer.summary.shape_xyz, plane) || layer.summary.levels.is_empty()
         {
@@ -881,151 +973,218 @@ async fn build_raw_label_tiles(
             source_bounds[2].saturating_sub(1) / EDGE,
             source_bounds[3].saturating_sub(1) / EDGE,
         ];
-        let mut selected = layer.selected.iter().copied().collect::<Vec<_>>();
-        selected.sort_unstable();
-        let selection_key = selected
-            .iter()
-            .map(u64::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let mut hovered = layer.hovered.iter().copied().collect::<Vec<_>>();
-        hovered.sort_unstable();
-        let hover_key = hovered
-            .iter()
-            .map(u64::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
         for tile_v in minimum[1]..=maximum[1] {
             for tile_u in minimum[0]..=maximum[0] {
-                let url = raw_label_plane_tile_url(
-                    &state.origin,
-                    &state.dataset,
-                    &layer.summary.name,
-                    plane,
-                    level as u32,
+                let key = RawLabelTileKey {
+                    origin: state.origin.clone(),
+                    dataset: state.dataset.clone(),
+                    label: layer.summary.name.clone(),
+                    plane: plane.index() as u8,
+                    level: level as u32,
                     cut,
                     tile_u,
                     tile_v,
-                    state.timepoint,
-                    &state.source_revision,
-                    state.label_revision,
-                    layer.color_domain.as_ref(),
-                    layer.identity_generation.as_deref(),
-                );
-                let cached = state.label_cache.borrow_mut().get(&url);
-                let tile = match cached {
-                    Some(tile) => tile,
-                    None if !fetch_missing => {
-                        complete = false;
-                        continue;
-                    }
-                    None => {
-                        let claim = RawLabelTileCache::claim_fetch(&state.label_cache, &url);
-                        if let Some(_claim) = claim {
-                            let bytes = match get_bytes(&url).await {
-                                Ok(bytes) => bytes,
-                                Err(error) => return Err(error),
-                            };
-                            cancellation.check()?;
-                            let tile = match newvolim_protocol::BinaryLabelTile::decode(&bytes) {
-                                Ok(tile) => tile,
-                                Err(error) => return Err(error),
-                            };
-                            let tile = state.label_cache.borrow_mut().insert(url.clone(), tile);
-                            tile
-                        } else {
-                            if !RawLabelTileCache::wait_for_fetch(&state.label_cache, &url).await {
-                                return Err(format!(
-                                    "shared label tile fetch ended without inserting {url}"
-                                ));
-                            }
-                            cancellation.check()?;
-                            let ready = state.label_cache.borrow_mut().get(&url);
-                            ready.ok_or_else(|| {
-                                format!("shared label tile notification omitted {url}")
-                            })?
-                        }
-                    }
+                    timepoint: state.timepoint,
+                    source_revision: state.source_revision.clone(),
+                    label_revision: state.label_content_revision,
                 };
-                let texture_key = format!(
-                    "{url}:selected={selection_key}:hovered={hover_key}:isolate={}",
-                    layer.isolate
-                );
-                let words = if plane_webgl_has_texture(canvas, &texture_key) {
-                    None
-                } else {
-                    let mut words = Vec::with_capacity(tile.ids.len() * 4);
-                    for id in &tile.ids {
-                        let visible_id = if layer.isolate && !layer.selected.contains(id) {
-                            0
-                        } else {
-                            *id
-                        };
-                        words.push(visible_id as u32);
-                        words.push((visible_id >> 32) as u32);
-                        words.push(
-                            u32::from(layer.selected.contains(id))
-                                | (u32::from(layer.hovered.contains(id)) << 1),
-                        );
-                        words.push(0);
-                    }
-                    Some(words.into())
-                };
-                let source_x = tile_u * EDGE;
-                let source_y = tile_v * EDGE;
-                let base_h0 = f64::from(source_x) * f64::from(state.shape_xyz[h_axis])
-                    / f64::from(level_shape[h_axis].max(1));
-                let base_h1 = f64::from(source_x + tile.interior_width)
-                    * f64::from(state.shape_xyz[h_axis])
-                    / f64::from(level_shape[h_axis].max(1));
-                let base_v0 = f64::from(source_y) * f64::from(state.shape_xyz[v_axis])
-                    / f64::from(level_shape[v_axis].max(1));
-                let base_v1 = f64::from(source_y + tile.interior_height)
-                    * f64::from(state.shape_xyz[v_axis])
-                    / f64::from(level_shape[v_axis].max(1));
-                let rect = [
-                    f64::from(pane_size[0]) * 0.5 + (base_h0 - focus[h_axis]) * scale[0],
-                    f64::from(pane_size[1]) * 0.5 + (base_v0 - focus[v_axis]) * scale[1],
-                    f64::from(pane_size[0]) * 0.5 + (base_h1 - focus[h_axis]) * scale[0],
-                    f64::from(pane_size[1]) * 0.5 + (base_v1 - focus[v_axis]) * scale[1],
-                ];
-                let tw = tile.texture_width as f32;
-                let th = tile.texture_height as f32;
-                output.push(RawPlaneTile {
-                    key: texture_key,
-                    values: RawTextureValues::Label(words),
-                    width: tile.texture_width,
-                    height: tile.texture_height,
-                    world_frame: [
-                        base_h0,
-                        base_v0,
-                        base_h1 - base_h0,
-                        0.0,
-                        0.0,
-                        base_v1 - base_v0,
-                    ],
-                    screen_frame: [
-                        rect[0] as f32,
-                        rect[1] as f32,
-                        (rect[2] - rect[0]) as f32,
-                        0.0,
-                        0.0,
-                        (rect[3] - rect[1]) as f32,
-                    ],
-                    window: [0.0, 1.0],
-                    color: [1.0; 3],
-                    opacity: layer.opacity,
-                    inverted: false,
-                    uv_rect: [
-                        tile.interior_x as f32 / tw,
-                        tile.interior_y as f32 / th,
-                        (tile.interior_x + tile.interior_width) as f32 / tw,
-                        (tile.interior_y + tile.interior_height) as f32 / th,
-                    ],
-                    outline: layer.outline,
+                let target = api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyLabelsRawPlaneTile,
+                >(
+                    &state.origin,
+                    &newvolim_api_contracts::endpoints::DatasetLabelTilePath {
+                        dataset: state.dataset.clone(),
+                        label: layer.summary.name.clone(),
+                        plane: plane.route_token().into(),
+                        level,
+                        cut,
+                        tile_u,
+                        tile_v,
+                    },
+                    &newvolim_protocol::LabelTileQuery {
+                        v: 0,
+                        t: state.timepoint,
+                        source_revision: Some(state.source_revision.clone()),
+                        label_revision: Some(state.label_content_revision),
+                        outline: false,
+                        selected: None,
+                        selected_entity: None,
+                        opacity: 1.0,
+                        z: 0,
+                        table: None,
+                        column: None,
+                        min: None,
+                        max: None,
+                        objects: None,
+                        toggled_only: false,
+                        review_revision: None,
+                        segment_map_revision: None,
+                        color_domain: None,
+                        identity_generation: None,
+                        fragments: false,
+                        gate: None,
+                        highlight_gate: None,
+                    },
+                )?;
+                let center_u = (f64::from(tile_u) + 0.5) * f64::from(EDGE);
+                let center_v = (f64::from(tile_v) + 0.5) * f64::from(EDGE);
+                let focus_u = focus[h_axis] * f64::from(level_shape[h_axis])
+                    / f64::from(state.shape_xyz[h_axis].max(1));
+                let focus_v = focus[v_axis] * f64::from(level_shape[v_axis])
+                    / f64::from(state.shape_xyz[v_axis].max(1));
+                planned.push(PlannedLabelTile {
+                    layer: layer_index,
+                    level_shape,
+                    tile_u,
+                    tile_v,
+                    target,
+                    key,
+                    priority: ((center_u - focus_u) / f64::from(EDGE)).powi(2)
+                        + ((center_v - focus_v) / f64::from(EDGE)).powi(2),
                 });
             }
         }
+    }
+
+    let mut missing = planned
+        .iter()
+        .filter(|tile| state.label_cache.get(&tile.key).is_none())
+        .cloned()
+        .collect::<Vec<_>>();
+    missing.sort_by(|left, right| left.priority.total_cmp(&right.priority));
+    if fetch_missing {
+        let count = ProgressivePlaneFetchPolicy::SHARED.count(missing.len(), fetch_limit);
+        let fetches = missing.into_iter().take(count).map(|tile| {
+            let cache = state.label_cache.clone();
+            let cancellation = cancellation.clone();
+            async move {
+                if cache.get(&tile.key).is_some() {
+                    return Ok(());
+                }
+                let claim = cache.claim_fetch(&tile.key);
+                if let Some(claim) = claim {
+                    let bytes = get_route_bytes(&tile.target)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    cancellation.check()?;
+                    let decoded = newvolim_protocol::BinaryLabelTile::decode(&bytes)?;
+                    claim.complete(Arc::new(decoded));
+                } else {
+                    if !cache.wait_for_fetch(&tile.key).await {
+                        return Err(format!(
+                            "shared label tile fetch ended without inserting {}",
+                            tile.target
+                        ));
+                    }
+                    cancellation.check()?;
+                    if cache.get(&tile.key).is_none() {
+                        return Err(format!(
+                            "shared label tile notification omitted {}",
+                            tile.target
+                        ));
+                    }
+                }
+                Ok::<(), String>(())
+            }
+        });
+        let outcomes = futures::stream::iter(fetches)
+            .buffer_unordered(ProgressivePlaneFetchPolicy::SHARED.concurrency)
+            .collect::<Vec<_>>()
+            .await;
+        if let Some(error) = outcomes.into_iter().find_map(Result::err) {
+            return Err(error.to_string());
+        }
+    }
+
+    let mut output = Vec::new();
+    let mut complete = true;
+    for planned in planned {
+        cancellation.check()?;
+        let Some(tile) = state.label_cache.get(&planned.key) else {
+            complete = false;
+            continue;
+        };
+        let layer = &state.labels[planned.layer];
+        let mut selected = layer.selected.iter().copied().collect::<Vec<_>>();
+        selected.sort_unstable();
+        let mut hovered = layer.hovered.iter().copied().collect::<Vec<_>>();
+        hovered.sort_unstable();
+        let texture_key = RawTextureKey::Label {
+            tile: planned.key.clone(),
+            selected,
+            hovered,
+            isolate: layer.isolate,
+        };
+        let words = if plane_webgl_has_texture(canvas, &texture_key.webgl_key()) {
+            None
+        } else {
+            let mut words = Vec::with_capacity(tile.ids.len() * 4);
+            for id in &tile.ids {
+                let visible_id = if layer.isolate && !layer.selected.contains(id) {
+                    0
+                } else {
+                    *id
+                };
+                words.push(visible_id as u32);
+                words.push((visible_id >> 32) as u32);
+                words.push(
+                    u32::from(layer.selected.contains(id))
+                        | (u32::from(layer.hovered.contains(id)) << 1),
+                );
+                words.push(0);
+            }
+            Some(words.into())
+        };
+        let source_x = planned.tile_u * EDGE;
+        let source_y = planned.tile_v * EDGE;
+        let base_h0 = f64::from(source_x) * f64::from(state.shape_xyz[h_axis])
+            / f64::from(planned.level_shape[h_axis].max(1));
+        let base_h1 = f64::from(source_x + tile.interior_width)
+            * f64::from(state.shape_xyz[h_axis])
+            / f64::from(planned.level_shape[h_axis].max(1));
+        let base_v0 = f64::from(source_y) * f64::from(state.shape_xyz[v_axis])
+            / f64::from(planned.level_shape[v_axis].max(1));
+        let base_v1 = f64::from(source_y + tile.interior_height)
+            * f64::from(state.shape_xyz[v_axis])
+            / f64::from(planned.level_shape[v_axis].max(1));
+        let lo = viewport.voxel_to_screen([base_h0, base_v0]);
+        let hi = viewport.voxel_to_screen([base_h1, base_v1]);
+        let rect = [lo[0], lo[1], hi[0], hi[1]];
+        let tw = tile.texture_width as f32;
+        let th = tile.texture_height as f32;
+        output.push(RawPlaneTile {
+            key: texture_key,
+            values: RawTextureValues::Label(words),
+            width: tile.texture_width,
+            height: tile.texture_height,
+            world_frame: [
+                base_h0,
+                base_v0,
+                base_h1 - base_h0,
+                0.0,
+                0.0,
+                base_v1 - base_v0,
+            ],
+            screen_frame: [
+                rect[0] as f32,
+                rect[1] as f32,
+                (rect[2] - rect[0]) as f32,
+                0.0,
+                0.0,
+                (rect[3] - rect[1]) as f32,
+            ],
+            window: [0.0, 1.0],
+            color: [1.0; 3],
+            opacity: layer.opacity,
+            inverted: false,
+            uv_rect: [
+                tile.interior_x as f32 / tw,
+                tile.interior_y as f32 / th,
+                (tile.interior_x + tile.interior_width) as f32 / tw,
+                (tile.interior_y + tile.interior_height) as f32 / th,
+            ],
+            outline: layer.outline,
+        });
     }
     Ok((output, complete))
 }
@@ -1036,11 +1195,12 @@ async fn fetch_source_chunk_requests(
     cache: &RawChunkCache,
     missing: &[RawChunkRequest],
     batch_generation: u64,
+    render_stream: newvolim_protocol::RenderStreamId,
     cancellation: &CancellationToken,
 ) -> Result<(), String> {
     cancellation.check()?;
     let mut owners = Vec::new();
-    let mut owner_claims = Vec::new();
+    let owner_claims = Rc::new(RefCell::new(HashMap::new()));
     let mut waiters = Vec::new();
     for request in missing {
         if cache.get(request).is_some() {
@@ -1048,7 +1208,9 @@ async fn fetch_source_chunk_requests(
         }
         if let Some(claim) = cache.claim_fetch(request) {
             owners.push(request.clone());
-            owner_claims.push(claim);
+            owner_claims
+                .borrow_mut()
+                .insert(RawChunkCache::key(request), claim);
         } else {
             waiters.push(request.clone());
         }
@@ -1068,17 +1230,24 @@ async fn fetch_source_chunk_requests(
             .or_default()
             .push(request.clone());
     }
-    let url = source_chunks_url(origin, dataset);
+    let target = api::route_target::<newvolim_api_contracts::endpoints::LegacyPortableSourceChunks>(
+        origin,
+        &newvolim_api_contracts::endpoints::DatasetPath {
+            dataset: dataset.to_owned(),
+        },
+        &newvolim_protocol::NoParameters {},
+    )?;
     let fetches = groups.into_iter().map(
         |((layer_id, level, source_index, source, plane, cut), requests)| {
-            let url = url.clone();
-            let cache = cache.clone();
+            let target = target.clone();
+            let owner_claims = owner_claims.clone();
             let cancellation = cancellation.clone();
             async move {
                 for batch in requests.chunks(CHUNKS_PER_REQUEST) {
                     cancellation.check()?;
                     let body = SourcePlaneChunksRequest {
                         batch_generation,
+                        render_stream,
                         source: source.clone(),
                         layer_id,
                         level,
@@ -1090,12 +1259,19 @@ async fn fetch_source_chunk_requests(
                             .map(|request| request.source.chunk_xyz)
                             .collect(),
                     };
-                    let bytes = post_bytes(&url, &body).await?;
+                    let bytes = post_route_bytes(&target, &body)
+                        .await
+                        .map_err(|error| error.to_string())?;
                     cancellation.check()?;
                     let chunks = source_chunks_from_le_bytes(&bytes, batch.len())?;
                     for (request, values) in batch.iter().zip(chunks) {
                         cancellation.check()?;
-                        cache.insert(request, values);
+                        let key = RawChunkCache::key(request);
+                        let claim = owner_claims
+                            .borrow_mut()
+                            .remove(&key)
+                            .ok_or("source chunk fetch lost its ownership claim")?;
+                        claim.complete(Arc::new(values));
                     }
                 }
                 Ok::<(), String>(())
@@ -1103,11 +1279,11 @@ async fn fetch_source_chunk_requests(
         },
     );
     let outcomes = futures::stream::iter(fetches)
-        .buffer_unordered(4)
+        .buffer_unordered(ProgressivePlaneFetchPolicy::SHARED.concurrency)
         .collect::<Vec<_>>()
         .await;
     if let Some(error) = outcomes.into_iter().find_map(Result::err) {
-        return Err(error);
+        return Err(error.to_string());
     }
     drop(owner_claims);
     for request in waiters {
@@ -1128,6 +1304,7 @@ pub(super) async fn fetch_chunk_requests(
     cache: &newvolim_residency::ChunkCache,
     missing: &[newvolim_residency::ChunkRequest],
     batch_generation: u64,
+    render_stream: newvolim_protocol::RenderStreamId,
 ) -> Result<(), String> {
     let mut owners = Vec::new();
     let mut waiters = Vec::new();
@@ -1135,14 +1312,14 @@ pub(super) async fn fetch_chunk_requests(
         if cache.get(request).is_some() {
             continue;
         }
-        if cache.claim_fetch(request) {
-            owners.push(request.clone());
+        if let Some(claim) = cache.claim_fetch(request) {
+            owners.push((request.clone(), claim));
         } else {
             waiters.push(request.clone());
         }
     }
     let mut groups = HashMap::<(u64, u32, u32, newvolim_protocol::SourceIdentity), Vec<_>>::new();
-    for request in &owners {
+    for (request, claim) in owners {
         groups
             .entry((
                 request.layer_id,
@@ -1151,28 +1328,43 @@ pub(super) async fn fetch_chunk_requests(
                 request.source.clone(),
             ))
             .or_default()
-            .push(request.clone());
+            .push((request, claim));
     }
-    let url = scene_chunks_url(origin, dataset);
+    let target = api::route_target::<newvolim_api_contracts::endpoints::LegacyPortableChunks>(
+        origin,
+        &newvolim_api_contracts::endpoints::DatasetPath {
+            dataset: dataset.to_owned(),
+        },
+        &newvolim_protocol::NoParameters {},
+    )?;
     let fetches = groups
         .into_iter()
         .map(|((layer_id, level, source_index, source), requests)| {
-            let url = url.clone();
-            let cache = cache.clone();
+            let target = target.clone();
             async move {
-                for batch in requests.chunks(CHUNKS_PER_REQUEST) {
+                let mut pending = requests;
+                while !pending.is_empty() {
+                    let rest = if pending.len() > CHUNKS_PER_REQUEST {
+                        pending.split_off(CHUNKS_PER_REQUEST)
+                    } else {
+                        Vec::new()
+                    };
+                    let batch = std::mem::replace(&mut pending, rest);
                     let body = SceneChunksRequest {
                         batch_generation,
+                        render_stream,
                         source: source.clone(),
                         layer_id,
                         level,
                         source_index,
-                        chunks: batch.iter().map(|request| request.chunk_xyz).collect(),
+                        chunks: batch.iter().map(|(request, _)| request.chunk_xyz).collect(),
                     };
-                    let bytes = post_bytes(&url, &body).await?;
+                    let bytes = post_route_bytes(&target, &body)
+                        .await
+                        .map_err(|error| error.to_string())?;
                     let chunks = chunks_from_le_bytes(&bytes, batch.len())?;
-                    for (request, words) in batch.iter().zip(chunks) {
-                        cache.insert(request, words);
+                    for ((_, claim), words) in batch.into_iter().zip(chunks) {
+                        claim.complete(words);
                     }
                 }
                 Ok::<(), String>(())
@@ -1182,14 +1374,11 @@ pub(super) async fn fetch_chunk_requests(
     // three-colour image takes one network/decode round rather than three, without letting an
     // unusually large composite fan out unbounded work on the server.
     let outcomes = futures::stream::iter(fetches)
-        .buffer_unordered(4)
+        .buffer_unordered(ProgressivePlaneFetchPolicy::SHARED.concurrency)
         .collect::<Vec<_>>()
         .await;
     if let Some(error) = outcomes.into_iter().find_map(Result::err) {
-        for request in &owners {
-            cache.abandon_fetch(request);
-        }
-        return Err(error);
+        return Err(error.to_string());
     }
     for request in waiters {
         if !cache.wait_fetch(&request).await || cache.get(&request).is_none() {

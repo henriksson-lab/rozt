@@ -1,16 +1,35 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{
+    apply_channel_edit, apply_layer_visibility, default_slice_axis, SocketRequest,
+    MAX_SOCKET_REQUEST_BYTES, PALACE_REFINEMENT_IDLE, REQUEST_VIEW_SCOPE,
+};
+use super::{
+    current_view_scope, endpoints, header, is_dataset_name, is_unrenderable, movie_job, mpsc,
+    oneshot, palace_native_scalar_request, portable_orthogonal_slice_pngs_for_view,
+    read_array_info, read_dataset_metadata, render_local_zarr_orthogonal_at_png,
+    render_volume_frame, scoped_blocking, AppState, Arc, BinaryRouteResponse, BinaryVolumeFrame,
+    CameraControls, CanonicalApiError, Duration, FeatureStore, FrameCacheTelemetry, FrameJob,
+    FrameProgress, FrameRenderer, FrameRequest, FrameSize, FrameSocketControlReply, FrameTimings,
+    HashMap, HashSet, HeaderValue, InstalledVolumeScene, Instant, Json, LocalSession, MarkerSet,
+    ObjectOverlayRequest, Ordering, PalaceNativeConfig, PalaceNativeService, Path, PathBuf,
+    PendingJobs, PersistentRefineResult, PreparedSceneBuilder, PreparedScientificScene,
+    RefinementTelemetry, RenderCompletion, RenderDispatchCommand, RenderOutput, RenderStageRelease,
+    RenderView, RenderedFrame, RenderedOrthogonal, RenderedRefinement, Response,
+    SelectedLabel3dRequest, SessionId, SocketRenderCompletion, State, StatusCode, VolumeImageCodec,
+    VolumeRenderIntent, VolumeRenderWork, WebSocket, WebSocketUpgrade, MAX_FRAME_PIXELS,
+    PALACE_REFINEMENT_BUDGET,
+};
 use crate::pending_jobs::{PENDING_SESSION_LIMIT_MESSAGE, SUPERSEDED_MESSAGE};
+use axum::response::IntoResponse;
 
 pub(super) async fn render_frame(
     State(state): State<AppState>,
     Json(request): Json<FrameRequest>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
+) -> Result<BinaryRouteResponse<endpoints::RenderFrame>, CanonicalApiError> {
     if request.view != RenderView::Volume {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "HTTP /v1/frame returns one volume image; use WebSocket for orthogonal frames".into(),
-        ));
+        )));
     }
     // Stateless HTTP callers share the anonymous session. WebSocket connections receive a
     // unique server-assigned session below, which prevents cross-connection supersession.
@@ -53,7 +72,7 @@ pub(super) async fn render_frame(
             "could not encode render timing header".to_owned(),
         )
     })?;
-    Ok((
+    BinaryRouteResponse::<endpoints::RenderFrame>::from_parts(
         [
             (
                 header::CONTENT_TYPE,
@@ -65,7 +84,7 @@ pub(super) async fn render_frame(
             ),
         ],
         rendered.png,
-    ))
+    )
 }
 
 /// Shares admission, extent, source authorization, and renderer controls across HTTP and
@@ -75,7 +94,7 @@ pub(super) async fn enqueue_render(
     state: &AppState,
     session_id: SessionId,
     request: FrameRequest,
-) -> Result<RenderOutput, (StatusCode, String)> {
+) -> Result<RenderOutput, CanonicalApiError> {
     let intent = request.render_intent;
     enqueue_render_work(
         state,
@@ -93,18 +112,18 @@ async fn enqueue_render_work(
     request: FrameRequest,
     render_work: VolumeRenderWork,
     prepared_scene: Option<Arc<std::sync::OnceLock<Result<PreparedScientificScene, String>>>>,
-) -> Result<RenderOutput, (StatusCode, String)> {
+) -> Result<RenderOutput, CanonicalApiError> {
     let session_started = Instant::now();
     validate_render_extent(request.width, request.height, request.view)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     if request.slice_axis > 2 {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "sliceAxis must be 0, 1, or 2".to_owned(),
-        ));
+        )));
     }
     let size = FrameSize::new(request.width, request.height)
-        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+        .map_err(|error| CanonicalApiError::new(StatusCode::BAD_REQUEST, error.to_string()))?;
     let controls = CameraControls {
         orbit_delta: [request.orbit_x, request.orbit_y],
         zoom: request.zoom,
@@ -115,39 +134,39 @@ async fn enqueue_render_work(
     let controls = match request.view {
         RenderView::Volume => controls
             .validate()
-            .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?,
+            .map_err(|error| CanonicalApiError::new(StatusCode::BAD_REQUEST, error.to_string()))?,
         RenderView::Orthogonal => {
             if slice_zooms
                 .iter()
                 .any(|zoom| !zoom.is_finite() || *zoom < 0.25)
             {
-                return Err((
+                return Err(CanonicalApiError::from((
                     StatusCode::BAD_REQUEST,
                     "2D zoom must be finite and at least 0.25".to_owned(),
-                ));
+                )));
             }
             if controls.focus_xyz.is_some_and(|focus| {
                 focus
                     .iter()
                     .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
             }) {
-                return Err((
+                return Err(CanonicalApiError::from((
                     StatusCode::BAD_REQUEST,
                     "2D focus must be normalized to finite values in 0..=1".to_owned(),
-                ));
+                )));
             }
             controls
         }
     };
-    let crosshair =
-        request_crosshair(&request).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    let crosshair = request_crosshair(&request)
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let root = state.resolve_dataset(&request.dataset)?;
     let feature_root = state.resolve_features(&request.dataset)?;
     let captured_session = Some(
         state
             .sessions
             .session_for(&request.dataset, &root)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
+            .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?,
     );
     let session_prepare_ms = session_started.elapsed().as_secs_f64() * 1_000.0;
     let (response, response_receiver) = oneshot::channel();
@@ -235,30 +254,32 @@ pub(super) fn request_crosshair(request: &FrameRequest) -> Result<Option<[u32; 3
 pub(super) fn resolve_frame_dataset(
     datasets: &HashMap<String, PathBuf>,
     dataset: &str,
-) -> Result<PathBuf, (StatusCode, String)> {
+) -> Result<PathBuf, CanonicalApiError> {
     if !is_dataset_name(dataset) {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
             "frame dataset name is invalid".to_owned(),
-        ));
+        )));
     }
     datasets.get(dataset).cloned().ok_or_else(|| {
-        (
+        CanonicalApiError::from((
             StatusCode::NOT_FOUND,
             "unknown configured frame dataset".to_owned(),
-        )
+        ))
     })
 }
 
 pub(super) async fn frame_socket(
     upgrade: WebSocketUpgrade,
     State(state): State<AppState>,
-) -> impl IntoResponse {
+) -> Response {
     let session_id = SessionId(state.next_session_id.fetch_add(1, Ordering::Relaxed));
     let scope = current_view_scope();
-    upgrade.on_upgrade(move |socket| {
-        REQUEST_VIEW_SCOPE.scope(scope, serve_frame_socket(socket, state, session_id))
-    })
+    upgrade
+        .on_upgrade(move |socket| {
+            REQUEST_VIEW_SCOPE.scope(scope, serve_frame_socket(socket, state, session_id))
+        })
+        .into_response()
 }
 
 fn spawn_socket_render(
@@ -394,13 +415,7 @@ async fn send_socket_volume(
         color: rendered.png,
         depth: rendered.ray_distance_pfm,
     };
-    let bytes = frame.encode().map_err(|message| {
-        axum::Error::new(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            message,
-        ))
-    })?;
-    socket.send(Message::Binary(bytes.into())).await
+    crate::websocket_contract::send_ws_binary::<endpoints::FrameSocket>(socket, &frame).await
 }
 
 /// Receive camera changes while Palace is refining. One settled request may produce a first
@@ -420,77 +435,55 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
 
     loop {
         tokio::select! {
-        message = socket.recv() => {
-        let Some(message) = message else { break };
-        let message = match message {
-            Ok(Message::Text(text)) => {
-                if text.len() > MAX_SOCKET_REQUEST_BYTES {
-                    if send_socket_error(
-                        &mut socket,
-                        None,
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "frame request is too large",
-                    )
-                    .await
-                    .is_err()
-                    {
-                        break;
+        message = crate::websocket_contract::receive_ws::<endpoints::FrameSocket>(
+            &mut socket,
+            MAX_SOCKET_REQUEST_BYTES,
+        ) => {
+            let Some(message) = message else { break };
+            let request = match message {
+                Ok(crate::websocket_contract::InboundWebSocket::Text(request)) => request,
+                Ok(crate::websocket_contract::InboundWebSocket::Binary(
+                    newvolim_protocol::FrameSocketBinaryCommand::SetVolumeScene(message),
+                )) => {
+                    if let Some(existing) = volume_scenes.get(&message.scene_revision) {
+                        if existing.scene != message.scene
+                            && send_socket_error(
+                                &mut socket,
+                                None,
+                                StatusCode::CONFLICT,
+                                "volume scene revision was reused with different state",
+                            )
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    } else {
+                        volume_scenes.insert(
+                            message.scene_revision,
+                            InstalledVolumeScene {
+                                scene: message.scene,
+                                prepared: Arc::new(std::sync::OnceLock::new()),
+                            },
+                        );
                     }
                     continue;
                 }
-                text
-            }
-            Ok(Message::Binary(bytes)) => {
-                let kind = bytes.get(6).copied();
-                if kind == Some(2) {
-                    match newvolim_protocol::BinarySetVolumeScene::decode(&bytes) {
-                        Ok(message) => {
-                            if let Some(existing) = volume_scenes.get(&message.scene_revision) {
-                                if existing.scene != message.scene {
-                                    if send_socket_error(
-                                        &mut socket,
-                                        None,
-                                        StatusCode::CONFLICT,
-                                        "volume scene revision was reused with different state",
-                                    ).await.is_err() { break; }
-                                }
-                            } else {
-                                volume_scenes.insert(message.scene_revision, InstalledVolumeScene {
-                                    scene: message.scene,
-                                    prepared: Arc::new(std::sync::OnceLock::new()),
-                                });
-                            }
-                            continue;
-                        }
-                        Err(error) => {
-                            eprintln!("binary SetVolumeScene rejected: {error}");
-                            if send_socket_error(&mut socket, None, StatusCode::BAD_REQUEST, &error)
-                                .await.is_err() { break; }
-                            continue;
-                        }
-                    }
-                }
-                if kind == Some(3) {
-                    let camera = match newvolim_protocol::BinaryRenderVolume::decode(&bytes) {
-                        Ok(camera) => camera,
-                        Err(error) => {
-                            if send_socket_error(&mut socket, None, StatusCode::BAD_REQUEST, &error)
-                                .await.is_err() { break; }
-                            continue;
-                        }
-                    };
+                Ok(crate::websocket_contract::InboundWebSocket::Binary(
+                    newvolim_protocol::FrameSocketBinaryCommand::RenderVolume(camera),
+                )) => {
                     let Some(installed) = volume_scenes.get(&camera.scene_revision).cloned() else {
-                        eprintln!(
-                            "binary RenderVolume references unknown scene revision {}; installed revisions: {:?}",
-                            camera.scene_revision,
-                            volume_scenes.keys().collect::<Vec<_>>()
-                        );
                         if send_socket_error(
                             &mut socket,
                             Some(camera.request_id),
                             StatusCode::CONFLICT,
                             "unknown volume scene revision",
-                        ).await.is_err() { break; }
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
                         continue;
                     };
                     let request = FrameRequest {
@@ -526,120 +519,121 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                         VolumeRenderWork::Present(request.render_intent)
                     };
                     active = Some(spawn_socket_render(
-                        state.clone(), session_id, generation, request, false, 0,
-                        RefinementTelemetry::default(), work, installed.prepared, None,
+                        state.clone(),
+                        session_id,
+                        generation,
+                        request,
+                        false,
+                        0,
+                        RefinementTelemetry::default(),
+                        work,
+                        installed.prepared,
+                        None,
                         completed_tx.clone(),
                     ));
                     continue;
                 }
-                if send_socket_error(
-                    &mut socket,
-                    None,
-                    StatusCode::BAD_REQUEST,
-                    "unknown binary frame message",
-                ).await.is_err() { break; }
-                continue;
-            }
-            Ok(Message::Close(_)) => break,
-            Ok(_) => {
-                if send_socket_error(
-                    &mut socket,
-                    None,
-                    StatusCode::BAD_REQUEST,
-                    "frame request must be JSON text",
-                )
-                .await
-                .is_err()
-                {
-                    break;
+                Ok(crate::websocket_contract::InboundWebSocket::Closed) => break,
+                Ok(crate::websocket_contract::InboundWebSocket::Control) => continue,
+                Err(error) => {
+                    if send_socket_error(&mut socket, None, StatusCode::BAD_REQUEST, &error)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            Err(_) => break,
-        };
-        match serde_json::from_str::<SocketRequest>(&message) {
-            Ok(SocketRequest::Channel(edit)) => {
-                let request_id = edit.request_id;
-                let dataset = edit.dataset.clone();
-                let reply = match apply_channel_edit(&state, edit.dataset, edit.edit).await {
-                    Ok(layers) => serde_json::to_string(&FrameSocketControlReply::Channels {
-                        request_id,
-                        dataset,
-                        layers,
-                    })
-                    .expect("FrameSocketControlReply is serializable"),
-                    Err((status, message)) => {
-                        if send_socket_error(&mut socket, Some(request_id), status, &message)
+            };
+            match request {
+                SocketRequest::Channel(edit) => {
+                    let request_id = edit.request_id;
+                    let dataset = edit.dataset.clone();
+                    match apply_channel_edit(&state, edit.dataset, edit.edit).await {
+                        Ok(layers) => {
+                            let reply = FrameSocketControlReply::Channels {
+                                request_id,
+                                dataset,
+                                layers,
+                            };
+                            if crate::websocket_contract::send_ws_text::<endpoints::FrameSocket>(
+                                &mut socket,
+                                &reply,
+                            )
                             .await
                             .is_err()
-                        {
-                            break;
-                        }
-                        continue;
-                    }
-                };
-                if socket.send(Message::Text(reply.into())).await.is_err() {
-                    break;
-                }
-                continue;
-            }
-            Ok(SocketRequest::Visibility(edit)) => {
-                let request_id = edit.request_id;
-                let dataset = edit.dataset.clone();
-                let reply =
-                    match apply_layer_visibility(&state, edit.dataset, edit.layer_id, edit.visible)
-                        .await
-                    {
-                        Ok(layers) => serde_json::to_string(&FrameSocketControlReply::Channels {
-                            request_id,
-                            dataset,
-                            layers,
-                        })
-                        .expect("FrameSocketControlReply is serializable"),
-                        Err((status, message)) => {
-                            if send_socket_error(&mut socket, Some(request_id), status, &message)
-                                .await
-                                .is_err()
                             {
                                 break;
                             }
-                            continue;
                         }
-                    };
-                if socket.send(Message::Text(reply.into())).await.is_err() {
-                    break;
+                        Err(error) => {
+                            let (status, message) = error.into_parts();
+                            if send_socket_error(
+                                &mut socket,
+                                Some(request_id),
+                                status,
+                                &message,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
                 }
-                continue;
-            }
-            Ok(SocketRequest::Frame(request)) => {
-                if send_socket_error(
-                    &mut socket,
-                    Some(request.request_id),
-                    StatusCode::BAD_REQUEST,
-                    "JSON frame requests were removed; use SetVolumeScene and RenderVolume binary messages",
-                )
-                .await
-                .is_err()
-                {
-                    break;
+                SocketRequest::Visibility(edit) => {
+                    let request_id = edit.request_id;
+                    let dataset = edit.dataset.clone();
+                    match apply_layer_visibility(&state, edit.dataset, edit.layer_id, edit.visible)
+                        .await
+                    {
+                        Ok(layers) => {
+                            let reply = FrameSocketControlReply::Channels {
+                                request_id,
+                                dataset,
+                                layers,
+                            };
+                            if crate::websocket_contract::send_ws_text::<endpoints::FrameSocket>(
+                                &mut socket,
+                                &reply,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            let (status, message) = error.into_parts();
+                            if send_socket_error(
+                                &mut socket,
+                                Some(request_id),
+                                status,
+                                &message,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
                 }
-                continue;
-            }
-            Err(error) => {
-                if send_socket_error(
-                    &mut socket,
-                    None,
-                    StatusCode::BAD_REQUEST,
-                    &format!("invalid frame request: {error}"),
-                )
-                .await
-                .is_err()
-                {
-                    break;
+                SocketRequest::Frame(request) => {
+                    if send_socket_error(
+                        &mut socket,
+                        Some(request.request_id),
+                        StatusCode::BAD_REQUEST,
+                        "JSON frame requests were removed; use SetVolumeScene and RenderVolume binary messages",
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break;
+                    }
                 }
-                continue;
             }
-        }
         }
         Some(completion) = completed_rx.recv() => {
             if completion.generation != generation {
@@ -768,7 +762,8 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                     }
                 }
                 Ok(RenderOutput::Orthogonal(_)) => unreachable!("orthogonal socket requests are rejected"),
-                Err((status, message)) => {
+                Err(error) => {
+                    let (status, message) = error.into_parts();
                     if completion.work == VolumeRenderWork::Refine
                         && completion.refinement_passes == 0
                         && completion.request.render_intent == VolumeRenderIntent::Final
@@ -829,13 +824,7 @@ async fn send_socket_error(
             None
         },
     };
-    socket
-        .send(Message::Text(
-            serde_json::to_string(&error)
-                .expect("FrameSocketControlReply is serializable")
-                .into(),
-        ))
-        .await
+    crate::websocket_contract::send_ws_text::<endpoints::FrameSocket>(socket, &error).await
 }
 
 /// Owns the Palace admission boundary. Exactly one job may be in its serialized GPU stage, while

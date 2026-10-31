@@ -1,26 +1,91 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::feature_store::Label3dMode;
+use super::http_client::{get_route, post_route};
+use super::{
+    api, apply_saved_pane, camera, effective_placement, instance_overlays, load_gate, save_gate,
+    save_pane_preset, spawn_local, Camera, DatasetCommand, FeatureCommand, GateEditorState,
+    HashMap, HashSet, MeasurementLut, ObjectDisplayMode, Renderer, Session,
+    WorkspaceRequestIdentity,
+};
+use crate::api::{
+    route_target, AnalysisView, GateClause, GatePlotKind, LabelInspection, MovieCamera,
+    MovieChannelState, MovieLabelState, MovieLayerKind, MovieLayerState, MovieOverlayState,
+    MovieProjection, MovieSelectedLabel3dMode, PerPlane, SavedChannelWindow, SavedGatePlot,
+    SavedImageInstance, SceneSnapshot, ViewerSnapshot, WorkspaceView, VIEWER_SNAPSHOT_VERSION,
+};
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
+
+fn movie_label_mode(value: Label3dMode) -> MovieSelectedLabel3dMode {
+    match value {
+        Label3dMode::Hidden => MovieSelectedLabel3dMode::None,
+        Label3dMode::Filled { .. } => MovieSelectedLabel3dMode::Filled,
+        Label3dMode::Surface {
+            exclude_volume_boundary: false,
+            ..
+        } => MovieSelectedLabel3dMode::SurfaceEdge,
+        Label3dMode::Surface {
+            exclude_volume_boundary: true,
+            ..
+        } => MovieSelectedLabel3dMode::SurfaceInner,
+    }
+}
+fn label_mode_from_movie(value: MovieSelectedLabel3dMode) -> Label3dMode {
+    match value {
+        MovieSelectedLabel3dMode::None => Label3dMode::Hidden,
+        MovieSelectedLabel3dMode::Filled => Label3dMode::Filled { shaded: true },
+        MovieSelectedLabel3dMode::SurfaceEdge => Label3dMode::Surface {
+            exclude_volume_boundary: false,
+            shaded: true,
+        },
+        MovieSelectedLabel3dMode::SurfaceInner => Label3dMode::Surface {
+            exclude_volume_boundary: true,
+            shaded: true,
+        },
+    }
+}
 
 impl Session {
     pub(super) fn refresh_annotation_snapshots(self, dataset: String) {
-        let origin = self.origin.get_untracked();
+        let Some(identity) = self.workspace_request_identity() else {
+            return;
+        };
+        let segmentation = self.segmentation_store();
         spawn_local(async move {
-            match get_json::<Vec<AnnotationSnapshotSummary>>(&annotation_snapshots_url(
-                &origin, &dataset,
-            ))
-            .await
-            {
-                Ok(snapshots) => self.segmentation.snapshots.set(snapshots),
-                Err(message) => self.fail(message),
+            let result = async {
+                let target = api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyAnnotationSnapshotsList,
+                >(
+                    &identity.origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath { dataset },
+                    &newvolim_protocol::NoParameters {},
+                )?;
+                get_route(&target).await
+            }
+            .await;
+            match result {
+                Ok(snapshots) if self.accepts_workspace_request(&identity) => {
+                    segmentation.apply(super::SegmentationCommand::SnapshotsLoaded(snapshots))
+                }
+                Ok(_) => {}
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.fail(message.to_string())
+                }
+                Err(_) => {}
             }
         });
     }
 
     pub(super) fn current_scientific_scene(self) -> SceneSnapshot {
-        let image_layers = self.workspace.layers.get_untracked();
-        let channel_windows = self.workspace.slice_windows.get_untracked();
-        let volume_exclusions = self.workspace.volume_channel_exclusions.get_untracked();
-        let volume_isosurfaces = self.workspace.volume_channel_isosurfaces.get_untracked();
+        let image_layers = self.workspace_store().layers.get_untracked();
+        let channel_windows = self.workspace_store().slice_windows.get_untracked();
+        let volume_exclusions = self
+            .workspace_store()
+            .volume_channel_exclusions
+            .get_untracked();
+        let volume_isosurfaces = self
+            .workspace_store()
+            .volume_channel_isosurfaces
+            .get_untracked();
         let channels = image_layers
             .iter()
             .flat_map(|layer| {
@@ -90,8 +155,8 @@ impl Session {
             })
             .collect::<Vec<_>>();
         layers.extend(
-            self.features
-                .label_layers
+            self.feature_store()
+                .label_layers()
                 .get_untracked()
                 .iter()
                 .map(|layer| MovieLayerState {
@@ -106,8 +171,8 @@ impl Session {
                 }),
         );
         layers.extend(
-            self.measurements
-                .object_layers
+            self.measurement_store()
+                .object_layers()
                 .get_untracked()
                 .iter()
                 .map(|layer| MovieLayerState {
@@ -121,23 +186,27 @@ impl Session {
                     filter_revision: None,
                 }),
         );
-        layers.extend(self.annotations.layers.get_untracked().iter().map(|layer| {
-            MovieLayerState {
-                stable_key: format!(
-                    "annotation:{}:{}",
-                    self.annotations.instance.get_untracked(),
-                    layer.id
-                ),
-                kind: MovieLayerKind::Annotation,
-                source_dataset: None,
-                source_revision: None,
-                visible: layer.visible,
-                opacity: self.annotations.opacity.get_untracked() as f32,
-                style_revision: None,
-                filter_revision: None,
-            }
-        }));
-        for (key, visible) in self.annotations.visibility.get_untracked() {
+        layers.extend(
+            self.annotation_store()
+                .layers
+                .get_untracked()
+                .iter()
+                .map(|layer| MovieLayerState {
+                    stable_key: format!(
+                        "annotation:{}:{}",
+                        self.annotation_store().instance.get_untracked(),
+                        layer.id
+                    ),
+                    kind: MovieLayerKind::Annotation,
+                    source_dataset: None,
+                    source_revision: None,
+                    visible: layer.visible,
+                    opacity: self.annotation_store().opacity.get_untracked() as f32,
+                    style_revision: None,
+                    filter_revision: None,
+                }),
+        );
+        for (key, visible) in self.annotation_store().visibility.get_untracked() {
             if !layers.iter().any(|l| l.stable_key == key) {
                 layers.push(MovieLayerState {
                     stable_key: key,
@@ -151,10 +220,10 @@ impl Session {
                 });
             }
         }
-        let camera = self.camera.get_untracked();
+        let camera = self.presentation_store().camera().get_untracked();
         let label_styles = self
-            .features
-            .label_layers
+            .feature_store()
+            .label_layers()
             .get_untracked()
             .into_iter()
             .map(|layer| MovieLabelState {
@@ -169,47 +238,31 @@ impl Session {
                 isolate: layer.isolate,
                 toggled_only: layer.toggled_only,
                 selected_ids: layer.selections().map(|value| value.id).collect(),
-                selected_3d_mode: if !layer.highlight_selected_3d {
-                    MovieSelectedLabel3dMode::None
-                } else if !layer.selected_surface_only {
-                    MovieSelectedLabel3dMode::Filled
-                } else if layer.selected_surface_excludes_volume_boundary {
-                    MovieSelectedLabel3dMode::SurfaceInner
-                } else {
-                    MovieSelectedLabel3dMode::SurfaceEdge
-                },
-                all_3d_mode: if !layer.show_all_3d {
-                    MovieSelectedLabel3dMode::None
-                } else if !layer.all_3d_surface_only {
-                    MovieSelectedLabel3dMode::Filled
-                } else if layer.all_3d_excludes_volume_boundary {
-                    MovieSelectedLabel3dMode::SurfaceInner
-                } else {
-                    MovieSelectedLabel3dMode::SurfaceEdge
-                },
+                selected_3d_mode: movie_label_mode(layer.selected_3d),
+                all_3d_mode: movie_label_mode(layer.all_3d),
                 selected_3d_color: layer.selected_3d_color,
-                shade_selected_3d: layer.shade_selected_3d,
-                shade_all_3d: layer.shade_all_3d,
+                shade_selected_3d: layer.selected_3d.shaded(),
+                shade_all_3d: layer.all_3d.shaded(),
             })
             .collect();
         SceneSnapshot {
             camera: MovieCamera {
                 orientation: camera.orientation,
-                focus_xyz: self.workspace.focus.get_untracked(),
+                focus_xyz: self.workspace_store().focus.get_untracked(),
                 zoom: camera.zoom,
                 projection: MovieProjection::Orthographic,
             },
-            timepoint: self.workspace.timepoint.get_untracked(),
+            timepoint: self.workspace_store().timepoint.get_untracked(),
             channels,
             layers,
             label_styles,
             object_overlays: self.object_overlay_requests(),
-            slices_xyz: self.workspace.focus.get_untracked(),
-            depth_scale: self.depth_scale.get_untracked(),
+            slices_xyz: self.workspace_store().focus.get_untracked(),
+            depth_scale: self.dataset_runtime().depth_scale().get_untracked(),
             overlays: MovieOverlayState {
                 scale_bar: false,
                 scale_unit: self
-                    .workspace
+                    .workspace_store()
                     .spatial_units
                     .get_untracked()
                     .into_iter()
@@ -226,39 +279,59 @@ impl Session {
     }
 
     pub(super) fn apply_scientific_scene(self, scene: SceneSnapshot, movie_preview: bool) {
-        if movie_preview && self.renderer.get_untracked() == Renderer::Browser {
-            self.renderer.set(Renderer::Server);
+        if movie_preview
+            && self.presentation_store().renderer().get_untracked() == Renderer::Browser
+        {
+            self.presentation_store()
+                .apply(super::PresentationCommand::RendererSelected(
+                    Renderer::Server,
+                ));
             self.notice.set(Some(
                 "Movie preview uses the deterministic server renderer".into(),
             ));
         }
         if movie_preview {
-            self.presentation.movie_frame_scene.set(Some(scene.clone()));
+            self.presentation_store()
+                .apply(super::PresentationCommand::MovieFrameEvaluated(Some(
+                    scene.clone(),
+                )));
         }
-        self.camera.set(Camera {
-            orientation: scene.camera.orientation,
-            zoom: scene.camera.zoom,
-            roll_degrees: 0.0,
-        });
-        self.workspace.focus.set(scene.camera.focus_xyz);
+        self.presentation_store()
+            .apply(super::PresentationCommand::CameraChanged(Camera {
+                orientation: scene.camera.orientation,
+                zoom: scene.camera.zoom,
+                roll_degrees: 0.0,
+            }));
+        self.workspace_store()
+            .commands()
+            .dispatch(DatasetCommand::FocusMoved(scene.camera.focus_xyz));
         // Explicit saved focus must survive the first image-shape response.
-        self.navigation_seeded.set_value(true);
-        self.workspace.crosshair.set(
-            scene
-                .camera
-                .focus_xyz
-                .map(|value| value.max(0.0).floor() as u32),
-        );
-        self.depth_scale.set(scene.depth_scale);
-        self.workspace.timepoint.set(
-            scene.timepoint.min(
-                self.workspace
-                    .timepoint_count
-                    .get_untracked()
-                    .saturating_sub(1),
-            ),
-        );
-        self.workspace.layers.update(|layers| {
+        self.dataset_runtime()
+            .apply(super::DatasetRuntimeCommand::NavigationSeeded);
+        self.workspace_store()
+            .commands()
+            .dispatch(DatasetCommand::CrosshairMoved(
+                scene
+                    .camera
+                    .focus_xyz
+                    .map(|value| value.max(0.0).floor() as u32),
+            ));
+        self.dataset_runtime()
+            .apply(super::DatasetRuntimeCommand::DepthScaleChanged(
+                scene.depth_scale,
+            ));
+        self.workspace_store()
+            .commands()
+            .dispatch(DatasetCommand::TimepointSelected(
+                scene.timepoint.min(
+                    self.workspace_store()
+                        .timepoint_count
+                        .get_untracked()
+                        .saturating_sub(1),
+                ),
+            ));
+        let mut layers = self.workspace_store().layers.get_untracked();
+        {
             for layer in layers.iter_mut() {
                 let source = layer.dataset_id.as_str();
                 let layer_key = format!("image:{}", layer.instance_id);
@@ -289,11 +362,12 @@ impl Session {
                     }
                 }
             }
-        });
+        }
+        self.workspace_store().image_layers_loaded(layers);
         let mut exclusions = HashSet::new();
         let mut isosurfaces = HashMap::new();
         let mut applied_windows = Vec::new();
-        for layer in self.workspace.layers.get_untracked().iter() {
+        for layer in self.workspace_store().layers.get_untracked().iter() {
             let source = layer.dataset_id.as_str();
             let layer_key = format!("image:{}", layer.instance_id);
             for channel in &layer.channels {
@@ -322,129 +396,117 @@ impl Session {
                 }
             }
         }
-        self.workspace.slice_windows.update(|windows| {
-            for (key, window) in applied_windows {
-                windows.insert(key, window);
+        self.workspace_store()
+            .slice_windows_extended(applied_windows);
+        self.workspace_store()
+            .volume_rendering_restored(exclusions, isosurfaces);
+        for layer in self.feature_store().label_layers().get_untracked() {
+            let mut presentation = layer.clone().into_domains().2;
+            if let Some(state) = scene
+                .layers
+                .iter()
+                .find(|state| state.stable_key == format!("label:{}", layer.summary.name))
+            {
+                presentation.visible = state.visible;
+                presentation.opacity = f64::from(state.opacity);
             }
-        });
-        self.workspace.volume_channel_exclusions.set(exclusions);
-        self.workspace.volume_channel_isosurfaces.set(isosurfaces);
-        self.features.label_layers.update(|layers| {
-            for layer in layers {
-                if let Some(state) = scene
-                    .layers
+            if let Some(style) = scene
+                .label_styles
+                .iter()
+                .find(|style| style.stable_key == format!("label:{}", layer.summary.name))
+            {
+                presentation.color_domain = style
+                    .color_domain
+                    .as_deref()
+                    .and_then(|value| ngff_label_map::DomainId::new(value.to_owned()).ok());
+                presentation.outline = style.outline;
+                presentation.hover_outline = style.hover_outline;
+                presentation.show_fragments = style.show_fragments;
+                presentation.isolate = style.isolate;
+                presentation.toggled_only = style.toggled_only;
+                let mut selected = style
+                    .selected_ids
                     .iter()
-                    .find(|state| state.stable_key == format!("label:{}", layer.summary.name))
-                {
-                    layer.visible = state.visible;
-                    layer.opacity = f64::from(state.opacity);
-                }
-                if let Some(style) = scene
-                    .label_styles
-                    .iter()
-                    .find(|style| style.stable_key == format!("label:{}", layer.summary.name))
-                {
-                    layer.color_domain = style
-                        .color_domain
-                        .as_deref()
-                        .and_then(|value| ngff_label_map::DomainId::new(value.to_owned()).ok());
-                    layer.outline = style.outline;
-                    layer.hover_outline = style.hover_outline;
-                    layer.show_fragments = style.show_fragments;
-                    layer.isolate = style.isolate;
-                    layer.toggled_only = style.toggled_only;
-                    let mut selected = style
-                        .selected_ids
-                        .iter()
-                        .copied()
-                        .map(|id| LabelInspection {
-                            id,
-                            name: None,
-                            acronym: None,
-                            fragment: None,
-                            segment_map_revision: None,
-                            stored_entity: None,
-                            display_entity: None,
-                            related_entities: Default::default(),
-                        })
-                        .collect::<Vec<_>>();
-                    layer.selected = selected.pop();
-                    layer.additional_selected = selected;
-                    layer.highlight_selected_3d =
-                        style.selected_3d_mode != MovieSelectedLabel3dMode::None;
-                    layer.selected_surface_only = matches!(
-                        style.selected_3d_mode,
-                        MovieSelectedLabel3dMode::SurfaceEdge
-                            | MovieSelectedLabel3dMode::SurfaceInner
-                    );
-                    layer.selected_surface_excludes_volume_boundary =
-                        style.selected_3d_mode == MovieSelectedLabel3dMode::SurfaceInner;
-                    layer.show_all_3d = style.all_3d_mode != MovieSelectedLabel3dMode::None;
-                    layer.all_3d_surface_only = matches!(
-                        style.all_3d_mode,
-                        MovieSelectedLabel3dMode::SurfaceEdge
-                            | MovieSelectedLabel3dMode::SurfaceInner
-                    );
-                    layer.all_3d_excludes_volume_boundary =
-                        style.all_3d_mode == MovieSelectedLabel3dMode::SurfaceInner;
-                    layer.selected_3d_color = style.selected_3d_color;
-                    layer.shade_selected_3d = style.shade_selected_3d;
-                    layer.shade_all_3d = style.shade_all_3d;
-                }
+                    .copied()
+                    .map(|id| LabelInspection {
+                        id,
+                        name: None,
+                        acronym: None,
+                        fragment: None,
+                        segment_map_revision: None,
+                        stored_entity: None,
+                        display_entity: None,
+                        related_entities: Default::default(),
+                    })
+                    .collect::<Vec<_>>();
+                let selected_primary = selected.pop();
+                self.dispatch_feature(FeatureCommand::LabelSelectionChanged {
+                    layer: layer.id().clone(),
+                    selected: selected_primary,
+                    additional: selected,
+                });
+                presentation.selected_3d = label_mode_from_movie(style.selected_3d_mode)
+                    .with_shading(style.shade_selected_3d);
+                presentation.all_3d =
+                    label_mode_from_movie(style.all_3d_mode).with_shading(style.shade_all_3d);
+                presentation.selected_3d_color = style.selected_3d_color;
             }
-        });
-        self.measurements.object_layers.update(|layers| {
-            for layer in layers {
-                if let Some(state) = scene
-                    .layers
-                    .iter()
-                    .find(|state| state.stable_key == format!("object:{}", layer.summary.name))
-                {
-                    layer.visible = state.visible;
-                    layer.opacity = f64::from(state.opacity);
+            self.dispatch_feature(FeatureCommand::LabelPresentationChanged {
+                layer: layer.id().clone(),
+                value: presentation,
+            });
+        }
+        for layer in self.measurement_store().object_layers().get_untracked() {
+            let mut presentation = layer.clone().into_domains().2;
+            if let Some(state) = scene
+                .layers
+                .iter()
+                .find(|state| state.stable_key == format!("object:{}", layer.summary.name))
+            {
+                presentation.visible = state.visible;
+                presentation.opacity = f64::from(state.opacity);
+            }
+            if let Some(overlay) = scene
+                .object_overlays
+                .iter()
+                .find(|overlay| overlay.name == layer.summary.name)
+            {
+                presentation.color = overlay.color;
+                presentation.opacity = f64::from(overlay.opacity);
+                presentation.size_by = overlay.size_by;
+                presentation.color_by = overlay.color_by;
+                presentation.categorical = overlay.categorical;
+                presentation.display_mode = if overlay.toggled_only {
+                    ObjectDisplayMode::Toggled
+                } else {
+                    ObjectDisplayMode::All
+                };
+                if let Some(radius) = overlay.radius_pixels {
+                    presentation.size =
+                        f64::from(radius) * 2.0 / window().device_pixel_ratio().max(0.5);
                 }
-                if let Some(overlay) = scene
-                    .object_overlays
-                    .iter()
-                    .find(|overlay| overlay.name == layer.summary.name)
-                {
-                    layer.color = overlay.color;
-                    layer.opacity = f64::from(overlay.opacity);
-                    layer.size_by = overlay.size_by;
-                    layer.color_by = overlay.color_by;
-                    layer.categorical = overlay.categorical;
-                    layer.display_mode = if overlay.toggled_only {
-                        ObjectDisplayMode::Toggled
-                    } else {
-                        ObjectDisplayMode::All
-                    };
-                    if let Some(radius) = overlay.radius_pixels {
-                        layer.size =
-                            f64::from(radius) * 2.0 / window().device_pixel_ratio().max(0.5);
-                    }
-                    layer.filters.fill(None);
-                    if let Some(gate) = overlay
-                        .gate
-                        .as_deref()
-                        .and_then(|value| serde_json::from_str::<GateDefinition>(value).ok())
-                    {
-                        for clause in gate.all {
-                            if let GateClause::Range { range } = clause {
-                                if let Some(index) = layer
-                                    .summary
-                                    .columns
-                                    .iter()
-                                    .position(|column| column.name == range.column)
-                                {
-                                    layer.filters[index] = Some([range.min, range.max]);
-                                }
+                presentation.filters.fill(None);
+                if let Some(gate) = overlay.gate.as_ref() {
+                    for clause in &gate.all {
+                        if let GateClause::Range { range } = clause {
+                            if let Some(index) = layer
+                                .summary
+                                .columns
+                                .iter()
+                                .position(|column| column.name == range.column)
+                            {
+                                presentation.filters[index] = Some([range.min, range.max]);
                             }
                         }
                     }
                 }
             }
-        });
-        self.annotations.visibility.set(
+            self.dispatch_feature(FeatureCommand::ObjectPresentationChanged {
+                layer: layer.id().clone(),
+                value: presentation,
+            });
+        }
+        self.annotation_store().restore_visibility(
             scene
                 .layers
                 .iter()
@@ -458,29 +520,26 @@ impl Session {
                 })
                 .collect(),
         );
-        self.annotations.layers.update(|layers| {
-            for layer in layers {
-                if let Some(state) = scene.layers.iter().find(|state| {
-                    state.stable_key
-                        == format!(
-                            "annotation:{}:{}",
-                            self.annotations.instance.get_untracked(),
-                            layer.id
-                        )
-                        || (self.annotations.instance.get_untracked() == "primary"
-                            && state.stable_key == format!("annotation:{}", layer.id))
-                }) {
-                    layer.visible = state.visible;
-                }
+        for layer in self.annotation_store().layers.get_untracked() {
+            if let Some(state) = scene.layers.iter().find(|state| {
+                state.stable_key
+                    == format!(
+                        "annotation:{}:{}",
+                        self.annotation_store().instance.get_untracked(),
+                        layer.id
+                    )
+                    || (self.annotation_store().instance.get_untracked() == "primary"
+                        && state.stable_key == format!("annotation:{}", layer.id))
+            }) {
+                self.annotation_store()
+                    .change_layer_visibility(layer.id, state.visible);
             }
-        });
-        self.measurements
-            .feature_generation
-            .update(|value| *value = value.wrapping_add(1));
-        self.tile_generation
-            .update(|value| *value = value.wrapping_add(1));
+        }
+        self.measurement_store()
+            .apply(super::MeasurementCommand::FeatureGenerationChanged);
+        self.dataset_runtime()
+            .apply(super::DatasetRuntimeCommand::TilesInvalidated);
         if movie_preview {
-            self.request_orthogonal();
             self.request_volume();
         } else {
             self.sync_image_display_state();
@@ -488,12 +547,19 @@ impl Session {
     }
 
     pub(super) fn frame_movie_scene(self) -> Option<SceneSnapshot> {
-        self.presentation.movie.get_untracked()?;
-        if self.presentation.movie_playing.get_untracked() {
-            return self.presentation.movie_frame_scene.get_untracked();
+        self.presentation_store().movie().get_untracked()?;
+        if self.presentation_store().movie_playing().get_untracked() {
+            return self
+                .presentation_store()
+                .movie_frame_scene()
+                .get_untracked();
         }
         let mut current = self.current_scientific_scene();
-        if let Some(evaluated) = self.presentation.movie_frame_scene.get_untracked() {
+        if let Some(evaluated) = self
+            .presentation_store()
+            .movie_frame_scene()
+            .get_untracked()
+        {
             current.overlays = evaluated.overlays;
         }
         Some(current)
@@ -502,7 +568,10 @@ impl Session {
     /// A volume-only display override. Hiding intensity must not mutate image layer visibility,
     /// because those same layers still feed the linked 2D panes.
     pub(super) fn frame_volume_scene(self) -> Option<SceneSnapshot> {
-        let visible = self.image_volume_visible.get_untracked();
+        let visible = self
+            .presentation_store()
+            .image_volume_visible()
+            .get_untracked();
         // A volume request always carries its complete display recipe. This keeps per-client LUT
         // and 3D inclusion state attached to the frame instead of depending on mutable server
         // session state shared with slice requests or other clients.
@@ -518,66 +587,88 @@ impl Session {
     }
 
     pub(super) fn refresh_movies(self) {
-        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
-        else {
+        let Some(identity) = self.workspace_request_identity() else {
             return;
         };
+        let presentation = self.presentation_store();
         spawn_local(async move {
-            match get_json::<Vec<MovieProjectSummary>>(&movies_url(&origin, &dataset)).await {
-                Ok(movies) if self.dataset.get_untracked().as_ref() == Some(&dataset) => {
-                    self.presentation.movies.set(movies)
+            let result = async {
+                let target =
+                    api::route_target::<newvolim_api_contracts::endpoints::LegacyMoviesList>(
+                        &identity.origin,
+                        &newvolim_api_contracts::endpoints::DatasetPath {
+                            dataset: identity.route_name.clone(),
+                        },
+                        &newvolim_protocol::NoParameters {},
+                    )?;
+                get_route(&target).await
+            }
+            .await;
+            match result {
+                Ok(movies) if self.accepts_workspace_request(&identity) => {
+                    presentation.apply(super::PresentationCommand::MoviesLoaded(movies))
                 }
                 Ok(_) => {}
-                Err(message) => self.fail(message),
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.fail(message.to_string())
+                }
+                Err(_) => {}
             }
         });
     }
 
     pub(super) fn current_viewer_snapshot(self) -> ViewerSnapshot {
-        let analysis = if let Some(profile) = self.measurements.line_profile.get_untracked() {
-            Some(AnalysisView::LineProfile {
-                plane: profile.plane,
-                line: profile.line,
-                level: profile.level,
-                normalize: self.measurements.profile_normalize.get_untracked(),
-            })
-        } else {
-            self.measurements
-                .gate_editor
-                .get_untracked()
-                .map(|editor| AnalysisView::Gate {
-                    object_table: editor.object_name,
-                    plot: match editor.kind {
-                        GatePlotKind::Histogram => SavedGatePlot::Histogram,
-                        GatePlotKind::Scatter => SavedGatePlot::Scatter,
-                    },
-                    x: editor.x,
-                    y: editor.y,
-                    color: editor.color,
-                    gate: save_gate(&editor.gate),
+        let analysis =
+            if let Some(profile) = self.measurement_store().line_profile().get_untracked() {
+                Some(AnalysisView::LineProfile {
+                    plane: profile.plane,
+                    line: profile.line,
+                    level: profile.level,
+                    normalize: self.measurement_store().profile_normalize().get_untracked(),
                 })
-        };
+            } else {
+                self.measurement_store()
+                    .gate_editor()
+                    .get_untracked()
+                    .map(|editor| AnalysisView::Gate {
+                        object_table: editor.object_name,
+                        plot: match editor.kind {
+                            GatePlotKind::Histogram => SavedGatePlot::Histogram,
+                            GatePlotKind::Scatter => SavedGatePlot::Scatter,
+                        },
+                        x: editor.x,
+                        y: editor.y,
+                        color: editor.color,
+                        gate: save_gate(&editor.gate),
+                    })
+            };
         ViewerSnapshot {
             schema_version: VIEWER_SNAPSHOT_VERSION,
             instance_overlays: self.instance_overlay_requests(),
             scene: self.current_scientific_scene(),
             workspace: WorkspaceView {
                 pane_preset: save_pane_preset(
-                    self.pane_preset.get_untracked(),
-                    self.view_mode.get_untracked(),
+                    self.presentation_store().pane_preset().get_untracked(),
+                    self.presentation_store().view_mode().get_untracked(),
                 ),
                 zoom_2d: {
-                    let zoom = self.workspace.zoom_2d.get_untracked();
+                    let zoom = self.workspace_store().zoom_2d.get_untracked();
                     [zoom.xy, zoom.xz, zoom.yz]
                 },
-                analysis_split_ratio: self.analysis_split_ratio.get_untracked(),
-                grid_split_ratio: self.grid_split_ratio.get_untracked(),
-                centered_2d_zoom: self.centered_2d_zoom.get_untracked(),
-                image_volume_visible: self.image_volume_visible.get_untracked(),
+                analysis_split_ratio: self
+                    .presentation_store()
+                    .analysis_split_ratio()
+                    .get_untracked(),
+                grid_split_ratio: self.presentation_store().grid_split_ratio().get_untracked(),
+                centered_2d_zoom: self.presentation_store().centered_2d_zoom().get_untracked(),
+                image_volume_visible: self
+                    .presentation_store()
+                    .image_volume_visible()
+                    .get_untracked(),
             },
             slice_channel_windows: {
-                let windows = self.workspace.slice_windows.get_untracked();
-                self.workspace
+                let windows = self.workspace_store().slice_windows.get_untracked();
+                self.workspace_store()
                     .layers
                     .get_untracked()
                     .iter()
@@ -603,7 +694,7 @@ impl Session {
                     .collect()
             },
             image_instances: self
-                .workspace
+                .workspace_store()
                 .layers
                 .get_untracked()
                 .into_iter()
@@ -630,29 +721,32 @@ impl Session {
             self.reconcile_viewer_snapshot_images(snapshot);
             return;
         }
-        self.placement.overlay_states.set(
-            snapshot
-                .instance_overlays
-                .iter()
-                .map(|o| {
-                    (
-                        o.instance_id.clone(),
-                        instance_overlays::SourceOverlaySelection {
-                            labels: o.labels.iter().map(|l| l.name.clone()).collect(),
-                            objects: o.objects.iter().map(|l| l.name.clone()).collect(),
-                            opacity: o
-                                .labels
-                                .first()
-                                .map(|l| l.opacity)
-                                .or_else(|| o.objects.first().map(|l| l.opacity))
-                                .unwrap_or(0.5),
-                        },
-                    )
-                })
-                .collect(),
-        );
+        self.placement_store()
+            .apply(super::PlacementCommand::OverlaySelectionsLoaded(
+                snapshot
+                    .instance_overlays
+                    .iter()
+                    .map(|o| {
+                        (
+                            o.instance_id.clone(),
+                            instance_overlays::SourceOverlaySelection {
+                                labels: o.labels.iter().map(|l| l.name.clone()).collect(),
+                                objects: o.objects.iter().map(|l| l.name.clone()).collect(),
+                                opacity: o
+                                    .labels
+                                    .first()
+                                    .map(|l| l.opacity)
+                                    .or_else(|| o.objects.first().map(|l| l.opacity))
+                                    .unwrap_or(0.5),
+                            },
+                        )
+                    })
+                    .collect(),
+            ));
+        self.placement_store()
+            .apply(super::PlacementCommand::OverlayRevisionAdvanced);
         let available_channels = self
-            .workspace
+            .workspace_store()
             .layers
             .get_untracked()
             .iter()
@@ -663,22 +757,26 @@ impl Session {
             .channels
             .iter()
             .filter(|saved| {
-                self.workspace.layers.get_untracked().iter().any(|layer| {
-                    layer.dataset_id == saved.dataset_id
-                        && format!("image:{}", layer.instance_id) == saved.layer_key
-                        && layer.channels.iter().any(|channel| {
-                            match (&saved.channel_name, &channel.label) {
-                                (Some(left), Some(right)) => left == right,
-                                _ => saved.source_index_fallback == channel.source_index,
-                            }
-                        })
-                })
+                self.workspace_store()
+                    .layers
+                    .get_untracked()
+                    .iter()
+                    .any(|layer| {
+                        layer.dataset_id == saved.dataset_id
+                            && format!("image:{}", layer.instance_id) == saved.layer_key
+                            && layer.channels.iter().any(|channel| {
+                                match (&saved.channel_name, &channel.label) {
+                                    (Some(left), Some(right)) => left == right,
+                                    _ => saved.source_index_fallback == channel.source_index,
+                                }
+                            })
+                    })
             })
             .count();
         let mut warnings = Vec::new();
         for saved in &snapshot.image_instances {
             if let Some(current) = self
-                .workspace
+                .workspace_store()
                 .layers
                 .get_untracked()
                 .into_iter()
@@ -701,42 +799,50 @@ impl Session {
         if available_channels == 0 {
             warnings.push("dataset channel metadata is unavailable".into());
         }
-        self.workspace.zoom_2d.set(PerPlane {
+        self.workspace_store().zoom_restored(PerPlane {
             xy: snapshot.workspace.zoom_2d[0],
             xz: snapshot.workspace.zoom_2d[1],
             yz: snapshot.workspace.zoom_2d[2],
         });
-        self.analysis_split_ratio
-            .set(snapshot.workspace.analysis_split_ratio.clamp(0.2, 0.8));
-        self.grid_split_ratio.set(
-            snapshot
-                .workspace
-                .grid_split_ratio
-                .map(|v| v.clamp(0.2, 0.8)),
-        );
-        self.centered_2d_zoom
-            .set(snapshot.workspace.centered_2d_zoom);
-        self.image_volume_visible
-            .set(snapshot.workspace.image_volume_visible);
+        self.presentation_store()
+            .apply(super::PresentationCommand::AnalysisSplitResized(
+                snapshot.workspace.analysis_split_ratio.clamp(0.2, 0.8),
+            ));
+        self.presentation_store()
+            .apply(super::PresentationCommand::GridSplitResized(
+                snapshot
+                    .workspace
+                    .grid_split_ratio
+                    .map(|v| v.clamp(0.2, 0.8)),
+            ));
+        self.presentation_store()
+            .apply(super::PresentationCommand::CenteredZoomChanged(
+                snapshot.workspace.centered_2d_zoom,
+            ));
+        self.presentation_store()
+            .apply(super::PresentationCommand::ImageVolumeVisibilityChanged(
+                snapshot.workspace.image_volume_visible,
+            ));
         let saved_windows = snapshot.slice_channel_windows.clone();
-        self.workspace.slice_windows.update(|windows| {
-            for layer in self.workspace.layers.get_untracked().iter() {
-                for channel in &layer.channels {
-                    if let Some(saved) = saved_windows.iter().find(|saved| {
-                        saved.dataset_id == layer.dataset_id
-                            && saved.layer_key == format!("image:{}", layer.instance_id)
-                            && match (&saved.channel_name, &channel.label) {
-                                (Some(left), Some(right)) => left == right,
-                                _ => saved.source_index_fallback == channel.source_index,
-                            }
-                    }) {
-                        windows.insert((layer.layer_id, channel.source_index), saved.window);
-                    }
+        let mut restored_windows = Vec::new();
+        for layer in self.workspace_store().layers.get_untracked().iter() {
+            for channel in &layer.channels {
+                if let Some(saved) = saved_windows.iter().find(|saved| {
+                    saved.dataset_id == layer.dataset_id
+                        && saved.layer_key == format!("image:{}", layer.instance_id)
+                        && match (&saved.channel_name, &channel.label) {
+                            (Some(left), Some(right)) => left == right,
+                            _ => saved.source_index_fallback == channel.source_index,
+                        }
+                }) {
+                    restored_windows.push(((layer.layer_id, channel.source_index), saved.window));
                 }
             }
-        });
+        }
+        self.workspace_store()
+            .slice_windows_extended(restored_windows);
         apply_saved_pane(self, snapshot.workspace.pane_preset);
-        if let Some(shape) = self.workspace.voxel_shape.get_untracked() {
+        if let Some(shape) = self.workspace_store().voxel_shape.get_untracked() {
             self.constrain_layout_to_shape(shape);
         }
         self.apply_scientific_scene(snapshot.scene, false);
@@ -747,7 +853,10 @@ impl Session {
                 level,
                 normalize,
             }) => {
-                self.measurements.profile_normalize.set(normalize);
+                self.measurement_store()
+                    .apply(super::MeasurementCommand::Profile(
+                        super::ProfileTransition::NormalizeSet(normalize),
+                    ));
                 self.request_line_profile(plane, line, level);
             }
             Some(AnalysisView::Gate {
@@ -759,27 +868,30 @@ impl Session {
                 gate,
             }) => {
                 if self
-                    .measurements
-                    .object_layers
+                    .measurement_store()
+                    .object_layers()
                     .get_untracked()
                     .iter()
                     .any(|layer| layer.summary.name == object_table)
                 {
-                    self.measurements.gate_editor.set(Some(GateEditorState {
-                        object_name: object_table,
-                        kind: match plot {
-                            SavedGatePlot::Histogram => GatePlotKind::Histogram,
-                            SavedGatePlot::Scatter => GatePlotKind::Scatter,
-                        },
-                        x,
-                        y,
-                        color,
-                        lut: MeasurementLut::default(),
-                        gate: load_gate(gate),
-                        response: None,
-                        loading: true,
-                        error: None,
-                    }));
+                    self.measurement_store()
+                        .apply(super::MeasurementCommand::Gate(
+                            super::GateTransition::Open(GateEditorState {
+                                object_name: object_table,
+                                kind: match plot {
+                                    SavedGatePlot::Histogram => GatePlotKind::Histogram,
+                                    SavedGatePlot::Scatter => GatePlotKind::Scatter,
+                                },
+                                x,
+                                y,
+                                color,
+                                lut: MeasurementLut::default(),
+                                gate: load_gate(gate),
+                                response: None,
+                                loading: true,
+                                error: None,
+                            }),
+                        ));
                     self.request_gate_plot();
                 } else {
                     warnings.push("saved gate object table is no longer present".into());
@@ -791,12 +903,16 @@ impl Session {
         // A restored view already supplies its final layout/navigation. Tiled
         // comparisons can render without a bootstrap Orthogonal socket reply,
         // so that legacy reply must not be the only way to reveal the layout.
-        if self.workspace.voxel_shape.get_untracked().is_some() {
-            let restored_dataset = self.dataset.get_untracked();
+        if self.workspace_store().voxel_shape.get_untracked().is_some() {
+            let restored_identity = self.workspace_request_identity();
+            let runtime = self.dataset_runtime();
             request_animation_frame(move || {
-                if self.dataset.get_untracked() == restored_dataset {
+                if restored_identity
+                    .as_ref()
+                    .is_some_and(|identity| self.accepts_workspace_request(identity))
+                {
                     self.layout_tick.update(|tick| *tick += 1);
-                    self.dataset_layout_ready.set(true);
+                    runtime.apply(super::DatasetRuntimeCommand::LayoutReadinessChanged(true));
                 }
             });
         }
@@ -811,7 +927,7 @@ impl Session {
     }
 
     pub(super) fn viewer_snapshot_images_match(self, wanted: &[SavedImageInstance]) -> bool {
-        let current = self.workspace.layers.get_untracked();
+        let current = self.workspace_store().layers.get_untracked();
         current.len() == wanted.len()
             && current.iter().zip(wanted).all(|(current, wanted)| {
                 current.instance_id == wanted.instance_id
@@ -828,134 +944,97 @@ impl Session {
     /// same public layer endpoints as direct UI actions, keeping one mutation path and ensuring
     /// the server renderer and every 2D tile route see the same ordered scene.
     pub(super) fn reconcile_viewer_snapshot_images(self, snapshot: ViewerSnapshot) {
-        let Some(dataset) = self.dataset.get_untracked() else {
+        let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let url = format!(
-            "{}/restore",
-            layers_url(&self.origin.get_untracked(), &dataset)
-        );
+        let commands = self.workspace_store().commands();
         self.status
             .set("Validating comparison sources and restoring placement…".into());
         spawn_local(async move {
-            match post_json::<Vec<LayerChannelSummary>, _>(&url, &snapshot).await {
-                Ok(layers) if self.dataset.get_untracked().as_ref() == Some(&dataset) => {
-                    self.workspace.layers.set(layers);
+            let result = async {
+                let target = api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyDisplayComparisonRestore,
+                >(
+                    &identity.origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: identity.route_name.clone(),
+                    },
+                    &newvolim_protocol::NoParameters {},
+                )?;
+                post_route(&target, &snapshot).await
+            }
+            .await;
+            match result {
+                Ok(layers) if self.accepts_workspace_request(&identity) => {
+                    commands.dispatch(DatasetCommand::ImageLayersLoaded(layers));
                     self.refresh_peer_annotations();
                     self.apply_viewer_snapshot(snapshot);
                 }
                 Ok(_) => {}
-                Err(e) => self.fail(e),
+                Err(e) if self.accepts_workspace_request(&identity) => self.fail(e.to_string()),
+                Err(_) => {}
             }
         });
     }
 
     pub(super) fn try_apply_pending_shared_view(self) {
-        if self.measurements.feature_loading.get_untracked()
-            || self.workspace.layers.get_untracked().is_empty()
+        if self.measurement_store().feature_loading().get_untracked()
+            || self.workspace_store().layers.get_untracked().is_empty()
         {
             return;
         }
-        let Some(shared) = self.presentation.pending_shared_view.get_value() else {
+        let Some(shared) = self.presentation_store().pending_shared_view() else {
             return;
         };
         if self.dataset.get_untracked().as_deref() != Some(shared.dataset_id.as_str()) {
             return;
         }
-        self.presentation.pending_shared_view.set_value(None);
-        self.presentation.pending_default_view.set_value(false);
-        // Explicit shared navigation takes priority over cached tab history.
-        self.tab_workspaces
-            .update_value(TabWorkspaceStore::cancel_restore);
+        self.presentation_store()
+            .apply(super::PresentationCommand::SharedViewStaged(None));
+        self.presentation_store()
+            .apply(super::PresentationCommand::DefaultViewPending(false));
         self.apply_viewer_snapshot(shared.snapshot);
-    }
-
-    pub(super) fn tab_restore_token(self, dataset: &str) -> Option<WorkspaceToken> {
-        self.tab_workspaces
-            .try_update_value(|tabs| tabs.token_for(dataset))
-            .flatten()
     }
 
     pub(super) fn workspace_request_identity(self) -> Option<WorkspaceRequestIdentity> {
         let route_name = self.dataset.get_untracked()?;
+        let (tab_id, owner_token) = self.tab_owners.with_value(|owners| {
+            let owner = owners.active()?;
+            Some((owner.id.clone(), owner.request_token()))
+        })?;
         Some(WorkspaceRequestIdentity {
             origin: self.origin.get_untracked(),
-            token: self.tab_restore_token(&route_name)?,
             route_name,
-            workspace: self.workspace.identity.get_untracked()?,
+            workspace: self.workspace_store().identity.get_untracked()?,
+            tab_id,
+            owner_token,
         })
     }
 
     pub(super) fn accepts_workspace_request(self, identity: &WorkspaceRequestIdentity) -> bool {
         self.origin.get_untracked() == identity.origin
             && self.dataset.get_untracked().as_deref() == Some(identity.route_name.as_str())
-            && self.tab_restore_token(&identity.route_name) == Some(identity.token)
-            && self.workspace.identity.get_untracked().as_ref() == Some(&identity.workspace)
+            && self.workspace_store().identity.get_untracked().as_ref() == Some(&identity.workspace)
+            && self.tab_owners.with_value(|owners| {
+                owners
+                    .active()
+                    .is_some_and(|owner| owner.accepts(&identity.tab_id, &identity.owner_token))
+            })
     }
 
     pub(super) fn accepts_workspace_metadata(&self, identity: &WorkspaceRequestIdentity) -> bool {
-        let Some(active) = self.workspace.identity.get_untracked() else {
+        let Some(active) = self.workspace_store().identity.get_untracked() else {
             return false;
         };
         self.origin.get_untracked() == identity.origin
             && self.dataset.get_untracked().as_deref() == Some(identity.route_name.as_str())
-            && self.tab_restore_token(&identity.route_name) == Some(identity.token)
             && active.token == identity.workspace.token
             && active.dataset_id == identity.workspace.dataset_id
             && active.publication == identity.workspace.publication
-    }
-
-    pub(super) fn finish_tab_metadata(
-        self,
-        dataset: &str,
-        token: Option<WorkspaceToken>,
-        part: MetadataPart,
-    ) {
-        let Some(token) = token else {
-            return;
-        };
-        let mut ready = None;
-        self.tab_workspaces.update_value(|tabs| {
-            if tabs.metadata_ready(token, dataset, part) {
-                ready = tabs.take_metadata_ready();
-            }
-        });
-        let Some((token, wanted, snapshot)) = ready else {
-            return;
-        };
-        if self.dataset.get_untracked().as_deref() != Some(wanted.as_str()) {
-            return;
-        }
-        self.apply_viewer_snapshot(snapshot);
-        self.tab_workspaces
-            .update_value(|tabs| _ = tabs.restored(token, &wanted));
-        self.status
-            .set(format!("Restored cached view for {wanted}"));
-    }
-
-    pub(super) fn fail_tab_metadata(
-        self,
-        dataset: &str,
-        token: Option<WorkspaceToken>,
-        part: MetadataPart,
-    ) {
-        let Some(token) = token else {
-            return;
-        };
-        let mut ready = None;
-        self.tab_workspaces.update_value(|tabs| {
-            if tabs.metadata_failed(token, dataset, part) {
-                ready = tabs.take_metadata_ready();
-            }
-        });
-        let Some((token, wanted, snapshot)) = ready else {
-            return;
-        };
-        if self.dataset.get_untracked().as_deref() != Some(wanted.as_str()) {
-            return;
-        }
-        self.apply_viewer_snapshot(snapshot);
-        self.tab_workspaces
-            .update_value(|tabs| _ = tabs.restored(token, &wanted));
+            && self.tab_owners.with_value(|owners| {
+                owners
+                    .active()
+                    .is_some_and(|owner| owner.accepts(&identity.tab_id, &identity.owner_token))
+            })
     }
 }

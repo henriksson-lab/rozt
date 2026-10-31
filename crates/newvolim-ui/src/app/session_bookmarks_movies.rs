@@ -1,26 +1,86 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::http_client::{delete_route, get_route, post_route, put_route};
+use super::{
+    api, effective_placement, quaternion_product, show_share_link, spawn_local, RenderMovieJob,
+    Session,
+};
+use crate::api::{
+    route_target, Bookmark, BookmarkCreate, BookmarkUpdate, JobOutputTarget, JobSubmission,
+    MovieEasing, MovieOutputFormat, MovieOverlayState, MovieProject, MovieProjectCreate,
+    MovieProjectUpdate, MovieRenderJobPayload, MovieRenderSettings, MovieSceneKeyframe, MovieTrack,
+    QuaternionKeyframe, RouteTarget, ScalarKeyframe, ShareCurrentView, U32Keyframe, Vec3Keyframe,
+};
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
+
+fn dataset_route<R>(origin: &str, dataset: &str) -> Result<api::RouteTarget<R>, String>
+where
+    R: newvolim_api_contracts::RouteContract<
+        Path = newvolim_api_contracts::endpoints::DatasetPath,
+        Query = newvolim_protocol::NoParameters,
+    >,
+{
+    api::route_target::<R>(
+        origin,
+        &newvolim_api_contracts::endpoints::DatasetPath {
+            dataset: dataset.to_owned(),
+        },
+        &newvolim_protocol::NoParameters {},
+    )
+}
+
+fn dataset_item_route<R>(
+    origin: &str,
+    dataset: &str,
+    id: &str,
+) -> Result<api::RouteTarget<R>, String>
+where
+    R: newvolim_api_contracts::RouteContract<
+        Path = newvolim_api_contracts::endpoints::DatasetItemPath,
+        Query = newvolim_protocol::NoParameters,
+    >,
+{
+    api::route_target::<R>(
+        origin,
+        &newvolim_api_contracts::endpoints::DatasetItemPath {
+            dataset: dataset.to_owned(),
+            id: id.to_owned(),
+        },
+        &newvolim_protocol::NoParameters {},
+    )
+}
 
 impl Session {
     pub(super) fn refresh_bookmarks(self) {
-        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
-        else {
+        let Some(identity) = self.workspace_request_identity() else {
             return;
         };
+        let presentation = self.presentation_store();
         spawn_local(async move {
-            let bookmarks =
-                get_json::<Vec<BookmarkSummary>>(&bookmarks_url(&origin, &dataset)).await;
-            let shares =
-                get_json::<Vec<SharedViewSummary>>(&shared_views_url(&origin, &dataset)).await;
-            if self.dataset.get_untracked().as_ref() != Some(&dataset) {
+            let empty = newvolim_protocol::NoParameters {};
+            let dataset_path = newvolim_api_contracts::endpoints::DatasetPath {
+                dataset: identity.route_name.clone(),
+            };
+            let bookmarks_target = api::route_target::<
+                newvolim_api_contracts::endpoints::LegacyBookmarksList,
+            >(&identity.origin, &dataset_path, &empty);
+            let shares_target = api::route_target::<
+                newvolim_api_contracts::endpoints::LegacySharedViewsList,
+            >(&identity.origin, &dataset_path, &empty);
+            let bookmarks = match bookmarks_target {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            };
+            let shares = match shares_target {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            };
+            if !self.accepts_workspace_request(&identity) {
                 return;
             }
             match (bookmarks, shares) {
                 (Ok(bookmarks), Ok(shares)) => {
-                    let default = self
-                        .presentation
-                        .pending_default_view
-                        .get_value()
+                    let default = presentation
+                        .pending_default_view()
                         .then(|| {
                             bookmarks
                                 .iter()
@@ -28,160 +88,241 @@ impl Session {
                                 .map(|bookmark| bookmark.id.clone())
                         })
                         .flatten();
-                    self.presentation.pending_default_view.set_value(false);
-                    self.presentation.bookmarks.set(bookmarks);
-                    self.presentation.shared_views.set(shares);
+                    presentation.apply(super::PresentationCommand::DefaultViewPending(false));
+                    presentation.apply(super::PresentationCommand::BookmarksLoaded(bookmarks));
+                    presentation.apply(super::PresentationCommand::SharedViewsLoaded(shares));
                     if let Some(id) = default {
                         self.status.set("Opening default view…".into());
                         self.open_bookmark(id);
                     }
                 }
-                (Err(message), _) | (_, Err(message)) => self.fail(message),
+                (Err(message), _) | (_, Err(message)) => self.fail(message.to_string()),
             }
         });
     }
 
     pub(super) fn create_bookmark(self, name: String) {
-        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
-        else {
+        let Some(identity) = self.workspace_request_identity() else {
             return;
         };
+        let presentation = self.presentation_store();
         let request = BookmarkCreate {
             name,
             snapshot: self.current_viewer_snapshot(),
         };
         spawn_local(async move {
-            match post_json::<Bookmark, _>(&bookmarks_url(&origin, &dataset), &request).await {
-                Ok(value) => {
-                    self.presentation.active_bookmark.set(Some(value));
+            let result = async {
+                let target = dataset_route::<
+                    newvolim_api_contracts::endpoints::LegacyBookmarksCreate,
+                >(&identity.origin, &identity.route_name)?;
+                post_route(&target, &request).await
+            }
+            .await;
+            match result {
+                Ok(value) if self.accepts_workspace_request(&identity) => {
+                    presentation.apply(super::PresentationCommand::BookmarkActivated(Some(value)));
                     self.refresh_bookmarks();
                     self.status.set("View bookmarked".into());
                 }
-                Err(message) => self.fail(message),
+                Ok(_) => {}
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.fail(message.to_string())
+                }
+                Err(_) => {}
             }
         });
     }
 
     pub(super) fn open_bookmark(self, id: String) {
-        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
-        else {
+        let Some(identity) = self.workspace_request_identity() else {
             return;
         };
+        let presentation = self.presentation_store();
         spawn_local(async move {
-            match get_json::<Bookmark>(&bookmark_url(&origin, &dataset, &id)).await {
-                Ok(value) => {
+            let result = async {
+                let target = dataset_item_route::<
+                    newvolim_api_contracts::endpoints::LegacyBookmarksGet,
+                >(&identity.origin, &identity.route_name, &id)?;
+                get_route(&target).await
+            }
+            .await;
+            match result {
+                Ok(value) if self.accepts_workspace_request(&identity) => {
                     self.apply_viewer_snapshot(value.snapshot.clone());
-                    self.presentation.active_bookmark.set(Some(value));
+                    presentation.apply(super::PresentationCommand::BookmarkActivated(Some(value)));
                 }
-                Err(message) => self.fail(message),
+                Ok(_) => {}
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.fail(message.to_string())
+                }
+                Err(_) => {}
             }
         });
     }
 
     pub(super) fn update_bookmark_from_current(self, id: String) {
-        let (Some(dataset), Some(current), origin) = (
-            self.dataset.get_untracked(),
-            self.presentation
-                .active_bookmark
+        let (Some(identity), Some(current)) = (
+            self.workspace_request_identity(),
+            self.presentation_store()
+                .active_bookmark()
                 .get_untracked()
                 .filter(|v| v.id == id),
-            self.origin.get_untracked(),
         ) else {
             return;
         };
+        let presentation = self.presentation_store();
         let request = BookmarkUpdate {
             expected_revision: current.revision,
             name: current.name,
             snapshot: self.current_viewer_snapshot(),
         };
         spawn_local(async move {
-            match put_json::<Bookmark, _>(&bookmark_url(&origin, &dataset, &id), &request).await {
-                Ok(value) => {
-                    self.presentation.active_bookmark.set(Some(value));
+            let result = async {
+                let target = dataset_item_route::<
+                    newvolim_api_contracts::endpoints::LegacyBookmarksUpdate,
+                >(&identity.origin, &identity.route_name, &id)?;
+                put_route(&target, &request).await
+            }
+            .await;
+            match result {
+                Ok(value) if self.accepts_workspace_request(&identity) => {
+                    presentation.apply(super::PresentationCommand::BookmarkActivated(Some(value)));
                     self.refresh_bookmarks();
                     self.status.set("Bookmark updated".into());
                 }
-                Err(message) => self.fail(message),
+                Ok(_) => {}
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.fail(message.to_string())
+                }
+                Err(_) => {}
             }
         });
     }
 
     pub(super) fn delete_bookmark(self, id: String) {
-        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
-        else {
+        let Some(identity) = self.workspace_request_identity() else {
             return;
         };
+        let presentation = self.presentation_store();
         spawn_local(async move {
-            match delete_request(&bookmark_url(&origin, &dataset, &id)).await {
-                Ok(()) => {
-                    if self
-                        .presentation
-                        .active_bookmark
+            let result = async {
+                let target = dataset_item_route::<
+                    newvolim_api_contracts::endpoints::LegacyBookmarksDelete,
+                >(&identity.origin, &identity.route_name, &id)?;
+                delete_route(&target).await
+            }
+            .await;
+            match result {
+                Ok(_) if self.accepts_workspace_request(&identity) => {
+                    if presentation
+                        .active_bookmark()
                         .get_untracked()
                         .is_some_and(|v| v.id == id)
                     {
-                        self.presentation.active_bookmark.set(None);
+                        presentation.apply(super::PresentationCommand::BookmarkActivated(None));
                     }
                     self.refresh_bookmarks();
                 }
-                Err(message) => self.fail(message),
+                Ok(_) => {}
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.fail(message.to_string())
+                }
+                Err(_) => {}
             }
         });
     }
 
     pub(super) fn share_bookmark(self, id: String) {
-        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
-        else {
+        let Some(identity) = self.workspace_request_identity() else {
             return;
         };
         spawn_local(async move {
-            match post_json::<ShareLink, _>(&bookmark_share_url(&origin, &dataset, &id), &()).await
-            {
-                Ok(link) => {
+            let result = async {
+                let target = dataset_item_route::<
+                    newvolim_api_contracts::endpoints::LegacyBookmarksShare,
+                >(&identity.origin, &identity.route_name, &id)?;
+                post_route(&target, &()).await
+            }
+            .await;
+            match result {
+                Ok(link) if self.accepts_workspace_request(&identity) => {
                     show_share_link(&link.relative_url);
                     self.refresh_bookmarks();
                 }
-                Err(message) => self.fail(message),
+                Ok(_) => {}
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.fail(message.to_string())
+                }
+                Err(_) => {}
             }
         });
     }
 
     pub(super) fn share_current_view(self) {
-        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
-        else {
+        let Some(identity) = self.workspace_request_identity() else {
             return;
         };
         let request = ShareCurrentView {
             snapshot: self.current_viewer_snapshot(),
         };
         spawn_local(async move {
-            match post_json::<ShareLink, _>(&shared_views_url(&origin, &dataset), &request).await {
-                Ok(link) => {
+            let result = async {
+                let target = dataset_route::<
+                    newvolim_api_contracts::endpoints::LegacySharedViewsCreate,
+                >(&identity.origin, &identity.route_name)?;
+                post_route(&target, &request).await
+            }
+            .await;
+            match result {
+                Ok(link) if self.accepts_workspace_request(&identity) => {
                     show_share_link(&link.relative_url);
                     self.refresh_bookmarks();
                 }
-                Err(message) => self.fail(message),
+                Ok(_) => {}
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.fail(message.to_string())
+                }
+                Err(_) => {}
             }
         });
     }
 
     pub(super) fn revoke_shared_view(self, token: String) {
-        let origin = self.origin.get_untracked();
+        let Some(identity) = self.workspace_request_identity() else {
+            return;
+        };
         spawn_local(async move {
-            match delete_request(&shared_view_url(&origin, &token)).await {
-                Ok(()) => {
+            let result = async {
+                let target = api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacySharedViewsRevoke,
+                >(
+                    &identity.origin,
+                    &newvolim_api_contracts::endpoints::TokenPath {
+                        token: token.clone(),
+                    },
+                    &newvolim_protocol::NoParameters {},
+                )?;
+                delete_route(&target).await
+            }
+            .await;
+            match result {
+                Ok(_) if self.accepts_workspace_request(&identity) => {
                     self.refresh_bookmarks();
                     self.status.set("Shared link revoked".into());
                 }
-                Err(message) => self.fail(message),
+                Ok(_) => {}
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.fail(message.to_string())
+                }
+                Err(_) => {}
             }
         });
     }
 
     pub(super) fn create_movie(self, name: String) {
-        if self.workspace.layers.get_untracked().len() > 1
+        if self.workspace_store().layers.get_untracked().len() > 1
             || self
-                .workspace
+                .workspace_store()
                 .layers
                 .get_untracked()
                 .iter()
@@ -193,10 +334,10 @@ impl Session {
             return;
         }
 
-        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
-        else {
+        let Some(identity) = self.workspace_request_identity() else {
             return;
         };
+        let presentation = self.presentation_store();
         let request = MovieProjectCreate {
             name,
             duration_seconds: 4.0,
@@ -204,44 +345,71 @@ impl Session {
             default_render: MovieRenderSettings::default(),
         };
         spawn_local(async move {
-            match post_json::<MovieProject, _>(&movies_url(&origin, &dataset), &request).await {
-                Ok(project) => {
-                    self.presentation.movie.set(Some(project.clone()));
+            let result = async {
+                let target = dataset_route::<newvolim_api_contracts::endpoints::LegacyMoviesCreate>(
+                    &identity.origin,
+                    &identity.route_name,
+                )?;
+                post_route(&target, &request).await
+            }
+            .await;
+            match result {
+                Ok(project) if self.accepts_workspace_request(&identity) => {
+                    presentation.apply(super::PresentationCommand::MovieLoaded(Some(
+                        project.clone(),
+                    )));
                     if let Ok(scene) = project.evaluate(0.0) {
                         self.apply_movie_scene(scene);
                     }
-                    self.presentation.movie_time.set(0.0);
+                    presentation.apply(super::PresentationCommand::MovieTimeChanged(0.0));
                     self.refresh_movies();
                 }
-                Err(message) => self.fail(message),
+                Ok(_) => {}
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.fail(message.to_string())
+                }
+                Err(_) => {}
             }
         });
     }
 
     pub(super) fn open_movie(self, id: String) {
-        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
-        else {
+        let Some(identity) = self.workspace_request_identity() else {
             return;
         };
+        let presentation = self.presentation_store();
         spawn_local(async move {
-            match get_json::<MovieProject>(&movie_url(&origin, &dataset, &id)).await {
-                Ok(project) => {
-                    self.presentation.movie_time.set(0.0);
-                    self.presentation.movie.set(Some(project.clone()));
+            let result = async {
+                let target = dataset_item_route::<
+                    newvolim_api_contracts::endpoints::LegacyMoviesGet,
+                >(&identity.origin, &identity.route_name, &id)?;
+                get_route(&target).await
+            }
+            .await;
+            match result {
+                Ok(project) if self.accepts_workspace_request(&identity) => {
+                    presentation.apply(super::PresentationCommand::MovieTimeChanged(0.0));
+                    presentation.apply(super::PresentationCommand::MovieLoaded(Some(
+                        project.clone(),
+                    )));
                     if let Ok(scene) = project.evaluate(0.0) {
                         self.apply_movie_scene(scene);
                     }
                 }
-                Err(message) => self.fail(message),
+                Ok(_) => {}
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.fail(message.to_string())
+                }
+                Err(_) => {}
             }
         });
     }
 
     pub(super) fn save_movie(self, project: MovieProject) {
-        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
-        else {
+        let Some(identity) = self.workspace_request_identity() else {
             return;
         };
+        let presentation = self.presentation_store();
         let id = project.id.clone();
         let request = MovieProjectUpdate {
             expected_revision: project.revision,
@@ -252,20 +420,31 @@ impl Session {
             default_render: project.default_render,
         };
         spawn_local(async move {
-            match put_json::<MovieProject, _>(&movie_url(&origin, &dataset, &id), &request).await {
-                Ok(project) => {
-                    self.presentation.movie.set(Some(project));
+            let result = async {
+                let target = dataset_item_route::<
+                    newvolim_api_contracts::endpoints::LegacyMoviesUpdate,
+                >(&identity.origin, &identity.route_name, &id)?;
+                put_route(&target, &request).await
+            }
+            .await;
+            match result {
+                Ok(project) if self.accepts_workspace_request(&identity) => {
+                    presentation.apply(super::PresentationCommand::MovieLoaded(Some(project)));
                     self.refresh_movies();
                 }
-                Err(message) => self.fail(message),
+                Ok(_) => {}
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.fail(message.to_string())
+                }
+                Err(_) => {}
             }
         });
     }
 
     pub(super) fn add_movie_keyframe(self) {
-        if self.workspace.layers.get_untracked().len() > 1
+        if self.workspace_store().layers.get_untracked().len() > 1
             || self
-                .workspace
+                .workspace_store()
                 .layers
                 .get_untracked()
                 .iter()
@@ -277,7 +456,7 @@ impl Session {
             return;
         }
 
-        let Some(mut project) = self.presentation.movie.get_untracked() else {
+        let Some(mut project) = self.presentation_store().movie().get_untracked() else {
             return;
         };
         let overlays = project
@@ -307,7 +486,7 @@ impl Session {
     }
 
     pub(super) fn apply_movie_template(self, template: &str) {
-        let Some(mut project) = self.presentation.movie.get_untracked() else {
+        let Some(mut project) = self.presentation_store().movie().get_untracked() else {
             return;
         };
         let base = self.current_scientific_scene();
@@ -351,7 +530,7 @@ impl Session {
             "time" => {
                 let mut end = base.clone();
                 end.timepoint = self
-                    .workspace
+                    .workspace_store()
                     .timepoint_count
                     .get_untracked()
                     .saturating_sub(1);
@@ -363,7 +542,7 @@ impl Session {
                 start.slices_xyz[2] = 0.0;
                 start.camera.focus_xyz[2] = 0.0;
                 end.slices_xyz[2] = self
-                    .workspace
+                    .workspace_store()
                     .voxel_shape
                     .get_untracked()
                     .map_or(0.0, |shape| f64::from(shape[2].saturating_sub(1)));
@@ -377,7 +556,7 @@ impl Session {
                 start.slices_xyz[axis] = 0.0;
                 start.camera.focus_xyz[axis] = 0.0;
                 end.slices_xyz[axis] = self
-                    .workspace
+                    .workspace_store()
                     .voxel_shape
                     .get_untracked()
                     .map_or(0.0, |shape| f64::from(shape[axis].saturating_sub(1)));
@@ -419,7 +598,7 @@ impl Session {
         fps: u32,
         format: MovieOutputFormat,
     ) {
-        let Some(mut project) = self.presentation.movie.get_untracked() else {
+        let Some(mut project) = self.presentation_store().movie().get_untracked() else {
             return;
         };
         project.default_render.width = width.clamp(16, 8192);
@@ -435,7 +614,7 @@ impl Session {
         timestamp: bool,
         title: Option<String>,
     ) {
-        let Some(mut project) = self.presentation.movie.get_untracked() else {
+        let Some(mut project) = self.presentation_store().movie().get_untracked() else {
             return;
         };
         let title = title.and_then(|value| {
@@ -455,7 +634,7 @@ impl Session {
     }
 
     pub(super) fn add_movie_property_track(self, kind: &str) {
-        let Some(mut project) = self.presentation.movie.get_untracked() else {
+        let Some(mut project) = self.presentation_store().movie().get_untracked() else {
             return;
         };
         let (Some(first), Some(last)) = (
@@ -549,7 +728,7 @@ impl Session {
     }
 
     pub(super) fn remove_movie_track(self, index: usize) {
-        let Some(mut project) = self.presentation.movie.get_untracked() else {
+        let Some(mut project) = self.presentation_store().movie().get_untracked() else {
             return;
         };
         if index < project.tracks.len() {
@@ -559,7 +738,7 @@ impl Session {
     }
 
     pub(super) fn render_movie(self) {
-        let Some(project) = self.presentation.movie.get_untracked() else {
+        let Some(project) = self.presentation_store().movie().get_untracked() else {
             return;
         };
         let extension = match project.default_render.format {
@@ -604,21 +783,29 @@ impl Session {
         .expect("the built-in movie payload is serializable");
         let origin = self.origin.get_untracked();
         spawn_local(async move {
-            match post_json::<JobSummary, _>(&jobs_url(&origin), &request).await {
+            let result = async {
+                let empty = newvolim_protocol::NoParameters {};
+                let target = api::route_target::<newvolim_api_contracts::endpoints::SubmitJob>(
+                    &origin, &empty, &empty,
+                )?;
+                post_route(&target, &request).await
+            }
+            .await;
+            match result {
                 Ok(job) => {
-                    self.job_store.selected.set(None);
+                    self.job_store.clear_selection();
                     self.show_jobs();
                     self.select_job(job.id);
                 }
-                Err(message) => self.fail(message),
+                Err(message) => self.fail(message.to_string()),
             }
         });
     }
 
     pub(super) fn replace_movie_keyframe(self, id: String) {
-        if self.workspace.layers.get_untracked().len() > 1
+        if self.workspace_store().layers.get_untracked().len() > 1
             || self
-                .workspace
+                .workspace_store()
                 .layers
                 .get_untracked()
                 .iter()
@@ -630,7 +817,7 @@ impl Session {
             return;
         }
 
-        let Some(mut project) = self.presentation.movie.get_untracked() else {
+        let Some(mut project) = self.presentation_store().movie().get_untracked() else {
             return;
         };
         let overlays = project
@@ -651,7 +838,7 @@ impl Session {
     }
 
     pub(super) fn duplicate_movie_keyframe(self, id: String) {
-        let Some(mut project) = self.presentation.movie.get_untracked() else {
+        let Some(mut project) = self.presentation_store().movie().get_untracked() else {
             return;
         };
         let Some(index) = project
@@ -682,7 +869,7 @@ impl Session {
         if dragged_id == target_id {
             return;
         }
-        let Some(mut project) = self.presentation.movie.get_untracked() else {
+        let Some(mut project) = self.presentation_store().movie().get_untracked() else {
             return;
         };
         let Some(from) = project
@@ -720,7 +907,7 @@ impl Session {
             self.fail("transition duration must be zero or greater");
             return;
         }
-        let Some(mut project) = self.presentation.movie.get_untracked() else {
+        let Some(mut project) = self.presentation_store().movie().get_untracked() else {
             return;
         };
         let Some(index) = project
@@ -751,7 +938,7 @@ impl Session {
     }
 
     pub(super) fn delete_movie_keyframe(self, id: String) {
-        let Some(mut project) = self.presentation.movie.get_untracked() else {
+        let Some(mut project) = self.presentation_store().movie().get_untracked() else {
             return;
         };
         if project.scene_keyframes.len() <= 1 {
@@ -763,11 +950,12 @@ impl Session {
     }
 
     pub(super) fn seek_movie(self, seconds: f64) {
-        let Some(project) = self.presentation.movie.get_untracked() else {
+        let Some(project) = self.presentation_store().movie().get_untracked() else {
             return;
         };
         let seconds = seconds.clamp(0.0, project.duration_seconds);
-        self.presentation.movie_time.set(seconds);
+        self.presentation_store()
+            .apply(super::PresentationCommand::MovieTimeChanged(seconds));
         match project.evaluate(seconds) {
             Ok(scene) => self.apply_movie_scene(scene),
             Err(error) => self.fail(error.to_string()),
@@ -775,20 +963,21 @@ impl Session {
     }
 
     pub(super) fn preview_movie(self) {
-        let Some(project) = self.presentation.movie.get_untracked() else {
+        let Some(project) = self.presentation_store().movie().get_untracked() else {
             return;
         };
         let generation = self
-            .presentation
-            .preview_generation
-            .get_value()
+            .presentation_store()
+            .preview_generation()
             .wrapping_add(1);
-        self.presentation.preview_generation.set_value(generation);
-        self.presentation.movie_playing.set(true);
+        self.presentation_store()
+            .apply(super::PresentationCommand::PreviewInvalidated);
+        self.presentation_store()
+            .apply(super::PresentationCommand::MoviePlaybackChanged(true));
         let start = js_sys::Date::now();
         spawn_local(async move {
             loop {
-                if self.presentation.preview_generation.get_value() != generation {
+                if self.presentation_store().preview_generation() != generation {
                     break;
                 }
                 let seconds = (js_sys::Date::now() - start) / 1000.0;
@@ -799,39 +988,50 @@ impl Session {
                 self.seek_movie(seconds);
                 gloo_timers::future::TimeoutFuture::new(33).await;
             }
-            if self.presentation.preview_generation.get_value() == generation {
-                self.presentation.movie_playing.set(false);
+            if self.presentation_store().preview_generation() == generation {
+                self.presentation_store()
+                    .apply(super::PresentationCommand::MoviePlaybackChanged(false));
             }
         });
     }
 
     pub(super) fn stop_movie_preview(self) {
-        self.presentation
-            .preview_generation
-            .update_value(|value| *value = value.wrapping_add(1));
-        self.presentation.movie_playing.set(false);
+        self.presentation_store()
+            .apply(super::PresentationCommand::PreviewInvalidated);
+        self.presentation_store()
+            .apply(super::PresentationCommand::MoviePlaybackChanged(false));
     }
 
     pub(super) fn delete_movie(self, id: String) {
-        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
-        else {
+        let Some(identity) = self.workspace_request_identity() else {
             return;
         };
+        let presentation = self.presentation_store();
         spawn_local(async move {
-            match delete_request(&movie_url(&origin, &dataset, &id)).await {
-                Ok(()) => {
-                    if self
-                        .presentation
-                        .movie
+            let result = async {
+                let target = dataset_item_route::<
+                    newvolim_api_contracts::endpoints::LegacyMoviesDelete,
+                >(&identity.origin, &identity.route_name, &id)?;
+                delete_route(&target).await
+            }
+            .await;
+            match result {
+                Ok(_) if self.accepts_workspace_request(&identity) => {
+                    if presentation
+                        .movie()
                         .get_untracked()
                         .is_some_and(|movie| movie.id == id)
                     {
-                        self.presentation.movie.set(None);
-                        self.presentation.movie_frame_scene.set(None);
+                        presentation.apply(super::PresentationCommand::MovieLoaded(None));
+                        presentation.apply(super::PresentationCommand::MovieFrameEvaluated(None));
                     }
                     self.refresh_movies();
                 }
-                Err(message) => self.fail(message),
+                Ok(_) => {}
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.fail(message.to_string())
+                }
+                Err(_) => {}
             }
         });
     }

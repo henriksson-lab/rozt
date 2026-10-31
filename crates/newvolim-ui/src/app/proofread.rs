@@ -3,7 +3,19 @@
 //! menu's proofreading commands. Every edit is sent with the map revision this client last
 //! saw; a 409 (another edit got there first) refreshes the status and says so.
 
-use super::*;
+use super::feature_store::LayerId;
+use super::http_client::{get_route, post_route};
+use super::{
+    spawn_local, AnnotationCommand, AnnotationTool, FeatureCommand, LabelUiState, Plane, Session,
+};
+use crate::api;
+use crate::api::{
+    route_target, segment_map_url, LabelInspection, LabelPaintConflictPolicy, LabelPaintRequest,
+    LabelPaintTarget, LabelSummary, SegmentDetachRequest, SegmentMergeRequest, SegmentSplitRequest,
+    SegmentUndoRequest,
+};
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
 
 fn typed_display_entity(
     summary: &LabelSummary,
@@ -145,11 +157,11 @@ impl Session {
     /// The label layer the Proofread tab acts on.
     pub(super) fn proof_layer(self) -> Option<LabelUiState> {
         let wanted = self
-            .measurements
-            .proofread
+            .measurement_store()
+            .proofread()
             .with_untracked(|state| state.layer.clone());
         Self::pick_proof_layer(
-            &self.features.label_layers.get_untracked(),
+            &self.feature_store().label_layers().get_untracked(),
             wanted.as_deref(),
         )
     }
@@ -167,7 +179,7 @@ impl Session {
 
     /// Whether "show fragments" applies to tiles of label `name`.
     pub(super) fn shows_fragments(self, name: &str) -> bool {
-        self.features.label_layers.with(|layers| {
+        self.feature_store().label_layers().with(|layers| {
             layers
                 .iter()
                 .find(|layer| layer.summary.name == name)
@@ -177,27 +189,23 @@ impl Session {
 
     pub(super) fn set_proof_tool(self, tool: Option<ProofTool>) {
         if tool.is_some() {
-            self.annotations.tool.set(AnnotationTool::Select);
-            self.annotations.draft.set(Vec::new());
+            self.annotation_store()
+                .dispatch(AnnotationCommand::SelectTool(AnnotationTool::Select));
+            self.annotation_store()
+                .dispatch(AnnotationCommand::ClearDraft);
         }
-        self.measurements.proofread.update(|state| {
-            state.tool = tool;
-            state.merge_first = None;
-            if tool != Some(ProofTool::Split) {
-                state.split_segment = None;
-                state.seeds_a.clear();
-                state.seeds_b.clear();
-                state.side = SeedSide::A;
-            }
-        });
+        self.measurement_store()
+            .apply(super::MeasurementCommand::Proofread(
+                super::ProofreadTransition::ToolSelected(tool),
+            ));
     }
 
     fn proof_message(self, message: impl Into<String>) {
         let message = message.into();
-        self.measurements.proofread.update(|state| {
-            state.message = Some(message);
-            state.busy = false;
-        });
+        self.measurement_store()
+            .apply(super::MeasurementCommand::Proofread(
+                super::ProofreadTransition::MessageFinished(message),
+            ));
     }
 
     fn proof_failed(self, name: &str, action: &str, message: String) {
@@ -209,8 +217,8 @@ impl Session {
     }
 
     fn proof_revision(self, name: &str) -> u64 {
-        self.features
-            .label_layers
+        self.feature_store()
+            .label_layers()
             .get_untracked()
             .iter()
             .find(|layer| layer.summary.name == name)
@@ -229,8 +237,8 @@ impl Session {
     /// Select mask `id`; mapped layers also fetch the segment's fragment count.
     pub(super) fn select_proof_segment(self, name: String, id: u64) {
         let has_map = self
-            .features
-            .label_layers
+            .feature_store()
+            .label_layers()
             .get_untracked()
             .iter()
             .any(|layer| {
@@ -238,29 +246,34 @@ impl Session {
                     && (layer.summary.has_segment_map
                         || layer.segment_map.as_ref().is_some_and(|map| map.present))
             });
-        self.measurements.proofread.update(|state| {
-            state.layer = Some(name.clone());
-            state.selected = (id != 0).then_some(id);
-            state.selected_fragments = None;
-            state.message = Some(if id == 0 {
-                "No label at this position".into()
-            } else if has_map {
-                format!("Selected segment {id}")
-            } else {
-                format!("Selected label ID {id}")
+        self.measurement_store()
+            .apply(super::MeasurementCommand::Proofread(
+                super::ProofreadTransition::TargetSelected {
+                    layer: name.clone(),
+                    id: (id != 0).then_some(id),
+                    has_map,
+                },
+            ));
+        if id == 0 {
+            self.dispatch_feature(FeatureCommand::ClearLabelSelection {
+                layer: LayerId::new(name.clone()),
             });
-        });
-        self.features.label_layers.update(|layers| {
-            if let Some(layer) = layers.iter_mut().find(|layer| layer.summary.name == name) {
-                layer.additional_selected.clear();
-                if id == 0 {
-                    layer.selected = None;
-                } else if layer
-                    .selected
-                    .as_ref()
-                    .is_none_or(|selected| selected.id != id)
-                {
-                    layer.selected = Some(LabelInspection {
+        } else if let Some(layer) = self
+            .feature_store()
+            .label_layers()
+            .get_untracked()
+            .into_iter()
+            .find(|layer| layer.summary.name == name)
+        {
+            if layer
+                .selected
+                .as_ref()
+                .is_none_or(|selected| selected.id != id)
+            {
+                self.dispatch_feature(FeatureCommand::SelectLabel {
+                    layer: layer.id().clone(),
+                    additive: false,
+                    value: LabelInspection {
                         id,
                         name: None,
                         acronym: None,
@@ -270,25 +283,12 @@ impl Session {
                         display_entity: typed_display_entity(
                             &layer.summary,
                             id,
-                            self.workspace.timepoint.get_untracked(),
+                            self.workspace_store().timepoint.get_untracked(),
                         ),
                         related_entities: Default::default(),
-                    });
-                }
+                    },
+                });
             }
-        });
-        self.measurements
-            .feature_generation
-            .update(|v| *v = v.wrapping_add(1));
-        if self
-            .features
-            .label_layers
-            .get_untracked()
-            .iter()
-            .any(|layer| layer.summary.name == name && layer.highlight_selected_3d)
-        {
-            self.measurements.object_marker_cache.set_value(None);
-            self.request_volume();
         }
         if id == 0 {
             self.status.set("No label at this position".into());
@@ -302,21 +302,65 @@ impl Session {
         if !has_map {
             return;
         }
-        let Some(url) = self.proof_url(&name, &format!("/segments/{id}")) else {
+        let target = match api::route_target::<newvolim_api_contracts::endpoints::SegmentInfoRoute>(
+            &self.origin.get_untracked(),
+            &newvolim_api_contracts::endpoints::DatasetLabelSegmentPath {
+                dataset: self.dataset.get_untracked().unwrap_or_default(),
+                label: name.clone(),
+                segment: id,
+            },
+            &newvolim_protocol::NoParameters {},
+        ) {
+            Ok(target) => target,
+            Err(message) => return self.proof_message(message),
+        };
+        let Some(identity) = self.workspace_request_identity() else {
             return;
         };
+        let Some(layer_id) = self
+            .feature_store()
+            .label_layers()
+            .get_untracked()
+            .into_iter()
+            .find(|layer| layer.summary.name == name)
+            .map(|layer| layer.id().clone())
+        else {
+            return;
+        };
+        let content_revision = self
+            .feature_store()
+            .label_content_revision()
+            .get_untracked();
         spawn_local(async move {
-            match get_json::<SegmentInfo>(&url).await {
-                Ok(info) => self.measurements.proofread.update(|state| {
-                    if state.layer.as_deref() == Some(name.as_str())
-                        && state.selected == Some(info.segment)
-                    {
-                        state.selected_fragments = Some(info.fragment_count);
-                    }
-                }),
-                Err(message) => {
+            match get_route(&target).await {
+                Ok(info)
+                    if self.accepts_workspace_request(&identity)
+                        && self
+                            .feature_store()
+                            .label_content_revision()
+                            .get_untracked()
+                            == content_revision
+                        && self
+                            .feature_store()
+                            .label_layers()
+                            .get_untracked()
+                            .iter()
+                            .any(|layer| layer.id() == &layer_id) =>
+                {
+                    self.measurement_store()
+                        .apply(super::MeasurementCommand::Proofread(
+                            super::ProofreadTransition::FragmentCountResolved {
+                                layer: name,
+                                id: info.segment,
+                                count: info.fragment_count,
+                            },
+                        ))
+                }
+                Ok(_) => {}
+                Err(message) if self.accepts_workspace_request(&identity) => {
                     self.proof_message(format!("Fragment count unavailable: {message}"))
                 }
+                Err(_) => {}
             }
         });
     }
@@ -325,8 +369,8 @@ impl Session {
     /// retained label selection set.
     pub(super) fn sync_proof_selection_target(self, name: &str, id: Option<u64>) {
         let has_map = self
-            .features
-            .label_layers
+            .feature_store()
+            .label_layers()
             .get_untracked()
             .iter()
             .any(|layer| {
@@ -334,16 +378,14 @@ impl Session {
                     && (layer.summary.has_segment_map
                         || layer.segment_map.as_ref().is_some_and(|map| map.present))
             });
-        self.measurements.proofread.update(|state| {
-            state.layer = Some(name.to_owned());
-            state.selected = id;
-            state.selected_fragments = None;
-            state.message = Some(match id {
-                None => "No label selected".into(),
-                Some(id) if has_map => format!("Selected segment {id}"),
-                Some(id) => format!("Selected label ID {id}"),
-            });
-        });
+        self.measurement_store()
+            .apply(super::MeasurementCommand::Proofread(
+                super::ProofreadTransition::TargetSelected {
+                    layer: name.to_owned(),
+                    id,
+                    has_map,
+                },
+            ));
         self.status.set(match id {
             None => "No label selected".into(),
             Some(id) if has_map => format!("Selected {name} · segment {id}"),
@@ -354,14 +396,10 @@ impl Session {
     /// Show only segment `id` of label `name`.
     pub(super) fn isolate_proof_segment(self, name: String, id: u64) {
         self.select_proof_segment(name.clone(), id);
-        self.features.label_layers.update(|layers| {
-            if let Some(layer) = layers.iter_mut().find(|layer| layer.summary.name == name) {
-                layer.isolate = true;
-            }
+        self.dispatch_feature(FeatureCommand::SetIsolate {
+            layer: LayerId::new(name),
+            value: true,
         });
-        self.measurements
-            .feature_generation
-            .update(|v| *v = v.wrapping_add(1));
     }
 
     /// A click on the proofread layer while a proofreading tool is active. Returns whether the
@@ -374,13 +412,13 @@ impl Session {
         additive: bool,
     ) -> bool {
         let Some(tool) = self
-            .measurements
-            .proofread
+            .measurement_store()
+            .proofread()
             .with_untracked(|state| state.tool)
         else {
             return false;
         };
-        if self.annotations.tool.get_untracked() != AnnotationTool::Select
+        if self.annotation_store().tool.get_untracked() != AnnotationTool::Select
             || self
                 .proof_layer()
                 .is_none_or(|layer| layer.summary.name != name)
@@ -400,21 +438,22 @@ impl Session {
                     return true;
                 }
                 match self
-                    .measurements
-                    .proofread
+                    .measurement_store()
+                    .proofread()
                     .with_untracked(|state| state.merge_first)
                 {
                     None => {
-                        self.measurements.proofread.update(|state| {
-                            state.merge_first = Some(id);
-                            state.message = Some(format!("Merge {id} with: click segment B"));
-                        });
+                        self.measurement_store()
+                            .apply(super::MeasurementCommand::Proofread(
+                                super::ProofreadTransition::MergeSourceSelected(id),
+                            ));
                         self.select_proof_segment(name.to_owned(), id);
                     }
                     Some(first) if first != id => {
-                        self.measurements
-                            .proofread
-                            .update(|state| state.merge_first = None);
+                        self.measurement_store()
+                            .apply(super::MeasurementCommand::Proofread(
+                                super::ProofreadTransition::MergeSourceCleared,
+                            ));
                         self.proof_merge(name.to_owned(), first, id);
                     }
                     Some(_) => {}
@@ -437,8 +476,8 @@ impl Session {
             return;
         }
         let segment = self
-            .measurements
-            .proofread
+            .measurement_store()
+            .proofread()
             .with_untracked(|state| state.split_segment);
         if segment.is_some_and(|segment| segment != id) {
             self.proof_message(format!(
@@ -448,27 +487,14 @@ impl Session {
             return;
         }
         let first = segment.is_none();
-        self.measurements.proofread.update(|state| {
-            state.split_segment = Some(id);
-            match state.side {
-                SeedSide::A => state.seeds_a.push(xyz),
-                SeedSide::B => state.seeds_b.push(xyz),
-            }
-            // The usual split is one seed per side: after the first A seed, go to B.
-            if first && state.side == SeedSide::A {
-                state.side = SeedSide::B;
-            }
-            state.message = Some(format!(
-                "Split {id}: {} A seed(s), {} B seed(s){}",
-                state.seeds_a.len(),
-                state.seeds_b.len(),
-                if state.seeds_a.is_empty() || state.seeds_b.is_empty() {
-                    ""
-                } else {
-                    " (Enter applies)"
-                }
+        self.measurement_store()
+            .apply(super::MeasurementCommand::Proofread(
+                super::ProofreadTransition::SplitSeedAdded {
+                    segment: id,
+                    xyz,
+                    first,
+                },
             ));
-        });
         if first {
             self.select_proof_segment(name.to_owned(), id);
         }
@@ -476,67 +502,67 @@ impl Session {
 
     /// Start split mode with the point `xyz` of segment `id` as the first A seed.
     pub(super) fn start_split_at(self, name: String, id: u64, xyz: [u32; 3]) {
-        self.measurements
-            .proofread
-            .update(|state| state.layer = Some(name.clone()));
+        self.measurement_store()
+            .apply(super::MeasurementCommand::Proofread(
+                super::ProofreadTransition::LayerSelected {
+                    layer: name.clone(),
+                    id: None,
+                },
+            ));
         self.set_proof_tool(Some(ProofTool::Split));
-        self.measurements.proofread.update(|state| {
-            state.split_segment = None;
-            state.seeds_a.clear();
-            state.seeds_b.clear();
-            state.side = SeedSide::A;
-        });
+        self.measurement_store()
+            .apply(super::MeasurementCommand::Proofread(
+                super::ProofreadTransition::SplitReset { message: None },
+            ));
         self.add_split_seed(&name, id, xyz);
     }
 
     pub(super) fn cancel_split(self) {
-        self.measurements.proofread.update(|state| {
-            state.split_segment = None;
-            state.seeds_a.clear();
-            state.seeds_b.clear();
-            state.side = SeedSide::A;
-            state.merge_first = None;
-            state.message = Some("Cancelled".into());
-        });
+        self.measurement_store()
+            .apply(super::MeasurementCommand::Proofread(
+                super::ProofreadTransition::SplitReset {
+                    message: Some("Cancelled".into()),
+                },
+            ));
     }
 
     pub(super) fn proof_merge(self, name: String, a: u64, b: u64) {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let Some(url) = self.proof_url(&name, "/merge") else {
-            return;
+        let target = match api::route_target::<newvolim_api_contracts::endpoints::SegmentMapMerge>(
+            &self.origin.get_untracked(),
+            &newvolim_api_contracts::endpoints::DatasetLabelPath {
+                dataset: identity.route_name.clone(),
+                label: name.clone(),
+            },
+            &newvolim_protocol::NoParameters {},
+        ) {
+            Ok(target) => target,
+            Err(message) => return self.proof_message(message),
         };
         let request = SegmentMergeRequest {
             expected_revision: self.proof_revision(&name),
             a,
             b,
         };
-        self.measurements
-            .proofread
-            .update(|state| state.busy = true);
+        self.measurement_store()
+            .apply(super::MeasurementCommand::Proofread(
+                super::ProofreadTransition::OperationStarted(None),
+            ));
         spawn_local(async move {
-            match post_json::<serde_json::Value, _>(&url, &request).await {
+            match post_route(&target, &request).await {
                 Ok(response) if self.accepts_workspace_request(&identity) => {
-                    let survivor = response
-                        .pointer("/edit/segments/0")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(a);
-                    if let Some(status) = response
-                        .get("status")
-                        .cloned()
-                        .and_then(|v| serde_json::from_value::<SegmentMapStatus>(v).ok())
-                    {
-                        if !self.commit_segment_map_status(&identity, &name, status) {
-                            return;
-                        }
+                    let survivor = response.edit.segments.first().copied().unwrap_or(a);
+                    if !self.commit_segment_map_status(&identity, &name, response.status) {
+                        return;
                     }
                     self.proof_message(format!("Merged {a} and {b} into {survivor}"));
                     self.select_proof_segment(name, survivor);
                 }
                 Ok(_) => {}
                 Err(message) if self.accepts_workspace_request(&identity) => {
-                    self.proof_failed(&name, &format!("Merge {a} + {b}"), message);
+                    self.proof_failed(&name, &format!("Merge {a} + {b}"), message.to_string());
                 }
                 Err(_) => {}
             }
@@ -546,8 +572,8 @@ impl Session {
     /// Merge segment `id` into the selected segment.
     pub(super) fn merge_with_selected(self, name: String, id: u64) {
         match self
-            .measurements
-            .proofread
+            .measurement_store()
+            .proofread()
             .with_untracked(|state| state.selected)
         {
             Some(selected) if selected != id => self.proof_merge(name, selected, id),
@@ -564,19 +590,30 @@ impl Session {
             return;
         };
         let name = layer.summary.name.clone();
-        let (segment, seeds_a, seeds_b) = self.measurements.proofread.with_untracked(|state| {
-            (
-                state.split_segment,
-                state.seeds_a.clone(),
-                state.seeds_b.clone(),
-            )
-        });
+        let (segment, seeds_a, seeds_b) =
+            self.measurement_store()
+                .proofread()
+                .with_untracked(|state| {
+                    (
+                        state.split_segment,
+                        state.seeds_a.clone(),
+                        state.seeds_b.clone(),
+                    )
+                });
         if seeds_a.is_empty() || seeds_b.is_empty() {
             self.proof_message("A split needs at least one A seed and one B seed");
             return;
         }
-        let Some(url) = self.proof_url(&name, "/split") else {
-            return;
+        let target = match api::route_target::<newvolim_api_contracts::endpoints::SegmentMapSplit>(
+            &self.origin.get_untracked(),
+            &newvolim_api_contracts::endpoints::DatasetLabelPath {
+                dataset: identity.route_name.clone(),
+                label: name.clone(),
+            },
+            &newvolim_protocol::NoParameters {},
+        ) {
+            Ok(target) => target,
+            Err(message) => return self.proof_message(message),
         };
         let zyx = |seeds: Vec<[u32; 3]>| {
             seeds
@@ -589,24 +626,22 @@ impl Session {
             segment,
             seeds_a: zyx(seeds_a),
             seeds_b: zyx(seeds_b),
-            t: self.workspace.timepoint.get_untracked(),
+            t: self.workspace_store().timepoint.get_untracked(),
         };
-        self.measurements.proofread.update(|state| {
-            state.busy = true;
-            state.message = Some("Splitting…".into());
-        });
+        self.measurement_store()
+            .apply(super::MeasurementCommand::Proofread(
+                super::ProofreadTransition::OperationStarted(Some("Splitting…".into())),
+            ));
         spawn_local(async move {
-            match post_json::<SegmentSplitResponse, _>(&url, &request).await {
+            match post_route(&target, &request).await {
                 Ok(response) if self.accepts_workspace_request(&identity) => {
                     if !self.commit_segment_map_status(&identity, &name, response.status.clone()) {
                         return;
                     }
-                    self.measurements.proofread.update(|state| {
-                        state.split_segment = None;
-                        state.seeds_a.clear();
-                        state.seeds_b.clear();
-                        state.side = SeedSide::A;
-                    });
+                    self.measurement_store()
+                        .apply(super::MeasurementCommand::Proofread(
+                            super::ProofreadTransition::SplitReset { message: None },
+                        ));
                     self.proof_message(format!(
                         "Split: {} keeps {} fragment(s), new segment {} has {} ({} faces cut)",
                         response.segment_a,
@@ -619,7 +654,7 @@ impl Session {
                 }
                 Ok(_) => {}
                 Err(message) if self.accepts_workspace_request(&identity) => {
-                    self.proof_failed(&name, "Split", message);
+                    self.proof_failed(&name, "Split", message.to_string());
                 }
                 Err(_) => {}
             }
@@ -630,40 +665,40 @@ impl Session {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        let Some(url) = self.proof_url(&name, "/detach") else {
-            return;
+        let target = match api::route_target::<newvolim_api_contracts::endpoints::SegmentMapDetach>(
+            &self.origin.get_untracked(),
+            &newvolim_api_contracts::endpoints::DatasetLabelPath {
+                dataset: identity.route_name.clone(),
+                label: name.clone(),
+            },
+            &newvolim_protocol::NoParameters {},
+        ) {
+            Ok(target) => target,
+            Err(message) => return self.proof_message(message),
         };
         let request = SegmentDetachRequest {
             expected_revision: self.proof_revision(&name),
             fragment: None,
             point: Some([z, y, x]),
-            t: self.workspace.timepoint.get_untracked(),
+            t: self.workspace_store().timepoint.get_untracked(),
         };
-        self.measurements
-            .proofread
-            .update(|state| state.busy = true);
+        self.measurement_store()
+            .apply(super::MeasurementCommand::Proofread(
+                super::ProofreadTransition::OperationStarted(None),
+            ));
         spawn_local(async move {
-            match post_json::<serde_json::Value, _>(&url, &request).await {
+            match post_route(&target, &request).await {
                 Ok(response) if self.accepts_workspace_request(&identity) => {
-                    let new_id = response
-                        .pointer("/edit/segments/0")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    if let Some(status) = response
-                        .get("status")
-                        .cloned()
-                        .and_then(|v| serde_json::from_value::<SegmentMapStatus>(v).ok())
-                    {
-                        if !self.commit_segment_map_status(&identity, &name, status) {
-                            return;
-                        }
+                    let new_id = response.edit.segments.first().copied().unwrap_or(0);
+                    if !self.commit_segment_map_status(&identity, &name, response.status) {
+                        return;
                     }
                     self.proof_message(format!("Detached the fragment into segment {new_id}"));
                     self.select_proof_segment(name, new_id);
                 }
                 Ok(_) => {}
                 Err(message) if self.accepts_workspace_request(&identity) => {
-                    self.proof_failed(&name, "Detach", message);
+                    self.proof_failed(&name, "Detach", message.to_string());
                 }
                 Err(_) => {}
             }
@@ -687,21 +722,26 @@ impl Session {
             return;
         };
         let name = layer.summary.name.clone();
-        let (locked, selected, conflict) = self.measurements.proofread.with_untracked(|state| {
-            (
-                state.paint_lock_target,
-                state.selected,
-                state.paint_conflict,
-            )
-        });
+        let (locked, selected, conflict) =
+            self.measurement_store()
+                .proofread()
+                .with_untracked(|state| {
+                    (
+                        state.paint_lock_target,
+                        state.selected,
+                        state.paint_conflict,
+                    )
+                });
         let target = if locked {
             let Some(id) = selected else {
                 self.proof_message("Select a label before locking the paint target");
                 return;
             };
-            let Some(entity) =
-                typed_display_entity(&layer.summary, id, self.workspace.timepoint.get_untracked())
-            else {
+            let Some(entity) = typed_display_entity(
+                &layer.summary,
+                id,
+                self.workspace_store().timepoint.get_untracked(),
+            ) else {
                 self.proof_message("This layer has no typed display identity to lock");
                 return;
             };
@@ -712,8 +752,8 @@ impl Session {
         let request = LabelPaintRequest {
             expected_revision: self.proof_revision(&name),
             plane,
-            cut: self.workspace.crosshair.get_untracked()[plane.axes().2],
-            timepoint: self.workspace.timepoint.get_untracked(),
+            cut: self.workspace_store().crosshair.get_untracked()[plane.axes().2],
+            timepoint: self.workspace_store().timepoint.get_untracked(),
             sample_xyz,
             target,
             diameter_level_zero,
@@ -721,30 +761,39 @@ impl Session {
             conflict_policy: conflict,
         };
         let dataset = identity.route_name.clone();
-        let url = label_paint_url(&self.origin.get_untracked(), &dataset, &name);
-        self.measurements.proofread.update(|state| {
-            state.busy = true;
-            state.message = Some("Painting label…".into());
-        });
+        let target = match api::route_target::<newvolim_api_contracts::endpoints::LegacyLabelsPaint>(
+            &self.origin.get_untracked(),
+            &newvolim_api_contracts::endpoints::DatasetLabelPath {
+                dataset: dataset.clone(),
+                label: name.clone(),
+            },
+            &newvolim_protocol::NoParameters {},
+        ) {
+            Ok(target) => target,
+            Err(message) => return self.proof_message(message),
+        };
+        self.measurement_store()
+            .apply(super::MeasurementCommand::Proofread(
+                super::ProofreadTransition::OperationStarted(Some("Painting label…".into())),
+            ));
         spawn_local(async move {
-            match post_json::<LabelPaintResponse, _>(&url, &request).await {
+            match post_route(&target, &request).await {
                 Ok(response) if self.accepts_workspace_request(&identity) => {
-                    let mut accepted_revision = false;
-                    self.features.label_layers.update(|layers| {
-                        if let Some(status) = layers
-                            .iter_mut()
-                            .find(|layer| layer.summary.name == name)
-                            .and_then(|layer| layer.segment_map.as_mut())
-                        {
-                            if status.revision <= response.revision {
-                                status.revision = response.revision;
-                                accepted_revision = true;
-                            }
-                        }
-                    });
+                    let accepted_revision = self
+                        .feature_store()
+                        .label_layers()
+                        .get_untracked()
+                        .iter()
+                        .find(|layer| layer.summary.name == name)
+                        .and_then(|layer| layer.segment_map.as_ref())
+                        .is_some_and(|status| status.revision <= response.revision);
                     if !accepted_revision {
                         return;
                     }
+                    self.dispatch_feature(FeatureCommand::SetSegmentMapRevision {
+                        layer: LayerId::new(name.clone()),
+                        revision: response.revision,
+                    });
                     self.proof_message(format!(
                         "Painted {} fragment(s) as {}",
                         response.changed,
@@ -754,24 +803,30 @@ impl Session {
                             format!("ID {}", response.target_id)
                         }
                     ));
-                    let inspect_url = label_value_url(
-                        &self.origin.get_untracked(),
-                        &dataset,
-                        &name,
-                        request.sample_xyz[0],
-                        request.sample_xyz[1],
-                        request.sample_xyz[2],
-                        request.timepoint,
-                    );
-                    if let Ok(value) = get_json::<LabelInspection>(&inspect_url).await {
+                    let inspect =
+                        api::route_target::<newvolim_api_contracts::endpoints::LegacyLabelsValue>(
+                            &self.origin.get_untracked(),
+                            &newvolim_api_contracts::endpoints::DatasetLabelPath {
+                                dataset: dataset.clone(),
+                                label: name.clone(),
+                            },
+                            &newvolim_api_contracts::endpoints::LabelValueQuery {
+                                x: request.sample_xyz[0],
+                                y: request.sample_xyz[1],
+                                z: request.sample_xyz[2],
+                                t: request.timepoint,
+                            },
+                        );
+                    if let Ok(value) = match inspect {
+                        Ok(target) => get_route(&target).await,
+                        Err(error) => Err(error.into()),
+                    } {
                         if self.accepts_workspace_request(&identity) {
                             self.select_proof_segment(name.clone(), value.id);
-                            self.features.label_layers.update(|layers| {
-                                if let Some(layer) =
-                                    layers.iter_mut().find(|layer| layer.summary.name == name)
-                                {
-                                    layer.select_inspection(value, false);
-                                }
+                            self.dispatch_feature(FeatureCommand::SelectLabel {
+                                layer: LayerId::new(name.clone()),
+                                value,
+                                additive: false,
                             });
                         }
                     }
@@ -779,17 +834,13 @@ impl Session {
                         return;
                     }
                     self.refresh_segment_maps(false);
-                    self.tile_generation
-                        .update(|value| *value = value.wrapping_add(1));
-                    self.measurements
-                        .feature_generation
-                        .update(|value| *value = value.wrapping_add(1));
-                    self.request_orthogonal();
-                    self.request_volume();
+                    self.dispatch_feature(FeatureCommand::LabelContentChanged {
+                        layer: LayerId::new(name.clone()),
+                    });
                 }
                 Ok(_) => {}
                 Err(message) if self.accepts_workspace_request(&identity) => {
-                    self.proof_failed(&name, "Paint", message);
+                    self.proof_failed(&name, "Paint", message.to_string());
                 }
                 Err(_) => {}
             }
@@ -805,37 +856,46 @@ impl Session {
             return;
         };
         let name = layer.summary.name.clone();
-        let suffix = if redo { "/redo" } else { "/undo" };
-        let Some(url) = self.proof_url(&name, suffix) else {
-            return;
-        };
         let request = SegmentUndoRequest {
             expected_revision: self.proof_revision(&name),
         };
         let action = if redo { "Redo" } else { "Undo" };
-        self.measurements
-            .proofread
-            .update(|state| state.busy = true);
+        self.measurement_store()
+            .apply(super::MeasurementCommand::Proofread(
+                super::ProofreadTransition::OperationStarted(None),
+            ));
+        let origin = self.origin.get_untracked();
+        let path = newvolim_api_contracts::endpoints::DatasetLabelPath {
+            dataset: identity.route_name.clone(),
+            label: name.clone(),
+        };
         spawn_local(async move {
-            match post_json::<serde_json::Value, _>(&url, &request).await {
+            let empty = newvolim_protocol::NoParameters {};
+            let response = if redo {
+                match api::route_target::<newvolim_api_contracts::endpoints::SegmentMapRedo>(
+                    &origin, &path, &empty,
+                ) {
+                    Ok(target) => post_route(&target, &request).await,
+                    Err(error) => Err(error.into()),
+                }
+            } else {
+                match api::route_target::<newvolim_api_contracts::endpoints::SegmentMapUndo>(
+                    &origin, &path, &empty,
+                ) {
+                    Ok(target) => post_route(&target, &request).await,
+                    Err(error) => Err(error.into()),
+                }
+            };
+            match response {
                 Ok(response) if self.accepts_workspace_request(&identity) => {
-                    if let Some(status) = response
-                        .get("status")
-                        .cloned()
-                        .and_then(|v| serde_json::from_value::<SegmentMapStatus>(v).ok())
-                    {
-                        if !self.commit_segment_map_status(&identity, &name, status) {
-                            return;
-                        }
+                    if !self.commit_segment_map_status(&identity, &name, response.status) {
+                        return;
                     }
-                    let op = response
-                        .pointer("/edit/segments")
-                        .map(|v| v.to_string())
-                        .unwrap_or_default();
+                    let op = format!("{:?}", response.edit.segments);
                     self.proof_message(format!("{action} done (segments {op})"));
                     let selected = self
-                        .measurements
-                        .proofread
+                        .measurement_store()
+                        .proofread()
                         .with_untracked(|state| state.selected);
                     if let Some(selected) = selected {
                         self.select_proof_segment(name, selected);
@@ -843,7 +903,7 @@ impl Session {
                 }
                 Ok(_) => {}
                 Err(message) if self.accepts_workspace_request(&identity) => {
-                    self.proof_failed(&name, action, message);
+                    self.proof_failed(&name, action, message.to_string());
                 }
                 Err(_) => {}
             }
@@ -856,8 +916,8 @@ impl Session {
             return false;
         }
         let tool = self
-            .measurements
-            .proofread
+            .measurement_store()
+            .proofread()
             .with_untracked(|state| state.tool);
         let key = ev.key();
         let plain = !(ev.ctrl_key() || ev.meta_key() || ev.alt_key());
@@ -882,24 +942,29 @@ impl Session {
                     return true;
                 }
                 "Escape" => {
-                    let pending = self.measurements.proofread.with_untracked(|state| {
-                        !state.seeds_a.is_empty() || !state.seeds_b.is_empty()
-                    });
+                    let pending = self
+                        .measurement_store()
+                        .proofread()
+                        .with_untracked(|state| {
+                            !state.seeds_a.is_empty() || !state.seeds_b.is_empty()
+                        });
                     if pending {
                         self.cancel_split();
                         return true;
                     }
                 }
                 "a" | "A" => {
-                    self.measurements
-                        .proofread
-                        .update(|state| state.side = SeedSide::A);
+                    self.measurement_store()
+                        .apply(super::MeasurementCommand::Proofread(
+                            super::ProofreadTransition::SideSelected(SeedSide::A),
+                        ));
                     return true;
                 }
                 "b" | "B" => {
-                    self.measurements
-                        .proofread
-                        .update(|state| state.side = SeedSide::B);
+                    self.measurement_store()
+                        .apply(super::MeasurementCommand::Proofread(
+                            super::ProofreadTransition::SideSelected(SeedSide::B),
+                        ));
                     return true;
                 }
                 _ => {}
@@ -907,8 +972,8 @@ impl Session {
         }
         if key == "Escape" && tool == Some(ProofTool::Merge) {
             if self
-                .measurements
-                .proofread
+                .measurement_store()
+                .proofread()
                 .with_untracked(|state| state.merge_first.is_some())
             {
                 self.cancel_split();
@@ -933,13 +998,17 @@ impl Session {
         }
         if key.eq_ignore_ascii_case("f") {
             if let Some(name) = self.proof_layer().map(|layer| layer.summary.name) {
-                self.features.label_layers.update(|layers| {
-                    if let Some(layer) = layers.iter_mut().find(|layer| layer.summary.name == name)
-                    {
-                        layer.show_fragments = !layer.show_fragments;
-                    }
+                let value = self
+                    .feature_store()
+                    .label_layers()
+                    .get_untracked()
+                    .into_iter()
+                    .find(|layer| layer.summary.name == name)
+                    .is_some_and(|layer| !layer.show_fragments);
+                self.dispatch_feature(FeatureCommand::SetShowFragments {
+                    layer: LayerId::new(name),
+                    value,
                 });
-                self.tile_generation.update(|v| *v = v.wrapping_add(1));
                 return true;
             }
         }
@@ -951,11 +1020,14 @@ impl Session {
 #[component]
 pub fn ProofreadTab() -> impl IntoView {
     let session = expect_context::<Session>();
-    let state = session.measurements.proofread;
-    let layers = move || session.features.label_layers.get();
+    let state = session.measurement_store().proofread();
+    let layers = move || session.feature_store().label_layers().get();
     let current = move || {
         let wanted = state.with(|s| s.layer.clone());
-        Session::pick_proof_layer(&session.features.label_layers.get(), wanted.as_deref())
+        Session::pick_proof_layer(
+            &session.feature_store().label_layers().get(),
+            wanted.as_deref(),
+        )
     };
     // A normal image click can select a visible label before the Mask layer chooser has
     // followed it. Display actions should follow that real selection instead of silently acting
@@ -997,7 +1069,7 @@ pub fn ProofreadTab() -> impl IntoView {
                     || (!matches!(tool, ProofTool::Select | ProofTool::Paint) && !can_edit_map())
                     || (tool == ProofTool::Split && !can_split())
                 class:active=move || state.with(|s| s.tool == Some(tool))
-                    && session.annotations.tool.get() == AnnotationTool::Select
+                    && session.annotation_store().tool.get() == AnnotationTool::Select
                 on:click=move |_| {
                     let active = state.with_untracked(|s| s.tool == Some(tool));
                     session.set_proof_tool(if active { None } else { Some(tool) });
@@ -1009,21 +1081,14 @@ pub fn ProofreadTab() -> impl IntoView {
             <RibbonGroupView label="Layer">
                 <select aria-label="Label layer" on:change=move |ev| {
                     let name = event_target_value(&ev);
-                    let selected = session.features.label_layers.with_untracked(|layers| {
+                    let selected = session.feature_store().label_layers().with_untracked(|layers| {
                         layers.iter().find(|layer| layer.summary.name == name)
                             .and_then(|layer| layer.selected.as_ref().map(|selected| selected.id))
                     });
-                    state.update(|s| {
-                        s.layer = Some(name.clone());
-                        s.selected = selected;
-                        s.selected_fragments = None;
-                    });
-                    session.features.label_layers.update(|layers| {
-                        if let Some(layer) = layers.iter_mut().find(|layer| layer.summary.name == name) {
-                            layer.visible = true;
-                        }
-                    });
-                    session.measurements.feature_generation.update(|v| *v = v.wrapping_add(1));
+                    session.measurement_store().apply(super::MeasurementCommand::Proofread(
+                        super::ProofreadTransition::LayerSelected { layer: name.clone(), id: selected },
+                    ));
+                    session.dispatch_feature(FeatureCommand::SetVisible { layer: LayerId::new(name), value: true });
                 }>
                     {move || {
                         let selected = current().map(|layer| layer.summary.name);
@@ -1047,23 +1112,23 @@ pub fn ProofreadTab() -> impl IntoView {
                     <input type="range" min="2" max="256" step="1"
                         prop:value=move || state.with(|s| s.paint_diameter.to_string())
                         on:input=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<f64>() {
-                            state.update(|s| s.paint_diameter = value.clamp(2.0, 512.0));
+                            session.measurement_store().apply(super::MeasurementCommand::Proofread(super::ProofreadTransition::BrushDiameterSet(value)));
                         } }/>
                     <input class="sam-brush-number" type="number" min="2" max="512" step="1"
                         prop:value=move || format!("{:.0}", state.with(|s| s.paint_diameter))
                         on:change=move |ev| { if let Ok(value)=event_target_value(&ev).parse::<f64>() {
-                            state.update(|s| s.paint_diameter = value.clamp(2.0, 512.0));
+                            session.measurement_store().apply(super::MeasurementCommand::Proofread(super::ProofreadTransition::BrushDiameterSet(value)));
                         } }/>
                 </label>
                 <label title="Keep painting the selected label when a stroke starts elsewhere">
                     <input type="checkbox" prop:checked=move || state.with(|s| s.paint_lock_target)
-                        on:change=move |ev| state.update(|s| s.paint_lock_target = event_target_checked(&ev))/>
+                        on:change=move |ev| session.measurement_store().apply(super::MeasurementCommand::Proofread(super::ProofreadTransition::PaintLockSet(event_target_checked(&ev))))/>
                     "Lock target"
                 </label>
                 <select aria-label="Paint overlap policy" title="What happens when the brush crosses another label"
-                    on:change=move |ev| state.update(|s| s.paint_conflict = if event_target_value(&ev) == "preserve" {
+                    on:change=move |ev| session.measurement_store().apply(super::MeasurementCommand::Proofread(super::ProofreadTransition::PaintConflictSet(if event_target_value(&ev) == "preserve" {
                         LabelPaintConflictPolicy::PreserveExisting
-                    } else { LabelPaintConflictPolicy::Overwrite })>
+                    } else { LabelPaintConflictPolicy::Overwrite })))>
                     <option value="overwrite" prop:selected=move || state.with(|s| s.paint_conflict == LabelPaintConflictPolicy::Overwrite)>"Overwrite"</option>
                     <option value="preserve" prop:selected=move || state.with(|s| s.paint_conflict == LabelPaintConflictPolicy::PreserveExisting)>"Protect objects"</option>
                 </select>
@@ -1073,11 +1138,11 @@ pub fn ProofreadTab() -> impl IntoView {
             <RibbonGroupView label="Split">
                 <button class="tool-button proof-seed-a" title="Clicks add part A seeds (A)"
                     class:active=move || state.with(|s| s.side == SeedSide::A)
-                    on:click=move |_| state.update(|s| s.side = SeedSide::A)>
+                    on:click=move |_| session.measurement_store().apply(super::MeasurementCommand::Proofread(super::ProofreadTransition::SideSelected(SeedSide::A)))>
                     {move || format!("A ({})", state.with(|s| s.seeds_a.len()))}</button>
                 <button class="tool-button proof-seed-b" title="Clicks add part B seeds (B)"
                     class:active=move || state.with(|s| s.side == SeedSide::B)
-                    on:click=move |_| state.update(|s| s.side = SeedSide::B)>
+                    on:click=move |_| session.measurement_store().apply(super::MeasurementCommand::Proofread(super::ProofreadTransition::SideSelected(SeedSide::B)))>
                     {move || format!("B ({})", state.with(|s| s.seeds_b.len()))}</button>
                 <button class="tool-button" title="Split the segment between the A and B seeds (Enter)"
                     disabled=move || state.with(|s| s.busy || s.seeds_a.is_empty() || s.seeds_b.is_empty())

@@ -1,5 +1,17 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{
+    access_policy, apply_sam_image_recipe, dataset_identity, endpoints, header, movie_job,
+    portable_plane_crop_rgba, render_volume_frame, rgba_over_black_rgb, scoped_blocking,
+    AccessClass, AnnotationSnapshot, AnnotationSnapshotCreate, AnnotationSnapshotSummary, AppState,
+    AuthSession, AuthStore, AxumPath, BinaryRouteResponse, Body, CameraControls, CanonicalApiError,
+    Extension, FrameSize, HeaderMap, HeaderValue, Identity, Json, LocalSession, LoginRequest,
+    MatchedPath, ModelAliasRequest, ModelArchiveRequest, MovieProject, MovieProjectCreate,
+    MovieProjectSummary, MovieProjectUpdate, Mutex, Next, OperationPolicy, Path, PathBuf,
+    PreparedSceneBuilder, RenderStageRelease, Request, Response, SamRleMask, SamWorkArea,
+    SegmentationModelRevision, Sha256, State, StatusCode, VolumeImageCodec, VolumeRenderIntent,
+    MOVIE_THUMBNAIL_RENDER_LOCK,
+};
+use axum::response::IntoResponse;
+use sha2::Digest;
 
 /// The access gate: every routed request is checked against the whitelist in
 /// [`access_policy`] before its handler runs. Unlisted operations are refused, read-only
@@ -70,14 +82,14 @@ pub(super) async fn auth_gate(
 pub(super) async fn auth_policy(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Vec<OperationPolicy>>, ApiError> {
+) -> Result<Json<Vec<OperationPolicy>>, CanonicalApiError> {
     let readonly = state
         .auth
         .principal(&headers)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?
         .is_some_and(|principal| principal.readonly);
     Ok(Json(
-        access_policy::OPERATIONS
+        access_policy::operations()
             .iter()
             .map(|operation| OperationPolicy {
                 name: operation.name.to_owned(),
@@ -94,62 +106,69 @@ pub(super) async fn auth_policy(
 /// `GET /v1/models`: immutable model revisions available to this server.
 pub(super) async fn list_models(
     State(state): State<AppState>,
-) -> Result<Json<Vec<SegmentationModelRevision>>, ApiError> {
+) -> Result<Json<Vec<SegmentationModelRevision>>, CanonicalApiError> {
     state
         .model_catalog
         .list()
         .map(Json)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))
 }
 
 pub(super) async fn set_model_alias(
     State(state): State<AppState>,
     Json(request): Json<ModelAliasRequest>,
-) -> Result<Json<Vec<SegmentationModelRevision>>, ApiError> {
+) -> Result<Json<Vec<SegmentationModelRevision>>, CanonicalApiError> {
     state
         .model_catalog
         .set_alias(&request.alias, &request.revision_id)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     state
         .model_catalog
         .list()
         .map(Json)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))
 }
 
 pub(super) async fn set_model_archived(
     State(state): State<AppState>,
-    AxumPath((model_id, revision_id)): AxumPath<(String, String)>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::ModelRevisionPath>,
     Json(request): Json<ModelArchiveRequest>,
-) -> Result<Json<Vec<SegmentationModelRevision>>, ApiError> {
+) -> Result<Json<Vec<SegmentationModelRevision>>, CanonicalApiError> {
+    let model_id = path.model_id;
+    let revision_id = path.revision_id;
     state
         .model_catalog
         .set_archived(&model_id, &revision_id, request.archived)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     state
         .model_catalog
         .list()
         .map(Json)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))
 }
 
 pub(super) async fn get_model_preview_artifact(
     State(state): State<AppState>,
-    AxumPath((model_id, revision_id, role)): AxumPath<(String, String, String)>,
-) -> Result<Response, ApiError> {
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::ModelArtifactPath>,
+) -> Result<BinaryRouteResponse<endpoints::LegacyModelsPreviewArtifact>, CanonicalApiError> {
+    let newvolim_api_contracts::endpoints::ModelArtifactPath {
+        model_id,
+        revision_id,
+        role,
+    } = path;
     if !matches!(
         role.as_str(),
         "evaluationTargetPreview" | "evaluationParentPreview" | "evaluationCandidatePreview"
     ) {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::NOT_FOUND,
             "model preview artifact not found".into(),
-        ));
+        )));
     }
     let (media_type, bytes) = state
         .model_catalog
         .artifact(&model_id, &revision_id, &role)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?
         .ok_or_else(|| {
             (
                 StatusCode::NOT_FOUND,
@@ -162,44 +181,48 @@ pub(super) async fn get_model_preview_artifact(
             "invalid artifact media type".into(),
         )
     })?;
-    Ok(([(header::CONTENT_TYPE, content_type)], bytes).into_response())
+    BinaryRouteResponse::<endpoints::LegacyModelsPreviewArtifact>::from_parts(
+        [(header::CONTENT_TYPE, content_type)],
+        bytes,
+    )
 }
 
 pub(super) async fn get_annotation_snapshot(
     State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<AnnotationSnapshot>, ApiError> {
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
+) -> Result<Json<AnnotationSnapshot>, CanonicalApiError> {
+    let id = path.id;
     state
         .annotation_snapshots
         .get(&id)
         .map(Json)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
 }
 
 pub(super) async fn list_movies(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
-) -> Result<Json<Vec<MovieProjectSummary>>, ApiError> {
+) -> Result<Json<Vec<MovieProjectSummary>>, CanonicalApiError> {
     state.resolve_dataset(&dataset)?;
     state
         .movies
         .list(&identity.0, &dataset)
         .map(Json)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))
 }
 
 pub(super) async fn list_bookmarks(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
-) -> Result<Json<Vec<newvolim_protocol::BookmarkSummary>>, ApiError> {
+) -> Result<Json<Vec<newvolim_protocol::BookmarkSummary>>, CanonicalApiError> {
     state.resolve_dataset(&dataset)?;
     state
         .views
         .list(&identity.0, &dataset)
         .map(Json)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))
 }
 
 pub(super) async fn create_bookmark(
@@ -207,27 +230,27 @@ pub(super) async fn create_bookmark(
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
     Json(request): Json<newvolim_protocol::BookmarkCreate>,
-) -> Result<(StatusCode, Json<newvolim_protocol::Bookmark>), ApiError> {
+) -> Result<(StatusCode, Json<newvolim_protocol::Bookmark>), CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let revision = state.sessions.revision_for(&dataset, &root).ok();
     state
         .views
         .create(&identity.0, &dataset, revision, request)
         .map(|value| (StatusCode::CREATED, Json(value)))
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn get_bookmark(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
-) -> Result<Json<newvolim_protocol::Bookmark>, ApiError> {
+) -> Result<Json<newvolim_protocol::Bookmark>, CanonicalApiError> {
     state.resolve_dataset(&dataset)?;
     state
         .views
         .get(&identity.0, &dataset, &id)
         .map(Json)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
 }
 
 pub(super) async fn update_bookmark(
@@ -235,14 +258,14 @@ pub(super) async fn update_bookmark(
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
     Json(request): Json<newvolim_protocol::BookmarkUpdate>,
-) -> Result<Json<newvolim_protocol::Bookmark>, ApiError> {
+) -> Result<Json<newvolim_protocol::Bookmark>, CanonicalApiError> {
     state.resolve_dataset(&dataset)?;
     state
         .views
         .update(&identity.0, &dataset, &id, request)
         .map(Json)
         .map_err(|message| {
-            (
+            CanonicalApiError::new(
                 if message.starts_with("bookmark revision changed") {
                     StatusCode::CONFLICT
                 } else {
@@ -257,12 +280,12 @@ pub(super) async fn delete_bookmark(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<StatusCode, CanonicalApiError> {
     state.resolve_dataset(&dataset)?;
     state
         .views
         .delete(&identity.0, &dataset, &id)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -270,13 +293,13 @@ pub(super) async fn share_bookmark(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
-) -> Result<(StatusCode, Json<newvolim_protocol::ShareLink>), ApiError> {
+) -> Result<(StatusCode, Json<newvolim_protocol::ShareLink>), CanonicalApiError> {
     state.resolve_dataset(&dataset)?;
     state
         .views
         .share_bookmark(&identity.0, &dataset, &id)
         .map(|value| (StatusCode::CREATED, Json(value)))
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn share_current_view(
@@ -284,37 +307,37 @@ pub(super) async fn share_current_view(
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
     Json(request): Json<newvolim_protocol::ShareCurrentView>,
-) -> Result<(StatusCode, Json<newvolim_protocol::ShareLink>), ApiError> {
+) -> Result<(StatusCode, Json<newvolim_protocol::ShareLink>), CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let revision = state.sessions.revision_for(&dataset, &root).ok();
     state
         .views
         .share_current(&identity.0, &dataset, revision, request)
         .map(|value| (StatusCode::CREATED, Json(value)))
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
 pub(super) async fn list_shared_views(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
-) -> Result<Json<Vec<newvolim_protocol::SharedViewSummary>>, ApiError> {
+) -> Result<Json<Vec<newvolim_protocol::SharedViewSummary>>, CanonicalApiError> {
     state.resolve_dataset(&dataset)?;
     state
         .views
         .list_shares(&identity.0, &dataset)
         .map(Json)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))
 }
 
 pub(super) async fn get_shared_view(
     State(state): State<AppState>,
     AxumPath(token): AxumPath<String>,
-) -> Result<Json<newvolim_protocol::SharedView>, ApiError> {
+) -> Result<Json<newvolim_protocol::SharedView>, CanonicalApiError> {
     let value = state
         .views
         .shared(&token)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
     state.resolve_dataset(&value.dataset_id)?;
     Ok(Json(value))
 }
@@ -323,22 +346,28 @@ pub(super) async fn revoke_shared_view(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath(token): AxumPath<String>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<StatusCode, CanonicalApiError> {
     state
         .views
         .revoke(&identity.0, &token)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn require_movie_placement_support(state: &AppState, dataset: &str) -> Result<(), ApiError> {
+fn require_movie_placement_support(
+    state: &AppState,
+    dataset: &str,
+) -> Result<(), CanonicalApiError> {
     let root = state.resolve_dataset(dataset)?;
     let session = state
         .sessions
         .session_for(dataset, &root)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
     if newvolim_portable::comparison_slice::needs_common_frame(&session) {
-        return Err((StatusCode::BAD_REQUEST,"Movie scenes cannot capture multi-image rigid placements yet; save/share a comparison view".into()));
+        return Err(CanonicalApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Movie scenes cannot capture multi-image rigid placements yet; save/share a comparison view".into(),
+        ));
     }
     Ok(())
 }
@@ -348,18 +377,18 @@ pub(super) async fn create_movie(
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
     Json(mut request): Json<MovieProjectCreate>,
-) -> Result<(StatusCode, Json<MovieProject>), ApiError> {
+) -> Result<(StatusCode, Json<MovieProject>), CanonicalApiError> {
     require_movie_placement_support(&state, &dataset)?;
     let root = state.resolve_dataset(&dataset)?;
     let dataset_revision = state
         .sessions
         .revision_for(&dataset, &root)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     hydrate_movie_scene_revisions(&state, &dataset, &mut request.initial_scene)?;
     let movie = state
         .movies
         .create(&identity.0, &dataset, dataset_revision, request)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     state
         .auth
         .audit(
@@ -367,7 +396,7 @@ pub(super) async fn create_movie(
             "movie.create",
             &format!("{dataset}/{}", movie.id),
         )
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     Ok((StatusCode::CREATED, Json(movie)))
 }
 
@@ -375,26 +404,26 @@ pub(super) async fn get_movie(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
-) -> Result<Json<MovieProject>, ApiError> {
+) -> Result<Json<MovieProject>, CanonicalApiError> {
     state.resolve_dataset(&dataset)?;
     state
         .movies
         .get(&identity.0, &dataset, &id)
         .map(Json)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
 }
 
 pub(super) async fn movie_keyframe_thumbnail(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id, keyframe)): AxumPath<(String, String, String)>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<BinaryRouteResponse<endpoints::LegacyMoviesThumbnail>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let feature_root = state.resolve_features(&dataset)?;
     let project = state
         .movies
         .get(&identity.0, &dataset, &id)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
     let scene = project
         .scene_keyframes
         .iter()
@@ -409,9 +438,9 @@ pub(super) async fn movie_keyframe_thumbnail(
     if let Some(png) = state
         .movies
         .thumbnail(&id, &keyframe, project.revision)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?
     {
-        return Ok((
+        return BinaryRouteResponse::<endpoints::LegacyMoviesThumbnail>::from_parts(
             [
                 (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
                 (
@@ -420,7 +449,7 @@ pub(super) async fn movie_keyframe_thumbnail(
                 ),
             ],
             png,
-        ));
+        );
     }
     let sources = scene
         .layers
@@ -529,12 +558,12 @@ pub(super) async fn movie_keyframe_thumbnail(
             format!("movie thumbnail task stopped: {error}"),
         )
     })?
-    .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     state
         .movies
         .store_thumbnail(&id, &keyframe, project.revision, &png)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
-    Ok((
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    BinaryRouteResponse::<endpoints::LegacyMoviesThumbnail>::from_parts(
         [
             (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
             (
@@ -543,7 +572,7 @@ pub(super) async fn movie_keyframe_thumbnail(
             ),
         ],
         png,
-    ))
+    )
 }
 
 pub(super) async fn update_movie(
@@ -551,7 +580,7 @@ pub(super) async fn update_movie(
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
     Json(mut request): Json<MovieProjectUpdate>,
-) -> Result<Json<MovieProject>, ApiError> {
+) -> Result<Json<MovieProject>, CanonicalApiError> {
     require_movie_placement_support(&state, &dataset)?;
     state.resolve_dataset(&dataset)?;
     for keyframe in &mut request.scene_keyframes {
@@ -573,7 +602,7 @@ pub(super) async fn update_movie(
     state
         .auth
         .audit(&identity.0, "movie.update", &format!("{dataset}/{id}"))
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     Ok(Json(movie))
 }
 
@@ -581,7 +610,7 @@ fn hydrate_movie_scene_revisions(
     state: &AppState,
     primary_dataset: &str,
     scene: &mut newvolim_protocol::SceneSnapshot,
-) -> Result<(), ApiError> {
+) -> Result<(), CanonicalApiError> {
     let needs_annotations = scene
         .layers
         .iter()
@@ -605,9 +634,13 @@ fn hydrate_movie_scene_revisions(
                 &state
                     .annotations
                     .layers(primary_dataset, root)
-                    .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
+                    .map_err(|message| {
+                        CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+                    })?,
             )
-            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
+            .map_err(|message| {
+                CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+            })?,
         )
     } else {
         None
@@ -618,7 +651,9 @@ fn hydrate_movie_scene_revisions(
                 &state.features,
                 feature_root.as_deref().expect("feature root was resolved"),
             )
-            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
+            .map_err(|message| {
+                CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+            })?,
         )
     } else {
         None
@@ -636,7 +671,9 @@ fn hydrate_movie_scene_revisions(
                     state
                         .sessions
                         .revision_for(&dataset, &root)
-                        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
+                        .map_err(|message| {
+                            CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+                        })?,
                 );
             }
             newvolim_protocol::MovieLayerKind::Annotation => {
@@ -652,16 +689,16 @@ pub(super) async fn delete_movie(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<StatusCode, CanonicalApiError> {
     state.resolve_dataset(&dataset)?;
     state
         .movies
         .delete(&identity.0, &dataset, &id)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
     state
         .auth
         .audit(&identity.0, "movie.delete", &format!("{dataset}/{id}"))
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -669,13 +706,13 @@ pub(super) async fn list_annotation_snapshots(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
-) -> Result<Json<Vec<AnnotationSnapshotSummary>>, ApiError> {
+) -> Result<Json<Vec<AnnotationSnapshotSummary>>, CanonicalApiError> {
     state.resolve_dataset(&dataset)?;
     state
         .annotation_snapshots
         .list(&identity.0, &dataset)
         .map(Json)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))
 }
 
 pub(super) async fn create_annotation_snapshot(
@@ -683,20 +720,20 @@ pub(super) async fn create_annotation_snapshot(
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
     Json(request): Json<AnnotationSnapshotCreate>,
-) -> Result<(StatusCode, Json<AnnotationSnapshot>), ApiError> {
+) -> Result<(StatusCode, Json<AnnotationSnapshot>), CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let dataset_revision_id = state
         .sessions
         .revision_for(&dataset, &root)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     let areas = state
         .sam_masks
         .list_work_areas(&identity.0, &dataset)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     let session = state
         .sessions
         .session_for(&dataset, &root)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     let snapshots = state.annotation_snapshots.clone();
     let masks = state.sam_masks.clone();
     let actor = identity.0.clone();
@@ -720,7 +757,7 @@ pub(super) async fn create_annotation_snapshot(
             format!("annotation snapshot creation stopped: {error}"),
         )
     })?
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     state
         .auth
         .audit(
@@ -728,7 +765,7 @@ pub(super) async fn create_annotation_snapshot(
             "annotation_snapshot.create",
             &format!("{dataset}/{}", snapshot.snapshot_id),
         )
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     Ok((StatusCode::CREATED, Json(snapshot)))
 }
 
@@ -872,18 +909,18 @@ pub(super) fn object_table_revision(root: &Path, table_id: &str) -> Result<Strin
 /// `POST /v1/auth/guest`: sign in as the passwordless guest, when the server enables it.
 pub(super) async fn auth_guest_login(
     State(state): State<AppState>,
-) -> Result<(HeaderMap, Json<AuthSession>), ApiError> {
+) -> Result<(HeaderMap, Json<AuthSession>), CanonicalApiError> {
     let (session, cookies) = state
         .auth
         .login_guest()
-        .map_err(|message| (StatusCode::UNAUTHORIZED, message))?;
-    session_response(session, cookies)
+        .map_err(|message| CanonicalApiError::new(StatusCode::UNAUTHORIZED, message))?;
+    session_response(session, cookies).map_err(Into::into)
 }
 
 fn session_response(
     session: AuthSession,
     cookies: Vec<String>,
-) -> Result<(HeaderMap, Json<AuthSession>), ApiError> {
+) -> Result<(HeaderMap, Json<AuthSession>), CanonicalApiError> {
     let mut headers = HeaderMap::new();
     for cookie in cookies {
         headers.append(
@@ -902,33 +939,33 @@ fn session_response(
 pub(super) async fn auth_session(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<AuthSession>, ApiError> {
+) -> Result<Json<AuthSession>, CanonicalApiError> {
     state
         .auth
         .session(&headers)
         .map(Json)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))
 }
 
 pub(super) async fn auth_login(
     State(state): State<AppState>,
     Json(request): Json<LoginRequest>,
-) -> Result<(HeaderMap, Json<AuthSession>), ApiError> {
+) -> Result<(HeaderMap, Json<AuthSession>), CanonicalApiError> {
     let (session, cookies) = state
         .auth
         .login(&request.username, &request.password)
-        .map_err(|message| (StatusCode::UNAUTHORIZED, message))?;
-    session_response(session, cookies)
+        .map_err(|message| CanonicalApiError::new(StatusCode::UNAUTHORIZED, message))?;
+    session_response(session, cookies).map_err(Into::into)
 }
 
 pub(super) async fn auth_logout(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<(HeaderMap, Json<AuthSession>), ApiError> {
+) -> Result<(HeaderMap, Json<AuthSession>), CanonicalApiError> {
     let cookies = state
         .auth
         .logout(&headers)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     let mut response_headers = HeaderMap::new();
     for cookie in cookies {
         response_headers.append(
@@ -948,14 +985,12 @@ pub(super) async fn auth_logout(
             authenticated: !state.auth.required(),
             username: (!state.auth.required()).then(|| "anonymous".into()),
             readonly: false,
-            guest_available: state
-                .auth
-                .guest_available()
-                .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
-            no_accounts: state
-                .auth
-                .no_accounts()
-                .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
+            guest_available: state.auth.guest_available().map_err(|message| {
+                CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+            })?,
+            no_accounts: state.auth.no_accounts().map_err(|message| {
+                CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+            })?,
         }),
     ))
 }

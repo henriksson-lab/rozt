@@ -1,5 +1,15 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{
+    measurement_color, object_point_matches_gate, object_supports_cut, selected_object_id,
+    ui_point_in_polygon, GateEditorState, HashMap, HashSet, ObjectDisplayMode, ObjectUiState,
+    PlaneViewport, TrackOverlay,
+};
+use crate::api::{
+    hashed_color, SamMaskMode, SamMaskShape, SamMaskStroke, SamMaskTilePlanes, SamPromptSet,
+    SamRleMask, SAM_MASK_TILE_SIDE,
+};
+use leptos::prelude::*;
+use std::fmt::Write;
+use wasm_bindgen::prelude::*;
 
 /// Trace every exposed edge in the authoritative raster mask. This preserves concavities,
 /// disconnected components, and holes; the old row-hull preview could show pixels that Accept
@@ -568,21 +578,18 @@ pub(super) fn sam_prompts_can_preview(prompts: &SamPromptSet) -> bool {
 pub(super) fn draw_object_overlay(
     canvas: &web_sys::HtmlCanvasElement,
     layers: &[ObjectUiState],
-    viewport: [f64; 2],
-    focus: [f64; 3],
-    pixels_per_voxel: [f64; 2],
-    plane: Plane,
-    cut: f64,
+    viewport: PlaneViewport,
     gate: Option<&GateEditorState>,
     tracks: &TrackOverlay<'_>,
 ) -> HashMap<String, usize> {
+    let plane = viewport.plane;
+    let cut = f64::from(viewport.cut);
     let (h_axis, v_axis, cut_axis) = plane.axes();
     let mut drawn = HashMap::new();
     let pixel_ratio = window().device_pixel_ratio().max(0.5);
-    let width = viewport[0].max(1.0);
-    let height = viewport[1].max(1.0);
-    let backing_width = (width * pixel_ratio).round() as u32;
-    let backing_height = (height * pixel_ratio).round() as u32;
+    let width = viewport.pane_size[0].max(1.0);
+    let height = viewport.pane_size[1].max(1.0);
+    let [backing_width, backing_height] = viewport.backing_size();
     if canvas.width() != backing_width || canvas.height() != backing_height {
         canvas.set_width(backing_width);
         canvas.set_height(backing_height);
@@ -604,10 +611,8 @@ pub(super) fn draw_object_overlay(
     if !tracks.trails.segments.is_empty() || !tracks.trails.events.is_empty() {
         let screen = |p: &[f64; 4]| {
             let coordinates = [p[3], p[2], p[1]];
-            (
-                width * 0.5 + (coordinates[h_axis] - focus[h_axis]) * pixels_per_voxel[0],
-                height * 0.5 + (coordinates[v_axis] - focus[v_axis]) * pixels_per_voxel[1],
-            )
+            let screen = viewport.voxel_to_screen([coordinates[h_axis], coordinates[v_axis]]);
+            (screen[0], screen[1])
         };
         let fade = |times: &[f64]| {
             let distance = times
@@ -708,8 +713,8 @@ pub(super) fn draw_object_overlay(
             if alpha <= 0.0 {
                 continue;
             }
-            let x = width * 0.5 + (coordinates[h_axis] - focus[h_axis]) * pixels_per_voxel[0];
-            let y = height * 0.5 + (coordinates[v_axis] - focus[v_axis]) * pixels_per_voxel[1];
+            let screen = viewport.voxel_to_screen([coordinates[h_axis], coordinates[v_axis]]);
+            let [x, y] = screen;
             if x + radius < 0.0 || y + radius < 0.0 || x - radius > width || y - radius > height {
                 continue;
             }

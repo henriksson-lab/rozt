@@ -1,6 +1,9 @@
 //! Dataset-bound physical surfaces, persisted independently of QuPath annotations.
+pub use newvolim_api_contracts::endpoints::{
+    PhysicalObjectDisplayEdit as DisplayEdit, PhysicalObjectDocument as Document,
+};
 use newvolim_portable::session::LocalSession;
-use newvolim_scene::{Annotation, AnnotationGeometry, AnnotationId};
+use newvolim_scene::{AnnotationGeometry, AnnotationId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,14 +15,6 @@ use std::{
 pub const ID_BASE: u64 = 1 << 31;
 const ID_END: u64 = (1 << 32) - 1;
 const MAX_PRIMITIVES: usize = 4_000;
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Document {
-    pub format_version: u32,
-    pub dataset_root: String,
-    pub coordinate_units: String,
-    pub annotations: Vec<Annotation>,
-}
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Stored {
@@ -30,17 +25,6 @@ struct Stored {
 pub struct PhysicalObjectStore {
     root: Option<Arc<PathBuf>>,
     values: Arc<Mutex<HashMap<PathBuf, Stored>>>,
-}
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DisplayEdit {
-    pub label: Option<String>,
-    pub color_srgb: Option<[u8; 3]>,
-    pub opacity: Option<f32>,
-    pub color_override_srgb: Option<[u8; 3]>,
-    pub reset_color: Option<bool>,
-    pub visible: Option<bool>,
-    pub wireframe: Option<bool>,
 }
 impl PhysicalObjectStore {
     pub fn with_root(root: Option<PathBuf>) -> Self {
@@ -296,7 +280,7 @@ mod tests {
             format_version: 2,
             dataset_root: root.canonicalize().unwrap().display().to_string(),
             coordinate_units: "micrometer".into(),
-            annotations: vec![Annotation::new(
+            annotations: vec![newvolim_scene::Annotation::new(
                 AnnotationId(0),
                 "fit",
                 AnnotationGeometry::TriangleMesh {

@@ -42,6 +42,14 @@ pub struct CatalogScanStatus {
     pub metadata_reused: usize,
     #[serde(default)]
     pub metadata_loaded: usize,
+    /// Incremental signatures cover only configured-root children. This is true only after a
+    /// recursive full audit and becomes false after an ordinary incremental scan.
+    #[serde(default)]
+    pub authoritative: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_full_audit_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_full_audit_due_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -63,6 +71,9 @@ impl Default for CatalogScanStatus {
             datasets: 0,
             metadata_reused: 0,
             metadata_loaded: 0,
+            authoritative: false,
+            last_full_audit_ms: None,
+            next_full_audit_due_ms: None,
             error: None,
         }
     }

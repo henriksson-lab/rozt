@@ -4,10 +4,11 @@
 //! exact keys, LRU ordering, byte budgets, in-flight fetch claims, and presentation pins.
 
 use futures::channel::oneshot;
+use newvolim_cache::{BoundedCachePolicy, ClaimGuard, PolicyClaim};
 use std::hash::Hash;
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::HashMap,
     rc::{Rc, Weak},
 };
 
@@ -21,12 +22,8 @@ pub struct ResourceCacheMetrics {
 
 pub struct ResourceCache<K, V> {
     entries: HashMap<K, V>,
-    order: VecDeque<K>,
-    pins: HashMap<K, u32>,
-    in_flight: HashSet<K>,
+    policy: BoundedCachePolicy<K>,
     waiters: HashMap<K, Vec<oneshot::Sender<bool>>>,
-    bytes: usize,
-    budget: usize,
     size_of: fn(&V) -> usize,
 }
 
@@ -37,18 +34,24 @@ where
     K: Clone + Eq + Hash,
 {
     cache: Weak<RefCell<ResourceCache<K, V>>>,
-    key: Option<K>,
+    policy_claim: PolicyClaim<K>,
+    guard: ClaimGuard<K, Box<dyn FnOnce(K)>>,
 }
 
-impl<K, V> Drop for FetchClaim<K, V>
+impl<K, V> FetchClaim<K, V>
 where
-    K: Clone + Eq + Hash,
+    K: Clone + Eq + Hash + 'static,
+    V: 'static,
 {
-    fn drop(&mut self) {
-        let (Some(cache), Some(key)) = (self.cache.upgrade(), self.key.take()) else {
-            return;
-        };
-        cache.borrow_mut().release_fetch(&key);
+    /// Completes exactly this fetch claim. Consuming ownership prevents a later drop from
+    /// abandoning a fetch which already installed its value.
+    pub fn complete(self, value: V) {
+        let key = self.guard.finish();
+        if let Some(cache) = self.cache.upgrade() {
+            cache
+                .borrow_mut()
+                .complete_claimed(self.policy_claim, key, value);
+        }
     }
 }
 
@@ -80,19 +83,10 @@ where
     pub fn new(budget: usize, size_of: fn(&V) -> usize) -> Self {
         Self {
             entries: HashMap::new(),
-            order: VecDeque::new(),
-            pins: HashMap::new(),
-            in_flight: HashSet::new(),
+            policy: BoundedCachePolicy::new(budget),
             waiters: HashMap::new(),
-            bytes: 0,
-            budget,
             size_of,
         }
-    }
-
-    fn touch(&mut self, key: &K) {
-        self.order.retain(|candidate| candidate != key);
-        self.order.push_back(key.clone());
     }
 
     pub fn get_cloned(&mut self, key: &K) -> Option<V>
@@ -100,7 +94,7 @@ where
         V: Clone,
     {
         let value = self.entries.get(key).cloned()?;
-        self.touch(key);
+        self.policy.touch(key);
         Some(value)
     }
 
@@ -109,44 +103,61 @@ where
     }
 
     /// Atomically claim responsibility for fetching an absent key.
-    pub fn claim_fetch(&mut self, key: K) -> bool {
-        !self.entries.contains_key(&key) && self.in_flight.insert(key)
+    fn claim_fetch(&mut self, key: K) -> Option<PolicyClaim<K>> {
+        self.policy.claim(key)
     }
 
-    pub fn claim_shared(cache: &Rc<RefCell<Self>>, key: K) -> Option<FetchClaim<K, V>> {
-        cache
-            .borrow_mut()
-            .claim_fetch(key.clone())
-            .then(|| FetchClaim {
-                cache: Rc::downgrade(cache),
-                key: Some(key),
-            })
+    pub fn claim_shared(cache: &Rc<RefCell<Self>>, key: K) -> Option<FetchClaim<K, V>>
+    where
+        K: 'static,
+        V: 'static,
+    {
+        let policy_claim = cache.borrow_mut().claim_fetch(key.clone())?;
+        let weak = Rc::downgrade(cache);
+        Some(FetchClaim {
+            cache: weak.clone(),
+            policy_claim,
+            guard: ClaimGuard::new(
+                key,
+                Box::new(move |key| {
+                    if let Some(cache) = weak.upgrade() {
+                        cache.borrow_mut().release_fetch(&key);
+                    }
+                }),
+            ),
+        })
     }
 
-    pub fn release_fetch(&mut self, key: &K) {
-        self.in_flight.remove(key);
+    fn release_fetch(&mut self, key: &K) {
+        self.policy.abandon(key);
         self.notify_waiters(key, false);
     }
 
     pub fn is_in_flight(&self, key: &K) -> bool {
-        self.in_flight.contains(key)
+        self.policy.is_in_flight(key)
     }
 
-    pub fn insert(&mut self, key: K, value: V) {
-        self.in_flight.remove(&key);
+    fn complete_claimed(&mut self, policy_claim: PolicyClaim<K>, key: K, value: V) {
         self.notify_waiters(&key, true);
-        if let Some(previous) = self.entries.remove(&key) {
-            self.bytes = self.bytes.saturating_sub((self.size_of)(&previous));
-        }
-        self.order.retain(|candidate| candidate != &key);
-        self.bytes = self.bytes.saturating_add((self.size_of)(&value));
+        debug_assert!(policy_claim.key() == &key);
+        let evicted = self.policy.complete(policy_claim, (self.size_of)(&value));
         self.entries.insert(key.clone(), value);
-        self.order.push_back(key);
-        self.evict_to_budget();
+        for key in evicted {
+            self.entries.remove(&key);
+        }
+    }
+
+    /// Deliberate non-fetch insertion, used for already-local/precomputed resources.
+    pub fn preload(&mut self, key: K, value: V) {
+        let evicted = self.policy.preload(key.clone(), (self.size_of)(&value));
+        self.entries.insert(key, value);
+        for key in evicted {
+            self.entries.remove(&key);
+        }
     }
 
     pub fn pin(&mut self, key: K) {
-        *self.pins.entry(key).or_default() += 1;
+        self.policy.pin(key);
     }
 
     pub fn pin_shared(cache: &Rc<RefCell<Self>>, key: K) -> PinGuard<K, V> {
@@ -158,43 +169,18 @@ where
     }
 
     pub fn unpin(&mut self, key: &K) {
-        let Some(count) = self.pins.get_mut(key) else {
-            return;
-        };
-        *count = count.saturating_sub(1);
-        if *count == 0 {
-            self.pins.remove(key);
-        }
-        self.evict_to_budget();
-    }
-
-    fn evict_to_budget(&mut self) {
-        let mut skipped = 0;
-        while self.bytes > self.budget && !self.order.is_empty() {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if self.pins.contains_key(&oldest) {
-                self.order.push_back(oldest);
-                skipped += 1;
-                if skipped >= self.order.len() {
-                    break;
-                }
-                continue;
-            }
-            skipped = 0;
-            if let Some(value) = self.entries.remove(&oldest) {
-                self.bytes = self.bytes.saturating_sub((self.size_of)(&value));
-            }
+        for evicted in self.policy.unpin(key) {
+            self.entries.remove(&evicted);
         }
     }
 
     pub fn metrics(&self) -> ResourceCacheMetrics {
+        let metrics = self.policy.metrics();
         ResourceCacheMetrics {
-            entries: self.entries.len(),
-            bytes: self.bytes,
-            in_flight: self.in_flight.len(),
-            pinned: self.pins.len(),
+            entries: metrics.entries,
+            bytes: metrics.weight,
+            in_flight: metrics.in_flight,
+            pinned: metrics.pinned,
         }
     }
 
@@ -219,8 +205,8 @@ where
 
     /// Subscribe while holding an outer cache wrapper's borrow. `None` means there is no owner to
     /// wait for (the value is already present or the fetch was abandoned).
-    pub fn subscribe_fetch(&mut self, key: K) -> Option<oneshot::Receiver<bool>> {
-        if self.entries.contains_key(&key) || !self.in_flight.contains(&key) {
+    fn subscribe_fetch(&mut self, key: K) -> Option<oneshot::Receiver<bool>> {
+        if self.entries.contains_key(&key) || !self.policy.is_in_flight(&key) {
             return None;
         }
         let (sender, receiver) = oneshot::channel();
@@ -236,15 +222,17 @@ mod tests {
     #[test]
     fn lru_budget_respects_pins_and_fetch_claims() {
         let mut cache = ResourceCache::new(5, |value: &Vec<u8>| value.len());
-        assert!(cache.claim_fetch("a"));
-        assert!(!cache.claim_fetch("a"));
-        cache.insert("a", vec![1, 2, 3]);
+        let shared = Rc::new(RefCell::new(cache));
+        let claim = ResourceCache::claim_shared(&shared, "a").expect("first owner");
+        assert!(ResourceCache::claim_shared(&shared, "a").is_none());
+        claim.complete(vec![1, 2, 3]);
+        let mut cache = Rc::try_unwrap(shared).ok().unwrap().into_inner();
         cache.pin("a");
-        cache.insert("b", vec![4, 5, 6]);
+        cache.preload("b", vec![4, 5, 6]);
         assert!(cache.contains(&"a"));
         assert!(!cache.contains(&"b"));
         cache.unpin(&"a");
-        cache.insert("c", vec![7, 8, 9, 10]);
+        cache.preload("c", vec![7, 8, 9, 10]);
         assert!(!cache.contains(&"a"));
         assert!(cache.contains(&"c"));
         assert_eq!(cache.metrics().bytes, 4);
@@ -260,12 +248,12 @@ mod tests {
         drop(claim);
         assert!(!cache.borrow().is_in_flight(&"a"));
 
-        cache.borrow_mut().insert("a", vec![1]);
+        cache.borrow_mut().preload("a", vec![1]);
         let pin = ResourceCache::pin_shared(&cache, "a");
-        cache.borrow_mut().insert("b", vec![2]);
+        cache.borrow_mut().preload("b", vec![2]);
         assert!(cache.borrow().contains(&"a"));
         drop(pin);
-        cache.borrow_mut().insert("b", vec![2]);
+        cache.borrow_mut().preload("b", vec![2]);
         assert!(cache.borrow().contains(&"b"));
     }
 
@@ -282,9 +270,8 @@ mod tests {
 
             let claim = ResourceCache::claim_shared(&cache, "a").unwrap();
             let waiting = ResourceCache::wait_shared(&cache, "a");
-            cache.borrow_mut().insert("a", vec![1]);
+            claim.complete(vec![1]);
             assert!(waiting.await);
-            drop(claim);
         });
     }
 }

@@ -1,5 +1,8 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{
+    bind_instance_annotations, movie_job, placed_instance_overlays, session_object_markers,
+    AnnotationStore, Arc, FeatureStore, HashMap, LocalSession, MarkerSet, ObjectOverlayRequest,
+    Path, PathBuf, PreparedScientificScene, SelectedLabel3dRequest, SessionStore,
+};
 
 /// Materialize every camera-independent part of an immutable socket scene exactly once.
 /// `BinarySetVolumeScene` owns the revision boundary; channel or overlay edits install a new

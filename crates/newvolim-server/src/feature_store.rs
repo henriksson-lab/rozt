@@ -5,7 +5,7 @@
 
 use std::hash::Hash;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
@@ -39,9 +39,9 @@ use newvolim_residency::points::{
     MarkerLayerStats, MarkerPoint, MarkerSegment, MarkerSet, MaskVolume,
 };
 use ngff_label_map::{
-    DomainId, EntityKey, Error as IdentityError, Generation, IdScope, IdentityDomain,
-    IdentityGraph, IdentityGraphMetadata, IdentityResolver, LoadedSegmentMap, RelationDescriptor,
-    RelationKind, RelationPath, ScopedId, ScopedRelation, TrackingIdentityState, UnmappedBehavior,
+    DomainId, EntityKey, Error as IdentityError, IdScope, IdentityDomain, IdentityGraph,
+    IdentityGraphMetadata, IdentityResolver, LoadedSegmentMap, RelationDescriptor, RelationKind,
+    RelationPath, ScopedId, ScopedRelation, TrackingIdentityState, UnmappedBehavior,
 };
 use ngff_object_table::{DType as NativeDType, TableReader as NativeTableReader};
 use serde::{Deserialize, Serialize};
@@ -659,8 +659,7 @@ type DatasetFeatureSlot = Arc<Mutex<Option<Arc<DatasetFeatures>>>>;
 /// visible beside the data they protect instead of hiding policy in a general cache dependency.
 struct BoundedLru<K, V> {
     entries: HashMap<K, V>,
-    order: VecDeque<K>,
-    capacity: usize,
+    policy: newvolim_cache::BoundedCachePolicy<K>,
 }
 
 impl<K: Clone + Eq + Hash, V> BoundedLru<K, V> {
@@ -668,8 +667,7 @@ impl<K: Clone + Eq + Hash, V> BoundedLru<K, V> {
         assert!(capacity > 0);
         Self {
             entries: HashMap::new(),
-            order: VecDeque::new(),
-            capacity,
+            policy: newvolim_cache::BoundedCachePolicy::new(capacity),
         }
     }
 
@@ -678,38 +676,33 @@ impl<K: Clone + Eq + Hash, V> BoundedLru<K, V> {
         V: Clone,
     {
         let value = self.entries.get(key).cloned()?;
-        self.order.retain(|held| held != key);
-        self.order.push_back(key.clone());
+        self.policy.touch(key);
         Some(value)
     }
 
     fn insert(&mut self, key: K, value: V) {
-        if self.entries.remove(&key).is_some() {
-            self.order.retain(|held| held != &key);
-        }
-        while self.entries.len() >= self.capacity {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.entries.remove(&oldest);
-        }
-        self.order.push_back(key.clone());
+        let evicted = self.policy.preload(key.clone(), 1);
         self.entries.insert(key, value);
+        for key in evicted {
+            self.entries.remove(&key);
+        }
     }
 
     fn remove(&mut self, key: &K) {
         self.entries.remove(key);
-        self.order.retain(|held| held != key);
+        self.policy.remove(key);
     }
 
     fn clear(&mut self) {
         self.entries.clear();
-        self.order.clear();
+        self.policy.clear();
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
-        self.entries.retain(|key, _| keep(key));
-        self.order.retain(|key| self.entries.contains_key(key));
+        let removed = self.policy.retain(|key| keep(key));
+        for key in removed {
+            self.entries.remove(&key);
+        }
     }
 }
 
@@ -901,6 +894,7 @@ impl ObjectTable {
     fn summary(&self) -> ObjectSummary {
         ObjectSummary {
             name: self.name.clone(),
+            content_revision: String::new(),
             count: self.positions.len(),
             has_z: self.has_z,
             identity_column: self.identity_column.clone(),
@@ -3410,17 +3404,21 @@ mod tests {
             .get(domain("track"))
             .unwrap()
             .clone();
-        let generation_json = serde_json::to_string(&track_generation).unwrap();
         store
             .validate_identity_generation(
                 root.path(),
                 "cells",
                 Some(domain("track")),
-                Some(&generation_json),
+                Some(&track_generation),
             )
             .unwrap();
         assert!(store
-            .validate_identity_generation(root.path(), "cells", Some(domain("track")), Some("[]"),)
+            .validate_identity_generation(
+                root.path(),
+                "cells",
+                Some(domain("track")),
+                Some(&ngff_label_map::Generation(Vec::new())),
+            )
             .is_err());
         let render = |t, color_domain| {
             store
@@ -4685,7 +4683,10 @@ mod tests {
         // A gate narrows the population before decimation; size_by turns voxel counts into
         // physical sphere radii.
         let mut gated = overlay("cells");
-        gated.gate = Some(r#"{"all":[{"range":{"column":"score","min":0.5,"max":1.5}}]}"#.into());
+        gated.gate = Some(
+            serde_json::from_str(r#"{"all":[{"range":{"column":"score","min":0.5,"max":1.5}}]}"#)
+                .unwrap(),
+        );
         gated.size_by = Some(1); // columns: label_id, size, score (coordinates excluded)
         let gated = store
             .object_markers(root.path(), &[gated], spacing, 10_000)

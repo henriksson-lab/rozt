@@ -1,5 +1,11 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{
+    catalog_index, catalog_metadata, image_group, CatalogIndex, CatalogSourceConfig, Component,
+    DatasetListEntry, DiscoveredOverlay, GroupFacts, HashMap, HashSet, JobOutputRoot,
+    LocalSourcePolicy, Mutex, NgffNodeClassifier, NgffNodeKind, Ordering, Path, PathBuf,
+    PlateCatalog, PlateListEntry, PlateRecord, RegistryConfig, Sha256, UnifiedCatalogDiscovery,
+};
+use sha2::Digest;
+use std::io::BufReader;
 
 pub(super) fn parse_dataset_registry(
     entries: Vec<String>,

@@ -1,110 +1,350 @@
 //! Reactive owner for the active dataset tab.
 
-use super::{LayerChannelSummary, PerPlane};
-use crate::dataset_workspace::{DatasetCommand, DatasetCommandBus, DatasetWorkspaceIdentity};
+use super::LayerChannelSummary;
+use crate::api::PerPlane;
+use crate::dataset_workspace::{
+    DatasetCommand, DatasetCommandBus, DatasetWorkspaceIdentity, WorkspaceCommand,
+};
 use leptos::prelude::*;
 use newvolim_protocol::{DatasetId, PinnedDatasetVersion};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy)]
 pub(super) struct DatasetWorkspace {
-    pub identity: RwSignal<Option<DatasetWorkspaceIdentity>>,
+    pub identity: ReadSignal<Option<DatasetWorkspaceIdentity>>,
+    write_identity: WriteSignal<Option<DatasetWorkspaceIdentity>>,
     command_bus: StoredValue<DatasetCommandBus>,
-    pub layers: RwSignal<Vec<LayerChannelSummary>>,
-    pub source_revision: RwSignal<String>,
-    pub voxel_shape: RwSignal<Option<[u32; 3]>>,
-    pub voxel_spacing: RwSignal<[f64; 3]>,
-    pub spatial_units: RwSignal<[Option<String>; 3]>,
-    pub timepoint: RwSignal<u32>,
-    pub timepoint_count: RwSignal<u32>,
-    pub crosshair: RwSignal<[u32; 3]>,
-    pub focus: RwSignal<[f64; 3]>,
-    pub zoom_2d: RwSignal<PerPlane<f64>>,
-    pub pyramid_shapes_xyz: RwSignal<Vec<[u32; 3]>>,
-    pub slice_windows: RwSignal<HashMap<(u64, usize), [f64; 2]>>,
-    pub volume_channel_exclusions: RwSignal<HashSet<(u64, usize)>>,
-    pub volume_channel_isosurfaces: RwSignal<HashMap<(u64, usize), f32>>,
+    pub layers: ReadSignal<Vec<LayerChannelSummary>>,
+    write_layers: WriteSignal<Vec<LayerChannelSummary>>,
+    pub source_revision: ReadSignal<String>,
+    write_source_revision: WriteSignal<String>,
+    pub voxel_shape: ReadSignal<Option<[u32; 3]>>,
+    write_voxel_shape: WriteSignal<Option<[u32; 3]>>,
+    pub voxel_spacing: ReadSignal<[f64; 3]>,
+    write_voxel_spacing: WriteSignal<[f64; 3]>,
+    pub spatial_units: ReadSignal<[Option<String>; 3]>,
+    write_spatial_units: WriteSignal<[Option<String>; 3]>,
+    pub timepoint: ReadSignal<u32>,
+    write_timepoint: WriteSignal<u32>,
+    pub timepoint_count: ReadSignal<u32>,
+    write_timepoint_count: WriteSignal<u32>,
+    pub crosshair: ReadSignal<[u32; 3]>,
+    write_crosshair: WriteSignal<[u32; 3]>,
+    pub focus: ReadSignal<[f64; 3]>,
+    write_focus: WriteSignal<[f64; 3]>,
+    pub zoom_2d: ReadSignal<PerPlane<f64>>,
+    write_zoom_2d: WriteSignal<PerPlane<f64>>,
+    pub pyramid_shapes_xyz: ReadSignal<Vec<[u32; 3]>>,
+    write_pyramid_shapes_xyz: WriteSignal<Vec<[u32; 3]>>,
+    pub slice_windows: ReadSignal<HashMap<(u64, usize), [f64; 2]>>,
+    write_slice_windows: WriteSignal<HashMap<(u64, usize), [f64; 2]>>,
+    pub volume_channel_exclusions: ReadSignal<HashSet<(u64, usize)>>,
+    write_volume_channel_exclusions: WriteSignal<HashSet<(u64, usize)>>,
+    pub volume_channel_isosurfaces: ReadSignal<HashMap<(u64, usize), f32>>,
+    write_volume_channel_isosurfaces: WriteSignal<HashMap<(u64, usize), f32>>,
+}
+
+/// Authority-bound command capability. Async work must capture this value before it starts;
+/// completion can then only target the workspace generation that issued the request.
+#[derive(Clone)]
+pub(super) struct DatasetCommandScope {
+    workspace: DatasetWorkspace,
+    identity: Option<DatasetWorkspaceIdentity>,
+}
+
+impl DatasetCommandScope {
+    pub fn dispatch(self, command: DatasetCommand) -> bool {
+        let Some(identity) = self.identity else {
+            return false;
+        };
+        self.workspace.apply(WorkspaceCommand {
+            workspace: identity,
+            command,
+        })
+    }
 }
 
 impl DatasetWorkspace {
     pub fn new() -> Self {
+        let (identity, write_identity) = signal(None);
+        let (layers, write_layers) = signal(Vec::new());
+        let (source_revision, write_source_revision) = signal(String::new());
+        let (voxel_shape, write_voxel_shape) = signal(None);
+        let (voxel_spacing, write_voxel_spacing) = signal([1.0; 3]);
+        let (spatial_units, write_spatial_units) = signal([None, None, None]);
+        let (timepoint, write_timepoint) = signal(0);
+        let (timepoint_count, write_timepoint_count) = signal(1);
+        let (crosshair, write_crosshair) = signal([0; 3]);
+        let (focus, write_focus) = signal([0.0; 3]);
+        let (zoom_2d, write_zoom_2d) = signal(PerPlane::from_fn(|_| 1.0));
+        let (pyramid_shapes_xyz, write_pyramid_shapes_xyz) = signal(Vec::new());
+        let (slice_windows, write_slice_windows) = signal(HashMap::new());
+        let (volume_channel_exclusions, write_volume_channel_exclusions) = signal(HashSet::new());
+        let (volume_channel_isosurfaces, write_volume_channel_isosurfaces) = signal(HashMap::new());
         Self {
-            identity: RwSignal::new(None),
+            identity,
+            write_identity,
             command_bus: StoredValue::new(DatasetCommandBus::default()),
-            layers: RwSignal::new(Vec::new()),
-            source_revision: RwSignal::new(String::new()),
-            voxel_shape: RwSignal::new(None),
-            voxel_spacing: RwSignal::new([1.0; 3]),
-            spatial_units: RwSignal::new([None, None, None]),
-            timepoint: RwSignal::new(0),
-            timepoint_count: RwSignal::new(1),
-            crosshair: RwSignal::new([0; 3]),
-            focus: RwSignal::new([0.0; 3]),
-            zoom_2d: RwSignal::new(PerPlane::from_fn(|_| 1.0)),
-            pyramid_shapes_xyz: RwSignal::new(Vec::new()),
-            slice_windows: RwSignal::new(HashMap::new()),
-            volume_channel_exclusions: RwSignal::new(HashSet::new()),
-            volume_channel_isosurfaces: RwSignal::new(HashMap::new()),
+            layers,
+            write_layers,
+            source_revision,
+            write_source_revision,
+            voxel_shape,
+            write_voxel_shape,
+            voxel_spacing,
+            write_voxel_spacing,
+            spatial_units,
+            write_spatial_units,
+            timepoint,
+            write_timepoint,
+            timepoint_count,
+            write_timepoint_count,
+            crosshair,
+            write_crosshair,
+            focus,
+            write_focus,
+            zoom_2d,
+            write_zoom_2d,
+            pyramid_shapes_xyz,
+            write_pyramid_shapes_xyz,
+            slice_windows,
+            write_slice_windows,
+            volume_channel_exclusions,
+            write_volume_channel_exclusions,
+            volume_channel_isosurfaces,
+            write_volume_channel_isosurfaces,
         }
     }
 
     pub fn activate(
         self,
+        origin: String,
         dataset_id: DatasetId,
         publication: PinnedDatasetVersion,
         source_revision: String,
     ) -> DatasetWorkspaceIdentity {
         let identity = self
             .command_bus
-            .try_update_value(|bus| bus.activate(dataset_id, publication, source_revision))
+            .try_update_value(|bus| bus.activate(origin, dataset_id, publication, source_revision))
             .expect("dataset command bus is live");
-        self.identity.set(Some(identity.clone()));
+        self.write_source_revision
+            .set(identity.source_revision.clone());
+        self.write_identity.set(Some(identity.clone()));
         identity
-    }
-
-    pub fn rebind_source_revision(
-        self,
-        dataset_id: &DatasetId,
-        publication: PinnedDatasetVersion,
-        source_revision: String,
-    ) -> bool {
-        let identity = self
-            .command_bus
-            .try_update_value(|bus| {
-                bus.rebind_source_revision(dataset_id, publication, source_revision)
-            })
-            .flatten();
-        if let Some(identity) = identity {
-            self.identity.set(Some(identity));
-            true
-        } else {
-            false
-        }
     }
 
     pub fn deactivate(self) {
         self.command_bus.update_value(DatasetCommandBus::deactivate);
-        self.identity.set(None);
+        self.write_identity.set(None);
     }
 
-    /// The sole write boundary used by navigation components. The identity check makes a queued
-    /// command from an inactive tab a no-op by construction.
-    pub fn dispatch(self, command: DatasetCommand) -> bool {
-        let Some(envelope) = self.command_bus.with_value(|bus| bus.command(command)) else {
-            return false;
-        };
+    pub fn commands(self) -> DatasetCommandScope {
+        DatasetCommandScope {
+            workspace: self,
+            identity: self.identity.get_untracked(),
+        }
+    }
+
+    /// The sole mutation boundary. Callers cannot manufacture a fresh authority at completion:
+    /// the envelope came from a scope captured when the operation was issued.
+    fn apply(self, envelope: WorkspaceCommand) -> bool {
         if !self.command_bus.with_value(|bus| bus.accepts(&envelope)) {
             return false;
         }
         match envelope.command {
-            DatasetCommand::SetFocus(value) => self.focus.set(value),
-            DatasetCommand::SetCrosshair(value) => self.crosshair.set(value),
-            DatasetCommand::SetTimepoint(value) => self.timepoint.set(value),
-            DatasetCommand::SetPlaneZoom { plane, zoom } => {
-                self.zoom_2d.update(|values| *values.get_mut(plane) = zoom)
+            DatasetCommand::ImageLayersLoaded(value) => self.write_layers.set(value),
+            DatasetCommand::GeometryLoaded {
+                voxel_shape,
+                voxel_spacing,
+                spatial_units,
+                pyramid_shapes_xyz,
+            } => {
+                self.write_voxel_shape.set(voxel_shape);
+                self.write_voxel_spacing.set(voxel_spacing);
+                self.write_spatial_units.set(spatial_units);
+                self.write_pyramid_shapes_xyz.set(pyramid_shapes_xyz);
             }
-            DatasetCommand::InvalidateTiles => {}
+            DatasetCommand::TimeAxisLoaded(value) => self.write_timepoint_count.set(value.max(1)),
+            DatasetCommand::FocusMoved(value) => self.write_focus.set(value),
+            DatasetCommand::CrosshairMoved(value) => self.write_crosshair.set(value),
+            DatasetCommand::TimepointSelected(value) => self.write_timepoint.set(value),
+            DatasetCommand::PlaneZoomChanged { plane, zoom } => self
+                .write_zoom_2d
+                .update(|values| *values.get_mut(plane) = zoom),
+            DatasetCommand::SliceWindowsRestored(value) => self.write_slice_windows.set(value),
+            DatasetCommand::VolumeRenderingChanged {
+                exclusions,
+                isosurfaces,
+            } => {
+                self.write_volume_channel_exclusions.set(exclusions);
+                self.write_volume_channel_isosurfaces.set(isosurfaces);
+            }
+            DatasetCommand::WorkspaceClosed => {
+                self.write_layers.set(Vec::new());
+                self.write_source_revision.set(String::new());
+                self.write_voxel_shape.set(None);
+                self.write_voxel_spacing.set([1.0; 3]);
+                self.write_spatial_units.set([None, None, None]);
+                self.write_pyramid_shapes_xyz.set(Vec::new());
+                self.write_timepoint.set(0);
+                self.write_timepoint_count.set(1);
+                self.write_crosshair.set([0; 3]);
+                self.write_focus.set([0.0; 3]);
+                self.write_zoom_2d.set(PerPlane::from_fn(|_| 1.0));
+                self.write_slice_windows.set(HashMap::new());
+                self.write_volume_channel_exclusions.set(HashSet::new());
+                self.write_volume_channel_isosurfaces.set(HashMap::new());
+            }
+            DatasetCommand::ImageTilesInvalidated => {}
         }
         true
+    }
+
+    pub fn image_layers_loaded(self, layers: Vec<LayerChannelSummary>) {
+        self.commands()
+            .dispatch(DatasetCommand::ImageLayersLoaded(layers));
+    }
+
+    pub fn channel_changed(
+        self,
+        layer_id: u64,
+        channel: usize,
+        state: crate::api::ChannelStateInput,
+    ) -> bool {
+        let mut layers = self.layers.get_untracked();
+        let Some(slot) = layers
+            .iter_mut()
+            .find(|layer| layer.layer_id == layer_id)
+            .and_then(|layer| layer.channels.get_mut(channel))
+        else {
+            return false;
+        };
+        let visual_changed = slot.enabled != state.enabled
+            || slot.color_srgb != state.color_srgb
+            || slot.opacity != state.opacity
+            || slot.inverted != state.inverted;
+        slot.enabled = state.enabled;
+        slot.color_srgb = state.color_srgb;
+        slot.window_start = state.window_start;
+        slot.window_end = state.window_end;
+        slot.opacity = state.opacity;
+        slot.inverted = state.inverted;
+        self.commands()
+            .dispatch(DatasetCommand::ImageLayersLoaded(layers));
+        visual_changed
+    }
+
+    pub fn layer_visibility_changed(self, layer_id: u64, visible: bool) {
+        let mut layers = self.layers.get_untracked();
+        if let Some(layer) = layers.iter_mut().find(|layer| layer.layer_id == layer_id) {
+            layer.visible = visible;
+            self.commands()
+                .dispatch(DatasetCommand::ImageLayersLoaded(layers));
+        }
+    }
+
+    pub fn geometry_loaded(
+        self,
+        voxel_shape: Option<[u32; 3]>,
+        voxel_spacing: [f64; 3],
+        spatial_units: [Option<String>; 3],
+        pyramid_shapes_xyz: Vec<[u32; 3]>,
+    ) {
+        self.commands().dispatch(DatasetCommand::GeometryLoaded {
+            voxel_shape,
+            voxel_spacing,
+            spatial_units,
+            pyramid_shapes_xyz,
+        });
+    }
+
+    pub fn time_axis_loaded(self, count: u32) {
+        self.commands()
+            .dispatch(DatasetCommand::TimeAxisLoaded(count));
+    }
+
+    pub fn zoom_restored(self, zoom: PerPlane<f64>) {
+        for (plane, value) in zoom.iter() {
+            self.commands().dispatch(DatasetCommand::PlaneZoomChanged {
+                plane,
+                zoom: *value,
+            });
+        }
+    }
+
+    pub fn slice_windows_restored(self, windows: HashMap<(u64, usize), [f64; 2]>) {
+        self.commands()
+            .dispatch(DatasetCommand::SliceWindowsRestored(windows));
+    }
+
+    pub fn slice_window_changed(self, key: (u64, usize), window: [f64; 2]) {
+        let mut value = self.slice_windows.get_untracked();
+        value.insert(key, window);
+        self.commands()
+            .dispatch(DatasetCommand::SliceWindowsRestored(value));
+    }
+
+    pub fn slice_windows_extended(
+        self,
+        values: impl IntoIterator<Item = ((u64, usize), [f64; 2])>,
+    ) {
+        let mut windows = self.slice_windows.get_untracked();
+        windows.extend(values);
+        self.commands()
+            .dispatch(DatasetCommand::SliceWindowsRestored(windows));
+    }
+
+    pub fn slice_windows_retained(self, held: &HashSet<(u64, usize)>) {
+        let mut windows = self.slice_windows.get_untracked();
+        windows.retain(|key, _| held.contains(key));
+        self.commands()
+            .dispatch(DatasetCommand::SliceWindowsRestored(windows));
+    }
+
+    pub fn volume_rendering_restored(
+        self,
+        exclusions: HashSet<(u64, usize)>,
+        isosurfaces: HashMap<(u64, usize), f32>,
+    ) {
+        self.commands()
+            .dispatch(DatasetCommand::VolumeRenderingChanged {
+                exclusions,
+                isosurfaces,
+            });
+    }
+
+    pub fn volume_channel_mode_changed(self, key: (u64, usize), mode: &str, default_isovalue: f32) {
+        let mut exclusions = self.volume_channel_exclusions.get_untracked();
+        let mut isosurfaces = self.volume_channel_isosurfaces.get_untracked();
+        if mode == "hidden" {
+            exclusions.insert(key);
+        } else {
+            exclusions.remove(&key);
+        }
+        if mode == "isosurface" {
+            isosurfaces.entry(key).or_insert(default_isovalue);
+        } else {
+            isosurfaces.remove(&key);
+        }
+        self.commands()
+            .dispatch(DatasetCommand::VolumeRenderingChanged {
+                exclusions,
+                isosurfaces,
+            });
+    }
+
+    pub fn volume_isosurface_changed(self, key: (u64, usize), value: f32) {
+        let mut isosurfaces = self.volume_channel_isosurfaces.get_untracked();
+        isosurfaces.insert(key, value);
+        self.commands()
+            .dispatch(DatasetCommand::VolumeRenderingChanged {
+                exclusions: self.volume_channel_exclusions.get_untracked(),
+                isosurfaces,
+            });
+    }
+
+    pub fn reset(self) {
+        self.commands().dispatch(DatasetCommand::WorkspaceClosed);
+        self.deactivate();
     }
 }

@@ -6,7 +6,8 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 use newvolim_portable::{
@@ -14,12 +15,14 @@ use newvolim_portable::{
     session::{LocalSession, NativeChunkScalar},
 };
 use newvolim_protocol::{
-    OrthogonalPlane, SceneChunksRequest, SourceIdentity, SourcePlaneChunksRequest, Xyz,
+    RenderStreamId, SceneChunksRequest, SourceIdentity, SourcePlaneChunksRequest, Xyz,
 };
 use rayon::prelude::*;
 
 pub const MAX_CHUNKS_PER_REQUEST: usize = 256;
 const SUPERSEDED_BATCH: &str = "superseded source chunk batch";
+const LATEST_BATCH_LIMIT: usize = 4_096;
+const LATEST_BATCH_TTL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct ChunkDecodeKey {
@@ -36,20 +39,34 @@ struct BatchKey {
     source: SourceIdentity,
     layer_id: u64,
     source_index: u32,
-    stream: Option<OrthogonalPlane>,
+    stream: RenderStreamId,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LatestBatch {
+    generation: u64,
+    last_seen: Instant,
 }
 
 #[derive(Default)]
 struct ChunkScheduler {
-    flights: Mutex<HashMap<ChunkDecodeKey, Weak<Mutex<()>>>>,
-    latest: Mutex<HashMap<BatchKey, u64>>,
+    flights: newvolim_cache::MutexFlightRegistry<ChunkDecodeKey>,
+    latest: Mutex<HashMap<BatchKey, LatestBatch>>,
 }
 
 impl ChunkScheduler {
+    fn retire(&self, stream: RenderStreamId) -> Result<(), String> {
+        let view_scope = crate::current_view_scope().unwrap_or_else(|| "anonymous".into());
+        self.latest
+            .lock()
+            .map_err(|_| "source batch registry lock was poisoned")?
+            .retain(|key, _| key.view_scope != view_scope || key.stream != stream);
+        Ok(())
+    }
     fn begin(
         &self,
         selector: &SourceSelector,
-        stream: Option<OrthogonalPlane>,
+        stream: RenderStreamId,
         generation: u64,
     ) -> Result<BatchKey, String> {
         let key = BatchKey {
@@ -63,22 +80,40 @@ impl ChunkScheduler {
             .latest
             .lock()
             .map_err(|_| "source batch registry lock was poisoned")?;
-        let known = latest.entry(key.clone()).or_insert(generation);
-        if generation < *known {
+        let now = Instant::now();
+        latest.retain(|_, batch| now.duration_since(batch.last_seen) <= LATEST_BATCH_TTL);
+        if latest.len() >= LATEST_BATCH_LIMIT && !latest.contains_key(&key) {
+            return Err(
+                "source batch stream registry is at capacity; retry after stale streams expire"
+                    .into(),
+            );
+        }
+        let known = latest.entry(key.clone()).or_insert(LatestBatch {
+            generation,
+            last_seen: now,
+        });
+        if generation < known.generation {
             return Err(SUPERSEDED_BATCH.into());
         }
-        *known = generation;
+        known.generation = generation;
+        known.last_seen = now;
         Ok(key)
     }
 
     fn current(&self, key: &BatchKey, generation: u64) -> Result<(), String> {
-        let latest = self
+        let mut latest = self
             .latest
             .lock()
             .map_err(|_| "source batch registry lock was poisoned")?;
-        if latest.get(key).is_some_and(|known| *known > generation) {
+        if latest
+            .get(key)
+            .is_some_and(|known| known.generation > generation)
+        {
             Err(SUPERSEDED_BATCH.into())
         } else {
+            if let Some(known) = latest.get_mut(key) {
+                known.last_seen = Instant::now();
+            }
             Ok(())
         }
     }
@@ -101,23 +136,12 @@ impl ChunkScheduler {
             .collect::<Vec<_>>();
         keys.sort_by_key(|key| key.chunk);
         keys.dedup();
-        let mut flights = self
-            .flights
-            .lock()
-            .map_err(|_| "source single-flight registry lock was poisoned")?;
-        flights.retain(|_, flight| flight.strong_count() != 0);
-        let mut result = Vec::with_capacity(keys.len());
-        for key in keys {
-            if let Some(flight) = flights.get(&key).and_then(Weak::upgrade) {
-                result.push(flight);
-            } else {
-                let flight = Arc::new(Mutex::new(()));
-                flights.insert(key, Arc::downgrade(&flight));
-                result.push(flight);
-            }
-        }
-        Ok(result)
+        self.flights.acquire_many(keys).map_err(str::to_owned)
     }
+}
+
+pub fn retire_stream(stream: RenderStreamId) -> Result<(), String> {
+    scheduler().retire(stream)
 }
 
 fn scheduler() -> &'static ChunkScheduler {
@@ -201,7 +225,7 @@ pub fn read_words(
 ) -> Result<Vec<Vec<u32>>, String> {
     validate_chunk_count(request.chunks.len())?;
     let selector = SourceSelector::from(request);
-    let batch = scheduler().begin(&selector, None, request.batch_generation)?;
+    let batch = scheduler().begin(&selector, request.render_stream, request.batch_generation)?;
     prepare(session, &selector)?;
     let flights = scheduler().flights(&selector, &request.chunks)?;
     let _guards = flights
@@ -239,7 +263,7 @@ pub fn read_plane(
 ) -> Result<(NativeChunkScalar, Vec<Vec<u8>>), String> {
     validate_chunk_count(request.chunks.len())?;
     let selector = SourceSelector::from(request);
-    let batch = scheduler().begin(&selector, Some(request.plane), request.batch_generation)?;
+    let batch = scheduler().begin(&selector, request.render_stream, request.batch_generation)?;
     prepare(session, &selector)?;
     let flights = scheduler().flights(&selector, &request.chunks)?;
     let _guards = flights
@@ -293,7 +317,9 @@ pub fn read_plane(
 
 #[cfg(test)]
 mod tests {
-    use newvolim_protocol::{Axis3, DatasetId, OrthogonalPlane, SourceIdentity, Xyz};
+    use newvolim_protocol::{
+        Axis3, DatasetId, OrthogonalPlane, RenderStreamId, SourceIdentity, Xyz,
+    };
 
     use super::{ChunkScheduler, SourceSelector, SUPERSEDED_BATCH};
 
@@ -342,13 +368,15 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&first[0], &second[0]));
 
         let old = scheduler
-            .begin(&selector, Some(OrthogonalPlane::Xy), 4)
+            .begin(&selector, RenderStreamId::pane(0), 4)
             .unwrap();
         scheduler
-            .begin(&selector, Some(OrthogonalPlane::Xy), 5)
+            .begin(&selector, RenderStreamId::pane(0), 5)
             .unwrap();
         assert_eq!(scheduler.current(&old, 4).unwrap_err(), SUPERSEDED_BATCH);
         // Plane and volume streams share decode flights but not cancellation generations.
-        assert!(scheduler.begin(&selector, None, 1).is_ok());
+        assert!(scheduler
+            .begin(&selector, RenderStreamId::VOLUME, 1)
+            .is_ok());
     }
 }

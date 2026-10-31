@@ -1,5 +1,21 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::http_client::get_route;
+use super::{
+    api, conversion_output_path, image_dataset_choices, job_kind_for_definition, spawn_local,
+    unique_conversion_output_paths, update_workspace_url, upload_and_submit_conversion,
+    valid_output_directory, ActiveLearningItem, CollectionSourceDraft, HashMap, HashSet, Session,
+    ViewMode, WorkspacePage, WorkspaceRoute,
+};
+use crate::api::{
+    job_artifact_url, route_target, shared_view_url, BuildCollectionJobPayload, CatalogSource,
+    CellposeJobPayload, CollectionEmbeddingComputation, CollectionId, CollectionJobEmbedding,
+    CollectionJobSource, DatasetId, DatasetInputRef, DatasetListEntry, EmbeddingId, InputRole,
+    JobInputSelection, JobLaunchDraft, JobLifecycleState, JobOutputConflictPolicy, JobOutputTarget,
+    JobSummary, LocatorCoordinateSpace, MeasureLabelsJobPayload, ModelTrainingScope,
+    OrthogonalPlane, RegisterMergeJobPayload, SamWholeImageJobPayload, SamWorkArea,
+    StardistJobPayload, TrainSamDecoderJobPayload,
+};
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
 
 fn selected_job_output(
     root: RwSignal<String>,
@@ -140,9 +156,19 @@ fn refresh_registration_channels(
     spawn_local(async move {
         let mut common: Option<Vec<String>> = None;
         for dataset in datasets {
-            let Ok(layers) =
-                get_json::<Vec<LayerChannelSummary>>(&channels_url(&origin, &dataset)).await
-            else {
+            let result = async {
+                let target =
+                    api::route_target::<newvolim_api_contracts::endpoints::LegacyDisplayChannels>(
+                        &origin,
+                        &newvolim_api_contracts::endpoints::DatasetPath {
+                            dataset: dataset.clone(),
+                        },
+                        &newvolim_protocol::NoParameters {},
+                    )?;
+                get_route(&target).await
+            }
+            .await;
+            let Ok(layers) = result else {
                 return;
             };
             let names = layers
@@ -304,18 +330,30 @@ pub(super) fn JobsPage() -> impl IntoView {
     let conversion_file_names = RwSignal::new(Vec::<String>::new());
     let conversion_busy = RwSignal::new(false);
     let conversion_progress = RwSignal::new(String::new());
-    let new_job_kind = session.job_store.new_kind;
+    let new_job_kind = session.job_store.form_kind();
     if let Some(launch_id) =
         WorkspaceRoute::parse(&window().location().search().unwrap_or_default()).launch
     {
         launch_loading.set(true);
         let origin = session.origin.get_untracked();
         spawn_local(async move {
-            match get_json::<JobLaunchDraft>(&job_launch_draft_url(&origin, &launch_id)).await {
+            let result = async {
+                let target =
+                    api::route_target::<newvolim_api_contracts::endpoints::LegacyJobsDraftsGet>(
+                        &origin,
+                        &newvolim_api_contracts::endpoints::JobPath {
+                            id: launch_id.clone(),
+                        },
+                        &newvolim_protocol::NoParameters {},
+                    )?;
+                get_route(&target).await
+            }
+            .await;
+            match result {
                 Ok(draft) => {
                     let dataset_ids = dataset_ids_from_inputs(&draft.inputs);
                     if let Some(kind) = job_kind_for_definition(&draft.definition_id.0) {
-                        new_job_kind.set(kind.to_owned());
+                        session.job_store.select_form(kind);
                     } else {
                         launch_error.set(Some(format!(
                             "Job definition {} has no form in this viewer.",
@@ -341,7 +379,7 @@ pub(super) fn JobsPage() -> impl IntoView {
                     launch_loading.set(false);
                 }
                 Err(message) => {
-                    launch_error.set(Some(message));
+                    launch_error.set(Some(message.to_string()));
                     launch_loading.set(false);
                 }
             }
@@ -351,7 +389,7 @@ pub(super) fn JobsPage() -> impl IntoView {
         if matches!(new_job_kind.get().as_str(), "convert" | "beads")
             && output_root.get().is_empty()
         {
-            if let Some(root) = session.job_store.output_roots.get().first() {
+            if let Some(root) = session.job_store.output_roots().get().first() {
                 output_root.set(root.id.clone());
             }
         }
@@ -369,14 +407,13 @@ pub(super) fn JobsPage() -> impl IntoView {
                 <label class="new-job-picker"><span>"New job"</span>
                     <select prop:value=move || new_job_kind.get() on:change=move |ev| {
                         let kind = event_target_value(&ev);
-                        new_job_kind.set(kind.clone());
+                        session.job_store.select_form(kind.clone());
                         if !kind.is_empty() {
-                            session.job_store.selected.set(None);
-                            session.invalidate_selected_job_request();
+                            session.job_store.clear_selection();
                         }
                         if kind == "beads" {
                             if output_root.get_untracked().is_empty() {
-                                if let Some(root) = session.job_store.output_roots.get_untracked().first() {
+                                if let Some(root) = session.job_store.output_roots().get_untracked().first() {
                                     output_root.set(root.id.clone());
                                 }
                             }
@@ -384,7 +421,7 @@ pub(super) fn JobsPage() -> impl IntoView {
                         }
                         if kind == "register" {
                             if output_root.get_untracked().is_empty() {
-                                if let Some(root) = session.job_store.output_roots.get_untracked().first() {
+                                if let Some(root) = session.job_store.output_roots().get_untracked().first() {
                                     output_root.set(root.id.clone());
                                 }
                             }
@@ -394,7 +431,7 @@ pub(super) fn JobsPage() -> impl IntoView {
                         }
                         if kind == "collection" {
                             if output_root.get_untracked().is_empty() {
-                                if let Some(root) = session.job_store.output_roots.get_untracked().first() {
+                                if let Some(root) = session.job_store.output_roots().get_untracked().first() {
                                     output_root.set(root.id.clone());
                                 }
                             }
@@ -402,7 +439,7 @@ pub(super) fn JobsPage() -> impl IntoView {
                         }
                         if kind == "convert" {
                             if output_root.get_untracked().is_empty() {
-                                if let Some(root) = session.job_store.output_roots.get_untracked().first() {
+                                if let Some(root) = session.job_store.output_roots().get_untracked().first() {
                                     output_root.set(root.id.clone());
                                 }
                             }
@@ -410,21 +447,21 @@ pub(super) fn JobsPage() -> impl IntoView {
                         }
                     }>
                         <option value="">"Choose task…"</option>
-                        <option value="convert" disabled=move || !session.job_store.definitions.get().iter().any(|definition| definition.id == "image.convert-omezarr")>"Upload and convert image"</option>
-                        <option value="sam" disabled=move || !session.job_store.definitions.get().iter().any(|definition| definition.id == "sam.whole-image")>"Whole-image SAM"</option>
-                        <option value="cellpose" disabled=move || !session.job_store.definitions.get().iter().any(|definition| definition.id == "cellpose.segment")>"Cellpose"</option>
-                        <option value="stardist" disabled=move || !session.job_store.definitions.get().iter().any(|definition| definition.id == "stardist.segment")>"StarDist"</option>
-                        <option value="beads" disabled=move || !session.job_store.definitions.get().iter().any(|definition| definition.id == "analysis.bead-layer-distance")>"Bead to epithelium distance"</option>
-                        <option value="measure" disabled=move || !session.job_store.definitions.get().iter().any(|definition| definition.id == "labels.measure")>"Measure label objects"</option>
-                        <option value="register" disabled=move || !session.job_store.definitions.get().iter().any(|definition| definition.id == "dataset.register-merge")>"Register and merge rounds"</option>
-                        <option value="collection" disabled=move || !session.job_store.definitions.get().iter().any(|definition| definition.id == "analysis.build-collection")>"Build cross-dataset analysis"</option>
-                        <option value="train" disabled=move || !session.job_store.definitions.get().iter().any(|definition| matches!(definition.id.as_str(), "model.train-sam-decoder" | "model.train-sam2-decoder"))>"Train SAM decoder"</option>
+                        <option value="convert" disabled=move || !session.job_store.definitions().get().iter().any(|definition| definition.id == "image.convert-omezarr")>"Upload and convert image"</option>
+                        <option value="sam" disabled=move || !session.job_store.definitions().get().iter().any(|definition| definition.id == "sam.whole-image")>"Whole-image SAM"</option>
+                        <option value="cellpose" disabled=move || !session.job_store.definitions().get().iter().any(|definition| definition.id == "cellpose.segment")>"Cellpose"</option>
+                        <option value="stardist" disabled=move || !session.job_store.definitions().get().iter().any(|definition| definition.id == "stardist.segment")>"StarDist"</option>
+                        <option value="beads" disabled=move || !session.job_store.definitions().get().iter().any(|definition| definition.id == "analysis.bead-layer-distance")>"Bead to epithelium distance"</option>
+                        <option value="measure" disabled=move || !session.job_store.definitions().get().iter().any(|definition| definition.id == "labels.measure")>"Measure label objects"</option>
+                        <option value="register" disabled=move || !session.job_store.definitions().get().iter().any(|definition| definition.id == "dataset.register-merge")>"Register and merge rounds"</option>
+                        <option value="collection" disabled=move || !session.job_store.definitions().get().iter().any(|definition| definition.id == "analysis.build-collection")>"Build cross-dataset analysis"</option>
+                        <option value="train" disabled=move || !session.job_store.definitions().get().iter().any(|definition| matches!(definition.id.as_str(), "model.train-sam-decoder" | "model.train-sam2-decoder"))>"Train SAM decoder"</option>
                     </select>
                 </label>
-                <button class="plain-button" on:click=move |_| { new_job_kind.set("models".into()); session.job_store.selected.set(None); session.invalidate_selected_job_request(); }>"Models"</button>
-                <button class="plain-button" on:click=move |_| { new_job_kind.set("review".into()); session.job_store.selected.set(None); session.invalidate_selected_job_request(); }>"Review queue"</button>
+                <button class="plain-button" on:click=move |_| { session.job_store.select_form("models"); session.job_store.clear_selection(); }>"Models"</button>
+                <button class="plain-button" on:click=move |_| { session.job_store.select_form("review"); session.job_store.clear_selection(); }>"Review queue"</button>
                 <button class="plain-button" on:click=move |_| session.refresh_jobs()>"Refresh"</button>
-                <Show when=move || session.job_store.jobs.get().iter().any(|job| job.capabilities.can_clear)>
+                <Show when=move || session.job_store.jobs().get().iter().any(|job| job.capabilities.can_clear)>
                     <button class="plain-button danger"
                         title="Remove completed job records and logs; published outputs remain"
                         on:click=move |_| session.clear_completed_jobs()>"Clear completed"</button>
@@ -432,8 +469,8 @@ pub(super) fn JobsPage() -> impl IntoView {
             </div>
             <div class="jobs-layout">
                 <div class="job-list">
-                    <Show when=move || session.job_store.pending_submission.get().is_some()>
-                        {move || session.job_store.pending_submission.get().map(|pending| view! {
+                    <Show when=move || session.job_store.pending_submission().get().is_some()>
+                        {move || session.job_store.pending_submission().get().map(|pending| view! {
                             <div class="job-row job-row-pending" aria-live="polite">
                                 <span class="job-main">
                                     <strong>{pending.display_name}</strong>
@@ -445,10 +482,10 @@ pub(super) fn JobsPage() -> impl IntoView {
                             </div>
                         })}
                     </Show>
-                    <Show when=move || session.job_store.jobs.get().is_empty() && session.job_store.pending_submission.get().is_none()>
+                    <Show when=move || session.job_store.jobs().get().is_empty() && session.job_store.pending_submission().get().is_none()>
                         <div class="jobs-empty">"No jobs yet."</div>
                     </Show>
-                    <For each=move || session.job_store.jobs.get() key=|job| (
+                    <For each=move || session.job_store.jobs().get() key=|job| (
                         job.id.clone(),
                         job_state_name(job.state),
                         job.progress.completed,
@@ -462,14 +499,14 @@ pub(super) fn JobsPage() -> impl IntoView {
                             // pane cannot display different revisions of one job.
                             let id = job.id.clone();
                             let row_job = Memo::new(move |_| {
-                                session.job_store.jobs.get().into_iter().find(|job| job.id == id)
+                                session.job_store.jobs().get().into_iter().find(|job| job.id == id)
                             });
                             let active_id = job.id.clone();
                             let select_id = job.id.clone();
                             view! {
-                                <button class="job-row" class:active=move || session.job_store.selected.get().as_ref().is_some_and(|detail| detail.summary.id == active_id) on:click={
+                                <button class="job-row" class:active=move || session.job_store.selected().get().as_ref().is_some_and(|detail| detail.summary.id == active_id) on:click={
                                     move |_| {
-                                        new_job_kind.set(String::new());
+                                        session.job_store.close_form();
                                         session.select_job(select_id.clone());
                                     }
                                 }>
@@ -563,7 +600,7 @@ pub(super) fn JobsPage() -> impl IntoView {
                             </Show>
                         </fieldset>
                     </Show>
-                    <Show when=move || !session.job_store.output_roots.get().is_empty()
+                    <Show when=move || !session.job_store.output_roots().get().is_empty()
                         && matches!(new_job_kind.get().as_str(), "sam" | "cellpose" | "stardist" | "register" | "collection" | "convert")>
                         <fieldset class="job-form-section">
                             <legend>"Output"</legend>
@@ -572,7 +609,7 @@ pub(super) fn JobsPage() -> impl IntoView {
                             <label>"Output"
                                 <select prop:value=move || output_root.get() on:change=move |ev| output_root.set(event_target_value(&ev))>
                                     <option value="" disabled=move || matches!(new_job_kind.get().as_str(), "register" | "collection" | "convert")>{move || if matches!(new_job_kind.get().as_str(), "register" | "collection" | "convert") { "Select output location…" } else { "Input dataset" }}</option>
-                                    <For each=move || session.job_store.output_roots.get() key=|root| root.id.clone() children=move |root| view! {
+                                    <For each=move || session.job_store.output_roots().get() key=|root| root.id.clone() children=move |root| view! {
                                         <option value=root.id.clone()>{root.display_name}</option>
                                     }/>
                                 </select>
@@ -588,7 +625,7 @@ pub(super) fn JobsPage() -> impl IntoView {
                         </div>
                         </fieldset>
                     </Show>
-                    <Show when=move || session.job_store.definitions.get().iter().any(|definition| definition.id == "image.convert-omezarr")>
+                    <Show when=move || session.job_store.definitions().get().iter().any(|definition| definition.id == "image.convert-omezarr")>
                         <div class="job-submit-panel selected" class:hidden=move || new_job_kind.get() != "convert"><h2>"Upload and convert image"</h2>
                             <p class="job-form-intro">"Select one or more microscopy images. Each image is uploaded and queued as a separate OME-Zarr conversion job."</p>
                             <fieldset class="job-form-section">
@@ -644,11 +681,11 @@ pub(super) fn JobsPage() -> impl IntoView {
                                         session.refresh_jobs();
                                         if errors.is_empty() {
                                             conversion_progress.set(format!("Queued {} conversion job{}", queued.len(), if queued.len() == 1 { "" } else { "s" }));
-                                            new_job_kind.set(String::new());
+                                            session.job_store.close_form();
                                         } else {
                                             let message = format!("Queued {} of {} conversions. {}", queued.len(), total, errors.join(" · "));
                                             conversion_progress.set(message.clone());
-                                            session.fail(message);
+                                            session.fail(message.to_string());
                                         }
                                         if let Some(job) = queued.last() {
                                             if errors.is_empty() {
@@ -663,7 +700,7 @@ pub(super) fn JobsPage() -> impl IntoView {
                             <Show when=move || !conversion_progress.get().is_empty()><div class="job-upload-progress">{move || conversion_progress.get()}</div></Show>
                         </div>
                     </Show>
-                    <Show when=move || session.job_store.definitions.get().iter().any(|definition| definition.id == "analysis.build-collection")>
+                    <Show when=move || session.job_store.definitions().get().iter().any(|definition| definition.id == "analysis.build-collection")>
                         <div class="job-submit-panel selected" class:hidden=move || new_job_kind.get() != "collection"><h2>"Build cross-dataset analysis"</h2>
                             <p class="job-form-intro">"Materialize compatible object tables from several images into one analysis collection. Compute PCA or UMAP from shared numeric features, or import existing coordinates."</p>
                             <fieldset class="job-form-section">
@@ -796,7 +833,7 @@ pub(super) fn JobsPage() -> impl IntoView {
                                 <select on:change=move |ev| deployment_revision.set(event_target_value(&ev))>
                                     <option value="">"Select model revision"</option>
                                     <For each=move || {
-                                        session.segmentation.models.get().into_iter()
+                                        session.segmentation_store().models().get().into_iter()
                                             .filter(|model| !model.archived)
                                             .collect::<Vec<_>>()
                                     }
@@ -810,7 +847,7 @@ pub(super) fn JobsPage() -> impl IntoView {
                                 on:click=move |_| session.set_model_alias(deployment_alias.get_untracked(), deployment_revision.get_untracked())>"Set alias"</button>
                         </div>
                         <div class="model-revision-list">
-                            <For each=move || session.segmentation.models.get() key=|model| model.revision_id.clone() children=move |model| {
+                            <For each=move || session.segmentation_store().models().get() key=|model| model.revision_id.clone() children=move |model| {
                                 let model_id = model.model_id.clone();
                                 let revision_id = model.revision_id.clone();
                                 let archived = model.archived;
@@ -844,7 +881,7 @@ pub(super) fn JobsPage() -> impl IntoView {
                             }/>
                         </div>
                     </div>
-                    <Show when=move || session.job_store.definitions.get().iter().any(|definition| definition.id == "dataset.register-merge")>
+                    <Show when=move || session.job_store.definitions().get().iter().any(|definition| definition.id == "dataset.register-merge")>
                         <div class="job-submit-panel selected" class:hidden=move || new_job_kind.get() != "register"><h2>"Register and merge rounds"</h2>
                             <p class="job-form-intro">"Align each round to the preceding round from their shared stain, chain the transforms back to the reference, and combine all channels into one OME-Zarr. This is the workflow used for 2079_merged_registered."</p>
                             <fieldset class="job-form-section">
@@ -933,7 +970,7 @@ pub(super) fn JobsPage() -> impl IntoView {
                         >
                             <div class="active-learning-list">
                                 <For
-                                    each=move || active_learning_items(session.segmentation.work_areas.get())
+                                    each=move || active_learning_items(session.segmentation_store().work_areas().get())
                                     key=|item| format!("{}:{}", item.area_id, item.reason)
                                     children=move |item| {
                                         let area_id = item.area_id.clone();
@@ -945,13 +982,13 @@ pub(super) fn JobsPage() -> impl IntoView {
                                                     <div class="hint">{item.reason}</div>
                                                 </div>
                                                 <button class="plain-button" on:click=move |_| {
-                                                    let view = session.segmentation.work_areas.get_untracked().iter()
+                                                    let view = session.segmentation_store().work_areas().get_untracked().iter()
                                                         .find(|area| area.id == area_id)
                                                         .map(|area| match area.plane { OrthogonalPlane::Xy => ViewMode::Xy, OrthogonalPlane::Xz => ViewMode::Xz, OrthogonalPlane::Yz => ViewMode::Yz })
                                                         .unwrap_or(ViewMode::Xy);
                                                     session.select_sam_work_area(Some(area_id.clone()));
                                                     session.set_view_mode(view);
-                                                    session.route.page.set(WorkspacePage::Dataset);
+                                                    session.route.apply(super::RouteCommand::PageOpened(WorkspacePage::Dataset));
                                                     if let Some(dataset) = session.dataset.get_untracked() {
                                                         update_workspace_url(WorkspacePage::Dataset, Some(&dataset), None);
                                                     }
@@ -960,20 +997,20 @@ pub(super) fn JobsPage() -> impl IntoView {
                                         }
                                     }
                                 />
-                                <Show when=move || active_learning_items(session.segmentation.work_areas.get()).is_empty()>
+                                <Show when=move || active_learning_items(session.segmentation_store().work_areas().get()).is_empty()>
                                     <div class="hint">"No saved SAM proposals or accepted labels are available to rank yet."</div>
                                 </Show>
                             </div>
                         </Show>
                     </div>
-                    <Show when=move || session.job_store.definitions.get().iter().any(|definition| matches!(definition.id.as_str(), "model.train-sam-decoder" | "model.train-sam2-decoder"))>
+                    <Show when=move || session.job_store.definitions().get().iter().any(|definition| matches!(definition.id.as_str(), "model.train-sam-decoder" | "model.train-sam2-decoder"))>
                         <div class="job-submit-panel selected" class:hidden=move || new_job_kind.get() != "train"><h2>"Train SAM decoder"</h2>
                             <p class="job-form-intro">"Create a new model revision from an immutable set of corrected labels. The parent supplies the encoder and starting decoder weights."</p>
                             <div class="job-submit-grid">
                                 <label>"Snapshot"
                                     <select on:change=move |ev| training_snapshot.set(event_target_value(&ev))>
                                         <option value="">"Select immutable snapshot"</option>
-                                        <For each=move || session.segmentation.snapshots.get() key=|snapshot| snapshot.snapshot_id.clone() children=move |snapshot| {
+                                        <For each=move || session.segmentation_store().snapshots().get() key=|snapshot| snapshot.snapshot_id.clone() children=move |snapshot| {
                                             let id = snapshot.snapshot_id.clone();
                                             view! { <option value=id>{format!("{} · {} objects · {}", snapshot.name, snapshot.sample_count, snapshot.annotation_type_names.join(", "))}</option> }
                                         }/>
@@ -983,7 +1020,7 @@ pub(super) fn JobsPage() -> impl IntoView {
                                     <select on:change=move |ev| training_parent.set(event_target_value(&ev))>
                                         <option value="">"Select model revision"</option>
                                         <For each=move || {
-                                            session.segmentation.models.get().into_iter()
+                                            session.segmentation_store().models().get().into_iter()
                                                 .filter(|model| model.training_scopes.contains(&ModelTrainingScope::MaskDecoder))
                                                 .collect::<Vec<_>>()
                                         }
@@ -1032,12 +1069,12 @@ pub(super) fn JobsPage() -> impl IntoView {
                                 }>"Train model"</button>
                         </div>
                     </Show>
-                    <Show when=move || session.job_store.definitions.get().iter().any(|definition| definition.id == "sam.whole-image")>
+                    <Show when=move || session.job_store.definitions().get().iter().any(|definition| definition.id == "sam.whole-image")>
                         <div class="job-submit-panel selected" class:hidden=move || new_job_kind.get() != "sam"><h2>"Whole-image SAM"</h2>
                             <p class="job-form-intro">"Segment a channel across a Z range with overlapping windows. Review keeps the result private until it is accepted."</p>
                             <div class="job-submit-grid">
                                 <h3 class="job-grid-heading">"Image and result"</h3>
-                                <label>"Result"<input aria-label="SAM result name" prop:value=move || session.segmentation.result_name.get() on:input=move |ev| session.segmentation.result_name.set(event_target_value(&ev))/></label>
+                                <label>"Result"<input aria-label="SAM result name" prop:value=move || session.segmentation_store().result_name().get() on:input=move |ev| session.segmentation_store().apply(super::SegmentationCommand::ResultNamed(event_target_value(&ev)))/></label>
                                 <label>"Channel"<input type="number" min="0" prop:value=move || sam_channel.get().to_string() on:change=move |ev| set_u32_signal(sam_channel, &ev)/></label>
                                 <label>"Time"<input type="number" min="0" prop:value=move || sam_timepoint.get().to_string() on:change=move |ev| set_u32_signal(sam_timepoint, &ev)/></label>
                                 <h3 class="job-grid-heading">"Sampling"</h3>
@@ -1052,7 +1089,7 @@ pub(super) fn JobsPage() -> impl IntoView {
                                 <label><input type="checkbox" prop:checked=move || sam_review_before_publish.get()
                                     on:change=move |ev| sam_review_before_publish.set(event_target_checked(&ev))/>" Review before publishing"</label>
                             </div>
-                            <button class="accent-button" disabled=move || session.readonly() || session.datasets.get().is_empty() || session.segmentation.result_name.get().trim().is_empty()
+                            <button class="accent-button" disabled=move || session.readonly() || session.datasets.get().is_empty() || session.segmentation_store().result_name().get().trim().is_empty()
                                 || (!output_root.get().is_empty() && output_name.get().trim().is_empty())
                                 on:click=move |_| {
                                     let dataset = match selected_dataset.get_untracked() {
@@ -1060,7 +1097,7 @@ pub(super) fn JobsPage() -> impl IntoView {
                                         _ => session.datasets.get_untracked().into_iter().next().unwrap_or_default(),
                                     };
                                     if !dataset.is_empty() { session.whole_image_sam_job(dataset, SamWholeImageJobPayload {
-                                        result_name: session.segmentation.result_name.get_untracked(), channel: sam_channel.get_untracked(),
+                                        result_name: session.segmentation_store().result_name().get_untracked(), channel: sam_channel.get_untracked(),
                                         timepoint: sam_timepoint.get_untracked(), points_per_side: sam_points.get_untracked(),
                                         points_per_batch: sam_batch.get_untracked(), window_size: sam_window.get_untracked(),
                                         overlap: sam_overlap.get_untracked(), minimum_area: sam_minimum_area.get_untracked(),
@@ -1070,7 +1107,7 @@ pub(super) fn JobsPage() -> impl IntoView {
                                 }>"Run whole-image SAM"</button>
                         </div>
                     </Show>
-                    <Show when=move || session.job_store.definitions.get().iter().any(|definition| definition.id == "cellpose.segment")>
+                    <Show when=move || session.job_store.definitions().get().iter().any(|definition| definition.id == "cellpose.segment")>
                         <div class="job-submit-panel selected" class:hidden=move || new_job_kind.get() != "cellpose"><h2>"Cellpose"</h2>
                             <p class="job-form-intro">"Run the server-configured Cellpose model and save its instance labels and object table."</p>
                             <div class="job-submit-grid">
@@ -1093,7 +1130,7 @@ pub(super) fn JobsPage() -> impl IntoView {
                                 }>"Run Cellpose"</button>
                         </div>
                     </Show>
-                    <Show when=move || session.job_store.definitions.get().iter().any(|definition| definition.id == "stardist.segment")>
+                    <Show when=move || session.job_store.definitions().get().iter().any(|definition| definition.id == "stardist.segment")>
                         <div class="job-submit-panel selected" class:hidden=move || new_job_kind.get() != "stardist"><h2>"StarDist"</h2>
                             <p class="job-form-intro">"Run the server-configured StarDist model and save its instance labels and object table."</p>
                             <div class="job-submit-grid">
@@ -1116,7 +1153,7 @@ pub(super) fn JobsPage() -> impl IntoView {
                                 }>"Run StarDist"</button>
                         </div>
                     </Show>
-                    <Show when=move || session.job_store.definitions.get().iter().any(|definition| definition.id == "analysis.bead-layer-distance")>
+                    <Show when=move || session.job_store.definitions().get().iter().any(|definition| definition.id == "analysis.bead-layer-distance")>
                         <div class="job-submit-panel selected" class:hidden=move || new_job_kind.get() != "beads">
                             <h2>"Bead to epithelium distance"</h2>
                             <p class="job-form-intro">"Fit the mucus top and epithelium, detect fluorescent beads, and measure vertical and closest 3D distances. Use an image with C-Blue beads in channel 0, AF488 epithelium in channel 1, and AF594 mucus in channel 2. The first timepoint is analyzed."</p>
@@ -1128,7 +1165,7 @@ pub(super) fn JobsPage() -> impl IntoView {
                                     on:change=move |ev| bead_stained.set(event_target_checked(&ev))/>" Also measure stained epithelium (experimental)"</label>
                             </div>
                             <p class="hint">"The fitted surface is the default reference. AF488 structures in mucus can distort the experimental stained distance. Labels, tables and reports are stored in the input image."</p>
-                            <button class="accent-button" disabled=move || { session.readonly() || session.job_store.pending_submission.get().is_some() || selected_inputs.get().is_empty()
+                            <button class="accent-button" disabled=move || { session.readonly() || session.job_store.pending_submission().get().is_some() || selected_inputs.get().is_empty()
                                 || !bead_distance_cap.get().is_finite() || bead_distance_cap.get() <= 0.0 || bead_distance_cap.get() > 100000.0 }
                                 on:click=move |_| {
                                     session.submit_job_batch(
@@ -1140,7 +1177,7 @@ pub(super) fn JobsPage() -> impl IntoView {
                                 }>{move || format!("Analyze {} image{}", selected_inputs.get().len(), if selected_inputs.get().len() == 1 { "" } else { "s" })}</button>
                         </div>
                     </Show>
-                    <Show when=move || session.job_store.definitions.get().iter().any(|definition| definition.id == "labels.measure")>
+                    <Show when=move || session.job_store.definitions().get().iter().any(|definition| definition.id == "labels.measure")>
                         <div class="job-submit-panel selected" class:hidden=move || new_job_kind.get() != "measure"><h2>"Measure label objects"</h2>
                             <p class="job-form-intro">"Read an existing label image and create a spatial object table with per-object measurements from the chosen intensity channel."</p>
                             <div class="job-submit-grid">
@@ -1155,7 +1192,7 @@ pub(super) fn JobsPage() -> impl IntoView {
                                 <label><input type="checkbox" prop:checked=move || measure_replace.get()
                                     on:change=move |ev| measure_replace.set(event_target_checked(&ev))/>" Replace existing table"</label>
                             </div>
-                            <button class="accent-button" disabled=move || session.readonly() || session.job_store.pending_submission.get().is_some() || selected_inputs.get().is_empty()
+                            <button class="accent-button" disabled=move || session.readonly() || session.job_store.pending_submission().get().is_some() || selected_inputs.get().is_empty()
                                 || measure_label.get().trim().is_empty() || measure_result.get().trim().is_empty()
                                 on:click=move |_| {
                                     let payload = MeasureLabelsJobPayload {
@@ -1178,7 +1215,7 @@ pub(super) fn JobsPage() -> impl IntoView {
                         </div>
                     </Show>
                     <Show when=move || new_job_kind.get().is_empty()>
-                    {move || session.job_store.selected.get().map(|detail| {
+                    {move || session.job_store.selected().get().map(|detail| {
                         let id_cancel = detail.summary.id.clone();
                         let id_pause = detail.summary.id.clone();
                         let id_resume = detail.summary.id.clone();
@@ -1360,19 +1397,19 @@ pub(super) fn JobsPage() -> impl IntoView {
                                 <div class="job-section-heading">
                                     <button class="plain-button" on:click=move |_| session.download_job_log(id_stdout.clone(), "stdout")>"Download"</button>
                                 </div>
-                                <pre>{move || session.job_store.selected_stdout.get()}</pre>
+                                <pre>{move || session.job_store.selected_stdout().get()}</pre>
                             </details>
                             <details class="job-log-section" on:toggle=move |_| session.load_job_diagnostics(id_stderr_load.clone())>
                                 <summary>"Standard error"</summary>
                                 <div class="job-section-heading">
                                     <button class="plain-button" on:click=move |_| session.download_job_log(id_stderr.clone(), "stderr")>"Download"</button>
                                 </div>
-                                <Show when=move || !session.job_store.selected_stderr.get().is_empty() fallback=|| view! { <div class="hint">"No error output."</div> }>
-                                    <pre class="error">{move || session.job_store.selected_stderr.get()}</pre>
+                                <Show when=move || !session.job_store.selected_stderr().get().is_empty() fallback=|| view! { <div class="hint">"No error output."</div> }>
+                                    <pre class="error">{move || session.job_store.selected_stderr().get()}</pre>
                                 </Show>
                             </details>
                             <details on:toggle=move |_| session.load_job_diagnostics(id_events_load.clone())><summary>"Blockflow events"</summary>
-                                <ol class="job-event-list">{move || session.job_store.selected_events.get().into_iter().map(|event| {
+                                <ol class="job-event-list">{move || session.job_store.selected_events().get().into_iter().map(|event| {
                                     let kind = event.event.kind_name().to_owned();
                                     let detail = serde_json::to_string(&event).unwrap_or_default();
                                     view! { <li><strong>{kind}</strong><code>{detail}</code></li> }

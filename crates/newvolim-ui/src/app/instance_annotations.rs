@@ -1,20 +1,18 @@
 //! Native annotations remain attached to their source; display copies are view-local.
-use super::*;
-#[derive(Clone, Debug, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct AnnotationDatasetSource {
-    pub dataset_id: String,
-    pub source_revision: String,
-    pub layers: Vec<AnnotationLayer>,
-}
-#[derive(serde::Deserialize)]
-struct Sources {
-    sources: Vec<AnnotationDatasetSource>,
-}
+use super::http_client::get_route;
+use super::{
+    annotation_svg_path, api, effective_placement, spawn_local, Annotation, AnnotationCommand,
+    AnnotationTool, Geometry, HashMap, Plane, Session,
+};
+use crate::api::{route_target, LandmarkPosition, LayerChannelSummary};
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
+pub(super) type AnnotationDatasetSource =
+    newvolim_api_contracts::endpoints::AnnotationDatasetSource;
 
 impl Session {
     pub(super) fn annotation_visible_for(self, instance: &str, layer: u64, default: bool) -> bool {
-        self.annotations
+        self.annotation_store()
             .visibility
             .get_untracked()
             .get(&format!("annotation:{instance}:{layer}"))
@@ -22,8 +20,8 @@ impl Session {
             .unwrap_or(default)
     }
     pub(super) fn annotation_image(self) -> Option<LayerChannelSummary> {
-        let instance = self.annotations.instance.get_untracked();
-        self.workspace
+        let instance = self.annotation_store().instance.get_untracked();
+        self.workspace_store()
             .layers
             .get_untracked()
             .into_iter()
@@ -38,48 +36,42 @@ impl Session {
         let Some(dataset) = self.dataset.get_untracked() else {
             return;
         };
-        let url = format!(
-            "{}/instances",
-            annotation_layers_url(&self.origin.get_untracked(), &dataset)
-        );
+        let origin = self.origin.get_untracked();
+        let Some(request_identity) = self.workspace_request_identity() else {
+            return;
+        };
+        let annotations = self.annotation_store();
         spawn_local(async move {
-            match get_json::<Sources>(&url).await {
-                Ok(sources) if self.dataset.get_untracked().as_ref() == Some(&dataset) => {
-                    self.annotations.peers.update(|held| {
-                        let mut incoming = sources.sources;
-                        for source in &mut incoming {
-                            if let Some(old) = held.iter().find(|h| {
-                                h.dataset_id == source.dataset_id
-                                    && h.source_revision == source.source_revision
-                            }) {
-                                for layer in old.layers.iter().filter(|l| l.dirty) {
-                                    if let Some(row) =
-                                        source.layers.iter_mut().find(|r| r.id == layer.id)
-                                    {
-                                        if !row.dirty {
-                                            *row = layer.clone();
-                                        }
-                                    } else {
-                                        source.layers.push(layer.clone());
-                                    }
-                                }
-                            }
-                        }
-                        *held = incoming;
-                    })
+            let empty = newvolim_protocol::NoParameters {};
+            let target = api::route_target::<
+                newvolim_api_contracts::endpoints::LegacyAnnotationsInstanceSources,
+            >(
+                &origin,
+                &newvolim_api_contracts::endpoints::DatasetPath { dataset },
+                &empty,
+            );
+            match match target {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            } {
+                Ok(sources) if self.accepts_workspace_request(&request_identity) => {
+                    annotations.refresh_peer_sources(sources.sources)
                 }
                 Ok(_) => {}
-                Err(e) => self.fail(e),
+                Err(e) if self.accepts_workspace_request(&request_identity) => {
+                    self.fail(e.to_string())
+                }
+                Err(_) => {}
             }
         });
     }
     pub(super) fn annotation_pointer_xyz(self, plane: Plane, uv: [f64; 2]) -> [f64; 3] {
-        let cut = self.workspace.crosshair.get_untracked()[plane.axes().2] as f64;
+        let cut = self.workspace_store().crosshair.get_untracked()[plane.axes().2] as f64;
         let mut reference_xyz = plane.frame().plane_to_xyz(uv, cut);
         let (h, v, _) = plane.axes();
         reference_xyz[h] -= 0.5;
         reference_xyz[v] -= 0.5;
-        let layers = self.workspace.layers.get_untracked();
+        let layers = self.workspace_store().layers.get_untracked();
         let Some(reference) = layers.iter().find(|l| l.layer_id == 0) else {
             return reference_xyz;
         };
@@ -98,7 +90,7 @@ impl Session {
             return None;
         }
         let reference = self
-            .workspace
+            .workspace_store()
             .layers
             .get_untracked()
             .into_iter()
@@ -141,24 +133,22 @@ impl Session {
         self.display_copy_for(item, &self.annotation_image()?)
     }
     pub(super) fn switch_annotation_image(self, instance: String) -> bool {
-        if self.annotations.create_inflight.get_value() {
+        if self.annotation_store().create_inflight() {
             self.fail("Wait for the annotation layer to finish loading before switching source");
             return false;
         }
-        self.annotations
-            .landmark_pick_generation
-            .update_value(|g| *g = g.wrapping_add(1));
-        self.annotations.landmark_pick_inflight.set(false);
+        self.annotation_store().bump_landmark_pick_generation();
+        self.annotation_store().change_landmark_pick_state(false);
         self.preserve_annotation_source();
-        self.annotations.instance.set(instance.clone());
+        self.annotation_store().select_instance(instance.clone());
         let native = self
-            .workspace
+            .workspace_store()
             .layers
             .get_untracked()
             .into_iter()
             .find(|l| l.instance_id == instance)
             .and_then(|image| {
-                self.annotations
+                self.annotation_store()
                     .peers
                     .get_untracked()
                     .into_iter()
@@ -166,7 +156,7 @@ impl Session {
             })
             .map(|source| source.layers)
             .unwrap_or_default();
-        self.annotations.layers.set(
+        self.annotation_store().load_layers(
             native
                 .into_iter()
                 .map(|mut l| {
@@ -175,10 +165,11 @@ impl Session {
                 })
                 .collect(),
         );
-        self.annotations.styles.set_value(HashMap::new());
-        self.annotations.undo.set_value(Vec::new());
-        self.annotations.layer.set(None);
-        self.annotations.selected.set(None);
+        self.annotation_store().restore_styles(HashMap::new());
+        self.annotation_store().restore_undo_history(Vec::new());
+        self.annotation_store().select_layer(None);
+        self.annotation_store()
+            .dispatch(AnnotationCommand::SelectObject(None));
         self.refresh_annotations();
         true
     }
@@ -190,7 +181,7 @@ pub(super) fn AnnotationSourceControl(landmarks: bool) -> impl IntoView {
     view! {
         <label>{if landmarks {"Landmark source image"} else {"Annotation source image"}}
             <select aria-label=if landmarks {"Landmark source image"} else {"Annotation source image"} on:change=move |e| { if session.activate_annotation_editor(landmarks) { session.switch_annotation_image(event_target_value(&e)); } }>
-                {move || session.workspace.layers.get().into_iter().map(|l| {
+                {move || session.workspace_store().layers.get().into_iter().map(|l| {
                     let id = l.instance_id.clone();
                     view! { <option value=l.instance_id prop:selected=move || session.editor_target(landmarks).instance == id>{l.dataset_id}</option> }
                 }).collect_view()}
@@ -203,12 +194,12 @@ pub(super) fn AnnotationSourceControl(landmarks: bool) -> impl IntoView {
 pub(super) fn PeerAnnotations(plane: Plane, scale: f64) -> impl IntoView {
     let session = expect_context::<Session>();
     move || {
-        let _ = session.annotations.visibility.get();
-        let active = session.annotations.instance.get();
-        let images = session.workspace.layers.get();
-        let sources = session.annotations.peers.get();
-        let cut = session.workspace.crosshair.get()[plane.axes().2] as f64;
-        let time = session.workspace.timepoint.get() as i32;
+        let _ = session.annotation_store().visibility.get();
+        let active = session.annotation_store().instance.get();
+        let images = session.workspace_store().layers.get();
+        let sources = session.annotation_store().peers.get();
+        let cut = session.workspace_store().crosshair.get()[plane.axes().2] as f64;
+        let time = session.workspace_store().timepoint.get() as i32;
         let mut points = Vec::new();
         for image in images
             .iter()
@@ -245,7 +236,7 @@ pub(super) fn PeerAnnotations(plane: Plane, scale: f64) -> impl IntoView {
                         plane,
                         cut,
                         time,
-                        session.annotations.slab.get().max(0.5),
+                        session.annotation_store().slab.get().max(0.5),
                     ) else {
                         continue;
                     };
@@ -273,8 +264,8 @@ pub(super) fn PeerAnnotations(plane: Plane, scale: f64) -> impl IntoView {
                     e.stop_propagation();
                     if session.activate_annotation_editor(!is_graph) && session.switch_annotation_image(instance.clone()) {
                         session.select_annotation_layer(Some(layer));
-                        session.annotations.selected.set(Some(id));
-                        session.annotations.tool.set(if is_graph { AnnotationTool::Select } else { AnnotationTool::LandmarkSelect });
+                        session.annotation_store().dispatch(AnnotationCommand::SelectObject(Some(id)));
+                        session.annotation_store().dispatch(AnnotationCommand::SelectTool(if is_graph { AnnotationTool::Select } else { AnnotationTool::LandmarkSelect }));
                     }
                 }/></g>
         }).collect_view()

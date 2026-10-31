@@ -29,28 +29,194 @@ pub(super) struct PendingJobSubmission {
 /// closures to borrow a monolithic root object.
 #[derive(Clone, Copy)]
 pub(super) struct JobStore {
-    pub(super) jobs: RwSignal<Vec<JobSummary>>,
-    pub(super) pending_submission: RwSignal<Option<PendingJobSubmission>>,
-    pub(super) definitions: RwSignal<Vec<JobDefinitionSummary>>,
-    pub(super) output_roots: RwSignal<Vec<JobOutputRootSummary>>,
-    pub(super) new_kind: RwSignal<String>,
-    pub(super) selected: RwSignal<Option<JobDetail>>,
-    pub(super) selected_generation: StoredValue<u64>,
-    pub(super) selected_target: StoredValue<Option<String>>,
-    pub(super) selected_events: RwSignal<Vec<newvolim_protocol::SequencedJobExecutionEvent>>,
-    pub(super) selected_stdout: RwSignal<String>,
-    pub(super) selected_stderr: RwSignal<String>,
-    pub(super) diagnostics_loaded_for: StoredValue<Option<String>>,
-    pub(super) label_preview: RwSignal<Option<JobLabelPreviewSummary>>,
-    pub(super) pyramid: RwSignal<Option<PyramidJobView>>,
-    pub(super) outputs_seen: StoredValue<HashSet<String>>,
-    pub(super) refresh_inflight: StoredValue<bool>,
+    jobs: RwSignal<Vec<JobSummary>>,
+    pending_submission: RwSignal<Option<PendingJobSubmission>>,
+    definitions: RwSignal<Vec<JobDefinitionSummary>>,
+    output_roots: RwSignal<Vec<JobOutputRootSummary>>,
+    new_kind: RwSignal<String>,
+    selected: RwSignal<Option<JobDetail>>,
+    selected_generation: StoredValue<u64>,
+    selected_target: StoredValue<Option<String>>,
+    selected_events: RwSignal<Vec<newvolim_protocol::SequencedJobExecutionEvent>>,
+    selected_stdout: RwSignal<String>,
+    selected_stderr: RwSignal<String>,
+    diagnostics_loaded_for: StoredValue<Option<String>>,
+    label_preview: RwSignal<Option<JobLabelPreviewSummary>>,
+    pyramid: RwSignal<Option<PyramidJobView>>,
+    outputs_seen: StoredValue<HashSet<String>>,
+    refresh_inflight: StoredValue<bool>,
     projection: StoredValue<JobProjection>,
-    pub(super) socket: StoredValue<Option<Rc<RefCell<Socket>>>, LocalStorage>,
-    pub(super) socket_generation: StoredValue<u64>,
+    socket: StoredValue<Option<Rc<RefCell<Socket>>>, LocalStorage>,
+    socket_generation: StoredValue<u64>,
 }
 
 impl JobStore {
+    pub(super) fn jobs(self) -> ReadSignal<Vec<JobSummary>> {
+        self.jobs.read_only()
+    }
+    pub(super) fn pending_submission(self) -> ReadSignal<Option<PendingJobSubmission>> {
+        self.pending_submission.read_only()
+    }
+    pub(super) fn definitions(self) -> ReadSignal<Vec<JobDefinitionSummary>> {
+        self.definitions.read_only()
+    }
+    pub(super) fn output_roots(self) -> ReadSignal<Vec<JobOutputRootSummary>> {
+        self.output_roots.read_only()
+    }
+    pub(super) fn form_kind(self) -> ReadSignal<String> {
+        self.new_kind.read_only()
+    }
+    pub(super) fn selected(self) -> ReadSignal<Option<JobDetail>> {
+        self.selected.read_only()
+    }
+    pub(super) fn selected_events(
+        self,
+    ) -> ReadSignal<Vec<newvolim_protocol::SequencedJobExecutionEvent>> {
+        self.selected_events.read_only()
+    }
+    pub(super) fn selected_stdout(self) -> ReadSignal<String> {
+        self.selected_stdout.read_only()
+    }
+    pub(super) fn selected_stderr(self) -> ReadSignal<String> {
+        self.selected_stderr.read_only()
+    }
+    pub(super) fn label_preview(self) -> ReadSignal<Option<JobLabelPreviewSummary>> {
+        self.label_preview.read_only()
+    }
+    pub(super) fn pyramid(self) -> ReadSignal<Option<PyramidJobView>> {
+        self.pyramid.read_only()
+    }
+
+    pub(super) fn select_form(self, kind: impl Into<String>) {
+        self.new_kind.set(kind.into());
+    }
+    pub(super) fn close_form(self) {
+        self.new_kind.set(String::new());
+    }
+    pub(super) fn clear_selection(self) {
+        self.selected.set(None);
+        self.invalidate_selected_request();
+    }
+    pub(super) fn selected_detail_loaded(self, detail: JobDetail) {
+        self.selected.set(Some(detail));
+    }
+    pub(super) fn catalog_loaded(
+        self,
+        definitions: Vec<JobDefinitionSummary>,
+        roots: Vec<JobOutputRootSummary>,
+    ) {
+        self.definitions.set(definitions);
+        self.output_roots.set(roots);
+    }
+    pub(super) fn begin_submission(self, pending: PendingJobSubmission) {
+        self.pending_submission.set(Some(pending));
+    }
+    pub(super) fn clear_submission(self) {
+        self.pending_submission.set(None);
+    }
+    pub(super) fn accept_submission(self, ids: Vec<String>, message: String) {
+        self.pending_submission.update(|pending| {
+            if let Some(pending) = pending {
+                pending.expected_job_ids = ids;
+                pending.message = message;
+            }
+        });
+    }
+    pub(super) fn job_submitted(self, summary: JobSummary) {
+        self.jobs.update(|jobs| {
+            if !jobs.iter().any(|job| job.id == summary.id) {
+                jobs.insert(0, summary);
+            }
+        });
+    }
+    pub(super) fn jobs_retired(self, ids: &HashSet<String>) {
+        self.jobs
+            .update(|jobs| jobs.retain(|job| !ids.contains(&job.id)));
+    }
+    pub(super) fn label_preview_opened(self, preview: JobLabelPreviewSummary) {
+        self.label_preview.set(Some(preview));
+    }
+    pub(super) fn clear_label_preview(self) {
+        self.label_preview.set(None);
+    }
+    pub(super) fn track_pyramid(self, view: PyramidJobView) {
+        self.pyramid.set(Some(view));
+    }
+    pub(super) fn clear_pyramid(self) {
+        self.pyramid.set(None);
+    }
+    pub(super) fn output_seen(self, id: &str) -> bool {
+        self.outputs_seen.get_value().contains(id)
+    }
+    pub(super) fn mark_output_seen(self, id: String) {
+        self.outputs_seen.update_value(|seen| {
+            seen.insert(id);
+        });
+    }
+    pub(super) fn begin_selected_request(self, id: String) -> u64 {
+        self.selected_target.set_value(Some(id));
+        let generation = self.selected_generation.get_value().wrapping_add(1);
+        self.selected_generation.set_value(generation);
+        generation
+    }
+    pub(super) fn selected_request_matches(self, generation: u64, id: &str) -> bool {
+        self.selected_generation.get_value() == generation
+            && self.selected_target.get_value().as_deref() == Some(id)
+    }
+    pub(super) fn selected_request_generation(self) -> u64 {
+        self.selected_generation.get_value()
+    }
+    pub(super) fn selection_targets(self, id: &str) -> bool {
+        self.selected_target.get_value().as_deref() == Some(id)
+    }
+    pub(super) fn clear_selected_detail(self) {
+        self.selected.set(None);
+        self.selected_events.set(Vec::new());
+        self.selected_stdout.set(String::new());
+        self.selected_stderr.set(String::new());
+        self.diagnostics_loaded_for.set_value(None);
+    }
+    pub(super) fn diagnostics_loaded(self, id: &str) -> bool {
+        self.diagnostics_loaded_for.get_value().as_deref() == Some(id)
+    }
+    pub(super) fn claim_diagnostics(self, id: String) {
+        self.diagnostics_loaded_for.set_value(Some(id));
+    }
+    pub(super) fn diagnostics_completed(
+        self,
+        events: Vec<newvolim_protocol::SequencedJobExecutionEvent>,
+        stdout: String,
+        stderr: String,
+    ) {
+        self.selected_events.set(events);
+        self.selected_stdout.set(stdout);
+        self.selected_stderr.set(stderr);
+    }
+    pub(super) fn install_socket(self, socket: Rc<RefCell<Socket>>) {
+        self.socket.set_value(Some(socket));
+    }
+
+    pub(super) fn socket_closed(self) {
+        self.socket.set_value(None);
+    }
+
+    pub(super) fn disconnect_socket(self) {
+        if let Some(socket) = self.socket.get_value() {
+            let _ = socket.borrow().ws.close();
+        }
+        self.socket.set_value(None);
+    }
+
+    pub(super) fn socket_generation(self) -> u64 {
+        self.socket_generation.get_value()
+    }
+
+    pub(super) fn advance_socket_generation(self) -> u64 {
+        let generation = self.socket_generation.get_value().wrapping_add(1);
+        self.socket_generation.set_value(generation);
+        generation
+    }
+
     pub(super) fn new() -> Self {
         Self {
             jobs: RwSignal::new(Vec::new()),
@@ -88,10 +254,7 @@ impl JobStore {
     pub(super) fn reset_authority(self, clear_projection: bool) {
         self.socket_generation
             .update_value(|generation| *generation = generation.wrapping_add(1));
-        if let Some(socket) = self.socket.get_value() {
-            let _ = socket.borrow().ws.close();
-        }
-        self.socket.set_value(None);
+        self.disconnect_socket();
         self.refresh_inflight.set_value(false);
         self.pending_submission.set(None);
         self.invalidate_selected_request();

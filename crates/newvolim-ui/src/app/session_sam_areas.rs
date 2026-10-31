@@ -1,14 +1,26 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::http_client::{delete_route, get_route_bytes, patch_route, post_route};
+use super::{
+    api, spawn_local, AnnotationCommand, AnnotationTool, DatasetCommand, HashMap, Plane, Session,
+};
+use crate::api::{
+    decode_sam_preview_binary, route_target, AnnotationClassDefinition, AnnotationDataSplit,
+    AnnotationSnapshotCreate, AnnotationSnapshotSelection, SamPromptSet, SamWorkAreaCreate,
+    SamWorkAreaUpdate,
+};
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
 
 impl Session {
     pub(super) fn create_sam_training_snapshot(self) {
+        let Some(identity) = self.workspace_request_identity() else {
+            return;
+        };
         let Some(dataset) = self.dataset.get_untracked() else {
             return;
         };
-        let schema = self.segmentation.label_schema.get_untracked();
+        let schema = self.segmentation_store().label_schema().get_untracked();
         let mut latest = HashMap::new();
-        for area in self.segmentation.work_areas.get_untracked() {
+        for area in self.segmentation_store().work_areas().get_untracked() {
             for result in area.published_results {
                 if result.label_schema_revision_id.as_deref() == Some(schema.revision_id.as_str())
                     && result.annotation_class.is_some()
@@ -67,13 +79,24 @@ impl Session {
         let origin = self.origin.get_untracked();
         self.status.set("Creating immutable training set…".into());
         spawn_local(async move {
-            match post_json::<newvolim_protocol::AnnotationSnapshot, _>(
-                &annotation_snapshots_url(&origin, &dataset),
-                &request,
-            )
-            .await
-            {
+            let empty = newvolim_protocol::NoParameters {};
+            let target = api::route_target::<
+                newvolim_api_contracts::endpoints::LegacyAnnotationSnapshotsCreate,
+            >(
+                &origin,
+                &newvolim_api_contracts::endpoints::DatasetPath {
+                    dataset: dataset.clone(),
+                },
+                &empty,
+            );
+            match match target {
+                Ok(target) => post_route(&target, &request).await,
+                Err(error) => Err(error.into()),
+            } {
                 Ok(snapshot) => {
+                    if !self.accepts_workspace_request(&identity) {
+                        return;
+                    }
                     self.status.set(format!(
                         "Training set ‘{}’ created with {} labels",
                         snapshot.name,
@@ -81,84 +104,126 @@ impl Session {
                     ));
                     self.refresh_annotation_snapshots(dataset);
                 }
-                Err(message) => self.fail(message),
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.fail(message.to_string())
+                }
+                Err(_) => {}
             }
         });
     }
 
     pub(super) fn select_sam_work_area(self, id: Option<String>) {
         let selected = id.and_then(|id| {
-            self.segmentation
-                .work_areas
+            self.segmentation_store()
+                .work_areas()
                 .get_untracked()
                 .into_iter()
                 .find(|area| area.id == id)
         });
-        self.segmentation.work_area.set(selected.clone());
-        self.segmentation.preview.set(None);
-        self.segmentation.corrections.set(Vec::new());
-        self.segmentation.correction_redo.set(Vec::new());
-        self.segmentation.prompt_undo.set(Vec::new());
-        self.segmentation.prompt_redo.set(Vec::new());
-        self.segmentation.mask_tiles.set_value(HashMap::new());
+        self.segmentation_store()
+            .apply(super::SegmentationCommand::WorkAreaActivated(
+                selected.clone(),
+            ));
+        self.segmentation_store()
+            .apply(super::SegmentationCommand::PreviewChanged(None));
+        self.segmentation_store()
+            .apply(super::SegmentationCommand::CorrectionsLoaded(Vec::new()));
+        self.segmentation_store()
+            .apply(super::SegmentationCommand::CorrectionRedoLoaded(Vec::new()));
+        self.segmentation_store()
+            .apply(super::SegmentationCommand::PromptHistoryCleared);
+        self.segmentation_store()
+            .apply(super::SegmentationCommand::MaskTilesLoaded(HashMap::new()));
         if let Some(area) = selected {
-            self.segmentation
-                .model_revision_id
-                .set(area.model_revision_id.clone());
+            self.segmentation_store()
+                .apply(super::SegmentationCommand::ModelSelected(
+                    area.model_revision_id.clone(),
+                ));
             if let (Some(schema), Some(class_id)) =
                 (area.label_schema.clone(), area.active_class_id)
             {
-                self.segmentation.label_schema.set(schema);
-                self.segmentation.active_class_id.set(class_id);
+                self.segmentation_store()
+                    .apply(super::SegmentationCommand::LabelSchemaChanged(schema));
+                self.segmentation_store()
+                    .apply(super::SegmentationCommand::ActiveClassChanged(class_id));
             }
-            self.segmentation.prompts.set(area.prompts.clone());
-            self.segmentation.mask_session.set(Some(area.mask.clone()));
-            self.workspace.timepoint.set(area.timepoint);
-            let mut focus = self.workspace.focus.get_untracked();
+            self.segmentation_store()
+                .apply(super::SegmentationCommand::PromptsRestored(
+                    area.prompts.clone(),
+                ));
+            self.segmentation_store()
+                .apply(super::SegmentationCommand::MaskSessionChanged(Some(
+                    area.mask.clone(),
+                )));
+            self.workspace_store()
+                .commands()
+                .dispatch(DatasetCommand::TimepointSelected(area.timepoint));
+            let mut focus = self.workspace_store().focus.get_untracked();
             focus[area.plane.axes().2] = f64::from(area.z);
             self.set_focus(focus);
-            self.annotations.tool.set(AnnotationTool::SamPositive);
+            self.annotation_store()
+                .dispatch(AnnotationCommand::SelectTool(AnnotationTool::SamPositive));
             self.status.set(format!("SAM work area: {}", area.name));
             if area.preview.is_some() {
-                let origin = self.origin.get_untracked();
-                let dataset = self.dataset.get_untracked().unwrap_or_default();
+                let Some(identity) = self.workspace_request_identity() else {
+                    return;
+                };
+                let segmentation = self.segmentation_store();
                 let id = area.id;
                 spawn_local(async move {
-                    if let Ok(bytes) =
-                        get_bytes(&sam_work_area_preview_url(&origin, &dataset, &id)).await
-                    {
+                    let empty = newvolim_protocol::NoParameters {};
+                    let target = api::route_target::<
+                        newvolim_api_contracts::endpoints::LegacySamWorkAreaPreview,
+                    >(
+                        &identity.origin,
+                        &newvolim_api_contracts::endpoints::DatasetItemPath {
+                            dataset: identity.route_name.clone(),
+                            id: id.clone(),
+                        },
+                        &empty,
+                    );
+                    if let Ok(bytes) = match target {
+                        Ok(target) => get_route_bytes(&target).await,
+                        Err(error) => Err(error.into()),
+                    } {
                         if let Ok(preview) = decode_sam_preview_binary(&bytes) {
-                            if self
-                                .segmentation
-                                .work_area
-                                .get_untracked()
-                                .as_ref()
-                                .is_some_and(|area| area.id == id)
+                            if self.accepts_workspace_request(&identity)
+                                && segmentation
+                                    .work_area()
+                                    .get_untracked()
+                                    .as_ref()
+                                    .is_some_and(|area| area.id == id)
                             {
-                                self.segmentation.candidate.set(preview.selected_candidate);
-                                self.segmentation.preview.set(Some(preview));
+                                segmentation.apply(super::SegmentationCommand::CandidateSelected(
+                                    preview.selected_candidate,
+                                ));
+                                segmentation.apply(super::SegmentationCommand::PreviewChanged(
+                                    Some(preview),
+                                ));
                             }
                         }
                     }
                 });
             }
         } else {
-            self.segmentation.mask_session.set(None);
-            self.segmentation.prompts.set(SamPromptSet {
-                revision: 0,
-                z: self.workspace.crosshair.get_untracked()[2],
-                points: Vec::new(),
-                boxes: Vec::new(),
-                mask_strokes: Vec::new(),
-                mask_session: None,
-            });
+            self.segmentation_store()
+                .apply(super::SegmentationCommand::MaskSessionChanged(None));
+            self.segmentation_store()
+                .apply(super::SegmentationCommand::PromptsRestored(SamPromptSet {
+                    revision: 0,
+                    z: self.workspace_store().crosshair.get_untracked()[2],
+                    points: Vec::new(),
+                    boxes: Vec::new(),
+                    mask_strokes: Vec::new(),
+                    mask_session: None,
+                }));
         }
     }
 
     pub(super) fn create_sam_work_area(self, plane: Plane, points: [[f64; 2]; 2]) {
         let (Some(dataset), Some(shape)) = (
             self.dataset.get_untracked(),
-            self.workspace.voxel_shape.get_untracked(),
+            self.workspace_store().voxel_shape.get_untracked(),
         ) else {
             return;
         };
@@ -180,7 +245,7 @@ impl Session {
         }
         let suggested = format!(
             "Area {}",
-            self.segmentation.work_areas.get_untracked().len() + 1
+            self.segmentation_store().work_areas().get_untracked().len() + 1
         );
         let name = window()
             .prompt_with_message_and_default("Name this SAM work area", &suggested)
@@ -189,42 +254,64 @@ impl Session {
             .map(|name| name.trim().to_owned())
             .filter(|name| !name.is_empty());
         let Some(name) = name else {
-            self.annotations.draft.set(Vec::new());
+            self.annotation_store()
+                .dispatch(AnnotationCommand::ClearDraft);
             return;
         };
         let request = SamWorkAreaCreate {
             name,
-            timepoint: self.workspace.timepoint.get_untracked(),
+            timepoint: self.workspace_store().timepoint.get_untracked(),
             plane,
-            z: self.workspace.crosshair.get_untracked()[cut_axis],
+            z: self.workspace_store().crosshair.get_untracked()[cut_axis],
             bounds,
             image_recipe: self.sam_image_recipe(),
-            model_revision_id: self.segmentation.model_revision_id.get_untracked(),
-            label_schema: Some(self.segmentation.label_schema.get_untracked()),
-            active_class_id: Some(self.segmentation.active_class_id.get_untracked()),
+            model_revision_id: self
+                .segmentation_store()
+                .model_revision_id()
+                .get_untracked(),
+            label_schema: Some(self.segmentation_store().label_schema().get_untracked()),
+            active_class_id: Some(self.segmentation_store().active_class_id().get_untracked()),
         };
         let origin = self.origin.get_untracked();
-        self.segmentation.inference.set(true);
+        self.segmentation_store()
+            .apply(super::SegmentationCommand::InferenceChanged(true));
         self.status.set("Creating SAM work area…".into());
+        let Some(request_identity) = self.workspace_request_identity() else {
+            return;
+        };
+        let annotations = self.annotation_store();
+        let segmentation = self.segmentation_store();
         spawn_local(async move {
-            match post_json::<SamWorkArea, _>(&sam_work_areas_url(&origin, &dataset), &request)
-                .await
-            {
+            let empty = newvolim_protocol::NoParameters {};
+            let target =
+                api::route_target::<newvolim_api_contracts::endpoints::LegacySamWorkAreaCreate>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: dataset.clone(),
+                    },
+                    &empty,
+                );
+            match match target {
+                Ok(target) => post_route(&target, &request).await,
+                Err(error) => Err(error.into()),
+            } {
                 Ok(area) => {
-                    self.segmentation.inference.set(false);
-                    self.annotations.draft.set(Vec::new());
-                    self.segmentation
-                        .work_areas_generation
-                        .update_value(|generation| *generation = generation.wrapping_add(1));
-                    self.segmentation
-                        .work_areas
-                        .update(|areas| areas.push(area.clone()));
+                    if !self.accepts_workspace_request(&request_identity) {
+                        return;
+                    }
+                    segmentation.apply(super::SegmentationCommand::InferenceChanged(false));
+                    annotations.dispatch(AnnotationCommand::ClearDraft);
+                    segmentation.apply(super::SegmentationCommand::WorkAreasGenerationAdvanced);
+                    segmentation.apply(super::SegmentationCommand::WorkAreaAdded(area.clone()));
                     self.select_sam_work_area(Some(area.id));
                 }
                 Err(message) => {
-                    self.segmentation.inference.set(false);
-                    self.annotations.draft.set(Vec::new());
-                    self.fail(message);
+                    if !self.accepts_workspace_request(&request_identity) {
+                        return;
+                    }
+                    segmentation.apply(super::SegmentationCommand::InferenceChanged(false));
+                    annotations.dispatch(AnnotationCommand::ClearDraft);
+                    self.fail(message.to_string());
                 }
             }
         });
@@ -233,8 +320,8 @@ impl Session {
     pub(super) fn delete_sam_work_area_by_id(self, id: String) {
         let (Some(dataset), Some(area)) = (
             self.dataset.get_untracked(),
-            self.segmentation
-                .work_areas
+            self.segmentation_store()
+                .work_areas()
                 .get_untracked()
                 .into_iter()
                 .find(|area| area.id == id),
@@ -254,30 +341,49 @@ impl Session {
         // have many tile requests ahead of this mutation, and leaving the area clickable makes a
         // successful first click look ignored and invites duplicate DELETE requests.
         let deleted_active = self
-            .segmentation
-            .work_area
+            .segmentation_store()
+            .work_area()
             .get_untracked()
             .is_some_and(|selected| selected.id == area.id);
-        let previous_tool = self.annotations.tool.get_untracked();
-        self.segmentation
-            .work_areas_generation
-            .update_value(|generation| *generation = generation.wrapping_add(1));
-        self.segmentation
-            .work_areas
-            .update(|areas| areas.retain(|item| item.id != area.id));
+        let previous_tool = self.annotation_store().tool.get_untracked();
+        self.segmentation_store()
+            .apply(super::SegmentationCommand::WorkAreasGenerationAdvanced);
+        self.segmentation_store()
+            .apply(super::SegmentationCommand::WorkAreaRemoved(area.id.clone()));
         if deleted_active {
             self.select_sam_work_area(None);
-            self.annotations.tool.set(AnnotationTool::SamArea);
+            self.annotation_store()
+                .dispatch(AnnotationCommand::SelectTool(AnnotationTool::SamArea));
         }
         self.status
             .set(format!("Deleting SAM work area ‘{}’…", area.name));
         let origin = self.origin.get_untracked();
+        let request_identity = self.workspace_request_identity();
+        let annotations = self.annotation_store();
+        let segmentation = self.segmentation_store();
         spawn_local(async move {
-            match delete_request(&sam_work_area_url(&origin, &dataset, &area.id)).await {
-                Ok(()) => {
-                    self.segmentation
-                        .work_areas_generation
-                        .update_value(|generation| *generation = generation.wrapping_add(1));
+            let empty = newvolim_protocol::NoParameters {};
+            let target =
+                api::route_target::<newvolim_api_contracts::endpoints::LegacySamWorkAreaDelete>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetItemPath {
+                        dataset: dataset.clone(),
+                        id: area.id.clone(),
+                    },
+                    &empty,
+                );
+            match match target {
+                Ok(target) => delete_route(&target).await,
+                Err(error) => Err(error.into()),
+            } {
+                Ok(_) => {
+                    if request_identity
+                        .as_ref()
+                        .is_none_or(|identity| !self.accepts_workspace_request(identity))
+                    {
+                        return;
+                    }
+                    segmentation.apply(super::SegmentationCommand::WorkAreasGenerationAdvanced);
                     self.status.set(if deleted_active {
                         "SAM work area deleted; draw or select another area".into()
                     } else {
@@ -285,20 +391,23 @@ impl Session {
                     });
                 }
                 Err(message) => {
-                    self.segmentation
-                        .work_areas_generation
-                        .update_value(|generation| *generation = generation.wrapping_add(1));
-                    self.segmentation.work_areas.update(|areas| {
-                        if !areas.iter().any(|item| item.id == area.id) {
-                            areas.push(area.clone());
-                            areas.sort_by(|left, right| {
-                                left.name.cmp(&right.name).then(left.id.cmp(&right.id))
-                            });
-                        }
-                    });
-                    if deleted_active && self.segmentation.work_area.get_untracked().is_none() {
+                    if request_identity
+                        .as_ref()
+                        .is_none_or(|identity| !self.accepts_workspace_request(identity))
+                    {
+                        return;
+                    }
+                    segmentation.apply(super::SegmentationCommand::WorkAreasGenerationAdvanced);
+                    segmentation.apply(super::SegmentationCommand::WorkAreaUpserted(area.clone()));
+                    if deleted_active
+                        && self
+                            .segmentation_store()
+                            .work_area()
+                            .get_untracked()
+                            .is_none()
+                    {
                         self.select_sam_work_area(Some(area.id.clone()));
-                        self.annotations.tool.set(previous_tool);
+                        annotations.dispatch(AnnotationCommand::SelectTool(previous_tool));
                     }
                     self.fail(format!("Could not delete SAM work area: {message}"));
                 }
@@ -307,11 +416,21 @@ impl Session {
     }
 
     pub(super) fn queue_sam_work_area_save(self) {
-        if self.segmentation.work_area.get_untracked().is_none() {
+        if self
+            .segmentation_store()
+            .work_area()
+            .get_untracked()
+            .is_none()
+        {
             return;
         }
-        self.segmentation.area_save_dirty.set(true);
-        if self.segmentation.area_save_inflight.get_untracked() {
+        self.segmentation_store()
+            .apply(super::SegmentationCommand::AreaSaveDirtyChanged(true));
+        if self
+            .segmentation_store()
+            .area_save_inflight()
+            .get_untracked()
+        {
             return;
         }
         self.save_sam_work_area();
@@ -319,17 +438,21 @@ impl Session {
 
     pub(super) fn set_sam_annotation_type(self, class_id: u32) {
         if self
-            .segmentation
-            .label_schema
+            .segmentation_store()
+            .label_schema()
             .get_untracked()
             .classes
             .iter()
             .any(|class| class.class_id == class_id && !class.disabled)
         {
-            self.segmentation.active_class_id.set(class_id);
-            self.segmentation.preview.set(None);
-            self.segmentation.corrections.set(Vec::new());
-            self.segmentation.correction_redo.set(Vec::new());
+            self.segmentation_store()
+                .apply(super::SegmentationCommand::ActiveClassChanged(class_id));
+            self.segmentation_store()
+                .apply(super::SegmentationCommand::PreviewChanged(None));
+            self.segmentation_store()
+                .apply(super::SegmentationCommand::CorrectionsLoaded(Vec::new()));
+            self.segmentation_store()
+                .apply(super::SegmentationCommand::CorrectionRedoLoaded(Vec::new()));
             self.queue_sam_work_area_save();
         }
     }
@@ -344,7 +467,7 @@ impl Session {
         else {
             return;
         };
-        let mut schema = self.segmentation.label_schema.get_untracked();
+        let mut schema = self.segmentation_store().label_schema().get_untracked();
         if schema
             .classes
             .iter()
@@ -379,21 +502,26 @@ impl Session {
             disabled: false,
         });
         schema.revision_id = format!("user-{}", js_sys::Date::now() as u64);
-        self.segmentation.label_schema.set(schema);
-        self.segmentation.active_class_id.set(class_id);
-        self.segmentation.preview.set(None);
-        self.segmentation.corrections.set(Vec::new());
-        self.segmentation.correction_redo.set(Vec::new());
+        self.segmentation_store()
+            .apply(super::SegmentationCommand::LabelSchemaChanged(schema));
+        self.segmentation_store()
+            .apply(super::SegmentationCommand::ActiveClassChanged(class_id));
+        self.segmentation_store()
+            .apply(super::SegmentationCommand::PreviewChanged(None));
+        self.segmentation_store()
+            .apply(super::SegmentationCommand::CorrectionsLoaded(Vec::new()));
+        self.segmentation_store()
+            .apply(super::SegmentationCommand::CorrectionRedoLoaded(Vec::new()));
         self.queue_sam_work_area_save();
         self.status
             .set(format!("Annotation type ‘{name}’ selected"));
     }
 
     pub(super) fn rename_sam_annotation_type(self) {
-        let class_id = self.segmentation.active_class_id.get_untracked();
+        let class_id = self.segmentation_store().active_class_id().get_untracked();
         let current = self
-            .segmentation
-            .label_schema
+            .segmentation_store()
+            .label_schema()
             .get_untracked()
             .classes
             .iter()
@@ -409,7 +537,7 @@ impl Session {
         else {
             return;
         };
-        let mut schema = self.segmentation.label_schema.get_untracked();
+        let mut schema = self.segmentation_store().label_schema().get_untracked();
         if schema
             .classes
             .iter()
@@ -426,7 +554,8 @@ impl Session {
         {
             class.name = name.clone();
             schema.revision_id = format!("user-{}", js_sys::Date::now() as u64);
-            self.segmentation.label_schema.set(schema);
+            self.segmentation_store()
+                .apply(super::SegmentationCommand::LabelSchemaChanged(schema));
             self.queue_sam_work_area_save();
             self.status
                 .set(format!("Annotation type renamed to ‘{name}’"));
@@ -434,67 +563,80 @@ impl Session {
     }
 
     pub(super) fn save_sam_work_area(self) {
+        let Some(identity) = self.workspace_request_identity() else {
+            return;
+        };
+        let segmentation = self.segmentation_store();
         let (Some(dataset), Some(area)) = (
             self.dataset.get_untracked(),
-            self.segmentation.work_area.get_untracked(),
+            segmentation.work_area().get_untracked(),
         ) else {
             return;
         };
-        self.segmentation.area_save_dirty.set(false);
-        self.segmentation.area_save_inflight.set(true);
+        segmentation.apply(super::SegmentationCommand::AreaSaveDirtyChanged(false));
+        segmentation.apply(super::SegmentationCommand::AreaSaveInflightChanged(true));
         let id = area.id.clone();
         let request = SamWorkAreaUpdate {
             expected_revision: area.revision,
             name: area.name,
             image_recipe: self.sam_image_recipe(),
-            prompts: self.segmentation.prompts.get_untracked(),
-            model_revision_id: self.segmentation.model_revision_id.get_untracked(),
-            label_schema: Some(self.segmentation.label_schema.get_untracked()),
-            active_class_id: Some(self.segmentation.active_class_id.get_untracked()),
+            prompts: segmentation.prompts().get_untracked(),
+            model_revision_id: segmentation.model_revision_id().get_untracked(),
+            label_schema: Some(segmentation.label_schema().get_untracked()),
+            active_class_id: Some(segmentation.active_class_id().get_untracked()),
         };
         let origin = self.origin.get_untracked();
         spawn_local(async move {
-            let saved_ok = match patch_json::<SamWorkArea, _>(
-                &sam_work_area_url(&origin, &dataset, &id),
-                &request,
-            )
-            .await
-            {
+            let empty = newvolim_protocol::NoParameters {};
+            let target =
+                api::route_target::<newvolim_api_contracts::endpoints::LegacySamWorkAreaEdit>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetItemPath {
+                        dataset: dataset.clone(),
+                        id: id.clone(),
+                    },
+                    &empty,
+                );
+            let saved_ok = match match target {
+                Ok(target) => patch_route(&target, &request).await,
+                Err(error) => Err(error.into()),
+            } {
                 Ok(mut saved) => {
-                    self.segmentation
-                        .work_areas_generation
-                        .update_value(|generation| *generation = generation.wrapping_add(1));
-                    let current_prompts = self.segmentation.prompts.get_untracked();
+                    if !self.accepts_workspace_request(&identity) {
+                        return;
+                    }
+                    segmentation.apply(super::SegmentationCommand::WorkAreasGenerationAdvanced);
+                    let current_prompts = segmentation.prompts().get_untracked();
                     if current_prompts.revision != saved.prompts.revision {
                         saved.prompts = current_prompts;
                     }
-                    self.segmentation.work_areas.update(|areas| {
-                        if let Some(item) = areas.iter_mut().find(|item| item.id == id) {
-                            *item = saved.clone();
-                        }
-                    });
-                    if self
-                        .segmentation
-                        .work_area
+                    segmentation.apply(super::SegmentationCommand::WorkAreaUpserted(saved.clone()));
+                    if segmentation
+                        .work_area()
                         .get_untracked()
                         .as_ref()
                         .is_some_and(|area| area.id == id)
                     {
-                        self.segmentation.work_area.set(Some(saved));
+                        segmentation
+                            .apply(super::SegmentationCommand::WorkAreaActivated(Some(saved)));
                     }
                     true
                 }
-                Err(message) => {
-                    self.fail(message);
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.fail(message.to_string());
                     false
                 }
+                Err(_) => return,
             };
-            self.segmentation.area_save_inflight.set(false);
-            if self.segmentation.area_save_dirty.get_untracked() {
+            if !self.accepts_workspace_request(&identity) {
+                return;
+            }
+            segmentation.apply(super::SegmentationCommand::AreaSaveInflightChanged(false));
+            if segmentation.area_save_dirty().get_untracked() {
                 self.save_sam_work_area();
-            } else if self.segmentation.preview_after_save.get_value() {
-                self.segmentation.preview_after_save.set_value(false);
-                self.segmentation.inference.set(false);
+            } else if segmentation.preview_after_save() {
+                segmentation.apply(super::SegmentationCommand::PreviewAfterSaveChanged(false));
+                segmentation.apply(super::SegmentationCommand::InferenceChanged(false));
                 if saved_ok {
                     self.request_sam_preview();
                 }

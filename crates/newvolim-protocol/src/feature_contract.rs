@@ -35,6 +35,9 @@ pub struct TrashEntry {
 #[serde(rename_all = "camelCase")]
 pub struct LabelSummary {
     pub name: String,
+    /// Server-issued scientific publication identity for pixels behind this layer.
+    #[serde(default)]
+    pub content_revision: String,
     pub shape_xyz: [u32; 3],
     pub levels: Vec<[u32; 3]>,
     pub has_color_table: bool,
@@ -79,6 +82,9 @@ pub struct ObjectColumn {
 #[serde(rename_all = "camelCase")]
 pub struct ObjectSummary {
     pub name: String,
+    /// Server-issued scientific publication identity for rows behind this table.
+    #[serde(default)]
+    pub content_revision: String,
     pub count: usize,
     pub has_z: bool,
     pub columns: Vec<ObjectColumn>,

@@ -1,5 +1,9 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{
+    Arc, CameraControls, Duration, FrameSize, NativeMaskVolume, NativeProjectedMarker,
+    PalaceNativeConfig, PalaceNativeRequest, PalaceNativeWorker, Path, PersistentFrameRenderer,
+    PersistentRefineResult, PersistentRenderResult, ProgressiveFramePolicy, ScalarTransfer,
+    ScalarVolumeSource,
+};
 
 /// Sendable handle for a Palace renderer which remains on one dedicated OS thread.
 ///

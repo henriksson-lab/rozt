@@ -29,7 +29,9 @@ newvolim-io = { path = "../newvolim-io" }
 blockflow-label-edit = { path = "../../../blockflow/crates/blockflow-label-edit" }
 newvolim-portable = { path = "../newvolim-portable" }
 newvolim-protocol = { path = "../newvolim-protocol" }
+newvolim-api-contracts = { path = "../newvolim-api-contracts" }
 newvolim-residency = { path = "../newvolim-residency" }
+newvolim-cache = { path = "../newvolim-cache" }
 newvolim-scene = { path = "../newvolim-scene" }
 newvolim-render = { path = "../newvolim-render" }
 ngff-object-table = { path = "../../../blockflow/crates/ngff-object-table" }
@@ -51,11 +53,11 @@ libc = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "process", "time", "fs", "io-util"] }
 tokio-util = { version = "0.7", features = ["io"] }
 tower-http = { version = "0.6", features = ["compression-gzip", "compression-zstd", "cors", "fs", "set-header"] }
+tower = { version = "0.5", features = ["util"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 ndarray = "0.17"
 pollster = "1"
 wgpu = "30"
-tower = { version = "0.5", features = ["util"] }
 tempfile = "3"

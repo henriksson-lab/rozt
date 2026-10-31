@@ -1,5 +1,22 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::http_client::{get_route, retire_source_stream};
+use super::{
+    api, build_raw_plane_tiles, camera, format_gate_axis_value, format_job_timestamp,
+    metadata_property_text, physical_size, present_raw_plane_tiles, progressive_raw_plane_tiles,
+    raw_plane_display_key, reproject_raw_plane_tiles, spawn_local, AnalysisHistogramMode,
+    AnalysisLabelPreference, Arc, ChannelColorPicker, ContrastRange, Embedding3dTransform,
+    EmbeddingCanvasTransform, EmbeddingProjector, HashMap, HashSet, ImageViewState,
+    PaneRenderSession, PendingImageView, PinGuard, Plane, PlanePaneController, PlaneViewport,
+    PresentedRawPlane, RawChunkKey, RawLabelLayer, RawPlaneIdentity, RawPlaneState, Session,
+    PLANE_FETCH_SETTLE_MS, RAW_BULK_BATCH_CHUNKS, RAW_FIRST_BATCH_CHUNKS,
+};
+use crate::api::{
+    collection_object_crop_url, route_target, ChannelSummary, CollectionColorEncoding,
+    CollectionColumnRole, CollectionColumnScope, CollectionColumnType, DatasetImageDescriptor,
+    EmbeddingPoint, EmbeddingSample, LabelSummary, LayerChannelSummary, ObjectRef,
+    SourceChunkValues,
+};
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
 
 #[component]
 pub(super) fn AnalysisPage() -> impl IntoView {
@@ -54,9 +71,9 @@ pub(super) fn AnalysisPage() -> impl IntoView {
                     <section class="analysis-workspace">
                         <header class="analysis-workspace-header">
                             <button class="plain-button" on:click=move |_| {
-                                session.analysis.selected_collection.set(None);
-                                session.analysis.embedding.set(None);
-                                session.analysis.selected_object.set(None);
+                                session.analysis.apply(super::AnalysisCommand::DisplayCollection(None));
+                                session.analysis.apply(super::AnalysisCommand::DisplayEmbedding(None));
+                                session.analysis.apply(super::AnalysisCommand::FocusPrimaryObject(None));
                             }>"All analyses"</button>
                             <div class="analysis-heading"><h2>{collection.display_name.clone()}</h2><span>{format!("{} observations · {} datasets", collection.observation_count, collection.sources.len())}</span></div>
                             <button class="plain-button" on:click=move |_| session.refresh_analysis_metadata()>"Refresh image metadata"</button>
@@ -111,10 +128,10 @@ fn AnalysisProjectionControls() -> impl IntoView {
             view! {
                 <div class="analysis-projection-controls">
                     <div class="analysis-view-buttons">
-                        <button class:active=move || !session.analysis.embedding_3d.get() && !session.analysis.scree_open.get() on:click=move |_| { session.analysis.scree_open.set(false); session.set_analysis_projection(false, None, None); }>"2D"</button>
-                        <button disabled=!can_3d class:active=move || session.analysis.embedding_3d.get() && !session.analysis.scree_open.get() on:click=move |_| { session.analysis.scree_open.set(false); session.set_analysis_projection(true, None, None); }>"3D"</button>
+                        <button class:active=move || !session.analysis.embedding_3d.get() && !session.analysis.scree_open.get() on:click=move |_| { session.analysis.apply(super::AnalysisCommand::ShowScree(false)); session.set_analysis_projection(false, None, None); }>"2D"</button>
+                        <button disabled=!can_3d class:active=move || session.analysis.embedding_3d.get() && !session.analysis.scree_open.get() on:click=move |_| { session.analysis.apply(super::AnalysisCommand::ShowScree(false)); session.set_analysis_projection(true, None, None); }>"3D"</button>
                         <Show when=move || has_diagnostics>
-                            <button class:active=move || session.analysis.scree_open.get() on:click=move |_|session.analysis.scree_open.set(true)>"Scree"</button>
+                            <button class:active=move || session.analysis.scree_open.get() on:click=move |_|session.analysis.apply(super::AnalysisCommand::ShowScree(true))>"Scree"</button>
                         </Show>
                     </div>
                     <For each=move || {
@@ -128,7 +145,7 @@ fn AnalysisProjectionControls() -> impl IntoView {
                         </select></label> }
                     }}/>
                     <Show when=move || session.analysis.embedding_3d.get() && !session.analysis.scree_open.get()>
-                        <button class="plain-button" on:click=move |_|session.analysis.embedding_camera.set([0.65,-0.45,1.0])>"Reset view"</button>
+                        <button class="plain-button" on:click=move |_|session.analysis.apply(super::AnalysisCommand::MoveCamera([0.65,-0.45,1.0]))>"Reset view"</button>
                     </Show>
                 </div>
             }
@@ -349,7 +366,7 @@ fn AnalysisControls() -> impl IntoView {
                     <label>"Color:"
                         <select on:change=move |event| {
                             let value = event_target_value(&event);
-                            session.analysis.color_column.set((!value.is_empty()).then_some(value));
+                            session.analysis.apply(super::AnalysisCommand::ColorColumnChosen((!value.is_empty()).then_some(value)));
                             session.refresh_analysis_split_histograms();
                             session.refresh_analysis_query();
                             session.save_analysis_workspace();
@@ -383,7 +400,7 @@ fn AnalysisControls() -> impl IntoView {
                 view! {
                     <label title=title>"Histogram:"
                         <select on:change=move |ev| {
-                            session.analysis.histogram_mode.set(AnalysisHistogramMode::from_id(&event_target_value(&ev)));
+                            session.analysis.apply(super::AnalysisCommand::HistogramModeChosen(AnalysisHistogramMode::from_id(&event_target_value(&ev))));
                             session.refresh_analysis_split_histograms();
                         }>
                             <option value="single" prop:selected=move || session.analysis.histogram_mode.get() == AnalysisHistogramMode::Single>"Single histogram"</option>
@@ -432,7 +449,7 @@ fn AnalysisControls() -> impl IntoView {
                         <code>{format!("{} [{:.4}, {:.4}]", predicate.column, predicate.minimum, predicate.maximum)}</code>
                     }/>
                     <button class="plain-button" on:click=move |_| {
-                        session.analysis.predicates.set(Vec::new());
+                        session.analysis.apply(super::AnalysisCommand::CommitGates(Vec::new()));
                         session.refresh_analysis_query();
                         if let Some(column) = session.analysis.histogram_column.get_untracked() { session.load_analysis_histogram(column); }
                         session.save_analysis_workspace();
@@ -785,11 +802,11 @@ fn EmbeddingCanvas() -> impl IntoView {
             let Some(current) = pointer_position(&event) else {
                 return;
             };
-            session.analysis.embedding_camera.set([
+            session.analysis.apply(super::AnalysisCommand::MoveCamera([
                 initial[0] + (current[0] - start[0]) * 0.008,
                 (initial[1] + (current[1] - start[1]) * 0.008).clamp(-1.5, 1.5),
                 initial[2],
-            ]);
+            ]));
             drag_current.set(Some(current));
             return;
         }
@@ -896,10 +913,11 @@ fn EmbeddingCanvas() -> impl IntoView {
         }
         event.prevent_default();
         let factor = (-event.delta_y() * 0.001).exp();
+        let mut camera = session.analysis.embedding_camera.get_untracked();
+        camera[2] = (camera[2] * factor).clamp(0.15, 12.0);
         session
             .analysis
-            .embedding_camera
-            .update(|camera| camera[2] = (camera[2] * factor).clamp(0.15, 12.0));
+            .apply(super::AnalysisCommand::MoveCamera(camera));
     };
     view! {
         <div class="embedding-canvas-wrap">
@@ -1105,24 +1123,49 @@ pub(super) fn RawPlaneSurface(
 ) -> impl IntoView {
     let canvas = NodeRef::<leptos::html::Canvas>::new();
     let pane_session = PaneRenderSession::<RawPlaneIdentity>::new();
-    let lifecycle = pane_session.lifecycle;
     let pinned =
         StoredValue::new_local(Vec::<PinGuard<RawChunkKey, Arc<SourceChunkValues>>>::new());
     let last_presented = StoredValue::new_local(None::<PresentedRawPlane>);
+    let active_stream =
+        StoredValue::new_local(None::<(String, String, newvolim_protocol::RenderStreamId)>);
     let error = RwSignal::new(None::<String>);
     on_cleanup(move || {
+        if let Some((origin, dataset, stream)) = active_stream.get_value() {
+            spawn_local(async move {
+                let _ = retire_source_stream(&origin, &dataset, stream).await;
+            });
+        }
         pane_session.cancel();
         pinned.update_value(Vec::clear);
     });
     Effect::new(move |_| {
         let Some((state, wanted_cut)) = source.get() else {
+            if let Some((origin, dataset, stream)) = active_stream.get_value() {
+                active_stream.set_value(None);
+                spawn_local(async move {
+                    let _ = retire_source_stream(&origin, &dataset, stream).await;
+                });
+            }
             return;
         };
+        let stream = (
+            state.origin.clone(),
+            state.dataset.clone(),
+            state.render_stream,
+        );
+        if active_stream.get_value().as_ref() != Some(&stream) {
+            if let Some((origin, dataset, old)) = active_stream.get_value() {
+                spawn_local(async move {
+                    let _ = retire_source_stream(&origin, &dataset, old).await;
+                });
+            }
+            active_stream.set_value(Some(stream));
+        }
         let Some(canvas_element) = canvas.get() else {
             return;
         };
         let identity = RawPlaneIdentity {
-            dataset: state.dataset.clone(),
+            tab_id: state.tab_id.clone(),
             source_revision: state.source_revision.clone(),
             plane,
             timepoint: state.timepoint,
@@ -1138,6 +1181,7 @@ pub(super) fn RawPlaneSurface(
             reproject_raw_plane_tiles(
                 &state,
                 plane,
+                wanted_cut,
                 [fallback_width, fallback_height],
                 &mut fallback.tiles,
             );
@@ -1150,9 +1194,7 @@ pub(super) fn RawPlaneSurface(
             );
             progressive_fallback = Some(fallback.tiles);
         }
-        let token = lifecycle
-            .try_update_value(|lifecycle| lifecycle.request(identity.clone(), "webgl-plane"))
-            .expect("plane lifecycle exists while its component is mounted");
+        let token = pane_session.request(identity.clone(), "webgl-plane");
         let cancellation = pane_session.begin();
         spawn_local(async move {
             let canvas_element: web_sys::HtmlCanvasElement = canvas_element.clone();
@@ -1168,11 +1210,7 @@ pub(super) fn RawPlaneSurface(
             )
             .await
             {
-                if lifecycle
-                    .try_get_value()
-                    .is_some_and(|current| current.accepts(token, &identity))
-                    && complete
-                {
+                if pane_session.accepts(token, &identity) && complete {
                     match present_raw_plane_tiles(&canvas_element, width, height, &tiles, true) {
                         Ok(_) => {
                             last_presented.set_value(Some(PresentedRawPlane {
@@ -1185,31 +1223,21 @@ pub(super) fn RawPlaneSurface(
                                 .collect();
                             let _ = pinned.try_update_value(|current| *current = next_pins);
                             error.set(None);
-                            lifecycle.update_value(|current| {
-                                current.presenting(token, &identity);
-                            });
+                            pane_session.presenting(token, &identity);
                         }
                         Err(message) => {
-                            lifecycle.update_value(|current| {
-                                current.fail(token, &identity, message.clone());
-                            });
-                            error.set(Some(message));
+                            pane_session.fail(token, &identity, message.clone());
+                            error.set(Some(message.to_string()));
                         }
                     }
                     return;
                 }
             }
-            if !lifecycle
-                .try_get_value()
-                .is_some_and(|current| current.accepts(token, &identity))
-            {
+            if !pane_session.accepts(token, &identity) {
                 return;
             }
             gloo_timers::future::TimeoutFuture::new(PLANE_FETCH_SETTLE_MS).await;
-            if !lifecycle
-                .try_get_value()
-                .is_some_and(|current| current.accepts(token, &identity))
-            {
+            if !pane_session.accepts(token, &identity) {
                 return;
             }
             let mut batch_chunks = RAW_FIRST_BATCH_CHUNKS;
@@ -1224,19 +1252,14 @@ pub(super) fn RawPlaneSurface(
                     &cancellation,
                 )
                 .await;
-                if !lifecycle
-                    .try_get_value()
-                    .is_some_and(|current| current.accepts(token, &identity))
-                {
+                if !pane_session.accepts(token, &identity) {
                     return;
                 }
                 let (width, height, tiles, desired, complete) = match result {
                     Ok(value) => value,
                     Err(message) => {
-                        lifecycle.update_value(|current| {
-                            current.fail(token, &identity, message.clone());
-                        });
-                        error.set(Some(message));
+                        pane_session.fail(token, &identity, message.clone());
+                        error.set(Some(message.to_string()));
                         return;
                     }
                 };
@@ -1245,10 +1268,8 @@ pub(super) fn RawPlaneSurface(
                 if let Err(message) =
                     present_raw_plane_tiles(&canvas_element, width, height, &draw_tiles, true)
                 {
-                    lifecycle.update_value(|current| {
-                        current.fail(token, &identity, message.clone());
-                    });
-                    error.set(Some(message));
+                    pane_session.fail(token, &identity, message.clone());
+                    error.set(Some(message.to_string()));
                     return;
                 }
                 error.set(None);
@@ -1262,14 +1283,10 @@ pub(super) fn RawPlaneSurface(
                         .map(|request| draw_cache.pin(request))
                         .collect();
                     let _ = pinned.try_update_value(|current| *current = next_pins);
-                    lifecycle.update_value(|current| {
-                        current.presenting(token, &identity);
-                    });
+                    pane_session.presenting(token, &identity);
                     return;
                 }
-                lifecycle.update_value(|current| {
-                    current.refining(token, &identity);
-                });
+                pane_session.refining(token, &identity);
                 batch_chunks = RAW_BULK_BATCH_CHUNKS;
                 gloo_timers::future::TimeoutFuture::new(0).await;
             }
@@ -1299,7 +1316,7 @@ fn AnalysisRawPlaneCanvas(controller: PlanePaneController) -> impl IntoView {
         label_preferences,
     } = controller.image;
     let descriptor = StoredValue::new(descriptor);
-    let cache = session.render.raw_chunk_cache.get_value();
+    let cache = session.render_store().raw_chunk_cache();
     let source = Signal::derive_local(move || {
         let descriptor = descriptor.get_value();
         let preferences = label_preferences.get();
@@ -1323,10 +1340,14 @@ fn AnalysisRawPlaneCanvas(controller: PlanePaneController) -> impl IntoView {
         let _ = session.layout_tick.get();
         Some((
             RawPlaneState {
+                tab_id: session
+                    .tab_owners
+                    .with_value(|owners| owners.current().id.clone()),
                 origin: session.origin.get_untracked(),
                 dataset: descriptor.dataset_id,
                 source_revision: descriptor.source_revision,
-                label_revision: 0,
+                label_content_revision: 0,
+                label_presentation_revision: 0,
                 shape_xyz: descriptor.voxel_shape_xyz,
                 pyramid_shapes_xyz: descriptor.pyramid_shapes_xyz,
                 spacing_xyz: descriptor.voxel_spacing_xyz,
@@ -1335,11 +1356,15 @@ fn AnalysisRawPlaneCanvas(controller: PlanePaneController) -> impl IntoView {
                 focus: focus.get(),
                 zoom: zoom.get(),
                 timepoint: timepoint.get(),
-                batch_generation: session.tile_generation.get(),
+                batch_generation: session.dataset_runtime().tile_generation().get(),
+                render_stream: newvolim_protocol::RenderStreamId::analysis_pane(
+                    controller.pane_id.0,
+                ),
+                owner_token: None,
                 cache: cache.clone(),
                 labels,
-                label_cache: session.render.label_tile_cache.get_value(),
-                source_plan_cache: session.render.source_plan_cache.get_value(),
+                label_cache: session.render_store().label_tile_cache(),
+                source_plan_cache: session.render_store().source_plan_cache(),
             },
             cut.get(),
         ))
@@ -1366,22 +1391,22 @@ fn ImagePaneCore(controller: PlanePaneController) -> impl IntoView {
         gloo_timers::future::TimeoutFuture::new(0).await;
         layout_tick.update(|tick| *tick = tick.wrapping_add(1));
     });
-    let geometry = move || -> Option<(f64, f64, [f64; 2])> {
+    let viewport = move || -> Option<PlaneViewport> {
         let _ = layout_tick.get();
         let _ = session.layout_tick.get();
-        let _ = session.analysis_split_ratio.get();
+        let _ = session.presentation_store().analysis_split_ratio().get();
         let pane = node_ref.get()?;
         let rect = pane.get_bounding_client_rect();
         let descriptor = descriptor.get_value();
-        let shape = descriptor.voxel_shape_xyz;
-        let spacing = descriptor.voxel_spacing_xyz;
-        let fit = (rect.width() / (f64::from(shape[0].max(1)) * spacing[0].max(f64::EPSILON)))
-            .min(rect.height() / (f64::from(shape[1].max(1)) * spacing[1].max(f64::EPSILON)));
-        (fit.is_finite() && fit > 0.0).then_some((
-            rect.width(),
-            rect.height(),
-            [fit * spacing[0], fit * spacing[1]],
-        ))
+        PlaneViewport::new(
+            Plane::Xy,
+            cut.get(),
+            [rect.width(), rect.height()],
+            descriptor.voxel_shape_xyz,
+            descriptor.voxel_spacing_xyz,
+            focus.get(),
+            zoom.get(),
+        )
     };
     let drag = StoredValue::new(None::<(i32, i32, [f64; 3])>);
     let on_down = move |ev: web_sys::PointerEvent| {
@@ -1405,12 +1430,21 @@ fn ImagePaneCore(controller: PlanePaneController) -> impl IntoView {
             drag.set_value(None);
             return;
         }
-        if let Some((_, _, base)) = geometry() {
-            let scale = base.map(|value| value * zoom.get_untracked());
-            focus.update(|value| {
-                value[0] = start[0] - f64::from(ev.client_x() - x) / scale[0];
-                value[1] = start[1] - f64::from(ev.client_y() - y) / scale[1];
-            });
+        if let Some(current) = viewport() {
+            let start_viewport = PlaneViewport::new(
+                current.plane,
+                current.cut,
+                current.pane_size,
+                current.shape_xyz,
+                current.spacing_xyz,
+                start,
+                current.zoom,
+            )
+            .expect("the current viewport geometry is valid");
+            focus.set(
+                start_viewport
+                    .focus_after_pan([f64::from(ev.client_x() - x), f64::from(ev.client_y() - y)]),
+            );
         }
         ev.prevent_default();
     };
@@ -1419,13 +1453,8 @@ fn ImagePaneCore(controller: PlanePaneController) -> impl IntoView {
         ev.prevent_default();
     };
     let scale_bar = move || {
-        let (_, _, base_scale) = geometry()?;
         let descriptor = descriptor.get_value();
-        scale_bar_spec(
-            base_scale[0] * zoom.get(),
-            descriptor.voxel_spacing_xyz[0],
-            descriptor.spatial_units_xyz[0].as_deref(),
-        )
+        viewport()?.scale_bar(&descriptor.spatial_units_xyz)
     };
     view! {
         <div class="image-pane-core" data-pane-id=pane_id.0 node_ref=node_ref
@@ -1521,10 +1550,20 @@ fn SourceObjectPane() -> impl IntoView {
             label_summaries.set(Vec::new());
             labels_loading.set(true);
             labels_error.set(None);
-            let feature_url = features_url(&session.origin.get_untracked(), &dataset);
+            let feature_target =
+                api::route_target::<newvolim_api_contracts::endpoints::LegacyDatasetFeatures>(
+                    &session.origin.get_untracked(),
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: dataset.clone(),
+                    },
+                    &newvolim_protocol::NoParameters {},
+                );
             let feature_dataset = dataset.clone();
             spawn_local(async move {
-                match get_json::<FeatureManifest>(&feature_url).await {
+                match match feature_target {
+                    Ok(target) => get_route(&target).await,
+                    Err(error) => Err(error.into()),
+                } {
                     Ok(manifest)
                         if requested_dataset.get_value().as_ref() == Some(&feature_dataset) =>
                     {
@@ -1543,12 +1582,15 @@ fn SourceObjectPane() -> impl IntoView {
                         if requested_dataset.get_value().as_ref() == Some(&feature_dataset) =>
                     {
                         labels_loading.set(false);
-                        labels_error.set(Some(message));
+                        labels_error.set(Some(message.to_string()));
                     }
                     Err(_) => {}
                 }
             });
-            if let Some(cached) = session.cached_image_descriptor(&dataset) {
+            let analysis_origin = session.origin.get_untracked();
+            let descriptor_key = (analysis_origin.clone(), dataset.clone());
+            let cached = session.analysis.cached_image_descriptor(&descriptor_key);
+            if let Some(cached) = cached {
                 set_analysis_descriptor_display(
                     &cached,
                     automatic_display.get_untracked(),
@@ -1558,11 +1600,32 @@ fn SourceObjectPane() -> impl IntoView {
                 );
                 descriptor.set(Some(cached));
             } else {
-                let url = dataset_image_url(&session.origin.get_untracked(), &dataset);
+                let target = api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyDatasetImageDescriptor,
+                >(
+                    &analysis_origin,
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: dataset.clone(),
+                    },
+                    &newvolim_protocol::NoParameters {},
+                );
                 spawn_local(async move {
-                    match get_json::<DatasetImageDescriptor>(&url).await {
+                    match match target {
+                        Ok(target) => get_route(&target).await,
+                        Err(error) => Err(error.into()),
+                    } {
                         Ok(image) if requested_dataset.get_value().as_ref() == Some(&dataset) => {
-                            session.cache_image_descriptor(image.clone());
+                            if image.dataset_id != dataset {
+                                session
+                                    .fail("Image descriptor authority did not match its request");
+                                return;
+                            }
+                            session
+                                .analysis
+                                .apply(super::AnalysisCommand::ImageDescriptorCached {
+                                    key: descriptor_key,
+                                    descriptor: image.clone(),
+                                });
                             set_analysis_descriptor_display(
                                 &image,
                                 automatic_display.get_untracked(),
@@ -1576,8 +1639,8 @@ fn SourceObjectPane() -> impl IntoView {
                         Err(message)
                             if requested_dataset.get_value().as_ref() == Some(&dataset) =>
                         {
-                            descriptor_error.set(Some(message.clone()));
-                            session.fail(message);
+                            descriptor_error.set(Some(message.to_string()));
+                            session.fail(message.to_string());
                         }
                         Err(_) => {}
                     }
@@ -1622,7 +1685,6 @@ fn SourceObjectPane() -> impl IntoView {
                                     cut: cut.get_untracked(), timepoint: timepoint.get_untracked(),
                                     layers: layers.get_untracked(), windows: windows.get_untracked(),
                                 });
-                                session.cache_image_descriptor(image);
                             }
                         }>"Open dataset"</button>
                     </div>

@@ -15,10 +15,14 @@
 
 pub mod points;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use futures::channel::oneshot;
+use newvolim_cache::{BoundedCachePolicy, ClaimGuard, PolicyClaim};
+pub use newvolim_protocol::{
+    PlanChannel, PlanLayer, RayCamera, ScenePlan, SourcePlan, SourcePlanChannel, SourcePlanLayer,
+};
 use newvolim_protocol::{SourceIdentity, Xyz};
 use palace_core::gpu::{
     scene_dvr_dispatch, PortableChunkGrid, PortableDvrPageFrameInput, PortableDvrSceneChannel,
@@ -38,119 +42,8 @@ pub const MAX_ITERATIONS: usize = 24;
 /// A ray on the wire: origin, direction, near, far as `f32` bits.
 pub const RAY_WORDS: usize = 8;
 
-/// Everything about a frame except the pages and the rays: the server's `prepare_demand_scene`
-/// minus what the client fetches on demand. Small enough to be JSON.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ScenePlan {
-    pub width: u32,
-    pub height: u32,
-    /// Fitted camera and scene box, enough to produce the exact ray table locally.
-    pub camera: RayCamera,
-    /// The pyramid level of each visible image layer, in plan order.
-    pub levels: Vec<u32>,
-    /// How many levels each layer has, so the client can coarsen when a level's working set
-    /// exceeds the pages.
-    pub level_counts: Vec<usize>,
-    pub step: f32,
-    pub opacity_reference: f32,
-    pub layers: Vec<PlanLayer>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RayCamera {
-    /// Palace's fitted camera uses the source array's ZYX axis order.
-    pub origin_zyx: [f32; 3],
-    pub forward_zyx: [f32; 3],
-    pub right_zyx: [f32; 3],
-    pub up_zyx: [f32; 3],
-    pub focal_scale: f32,
-    /// NGFF translation is f64; addition to the f32 fitted origin happens before rounding.
-    pub translation_xyz: [f64; 3],
-    pub minimum: [f32; 3],
-    pub maximum: [f32; 3],
-}
-
 fn identity_scene_to_source() -> [[f32; 4]; 3] {
     [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]]
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PlanLayer {
-    pub layer_id: u64,
-    pub source: SourceIdentity,
-    #[serde(default)]
-    pub scalar_encoding: u32,
-    pub level: u32,
-    pub dimensions_xyz: [u32; 3],
-    pub chunk_shape_xyz: [u32; 3],
-    pub minimum: [f32; 3],
-    pub maximum: [f32; 3],
-    pub channels: Vec<PlanChannel>,
-    /// Inverse image placement in physical units; bounds above remain source-local.
-    #[serde(default = "identity_scene_to_source")]
-    pub scene_to_source: [[f32; 4]; 3],
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PlanChannel {
-    /// The channel's index in the source array.
-    pub source_index: u32,
-    /// The scene-wide channel ordinal, which the residency tag and the page owners derive from.
-    pub ordinal: u32,
-    pub tag: u32,
-    pub owner_base: u64,
-    pub transfer_min: f32,
-    pub transfer_max: f32,
-    pub transfer_entries: Vec<[u8; 4]>,
-    #[serde(default)]
-    pub render_mode: u32,
-    #[serde(default)]
-    pub isosurface_value: f32,
-}
-
-/// Display-neutral source metadata used by the raw 2D WebGL compositor. This is deliberately
-/// separate from [`ScenePlan`]: source tiles can be drawn in repeated passes and therefore do
-/// not have Palace residency tags, page owners, transfer tables, rays, or a four-channel bound.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SourcePlan {
-    pub layers: Vec<SourcePlanLayer>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SourcePlanLayer {
-    pub layer_id: u64,
-    pub source: SourceIdentity,
-    /// 0 = unsigned word, 1 = IEEE float32.
-    pub scalar_encoding: u32,
-    pub level: u32,
-    pub dimensions_xyz: [u32; 3],
-    pub chunk_shape_xyz: [u32; 3],
-    /// Chosen-level source voxel coordinates to the session's physical world coordinates.
-    #[serde(default = "identity_voxel_to_world")]
-    pub voxel_to_world: [[f64; 4]; 3],
-    pub channels: Vec<SourcePlanChannel>,
-}
-
-fn identity_voxel_to_world() -> [[f64; 4]; 3] {
-    [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-    ]
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SourcePlanChannel {
-    pub source_index: u32,
-    /// Stable within this source plan and used only as part of client cache identity.
-    pub ordinal: u32,
 }
 
 /// One chunk the client must fetch: enough for the server to read it.
@@ -205,18 +98,25 @@ pub struct ChunkCacheTelemetry {
     pub in_flight: usize,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ChunkCacheInner {
     words: HashMap<ChunkKey, Arc<[u32]>>,
-    order: VecDeque<ChunkKey>,
-    pinned: HashMap<ChunkKey, u32>,
-    in_flight: HashSet<ChunkKey>,
+    policy: BoundedCachePolicy<ChunkKey>,
     waiters: HashMap<ChunkKey, Vec<oneshot::Sender<bool>>>,
-    total_words: usize,
-    budget_words: usize,
     hits: u64,
     misses: u64,
-    evictions: u64,
+}
+
+impl Default for ChunkCacheInner {
+    fn default() -> Self {
+        Self {
+            words: HashMap::new(),
+            policy: BoundedCachePolicy::new(0),
+            waiters: HashMap::new(),
+            hits: 0,
+            misses: 0,
+        }
+    }
 }
 
 /// Decoded words shared by every pane and browser 3D frame. Cloning the handle does not clone
@@ -226,11 +126,24 @@ pub struct ChunkCache {
     inner: Arc<Mutex<ChunkCacheInner>>,
 }
 
+pub struct ChunkFetchClaim {
+    cache: ChunkCache,
+    policy_claim: PolicyClaim<ChunkKey>,
+    guard: ClaimGuard<ChunkKey, Box<dyn FnOnce(ChunkKey) + Send>>,
+}
+
+impl ChunkFetchClaim {
+    pub fn complete(self, words: Vec<u32>) {
+        let key = self.guard.finish();
+        self.cache.complete_claimed(self.policy_claim, key, words);
+    }
+}
+
 impl ChunkCache {
     pub fn new(budget_words: usize) -> Self {
         Self {
             inner: Arc::new(Mutex::new(ChunkCacheInner {
-                budget_words,
+                policy: BoundedCachePolicy::new(budget_words),
                 ..ChunkCacheInner::default()
             })),
         }
@@ -250,7 +163,7 @@ impl ChunkCache {
         let key = Self::key(request);
         let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
         if inner.words.contains_key(&key) {
-            touch(&mut inner.order, &key);
+            inner.policy.touch(&key);
             inner.hits = inner.hits.saturating_add(1);
             true
         } else {
@@ -264,7 +177,7 @@ impl ChunkCache {
         let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
         let result = inner.words.get(&key).cloned();
         if result.is_some() {
-            touch(&mut inner.order, &key);
+            inner.policy.touch(&key);
             inner.hits = inner.hits.saturating_add(1);
         } else {
             inner.misses = inner.misses.saturating_add(1);
@@ -274,56 +187,65 @@ impl ChunkCache {
 
     /// Insert one chunk, evicting the oldest until the budget holds (the new chunk always fits,
     /// even alone over budget, so a frame can never starve).
-    pub fn insert(&self, request: &ChunkRequest, words: Vec<u32>) {
+    pub fn preload(&self, request: &ChunkRequest, words: Vec<u32>) {
         let key = Self::key(request);
         let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
-        inner.in_flight.remove(&key);
-        notify_chunk_waiters(&mut inner, &key, true);
-        if let Some(previous) = inner.words.insert(key.clone(), words.into()) {
-            inner.total_words -= previous.len();
-            inner.order.retain(|k| *k != key);
+        let words: Arc<[u32]> = words.into();
+        let evicted = inner.policy.preload(key.clone(), words.len());
+        inner.words.insert(key, words);
+        for evicted in evicted {
+            inner.words.remove(&evicted);
         }
-        inner.total_words += inner.words[&key].len();
-        inner.order.push_back(key.clone());
-        while inner.total_words > inner.budget_words && inner.order.len() > 1 {
-            let Some(oldest) = inner.order.pop_front() else {
-                break;
-            };
-            if inner.pinned.contains_key(&oldest) {
-                inner.order.push_back(oldest);
-                if inner.order.iter().all(|key| inner.pinned.contains_key(key)) {
-                    break;
-                }
-                continue;
-            }
-            if let Some(evicted) = inner.words.remove(&oldest) {
-                inner.total_words -= evicted.len();
-                inner.evictions = inner.evictions.saturating_add(1);
-            }
+    }
+
+    fn complete_claimed(
+        &self,
+        policy_claim: PolicyClaim<ChunkKey>,
+        key: ChunkKey,
+        words: Vec<u32>,
+    ) {
+        let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
+        notify_chunk_waiters(&mut inner, &key, true);
+        let words: Arc<[u32]> = words.into();
+        debug_assert_eq!(policy_claim.key(), &key);
+        let evicted = inner.policy.complete(policy_claim, words.len());
+        inner.words.insert(key, words);
+        for evicted in evicted {
+            inner.words.remove(&evicted);
         }
     }
 
     /// Atomically claim responsibility for fetching a missing key. Exactly one concurrent pane
     /// receives `true`; other panes wait for that owner to insert or abandon it.
-    pub fn claim_fetch(&self, request: &ChunkRequest) -> bool {
+    pub fn claim_fetch(&self, request: &ChunkRequest) -> Option<ChunkFetchClaim> {
         let key = Self::key(request);
         let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
-        !inner.words.contains_key(&key) && inner.in_flight.insert(key)
-    }
-
-    pub fn abandon_fetch(&self, request: &ChunkRequest) {
-        let key = Self::key(request);
-        let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
-        inner.in_flight.remove(&key);
-        notify_chunk_waiters(&mut inner, &key, false);
+        let policy_claim = inner.policy.claim(key.clone())?;
+        drop(inner);
+        let abandoned_cache = self.clone();
+        Some(ChunkFetchClaim {
+            cache: self.clone(),
+            policy_claim,
+            guard: ClaimGuard::new(
+                key,
+                Box::new(move |key| {
+                    let mut inner = abandoned_cache
+                        .inner
+                        .lock()
+                        .expect("chunk cache lock poisoned");
+                    inner.policy.abandon(&key);
+                    notify_chunk_waiters(&mut inner, &key, false);
+                }),
+            ),
+        })
     }
 
     pub fn is_in_flight(&self, request: &ChunkRequest) -> bool {
         self.inner
             .lock()
             .expect("chunk cache lock poisoned")
-            .in_flight
-            .contains(&Self::key(request))
+            .policy
+            .is_in_flight(&Self::key(request))
     }
 
     /// Wait for the owner of this exact immutable chunk fetch. This is notification-driven so
@@ -335,7 +257,7 @@ impl ChunkCache {
             if inner.words.contains_key(&key) {
                 return true;
             }
-            if !inner.in_flight.contains(&key) {
+            if !inner.policy.is_in_flight(&key) {
                 return false;
             }
             let (sender, receiver) = oneshot::channel();
@@ -347,18 +269,15 @@ impl ChunkCache {
 
     pub fn pin(&self, request: &ChunkRequest) {
         let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
-        let count = inner.pinned.entry(Self::key(request)).or_default();
-        *count = count.saturating_add(1);
+        inner.policy.pin(Self::key(request));
     }
 
     pub fn unpin(&self, request: &ChunkRequest) {
         let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
         let key = Self::key(request);
-        if let Some(count) = inner.pinned.get_mut(&key) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                inner.pinned.remove(&key);
-            }
+        let evicted = inner.policy.unpin(&key);
+        for evicted in evicted {
+            inner.words.remove(&evicted);
         }
     }
 
@@ -367,16 +286,17 @@ impl ChunkCache {
         ChunkCacheTelemetry {
             hits: inner.hits,
             misses: inner.misses,
-            evictions: inner.evictions,
+            evictions: inner.policy.metrics().evictions,
             entries: inner.words.len(),
-            bytes: inner.total_words * 4,
+            bytes: inner.policy.metrics().weight * 4,
             pinned_bytes: inner
-                .pinned
-                .keys()
-                .filter_map(|key| inner.words.get(key))
+                .words
+                .iter()
+                .filter(|(key, _)| inner.policy.is_pinned(key))
+                .map(|(_, words)| words)
                 .map(|words| words.len() * 4)
                 .sum(),
-            in_flight: inner.in_flight.len(),
+            in_flight: inner.policy.metrics().in_flight,
         }
     }
 
@@ -384,7 +304,9 @@ impl ChunkCache {
         self.inner
             .lock()
             .expect("chunk cache lock poisoned")
-            .total_words
+            .policy
+            .metrics()
+            .weight
     }
 
     pub fn len(&self) -> usize {
@@ -398,11 +320,6 @@ impl ChunkCache {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-}
-
-fn touch(order: &mut VecDeque<ChunkKey>, key: &ChunkKey) {
-    order.retain(|candidate| candidate != key);
-    order.push_back(key.clone());
 }
 
 fn notify_chunk_waiters(inner: &mut ChunkCacheInner, key: &ChunkKey, inserted: bool) {
@@ -562,7 +479,7 @@ impl ClientResidency {
     }
 
     pub fn insert_chunk(&mut self, request: &ChunkRequest, words: Vec<u32>) {
-        self.cache.insert(request, words);
+        self.cache.preload(request, words);
     }
 
     /// Feed the shader's request buffer (all `request_capacity` words, `u32::MAX` for empty
@@ -1078,7 +995,7 @@ mod tests {
             chunk_index: 3,
             chunk_xyz: Xyz::new(3, 0, 0),
         };
-        cache.insert(&request, vec![17, 29]);
+        cache.preload(&request, vec![17, 29]);
         let mut copy = request.clone();
         copy.layer_id = 12;
         copy.ordinal = 3;
@@ -1117,24 +1034,24 @@ mod tests {
             chunk_index,
             chunk_xyz: Xyz::from([0; 3]),
         };
-        cache.insert(&request(1), vec![0; 4]);
-        cache.insert(&request(2), vec![0; 4]);
-        cache.insert(&request(3), vec![0; 4]);
+        cache.preload(&request(1), vec![0; 4]);
+        cache.preload(&request(2), vec![0; 4]);
+        cache.preload(&request(3), vec![0; 4]);
         assert!(
             !cache.contains(&request(1))
                 && cache.contains(&request(2))
                 && cache.contains(&request(3))
         );
         assert_eq!(cache.total_words(), 8);
-        cache.insert(&request(4), vec![0; 40]);
+        cache.preload(&request(4), vec![0; 40]);
         assert!(
             cache.contains(&request(4)) && cache.len() == 1,
             "an over-budget chunk still lands, alone"
         );
         // Re-inserting refreshes, not duplicates.
         let cache = ChunkCache::new(100);
-        cache.insert(&request(1), vec![0; 4]);
-        cache.insert(&request(1), vec![0; 6]);
+        cache.preload(&request(1), vec![0; 4]);
+        cache.preload(&request(1), vec![0; 6]);
         assert_eq!((cache.len(), cache.total_words()), (1, 6));
     }
 
@@ -1152,16 +1069,16 @@ mod tests {
                 chunk_index: 0,
                 chunk_xyz: Xyz::from([0; 3]),
             };
-            assert!(cache.claim_fetch(&request));
+            let claim = cache.claim_fetch(&request).expect("first owner");
             let waiting = cache.wait_fetch(&request);
-            cache.insert(&request, vec![1]);
+            claim.complete(vec![1]);
             assert!(waiting.await);
 
             let mut abandoned = request.clone();
             abandoned.chunk_index = 1;
-            assert!(cache.claim_fetch(&abandoned));
+            let claim = cache.claim_fetch(&abandoned).expect("first owner");
             let waiting = cache.wait_fetch(&abandoned);
-            cache.abandon_fetch(&abandoned);
+            drop(claim);
             assert!(!waiting.await);
         });
     }

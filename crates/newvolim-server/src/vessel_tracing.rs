@@ -1,5 +1,5 @@
 //! Read-only bounded source-grid tracing adapter. Numerical work lives in Blockflow.
-use super::*;
+use super::{scoped_blocking, AppState, AxumPath, CanonicalApiError, Json, State, StatusCode};
 use blockflow::ops::vessel_trace::{
     candidate_branches, fit_paths_with_required_points, trace_with_required_points,
     wall_supported_mask, RequiredPoint, TraceConfig,
@@ -9,40 +9,7 @@ use newvolim_protocol::{
     Axis3, LandmarkCoordinateSpace, LandmarkCoordinateSystem, TraceGraphData, TraceGraphEdge,
     TraceGraphNode,
 };
-#[derive(Clone, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PreviewRequest {
-    pub source_revision: String,
-    #[serde(default)]
-    pub source_group: Vec<[f64; 3]>,
-    #[serde(default)]
-    pub target_groups: Vec<Vec<[f64; 3]>>,
-    #[serde(default)]
-    pub required_points: Vec<[f64; 3]>,
-    #[serde(default = "default_tolerance")]
-    pub required_point_tolerance_voxels: f64,
-    #[serde(default)]
-    pub existing_graph: Option<TraceGraphData>,
-    #[serde(default = "default_branch_search")]
-    pub branch_search_voxels: f64,
-    pub margin_voxels: [u32; 3],
-    pub channel: u32,
-    pub timepoint: u32,
-    /// Explicit AF polarity: dark lumen or bright filament.
-    pub dark_lumen: bool,
-    pub allowed_intensity_floor: f64,
-    pub require_wall_support: bool,
-    pub wall_search_voxels: u32,
-    pub intensity_range: [f64; 2],
-    /// User-defined allowed-intensity gate (not a verified lumen/tissue segmentation), in raw intensity units. Dark mode <= gate.
-    pub background_threshold: f64,
-}
-fn default_tolerance() -> f64 {
-    1.
-}
-fn default_branch_search() -> f64 {
-    16.
-}
+pub type PreviewRequest = newvolim_api_contracts::endpoints::VesselTracingPreviewRequest;
 fn scalar(bytes: &[u8], dtype: &str) -> Result<Vec<f32>, String> {
     macro_rules! decode {
         ($n:expr,$t:ty) => {
@@ -460,24 +427,25 @@ fn run(root: &std::path::Path, dataset: &str, r: PreviewRequest) -> Result<Trace
 }
 pub async fn preview(
     State(state): State<AppState>,
-    AxumPath(dataset): AxumPath<String>,
+    AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::DatasetPath>,
     Json(body): Json<PreviewRequest>,
-) -> Result<Json<TraceGraphData>, ApiError> {
+) -> Result<Json<TraceGraphData>, CanonicalApiError> {
+    let dataset = path.dataset;
     let root = state.resolve_dataset(&dataset)?;
     let revision = state
         .sessions
         .revision_for(&dataset, &root)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
     if revision != body.source_revision {
-        return Err((
+        return Err(CanonicalApiError::from((
             StatusCode::CONFLICT,
             "source revision changed; refresh endpoints before tracing".into(),
-        ));
+        )));
     }
     let graph = scoped_blocking(move || run(&root, &dataset, body))
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(graph))
 }
 

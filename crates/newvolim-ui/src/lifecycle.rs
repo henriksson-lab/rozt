@@ -5,6 +5,14 @@ use std::{cell::Cell, rc::Rc};
 #[derive(Clone, Debug)]
 pub struct CancellationToken(Rc<Cell<bool>>);
 
+impl PartialEq for CancellationToken {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for CancellationToken {}
+
 impl CancellationToken {
     pub fn cancelled(&self) -> bool {
         self.0.get()

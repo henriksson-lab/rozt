@@ -1,5 +1,4 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{Arc, CatalogScanStatus, Mutex, RwLock};
 
 #[derive(Clone, Default)]
 pub(super) struct CatalogScanCoordinator {

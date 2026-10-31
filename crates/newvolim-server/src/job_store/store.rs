@@ -1,5 +1,40 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::lifecycle_state_name;
+use super::{
+    add_job_scratch_artifacts, append_lifecycle_transition, append_text, broadcast,
+    cleanup_model_segmentation_attempt, cleanup_model_training_attempt, cleanup_sam_label_attempt,
+    cleanup_sam_object_table_attempt, cleanup_separate_output, clone_dataset_for_output,
+    compiled_in_server_artifact, create_durable_reservation, decode_legacy_result,
+    definition_descriptor, durable_reservation_path, executable_artifact, json, mark_summary_lost,
+    marker_owned_by_job, memory_permits, now_ms, payload_schema, persist_summary,
+    prepare_bead_overlay, publish_sam_review, publish_separate_output, read_backend_handle,
+    read_json, read_log_slice, rebase_sam_review, remove_file_durable, remove_owned_tree,
+    stable_output_dataset_name, sync_directory, validate_output_paths, validate_store_id,
+    verify_attempt_owner, viewer_links, write_json_atomic, Arc, AtomicBool, AtomicU64,
+    BackendHandle, BackendLaunch, BackendState, BatchAdmissionState, BatchBackend,
+    ConversionJobProgress, ConvertOmeZarrJobPayload, CreateJobLaunchDraftRequest,
+    DatasetChangeHook, DatasetId, DatasetLeaseManager, DatasetPublication, DatasetVersion,
+    DatasetVersionValidator, DurableOutputReservation, FailureCleanupIntent, File, HashMap,
+    HashSet, InspectDatasetJobPayload, JobArtifact, JobAvailability, JobBatchChild, JobBatchId,
+    JobBatchMode, JobBatchState, JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus,
+    JobCompatibilityResult, JobDefinitionDescriptor, JobDefinitionId, JobDefinitionSummary,
+    JobDefinitionVersion, JobDetail, JobEvent, JobEventPage, JobExecutionClass, JobId,
+    JobImplementationPolicy, JobLaunchDraft, JobLaunchDraftId, JobLifecycleState, JobLogSlice,
+    JobManifest, JobMonitor, JobOutputConflictPolicy, JobOutputRoot, JobOutputRootSummary,
+    JobOutputTarget, JobPhaseProgress, JobPreviewPolicy, JobProgress, JobProgressTile,
+    JobProjectionEvent, JobResourcePolicy, JobResources, JobRetryPolicy, JobRunProgress,
+    JobStateMachine, JobSubmission, JobSummary, JobTileState, LocalProcessBackend, ModelJobConfig,
+    MovieRenderJobPayload, Mutex, OnceLock, OpenOptions, Ordering, OsString,
+    OutputReservationGuard, OwnedArtifact, OwnedArtifactInventory, OwnedSemaphorePermit,
+    PatchJobLaunchDraftRequest, Path, PathBuf, PersistedJobBatch, PersistedLaunchDraft,
+    PinnedDatasetInput, PinnedDatasetLocator, ResolvedJobInput, ResolvedSeparateOutput,
+    SamJobReview, SamWholeImageJobPayload, Semaphore, SeparateOutputStaging,
+    SequencedJobExecutionEvent, SlurmBackend, SlurmBackendConfig, StoredJob, TypedJobDefinition,
+    Uuid, Value, DEFINITION_REGISTRY, LAUNCH_DRAFT_LIFETIME_MS, MANIFEST_SCHEMA_VERSION,
+    OUTPUT_OWNER_FILE, OUTPUT_RESERVATION_ORPHAN_GRACE_MS, SAM_REVIEW_SCHEMA_VERSION,
+};
+use fs2::FileExt;
+use newvolim_protocol::DatasetAccess;
+use std::{fs, path::Component};
 
 #[derive(Clone)]
 pub struct JobStore {
@@ -29,7 +64,6 @@ pub struct JobStore {
     pub(super) definitions_cache: Arc<OnceLock<Vec<JobDefinitionSummary>>>,
     pub(super) output_roots: Arc<HashMap<String, JobOutputRoot>>,
     pub(super) server_artifact: JobArtifact,
-    pub(super) notifications: broadcast::Sender<u64>,
     pub(super) notification_revision: Arc<AtomicU64>,
     pub(super) projection_events: broadcast::Sender<JobProjectionEvent>,
     pub(super) projection_snapshot: Arc<Mutex<HashMap<String, JobSummary>>>,
@@ -38,9 +72,26 @@ pub struct JobStore {
     pub(super) input_version_validator: Arc<OnceLock<DatasetVersionValidator>>,
     pub(super) dataset_leases: DatasetLeaseManager,
     pub(super) output_reservations: Arc<Mutex<HashMap<PathBuf, String>>>,
+    pub(super) output_reservation_root: Arc<PathBuf>,
 }
 
 impl JobStore {
+    /// Hold this guard across every launch-draft or batch read/modify/write transaction. The
+    /// in-process mutex provides cheap thread exclusion; the file lock extends the same critical
+    /// section to other ROZT processes sharing this job-state root.
+    fn durable_launch_state_lock(&self) -> Result<File, String> {
+        let path = self.root.join("launch-state.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|error| format!("open {}: {error}", path.display()))?;
+        file.lock_exclusive()
+            .map_err(|error| format!("lock {}: {error}", path.display()))?;
+        Ok(file)
+    }
+
     pub(super) fn projected_summary(&self, mut summary: JobSummary) -> JobSummary {
         let supports_pause = definition_descriptor(&summary.definition_id)
             .map(|descriptor| descriptor.supports_pause)
@@ -176,9 +227,11 @@ impl JobStore {
                 return Err(format!("duplicate job output root ID {}", configured.id));
             }
         }
-        let (notifications, _) = broadcast::channel(64);
         let (projection_events, _) = broadcast::channel(64);
         let (publications, _) = broadcast::channel(16);
+        let output_reservation_root = root.join("output-reservations");
+        fs::create_dir_all(&output_reservation_root)
+            .map_err(|error| format!("create output reservation directory: {error}"))?;
         let store = Self {
             root: Arc::new(root),
             jobs: Arc::new(Mutex::new(HashMap::new())),
@@ -213,7 +266,6 @@ impl JobStore {
             definitions_cache: Default::default(),
             output_roots: Arc::new(configured_output_roots),
             server_artifact,
-            notifications,
             notification_revision: Arc::new(AtomicU64::new(0)),
             projection_events,
             projection_snapshot: Default::default(),
@@ -222,6 +274,7 @@ impl JobStore {
             input_version_validator: Default::default(),
             dataset_leases: Default::default(),
             output_reservations: Default::default(),
+            output_reservation_root: Arc::new(output_reservation_root),
         };
         // Definition artifacts are immutable for the life of the server. Hash
         // configured executables once at startup, never once per menu item or
@@ -255,6 +308,7 @@ impl JobStore {
             .launch_state_lock
             .lock()
             .map_err(|_| "launch state lock was poisoned".to_owned())?;
+        let _durable_guard = self.durable_launch_state_lock()?;
         let id = JobLaunchDraftId(Uuid::new_v4().to_string());
         let created_at_ms = now_ms();
         let draft = JobLaunchDraft {
@@ -297,6 +351,7 @@ impl JobStore {
             .launch_state_lock
             .lock()
             .map_err(|_| "launch state lock was poisoned".to_owned())?;
+        let _durable_guard = self.durable_launch_state_lock()?;
         let mut draft = self.launch_draft(owner, id)?;
         if draft.revision != patch.expected_revision {
             return Err(format!(
@@ -327,6 +382,7 @@ impl JobStore {
             .launch_state_lock
             .lock()
             .map_err(|_| "launch state lock was poisoned".to_owned())?;
+        let _durable_guard = self.durable_launch_state_lock()?;
         let _ = self.launch_draft(owner, id)?;
         let path = self.launch_draft_path(id)?;
         remove_file_durable(&path).map_err(|error| format!("delete launch draft: {error}"))
@@ -343,6 +399,7 @@ impl JobStore {
             .launch_state_lock
             .lock()
             .map_err(|_| "launch state lock was poisoned".to_owned())?;
+        let _durable_guard = self.durable_launch_state_lock()?;
         let mut draft = self.launch_draft(owner, id)?;
         if draft.revision != revision {
             return Err(format!(
@@ -367,6 +424,7 @@ impl JobStore {
             .launch_state_lock
             .lock()
             .map_err(|_| "launch state lock was poisoned".to_owned())?;
+        let _durable_guard = self.durable_launch_state_lock()?;
         let batch_id = JobBatchId(Uuid::new_v4().to_string());
         let result = JobBatchSubmissionResult {
             batch_id: batch_id.clone(),
@@ -408,6 +466,7 @@ impl JobStore {
             .launch_state_lock
             .lock()
             .map_err(|_| "launch state lock was poisoned".to_owned())?;
+        let _durable_guard = self.durable_launch_state_lock()?;
         let batch_id = JobBatchId(Uuid::new_v4().to_string());
         let result = JobBatchSubmissionResult {
             batch_id: batch_id.clone(),
@@ -443,6 +502,7 @@ impl JobStore {
             .launch_state_lock
             .lock()
             .map_err(|_| "launch state lock was poisoned".to_owned())?;
+        let _durable_guard = self.durable_launch_state_lock()?;
         let mut persisted = self.read_batch(batch_id)?;
         if persisted.owner != owner {
             return Err("job batch does not exist".into());
@@ -467,6 +527,7 @@ impl JobStore {
             .launch_state_lock
             .lock()
             .map_err(|_| "launch state lock was poisoned".to_owned())?;
+        let _durable_guard = self.durable_launch_state_lock()?;
         let stored = self.read_batch(id)?;
         if stored.owner != owner {
             return Err("job batch does not exist".into());
@@ -606,10 +667,6 @@ impl JobStore {
         self.model_registry_root.as_ref().clone()
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<u64> {
-        self.notifications.subscribe()
-    }
-
     pub fn subscribe_projection(&self) -> broadcast::Receiver<JobProjectionEvent> {
         self.projection_events.subscribe()
     }
@@ -721,25 +778,8 @@ impl JobStore {
         self.notification_revision.load(Ordering::Acquire)
     }
 
-    pub fn has_active_jobs(&self) -> bool {
-        self.lock().is_ok_and(|jobs| {
-            jobs.values().any(|job| {
-                matches!(
-                    job.summary.state,
-                    JobLifecycleState::Accepted
-                        | JobLifecycleState::Starting
-                        | JobLifecycleState::Running
-                        | JobLifecycleState::Paused
-                        | JobLifecycleState::Cancelling
-                        | JobLifecycleState::Cleaning
-                )
-            })
-        })
-    }
-
     pub(super) fn notify(&self) {
         let revision = self.notification_revision.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.notifications.send(revision);
         let Ok(current) = self.lock().map(|jobs| {
             jobs.iter()
                 .map(|(id, job)| (id.clone(), self.projected_summary(job.summary.clone())))
@@ -796,11 +836,10 @@ impl JobStore {
     }
 
     pub(super) fn compute_definitions(&self) -> Vec<JobDefinitionSummary> {
-        BuiltinJobDefinition::ALL
-            .into_iter()
-            .map(JobDefinitionDescriptor::for_kind)
+        DEFINITION_REGISTRY
+            .descriptors()
             .filter(|descriptor| self.definition_available(*descriptor))
-            .map(|descriptor| self.definition_summary(descriptor))
+            .map(|descriptor| DEFINITION_REGISTRY.summary(self, descriptor))
             .collect()
     }
 
@@ -820,52 +859,6 @@ impl JobStore {
             JobAvailability::Cellpose => self.cellpose.is_some(),
             JobAvailability::Stardist => self.stardist.is_some(),
             JobAvailability::LegacyOnly => false,
-        }
-    }
-
-    pub(super) fn definition_summary(
-        &self,
-        descriptor: JobDefinitionDescriptor,
-    ) -> JobDefinitionSummary {
-        match descriptor.kind {
-            BuiltinJobDefinition::InspectDataset => {
-                self.typed_definition::<InspectDatasetJob>(descriptor)
-            }
-            BuiltinJobDefinition::InspectDatasetProcess => {
-                self.typed_definition::<InspectDatasetProcessJob>(descriptor)
-            }
-            BuiltinJobDefinition::ConvertOmeZarr => {
-                self.typed_definition::<ConvertOmeZarrJob>(descriptor)
-            }
-            BuiltinJobDefinition::MeasureLabels => {
-                self.typed_definition::<MeasureLabelsJob>(descriptor)
-            }
-            BuiltinJobDefinition::BuildCollection => {
-                self.typed_definition::<BuildCollectionJob>(descriptor)
-            }
-            BuiltinJobDefinition::RenderMovie => {
-                self.typed_definition::<RenderMovieJob>(descriptor)
-            }
-            BuiltinJobDefinition::BeadLayerDistance => {
-                self.typed_definition::<BeadLayerDistanceJob>(descriptor)
-            }
-            BuiltinJobDefinition::RegisterMerge => {
-                self.typed_definition::<RegisterMergeJob>(descriptor)
-            }
-            BuiltinJobDefinition::BuildPyramid => {
-                self.typed_definition::<BuildPyramidJob>(descriptor)
-            }
-            BuiltinJobDefinition::SamWholeImage => {
-                self.typed_definition::<SamWholeImageJob>(descriptor)
-            }
-            BuiltinJobDefinition::TrainSamDecoder => {
-                self.typed_definition::<TrainSamDecoderJob>(descriptor)
-            }
-            BuiltinJobDefinition::LegacyTrainSam2Decoder => {
-                self.typed_definition::<LegacyTrainSam2DecoderJob>(descriptor)
-            }
-            BuiltinJobDefinition::Cellpose => self.typed_definition::<CellposeJob>(descriptor),
-            BuiltinJobDefinition::Stardist => self.typed_definition::<StardistJob>(descriptor),
         }
     }
 
@@ -948,50 +941,7 @@ impl JobStore {
         descriptor: JobDefinitionDescriptor,
         payload: &serde_json::Value,
     ) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String> {
-        let kind = descriptor.kind;
-        if kind == BuiltinJobDefinition::SamWholeImage {
-            return self
-                .sam_checkpoint
-                .as_deref()
-                .map(|checkpoint| model_artifact(checkpoint).map(|artifact| (Some(artifact), None)))
-                .unwrap_or(Ok((None, None)));
-        }
-        if matches!(
-            kind,
-            BuiltinJobDefinition::TrainSamDecoder | BuiltinJobDefinition::LegacyTrainSam2Decoder
-        ) {
-            let family = payload
-                .get("baseModelFamily")
-                .and_then(serde_json::Value::as_str)
-                .ok_or("training payload has no trusted base model family")?;
-            let checkpoint = match family {
-                "sam1-vit" => self.sam1_checkpoint.as_deref(),
-                "sam2.1-hiera" => self.sam_checkpoint.as_deref(),
-                "sam2.1-hiera-small" => self.sam2_small_checkpoint.as_deref(),
-                "sam2.1-hiera-base-plus" => self.sam2_base_plus_checkpoint.as_deref(),
-                "sam2.1-hiera-large" => self.sam2_large_checkpoint.as_deref(),
-                _ => None,
-            };
-            return checkpoint
-                .map(|path| model_artifact(path).map(|artifact| (Some(artifact), None)))
-                .unwrap_or_else(|| {
-                    Err(format!(
-                        "no checkpoint configured for model family {family}"
-                    ))
-                });
-        }
-        let config = match kind {
-            BuiltinJobDefinition::Cellpose => self.cellpose.as_deref(),
-            BuiltinJobDefinition::Stardist => self.stardist.as_deref(),
-            _ => None,
-        };
-        let Some(config) = config else {
-            return Ok((None, None));
-        };
-        Ok((
-            Some(model_artifact(&config.model)?),
-            config.weights.as_deref().map(model_artifact).transpose()?,
-        ))
+        DEFINITION_REGISTRY.model_artifacts(self, descriptor.kind.id(), payload)
     }
 
     pub(super) fn backend_for_handle(
@@ -1182,7 +1132,11 @@ impl JobStore {
         request: &JobSubmission,
         input_root: &Path,
     ) -> Result<(), String> {
-        definition_descriptor(&request.definition_id)?.validate_payload(request.payload.clone())?;
+        DEFINITION_REGISTRY.validate_payload(
+            &request.definition_id,
+            JobDefinitionVersion(definition_descriptor(&request.definition_id)?.version),
+            request.payload.clone(),
+        )?;
         self.definitions()
             .into_iter()
             .find(|definition| definition.id == request.definition_id)
@@ -1289,7 +1243,11 @@ impl JobStore {
         reserved_job_id: Option<String>,
     ) -> Result<JobSummary, String> {
         let descriptor = definition_descriptor(&request.definition_id)?;
-        let payload = descriptor.validate_payload(request.payload)?;
+        let payload = DEFINITION_REGISTRY.validate_payload(
+            &request.definition_id,
+            JobDefinitionVersion(descriptor.version),
+            request.payload,
+        )?;
         let definition = self
             .definitions()
             .into_iter()
@@ -1322,7 +1280,7 @@ impl JobStore {
         let implementation_artifact = self.implementation_artifact_for_definition(descriptor)?;
         let (model_artifact, weights_artifact) =
             self.model_artifacts_for_definition(descriptor, &payload)?;
-        let mut inputs = if descriptor.kind == BuiltinJobDefinition::ConvertOmeZarr {
+        let mut inputs = if !descriptor.pins_catalog_input {
             Vec::new()
         } else {
             let expected_version = request
@@ -1420,7 +1378,7 @@ impl JobStore {
         write_json_atomic(&directory.join("manifest.json"), &manifest)?;
         write_json_atomic(
             &directory.join("cleanup/ownership.json"),
-            &descriptor.owned_artifacts(&manifest)?,
+            &DEFINITION_REGISTRY.owned_artifacts(&request.definition_id, &manifest)?,
         )?;
         write_json_atomic(&directory.join("status.json"), &summary)?;
         append_lifecycle_transition(
@@ -1509,12 +1467,7 @@ impl JobStore {
         else {
             return Ok(None);
         };
-        if matches!(
-            descriptor.kind,
-            BuiltinJobDefinition::InspectDataset
-                | BuiltinJobDefinition::InspectDatasetProcess
-                | BuiltinJobDefinition::RenderMovie
-        ) {
+        if !descriptor.allows_separate_output {
             return Err("dataset inspection does not publish a dataset output".into());
         }
         let configured_root = self.output_roots.get(configured_root_id).ok_or_else(|| {
@@ -1533,19 +1486,12 @@ impl JobStore {
             .file_name()
             .and_then(|value| value.to_str())
             .ok_or("separate output name must end in valid UTF-8")?;
-        let valid_suffix = if descriptor.kind == BuiltinJobDefinition::BuildCollection {
-            leaf.ends_with(".rozt-analysis")
-        } else {
-            leaf.ends_with(".zarr")
-        };
+        let valid_suffix = leaf.ends_with(descriptor.separate_output_suffix);
         if !valid_suffix {
-            return Err(
-                if descriptor.kind == BuiltinJobDefinition::BuildCollection {
-                    "analysis output name must end in .rozt-analysis".into()
-                } else {
-                    "separate output name must end in .zarr or .ome.zarr".into()
-                },
-            );
+            return Err(format!(
+                "separate output name must end in {}",
+                descriptor.separate_output_suffix
+            ));
         }
         let destination_root = configured_root.path.join(relative);
         if destination_root.starts_with(input_root) || input_root.starts_with(&destination_root) {
@@ -1591,6 +1537,7 @@ impl JobStore {
     ) -> Result<OutputReservationGuard, String> {
         let path = output.map(|output| output.destination_root.clone());
         let mut already_reserved = false;
+        let mut reservation_file = None;
         if let Some(path) = &path {
             let mut reservations = self
                 .output_reservations
@@ -1605,12 +1552,17 @@ impl JobStore {
                 }
                 already_reserved = true;
             } else {
+                let (file, existing) =
+                    create_durable_reservation(&self.output_reservation_root, path, job_id)?;
+                reservation_file = Some(file);
+                already_reserved = existing;
                 reservations.insert(path.clone(), job_id.to_owned());
             }
         }
         Ok(OutputReservationGuard {
             reservations: self.output_reservations.clone(),
             path,
+            reservation_file,
             job_id: job_id.to_owned(),
             committed: already_reserved,
         })
@@ -1647,19 +1599,54 @@ impl JobStore {
                 ));
             }
         }
+        let mut created_files = Vec::new();
+        for (path, job_id) in &planned {
+            match create_durable_reservation(&self.output_reservation_root, path, job_id) {
+                Ok((file, false)) => created_files.push(file),
+                Ok((_, true)) => {}
+                Err(message) => {
+                    for file in created_files {
+                        let _ = fs::remove_file(file);
+                    }
+                    return Err(message);
+                }
+            }
+        }
         reservations.extend(planned);
         Ok(())
     }
 
     pub fn release_batch_output_reservations(&self, ids: &[String]) {
         if let Ok(mut reservations) = self.output_reservations.lock() {
+            let released = reservations
+                .iter()
+                .filter(|(_, owner)| ids.contains(owner))
+                .map(|(path, _)| path.clone())
+                .collect::<Vec<_>>();
             reservations.retain(|_, owner| !ids.contains(owner));
+            for path in released {
+                let _ = fs::remove_file(durable_reservation_path(
+                    &self.output_reservation_root,
+                    &path,
+                ));
+            }
         }
     }
 
     pub(super) fn release_output_reservation(&self, id: &str) {
         if let Ok(mut reservations) = self.output_reservations.lock() {
+            let released = reservations
+                .iter()
+                .filter(|(_, owner)| owner.as_str() == id)
+                .map(|(path, _)| path.clone())
+                .collect::<Vec<_>>();
             reservations.retain(|_, owner| owner != id);
+            for path in released {
+                let _ = fs::remove_file(durable_reservation_path(
+                    &self.output_reservation_root,
+                    &path,
+                ));
+            }
         }
     }
 
@@ -1944,8 +1931,8 @@ impl JobStore {
                     "only a running, paused, or review-pending result can be previewed".into(),
                 );
             }
-            if definition_descriptor(&job.manifest.definition_id)?.kind
-                != BuiltinJobDefinition::SamWholeImage
+            if definition_descriptor(&job.manifest.definition_id)?.preview
+                != JobPreviewPolicy::SamLabel
             {
                 return Err("this job does not produce a SAM label preview".into());
             }
@@ -2107,13 +2094,10 @@ impl JobStore {
             .collect();
         Ok((
             JobSubmission {
-                definition_id: if definition_descriptor(&job.manifest.definition_id)?.kind
-                    == BuiltinJobDefinition::LegacyTrainSam2Decoder
-                {
-                    TRAIN_SAM_DECODER_DEFINITION.into()
-                } else {
-                    job.manifest.definition_id.clone()
-                },
+                definition_id: definition_descriptor(&job.manifest.definition_id)?
+                    .retry_definition
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| job.manifest.definition_id.clone()),
                 input_dataset: job.manifest.input_dataset.clone(),
                 input_dataset_version: job.manifest.input_dataset_version.map(DatasetVersion::from),
                 payload: job.manifest.payload.clone(),
@@ -2231,8 +2215,9 @@ impl JobStore {
                     source_revision: format!("publication:{}", expected_version.get()),
                     access: DatasetAccess::Read,
                 }],
-                None if BuiltinJobDefinition::from_id(&manifest.definition_id)
-                    == Some(BuiltinJobDefinition::ConvertOmeZarr) =>
+                // Explicit V1 compatibility: upload conversions never had a catalog dataset pin.
+                None if definition_descriptor(&manifest.definition_id)
+                    .is_ok_and(|descriptor| !descriptor.pins_catalog_input) =>
                 {
                     Vec::new()
                 }
@@ -2357,21 +2342,12 @@ impl JobStore {
                     .lock()
                     .ok()
                     .and_then(|jobs| jobs.get(&id).map(|job| job.manifest.definition_id.clone()));
-                match definition
-                    .as_deref()
-                    .and_then(|id| definition_descriptor(id).ok())
-                    .and_then(|descriptor| descriptor.embedded_handler)
-                {
-                    Some(EmbeddedHandler::InspectDataset) => {
-                        self.run_embedded_inspection(&id, &input.input_root).await
-                    }
-                    Some(EmbeddedHandler::RenderMovie) => {
-                        self.run_embedded_movie(&id, &input).await
-                    }
-                    Some(EmbeddedHandler::ConvertOmeZarr) => {
-                        self.run_embedded_conversion(&id, &input).await
-                    }
-                    None if definition.is_some() => Err("job has no embedded handler".into()),
+                match definition.as_deref() {
+                    Some(definition) => match DEFINITION_REGISTRY.embedded_execution(definition) {
+                        Ok(Some(execute)) => execute(self, &id, &input).await,
+                        Ok(None) => Err("job has no embedded handler".into()),
+                        Err(error) => Err(error),
+                    },
                     None => Err("job disappeared".into()),
                 }
             }
@@ -2706,8 +2682,15 @@ impl JobStore {
             .get(id)
             .map(|job| job.manifest.clone())
             .ok_or("job disappeared")?;
-        let descriptor = definition_descriptor(&manifest.definition_id)?;
-        let definition_kind = descriptor.kind;
+        if DEFINITION_REGISTRY
+            .external_execution(&manifest.definition_id)?
+            .is_none()
+        {
+            return Err(format!(
+                "definition {} has no external runner",
+                manifest.definition_id
+            ));
+        }
         let execution_backend = match manifest.backend.as_str() {
             "localProcess" => self.local_backend.clone(),
             "slurm" if self.backend.id() == "slurm" => self.backend.clone(),
@@ -2795,90 +2778,7 @@ impl JobStore {
             "ROZT_MODEL_REGISTRY".into(),
             self.model_registry_root.as_os_str().to_owned(),
         ));
-        if matches!(
-            definition_kind,
-            BuiltinJobDefinition::TrainSamDecoder | BuiltinJobDefinition::LegacyTrainSam2Decoder
-        ) {
-            if let Some(source_id) = manifest.retry_of.as_deref() {
-                Uuid::parse_str(source_id)
-                    .map_err(|_| "training retry source is not a valid job ID".to_owned())?;
-                let source_directory = self.root.join(source_id);
-                let source_manifest: JobManifest =
-                    read_json(&source_directory.join("manifest.json"))?;
-                if source_manifest.definition_id != manifest.definition_id
-                    || source_manifest.payload != manifest.payload
-                {
-                    return Err("training retry source contract differs from this job".into());
-                }
-                let source_training = source_directory.join("training");
-                if source_training.join("checkpoint.json").is_file() {
-                    environment.push((
-                        "ROZT_TRAINING_RESUME_FROM".into(),
-                        source_training.as_os_str().to_owned(),
-                    ));
-                }
-            }
-        }
-        let model_config = match definition_kind {
-            BuiltinJobDefinition::Cellpose => self.cellpose.as_deref(),
-            BuiltinJobDefinition::Stardist => self.stardist.as_deref(),
-            _ => None,
-        };
-        if let Some(config) = model_config {
-            environment.push((
-                "ROZT_MODEL_EXECUTABLE".into(),
-                config.executable.as_os_str().to_owned(),
-            ));
-            environment.push((
-                "ROZT_MODEL_PATH".into(),
-                config.model.as_os_str().to_owned(),
-            ));
-            if let Some(weights) = &config.weights {
-                environment.push(("ROZT_MODEL_WEIGHTS".into(), weights.as_os_str().to_owned()));
-            }
-        }
-        if definition_kind == BuiltinJobDefinition::BeadLayerDistance {
-            let executable = self
-                .bead_executable
-                .as_ref()
-                .ok_or("bead workflow executable is not configured")?;
-            environment.push((
-                "ROZT_BEAD_EXECUTABLE".into(),
-                executable.as_os_str().to_owned(),
-            ));
-            environment.push((
-                "ROZT_SOURCE_DATASET_ROOT".into(),
-                input.input_root.as_os_str().to_owned(),
-            ));
-        }
-        if definition_kind == BuiltinJobDefinition::RegisterMerge {
-            let executable = self
-                .registration_executable
-                .as_deref()
-                .ok_or("registration executable is not configured")?;
-            environment.push((
-                "ROZT_REGISTRATION_EXECUTABLE".into(),
-                executable.as_os_str().to_owned(),
-            ));
-            environment.push((
-                "ROZT_ADDITIONAL_INPUT_ROOTS".into(),
-                serde_json::to_string(&input.additional_input_roots)
-                    .map_err(|error| format!("serialize registration inputs: {error}"))?
-                    .into(),
-            ));
-            environment.push((
-                "ROZT_PRIMARY_INPUT_ROOT".into(),
-                input.input_root.as_os_str().to_owned(),
-            ));
-        }
-        if definition_kind == BuiltinJobDefinition::BuildCollection {
-            environment.push((
-                "ROZT_ADDITIONAL_INPUT_ROOTS".into(),
-                serde_json::to_string(&input.additional_input_roots)
-                    .map_err(|error| format!("serialize collection inputs: {error}"))?
-                    .into(),
-            ));
-        }
+        DEFINITION_REGISTRY.append_environment(self, &manifest, input, &mut environment)?;
         if let Some(gpu_kind) = &resources.gpu_kind {
             environment.push(("ROZT_GPU_KIND".into(), gpu_kind.clone().into()));
         }
@@ -2977,21 +2877,15 @@ impl JobStore {
             .get(id)
             .map(|job| job.manifest.clone())
             .ok_or("job disappeared while preparing output")?;
-        let definition = definition_descriptor(&manifest.definition_id)?.kind;
-        if matches!(
-            definition,
-            BuiltinJobDefinition::RegisterMerge
-                | BuiltinJobDefinition::BuildCollection
-                | BuiltinJobDefinition::ConvertOmeZarr
-                | BuiltinJobDefinition::BeadLayerDistance
-        ) {
+        let staging = definition_descriptor(&manifest.definition_id)?.separate_output_staging;
+        if staging != SeparateOutputStaging::CloneInput {
             fs::create_dir(&output.staging_root)
                 .map_err(|error| format!("create {}: {error}", output.staging_root.display()))?;
             write_json_atomic(
                 &output.staging_root.join(OUTPUT_OWNER_FILE),
                 &json!({"schema":"rozt.job-output-owner/v1","jobId":id}),
             )?;
-            if definition == BuiltinJobDefinition::BeadLayerDistance {
+            if staging == SeparateOutputStaging::BeadOverlay {
                 prepare_bead_overlay(
                     &output.staging_root,
                     &input.input_root,
@@ -3311,7 +3205,8 @@ impl JobStore {
         let mut inventory = match read_json::<OwnedArtifactInventory>(&ownership_path) {
             Ok(inventory) => inventory,
             Err(_) => {
-                let inventory = descriptor.owned_artifacts(&manifest)?;
+                let inventory =
+                    DEFINITION_REGISTRY.owned_artifacts(&manifest.definition_id, &manifest)?;
                 fs::create_dir_all(directory.join("cleanup"))
                     .map_err(|error| format!("create cleanup directory: {error}"))?;
                 write_json_atomic(&ownership_path, &inventory)?;
@@ -3362,7 +3257,7 @@ impl JobStore {
                 OwnedArtifact::JobDirectory { relative_path }
                     if relative_path == "training"
                         || (relative_path == "artifacts"
-                            && descriptor.kind == BuiltinJobDefinition::BeadLayerDistance) =>
+                            && descriptor.owns_artifacts_directory) =>
                 {
                     let path = directory.join(relative_path);
                     match fs::remove_dir_all(&path) {
@@ -3783,15 +3678,46 @@ impl JobStore {
         // Reservations are durable through the resolved launch input. Reconstruct them before
         // restarting any queued or reattached work so a new submission cannot claim the same
         // destination during recovery.
-        if let Ok(jobs) = self.lock() {
-            if let Ok(mut reservations) = self.output_reservations.lock() {
-                for (id, _job) in jobs.iter().filter(|(_, job)| !job.summary.state.terminal()) {
-                    if let Ok(input) =
-                        read_json::<ResolvedJobInput>(&self.root.join(id).join("launch/input.json"))
-                    {
-                        if let Some(output) = input.separate_output {
-                            reservations.insert(output.destination_root, id.clone());
-                        }
+        {
+            let jobs = self.lock()?;
+            let active_ids = jobs
+                .iter()
+                .filter(|(_, job)| !job.summary.state.terminal())
+                .map(|(id, _)| id.clone())
+                .collect::<HashSet<_>>();
+            if let Ok(entries) = fs::read_dir(self.output_reservation_root.as_ref()) {
+                for entry in entries.flatten().filter(|entry| entry.path().is_file()) {
+                    // Reservation creation intentionally precedes durable job creation. Another
+                    // process recovering during that admission window must not steal the output.
+                    // Orphans from a crashed submitter are reclaimed only after a bounded grace.
+                    let stale = read_json::<DurableOutputReservation>(&entry.path())
+                        .map(|reservation| {
+                            !active_ids.contains(&reservation.job_id)
+                                && now_ms().saturating_sub(reservation.created_at_ms)
+                                    >= OUTPUT_RESERVATION_ORPHAN_GRACE_MS
+                        })
+                        .unwrap_or(false);
+                    if stale {
+                        fs::remove_file(entry.path())
+                            .map_err(|error| format!("remove stale output reservation: {error}"))?;
+                    }
+                }
+            }
+            let mut reservations = self
+                .output_reservations
+                .lock()
+                .map_err(|_| "output reservation lock was poisoned".to_owned())?;
+            for (id, _job) in jobs.iter().filter(|(_, job)| !job.summary.state.terminal()) {
+                if let Ok(input) =
+                    read_json::<ResolvedJobInput>(&self.root.join(id).join("launch/input.json"))
+                {
+                    if let Some(output) = input.separate_output {
+                        create_durable_reservation(
+                            &self.output_reservation_root,
+                            &output.destination_root,
+                            id,
+                        )?;
+                        reservations.insert(output.destination_root, id.clone());
                     }
                 }
             }

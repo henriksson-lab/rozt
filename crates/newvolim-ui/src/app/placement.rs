@@ -1,5 +1,11 @@
 //! Rigid scene placement only. Native voxel coordinates and authored calibration stay fixed.
-use super::*;
+use super::http_client::put_route;
+use super::{api, js_error, spawn_local, Session};
+use crate::api::{
+    route_target, ImageInstancePlacementEdit, LandmarkPosition, LayerChannelSummary, RigidPlacement,
+};
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
 
 pub(super) fn effective_placement(layer: &LayerChannelSummary) -> RigidPlacement {
     layer.canonical_placement()
@@ -26,11 +32,12 @@ impl Session {
         )
     }
     pub(super) fn set_image_placement(self, layer_id: u64, pose: RigidPlacement, remember: bool) {
-        let Some(primary) = self.dataset.get_untracked() else {
+        let Some(identity) = self.workspace_request_identity() else {
             return;
         };
+        let primary = identity.route_name.clone();
         let Some(layer) = self
-            .workspace
+            .workspace_store()
             .layers
             .get_untracked()
             .into_iter()
@@ -44,37 +51,49 @@ impl Session {
         }
         let key = self.placement_key(&layer.instance_id);
         let previous = effective_placement(&layer);
-        let url = layer_placement_url(&self.origin.get_untracked(), &primary, layer_id);
+        let origin = self.origin.get_untracked();
         let edit = ImageInstancePlacementEdit {
             placement: pose,
             source_revision: layer.source_revision.clone(),
-            physical_unit: self.workspace.spatial_units.get_untracked()[0]
+            physical_unit: self.workspace_store().spatial_units.get_untracked()[0]
                 .clone()
                 .unwrap_or_default(),
         };
         spawn_local(async move {
-            match put_json::<Vec<LayerChannelSummary>, _>(&url, &edit).await {
-                Ok(layers) if self.dataset.get_untracked().as_ref() == Some(&primary) => {
+            let result = async {
+                let target = api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyDisplayLayerPlacement,
+                >(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                        dataset: primary.clone(),
+                        layer: layer_id,
+                    },
+                    &newvolim_protocol::NoParameters {},
+                )?;
+                put_route(&target, &edit).await
+            }
+            .await;
+            match result {
+                Ok(layers) if self.accepts_workspace_metadata(&identity) => {
                     if remember && previous != pose {
-                        self.placement.undo.update_value(|history| {
-                            let history = history.entry(key).or_default();
-                            history.push(previous);
-                            if history.len() > 64 {
-                                history.remove(0);
-                            }
-                        });
+                        self.placement_store()
+                            .apply(super::PlacementCommand::RememberPlacement {
+                                key,
+                                placement: previous,
+                            });
                     }
                     self.image_layers_changed(layers, "Image placement applied; source unchanged");
                 }
                 Ok(_) => {}
-                Err(message) => self.fail(message),
+                Err(message) => self.fail(message.to_string()),
             }
         });
     }
     fn import_placement(self, layer_id: u64, text: &str) -> Result<(), String> {
         let candidate: Candidate =
             serde_json::from_str(text).map_err(|e| format!("Candidate: {e}"))?;
-        let layers = self.workspace.layers.get_untracked();
+        let layers = self.workspace_store().layers.get_untracked();
         let moving = layers
             .iter()
             .find(|l| l.layer_id == layer_id)
@@ -91,7 +110,7 @@ impl Session {
         {
             return Err("Candidate sources/revisions do not match these images".into());
         }
-        let unit = self.workspace.spatial_units.get_untracked()[0]
+        let unit = self.workspace_store().spatial_units.get_untracked()[0]
             .clone()
             .unwrap_or_default();
         if candidate.physical_unit != unit {
@@ -113,15 +132,12 @@ pub(super) fn PlacementControls(layer: LayerChannelSummary) -> impl IntoView {
     let offset = RwSignal::new(pose.translation_xyz.map(|x| x.to_string()));
     let preference_key = StoredValue::new(session.placement_key(&layer.instance_id));
     let preferences = session
-        .placement
-        .preferences
-        .get_value()
-        .get(&preference_key.get_value())
-        .cloned()
+        .placement_store()
+        .preference(&preference_key.get_value())
         .unwrap_or(("5".into(), false));
     let degrees = RwSignal::new(preferences.0);
     let pivot_landmark = RwSignal::new(preferences.1);
-    let unit = session.workspace.spatial_units.get_untracked()[0]
+    let unit = session.workspace_store().spatial_units.get_untracked()[0]
         .clone()
         .unwrap_or_else(|| "unknown unit".into());
     let fixed = layer_id == 0;
@@ -141,7 +157,7 @@ pub(super) fn PlacementControls(layer: LayerChannelSummary) -> impl IntoView {
             (shape[0].saturating_sub(1)) as f64 / 2.,
         ];
         let pivot = if pivot_landmark.get_untracked() {
-            let id = session.annotations.selected.get_untracked();
+            let id = session.annotation_store().selected.get_untracked();
             let Some(point) = session
                 .active_annotations()
                 .into_iter()
@@ -169,14 +185,14 @@ pub(super) fn PlacementControls(layer: LayerChannelSummary) -> impl IntoView {
         q[axis] = half.sin();
         match pose.rotate_about(q, pivot) {
             Ok(next) => session.set_image_placement(layer_id, next, true),
-            Err(e) => session.fail(e),
+            Err(e) => session.fail(e.to_string()),
         }
     };
     view! {
-        <details class="image-placement" open=move || session.placement.open.get().contains(&open_key.get_value())
+        <details class="image-placement" open=move || session.placement_store().open().get().contains(&open_key.get_value())
             on:toggle=move |event: web_sys::Event| {
                 let open = event.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).is_some_and(|e| e.has_attribute("open"));
-                session.placement.open.update(|keys| { if open { keys.insert(open_key.get_value()); } else { keys.remove(&open_key.get_value()); } });
+                session.placement_store().apply(super::PlacementCommand::DisclosureChanged { key: open_key.get_value(), open });
             }>
             <summary>"Placement"</summary>
             <div class="hint">{if fixed { "Reference image (fixed)" } else { "Proper rigid placement · Z/contact not fitted" }}</div>
@@ -192,21 +208,19 @@ pub(super) fn PlacementControls(layer: LayerChannelSummary) -> impl IntoView {
                     <button class="plain-button" on:click=move |_| {
                         match offset.get_untracked().map(|s| s.parse::<f64>()) {
                             [Ok(x), Ok(y), Ok(z)] => match RigidPlacement::new(pose.rotation_xyzw, [x,y,z]) {
-                                Ok(next) => session.set_image_placement(layer_id, next, true), Err(e) => session.fail(e),
+                                Ok(next) => session.set_image_placement(layer_id, next, true), Err(e) => session.fail(e.to_string()),
                             },
                             _ => session.fail("Offsets must be three finite numbers"),
                         }
                     }>"Apply offsets"</button>
                     <button class="plain-button" on:click=move |_| {
                         let key = session.placement_key(&source.get_value().instance_id);
-                        let mut previous = None;
-                        session.placement.undo.update_value(|h| previous = h.get_mut(&key).and_then(Vec::pop));
-                        if let Some(previous) = previous { session.set_image_placement(layer_id, previous, false); }
+                        if let Some(previous) = session.placement_store().pop_undo(&key) { session.set_image_placement(layer_id, previous, false); }
                     }>"Undo"</button>
                     <button class="plain-button" on:click=move |_| session.set_image_placement(layer_id, RigidPlacement::IDENTITY, true)>"Reset"</button>
                 </div>
-                <label>"Rotation step (degrees)"<input type="number" step="any" prop:value=move || degrees.get() on:input=move |e| {let value=event_target_value(&e);degrees.set(value.clone());session.placement.preferences.update_value(|m|m.entry(preference_key.get_value()).or_insert(("5".into(),false)).0=value);}/></label>
-                <label><input type="checkbox" prop:checked=move || pivot_landmark.get() on:change=move |e| {let value=event_target_checked(&e);pivot_landmark.set(value);session.placement.preferences.update_value(|m|m.entry(preference_key.get_value()).or_insert(("5".into(),false)).1=value);}/>
+                <label>"Rotation step (degrees)"<input type="number" step="any" prop:value=move || degrees.get() on:input=move |e| {let value=event_target_value(&e);degrees.set(value.clone());session.placement_store().apply(super::PlacementCommand::PreferenceChanged { key: preference_key.get_value(), degrees: value, pivot_landmark: pivot_landmark.get_untracked() });}/></label>
+                <label><input type="checkbox" prop:checked=move || pivot_landmark.get() on:change=move |e| {let value=event_target_checked(&e);pivot_landmark.set(value);session.placement_store().apply(super::PlacementCommand::PreferenceChanged { key: preference_key.get_value(), degrees: degrees.get_untracked(), pivot_landmark: value });}/>
                     " Pivot at selected landmark (otherwise image centre)"</label>
                 <div class="row">
                     {["X", "Y", "Z"].into_iter().enumerate().flat_map(|(axis, name)| [-1., 1.].into_iter().map(move |sign| view! {
@@ -220,7 +234,7 @@ pub(super) fn PlacementControls(layer: LayerChannelSummary) -> impl IntoView {
                     let file = event.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()).and_then(|i| i.files()).and_then(|f| f.get(0));
                     if let Some(file) = file { spawn_local(async move {
                         match wasm_bindgen_futures::JsFuture::from(file.text()).await {
-                            Ok(text) => if let Err(e) = session.import_placement(layer_id, &text.as_string().unwrap_or_default()) { session.fail(e); },
+                            Ok(text) => if let Err(e) = session.import_placement(layer_id, &text.as_string().unwrap_or_default()) { session.fail(e.to_string()); },
                             Err(e) => session.fail(js_error(e)),
                         }
                     }); }

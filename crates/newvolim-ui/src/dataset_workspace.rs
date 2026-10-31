@@ -1,28 +1,93 @@
 //! Dataset-workspace identity and typed command boundary.
 
-use newvolim_protocol::{DatasetId, OrthogonalPlane, PinnedDatasetVersion};
+use newvolim_protocol::{DatasetId, LayerChannelSummary, OrthogonalPlane, PinnedDatasetVersion};
+use std::{
+    collections::{HashMap, HashSet},
+    num::NonZeroU64,
+};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct DatasetWorkspaceIdentity {
-    pub token: u64,
+pub struct DatasetAuthority {
+    pub origin: String,
     pub dataset_id: DatasetId,
     pub publication: PinnedDatasetVersion,
     pub source_revision: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum DatasetCommand {
-    SetFocus([f64; 3]),
-    SetCrosshair([u32; 3]),
-    SetTimepoint(u32),
-    SetPlaneZoom { plane: OrthogonalPlane, zoom: f64 },
-    InvalidateTiles,
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct DatasetTabId {
+    pub authority: DatasetAuthority,
+    pub tab_generation: NonZeroU64,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct DatasetWorkspaceIdentity {
+    pub token: u64,
+    pub origin: String,
+    pub dataset_id: DatasetId,
+    pub publication: PinnedDatasetVersion,
+    pub source_revision: String,
+}
+
+/// Stable ownership key for an inactive dataset tab. Presentation aliases and open generations
+/// are deliberately excluded; a newly published replacement cannot inherit the old tab owner.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct DatasetTabKey {
+    pub origin: String,
+    pub dataset_id: DatasetId,
+    pub publication: PinnedDatasetVersion,
+}
+
+impl DatasetWorkspaceIdentity {
+    pub fn tab_key(&self) -> DatasetTabKey {
+        DatasetTabKey {
+            origin: self.origin.clone(),
+            dataset_id: self.dataset_id.clone(),
+            publication: self.publication,
+        }
+    }
+}
+
+impl DatasetAuthority {
+    pub fn tab_key(&self) -> DatasetTabKey {
+        DatasetTabKey {
+            origin: self.origin.clone(),
+            dataset_id: self.dataset_id.clone(),
+            publication: self.publication,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct WorkspaceCommand {
-    pub workspace: DatasetWorkspaceIdentity,
-    pub command: DatasetCommand,
+pub(crate) enum DatasetCommand {
+    ImageLayersLoaded(Vec<LayerChannelSummary>),
+    GeometryLoaded {
+        voxel_shape: Option<[u32; 3]>,
+        voxel_spacing: [f64; 3],
+        spatial_units: [Option<String>; 3],
+        pyramid_shapes_xyz: Vec<[u32; 3]>,
+    },
+    TimeAxisLoaded(u32),
+    FocusMoved([f64; 3]),
+    CrosshairMoved([u32; 3]),
+    TimepointSelected(u32),
+    PlaneZoomChanged {
+        plane: OrthogonalPlane,
+        zoom: f64,
+    },
+    SliceWindowsRestored(HashMap<(u64, usize), [f64; 2]>),
+    VolumeRenderingChanged {
+        exclusions: HashSet<(u64, usize)>,
+        isosurfaces: HashMap<(u64, usize), f32>,
+    },
+    WorkspaceClosed,
+    ImageTilesInvalidated,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct WorkspaceCommand {
+    pub(crate) workspace: DatasetWorkspaceIdentity,
+    pub(crate) command: DatasetCommand,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,6 +114,7 @@ pub struct DatasetCommandBus {
 impl DatasetCommandBus {
     pub fn activate(
         &mut self,
+        origin: String,
         dataset_id: DatasetId,
         publication: PinnedDatasetVersion,
         source_revision: String,
@@ -56,6 +122,7 @@ impl DatasetCommandBus {
         self.next_token = self.next_token.wrapping_add(1).max(1);
         let identity = DatasetWorkspaceIdentity {
             token: self.next_token,
+            origin,
             dataset_id,
             publication,
             source_revision,
@@ -73,32 +140,8 @@ impl DatasetCommandBus {
         self.active = None;
     }
 
-    /// Replace the provisional catalog fingerprint with the source revision returned by image
-    /// metadata.  The publication identity must still match, so a late response from a replaced
-    /// dataset cannot silently retarget the workspace.
-    pub fn rebind_source_revision(
-        &mut self,
-        dataset_id: &DatasetId,
-        publication: PinnedDatasetVersion,
-        source_revision: String,
-    ) -> Option<DatasetWorkspaceIdentity> {
-        let active = self.active.as_mut()?;
-        if &active.dataset_id != dataset_id || active.publication != publication {
-            return None;
-        }
-        active.source_revision = source_revision;
-        Some(active.clone())
-    }
-
-    pub fn accepts(&self, command: &WorkspaceCommand) -> bool {
+    pub(crate) fn accepts(&self, command: &WorkspaceCommand) -> bool {
         self.active.as_ref() == Some(&command.workspace)
-    }
-
-    pub fn command(&self, command: DatasetCommand) -> Option<WorkspaceCommand> {
-        Some(WorkspaceCommand {
-            workspace: self.active.clone()?,
-            command,
-        })
     }
 
     pub fn domain(&self, domain: WorkspaceDomain) -> Option<DomainCommandIdentity> {
@@ -123,6 +166,7 @@ mod tests {
 
     fn activate(bus: &mut DatasetCommandBus, id: &str, version: u64) -> DatasetWorkspaceIdentity {
         bus.activate(
+            "http://server-a".into(),
             DatasetId(id.into()),
             publication(version),
             format!("revision-{version}"),
@@ -135,7 +179,7 @@ mod tests {
         let first = activate(&mut bus, "cells", 1);
         let old = WorkspaceCommand {
             workspace: first,
-            command: DatasetCommand::SetTimepoint(4),
+            command: DatasetCommand::TimepointSelected(4),
         };
         assert!(bus.accepts(&old));
         let second = activate(&mut bus, "cells", 1);
@@ -146,14 +190,8 @@ mod tests {
         bus.deactivate();
         assert!(!bus.accepts(&WorkspaceCommand {
             workspace: other,
-            command: DatasetCommand::InvalidateTiles,
+            command: DatasetCommand::ImageTilesInvalidated,
         }));
-    }
-
-    #[test]
-    fn bus_cannot_emit_an_unscoped_command() {
-        let bus = DatasetCommandBus::default();
-        assert!(bus.command(DatasetCommand::InvalidateTiles).is_none());
     }
 
     #[test]
@@ -175,31 +213,11 @@ mod tests {
         let old = activate(&mut bus, "stable-id", 4);
         let stale = WorkspaceCommand {
             workspace: old,
-            command: DatasetCommand::InvalidateTiles,
+            command: DatasetCommand::ImageTilesInvalidated,
         };
         let replacement = activate(&mut bus, "stable-id", 5);
         assert_eq!(replacement.dataset_id, stale.workspace.dataset_id);
         assert_ne!(replacement.publication, stale.workspace.publication);
         assert!(!bus.accepts(&stale));
-    }
-
-    #[test]
-    fn source_revision_rebind_requires_the_same_published_dataset() {
-        let mut bus = DatasetCommandBus::default();
-        let original = activate(&mut bus, "cells", 7);
-        assert!(bus
-            .rebind_source_revision(
-                &original.dataset_id,
-                original.publication,
-                "array-r2".into(),
-            )
-            .is_some());
-        assert!(bus
-            .rebind_source_revision(
-                &DatasetId("other".into()),
-                original.publication,
-                "bad".into()
-            )
-            .is_none());
     }
 }

@@ -393,6 +393,11 @@ pub struct JobCompatibilityResult {
     pub datasets: Vec<DatasetCompatibility>,
     #[serde(default)]
     pub group_issues: Vec<CompatibilityIssue>,
+    /// Digest of the definition/version, canonical payload, pinned input publications and the
+    /// resolved semantic bindings above. Admission either consumes this value from a launch
+    /// draft or recomputes the same evaluator result.
+    #[serde(default)]
+    pub compatibility_token: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]

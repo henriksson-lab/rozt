@@ -1,5 +1,14 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::http_client::{get_route, post_route};
+use super::{
+    api, spawn_local, update_workspace_url, HashMap, HashSet, PlateDisplayMode, Rc, Session,
+    WorkspacePage,
+};
+use crate::api::{
+    dataset_thumbnail_url, route_target, GateDefinition, GatePlotKind, GatePlotRequest,
+    GatePlotResponse, PlateDetail, PlateWell,
+};
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
 
 fn plate_well_metric(well: &PlateWell, mode: PlateDisplayMode) -> Option<u64> {
     let values = well
@@ -150,8 +159,18 @@ fn PlateWorkspace(plate: PlateDetail) -> impl IntoView {
             let mut common: Option<HashMap<String, [f64; 2]>> = None;
             let mut failures = 0usize;
             for (_, dataset, objects) in sources.iter() {
-                let url = features_url(&origin, dataset);
-                let Ok(manifest) = get_json::<FeatureManifest>(&url).await else {
+                let target =
+                    api::route_target::<newvolim_api_contracts::endpoints::LegacyDatasetFeatures>(
+                        &origin,
+                        &newvolim_api_contracts::endpoints::DatasetPath {
+                            dataset: dataset.clone(),
+                        },
+                        &newvolim_protocol::NoParameters {},
+                    );
+                let Ok(manifest) = (match target {
+                    Ok(target) => get_route(&target).await,
+                    Err(error) => Err(error.into()),
+                }) else {
                     failures += 1;
                     continue;
                 };
@@ -238,8 +257,18 @@ fn PlateWorkspace(plate: PlateDetail) -> impl IntoView {
                     bins: 48,
                     gate: GateDefinition::default(),
                 };
-                let url = object_gate_plot_url(&origin, dataset, objects);
-                match post_json::<GatePlotResponse, _>(&url, &request).await {
+                let target = api::route_target::<newvolim_api_contracts::endpoints::ObjectGatePlot>(
+                    &origin,
+                    &newvolim_api_contracts::endpoints::DatasetObjectsPath {
+                        dataset: dataset.clone(),
+                        objects: objects.clone(),
+                    },
+                    &newvolim_protocol::NoParameters {},
+                );
+                match match target {
+                    Ok(target) => post_route(&target, &request).await,
+                    Err(error) => Err(error.into()),
+                } {
                     Ok(plot) if statistic_generation.get_value() == generation => {
                         statistic_plots.update(|plots| {
                             plots.insert(well.clone(), plot);
@@ -264,13 +293,12 @@ fn PlateWorkspace(plate: PlateDetail) -> impl IntoView {
         <div class="plate-workspace">
             <header class="plate-workspace-header">
                 <button class="plain-button" on:click=move |_| {
-                    session.plate.selected.set(None);
-                    session.plate.selected_well.set(None);
+                    session.plate.apply(super::PlateCommand::Closed);
                     update_workspace_url(WorkspacePage::Plates, None, None);
                 }>"← All plates"</button>
                 <div class="plate-heading"><h1>{plate.name.clone()}</h1><span>{plate.path.join("/")}</span></div>
                 <label>"Display"
-                    <select on:change=move |ev| session.plate.display.set(match event_target_value(&ev).as_str() {
+                    <select on:change=move |ev| session.plate.apply(super::PlateCommand::DisplayChosen(match event_target_value(&ev).as_str() {
                         "none" => PlateDisplayMode::None,
                         "layout" => PlateDisplayMode::Layout,
                         "miniatures" => PlateDisplayMode::Miniatures,
@@ -279,7 +307,7 @@ fn PlateWorkspace(plate: PlateDetail) -> impl IntoView {
                         "statistics" => PlateDisplayMode::Statistics,
                         "qc" => PlateDisplayMode::Qc,
                         _ => PlateDisplayMode::None,
-                    })>
+                    }))>
                         <option value="none" selected=move || session.plate.display.get() == PlateDisplayMode::None>"None"</option>
                         <option value="layout" selected=move || session.plate.display.get() == PlateDisplayMode::Layout>"Field count"</option>
                         <option value="miniatures" selected=move || session.plate.display.get() == PlateDisplayMode::Miniatures>"Miniature images"</option>
@@ -360,7 +388,7 @@ fn PlateWorkspace(plate: PlateDetail) -> impl IntoView {
                                         }
                                     } style=metric_style>
                                         <button title=title on:click=move |event: web_sys::MouseEvent| {
-                                            session.plate.selected_well.set(Some((select_row.clone(), select_column.clone())));
+                                            session.plate.apply(super::PlateCommand::WellSelected(Some((select_row.clone(), select_column.clone()))));
                                             if session.plate.display.get_untracked() == PlateDisplayMode::Statistics {
                                                 statistic_selected_wells.update(|selected| {
                                                     if event.shift_key() {
