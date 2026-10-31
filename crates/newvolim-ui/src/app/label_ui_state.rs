@@ -1,5 +1,5 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::MergePick;
+use crate::api::{LabelInspection, LabelSummary, ReviewSummary, SegmentMapStatus};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LabelUiState {

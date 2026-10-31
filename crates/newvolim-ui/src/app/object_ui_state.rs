@@ -1,5 +1,5 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::ObjectDisplayMode;
+use crate::api::{ObjectPoint, ObjectSummary, PerPlane, ReviewSummary};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ObjectUiState {

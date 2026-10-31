@@ -1,5 +1,10 @@
-// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
-use super::*;
+use super::{
+    annotation_overlay, camera_ray_for_local_zarr, desktop_frame_size, layer_world_box,
+    pick_annotation_overlays, project_annotation_overlays, Annotation, AnnotationPickPayload,
+    AnnotationPlacement, CameraControls, FittedAnnotationProjector, FrameSize, HashMap,
+    LocalSession, NativePortableDrawRequest, Path, PhysicalExtent, ANNOTATION_PICK_STYLE,
+    LANDMARK_MIN_SCREEN_RADIUS,
+};
 
 pub fn project_session_annotation_words(
     session: &LocalSession,
