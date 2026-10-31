@@ -27,9 +27,14 @@ use newvolim_protocol::{
     TrackingEditRequest, TrackingEditResponse,
 };
 pub use newvolim_protocol::{
-    LabelInspection, LabelSummary, MeasurementSummary, ObjectColumn, ObjectPoint,
-    ObjectQueryResult, ObjectSummary, RegionCount, SegmentationSummary, TrashEntry,
+    ExportPopulation, ExportRequest, FeatureManifest, GateClause, GateDefinition,
+    GateEvaluateRequest, GateEvaluateResponse, GatePlotKind, GatePlotRequest, GatePlotResponse,
+    GateReviewMutation, GateReviewOperation, HistogramBin, LabelInspection, LabelSummary,
+    MeasurementSummary, ObjectColumn, ObjectPoint, ObjectQueryResult, ObjectSummary, RegionCount,
+    ReviewSummary, ScatterPoint, SegmentationSummary, TrashEntry, TypedPopulation,
 };
+#[cfg(test)]
+use newvolim_protocol::{FrameGate, PolygonGate, RangeGate, TrackGate};
 use newvolim_residency::points::{
     MarkerLayerStats, MarkerPoint, MarkerSegment, MarkerSet, MaskVolume,
 };
@@ -58,17 +63,6 @@ pub use segment_map::{
     SegmentDetachRequest, SegmentInfo, SegmentMapEditResponse, SegmentMapStatus,
     SegmentMergeRequest, SegmentSplitRequest, SegmentSplitResponse, SegmentUndoRequest,
 };
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FeatureManifest {
-    pub labels: Vec<LabelSummary>,
-    pub objects: Vec<ObjectSummary>,
-    pub tables: Vec<MeasurementSummary>,
-    pub segmentations: Vec<SegmentationSummary>,
-    /// Tracking results over the object tables, by detections table.
-    pub tracking: Vec<crate::tracking::TrackingSummary>,
-}
 
 #[derive(Clone, Debug)]
 struct LabelLayer {
@@ -641,202 +635,6 @@ impl IdentityResolver for LabelIdentityResolver<'_> {
             })
             .collect())
     }
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReviewSummary {
-    pub revision: u64,
-    pub total: usize,
-    pub toggled: usize,
-    pub deleted: usize,
-    pub reviewable: bool,
-    pub recently_deleted: Vec<u64>,
-    pub can_undo: bool,
-    pub total_known: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub domain: Option<DomainId>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct GateDefinition {
-    #[serde(default)]
-    pub all: Vec<GateClause>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum GateClause {
-    Range {
-        range: RangeGate,
-    },
-    Polygon {
-        polygon: PolygonGate,
-    },
-    /// Rows of one timepoint: the "current frame" scope of gating, review and export.
-    Frame {
-        frame: FrameGate,
-    },
-    /// Rows whose whole track passes: a statistic of `column` over each track's detections.
-    Track {
-        track: TrackGate,
-    },
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct TrackGate {
-    #[serde(default)]
-    pub column: String,
-    pub stat: crate::tracking::TrackStat,
-    pub min: f64,
-    pub max: f64,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct FrameGate {
-    pub t: u32,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct RangeGate {
-    pub column: String,
-    pub min: f64,
-    pub max: f64,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct PolygonGate {
-    pub x: String,
-    pub y: String,
-    pub vertices: Vec<[f64; 2]>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum GateReviewOperation {
-    Replace,
-    Include,
-    Exclude,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GateReviewMutation {
-    pub expected_revision: u64,
-    #[serde(default)]
-    pub gate: Option<GateDefinition>,
-    #[serde(default)]
-    pub gate_token: Option<String>,
-    pub operation: GateReviewOperation,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct GateEvaluateRequest {
-    pub gate: GateDefinition,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GateEvaluateResponse {
-    pub matching: usize,
-    pub changed_if_replaced: usize,
-    pub gate_token: String,
-    pub review_revision: u64,
-    pub expires_in_seconds: u64,
-    pub population: TypedPopulation,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TypedPopulation {
-    pub domain: DomainId,
-    pub generation: ngff_label_map::Generation,
-    pub count: usize,
-    /// The server-side set is addressed by the same short-lived token as the gate evaluation.
-    pub token: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExportRequest {
-    pub population: ExportPopulation,
-    #[serde(default)]
-    pub gate: Option<GateDefinition>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ExportPopulation {
-    All,
-    Toggled,
-    Gated,
-    Deleted,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GatePlotRequest {
-    pub kind: GatePlotKind,
-    pub x: String,
-    pub y: Option<String>,
-    #[serde(default)]
-    pub color: Option<String>,
-    #[serde(default)]
-    pub x_range: Option<[f64; 2]>,
-    #[serde(default = "default_gate_bins")]
-    pub bins: usize,
-    #[serde(default)]
-    pub gate: GateDefinition,
-}
-
-fn default_gate_bins() -> usize {
-    64
-}
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum GatePlotKind {
-    Histogram,
-    Scatter,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HistogramBin {
-    pub min: f64,
-    pub max: f64,
-    pub count: usize,
-    pub gated: usize,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ScatterPoint {
-    pub id: u64,
-    pub x: f64,
-    pub y: f64,
-    pub centroid: [f64; 3],
-    pub toggled: bool,
-    pub gated: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub color_value: Option<f64>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GatePlotResponse {
-    pub total: usize,
-    pub matching: usize,
-    pub missing: usize,
-    pub mean: Option<f64>,
-    pub x_range: [f64; 2],
-    pub y_range: Option<[f64; 2]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub color_range: Option<[f64; 2]>,
-    pub histogram: Vec<HistogramBin>,
-    pub points: Vec<ScatterPoint>,
-    pub density_size: Option<[usize; 2]>,
-    pub density: Vec<u32>,
 }
 
 #[derive(Clone)]

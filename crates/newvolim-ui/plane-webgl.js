@@ -27,7 +27,9 @@
     if (!gl) throw new Error("ROZT requires WebGL2 for 2D image panes");
     const vertexSource = `#version 300 es
       precision highp float;
-      uniform vec4 rect;
+      uniform vec2 screenOrigin;
+      uniform vec2 screenU;
+      uniform vec2 screenV;
       uniform vec2 viewport;
       uniform vec4 uvRect;
       const vec2 points[4] = vec2[4](vec2(0.,0.),vec2(1.,0.),vec2(0.,1.),vec2(1.,1.));
@@ -35,7 +37,7 @@
       void main() {
         vec2 point = points[gl_VertexID];
         uv = mix(uvRect.xy, uvRect.zw, point);
-        vec2 pixel = mix(rect.xy, rect.zw, point);
+        vec2 pixel = screenOrigin + screenU * point.x + screenV * point.y;
         gl_Position = vec4(pixel.x / viewport.x * 2. - 1., 1. - pixel.y / viewport.y * 2., 0., 1.);
       }`;
     const intensitySource = `#version 300 es
@@ -124,9 +126,10 @@
       for (const name of names) result[name] = gl.getUniformLocation(value, name);
       return result;
     }
-    const intensity = program(intensitySource, ["rect", "viewport", "uvRect", "windowRange", "channelColor", "opacity", "inverted"]);
-    const uintIntensity = program(uintIntensitySource, ["rect", "viewport", "uvRect", "windowRange", "channelColor", "opacity", "inverted"]);
-    const label = program(labelSource, ["rect", "viewport", "uvRect", "opacity", "outline"]);
+    const geometry = ["screenOrigin", "screenU", "screenV", "viewport", "uvRect"];
+    const intensity = program(intensitySource, [...geometry, "windowRange", "channelColor", "opacity", "inverted"]);
+    const uintIntensity = program(uintIntensitySource, [...geometry, "windowRange", "channelColor", "opacity", "inverted"]);
+    const label = program(labelSource, [...geometry, "opacity", "outline"]);
     const state = {
       gl,
       intensity,
@@ -216,7 +219,9 @@
       const texture = textureFor(state, tile);
       if (!texture) continue;
       gl.bindTexture(gl.TEXTURE_2D, texture);
-      gl.uniform4f(program.rect, tile.left, tile.top, tile.right, tile.bottom);
+      gl.uniform2f(program.screenOrigin, tile.originX, tile.originY);
+      gl.uniform2f(program.screenU, tile.uX, tile.uY);
+      gl.uniform2f(program.screenV, tile.vX, tile.vY);
       gl.uniform4f(program.uvRect, ...(tile.uvRect || [0, 0, 1, 1]));
       gl.uniform1f(program.opacity, tile.opacity);
       if (tile.kind === "label") {

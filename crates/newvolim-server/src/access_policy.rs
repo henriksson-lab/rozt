@@ -13,7 +13,11 @@
 //! This table is the one place to review what users are trusted to do. A test checks that it
 //! and the router name exactly the same routes.
 
-use newvolim_protocol::AccessClass::{self, Jobs, Public, Read, View, Write};
+use newvolim_protocol::{
+    endpoints,
+    AccessClass::{self, Jobs, Write},
+    RouteContract,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Operation {
@@ -43,6 +47,10 @@ const fn op(
     }
 }
 
+const fn contract<R: RouteContract>(name: &'static str) -> Operation {
+    op(R::METHOD.as_str(), R::PATH, name, R::ACCESS)
+}
+
 /// A `Write` operation too frequent to audit call by call (brush strokes, previews). It is
 /// still refused to read-only accounts; what it leads to is audited when it is accepted.
 const fn unaudited(operation: Operation) -> Operation {
@@ -54,1008 +62,243 @@ const fn unaudited(operation: Operation) -> Operation {
 
 pub const OPERATIONS: &[Operation] = &[
     // Pure bounded image computation; preview performs no annotation mutation.
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/vessel-tracing/preview",
-        "vessel_tracing.preview",
-        Read,
-    ),
-    op(
-        "PUT",
-        "/v1/datasets/{dataset}/layers/{layer}/placement",
-        "display.layer_placement",
-        View,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/layers/restore",
-        "display.comparison_restore",
-        View,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/instance-overlays",
-        "display.instance_overlays",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/annotations/instances",
-        "annotations.instance_sources",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/annotations/instance-owners",
-        "annotations.instance_owners",
-        Read,
-    ),
+    contract::<endpoints::LegacyVesselTracingPreview>("vessel_tracing.preview"),
+    contract::<endpoints::LegacyDisplayLayerPlacement>("display.layer_placement"),
+    contract::<endpoints::LegacyDisplayComparisonRestore>("display.comparison_restore"),
+    contract::<endpoints::LegacyDisplayInstanceOverlays>("display.instance_overlays"),
+    contract::<endpoints::LegacyAnnotationsInstanceSources>("annotations.instance_sources"),
+    contract::<endpoints::LegacyAnnotationsInstanceOwners>("annotations.instance_owners"),
     // Service and sign-in.
-    op("GET", "/health", "health", Public),
-    op("GET", "/v1/auth/session", "auth.session", Public),
-    op("POST", "/v1/auth/login", "auth.login", Public),
-    op("POST", "/v1/auth/guest", "auth.guest", Public),
-    op("POST", "/v1/auth/logout", "auth.logout", Read),
-    op("GET", "/v1/auth/policy", "auth.policy", Read),
+    contract::<endpoints::Health>("health"),
+    contract::<endpoints::AuthSessionRoute>("auth.session"),
+    contract::<endpoints::AuthLogin>("auth.login"),
+    contract::<endpoints::AuthGuest>("auth.guest"),
+    contract::<endpoints::AuthLogout>("auth.logout"),
+    contract::<endpoints::AuthPolicy>("auth.policy"),
     // Installed model metadata contains no server paths or executable arguments.
-    op("GET", "/v1/models", "models.list", Read),
-    op("POST", "/v1/model-aliases", "models.alias.set", Write),
-    op(
-        "POST",
-        "/v1/models/{model_id}/revisions/{revision_id}/archive",
-        "models.archive.set",
-        Write,
-    ),
-    op(
-        "GET",
-        "/v1/models/{model_id}/revisions/{revision_id}/artifacts/{role}",
-        "models.preview_artifact",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/annotation-snapshots/{id}",
-        "annotation_snapshots.get",
-        Read,
-    ),
+    contract::<endpoints::LegacyModelsList>("models.list"),
+    contract::<endpoints::LegacyModelsAliasSet>("models.alias.set"),
+    contract::<endpoints::LegacyModelsArchiveSet>("models.archive.set"),
+    contract::<endpoints::LegacyModelsPreviewArtifact>("models.preview_artifact"),
+    contract::<endpoints::LegacyAnnotationSnapshotsGet>("annotation_snapshots.get"),
     // Rendering.
-    op("POST", "/v1/frame", "frame.render", Read),
-    op("GET", "/v1/frames", "frame.socket", Read),
+    contract::<endpoints::RenderFrame>("frame.render"),
+    contract::<endpoints::FrameSocket>("frame.socket"),
     // Dataset discovery.
-    op("GET", "/v1/datasets", "datasets.list", Read),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/invalidate",
-        "datasets.invalidate",
-        Write,
-    ),
-    op("GET", "/v1/datasets/rescan", "datasets.scan_status", Read),
-    op("POST", "/v1/datasets/rescan", "datasets.rescan", Write),
-    op(
-        "GET",
-        "/v1/catalog/sources/{source}/directories",
-        "catalog.directories.list",
-        Read,
-    ),
-    op(
-        "POST",
-        "/v1/catalog/directories",
-        "catalog.directories.create",
-        Write,
-    ),
-    op("POST", "/v1/catalog/move", "catalog.datasets.move", Write),
-    op(
-        "POST",
-        "/v1/datasets/metadata/refresh",
-        "datasets.metadata.refresh",
-        Read,
-    ),
-    op(
-        "PATCH",
-        "/v1/datasets/metadata",
-        "datasets.metadata.patch",
-        Write,
-    ),
-    op("GET", "/v1/collections", "collections.list", Read),
-    op(
-        "POST",
-        "/v1/collections/rescan",
-        "collections.rescan",
-        Write,
-    ),
-    op("GET", "/v1/collections/{id}", "collections.get", Read),
-    op(
-        "POST",
-        "/v1/collections/{id}/refresh-metadata",
-        "collections.refresh_metadata",
-        Write,
-    ),
-    op(
-        "GET",
-        "/v1/collections/{id}/embeddings/{embedding_id}",
-        "collections.embedding",
-        Read,
-    ),
-    op(
-        "POST",
-        "/v1/collections/{id}/query/embedding",
-        "collections.query_embedding",
-        Read,
-    ),
-    op(
-        "POST",
-        "/v1/collections/{id}/query/histogram",
-        "collections.query_histogram",
-        Read,
-    ),
-    op(
-        "POST",
-        "/v1/collections/{id}/query/objects",
-        "collections.lookup_objects",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/collections/{id}/object-crop",
-        "collections.object_crop",
-        Read,
-    ),
-    op("GET", "/v1/plates", "plates.list", Read),
-    op("GET", "/v1/plates/{id}", "plates.detail", Read),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/thumbnail",
-        "datasets.thumbnail",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/image",
-        "dataset.image_descriptor",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/image-group",
-        "dataset.image_group",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/metadata",
-        "dataset.metadata.get",
-        Read,
-    ),
-    op(
-        "PUT",
-        "/v1/datasets/{dataset}/metadata",
-        "dataset.metadata.replace",
-        Write,
-    ),
+    contract::<endpoints::ListDatasets>("datasets.list"),
+    contract::<endpoints::InvalidateDataset>("datasets.invalidate"),
+    contract::<endpoints::LegacyDatasetsScanStatus>("datasets.scan_status"),
+    contract::<endpoints::LegacyDatasetsRescan>("datasets.rescan"),
+    contract::<endpoints::CatalogDirectories>("catalog.directories.list"),
+    contract::<endpoints::CatalogCreateDirectory>("catalog.directories.create"),
+    contract::<endpoints::CatalogMove>("catalog.datasets.move"),
+    contract::<endpoints::LegacyDatasetsMetadataRefresh>("datasets.metadata.refresh"),
+    contract::<endpoints::LegacyDatasetsMetadataPatch>("datasets.metadata.patch"),
+    contract::<endpoints::LegacyCollectionsList>("collections.list"),
+    contract::<endpoints::LegacyCollectionsRescan>("collections.rescan"),
+    contract::<endpoints::LegacyCollectionsGet>("collections.get"),
+    contract::<endpoints::LegacyCollectionsRefreshMetadata>("collections.refresh_metadata"),
+    contract::<endpoints::LegacyCollectionsEmbedding>("collections.embedding"),
+    contract::<endpoints::LegacyCollectionsQueryEmbedding>("collections.query_embedding"),
+    contract::<endpoints::LegacyCollectionsQueryHistogram>("collections.query_histogram"),
+    contract::<endpoints::LegacyCollectionsLookupObjects>("collections.lookup_objects"),
+    contract::<endpoints::LegacyCollectionsObjectCrop>("collections.object_crop"),
+    contract::<endpoints::ListPlates>("plates.list"),
+    contract::<endpoints::GetPlate>("plates.detail"),
+    contract::<endpoints::LegacyDatasetsThumbnail>("datasets.thumbnail"),
+    contract::<endpoints::LegacyDatasetImageDescriptor>("dataset.image_descriptor"),
+    contract::<endpoints::LegacyDatasetImageGroup>("dataset.image_group"),
+    contract::<endpoints::LegacyDatasetMetadataGet>("dataset.metadata.get"),
+    contract::<endpoints::LegacyDatasetMetadataReplace>("dataset.metadata.replace"),
     // Jobs.
-    op("GET", "/v1/job-definitions", "jobs.definitions", Read),
-    op("GET", "/v2/job-definitions", "jobs.definitions_v2", Read),
-    op(
-        "POST",
-        "/v2/job-definitions/compatibility",
-        "jobs.compatibility",
-        Read,
-    ),
-    op(
-        "POST",
-        "/v2/job-definitions/compatible",
-        "jobs.compatible_definitions",
-        Read,
-    ),
-    op("POST", "/v2/job-launch-drafts", "jobs.drafts.create", Jobs),
-    op("GET", "/v2/job-launch-drafts/{id}", "jobs.drafts.get", Read),
-    op(
-        "PATCH",
-        "/v2/job-launch-drafts/{id}",
-        "jobs.drafts.patch",
-        Jobs,
-    ),
-    op(
-        "DELETE",
-        "/v2/job-launch-drafts/{id}",
-        "jobs.drafts.delete",
-        Jobs,
-    ),
-    op("POST", "/v2/job-batches", "jobs.batch.submit", Jobs),
-    op("GET", "/v2/job-batches/{id}", "jobs.batch.get", Read),
-    op(
-        "POST",
-        "/v2/job-batches/{id}/cancel",
-        "jobs.batch.cancel",
-        Jobs,
-    ),
-    op("GET", "/v1/job-output-roots", "jobs.output_roots", Read),
-    op("POST", "/v1/uploads", "uploads.create", Jobs),
-    op("GET", "/v1/uploads/{id}", "uploads.status", Read),
-    op("DELETE", "/v1/uploads/{id}", "uploads.delete", Jobs),
-    op(
-        "POST",
-        "/v1/uploads/{id}/complete",
-        "uploads.complete",
-        Jobs,
-    ),
-    op(
-        "PUT",
-        "/v1/uploads/{id}/files/{index}",
-        "uploads.append",
-        Jobs,
-    ),
-    op("GET", "/v1/jobs", "jobs.list", Read),
-    op("POST", "/v1/jobs", "jobs.submit", Jobs),
-    op("GET", "/v1/jobs/notifications", "jobs.notifications", Read),
-    op("DELETE", "/v1/jobs/completed", "jobs.clear_completed", Jobs),
-    op("GET", "/v1/jobs/{id}", "jobs.detail", Read),
-    op("DELETE", "/v1/jobs/{id}", "jobs.clear", Jobs),
-    op("GET", "/v1/jobs/{id}/progress", "jobs.progress", Read),
-    op("GET", "/v1/jobs/{id}/events", "jobs.events", Read),
-    op("GET", "/v1/jobs/{id}/stdout", "jobs.stdout", Read),
-    op("GET", "/v1/jobs/{id}/stderr", "jobs.stderr", Read),
-    op(
-        "GET",
-        "/v1/jobs/{id}/artifacts/{name}",
-        "jobs.artifact",
-        Read,
-    ),
-    op("POST", "/v1/jobs/{id}/cancel", "jobs.cancel", Jobs),
-    op("POST", "/v1/jobs/{id}/pause", "jobs.pause", Jobs),
-    op("POST", "/v1/jobs/{id}/resume", "jobs.resume", Jobs),
-    op("POST", "/v1/jobs/{id}/approve", "jobs.approve", Jobs),
-    op("POST", "/v1/jobs/{id}/reject", "jobs.reject", Jobs),
-    op("GET", "/v1/jobs/{id}/preview", "jobs.preview", Read),
-    op(
-        "GET",
-        "/v1/jobs/{id}/preview/tiles/xy/{level}/{tile_x}/{tile_y}",
-        "jobs.preview_tile",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/jobs/{id}/preview/tiles/{plane}/{level}/{cut}/{tile_u}/{tile_v}",
-        "jobs.preview_plane_tile",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/annotation-snapshots",
-        "annotation_snapshots.list",
-        Read,
-    ),
-    op(
-        "POST",
-        "/v1/jobs/{id}/retry-cleanup",
-        "jobs.retry_cleanup",
-        Jobs,
-    ),
-    op("POST", "/v1/jobs/{id}/retry", "jobs.retry", Jobs),
+    contract::<endpoints::JobDefinitions>("jobs.definitions"),
+    contract::<endpoints::LegacyJobsDefinitionsV2>("jobs.definitions_v2"),
+    contract::<endpoints::LegacyJobsCompatibility>("jobs.compatibility"),
+    contract::<endpoints::CompatibleJobDefinitionsRoute>("jobs.compatible_definitions"),
+    contract::<endpoints::CreateJobLaunchDraft>("jobs.drafts.create"),
+    contract::<endpoints::LegacyJobsDraftsGet>("jobs.drafts.get"),
+    contract::<endpoints::LegacyJobsDraftsPatch>("jobs.drafts.patch"),
+    contract::<endpoints::LegacyJobsDraftsDelete>("jobs.drafts.delete"),
+    contract::<endpoints::SubmitJobBatch>("jobs.batch.submit"),
+    contract::<endpoints::LegacyJobsBatchGet>("jobs.batch.get"),
+    contract::<endpoints::LegacyJobsBatchCancel>("jobs.batch.cancel"),
+    contract::<endpoints::LegacyJobsOutputRoots>("jobs.output_roots"),
+    contract::<endpoints::LegacyUploadsCreate>("uploads.create"),
+    contract::<endpoints::LegacyUploadsStatus>("uploads.status"),
+    contract::<endpoints::LegacyUploadsDelete>("uploads.delete"),
+    contract::<endpoints::LegacyUploadsComplete>("uploads.complete"),
+    contract::<endpoints::LegacyUploadsAppend>("uploads.append"),
+    contract::<endpoints::ListJobs>("jobs.list"),
+    contract::<endpoints::SubmitJob>("jobs.submit"),
+    contract::<endpoints::JobProjection>("jobs.projection"),
+    contract::<endpoints::LegacyJobsProjections>("jobs.projections"),
+    contract::<endpoints::LegacyJobsNotifications>("jobs.notifications"),
+    contract::<endpoints::LegacyJobsClearCompleted>("jobs.clear_completed"),
+    contract::<endpoints::JobDetailRoute>("jobs.detail"),
+    contract::<endpoints::LegacyJobsClear>("jobs.clear"),
+    contract::<endpoints::LegacyJobsProgress>("jobs.progress"),
+    contract::<endpoints::LegacyJobsEvents>("jobs.events"),
+    contract::<endpoints::LegacyJobsStdout>("jobs.stdout"),
+    contract::<endpoints::LegacyJobsStderr>("jobs.stderr"),
+    contract::<endpoints::LegacyJobsArtifact>("jobs.artifact"),
+    contract::<endpoints::LegacyJobsCancel>("jobs.cancel"),
+    contract::<endpoints::LegacyJobsPause>("jobs.pause"),
+    contract::<endpoints::LegacyJobsResume>("jobs.resume"),
+    contract::<endpoints::LegacyJobsApprove>("jobs.approve"),
+    contract::<endpoints::LegacyJobsReject>("jobs.reject"),
+    contract::<endpoints::LegacyJobsPreview>("jobs.preview"),
+    contract::<endpoints::LegacyJobsPreviewTile>("jobs.preview_tile"),
+    contract::<endpoints::LegacyJobsPreviewPlaneTile>("jobs.preview_plane_tile"),
+    contract::<endpoints::LegacyAnnotationSnapshotsList>("annotation_snapshots.list"),
+    contract::<endpoints::LegacyJobsRetryCleanup>("jobs.retry_cleanup"),
+    contract::<endpoints::LegacyJobsRetry>("jobs.retry"),
     // Image data.
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/zarr/{*asset}",
-        "dataset.zarr",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/tiles/xy/{level}/{tile_x}/{tile_y}",
-        "dataset.tile",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/tiles/{plane}/{level}/{cut}/{tile_u}/{tile_v}",
-        "dataset.plane_tile",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/features",
-        "dataset.features",
-        Read,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/annotation-snapshots",
-        "annotation_snapshots.create",
-        Write,
-    ),
-    op("GET", "/v1/datasets/{dataset}/movies", "movies.list", Read),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/movies",
-        "movies.create",
-        Write,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/movies/{id}",
-        "movies.get",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/movies/{id}/keyframes/{keyframe}/thumbnail",
-        "movies.thumbnail",
-        Read,
-    ),
-    op(
-        "PUT",
-        "/v1/datasets/{dataset}/movies/{id}",
-        "movies.update",
-        Write,
-    ),
-    op(
-        "DELETE",
-        "/v1/datasets/{dataset}/movies/{id}",
-        "movies.delete",
-        Write,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/bookmarks",
-        "bookmarks.list",
-        Read,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/bookmarks",
-        "bookmarks.create",
-        View,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/bookmarks/{id}",
-        "bookmarks.get",
-        Read,
-    ),
-    op(
-        "PUT",
-        "/v1/datasets/{dataset}/bookmarks/{id}",
-        "bookmarks.update",
-        View,
-    ),
-    op(
-        "DELETE",
-        "/v1/datasets/{dataset}/bookmarks/{id}",
-        "bookmarks.delete",
-        View,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/bookmarks/{id}/shares",
-        "bookmarks.share",
-        View,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/shared-views",
-        "shared_views.create",
-        View,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/shared-views",
-        "shared_views.list",
-        Read,
-    ),
-    op("GET", "/v1/shared-views/{token}", "shared_views.get", Read),
-    op(
-        "DELETE",
-        "/v1/shared-views/{token}",
-        "shared_views.revoke",
-        View,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/tracking/{objects}/edits",
-        "tracking.edit",
-        Write,
-    ),
-    unaudited(op(
-        "POST",
-        "/v1/datasets/{dataset}/labels/{label}/paint",
-        "labels.paint",
-        Write,
-    )),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/regions",
-        "dataset.regions",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/profile/{plane}",
-        "dataset.plane_profile",
-        Read,
-    ),
+    contract::<endpoints::LegacyDatasetZarr>("dataset.zarr"),
+    contract::<endpoints::LegacyDatasetTile>("dataset.tile"),
+    contract::<endpoints::LegacyDatasetPlaneTile>("dataset.plane_tile"),
+    contract::<endpoints::LegacyDatasetFeatures>("dataset.features"),
+    contract::<endpoints::LegacyAnnotationSnapshotsCreate>("annotation_snapshots.create"),
+    contract::<endpoints::LegacyMoviesList>("movies.list"),
+    contract::<endpoints::LegacyMoviesCreate>("movies.create"),
+    contract::<endpoints::LegacyMoviesGet>("movies.get"),
+    contract::<endpoints::LegacyMoviesThumbnail>("movies.thumbnail"),
+    contract::<endpoints::LegacyMoviesUpdate>("movies.update"),
+    contract::<endpoints::LegacyMoviesDelete>("movies.delete"),
+    contract::<endpoints::LegacyBookmarksList>("bookmarks.list"),
+    contract::<endpoints::LegacyBookmarksCreate>("bookmarks.create"),
+    contract::<endpoints::LegacyBookmarksGet>("bookmarks.get"),
+    contract::<endpoints::LegacyBookmarksUpdate>("bookmarks.update"),
+    contract::<endpoints::LegacyBookmarksDelete>("bookmarks.delete"),
+    contract::<endpoints::LegacyBookmarksShare>("bookmarks.share"),
+    contract::<endpoints::LegacySharedViewsCreate>("shared_views.create"),
+    contract::<endpoints::LegacySharedViewsList>("shared_views.list"),
+    contract::<endpoints::LegacySharedViewsGet>("shared_views.get"),
+    contract::<endpoints::LegacySharedViewsRevoke>("shared_views.revoke"),
+    contract::<endpoints::TrackingEdits>("tracking.edit"),
+    unaudited(contract::<endpoints::LegacyLabelsPaint>("labels.paint")),
+    contract::<endpoints::LegacyDatasetRegions>("dataset.regions"),
+    contract::<endpoints::LegacyDatasetPlaneProfile>("dataset.plane_profile"),
     // Interactive SAM segmentation: changes label data, so never read-only.
-    unaudited(op(
-        "POST",
-        "/v1/datasets/{dataset}/sam/preview",
-        "sam.preview",
-        Write,
-    )),
-    unaudited(op(
-        "GET",
-        "/v1/datasets/{dataset}/sam/work-areas",
+    unaudited(contract::<endpoints::LegacySamPreview>("sam.preview")),
+    unaudited(contract::<endpoints::LegacySamWorkAreaList>(
         "sam.work_area_list",
-        Read,
     )),
-    unaudited(op(
-        "POST",
-        "/v1/datasets/{dataset}/sam/work-areas",
+    unaudited(contract::<endpoints::LegacySamWorkAreaCreate>(
         "sam.work_area_create",
-        Write,
     )),
-    unaudited(op(
-        "GET",
-        "/v1/datasets/{dataset}/sam/work-areas/{id}",
+    unaudited(contract::<endpoints::LegacySamWorkAreaRead>(
         "sam.work_area_read",
-        Read,
     )),
-    unaudited(op(
-        "PATCH",
-        "/v1/datasets/{dataset}/sam/work-areas/{id}",
+    unaudited(contract::<endpoints::LegacySamWorkAreaEdit>(
         "sam.work_area_edit",
-        Write,
     )),
-    op(
-        "DELETE",
-        "/v1/datasets/{dataset}/sam/work-areas/{id}",
-        "sam.work_area_delete",
-        Write,
-    ),
-    unaudited(op(
-        "GET",
-        "/v1/datasets/{dataset}/sam/work-areas/{id}/preview",
+    contract::<endpoints::LegacySamWorkAreaDelete>("sam.work_area_delete"),
+    unaudited(contract::<endpoints::LegacySamWorkAreaPreview>(
         "sam.work_area_preview",
-        Read,
     )),
-    unaudited(op(
-        "DELETE",
-        "/v1/datasets/{dataset}/sam/work-areas/{id}/prompts",
+    unaudited(contract::<endpoints::LegacySamWorkAreaClear>(
         "sam.work_area_clear",
-        Write,
     )),
-    unaudited(op(
-        "POST",
-        "/v1/datasets/{dataset}/sam/mask-sessions",
+    unaudited(contract::<endpoints::LegacySamMaskSessionCreate>(
         "sam.mask_session_create",
-        Write,
     )),
-    unaudited(op(
-        "PATCH",
-        "/v1/datasets/{dataset}/sam/mask-sessions/{id}",
+    unaudited(contract::<endpoints::LegacySamMaskSessionEdit>(
         "sam.mask_session_edit",
-        Write,
     )),
-    unaudited(op(
-        "DELETE",
-        "/v1/datasets/{dataset}/sam/mask-sessions/{id}",
+    unaudited(contract::<endpoints::LegacySamMaskSessionDelete>(
         "sam.mask_session_delete",
-        Write,
     )),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/sam/accept",
-        "sam.accept",
-        Write,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/sam/propagations",
-        "sam.propagation_start",
-        Write,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/sam/propagations/{id}",
-        "sam.propagation_status",
-        Read,
-    ),
-    op(
-        "DELETE",
-        "/v1/datasets/{dataset}/sam/propagations/{id}",
-        "sam.propagation_cancel",
-        Write,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/sam/propagations/{id}/slices/{z}",
-        "sam.propagation_slice",
-        Read,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/sam/propagations/{id}/correct",
-        "sam.propagation_correct",
-        Write,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/sam/propagations/{id}/commit",
-        "sam.propagation_commit",
-        Write,
-    ),
+    contract::<endpoints::LegacySamAccept>("sam.accept"),
+    contract::<endpoints::LegacySamPropagationStart>("sam.propagation_start"),
+    contract::<endpoints::LegacySamPropagationStatus>("sam.propagation_status"),
+    contract::<endpoints::LegacySamPropagationCancel>("sam.propagation_cancel"),
+    contract::<endpoints::LegacySamPropagationSlice>("sam.propagation_slice"),
+    contract::<endpoints::LegacySamPropagationCorrect>("sam.propagation_correct"),
+    contract::<endpoints::LegacySamPropagationCommit>("sam.propagation_commit"),
     // Labels and objects.
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/labels/{label}/tiles/xy/{level}/{tile_x}/{tile_y}",
-        "labels.tile",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/labels/{label}/tiles/{plane}/{level}/{cut}/{tile_u}/{tile_v}",
-        "labels.plane_tile",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/labels/{label}/raw/{plane}/{level}/{cut}/{tile_u}/{tile_v}",
-        "labels.raw_plane_tile",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/labels/{label}/value",
-        "labels.value",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/labels/{label}/review",
-        "labels.review",
-        Read,
-    ),
-    op(
-        "PATCH",
-        "/v1/datasets/{dataset}/labels/{label}/review",
-        "labels.review_edit",
-        Write,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/labels/{label}/review/{id}",
-        "labels.review_item",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/labels/{label}/segment-map",
-        "labels.segment_map",
-        Read,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/labels/{label}/segment-map/merge",
-        "labels.segment_map_merge",
-        Write,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/labels/{label}/segment-map/undo",
-        "labels.segment_map_undo",
-        Write,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/labels/{label}/segment-map/redo",
-        "labels.segment_map_redo",
-        Write,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/labels/{label}/segment-map/split",
-        "labels.segment_map_split",
-        Write,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/labels/{label}/segment-map/detach",
-        "labels.segment_map_detach",
-        Write,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/labels/{label}/segment-map/segments/{segment}",
-        "labels.segment_info",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/objects/{objects}",
-        "objects.query",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/objects/{objects}/rows/{row}",
-        "objects.row",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/objects/{objects}/items/{id}",
-        "objects.item",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/objects/{objects}/review",
-        "objects.review",
-        Read,
-    ),
-    op(
-        "PATCH",
-        "/v1/datasets/{dataset}/objects/{objects}/review",
-        "objects.review_edit",
-        Write,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/objects/{objects}/review/from-gate",
-        "objects.review_from_gate",
-        Write,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/objects/{objects}/gate/plot",
-        "objects.gate_plot",
-        Read,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/objects/{objects}/gate/evaluate",
-        "objects.gate_evaluate",
-        Read,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/objects/{objects}/export",
-        "objects.export",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/objects-3d",
-        "objects.markers_3d",
-        Read,
-    ),
-    op(
-        "DELETE",
-        "/v1/datasets/{dataset}/segmentations/{name}",
-        "segmentations.trash",
-        Write,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/segmentations/trash",
-        "segmentations.trash_list",
-        Read,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/segmentations/trash/{id}/restore",
-        "segmentations.restore",
-        Write,
-    ),
+    contract::<endpoints::LegacyLabelsTile>("labels.tile"),
+    contract::<endpoints::LegacyLabelsPlaneTile>("labels.plane_tile"),
+    contract::<endpoints::LegacyLabelsRawPlaneTile>("labels.raw_plane_tile"),
+    contract::<endpoints::LegacyLabelsValue>("labels.value"),
+    contract::<endpoints::LegacyLabelsReview>("labels.review"),
+    contract::<endpoints::LegacyLabelsReviewEdit>("labels.review_edit"),
+    contract::<endpoints::LegacyLabelsReviewItem>("labels.review_item"),
+    contract::<endpoints::SegmentMapStatusRoute>("labels.segment_map"),
+    contract::<endpoints::SegmentMapMerge>("labels.segment_map_merge"),
+    contract::<endpoints::SegmentMapUndo>("labels.segment_map_undo"),
+    contract::<endpoints::SegmentMapRedo>("labels.segment_map_redo"),
+    contract::<endpoints::SegmentMapSplit>("labels.segment_map_split"),
+    contract::<endpoints::SegmentMapDetach>("labels.segment_map_detach"),
+    contract::<endpoints::SegmentInfoRoute>("labels.segment_info"),
+    contract::<endpoints::LegacyObjectsQuery>("objects.query"),
+    contract::<endpoints::LegacyObjectsRow>("objects.row"),
+    contract::<endpoints::LegacyObjectsItem>("objects.item"),
+    contract::<endpoints::LegacyObjectsReview>("objects.review"),
+    contract::<endpoints::LegacyObjectsReviewEdit>("objects.review_edit"),
+    contract::<endpoints::ObjectReviewFromGate>("objects.review_from_gate"),
+    contract::<endpoints::ObjectGatePlot>("objects.gate_plot"),
+    contract::<endpoints::ObjectGateEvaluate>("objects.gate_evaluate"),
+    contract::<endpoints::ObjectExport>("objects.export"),
+    contract::<endpoints::LegacyObjectsMarkers3d>("objects.markers_3d"),
+    contract::<endpoints::LegacySegmentationsTrash>("segmentations.trash"),
+    contract::<endpoints::LegacySegmentationsTrashList>("segmentations.trash_list"),
+    contract::<endpoints::LegacySegmentationsRestore>("segmentations.restore"),
     // Tracking.
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/tracking/{objects}/tracks/{track}",
-        "tracking.track",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/tracking/{objects}/lineage/{track}",
-        "tracking.lineage",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/tracking/{objects}/overview",
-        "tracking.overview",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/tracking/{objects}/annotations",
-        "tracking.annotations.read",
-        Read,
-    ),
-    op(
-        "PATCH",
-        "/v1/datasets/{dataset}/tracking/{objects}/annotations",
-        "tracking.annotations.write",
-        Write,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/tracking/{objects}/resolve/{id}",
-        "tracking.resolve",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/tracking/{objects}/trails",
-        "tracking.trails",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/tracking/{objects}/series",
-        "tracking.series",
-        Read,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/tracking/{objects}/series-batch",
-        "tracking.series_batch",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/tracking/{objects}/band",
-        "tracking.band",
-        Read,
-    ),
+    contract::<endpoints::TrackingTrack>("tracking.track"),
+    contract::<endpoints::TrackingLineage>("tracking.lineage"),
+    contract::<endpoints::TrackingOverview>("tracking.overview"),
+    contract::<endpoints::TrackingAnnotations>("tracking.annotations.read"),
+    contract::<endpoints::TrackingAnnotationsMutate>("tracking.annotations.write"),
+    contract::<endpoints::TrackingResolve>("tracking.resolve"),
+    contract::<endpoints::TrackingTrails>("tracking.trails"),
+    contract::<endpoints::TrackingSeries>("tracking.series"),
+    contract::<endpoints::TrackingSeriesBatch>("tracking.series_batch"),
+    contract::<endpoints::TrackingBand>("tracking.band"),
     // Display state.
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/channels",
-        "display.channels",
-        Read,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/channels",
-        "display.channel_edit",
-        View,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/layers",
-        "display.layer_add",
-        View,
-    ),
-    op(
-        "PUT",
-        "/v1/datasets/{dataset}/layers/state",
-        "display.layers_state",
-        View,
-    ),
-    op(
-        "DELETE",
-        "/v1/datasets/{dataset}/layers/{layer}",
-        "display.layer_remove",
-        View,
-    ),
-    op(
-        "PUT",
-        "/v1/datasets/{dataset}/layers/{layer}/visibility",
-        "display.layer_visibility",
-        View,
-    ),
-    op(
-        "PUT",
-        "/v1/datasets/{dataset}/layers/{layer}/order",
-        "display.layer_order",
-        View,
-    ),
-    op(
-        "PUT",
-        "/v1/datasets/{dataset}/layers/{layer}/transform",
-        "display.layer_transform",
-        View,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/settings",
-        "display.settings",
-        Read,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/settings",
-        "display.settings_edit",
-        View,
-    ),
+    contract::<endpoints::LegacyDisplayChannels>("display.channels"),
+    contract::<endpoints::LegacyDisplayChannelEdit>("display.channel_edit"),
+    contract::<endpoints::LegacyDisplayLayerAdd>("display.layer_add"),
+    contract::<endpoints::LegacyDisplayLayersState>("display.layers_state"),
+    contract::<endpoints::LegacyDisplayLayerRemove>("display.layer_remove"),
+    contract::<endpoints::LegacyDisplayLayerVisibility>("display.layer_visibility"),
+    contract::<endpoints::LegacyDisplayLayerOrder>("display.layer_order"),
+    contract::<endpoints::LegacyDisplayLayerTransform>("display.layer_transform"),
+    contract::<endpoints::GetSceneSettings>("display.settings"),
+    contract::<endpoints::SetSceneSettings>("display.settings_edit"),
     // Explicitly imported, dataset-bound physical surfaces, separate from QuPath ROIs.
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/physical-objects",
-        "physical_objects.list",
-        Read,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/physical-objects",
-        "physical_objects.import",
-        Write,
-    ),
-    op(
-        "DELETE",
-        "/v1/datasets/{dataset}/physical-objects",
-        "physical_objects.clear",
-        Write,
-    ),
-    op(
-        "PATCH",
-        "/v1/datasets/{dataset}/physical-objects/{id}",
-        "physical_objects.display",
-        Write,
-    ),
-    op(
-        "DELETE",
-        "/v1/datasets/{dataset}/physical-objects/{id}",
-        "physical_objects.delete",
-        Write,
-    ),
+    contract::<endpoints::LegacyPhysicalObjectsList>("physical_objects.list"),
+    contract::<endpoints::LegacyPhysicalObjectsImport>("physical_objects.import"),
+    contract::<endpoints::LegacyPhysicalObjectsClear>("physical_objects.clear"),
+    contract::<endpoints::LegacyPhysicalObjectsDisplay>("physical_objects.display"),
+    contract::<endpoints::LegacyPhysicalObjectsDelete>("physical_objects.delete"),
     // Annotations.
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/annotations",
-        "annotations.layers",
-        Read,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/annotations",
-        "annotations.layer_create",
-        Write,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/annotations/projection",
-        "annotations.projection",
-        Read,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/landmarks/surface-pick",
-        "landmarks.surface_pick",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/annotations/roi-tables",
-        "annotations.roi_tables",
-        Read,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/annotations/roi-tables/{name}",
-        "annotations.roi_import",
-        Write,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/annotations/{layer}",
-        "annotations.layer",
-        Read,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/annotations/{layer}",
-        "annotations.add",
-        Write,
-    ),
-    op(
-        "DELETE",
-        "/v1/datasets/{dataset}/annotations/{layer}",
-        "annotations.layer_delete",
-        Write,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/annotations/{layer}/geojson",
-        "annotations.geojson_export",
-        Read,
-    ),
-    op(
-        "PUT",
-        "/v1/datasets/{dataset}/annotations/{layer}/geojson",
-        "annotations.geojson_import",
-        Write,
-    ),
-    op(
-        "PUT",
-        "/v1/datasets/{dataset}/annotations/{layer}/state",
-        "annotations.state_replace",
-        Write,
-    ),
-    op(
-        "PUT",
-        "/v1/datasets/{dataset}/annotations/{layer}/visibility",
-        "display.annotation_visibility",
-        View,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/annotations/{layer}/save",
-        "annotations.save",
-        Write,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/annotations/{layer}/save-to",
-        "annotations.save_to",
-        Write,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/annotations/{layer}/save-roi",
-        "annotations.save_roi",
-        Write,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/annotations/{layer}/renest",
-        "annotations.renest",
-        Write,
-    ),
-    op(
-        "PUT",
-        "/v1/datasets/{dataset}/annotations/{layer}/{id}",
-        "annotations.update",
-        Write,
-    ),
-    op(
-        "DELETE",
-        "/v1/datasets/{dataset}/annotations/{layer}/{id}",
-        "annotations.delete",
-        Write,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/annotations/{layer}/{id}/detach",
-        "annotations.detach",
-        Write,
-    ),
+    contract::<endpoints::LegacyAnnotationsLayers>("annotations.layers"),
+    contract::<endpoints::LegacyAnnotationsLayerCreate>("annotations.layer_create"),
+    contract::<endpoints::LegacyAnnotationsProjection>("annotations.projection"),
+    contract::<endpoints::LegacyLandmarksSurfacePick>("landmarks.surface_pick"),
+    contract::<endpoints::LegacyAnnotationsRoiTables>("annotations.roi_tables"),
+    contract::<endpoints::LegacyAnnotationsRoiImport>("annotations.roi_import"),
+    contract::<endpoints::LegacyAnnotationsLayer>("annotations.layer"),
+    contract::<endpoints::LegacyAnnotationsAdd>("annotations.add"),
+    contract::<endpoints::LegacyAnnotationsLayerDelete>("annotations.layer_delete"),
+    contract::<endpoints::LegacyAnnotationsGeojsonExport>("annotations.geojson_export"),
+    contract::<endpoints::LegacyAnnotationsGeojsonImport>("annotations.geojson_import"),
+    contract::<endpoints::LegacyAnnotationsStateReplace>("annotations.state_replace"),
+    contract::<endpoints::LegacyDisplayAnnotationVisibility>("display.annotation_visibility"),
+    contract::<endpoints::LegacyAnnotationsSave>("annotations.save"),
+    contract::<endpoints::LegacyAnnotationsSaveTo>("annotations.save_to"),
+    contract::<endpoints::LegacyAnnotationsSaveRoi>("annotations.save_roi"),
+    contract::<endpoints::LegacyAnnotationsRenest>("annotations.renest"),
+    contract::<endpoints::LegacyAnnotationsUpdate>("annotations.update"),
+    contract::<endpoints::LegacyAnnotationsDelete>("annotations.delete"),
+    contract::<endpoints::LegacyAnnotationsDetach>("annotations.detach"),
     // Browser (WebGPU) rendering.
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/portable/scene",
-        "portable.scene",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/portable/plan",
-        "portable.plan",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/portable/source-plan",
-        "portable.source_plan",
-        Read,
-    ),
-    op(
-        "GET",
-        "/v1/datasets/{dataset}/portable/rays",
-        "portable.rays",
-        Read,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/portable/chunks",
-        "portable.chunks",
-        Read,
-    ),
-    op(
-        "POST",
-        "/v1/datasets/{dataset}/portable/source-chunks",
-        "portable.source_chunks",
-        Read,
-    ),
+    contract::<endpoints::LegacyPortableScene>("portable.scene"),
+    contract::<endpoints::LegacyPortablePlan>("portable.plan"),
+    contract::<endpoints::LegacyPortableSourcePlan>("portable.source_plan"),
+    contract::<endpoints::LegacyPortableRays>("portable.rays"),
+    contract::<endpoints::LegacyPortableChunks>("portable.chunks"),
+    contract::<endpoints::LegacyPortableSourceChunks>("portable.source_chunks"),
 ];
 
 /// The operation a request performs, by method and the router's matched route pattern.
@@ -1070,6 +313,7 @@ pub fn lookup(method: &str, matched_path: &str) -> Option<&'static Operation> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use newvolim_protocol::AccessClass::{Public, Read};
     use std::collections::BTreeSet;
 
     /// `(method, path)` of every route `app_router` registers, read from its source so a route
@@ -1082,33 +326,40 @@ mod tests {
                 .find(".route_layer(")
                 .expect("gate layer exists");
         let body = &source[start..end];
+        assert!(
+            !body.contains(".route("),
+            "app_router must register API paths through contract_route"
+        );
+        assert!(
+            !body.contains("\"/v1/"),
+            "app_router contains an independent /v1 path literal"
+        );
         let mut routes = BTreeSet::new();
         let mut rest = body;
-        while let Some(at) = rest.find(".route(") {
-            rest = &rest[at + ".route(".len()..];
-            // The call's arguments run to its matching close parenthesis.
+        const CONTRACT_PREFIX: &str = ".contract_route::<endpoints::";
+        while let Some(start) = rest.find(CONTRACT_PREFIX) {
+            rest = &rest[start + CONTRACT_PREFIX.len()..];
+            let marker_end = rest.find('>').expect("contract route marker");
+            let marker = &rest[..marker_end];
+            let route = endpoints::inventory()
+                .find(|route| route.marker == marker)
+                .unwrap_or_else(|| panic!("undeclared contract route marker: {marker}"));
+            let call = &rest[marker_end + 1..];
+            let open = call.find('(').expect("contract route handler");
             let mut depth = 1;
-            let mut close = 0;
-            for (index, byte) in rest.bytes().enumerate() {
-                match byte {
-                    b'(' => depth += 1,
-                    b')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            close = index;
-                            break;
-                        }
+            let close = call[open + 1..]
+                .bytes()
+                .position(|byte| {
+                    match byte {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
                     }
-                    _ => {}
-                }
-            }
-            let call = &rest[..close];
-            let path = call
-                .split('"')
-                .nth(1)
-                .expect("route path literal")
-                .to_owned();
-            let handlers = &call[call.find(',').expect("route handler")..];
+                    depth == 0
+                })
+                .expect("balanced contract route handler");
+            let handler = &call[open + 1..open + 1 + close];
+            let mut methods = BTreeSet::new();
             for (method, token) in [
                 ("GET", "get("),
                 ("POST", "post("),
@@ -1116,16 +367,30 @@ mod tests {
                 ("PATCH", "patch("),
                 ("DELETE", "delete("),
             ] {
-                let mut search = handlers;
-                while let Some(found) = search.find(token) {
-                    let before = search[..found].chars().last();
-                    if before.is_none_or(|c| !c.is_alphanumeric() && c != '_') {
-                        routes.insert((method.to_owned(), path.clone()));
-                    }
-                    search = &search[found + token.len()..];
+                if handler.match_indices(token).any(|(found, _)| {
+                    handler[..found]
+                        .chars()
+                        .last()
+                        .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+                }) {
+                    methods.insert(method);
                 }
             }
-            rest = &rest[close..];
+            assert!(
+                methods.contains(route.method.as_str()),
+                "contract route {marker} does not register its declared method"
+            );
+            for method in methods {
+                assert!(
+                    endpoints::inventory().any(|candidate| {
+                        candidate.method.as_str() == method && candidate.path == route.path
+                    }),
+                    "{method} {} has no RouteContract",
+                    route.path
+                );
+                routes.insert((method.to_owned(), route.path.to_owned()));
+            }
+            rest = &rest[marker_end + 1..];
         }
         routes
     }
@@ -1133,7 +398,7 @@ mod tests {
     #[test]
     fn the_policy_and_the_router_name_the_same_operations() {
         let routes = router_routes();
-        assert!(routes.len() > 80, "parsed only {} routes", routes.len());
+        assert!(routes.len() > 190, "parsed only {} routes", routes.len());
         let policy: BTreeSet<(String, String)> = OPERATIONS
             .iter()
             .map(|op| (op.method.to_owned(), op.path.to_owned()))
@@ -1151,6 +416,23 @@ mod tests {
         assert_eq!(policy.len(), OPERATIONS.len(), "duplicate policy entries");
         let names: BTreeSet<_> = OPERATIONS.iter().map(|op| op.name).collect();
         assert_eq!(names.len(), OPERATIONS.len(), "duplicate operation names");
+        let inventory: BTreeSet<_> = endpoints::inventory()
+            .map(|route| (route.method.as_str().to_owned(), route.path.to_owned()))
+            .collect();
+        assert_eq!(inventory, policy, "route inventory and policy drifted");
+        assert_eq!(
+            inventory.len(),
+            endpoints::inventory().count(),
+            "duplicate route contracts"
+        );
+
+        let policy_source = include_str!("access_policy.rs");
+        let start = policy_source.find("pub const OPERATIONS").unwrap();
+        let end = start + policy_source[start..].find("];").unwrap();
+        assert!(
+            !policy_source[start..end].contains("\"/v"),
+            "access policy contains an independent versioned path literal"
+        );
     }
 
     #[test]
@@ -1184,5 +466,14 @@ mod tests {
             "datasets.list"
         );
         assert!(lookup("POST", "/v1/datasets").is_none());
+    }
+
+    #[test]
+    fn declared_route_inventory_and_access_policy_agree() {
+        for route in endpoints::inventory() {
+            let operation = lookup(route.method.as_str(), route.path)
+                .unwrap_or_else(|| panic!("declared route missing from policy: {}", route.path));
+            assert_eq!(operation.access, route.access, "{}", route.path);
+        }
     }
 }

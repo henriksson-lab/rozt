@@ -37,7 +37,7 @@ pub(super) fn ImageGroupControls() -> impl IntoView {
     Effect::new(move |_| {
         let dataset = session.dataset.get();
         let origin = session.origin.get();
-        let layers = session.layers.get();
+        let layers = session.workspace.layers.get();
         let peers = images.get();
         let Some(dataset) = dataset else { return };
         if loading.get_value()
@@ -128,6 +128,7 @@ pub(super) fn ImageGroupControls() -> impl IntoView {
     });
     let already_loaded = move || {
         session
+            .workspace
             .layers
             .get()
             .iter()
@@ -136,7 +137,7 @@ pub(super) fn ImageGroupControls() -> impl IntoView {
     view! {
         {move || {
             let companions=images.get().into_iter().filter(|p| p.same_field).map(|p| p.dataset_id).collect();
-            let groups=crate::channel_groups::display_groups(session.layers.get(),&companions);
+            let groups=crate::channel_groups::display_groups(session.workspace.layers.get(),&companions);
             let count=groups.len();
             groups.into_iter().enumerate().map(|(index,mut group)| {
                 if group.len()>1 { view! { <ChannelGroupCard layers=group/> }.into_any() }

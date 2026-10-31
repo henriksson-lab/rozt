@@ -14,15 +14,17 @@ struct Sources {
 
 impl Session {
     pub(super) fn annotation_visible_for(self, instance: &str, layer: u64, default: bool) -> bool {
-        self.annotation_visibility
+        self.annotations
+            .visibility
             .get_untracked()
             .get(&format!("annotation:{instance}:{layer}"))
             .copied()
             .unwrap_or(default)
     }
     pub(super) fn annotation_image(self) -> Option<LayerChannelSummary> {
-        let instance = self.annotation_instance.get_untracked();
-        self.layers
+        let instance = self.annotations.instance.get_untracked();
+        self.workspace
+            .layers
             .get_untracked()
             .into_iter()
             .find(|l| l.instance_id == instance)
@@ -43,7 +45,7 @@ impl Session {
         spawn_local(async move {
             match get_json::<Sources>(&url).await {
                 Ok(sources) if self.dataset.get_untracked().as_ref() == Some(&dataset) => {
-                    self.peer_annotations.update(|held| {
+                    self.annotations.peers.update(|held| {
                         let mut incoming = sources.sources;
                         for source in &mut incoming {
                             if let Some(old) = held.iter().find(|h| {
@@ -72,12 +74,12 @@ impl Session {
         });
     }
     pub(super) fn annotation_pointer_xyz(self, plane: Plane, uv: [f64; 2]) -> [f64; 3] {
-        let cut = self.crosshair.get_untracked()[plane.axes().2] as f64;
+        let cut = self.workspace.crosshair.get_untracked()[plane.axes().2] as f64;
         let mut reference_xyz = plane.frame().plane_to_xyz(uv, cut);
         let (h, v, _) = plane.axes();
         reference_xyz[h] -= 0.5;
         reference_xyz[v] -= 0.5;
-        let layers = self.layers.get_untracked();
+        let layers = self.workspace.layers.get_untracked();
         let Some(reference) = layers.iter().find(|l| l.layer_id == 0) else {
             return reference_xyz;
         };
@@ -96,6 +98,7 @@ impl Session {
             return None;
         }
         let reference = self
+            .workspace
             .layers
             .get_untracked()
             .into_iter()
@@ -138,29 +141,32 @@ impl Session {
         self.display_copy_for(item, &self.annotation_image()?)
     }
     pub(super) fn switch_annotation_image(self, instance: String) -> bool {
-        if self.annotation_create_inflight.get_value() {
+        if self.annotations.create_inflight.get_value() {
             self.fail("Wait for the annotation layer to finish loading before switching source");
             return false;
         }
-        self.landmark_pick_generation
+        self.annotations
+            .landmark_pick_generation
             .update_value(|g| *g = g.wrapping_add(1));
-        self.landmark_pick_inflight.set(false);
+        self.annotations.landmark_pick_inflight.set(false);
         self.preserve_annotation_source();
-        self.annotation_instance.set(instance.clone());
+        self.annotations.instance.set(instance.clone());
         let native = self
+            .workspace
             .layers
             .get_untracked()
             .into_iter()
             .find(|l| l.instance_id == instance)
             .and_then(|image| {
-                self.peer_annotations
+                self.annotations
+                    .peers
                     .get_untracked()
                     .into_iter()
                     .find(|s| s.dataset_id == image.dataset_id)
             })
             .map(|source| source.layers)
             .unwrap_or_default();
-        self.annotation_layers.set(
+        self.annotations.layers.set(
             native
                 .into_iter()
                 .map(|mut l| {
@@ -169,10 +175,10 @@ impl Session {
                 })
                 .collect(),
         );
-        self.annotation_styles.set_value(HashMap::new());
-        self.annotation_undo.set_value(Vec::new());
-        self.annotation_layer.set(None);
-        self.selected_annotation.set(None);
+        self.annotations.styles.set_value(HashMap::new());
+        self.annotations.undo.set_value(Vec::new());
+        self.annotations.layer.set(None);
+        self.annotations.selected.set(None);
         self.refresh_annotations();
         true
     }
@@ -184,7 +190,7 @@ pub(super) fn AnnotationSourceControl(landmarks: bool) -> impl IntoView {
     view! {
         <label>{if landmarks {"Landmark source image"} else {"Annotation source image"}}
             <select aria-label=if landmarks {"Landmark source image"} else {"Annotation source image"} on:change=move |e| { if session.activate_annotation_editor(landmarks) { session.switch_annotation_image(event_target_value(&e)); } }>
-                {move || session.layers.get().into_iter().map(|l| {
+                {move || session.workspace.layers.get().into_iter().map(|l| {
                     let id = l.instance_id.clone();
                     view! { <option value=l.instance_id prop:selected=move || session.editor_target(landmarks).instance == id>{l.dataset_id}</option> }
                 }).collect_view()}
@@ -197,12 +203,12 @@ pub(super) fn AnnotationSourceControl(landmarks: bool) -> impl IntoView {
 pub(super) fn PeerAnnotations(plane: Plane, scale: f64) -> impl IntoView {
     let session = expect_context::<Session>();
     move || {
-        let _ = session.annotation_visibility.get();
-        let active = session.annotation_instance.get();
-        let images = session.layers.get();
-        let sources = session.peer_annotations.get();
-        let cut = session.crosshair.get()[plane.axes().2] as f64;
-        let time = session.timepoint.get() as i32;
+        let _ = session.annotations.visibility.get();
+        let active = session.annotations.instance.get();
+        let images = session.workspace.layers.get();
+        let sources = session.annotations.peers.get();
+        let cut = session.workspace.crosshair.get()[plane.axes().2] as f64;
+        let time = session.workspace.timepoint.get() as i32;
         let mut points = Vec::new();
         for image in images
             .iter()
@@ -239,7 +245,7 @@ pub(super) fn PeerAnnotations(plane: Plane, scale: f64) -> impl IntoView {
                         plane,
                         cut,
                         time,
-                        session.annotation_slab.get().max(0.5),
+                        session.annotations.slab.get().max(0.5),
                     ) else {
                         continue;
                     };
@@ -267,8 +273,8 @@ pub(super) fn PeerAnnotations(plane: Plane, scale: f64) -> impl IntoView {
                     e.stop_propagation();
                     if session.activate_annotation_editor(!is_graph) && session.switch_annotation_image(instance.clone()) {
                         session.select_annotation_layer(Some(layer));
-                        session.selected_annotation.set(Some(id));
-                        session.annotation_tool.set(if is_graph { AnnotationTool::Select } else { AnnotationTool::LandmarkSelect });
+                        session.annotations.selected.set(Some(id));
+                        session.annotations.tool.set(if is_graph { AnnotationTool::Select } else { AnnotationTool::LandmarkSelect });
                     }
                 }/></g>
         }).collect_view()

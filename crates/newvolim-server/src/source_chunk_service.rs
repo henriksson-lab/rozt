@@ -4,34 +4,142 @@
 //! and may select a timepoint on the request-local session clone, but never enables a channel or
 //! changes its LUT just to make source pixels readable.
 
-use std::sync::OnceLock;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock, Weak},
+};
 
 use newvolim_portable::{
     routes::{layer_chunk_native_plane, layer_chunk_words},
     session::{LocalSession, NativeChunkScalar},
 };
-use newvolim_protocol::{SceneChunksRequest, SourcePlaneChunksRequest, Xyz};
+use newvolim_protocol::{
+    OrthogonalPlane, SceneChunksRequest, SourceIdentity, SourcePlaneChunksRequest, Xyz,
+};
 use rayon::prelude::*;
 
 pub const MAX_CHUNKS_PER_REQUEST: usize = 256;
+const SUPERSEDED_BATCH: &str = "superseded source chunk batch";
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ChunkDecodeKey {
+    source: SourceIdentity,
+    layer_id: u64,
+    level: u32,
+    source_index: u32,
+    chunk: Xyz<u32>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct BatchKey {
+    view_scope: String,
+    source: SourceIdentity,
+    layer_id: u64,
+    source_index: u32,
+    stream: Option<OrthogonalPlane>,
+}
+
+#[derive(Default)]
+struct ChunkScheduler {
+    flights: Mutex<HashMap<ChunkDecodeKey, Weak<Mutex<()>>>>,
+    latest: Mutex<HashMap<BatchKey, u64>>,
+}
+
+impl ChunkScheduler {
+    fn begin(
+        &self,
+        selector: &SourceSelector,
+        stream: Option<OrthogonalPlane>,
+        generation: u64,
+    ) -> Result<BatchKey, String> {
+        let key = BatchKey {
+            view_scope: crate::current_view_scope().unwrap_or_else(|| "anonymous".into()),
+            source: selector.source.clone(),
+            layer_id: selector.layer_id,
+            source_index: selector.source_index,
+            stream,
+        };
+        let mut latest = self
+            .latest
+            .lock()
+            .map_err(|_| "source batch registry lock was poisoned")?;
+        let known = latest.entry(key.clone()).or_insert(generation);
+        if generation < *known {
+            return Err(SUPERSEDED_BATCH.into());
+        }
+        *known = generation;
+        Ok(key)
+    }
+
+    fn current(&self, key: &BatchKey, generation: u64) -> Result<(), String> {
+        let latest = self
+            .latest
+            .lock()
+            .map_err(|_| "source batch registry lock was poisoned")?;
+        if latest.get(key).is_some_and(|known| *known > generation) {
+            Err(SUPERSEDED_BATCH.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn flights(
+        &self,
+        selector: &SourceSelector,
+        chunks: &[Xyz<u32>],
+    ) -> Result<Vec<Arc<Mutex<()>>>, String> {
+        let mut keys = chunks
+            .iter()
+            .copied()
+            .map(|chunk| ChunkDecodeKey {
+                source: selector.source.clone(),
+                layer_id: selector.layer_id,
+                level: selector.level,
+                source_index: selector.source_index,
+                chunk,
+            })
+            .collect::<Vec<_>>();
+        keys.sort_by_key(|key| key.chunk);
+        keys.dedup();
+        let mut flights = self
+            .flights
+            .lock()
+            .map_err(|_| "source single-flight registry lock was poisoned")?;
+        flights.retain(|_, flight| flight.strong_count() != 0);
+        let mut result = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(flight) = flights.get(&key).and_then(Weak::upgrade) {
+                result.push(flight);
+            } else {
+                let flight = Arc::new(Mutex::new(()));
+                flights.insert(key, Arc::downgrade(&flight));
+                result.push(flight);
+            }
+        }
+        Ok(result)
+    }
+}
+
+fn scheduler() -> &'static ChunkScheduler {
+    static SCHEDULER: OnceLock<ChunkScheduler> = OnceLock::new();
+    SCHEDULER.get_or_init(ChunkScheduler::default)
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceSelector {
     pub layer_id: u64,
-    pub source_key: Option<String>,
+    pub source: SourceIdentity,
     pub level: u32,
     pub source_index: u32,
-    pub timepoint: Option<u32>,
 }
 
 impl From<&SceneChunksRequest> for SourceSelector {
     fn from(request: &SceneChunksRequest) -> Self {
         Self {
             layer_id: request.layer_id,
-            source_key: request.source_key.clone(),
+            source: request.source.clone(),
             level: request.level,
             source_index: request.source_index,
-            timepoint: request.timepoint,
         }
     }
 }
@@ -40,10 +148,9 @@ impl From<&SourcePlaneChunksRequest> for SourceSelector {
     fn from(request: &SourcePlaneChunksRequest) -> Self {
         Self {
             layer_id: request.layer_id,
-            source_key: request.source_key.clone(),
+            source: request.source.clone(),
             level: request.level,
             source_index: request.source_index,
-            timepoint: request.timepoint,
         }
     }
 }
@@ -61,11 +168,9 @@ pub fn validate_chunk_count(count: usize) -> Result<(), String> {
 /// Apply request-scoped time selection and prove that the immutable source identity still matches
 /// the plan from which the browser obtained its chunk coordinates.
 pub fn prepare(session: &mut LocalSession, selector: &SourceSelector) -> Result<(), String> {
-    if let Some(timepoint) = selector.timepoint {
-        session
-            .set_timepoint(timepoint)
-            .map_err(|error| error.to_string())?;
-    }
+    session
+        .set_timepoint(selector.source.timepoint)
+        .map_err(|error| error.to_string())?;
     let source = session
         .layer_channels()
         .into_iter()
@@ -78,16 +183,14 @@ pub fn prepare(session: &mut LocalSession, selector: &SourceSelector) -> Result<
     {
         return Err("chunk source channel is absent".into());
     }
-    if let Some(expected) = selector.source_key.as_deref() {
-        let actual = serde_json::to_string(&(
-            source.dataset_id,
-            source.source_revision,
+    let actual = session
+        .source_identity(
+            newvolim_scene::LayerId(selector.layer_id),
             session.timepoint(),
-        ))
+        )
         .map_err(|error| error.to_string())?;
-        if expected != actual {
-            return Err("chunk source identity changed; replan the frame".into());
-        }
+    if selector.source != actual {
+        return Err("chunk source identity changed; replan the frame".into());
     }
     Ok(())
 }
@@ -97,7 +200,19 @@ pub fn read_words(
     request: &SceneChunksRequest,
 ) -> Result<Vec<Vec<u32>>, String> {
     validate_chunk_count(request.chunks.len())?;
-    prepare(session, &SourceSelector::from(request))?;
+    let selector = SourceSelector::from(request);
+    let batch = scheduler().begin(&selector, None, request.batch_generation)?;
+    prepare(session, &selector)?;
+    let flights = scheduler().flights(&selector, &request.chunks)?;
+    let _guards = flights
+        .iter()
+        .map(|flight| {
+            flight
+                .lock()
+                .map_err(|_| "source chunk flight lock was poisoned".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    scheduler().current(&batch, request.batch_generation)?;
     layer_chunk_words(
         session,
         request.layer_id,
@@ -123,7 +238,19 @@ pub fn read_plane(
     request: &SourcePlaneChunksRequest,
 ) -> Result<(NativeChunkScalar, Vec<Vec<u8>>), String> {
     validate_chunk_count(request.chunks.len())?;
-    prepare(session, &SourceSelector::from(request))?;
+    let selector = SourceSelector::from(request);
+    let batch = scheduler().begin(&selector, Some(request.plane), request.batch_generation)?;
+    prepare(session, &selector)?;
+    let flights = scheduler().flights(&selector, &request.chunks)?;
+    let _guards = flights
+        .iter()
+        .map(|flight| {
+            flight
+                .lock()
+                .map_err(|_| "source chunk flight lock was poisoned".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    scheduler().current(&batch, request.batch_generation)?;
     let frame = request.plane.frame();
     let pool = decode_pool();
     let group_size = request
@@ -138,13 +265,12 @@ pub fn read_plane(
             .map(|group| {
                 // JSON keeps the established array wire shape. This is the sole conversion into
                 // the typed XYZ source boundary used below.
-                let chunks_xyz = group.iter().copied().map(Xyz::from).collect::<Vec<_>>();
                 layer_chunk_native_plane(
                     session,
                     request.layer_id,
                     request.level,
                     request.source_index,
-                    &chunks_xyz,
+                    group,
                     frame,
                     request.cut,
                 )
@@ -167,7 +293,9 @@ pub fn read_plane(
 
 #[cfg(test)]
 mod tests {
-    use newvolim_protocol::{Axis3, OrthogonalPlane};
+    use newvolim_protocol::{Axis3, DatasetId, OrthogonalPlane, SourceIdentity, Xyz};
+
+    use super::{ChunkScheduler, SourceSelector, SUPERSEDED_BATCH};
 
     #[test]
     fn planes_have_one_axis_per_role() {
@@ -187,5 +315,40 @@ mod tests {
                 xyz.into_array()
             );
         }
+    }
+
+    #[test]
+    fn scheduler_single_flights_typed_chunks_and_cancels_waiting_old_batches() {
+        let scheduler = ChunkScheduler::default();
+        let selector = SourceSelector {
+            layer_id: 7,
+            source: SourceIdentity {
+                dataset_id: DatasetId("cells".into()),
+                publication: newvolim_protocol::PinnedDatasetVersion::try_from(
+                    newvolim_protocol::DatasetVersion(1),
+                )
+                .unwrap(),
+                source_revision: "rev-2".into(),
+                layer_instance: "primary".into(),
+                timepoint: 3,
+            },
+            level: 1,
+            source_index: 0,
+        };
+        let chunks = [Xyz::new(2, 1, 0), Xyz::new(2, 1, 0)];
+        let first = scheduler.flights(&selector, &chunks).unwrap();
+        let second = scheduler.flights(&selector, &chunks).unwrap();
+        assert_eq!(first.len(), 1, "duplicates have one decode plan");
+        assert!(std::sync::Arc::ptr_eq(&first[0], &second[0]));
+
+        let old = scheduler
+            .begin(&selector, Some(OrthogonalPlane::Xy), 4)
+            .unwrap();
+        scheduler
+            .begin(&selector, Some(OrthogonalPlane::Xy), 5)
+            .unwrap();
+        assert_eq!(scheduler.current(&old, 4).unwrap_err(), SUPERSEDED_BATCH);
+        // Plane and volume streams share decode flights but not cancellation generations.
+        assert!(scheduler.begin(&selector, None, 1).is_ok());
     }
 }

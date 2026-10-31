@@ -18,7 +18,7 @@ use newvolim_portable::{
     },
     session::LocalSession,
 };
-use newvolim_protocol::{MovieOutputFormat, MovieRenderJobPayload, DEFAULT_3D_OBJECT_BUDGET};
+use newvolim_protocol::{MovieOutputFormat, MovieRenderJobPayload};
 use newvolim_scene::{ChannelState, ChannelVolumeMode, ChannelWindow, LayerId};
 use palace_frame::CameraControls;
 use serde_json::json;
@@ -43,7 +43,15 @@ pub fn run(context: MovieJobContext<'_>, payload: MovieRenderJobPayload) -> Resu
     if project.id != payload.project_id || project.revision != payload.project_revision {
         return Err("movie job project identity differs from its frozen project".into());
     }
-    let current_revision = crate::zarr_metadata_revision(context.input_root)?;
+    let primary_dataset = project.scene_keyframes[0]
+        .scene
+        .layers
+        .iter()
+        .find(|layer| layer.kind == newvolim_protocol::MovieLayerKind::Image)
+        .and_then(|layer| layer.source_dataset.as_deref())
+        .ok_or("movie primary image has no configured dataset identity")?;
+    let current_revision =
+        crate::published_scientific_revision(primary_dataset, context.input_root)?;
     if current_revision != project.dataset_revision {
         return Err("dataset metadata revision changed after this movie was captured".into());
     }
@@ -64,7 +72,11 @@ pub fn run(context: MovieJobContext<'_>, payload: MovieRenderJobPayload) -> Resu
             .source_revision
             .as_deref()
             .ok_or("movie image layer has no frozen dataset revision")?;
-        if crate::zarr_metadata_revision(root)? != expected {
+        let dataset = layer
+            .source_dataset
+            .as_deref()
+            .ok_or("movie image layer has no configured dataset identity")?;
+        if crate::published_scientific_revision(dataset, root)? != expected {
             return Err(format!(
                 "movie image layer {:?} changed after capture",
                 layer.source_dataset
@@ -79,16 +91,44 @@ pub fn run(context: MovieJobContext<'_>, payload: MovieRenderJobPayload) -> Resu
     let temporary_path = artifacts.join(format!(".{}.partial", payload.filename));
     remove_path(&temporary_path)?;
 
-    let mut session = LocalSession::default();
-    let summary = session
-        .open_local_omezarr(context.input_root)
-        .map_err(|error| error.to_string())?;
-    session
-        .prepare_default_portable_image_layer()
-        .map_err(|error| error.to_string())?;
-    for root in context.additional_input_roots {
+    let primary_id = captured_images[0]
+        .source_dataset
+        .as_deref()
+        .ok_or("movie primary image has no configured dataset identity")?;
+    let mut session = crate::published_scientific_session(primary_id, context.input_root)?;
+    let summary = session.summary();
+    for (layer, root) in captured_images
+        .iter()
+        .skip(1)
+        .zip(context.additional_input_roots)
+    {
+        let dataset_id = layer
+            .source_dataset
+            .as_deref()
+            .ok_or("movie image layer has no configured dataset identity")?;
+        let source_revision = layer
+            .source_revision
+            .as_deref()
+            .ok_or("movie image layer has no frozen dataset revision")?;
+        let (stable_dataset_id, publication, current_revision) =
+            crate::published_scientific_source_identity(dataset_id, root)?;
+        if current_revision != source_revision {
+            return Err(format!(
+                "movie source revision changed for {dataset_id}: {current_revision}"
+            ));
+        }
+        let instance_id = layer
+            .stable_key
+            .strip_prefix("image:")
+            .unwrap_or(&layer.stable_key);
         session
-            .add_portable_image_layer(root)
+            .add_portable_image_layer_instance_with_publication(
+                root,
+                stable_dataset_id,
+                publication,
+                source_revision.to_owned(),
+                instance_id.to_owned(),
+            )
             .map_err(|error| format!("add movie image layer {}: {error}", root.display()))?;
     }
     let shape = summary
@@ -128,31 +168,17 @@ pub fn run(context: MovieJobContext<'_>, payload: MovieRenderJobPayload) -> Resu
             let scene = project
                 .evaluate_output_frame(frame_index, &payload.settings)
                 .map_err(|error| error.to_string())?;
-            apply_scene(&mut session, &scene)?;
-            let visible_annotations = context
-                .annotations
-                .iter()
-                .filter(|layer| {
-                    scene
-                        .layers
-                        .iter()
-                        .find(|state| {
-                            state.stable_key == format!("annotation:{}", layer.id)
-                                || state.stable_key == format!("annotation:primary:{}", layer.id)
-                        })
-                        .map_or(layer.visible, |state| state.visible)
-                })
-                .flat_map(|layer| layer.annotations.iter().cloned())
-                .collect::<Vec<_>>();
-            session
-                .set_qupath_annotations(&visible_annotations)
-                .map_err(|error| error.to_string())?;
-            let markers = feature_store.object_markers(
+            let prepared = crate::prepare_frozen_scientific_scene(
+                session,
+                &scene,
+                context.annotations,
+                &feature_store,
                 context.feature_root,
-                &scene.object_overlays,
-                spacing,
-                DEFAULT_3D_OBJECT_BUDGET,
             )?;
+            session = prepared
+                .session
+                .ok_or("prepared movie frame has no image session")?;
+            let markers = prepared.markers;
             let normalized_focus = std::array::from_fn(|axis| {
                 (scene.camera.focus_xyz[axis] / shape[axis].max(1) as f64).clamp(0.0, 1.0) as f32
             });

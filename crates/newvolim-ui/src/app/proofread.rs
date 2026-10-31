@@ -144,8 +144,14 @@ fn conflict_message(action: &str, message: &str) -> String {
 impl Session {
     /// The label layer the Proofread tab acts on.
     pub(super) fn proof_layer(self) -> Option<LabelUiState> {
-        let wanted = self.proofread.with_untracked(|state| state.layer.clone());
-        Self::pick_proof_layer(&self.label_layers.get_untracked(), wanted.as_deref())
+        let wanted = self
+            .measurements
+            .proofread
+            .with_untracked(|state| state.layer.clone());
+        Self::pick_proof_layer(
+            &self.features.label_layers.get_untracked(),
+            wanted.as_deref(),
+        )
     }
 
     pub(super) fn pick_proof_layer(
@@ -161,7 +167,7 @@ impl Session {
 
     /// Whether "show fragments" applies to tiles of label `name`.
     pub(super) fn shows_fragments(self, name: &str) -> bool {
-        self.label_layers.with(|layers| {
+        self.features.label_layers.with(|layers| {
             layers
                 .iter()
                 .find(|layer| layer.summary.name == name)
@@ -171,10 +177,10 @@ impl Session {
 
     pub(super) fn set_proof_tool(self, tool: Option<ProofTool>) {
         if tool.is_some() {
-            self.annotation_tool.set(AnnotationTool::Select);
-            self.annotation_draft.set(Vec::new());
+            self.annotations.tool.set(AnnotationTool::Select);
+            self.annotations.draft.set(Vec::new());
         }
-        self.proofread.update(|state| {
+        self.measurements.proofread.update(|state| {
             state.tool = tool;
             state.merge_first = None;
             if tool != Some(ProofTool::Split) {
@@ -188,7 +194,7 @@ impl Session {
 
     fn proof_message(self, message: impl Into<String>) {
         let message = message.into();
-        self.proofread.update(|state| {
+        self.measurements.proofread.update(|state| {
             state.message = Some(message);
             state.busy = false;
         });
@@ -203,7 +209,8 @@ impl Session {
     }
 
     fn proof_revision(self, name: &str) -> u64 {
-        self.label_layers
+        self.features
+            .label_layers
             .get_untracked()
             .iter()
             .find(|layer| layer.summary.name == name)
@@ -221,12 +228,17 @@ impl Session {
 
     /// Select mask `id`; mapped layers also fetch the segment's fragment count.
     pub(super) fn select_proof_segment(self, name: String, id: u64) {
-        let has_map = self.label_layers.get_untracked().iter().any(|layer| {
-            layer.summary.name == name
-                && (layer.summary.has_segment_map
-                    || layer.segment_map.as_ref().is_some_and(|map| map.present))
-        });
-        self.proofread.update(|state| {
+        let has_map = self
+            .features
+            .label_layers
+            .get_untracked()
+            .iter()
+            .any(|layer| {
+                layer.summary.name == name
+                    && (layer.summary.has_segment_map
+                        || layer.segment_map.as_ref().is_some_and(|map| map.present))
+            });
+        self.measurements.proofread.update(|state| {
             state.layer = Some(name.clone());
             state.selected = (id != 0).then_some(id);
             state.selected_fragments = None;
@@ -238,7 +250,7 @@ impl Session {
                 format!("Selected label ID {id}")
             });
         });
-        self.label_layers.update(|layers| {
+        self.features.label_layers.update(|layers| {
             if let Some(layer) = layers.iter_mut().find(|layer| layer.summary.name == name) {
                 layer.additional_selected.clear();
                 if id == 0 {
@@ -258,21 +270,24 @@ impl Session {
                         display_entity: typed_display_entity(
                             &layer.summary,
                             id,
-                            self.timepoint.get_untracked(),
+                            self.workspace.timepoint.get_untracked(),
                         ),
                         related_entities: Default::default(),
                     });
                 }
             }
         });
-        self.feature_generation.update(|v| *v = v.wrapping_add(1));
+        self.measurements
+            .feature_generation
+            .update(|v| *v = v.wrapping_add(1));
         if self
+            .features
             .label_layers
             .get_untracked()
             .iter()
             .any(|layer| layer.summary.name == name && layer.highlight_selected_3d)
         {
-            self.object_marker_cache.set_value(None);
+            self.measurements.object_marker_cache.set_value(None);
             self.request_volume();
         }
         if id == 0 {
@@ -292,7 +307,7 @@ impl Session {
         };
         spawn_local(async move {
             match get_json::<SegmentInfo>(&url).await {
-                Ok(info) => self.proofread.update(|state| {
+                Ok(info) => self.measurements.proofread.update(|state| {
                     if state.layer.as_deref() == Some(name.as_str())
                         && state.selected == Some(info.segment)
                     {
@@ -309,12 +324,17 @@ impl Session {
     /// Reflect the latest member of a multi-selection in the Mask ribbon without replacing the
     /// retained label selection set.
     pub(super) fn sync_proof_selection_target(self, name: &str, id: Option<u64>) {
-        let has_map = self.label_layers.get_untracked().iter().any(|layer| {
-            layer.summary.name == name
-                && (layer.summary.has_segment_map
-                    || layer.segment_map.as_ref().is_some_and(|map| map.present))
-        });
-        self.proofread.update(|state| {
+        let has_map = self
+            .features
+            .label_layers
+            .get_untracked()
+            .iter()
+            .any(|layer| {
+                layer.summary.name == name
+                    && (layer.summary.has_segment_map
+                        || layer.segment_map.as_ref().is_some_and(|map| map.present))
+            });
+        self.measurements.proofread.update(|state| {
             state.layer = Some(name.to_owned());
             state.selected = id;
             state.selected_fragments = None;
@@ -334,12 +354,14 @@ impl Session {
     /// Show only segment `id` of label `name`.
     pub(super) fn isolate_proof_segment(self, name: String, id: u64) {
         self.select_proof_segment(name.clone(), id);
-        self.label_layers.update(|layers| {
+        self.features.label_layers.update(|layers| {
             if let Some(layer) = layers.iter_mut().find(|layer| layer.summary.name == name) {
                 layer.isolate = true;
             }
         });
-        self.feature_generation.update(|v| *v = v.wrapping_add(1));
+        self.measurements
+            .feature_generation
+            .update(|v| *v = v.wrapping_add(1));
     }
 
     /// A click on the proofread layer while a proofreading tool is active. Returns whether the
@@ -351,10 +373,14 @@ impl Session {
         xyz: [u32; 3],
         additive: bool,
     ) -> bool {
-        let Some(tool) = self.proofread.with_untracked(|state| state.tool) else {
+        let Some(tool) = self
+            .measurements
+            .proofread
+            .with_untracked(|state| state.tool)
+        else {
             return false;
         };
-        if self.annotation_tool.get_untracked() != AnnotationTool::Select
+        if self.annotations.tool.get_untracked() != AnnotationTool::Select
             || self
                 .proof_layer()
                 .is_none_or(|layer| layer.summary.name != name)
@@ -373,16 +399,22 @@ impl Session {
                 if id == 0 {
                     return true;
                 }
-                match self.proofread.with_untracked(|state| state.merge_first) {
+                match self
+                    .measurements
+                    .proofread
+                    .with_untracked(|state| state.merge_first)
+                {
                     None => {
-                        self.proofread.update(|state| {
+                        self.measurements.proofread.update(|state| {
                             state.merge_first = Some(id);
                             state.message = Some(format!("Merge {id} with: click segment B"));
                         });
                         self.select_proof_segment(name.to_owned(), id);
                     }
                     Some(first) if first != id => {
-                        self.proofread.update(|state| state.merge_first = None);
+                        self.measurements
+                            .proofread
+                            .update(|state| state.merge_first = None);
                         self.proof_merge(name.to_owned(), first, id);
                     }
                     Some(_) => {}
@@ -404,7 +436,10 @@ impl Session {
             self.proof_message("Split seeds must lie inside a segment");
             return;
         }
-        let segment = self.proofread.with_untracked(|state| state.split_segment);
+        let segment = self
+            .measurements
+            .proofread
+            .with_untracked(|state| state.split_segment);
         if segment.is_some_and(|segment| segment != id) {
             self.proof_message(format!(
                 "That point is in segment {id}; the split seeds are in segment {}",
@@ -413,7 +448,7 @@ impl Session {
             return;
         }
         let first = segment.is_none();
-        self.proofread.update(|state| {
+        self.measurements.proofread.update(|state| {
             state.split_segment = Some(id);
             match state.side {
                 SeedSide::A => state.seeds_a.push(xyz),
@@ -441,10 +476,11 @@ impl Session {
 
     /// Start split mode with the point `xyz` of segment `id` as the first A seed.
     pub(super) fn start_split_at(self, name: String, id: u64, xyz: [u32; 3]) {
-        self.proofread
+        self.measurements
+            .proofread
             .update(|state| state.layer = Some(name.clone()));
         self.set_proof_tool(Some(ProofTool::Split));
-        self.proofread.update(|state| {
+        self.measurements.proofread.update(|state| {
             state.split_segment = None;
             state.seeds_a.clear();
             state.seeds_b.clear();
@@ -454,7 +490,7 @@ impl Session {
     }
 
     pub(super) fn cancel_split(self) {
-        self.proofread.update(|state| {
+        self.measurements.proofread.update(|state| {
             state.split_segment = None;
             state.seeds_a.clear();
             state.seeds_b.clear();
@@ -473,7 +509,9 @@ impl Session {
             a,
             b,
         };
-        self.proofread.update(|state| state.busy = true);
+        self.measurements
+            .proofread
+            .update(|state| state.busy = true);
         spawn_local(async move {
             match post_json::<serde_json::Value, _>(&url, &request).await {
                 Ok(response) => {
@@ -498,7 +536,11 @@ impl Session {
 
     /// Merge segment `id` into the selected segment.
     pub(super) fn merge_with_selected(self, name: String, id: u64) {
-        match self.proofread.with_untracked(|state| state.selected) {
+        match self
+            .measurements
+            .proofread
+            .with_untracked(|state| state.selected)
+        {
             Some(selected) if selected != id => self.proof_merge(name, selected, id),
             Some(_) => self.proof_message("That is the selected segment"),
             None => self.proof_message("Select a segment first"),
@@ -510,7 +552,7 @@ impl Session {
             return;
         };
         let name = layer.summary.name.clone();
-        let (segment, seeds_a, seeds_b) = self.proofread.with_untracked(|state| {
+        let (segment, seeds_a, seeds_b) = self.measurements.proofread.with_untracked(|state| {
             (
                 state.split_segment,
                 state.seeds_a.clone(),
@@ -524,15 +566,20 @@ impl Session {
         let Some(url) = self.proof_url(&name, "/split") else {
             return;
         };
-        let zyx = |seeds: Vec<[u32; 3]>| seeds.into_iter().map(|[x, y, z]| [z, y, x]).collect();
+        let zyx = |seeds: Vec<[u32; 3]>| {
+            seeds
+                .into_iter()
+                .map(|[x, y, z]| newvolim_protocol::SegmentSeedRef::Voxel([z, y, x]))
+                .collect()
+        };
         let request = SegmentSplitRequest {
             expected_revision: self.proof_revision(&name),
             segment,
             seeds_a: zyx(seeds_a),
             seeds_b: zyx(seeds_b),
-            t: self.timepoint.get_untracked(),
+            t: self.workspace.timepoint.get_untracked(),
         };
-        self.proofread.update(|state| {
+        self.measurements.proofread.update(|state| {
             state.busy = true;
             state.message = Some("Splitting…".into());
         });
@@ -540,7 +587,7 @@ impl Session {
             match post_json::<SegmentSplitResponse, _>(&url, &request).await {
                 Ok(response) => {
                     self.set_segment_map_status(&name, response.status.clone());
-                    self.proofread.update(|state| {
+                    self.measurements.proofread.update(|state| {
                         state.split_segment = None;
                         state.seeds_a.clear();
                         state.seeds_b.clear();
@@ -567,10 +614,13 @@ impl Session {
         };
         let request = SegmentDetachRequest {
             expected_revision: self.proof_revision(&name),
-            point: [z, y, x],
-            t: self.timepoint.get_untracked(),
+            fragment: None,
+            point: Some([z, y, x]),
+            t: self.workspace.timepoint.get_untracked(),
         };
-        self.proofread.update(|state| state.busy = true);
+        self.measurements
+            .proofread
+            .update(|state| state.busy = true);
         spawn_local(async move {
             match post_json::<serde_json::Value, _>(&url, &request).await {
                 Ok(response) => {
@@ -607,7 +657,7 @@ impl Session {
             return;
         };
         let name = layer.summary.name.clone();
-        let (locked, selected, conflict) = self.proofread.with_untracked(|state| {
+        let (locked, selected, conflict) = self.measurements.proofread.with_untracked(|state| {
             (
                 state.paint_lock_target,
                 state.selected,
@@ -620,7 +670,7 @@ impl Session {
                 return;
             };
             let Some(entity) =
-                typed_display_entity(&layer.summary, id, self.timepoint.get_untracked())
+                typed_display_entity(&layer.summary, id, self.workspace.timepoint.get_untracked())
             else {
                 self.proof_message("This layer has no typed display identity to lock");
                 return;
@@ -632,8 +682,8 @@ impl Session {
         let request = LabelPaintRequest {
             expected_revision: self.proof_revision(&name),
             plane,
-            cut: self.crosshair.get_untracked()[plane.axes().2],
-            timepoint: self.timepoint.get_untracked(),
+            cut: self.workspace.crosshair.get_untracked()[plane.axes().2],
+            timepoint: self.workspace.timepoint.get_untracked(),
             sample_xyz,
             target,
             diameter_level_zero,
@@ -644,14 +694,14 @@ impl Session {
             return;
         };
         let url = label_paint_url(&self.origin.get_untracked(), &dataset, &name);
-        self.proofread.update(|state| {
+        self.measurements.proofread.update(|state| {
             state.busy = true;
             state.message = Some("Painting label…".into());
         });
         spawn_local(async move {
             match post_json::<LabelPaintResponse, _>(&url, &request).await {
                 Ok(response) => {
-                    self.label_layers.update(|layers| {
+                    self.features.label_layers.update(|layers| {
                         if let Some(status) = layers
                             .iter_mut()
                             .find(|layer| layer.summary.name == name)
@@ -680,7 +730,7 @@ impl Session {
                     );
                     if let Ok(value) = get_json::<LabelInspection>(&inspect_url).await {
                         self.select_proof_segment(name.clone(), value.id);
-                        self.label_layers.update(|layers| {
+                        self.features.label_layers.update(|layers| {
                             if let Some(layer) =
                                 layers.iter_mut().find(|layer| layer.summary.name == name)
                             {
@@ -691,7 +741,8 @@ impl Session {
                     self.refresh_segment_maps(false);
                     self.tile_generation
                         .update(|value| *value = value.wrapping_add(1));
-                    self.feature_generation
+                    self.measurements
+                        .feature_generation
                         .update(|value| *value = value.wrapping_add(1));
                     self.request_orthogonal();
                     self.request_volume();
@@ -715,7 +766,9 @@ impl Session {
             expected_revision: self.proof_revision(&name),
         };
         let action = if redo { "Redo" } else { "Undo" };
-        self.proofread.update(|state| state.busy = true);
+        self.measurements
+            .proofread
+            .update(|state| state.busy = true);
         spawn_local(async move {
             match post_json::<serde_json::Value, _>(&url, &request).await {
                 Ok(response) => {
@@ -731,7 +784,10 @@ impl Session {
                         .map(|v| v.to_string())
                         .unwrap_or_default();
                     self.proof_message(format!("{action} done (segments {op})"));
-                    let selected = self.proofread.with_untracked(|state| state.selected);
+                    let selected = self
+                        .measurements
+                        .proofread
+                        .with_untracked(|state| state.selected);
                     if let Some(selected) = selected {
                         self.select_proof_segment(name, selected);
                     }
@@ -746,7 +802,10 @@ impl Session {
         if self.proof_layer().is_none() {
             return false;
         }
-        let tool = self.proofread.with_untracked(|state| state.tool);
+        let tool = self
+            .measurements
+            .proofread
+            .with_untracked(|state| state.tool);
         let key = ev.key();
         let plain = !(ev.ctrl_key() || ev.meta_key() || ev.alt_key());
         if (ev.ctrl_key() || ev.meta_key()) && tool.is_some() {
@@ -770,7 +829,7 @@ impl Session {
                     return true;
                 }
                 "Escape" => {
-                    let pending = self.proofread.with_untracked(|state| {
+                    let pending = self.measurements.proofread.with_untracked(|state| {
                         !state.seeds_a.is_empty() || !state.seeds_b.is_empty()
                     });
                     if pending {
@@ -779,11 +838,15 @@ impl Session {
                     }
                 }
                 "a" | "A" => {
-                    self.proofread.update(|state| state.side = SeedSide::A);
+                    self.measurements
+                        .proofread
+                        .update(|state| state.side = SeedSide::A);
                     return true;
                 }
                 "b" | "B" => {
-                    self.proofread.update(|state| state.side = SeedSide::B);
+                    self.measurements
+                        .proofread
+                        .update(|state| state.side = SeedSide::B);
                     return true;
                 }
                 _ => {}
@@ -791,6 +854,7 @@ impl Session {
         }
         if key == "Escape" && tool == Some(ProofTool::Merge) {
             if self
+                .measurements
                 .proofread
                 .with_untracked(|state| state.merge_first.is_some())
             {
@@ -816,7 +880,7 @@ impl Session {
         }
         if key.eq_ignore_ascii_case("f") {
             if let Some(name) = self.proof_layer().map(|layer| layer.summary.name) {
-                self.label_layers.update(|layers| {
+                self.features.label_layers.update(|layers| {
                     if let Some(layer) = layers.iter_mut().find(|layer| layer.summary.name == name)
                     {
                         layer.show_fragments = !layer.show_fragments;
@@ -834,11 +898,11 @@ impl Session {
 #[component]
 pub fn ProofreadTab() -> impl IntoView {
     let session = expect_context::<Session>();
-    let state = session.proofread;
-    let layers = move || session.label_layers.get();
+    let state = session.measurements.proofread;
+    let layers = move || session.features.label_layers.get();
     let current = move || {
         let wanted = state.with(|s| s.layer.clone());
-        Session::pick_proof_layer(&session.label_layers.get(), wanted.as_deref())
+        Session::pick_proof_layer(&session.features.label_layers.get(), wanted.as_deref())
     };
     // A normal image click can select a visible label before the Mask layer chooser has
     // followed it. Display actions should follow that real selection instead of silently acting
@@ -880,7 +944,7 @@ pub fn ProofreadTab() -> impl IntoView {
                     || (!matches!(tool, ProofTool::Select | ProofTool::Paint) && !can_edit_map())
                     || (tool == ProofTool::Split && !can_split())
                 class:active=move || state.with(|s| s.tool == Some(tool))
-                    && session.annotation_tool.get() == AnnotationTool::Select
+                    && session.annotations.tool.get() == AnnotationTool::Select
                 on:click=move |_| {
                     let active = state.with_untracked(|s| s.tool == Some(tool));
                     session.set_proof_tool(if active { None } else { Some(tool) });
@@ -892,7 +956,7 @@ pub fn ProofreadTab() -> impl IntoView {
             <RibbonGroupView label="Layer">
                 <select aria-label="Label layer" on:change=move |ev| {
                     let name = event_target_value(&ev);
-                    let selected = session.label_layers.with_untracked(|layers| {
+                    let selected = session.features.label_layers.with_untracked(|layers| {
                         layers.iter().find(|layer| layer.summary.name == name)
                             .and_then(|layer| layer.selected.as_ref().map(|selected| selected.id))
                     });
@@ -901,12 +965,12 @@ pub fn ProofreadTab() -> impl IntoView {
                         s.selected = selected;
                         s.selected_fragments = None;
                     });
-                    session.label_layers.update(|layers| {
+                    session.features.label_layers.update(|layers| {
                         if let Some(layer) = layers.iter_mut().find(|layer| layer.summary.name == name) {
                             layer.visible = true;
                         }
                     });
-                    session.feature_generation.update(|v| *v = v.wrapping_add(1));
+                    session.measurements.feature_generation.update(|v| *v = v.wrapping_add(1));
                 }>
                     {move || {
                         let selected = current().map(|layer| layer.summary.name);

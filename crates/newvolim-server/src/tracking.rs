@@ -13,8 +13,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
+pub use newvolim_protocol::{
+    BandBin, BandResponse, DetectionPoint, LineageComponent, LineageResponse, LineageTrack,
+    ResolvedTrackingObject as Resolved, SeriesPoint, TrackDetail, TrackEdge, TrackSeries,
+    TrackStat, TrackingSummary, TrailEvent, TrailSegment, TrailsResponse,
+};
 use ngff_label_map::TrackingIdentityState;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 /// Link kinds as the tracker encodes them in the links table's `kind` column. The server passes
 /// kinds through as numbers; the names are for readers and tests.
@@ -55,14 +60,6 @@ pub struct TrackingExtension {
     /// lineage). Native tables hold numbers only, so names ride in the extension.
     #[serde(default)]
     pub names: BTreeMap<String, String>,
-}
-
-/// One edge between two tracks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TrackEdge {
-    pub track: u64,
-    pub kind: u8,
 }
 
 /// One track: its detections in time order and its neighbours in the lineage graph.
@@ -580,190 +577,6 @@ impl TrackingSet {
         }
         per_row
     }
-}
-
-/// Statistic of a track-level gate.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum TrackStat {
-    Mean,
-    Min,
-    Max,
-    First,
-    Last,
-    /// Last minus first: the response over the track's lifetime.
-    Delta,
-    /// Number of detections; the column is ignored.
-    Length,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TrackingSummary {
-    pub detections: String,
-    pub label: Option<String>,
-    pub track_label: Option<String>,
-    pub track_column: String,
-    pub time_column: Option<String>,
-    pub elapsed_column: Option<String>,
-    pub linker: Option<String>,
-    pub tracks: usize,
-    pub branching_tracks: usize,
-    pub has_drift: bool,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LineageTrack {
-    pub track_id: u64,
-    /// Generations from the requested track: negative for ancestors.
-    pub generation: i32,
-    pub t_start: u32,
-    pub t_end: u32,
-    pub detections: usize,
-    pub parents: Vec<TrackEdge>,
-    pub children: Vec<TrackEdge>,
-    pub start_reason: Option<u8>,
-    pub end_reason: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LineageResponse {
-    /// Canonical identity of the connected component. `root` is merely the requested track.
-    pub lineage_id: u64,
-    pub root: u64,
-    pub tracks: Vec<LineageTrack>,
-    pub truncated: bool,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LineageComponent {
-    /// The earliest track of the component (ties: smallest id).
-    pub root: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub root_name: Option<String>,
-    pub tracks: usize,
-    pub branch_events: usize,
-    pub division_events: usize,
-    pub bubbles: usize,
-    pub t_start: u32,
-    pub t_end: u32,
-    /// User classifications are sparse and kept outside the immutable tracking table.
-    pub annotated_divisions: usize,
-    pub both: usize,
-    pub one: usize,
-    pub neither: usize,
-    pub uncertain: usize,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub properties: BTreeMap<String, newvolim_protocol::LineagePropertyValue>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DetectionPoint {
-    pub row: usize,
-    pub id: Option<u64>,
-    pub t: u32,
-    pub x: f64,
-    pub y: f64,
-    pub z: f64,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TrackDetail {
-    pub track_id: u64,
-    pub t_start: u32,
-    pub t_end: u32,
-    pub start_reason: Option<u8>,
-    pub end_reason: Option<u8>,
-    pub parents: Vec<TrackEdge>,
-    pub children: Vec<TrackEdge>,
-    pub detections: Vec<DetectionPoint>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Resolved {
-    pub id: u64,
-    pub row: usize,
-    pub track_id: u64,
-    pub t: u32,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TrailSegment {
-    pub track: u64,
-    /// `None` for the track's own path; a link kind for a connector into it from a parent, or
-    /// `3` (gap) across missed frames inside the track.
-    pub kind: Option<u8>,
-    /// `[t, z, y, x]`, level-0 voxels.
-    pub points: Vec<[f64; 4]>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TrailsResponse {
-    pub t: u32,
-    /// Tracks in view before the `max` cap.
-    pub total_tracks: usize,
-    pub drift_applied: bool,
-    pub segments: Vec<TrailSegment>,
-    /// Divisions and merges inside the window.
-    pub events: Vec<TrailEvent>,
-}
-
-/// A lineage event a trail passes through: a division (`kind` 1) at the dividing track's last
-/// detection, or a merge (`kind` 2) at the merged track's first detection.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TrailEvent {
-    /// The dividing track, or the track a merge produced.
-    pub track: u64,
-    pub kind: u8,
-    /// `[t, z, y, x]`, level-0 voxels.
-    pub at: [f64; 4],
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SeriesPoint {
-    pub t: u32,
-    pub elapsed: Option<f64>,
-    pub value: Option<f64>,
-    pub id: Option<u64>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TrackSeries {
-    pub track_id: u64,
-    pub points: Vec<SeriesPoint>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BandBin {
-    pub t: u32,
-    pub count: usize,
-    pub p10: f64,
-    pub p50: f64,
-    pub p90: f64,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BandResponse {
-    pub tracks: usize,
-    pub bins: Vec<BandBin>,
-    pub lines: Vec<TrackSeries>,
 }
 
 #[cfg(test)]

@@ -93,6 +93,7 @@ mod tests {
         overlay_of: Option<&str>,
     ) -> DatasetListEntry {
         DatasetListEntry {
+            dataset_id: newvolim_protocol::DatasetId(name.into()),
             name: name.into(),
             source_id: source.into(),
             path: path.iter().map(|part| (*part).into()).collect(),

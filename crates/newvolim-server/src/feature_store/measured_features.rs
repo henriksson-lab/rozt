@@ -4,11 +4,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
-#[derive(Serialize)]
-pub struct FeatureSeries {
-    pub column: String,
-    pub lines: Vec<crate::tracking::TrackSeries>,
-}
+pub use newvolim_protocol::FeatureSeries;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

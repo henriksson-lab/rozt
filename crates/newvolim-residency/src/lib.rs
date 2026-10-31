@@ -18,6 +18,8 @@ pub mod points;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
+use futures::channel::oneshot;
+use newvolim_protocol::{SourceIdentity, Xyz};
 use palace_core::gpu::{
     scene_dvr_dispatch, PortableChunkGrid, PortableDvrPageFrameInput, PortableDvrSceneChannel,
     PortableDvrSceneFrameInput, PortableDvrSceneLayer, PortableDvrSceneResidency,
@@ -78,8 +80,7 @@ fn identity_scene_to_source() -> [[f32; 4]; 3] {
 #[serde(rename_all = "camelCase")]
 pub struct PlanLayer {
     pub layer_id: u64,
-    #[serde(default)]
-    pub source_key: String,
+    pub source: SourceIdentity,
     #[serde(default)]
     pub scalar_encoding: u32,
     pub level: u32,
@@ -124,13 +125,24 @@ pub struct SourcePlan {
 #[serde(rename_all = "camelCase")]
 pub struct SourcePlanLayer {
     pub layer_id: u64,
-    pub source_key: String,
+    pub source: SourceIdentity,
     /// 0 = unsigned word, 1 = IEEE float32.
     pub scalar_encoding: u32,
     pub level: u32,
     pub dimensions_xyz: [u32; 3],
     pub chunk_shape_xyz: [u32; 3],
+    /// Chosen-level source voxel coordinates to the session's physical world coordinates.
+    #[serde(default = "identity_voxel_to_world")]
+    pub voxel_to_world: [[f64; 4]; 3],
     pub channels: Vec<SourcePlanChannel>,
+}
+
+fn identity_voxel_to_world() -> [[f64; 4]; 3] {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+    ]
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -146,8 +158,7 @@ pub struct SourcePlanChannel {
 #[serde(rename_all = "camelCase")]
 pub struct ChunkRequest {
     pub layer_id: u64,
-    #[serde(default)]
-    pub source_key: String,
+    pub source: SourceIdentity,
     pub level: u32,
     pub source_index: u32,
     /// Source scalar contract: 0 = unsigned word, 1 = IEEE float32. It is part of cache identity
@@ -157,7 +168,7 @@ pub struct ChunkRequest {
     pub ordinal: u32,
     pub chunk_index: u32,
     /// The chunk's grid coordinate, which is what the server's chunk planner takes.
-    pub chunk_xyz: [u32; 3],
+    pub chunk_xyz: Xyz<u32>,
 }
 
 /// What one absorption of the shader's request buffer decided.
@@ -176,7 +187,7 @@ pub enum StepOutcome {
 /// absent: LUT edits must reuse the same source values.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ChunkKey {
-    pub source: String,
+    pub source: SourceIdentity,
     pub level: u32,
     pub source_index: u32,
     pub scalar_encoding: u32,
@@ -200,6 +211,7 @@ struct ChunkCacheInner {
     order: VecDeque<ChunkKey>,
     pinned: HashMap<ChunkKey, u32>,
     in_flight: HashSet<ChunkKey>,
+    waiters: HashMap<ChunkKey, Vec<oneshot::Sender<bool>>>,
     total_words: usize,
     budget_words: usize,
     hits: u64,
@@ -225,13 +237,8 @@ impl ChunkCache {
     }
 
     pub fn key(request: &ChunkRequest) -> ChunkKey {
-        let source = if request.source_key.is_empty() {
-            format!("legacy-layer:{}", request.layer_id)
-        } else {
-            request.source_key.clone()
-        };
         ChunkKey {
-            source,
+            source: request.source.clone(),
             level: request.level,
             source_index: request.source_index,
             scalar_encoding: request.scalar_encoding,
@@ -271,6 +278,7 @@ impl ChunkCache {
         let key = Self::key(request);
         let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
         inner.in_flight.remove(&key);
+        notify_chunk_waiters(&mut inner, &key, true);
         if let Some(previous) = inner.words.insert(key.clone(), words.into()) {
             inner.total_words -= previous.len();
             inner.order.retain(|k| *k != key);
@@ -304,11 +312,10 @@ impl ChunkCache {
     }
 
     pub fn abandon_fetch(&self, request: &ChunkRequest) {
-        self.inner
-            .lock()
-            .expect("chunk cache lock poisoned")
-            .in_flight
-            .remove(&Self::key(request));
+        let key = Self::key(request);
+        let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
+        inner.in_flight.remove(&key);
+        notify_chunk_waiters(&mut inner, &key, false);
     }
 
     pub fn is_in_flight(&self, request: &ChunkRequest) -> bool {
@@ -317,6 +324,25 @@ impl ChunkCache {
             .expect("chunk cache lock poisoned")
             .in_flight
             .contains(&Self::key(request))
+    }
+
+    /// Wait for the owner of this exact immutable chunk fetch. This is notification-driven so
+    /// hidden panes do not wake the browser every 10 ms while another pane owns the request.
+    pub async fn wait_fetch(&self, request: &ChunkRequest) -> bool {
+        let key = Self::key(request);
+        let receiver = {
+            let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
+            if inner.words.contains_key(&key) {
+                return true;
+            }
+            if !inner.in_flight.contains(&key) {
+                return false;
+            }
+            let (sender, receiver) = oneshot::channel();
+            inner.waiters.entry(key).or_default().push(sender);
+            receiver
+        };
+        receiver.await.unwrap_or(false)
     }
 
     pub fn pin(&self, request: &ChunkRequest) {
@@ -377,6 +403,14 @@ impl ChunkCache {
 fn touch(order: &mut VecDeque<ChunkKey>, key: &ChunkKey) {
     order.retain(|candidate| candidate != key);
     order.push_back(key.clone());
+}
+
+fn notify_chunk_waiters(inner: &mut ChunkCacheInner, key: &ChunkKey, inserted: bool) {
+    if let Some(waiters) = inner.waiters.remove(key) {
+        for waiter in waiters {
+            let _ = waiter.send(inserted);
+        }
+    }
 }
 
 struct ChannelLoop {
@@ -499,10 +533,11 @@ impl ClientResidency {
         let channel = &layer.channels[channel_loop.channel];
         let chunk_xyz = PortableChunkGrid::new(layer.dimensions_xyz, layer.chunk_shape_xyz)
             .and_then(|grid| grid.coordinate_of(chunk_index))
-            .unwrap_or([u32::MAX; 3]);
+            .map(Xyz::from)
+            .unwrap_or(Xyz::from([u32::MAX; 3]));
         ChunkRequest {
             layer_id: layer.layer_id,
-            source_key: layer.source_key.clone(),
+            source: layer.source.clone(),
             level: layer.level,
             source_index: channel.source_index,
             scalar_encoding: layer.scalar_encoding,
@@ -853,6 +888,19 @@ pub fn coarser_levels(levels: &[u32], level_counts: &[usize]) -> Option<Vec<u32>
 mod tests {
     use super::*;
 
+    fn source(dataset: &str, revision: &str, timepoint: u32) -> SourceIdentity {
+        SourceIdentity {
+            dataset_id: newvolim_protocol::DatasetId(dataset.into()),
+            publication: newvolim_protocol::PinnedDatasetVersion::try_from(
+                newvolim_protocol::DatasetVersion(1),
+            )
+            .unwrap(),
+            source_revision: revision.into(),
+            layer_instance: "primary".into(),
+            timepoint,
+        }
+    }
+
     fn plan(width: u32, height: u32) -> ScenePlan {
         ScenePlan {
             width,
@@ -873,7 +921,7 @@ mod tests {
             opacity_reference: 1.0,
             layers: vec![PlanLayer {
                 layer_id: 7,
-                source_key: "fixture/rev1/t0".into(),
+                source: source("fixture", "rev1", 0),
                 scalar_encoding: 0,
                 level: 0,
                 dimensions_xyz: [6, 4, 2],
@@ -960,7 +1008,10 @@ mod tests {
                     m.chunk_xyz
                 ))
                 .collect::<Vec<_>>(),
-            vec![(7, 0, 1, 0, 0, [0, 0, 0]), (7, 0, 1, 0, 3, [1, 0, 1])],
+            vec![
+                (7, 0, 1, 0, 0, Xyz::new(0, 0, 0)),
+                (7, 0, 1, 0, 3, Xyz::new(1, 0, 1)),
+            ],
             "planned in ascending chunk order, once each"
         );
         assert!(
@@ -1017,26 +1068,38 @@ mod tests {
     #[test]
     fn source_cache_survives_instance_reorder_but_not_source_revision_or_timepoint_change() {
         let cache = ChunkCache::new(64);
-        let source = ChunkRequest {
+        let request = ChunkRequest {
             layer_id: 1,
-            source_key: "source-A/rev1/t0".into(),
+            source: source("source-A", "rev1", 0),
             level: 0,
             source_index: 2,
             scalar_encoding: 0,
             ordinal: 0,
             chunk_index: 3,
-            chunk_xyz: [3, 0, 0],
+            chunk_xyz: Xyz::new(3, 0, 0),
         };
-        cache.insert(&source, vec![17, 29]);
-        let mut copy = source.clone();
+        cache.insert(&request, vec![17, 29]);
+        let mut copy = request.clone();
         copy.layer_id = 12;
         copy.ordinal = 3;
         assert_eq!(cache.get(&copy).as_deref(), Some([17, 29].as_slice()));
-        for different in ["source-B/rev1/t0", "source-A/rev2/t0", "source-A/rev1/t1"] {
-            copy.source_key = different.into();
+        for different in [
+            source("source-B", "rev1", 0),
+            source("source-A", "rev2", 0),
+            source("source-A", "rev1", 1),
+        ] {
+            copy.source = different;
             assert!(!cache.contains(&copy));
         }
-        copy = source.clone();
+        copy = request.clone();
+        copy.source.publication =
+            newvolim_protocol::PinnedDatasetVersion::try_from(newvolim_protocol::DatasetVersion(2))
+                .unwrap();
+        assert!(!cache.contains(&copy));
+        copy = request.clone();
+        copy.source.layer_instance = "comparison".into();
+        assert!(!cache.contains(&copy));
+        copy = request.clone();
         copy.source_index += 1;
         assert!(!cache.contains(&copy));
     }
@@ -1046,13 +1109,13 @@ mod tests {
         let cache = ChunkCache::new(10);
         let request = |chunk_index: u32| ChunkRequest {
             layer_id: 1,
-            source_key: "fixture/rev1/t0".into(),
+            source: source("fixture", "rev1", 0),
             level: 0,
             source_index: 0,
             scalar_encoding: 0,
             ordinal: 0,
             chunk_index,
-            chunk_xyz: [0; 3],
+            chunk_xyz: Xyz::from([0; 3]),
         };
         cache.insert(&request(1), vec![0; 4]);
         cache.insert(&request(2), vec![0; 4]);
@@ -1073,6 +1136,34 @@ mod tests {
         cache.insert(&request(1), vec![0; 4]);
         cache.insert(&request(1), vec![0; 6]);
         assert_eq!((cache.len(), cache.total_words()), (1, 6));
+    }
+
+    #[test]
+    fn chunk_fetch_waiters_are_notified_on_insert_or_abandon() {
+        futures::executor::block_on(async {
+            let cache = ChunkCache::new(16);
+            let request = ChunkRequest {
+                layer_id: 1,
+                source: source("fixture", "rev1", 0),
+                level: 0,
+                source_index: 0,
+                scalar_encoding: 0,
+                ordinal: 0,
+                chunk_index: 0,
+                chunk_xyz: Xyz::from([0; 3]),
+            };
+            assert!(cache.claim_fetch(&request));
+            let waiting = cache.wait_fetch(&request);
+            cache.insert(&request, vec![1]);
+            assert!(waiting.await);
+
+            let mut abandoned = request.clone();
+            abandoned.chunk_index = 1;
+            assert!(cache.claim_fetch(&abandoned));
+            let waiting = cache.wait_fetch(&abandoned);
+            cache.abandon_fetch(&abandoned);
+            assert!(!waiting.await);
+        });
     }
 
     #[test]

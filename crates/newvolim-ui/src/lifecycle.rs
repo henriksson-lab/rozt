@@ -1,5 +1,41 @@
 //! Generation-keyed asynchronous resource lifecycle.
 
+use std::{cell::Cell, rc::Rc};
+
+#[derive(Clone, Debug)]
+pub struct CancellationToken(Rc<Cell<bool>>);
+
+impl CancellationToken {
+    pub fn cancelled(&self) -> bool {
+        self.0.get()
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        if self.cancelled() {
+            Err("render request was superseded".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CancellationSource(CancellationToken);
+
+impl CancellationSource {
+    pub fn new() -> Self {
+        Self(CancellationToken(Rc::new(Cell::new(false))))
+    }
+
+    pub fn token(&self) -> CancellationToken {
+        self.0.clone()
+    }
+
+    pub fn cancel(&self) {
+        self.0 .0.set(true);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RequestToken(pub u64);
 
@@ -67,13 +103,8 @@ impl<K: Clone + Eq> ResourceLifecycle<K> {
             | ResourcePhase::Refining {
                 token: current,
                 key: current_key,
-            }
-            | ResourcePhase::Failed {
-                token: current,
-                key: current_key,
-                ..
             } => *current == token && current_key == key,
-            ResourcePhase::Idle => false,
+            ResourcePhase::Idle | ResourcePhase::Failed { .. } => false,
         }
     }
 
@@ -140,5 +171,28 @@ mod tests {
         let same_key_current_generation = lifecycle.request("same", "server");
         assert!(!lifecycle.presenting(same_key_old_generation, &"same"));
         assert!(lifecycle.presenting(same_key_current_generation, &"same"));
+    }
+
+    #[test]
+    fn failure_is_terminal_until_a_new_request() {
+        let mut lifecycle = ResourceLifecycle::default();
+        let failed = lifecycle.request("same", "server");
+        assert!(lifecycle.fail(failed, &"same", "broken".into()));
+        assert!(!lifecycle.accepts(failed, &"same"));
+        assert!(!lifecycle.presenting(failed, &"same"));
+        assert!(!lifecycle.refining(failed, &"same"));
+
+        let retry = lifecycle.request("same", "server");
+        assert!(lifecycle.presenting(retry, &"same"));
+    }
+
+    #[test]
+    fn cancellation_token_is_shared_and_monotonic() {
+        let source = CancellationSource::new();
+        let token = source.token();
+        assert!(token.check().is_ok());
+        source.cancel();
+        assert!(token.cancelled());
+        assert!(token.check().is_err());
     }
 }

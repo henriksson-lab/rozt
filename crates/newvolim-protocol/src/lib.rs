@@ -15,9 +15,11 @@ mod feature_contract;
 mod image_metadata;
 mod job_definition;
 mod job_launch;
+mod job_result;
 mod movie;
 mod placement;
 mod render_wire;
+mod scientific_wire;
 mod trace_graph;
 mod view;
 pub use trace_graph::*;
@@ -31,9 +33,11 @@ pub use feature_contract::*;
 pub use image_metadata::*;
 pub use job_definition::*;
 pub use job_launch::*;
+pub use job_result::*;
 pub use movie::*;
 pub use placement::*;
 pub use render_wire::*;
+pub use scientific_wire::*;
 pub use view::*;
 
 /// Browser-safe directory paths beneath one configured catalog source. Components are used
@@ -84,11 +88,15 @@ pub enum VolumeRenderIntent {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct JobSubmission {
     pub definition_id: String,
-    pub input_dataset: String,
+    pub input_dataset: DatasetId,
     /// Concrete publication generation pinned by typed batch admission. Zero is retained only for
     /// legacy V1 submissions which predate dataset versioning.
-    #[serde(default)]
-    pub input_dataset_version: DatasetVersion,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_legacy_optional_dataset_version"
+    )]
+    pub input_dataset_version: Option<DatasetVersion>,
     #[serde(default)]
     pub payload: serde_json::Value,
     #[serde(default)]
@@ -488,12 +496,151 @@ pub enum JobLifecycleState {
     Lost,
 }
 
+/// An input's scheduler-visible access. Writers are exclusive with every reader and writer of the
+/// same dataset; namespaces document the scientific data that will be published.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum DatasetAccess {
+    Read,
+    Write { namespaces: Vec<String> },
+}
+
+/// Durable, execution-ready locations for one pinned input. These are persisted with the pin so a
+/// scheduler never has to re-resolve a mutable catalog name after admission.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PinnedDatasetLocator {
+    pub image_root: std::path::PathBuf,
+    pub feature_root: std::path::PathBuf,
+}
+
+/// Complete durable identity of one dataset consumed by a job attempt.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PinnedDatasetInput {
+    pub dataset_id: DatasetId,
+    pub expected_version: PinnedDatasetVersion,
+    /// Empty only while decoding a V1 manifest; recovery hydrates it from `launch/input.json`
+    /// before the input reaches the scheduler.
+    #[serde(default)]
+    pub locator: PinnedDatasetLocator,
+    /// Immutable source generation recorded at admission. New jobs use the catalog publication
+    /// generation; V1 manifests are upgraded at the persistence boundary.
+    #[serde(default)]
+    pub source_revision: String,
+    pub access: DatasetAccess,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JobEvent {
+    Start,
+    ExecutionStarted,
+    Pause,
+    Resume,
+    ReviewReady,
+    PublicationStarted,
+    CancelRequested,
+    CleanupStarted,
+    FailureCleanupStarted,
+    CleanupFailed,
+    CleanupRetried,
+    Cancelled,
+    Succeeded,
+    Failed,
+    Lost,
+    RecoverQueued,
+    RecoverPublishing,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobCapabilities {
+    pub can_cancel: bool,
+    pub can_pause: bool,
+    pub can_resume: bool,
+    pub can_retry: bool,
+    pub can_retry_cleanup: bool,
+    pub can_clear: bool,
+    pub can_approve_review: bool,
+    pub can_reject_review: bool,
+}
+
+/// Exhaustive lifecycle reducer. Runtime code must express a state change as an event, so an
+/// asynchronous completion cannot silently replace a concurrent cancellation or terminal result.
+pub struct JobStateMachine;
+
+impl JobStateMachine {
+    pub const fn apply(
+        state: JobLifecycleState,
+        event: JobEvent,
+    ) -> Result<JobLifecycleState, &'static str> {
+        use JobEvent as E;
+        use JobLifecycleState as S;
+        match (state, event) {
+            (S::Accepted, E::Start) => Ok(S::Starting),
+            (S::Starting, E::ExecutionStarted) => Ok(S::Running),
+            (S::Running, E::Pause) => Ok(S::Paused),
+            (S::Paused, E::Resume) => Ok(S::Running),
+            (S::Starting | S::Running, E::ReviewReady) => Ok(S::AwaitingReview),
+            (S::Running | S::AwaitingReview, E::PublicationStarted) => Ok(S::Running),
+            (
+                S::Accepted | S::Starting | S::Running | S::Paused | S::AwaitingReview,
+                E::CancelRequested,
+            ) => Ok(S::Cancelling),
+            (S::Cancelling, E::CleanupStarted) => Ok(S::Cleaning),
+            (S::Accepted | S::Starting | S::Running | S::Paused, E::FailureCleanupStarted) => {
+                Ok(S::Cleaning)
+            }
+            (S::Cleaning, E::CleanupFailed) => Ok(S::CleanupFailed),
+            (S::CleanupFailed, E::CleanupRetried) => Ok(S::Cleaning),
+            (S::Cleaning, E::Cancelled) => Ok(S::Cancelled),
+            (S::Starting | S::Running | S::AwaitingReview, E::Succeeded) => Ok(S::Succeeded),
+            (S::Accepted | S::Starting | S::Running | S::Paused | S::Cleaning, E::Failed) => {
+                Ok(S::Failed)
+            }
+            (
+                S::Accepted
+                | S::Starting
+                | S::Running
+                | S::Paused
+                | S::AwaitingReview
+                | S::Cancelling
+                | S::Cleaning
+                | S::CleanupFailed,
+                E::Lost,
+            ) => Ok(S::Lost),
+            (S::Accepted | S::Starting, E::RecoverQueued) => Ok(S::Accepted),
+            (S::Accepted | S::Starting | S::Running | S::AwaitingReview, E::RecoverPublishing) => {
+                Ok(S::Running)
+            }
+            _ => Err("illegal job lifecycle transition"),
+        }
+    }
+}
+
 impl JobLifecycleState {
     pub const fn terminal(self) -> bool {
         matches!(
             self,
             Self::Cancelled | Self::Succeeded | Self::Failed | Self::Lost
         )
+    }
+
+    pub const fn capabilities(self, supports_pause: bool) -> JobCapabilities {
+        use JobLifecycleState as S;
+        JobCapabilities {
+            can_cancel: matches!(
+                self,
+                S::Accepted | S::Starting | S::Running | S::Paused | S::AwaitingReview
+            ),
+            can_pause: supports_pause && matches!(self, S::Running),
+            can_resume: supports_pause && matches!(self, S::Paused),
+            can_retry: matches!(self, S::Failed | S::Lost | S::Cancelled),
+            can_retry_cleanup: matches!(self, S::CleanupFailed),
+            can_clear: matches!(self, S::Cancelled | S::Succeeded | S::Failed | S::Lost),
+            can_approve_review: matches!(self, S::AwaitingReview),
+            can_reject_review: matches!(self, S::AwaitingReview),
+        }
     }
 }
 
@@ -551,6 +698,17 @@ pub struct JobNotification {
     pub reason: JobNotificationReason,
 }
 
+/// Authoritative, revisioned projection of the job list. Consumers apply removals first and then
+/// upserts; a newly connected consumer receives every current job as an upsert. Unlike the legacy
+/// notification this carries lifecycle state directly, so clients never derive it from logs.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobProjectionEvent {
+    pub revision: u64,
+    pub upserts: Vec<JobSummary>,
+    pub removals: Vec<JobId>,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct JobArtifact {
@@ -583,7 +741,7 @@ pub struct JobSummary {
     pub display_name: String,
     pub definition_id: String,
     pub definition_version: u32,
-    pub input_dataset: String,
+    pub input_dataset: DatasetId,
     pub output: JobOutputTarget,
     pub backend: String,
     pub state: JobLifecycleState,
@@ -597,6 +755,9 @@ pub struct JobSummary {
     pub resources: JobResources,
     pub retry_of: Option<String>,
     pub error: Option<String>,
+    /// Actions admitted by the server for this exact durable state and job definition.
+    #[serde(default)]
+    pub capabilities: JobCapabilities,
 }
 
 /// A job-owned label pyramid that may be viewed before atomic publication. The browser receives
@@ -605,7 +766,7 @@ pub struct JobSummary {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct JobLabelPreviewSummary {
     pub job_id: String,
-    pub input_dataset: String,
+    pub input_dataset: DatasetId,
     pub shape_xyz: [u32; 3],
     pub levels: Vec<[u32; 3]>,
 }
@@ -617,11 +778,19 @@ pub struct JobManifest {
     pub id: String,
     pub definition_id: String,
     pub definition_version: u32,
-    pub input_dataset: String,
-    /// Durable input generation revalidated immediately before execution. Legacy manifests omit
-    /// this field and deserialize as zero, preserving their historical behavior.
+    pub input_dataset: DatasetId,
+    /// Durable primary input generation. Missing or zero-valued V1 fields decode as `None`; every
+    /// newly admitted built-in job persists a nonzero pin.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_legacy_optional_pinned_version"
+    )]
+    pub input_dataset_version: Option<PinnedDatasetVersion>,
+    /// Every primary and secondary dataset pin, including access intent. Older manifests omit the
+    /// list and retain their single-primary compatibility behavior.
     #[serde(default)]
-    pub input_dataset_version: DatasetVersion,
+    pub inputs: Vec<PinnedDatasetInput>,
     pub submitted_at_ms: u64,
     pub submitter: String,
     pub backend: String,
@@ -642,15 +811,38 @@ pub struct JobManifest {
     pub retry_of: Option<String>,
 }
 
+fn deserialize_legacy_optional_dataset_version<'de, D>(
+    deserializer: D,
+) -> Result<Option<DatasetVersion>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<DatasetVersion>::deserialize(deserializer)?.filter(|version| version.0 != 0))
+}
+
+fn deserialize_legacy_optional_pinned_version<'de, D>(
+    deserializer: D,
+) -> Result<Option<PinnedDatasetVersion>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let version = Option::<DatasetVersion>::deserialize(deserializer)?;
+    version
+        .filter(|version| version.0 != 0)
+        .map(PinnedDatasetVersion::try_from)
+        .transpose()
+        .map_err(serde::de::Error::custom)
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct JobDetail {
     pub summary: JobSummary,
     pub manifest: JobManifest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result: Option<serde_json::Value>,
+    pub result: Option<JobResultDocument>,
     #[serde(default)]
-    pub lifecycle: Vec<serde_json::Value>,
+    pub lifecycle: Vec<JobLifecycleEvent>,
     pub stdout: String,
     pub stderr: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -729,7 +921,7 @@ pub struct JobRunProgress {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct JobEventPage {
-    pub events: Vec<serde_json::Value>,
+    pub events: Vec<SequencedJobExecutionEvent>,
     pub next_sequence: u64,
 }
 
@@ -1370,6 +1562,32 @@ pub enum Axis3 {
 #[serde(transparent)]
 pub struct Xyz<T>(pub [T; 3]);
 
+/// Immutable identity of source pixels. Every chunk request must carry this complete value;
+/// omitting a revision or timepoint would make its meaning depend on mutable session state.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SourceIdentity {
+    pub dataset_id: DatasetId,
+    pub publication: PinnedDatasetVersion,
+    pub source_revision: String,
+    pub layer_instance: String,
+    pub timepoint: u32,
+}
+
+impl SourceIdentity {
+    /// Unambiguous local cache/debug key. The HTTP wire remains the typed object above.
+    pub fn cache_key(&self) -> String {
+        format!(
+            "{}\0{}\0{}\0{}\0{}",
+            self.dataset_id.0,
+            self.publication.get(),
+            self.source_revision,
+            self.layer_instance,
+            self.timepoint
+        )
+    }
+}
+
 /// A three-vector whose storage order is explicitly Z, Y, X, as used by array/storage APIs.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -1681,16 +1899,16 @@ impl OrthogonalPlane {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SourcePlaneChunksRequest {
+    /// Monotonic generation within this browser view's plane stream. The server may stop a
+    /// waiting older batch before decode when a newer generation has already arrived.
+    pub batch_generation: u64,
     pub layer_id: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_key: Option<String>,
+    pub source: SourceIdentity,
     pub level: u32,
     pub source_index: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timepoint: Option<u32>,
     pub plane: OrthogonalPlane,
     pub cut: u32,
-    pub chunks: Vec<[u32; 3]>,
+    pub chunks: Vec<Xyz<u32>>,
 }
 
 /// Immutable full-source chunk request used by the browser residency renderer.  This lives next
@@ -1699,14 +1917,13 @@ pub struct SourcePlaneChunksRequest {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SceneChunksRequest {
+    /// Monotonic generation within this browser view's volume stream.
+    pub batch_generation: u64,
     pub layer_id: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_key: Option<String>,
+    pub source: SourceIdentity,
     pub level: u32,
     pub source_index: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timepoint: Option<u32>,
-    pub chunks: Vec<[u32; 3]>,
+    pub chunks: Vec<Xyz<u32>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2856,6 +3073,90 @@ mod tests {
     use super::*;
 
     #[test]
+    fn job_state_machine_rejects_racing_terminal_and_cancellation_events() {
+        assert_eq!(
+            JobStateMachine::apply(JobLifecycleState::Accepted, JobEvent::Start),
+            Ok(JobLifecycleState::Starting)
+        );
+        assert_eq!(
+            JobStateMachine::apply(JobLifecycleState::Starting, JobEvent::CancelRequested),
+            Ok(JobLifecycleState::Cancelling)
+        );
+        assert!(JobStateMachine::apply(JobLifecycleState::Cancelling, JobEvent::Failed).is_err());
+        assert!(
+            JobStateMachine::apply(JobLifecycleState::Succeeded, JobEvent::CancelRequested)
+                .is_err()
+        );
+        assert_eq!(
+            JobStateMachine::apply(JobLifecycleState::CleanupFailed, JobEvent::CleanupRetried),
+            Ok(JobLifecycleState::Cleaning)
+        );
+    }
+
+    #[test]
+    fn job_capabilities_are_derived_from_authoritative_state() {
+        let running = JobLifecycleState::Running.capabilities(true);
+        assert!(running.can_cancel && running.can_pause);
+        assert!(!running.can_retry && !running.can_clear);
+        let failed = JobLifecycleState::Failed.capabilities(true);
+        assert!(failed.can_retry && failed.can_clear);
+        assert!(!failed.can_cancel);
+        assert!(
+            JobLifecycleState::CleanupFailed
+                .capabilities(true)
+                .can_retry_cleanup
+        );
+    }
+
+    #[test]
+    fn legacy_job_manifests_default_to_unpinned_single_input() {
+        let manifest: JobManifest = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "id": "legacy-job",
+            "definitionId": "dataset.inspect",
+            "definitionVersion": 1,
+            "inputDataset": "cells",
+            "inputDatasetVersion": 0,
+            "submittedAtMs": 1,
+            "submitter": "guest",
+            "backend": "embeddedLocal",
+            "payloadSchema": "dataset.inspect@1",
+            "payloadVersion": 1,
+            "payload": {},
+            "output": { "kind": "inInputDataset" },
+            "resources": {
+                "profileId": "local",
+                "backend": "embeddedLocal",
+                "cpusPerNode": 1,
+                "maximumMemoryPerNode": 1024,
+                "gpusPerNode": 0,
+                "wallTimeSeconds": 0,
+                "scratchBytes": 0,
+                "localConcurrency": 1
+            },
+            "retryOf": null
+        }))
+        .unwrap();
+        assert_eq!(manifest.input_dataset_version, None);
+        assert!(manifest.inputs.is_empty());
+    }
+
+    #[test]
+    fn job_projection_event_is_strict_revisioned_and_camel_case() {
+        let value = serde_json::to_value(JobProjectionEvent {
+            revision: 12,
+            upserts: Vec::new(),
+            removals: vec![JobId("removed-job".into())],
+        })
+        .unwrap();
+        assert_eq!(value["revision"], 12);
+        assert_eq!(value["removals"][0], "removed-job");
+        let mut invalid = value;
+        invalid["unexpected"] = serde_json::Value::Bool(true);
+        assert!(serde_json::from_value::<JobProjectionEvent>(invalid).is_err());
+    }
+
+    #[test]
     fn landmark_contract_is_typed_strict_and_camel_case() {
         let coordinate_system = LandmarkCoordinateSystem {
             id: "dataset:cells:level-zero-voxel-centres".into(),
@@ -3380,17 +3681,25 @@ mod tests {
     #[test]
     fn source_plane_chunks_share_a_strict_request_and_binary_contract() {
         let request = SourcePlaneChunksRequest {
+            batch_generation: 3,
             layer_id: 7,
-            source_key: Some("immutable".into()),
+            source: SourceIdentity {
+                dataset_id: DatasetId("cells".into()),
+                publication: PinnedDatasetVersion::new(
+                    std::num::NonZeroU64::new(1).expect("test publication is nonzero"),
+                ),
+                source_revision: "immutable".into(),
+                layer_instance: "primary".into(),
+                timepoint: 3,
+            },
             level: 2,
             source_index: 1,
-            timepoint: Some(3),
             plane: OrthogonalPlane::Xz,
             cut: 11,
-            chunks: vec![[2, 0, 1]],
+            chunks: vec![Xyz::new(2, 0, 1)],
         };
         let value = serde_json::to_value(&request).unwrap();
-        assert_eq!(value["sourceKey"], "immutable");
+        assert_eq!(value["source"]["sourceRevision"], "immutable");
         assert_eq!(value["plane"], "xz");
         assert_eq!(
             serde_json::from_value::<SourcePlaneChunksRequest>(value.clone()).unwrap(),

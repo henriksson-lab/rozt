@@ -1,24 +1,12 @@
 //! Discover sibling images and identify co-registered channels from explicit identity and grids.
 //! Only roots already in the host's authorized dataset registry are considered.
 use newvolim_io::{level_transform, read_array_info, read_dataset_metadata};
-use serde::Serialize;
+pub use newvolim_protocol::GroupImage;
 use std::{
     collections::HashSet,
     io::Read,
     path::{Path, PathBuf},
 };
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GroupImage {
-    pub dataset_id: String,
-    pub name: String,
-    pub channels: Vec<String>,
-    /// Same physical field and compatible time/space grid; present as channels in the UI.
-    pub same_field: bool,
-    /// Auxiliary and transmitted-light companions start unchecked.
-    pub default_enabled: bool,
-}
 
 pub fn sibling_images(root: &Path, mut registered: Vec<(String, PathBuf)>) -> Vec<GroupImage> {
     let Some(parent) = root.parent() else {

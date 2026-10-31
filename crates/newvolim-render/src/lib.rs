@@ -4,13 +4,140 @@
 //! attachment are explicit, so a streamed palace Vulkan frame and a direct WebGPU frame cannot
 //! silently disagree.
 
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+};
 
 use newvolim_scene::{
     Annotation, AnnotationGeometry, AnnotationId, ChannelState, LayerId, LayerKind, LayerTransform,
     PhysicalVec3, Scene,
 };
 use serde::Serialize;
+
+/// A scientific frame semantic which must be consumed exactly once by a renderer or compositor.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum CompositionSemantic {
+    ProjectedAnnotations,
+    WorldAnnotations,
+    MarkerPoints,
+    MarkerSegments,
+    MaskVolumes,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompositionOwner {
+    None,
+    Backend,
+    FinalCompositor,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompositionDepthMode {
+    Projected,
+    DepthTested,
+    IntegratedVolume,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CompositionEntry {
+    pub semantic: CompositionSemantic,
+    pub owner: CompositionOwner,
+    pub depth_mode: CompositionDepthMode,
+}
+
+/// Immutable ownership contract for a rendered frame. Construction rejects duplicate semantic
+/// groups, making ambiguous double ownership unrepresentable before execution starts.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CompositionPlan {
+    entries: Vec<CompositionEntry>,
+}
+
+impl CompositionPlan {
+    pub fn new(
+        entries: impl IntoIterator<Item = CompositionEntry>,
+    ) -> Result<Self, CompositionError> {
+        let mut unique = BTreeMap::new();
+        for entry in entries {
+            if entry.owner == CompositionOwner::None {
+                continue;
+            }
+            if unique.insert(entry.semantic, entry).is_some() {
+                return Err(CompositionError::PlannedMultipleTimes(entry.semantic));
+            }
+        }
+        Ok(Self {
+            entries: unique.into_values().collect(),
+        })
+    }
+
+    pub fn entries(&self) -> &[CompositionEntry] {
+        &self.entries
+    }
+
+    pub fn verify(&self, executed: &ExecutedComposition) -> Result<(), CompositionError> {
+        let expected = self
+            .entries
+            .iter()
+            .map(|entry| (entry.semantic, entry.owner))
+            .collect::<BTreeMap<_, _>>();
+        for (semantic, owners) in &executed.consumed {
+            let Some(owner) = expected.get(semantic) else {
+                return Err(CompositionError::Unexpected(*semantic));
+            };
+            if owners.len() != 1 {
+                return Err(CompositionError::ConsumedMultipleTimes(*semantic));
+            }
+            if owners[0] != *owner {
+                return Err(CompositionError::WrongOwner {
+                    semantic: *semantic,
+                    expected: *owner,
+                    actual: owners[0],
+                });
+            }
+        }
+        for semantic in expected.keys() {
+            if !executed.consumed.contains_key(semantic) {
+                return Err(CompositionError::Missing(*semantic));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ExecutedComposition {
+    consumed: BTreeMap<CompositionSemantic, Vec<CompositionOwner>>,
+}
+
+impl ExecutedComposition {
+    pub fn consumed(&mut self, semantic: CompositionSemantic, owner: CompositionOwner) {
+        self.consumed.entry(semantic).or_default().push(owner);
+    }
+
+    pub fn is_consumed(&self, semantic: CompositionSemantic) -> bool {
+        self.consumed.contains_key(&semantic)
+    }
+
+    pub fn extend(&mut self, other: ExecutedComposition) {
+        for (semantic, owners) in other.consumed {
+            self.consumed.entry(semantic).or_default().extend(owners);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CompositionError {
+    PlannedMultipleTimes(CompositionSemantic),
+    Missing(CompositionSemantic),
+    Unexpected(CompositionSemantic),
+    ConsumedMultipleTimes(CompositionSemantic),
+    WrongOwner {
+        semantic: CompositionSemantic,
+        expected: CompositionOwner,
+        actual: CompositionOwner,
+    },
+}
 
 /// Compose scalar image-channel samples into premultiplied linear-light RGBA. Disabled channels
 /// contribute nothing; enabled channels use their declared native-unit display window and sRGB
@@ -2420,6 +2547,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn composition_plan_requires_exactly_one_declared_owner() {
+        let semantic = CompositionSemantic::MaskVolumes;
+        assert_eq!(
+            CompositionPlan::new([
+                CompositionEntry {
+                    semantic,
+                    owner: CompositionOwner::Backend,
+                    depth_mode: CompositionDepthMode::IntegratedVolume,
+                },
+                CompositionEntry {
+                    semantic,
+                    owner: CompositionOwner::FinalCompositor,
+                    depth_mode: CompositionDepthMode::DepthTested,
+                },
+            ]),
+            Err(CompositionError::PlannedMultipleTimes(semantic))
+        );
+        let plan = CompositionPlan::new([CompositionEntry {
+            semantic,
+            owner: CompositionOwner::Backend,
+            depth_mode: CompositionDepthMode::IntegratedVolume,
+        }])
+        .unwrap();
+        let mut executed = ExecutedComposition::default();
+        executed.consumed(semantic, CompositionOwner::Backend);
+        assert_eq!(plan.verify(&executed), Ok(()));
+        executed.consumed(semantic, CompositionOwner::Backend);
+        assert_eq!(
+            plan.verify(&executed),
+            Err(CompositionError::ConsumedMultipleTimes(semantic))
+        );
+    }
+
+    #[test]
     fn portable_page_submission_is_fixed_ordered_and_bounded() {
         let submission = PortablePageSubmission::from_uploads([
             PortablePageUpload {
@@ -2551,7 +2712,7 @@ mod tests {
             Err(LayerRenderError::PortableCameraRay)
         ));
         assert!(matches!(
-            PortableCameraControls::new([0, 0], 5.0),
+            PortableCameraControls::new([0, 0], 0.1),
             Err(LayerRenderError::PortableDrawCamera { .. })
         ));
         assert!(matches!(

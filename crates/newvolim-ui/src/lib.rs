@@ -14,10 +14,17 @@ pub mod catalog;
 pub mod catalog_choices;
 pub mod channel_groups;
 pub mod cube;
+pub mod dataset_workspace;
+pub mod job_projection;
 pub mod lifecycle;
+pub mod navigation;
 pub mod overlay_colors;
+pub mod ownership;
+pub mod plane_mapping;
+pub mod request_store;
 pub mod resource_cache;
 pub mod tab_workspace;
+pub mod workspace_route;
 
 #[cfg(target_arch = "wasm32")]
 mod app;

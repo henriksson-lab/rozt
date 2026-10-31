@@ -33,6 +33,23 @@ pub enum BuiltinJobDefinition {
 }
 
 impl BuiltinJobDefinition {
+    pub const ALL: [Self; 14] = [
+        Self::InspectDataset,
+        Self::InspectDatasetProcess,
+        Self::ConvertOmeZarr,
+        Self::MeasureLabels,
+        Self::BuildCollection,
+        Self::RenderMovie,
+        Self::BeadLayerDistance,
+        Self::RegisterMerge,
+        Self::BuildPyramid,
+        Self::SamWholeImage,
+        Self::TrainSamDecoder,
+        Self::LegacyTrainSam2Decoder,
+        Self::Cellpose,
+        Self::Stardist,
+    ];
+
     pub const fn id(self) -> &'static str {
         match self {
             Self::InspectDataset => "dataset.inspect",
@@ -140,14 +157,14 @@ impl JobSubmission {
     /// Construct a transport request whose ID and JSON payload cannot refer to different built-in
     /// definitions. Serialization failure is returned instead of silently substituting `{}`.
     pub fn typed<D: JobDefinition>(
-        input_dataset: impl Into<String>,
+        input_dataset: impl Into<crate::DatasetId>,
         payload: &D::Payload,
         output: JobOutputTarget,
     ) -> Result<Self, serde_json::Error> {
         Ok(Self {
             definition_id: D::KIND.id().to_owned(),
             input_dataset: input_dataset.into(),
-            input_dataset_version: crate::DatasetVersion::default(),
+            input_dataset_version: None,
             payload: serde_json::to_value(payload)?,
             output,
         })

@@ -5,10 +5,11 @@
 
 use std::{cell::RefCell, collections::HashSet, rc::Rc};
 
+use crate::job_projection::JobProjection;
 use leptos::prelude::*;
 use newvolim_protocol::{
-    JobDefinitionSummary, JobDetail, JobLabelPreviewSummary, JobOutputRootSummary, JobRunProgress,
-    JobSummary,
+    JobDefinitionSummary, JobDetail, JobLabelPreviewSummary, JobOutputRootSummary,
+    JobProjectionEvent, JobSummary,
 };
 
 use super::{PyramidJobView, Socket};
@@ -34,18 +35,17 @@ pub(super) struct JobStore {
     pub(super) output_roots: RwSignal<Vec<JobOutputRootSummary>>,
     pub(super) new_kind: RwSignal<String>,
     pub(super) selected: RwSignal<Option<JobDetail>>,
-    pub(super) selected_progress: RwSignal<Option<JobRunProgress>>,
-    pub(super) selected_poll_generation: StoredValue<u64>,
-    pub(super) selected_poll_target: StoredValue<Option<String>>,
-    pub(super) selected_events: RwSignal<Vec<serde_json::Value>>,
+    pub(super) selected_generation: StoredValue<u64>,
+    pub(super) selected_target: StoredValue<Option<String>>,
+    pub(super) selected_events: RwSignal<Vec<newvolim_protocol::SequencedJobExecutionEvent>>,
     pub(super) selected_stdout: RwSignal<String>,
     pub(super) selected_stderr: RwSignal<String>,
+    pub(super) diagnostics_loaded_for: StoredValue<Option<String>>,
     pub(super) label_preview: RwSignal<Option<JobLabelPreviewSummary>>,
     pub(super) pyramid: RwSignal<Option<PyramidJobView>>,
     pub(super) outputs_seen: StoredValue<HashSet<String>>,
     pub(super) refresh_inflight: StoredValue<bool>,
-    pub(super) summaries_refresh_inflight: StoredValue<bool>,
-    pub(super) summaries_refresh_queued: StoredValue<bool>,
+    projection: StoredValue<JobProjection>,
     pub(super) socket: StoredValue<Option<Rc<RefCell<Socket>>>, LocalStorage>,
     pub(super) socket_generation: StoredValue<u64>,
 }
@@ -59,18 +59,17 @@ impl JobStore {
             output_roots: RwSignal::new(Vec::new()),
             new_kind: RwSignal::new(String::new()),
             selected: RwSignal::new(None),
-            selected_progress: RwSignal::new(None),
-            selected_poll_generation: StoredValue::new(0),
-            selected_poll_target: StoredValue::new(None),
+            selected_generation: StoredValue::new(0),
+            selected_target: StoredValue::new(None),
             selected_events: RwSignal::new(Vec::new()),
             selected_stdout: RwSignal::new(String::new()),
             selected_stderr: RwSignal::new(String::new()),
+            diagnostics_loaded_for: StoredValue::new(None),
             label_preview: RwSignal::new(None),
             pyramid: RwSignal::new(None),
             outputs_seen: StoredValue::new(HashSet::new()),
             refresh_inflight: StoredValue::new(false),
-            summaries_refresh_inflight: StoredValue::new(false),
-            summaries_refresh_queued: StoredValue::new(false),
+            projection: StoredValue::new(JobProjection::default()),
             socket: StoredValue::new_local(None),
             socket_generation: StoredValue::new(0),
         }
@@ -88,26 +87,26 @@ impl JobStore {
         self.refresh_inflight.set_value(false);
     }
 
-    /// Coalesce summary invalidations while one request is in flight.
-    pub(super) fn begin_summary_refresh(self) -> bool {
-        if self.summaries_refresh_inflight.get_value() {
-            self.summaries_refresh_queued.set_value(true);
-            return false;
+    pub(super) fn apply_projection(self, event: JobProjectionEvent) -> Option<Vec<JobSummary>> {
+        let jobs = self.projection.try_update_value(|projection| {
+            projection.apply(event).then(|| projection.jobs().to_vec())
+        })??;
+        self.jobs.set(jobs.clone());
+        if let Some(mut detail) = self.selected.get_untracked() {
+            if let Some(summary) = jobs.iter().find(|job| job.id == detail.summary.id) {
+                detail.summary = summary.clone();
+                self.selected.set(Some(detail));
+            } else {
+                self.selected.set(None);
+                self.selected_target.set_value(None);
+            }
         }
-        self.summaries_refresh_inflight.set_value(true);
-        true
+        Some(jobs)
     }
 
-    pub(super) fn finish_summary_refresh(self) -> bool {
-        self.summaries_refresh_inflight.set_value(false);
-        let queued = self.summaries_refresh_queued.get_value();
-        self.summaries_refresh_queued.set_value(false);
-        queued
-    }
-
-    pub(super) fn stop_selected_poll(self) {
-        self.selected_poll_target.set_value(None);
-        self.selected_poll_generation
+    pub(super) fn invalidate_selected_request(self) {
+        self.selected_target.set_value(None);
+        self.selected_generation
             .update_value(|generation| *generation = generation.wrapping_add(1));
     }
 }

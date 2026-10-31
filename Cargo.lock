@@ -5357,6 +5357,7 @@ dependencies = [
 name = "newvolim-io"
 version = "0.1.0"
 dependencies = [
+ "newvolim-protocol",
  "opendal",
  "pollster",
  "reqwest 0.12.28",
@@ -5417,6 +5418,7 @@ dependencies = [
 name = "newvolim-residency"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "newvolim-protocol",
  "palace-core",
  "serde",

@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     ffi::OsString,
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     sync::{
@@ -11,25 +11,34 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use fs2::FileExt;
 use newvolim_protocol::{
     BuildCollectionJob, BuildCollectionJobPayload, BuildPyramidJob, BuiltinJobDefinition,
-    CellposeJob, CellposeJobPayload, ConvertOmeZarrJob, ConvertOmeZarrJobPayload,
-    CreateJobLaunchDraftRequest, DatasetVersion, InspectDatasetJob, InspectDatasetJobPayload,
+    CellposeJob, CellposeJobPayload, ChannelRequirement, CleanupContract, ConvertOmeZarrJob,
+    ConvertOmeZarrJobPayload, CountRange, CreateJobLaunchDraftRequest, DatasetAccess,
+    DatasetCardinality, DatasetId, DatasetKind, DatasetRequirements, DatasetRoleContract,
+    DatasetVersion, InputRole, InspectDatasetJob, InspectDatasetJobPayload,
     InspectDatasetProcessJob, JobArtifact, JobArtifactKind, JobBatchChild, JobBatchId,
-    JobBatchMode, JobBatchSubmissionResult, JobCleanupStatus, JobCompatibilityResult,
-    JobDefinition as TypedJobDefinition, JobDefinitionSummary, JobDetail, JobEventPage, JobId,
-    JobLaunchDraft, JobLaunchDraftId, JobLifecycleState, JobLogSlice, JobManifest,
-    JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget, JobPhaseProgress, JobProgress,
-    JobProgressTile, JobResources, JobRunProgress, JobSubmission, JobSummary, JobTileState,
-    JobViewerLink, LegacyTrainSam2DecoderJob, MeasureLabelsJob, MeasureLabelsJobPayload,
-    MovieRenderJobPayload, PatchJobLaunchDraftRequest, RegisterMergeJob, RenderMovieJob,
-    SamWholeImageJob, SamWholeImageJobPayload, StardistJob, StardistJobPayload, TrainSamDecoderJob,
-    TrainSamDecoderJobPayload,
+    JobBatchMode, JobBatchState, JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus,
+    JobCompatibilityResult, JobDefinition as TypedJobDefinition, JobDefinitionId,
+    JobDefinitionSummary, JobDefinitionVersion, JobDetail, JobEvent, JobEventPage,
+    JobExecutionEvent, JobId, JobInputContract, JobLaunchDraft, JobLaunchDraftId,
+    JobLifecycleEvent, JobLifecycleState, JobLogSlice, JobManifest, JobOutputConflictPolicy,
+    JobOutputContract, JobOutputRootSummary, JobOutputTarget, JobPhaseProgress, JobProgress,
+    JobProgressTile, JobProjectionEvent, JobResources, JobResultDocument, JobRunProgress,
+    JobStateMachine, JobSubmission, JobSummary, JobTileState, JobViewerLink,
+    LegacyTrainSam2DecoderJob, MeasureLabelsJob, MeasureLabelsJobPayload, MovieRenderJobPayload,
+    OutputTopology, PatchJobLaunchDraftRequest, PinnedDatasetInput, PinnedDatasetLocator,
+    PublicationMode, RegisterMergeJob, RenderMovieJob, RoleSpec, SamWholeImageJob,
+    SamWholeImageJobPayload, SequencedJobExecutionEvent, StardistJob, StardistJobPayload,
+    TrainSamDecoderJob, TrainSamDecoderJobPayload,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::{broadcast, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{
+    broadcast, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock, Semaphore,
+};
 use uuid::Uuid;
 
 use crate::batch_backend::{
@@ -38,23 +47,332 @@ use crate::batch_backend::{
 };
 use crate::job_review::{SamJobReview, SAM_REVIEW_SCHEMA_VERSION};
 
-const MANIFEST_SCHEMA_VERSION: u32 = 1;
-const INSPECT_DEFINITION: &str = BuiltinJobDefinition::InspectDataset.id();
-const INSPECT_PROCESS_DEFINITION: &str = BuiltinJobDefinition::InspectDatasetProcess.id();
-const SAM_WHOLE_IMAGE_DEFINITION: &str = BuiltinJobDefinition::SamWholeImage.id();
+const MANIFEST_SCHEMA_VERSION: u32 = 2;
 const TRAIN_SAM_DECODER_DEFINITION: &str = BuiltinJobDefinition::TrainSamDecoder.id();
-const LEGACY_TRAIN_SAM2_DECODER_DEFINITION: &str =
-    BuiltinJobDefinition::LegacyTrainSam2Decoder.id();
-const MEASURE_LABELS_DEFINITION: &str = BuiltinJobDefinition::MeasureLabels.id();
-const CELLPOSE_DEFINITION: &str = BuiltinJobDefinition::Cellpose.id();
-const STARDIST_DEFINITION: &str = BuiltinJobDefinition::Stardist.id();
-const BUILD_PYRAMID_DEFINITION: &str = BuiltinJobDefinition::BuildPyramid.id();
 pub const CONVERT_OMEZARR_DEFINITION: &str = BuiltinJobDefinition::ConvertOmeZarr.id();
 pub const BEAD_LAYER_DEFINITION: &str = rozt_bead_job::DEFINITION_ID;
 pub const BUILD_COLLECTION_DEFINITION: &str = BuiltinJobDefinition::BuildCollection.id();
 pub const MOVIE_RENDER_DEFINITION: &str = BuiltinJobDefinition::RenderMovie.id();
 const MEMORY_ADMISSION_UNIT: u64 = 1024 * 1024;
 const LAUNCH_DRAFT_LIFETIME_MS: u64 = 24 * 60 * 60 * 1_000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum JobExecutionClass {
+    Embedded,
+    Batch,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EmbeddedHandler {
+    InspectDataset,
+    ConvertOmeZarr,
+    RenderMovie,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum JobAvailability {
+    Always,
+    BeadExecutable,
+    RegistrationExecutable,
+    SamAutomatic,
+    SamTraining,
+    Cellpose,
+    Stardist,
+    LegacyOnly,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum JobResourcePolicy {
+    Default,
+    EmbeddedShort,
+    BeadCpu,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum JobImplementationPolicy {
+    None,
+    Bead,
+    Registration,
+    Cellpose,
+    Stardist,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JobRetryPolicy {
+    Never,
+    TerminalFailure,
+}
+
+/// The one definition-owned declaration of scientific mutation and publication behavior. Runtime
+/// invalidation, leases, output contracts and cleanup all derive from this value rather than from
+/// independent job-id lists.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MutationContract {
+    pub in_place_namespaces: &'static [&'static str],
+    pub separate_output_publication: PublicationMode,
+    pub cleanup: CleanupContract,
+}
+
+impl MutationContract {
+    const fn new(
+        in_place_namespaces: &'static [&'static str],
+        separate_output_publication: PublicationMode,
+    ) -> Self {
+        Self {
+            in_place_namespaces,
+            separate_output_publication,
+            cleanup: CleanupContract::UnpublishedOwnedOutputs,
+        }
+    }
+
+    fn access_for(self, output: &JobOutputTarget) -> DatasetAccess {
+        if matches!(output, JobOutputTarget::InInputDataset { .. })
+            && !self.in_place_namespaces.is_empty()
+        {
+            DatasetAccess::Write {
+                namespaces: self
+                    .in_place_namespaces
+                    .iter()
+                    .map(|namespace| (*namespace).to_owned())
+                    .collect(),
+            }
+        } else {
+            DatasetAccess::Read
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct JobDefinitionDescriptor {
+    pub kind: BuiltinJobDefinition,
+    pub version: u32,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub supports_pause: bool,
+    execution: JobExecutionClass,
+    embedded_handler: Option<EmbeddedHandler>,
+    availability: JobAvailability,
+    resources: JobResourcePolicy,
+    implementation: JobImplementationPolicy,
+    pub mutation: MutationContract,
+    pub retry_policy: JobRetryPolicy,
+}
+
+impl JobDefinitionDescriptor {
+    pub const fn for_kind(kind: BuiltinJobDefinition) -> Self {
+        let in_place_namespaces = match kind {
+            BuiltinJobDefinition::BuildPyramid => &["image"] as &'static [&'static str],
+            BuiltinJobDefinition::BeadLayerDistance => &["labels", "tables", "reports"],
+            BuiltinJobDefinition::MeasureLabels => &["tables"],
+            BuiltinJobDefinition::SamWholeImage
+            | BuiltinJobDefinition::Cellpose
+            | BuiltinJobDefinition::Stardist => &["labels", "tables"],
+            _ => &[],
+        };
+        let (version, name, description, supports_pause, execution, availability, resources, implementation) = match kind {
+            BuiltinJobDefinition::InspectDataset => (1, "Inspect dataset", "Read the selected dataset tree and report its stored files and bytes.", false, JobExecutionClass::Embedded, JobAvailability::Always, JobResourcePolicy::EmbeddedShort, JobImplementationPolicy::None),
+            BuiltinJobDefinition::InspectDatasetProcess => (1, "Inspect dataset (isolated process)", "Run the same typed inspection through the durable process or scheduler backend.", true, JobExecutionClass::Batch, JobAvailability::Always, JobResourcePolicy::Default, JobImplementationPolicy::None),
+            BuiltinJobDefinition::ConvertOmeZarr => (1, "Convert uploaded image to OME-Zarr", "Convert a completed raw-image upload into a pyramidal OME-Zarr dataset.", false, JobExecutionClass::Embedded, JobAvailability::Always, JobResourcePolicy::EmbeddedShort, JobImplementationPolicy::None),
+            BuiltinJobDefinition::MeasureLabels => (1, "Measure label objects", "Build a native spatial object table from an existing label result.", true, JobExecutionClass::Batch, JobAvailability::Always, JobResourcePolicy::Default, JobImplementationPolicy::None),
+            BuiltinJobDefinition::BuildCollection => (2, "Build cross-dataset analysis", "Materialize selected object tables and compute or import a PCA/UMAP embedding into a portable cross-dataset analysis collection.", true, JobExecutionClass::Batch, JobAvailability::Always, JobResourcePolicy::Default, JobImplementationPolicy::None),
+            BuiltinJobDefinition::RenderMovie => (1, "Render movie", "Render a frozen movie project and atomically publish its video or frame sequence.", false, JobExecutionClass::Embedded, JobAvailability::Always, JobResourcePolicy::EmbeddedShort, JobImplementationPolicy::None),
+            BuiltinJobDefinition::BeadLayerDistance => (rozt_bead_job::DEFINITION_VERSION, "Bead to epithelium distance", "Fit mucus and epithelium surfaces, detect beads and publish labels, tables and reports into each input image.", true, JobExecutionClass::Batch, JobAvailability::BeadExecutable, JobResourcePolicy::BeadCpu, JobImplementationPolicy::Bead),
+            BuiltinJobDefinition::RegisterMerge => (1, "Register and merge rounds", "Align consecutive datasets on a shared channel, then write their channels into one merged OME-Zarr.", true, JobExecutionClass::Batch, JobAvailability::RegistrationExecutable, JobResourcePolicy::Default, JobImplementationPolicy::Registration),
+            BuiltinJobDefinition::BuildPyramid => (1, "Build image pyramid", "Append coarser intensity levels with renderable (unsharded, page-sized) chunks to the dataset image; existing levels are not modified.", true, JobExecutionClass::Batch, JobAvailability::Always, JobResourcePolicy::Default, JobImplementationPolicy::None),
+            BuiltinJobDefinition::SamWholeImage => (1, "SAM whole image", "Run windowed automatic SAM and publish an OME-Zarr label pyramid.", true, JobExecutionClass::Batch, JobAvailability::SamAutomatic, JobResourcePolicy::Default, JobImplementationPolicy::None),
+            BuiltinJobDefinition::TrainSamDecoder => (1, "Train SAM mask decoder", "Fine-tune the selected native SAM mask decoder and publish an immutable child model revision.", true, JobExecutionClass::Batch, JobAvailability::SamTraining, JobResourcePolicy::Default, JobImplementationPolicy::None),
+            BuiltinJobDefinition::LegacyTrainSam2Decoder => (1, "Legacy SAM2 decoder training", "Legacy persisted definition retained for recovery and retry migration.", true, JobExecutionClass::Batch, JobAvailability::LegacyOnly, JobResourcePolicy::Default, JobImplementationPolicy::None),
+            BuiltinJobDefinition::Cellpose => (1, "Cellpose segmentation", "Run the configured Cellpose OME-Zarr executable as a durable batch job.", true, JobExecutionClass::Batch, JobAvailability::Cellpose, JobResourcePolicy::Default, JobImplementationPolicy::Cellpose),
+            BuiltinJobDefinition::Stardist => (1, "StarDist segmentation", "Run the configured StarDist OME-Zarr executable as a durable batch job.", true, JobExecutionClass::Batch, JobAvailability::Stardist, JobResourcePolicy::Default, JobImplementationPolicy::Stardist),
+        };
+        Self {
+            kind,
+            version,
+            name,
+            description,
+            supports_pause,
+            execution,
+            embedded_handler: match kind {
+                BuiltinJobDefinition::InspectDataset => Some(EmbeddedHandler::InspectDataset),
+                BuiltinJobDefinition::ConvertOmeZarr => Some(EmbeddedHandler::ConvertOmeZarr),
+                BuiltinJobDefinition::RenderMovie => Some(EmbeddedHandler::RenderMovie),
+                _ => None,
+            },
+            availability,
+            resources,
+            implementation,
+            mutation: MutationContract::new(in_place_namespaces, PublicationMode::AtomicRename),
+            retry_policy: JobRetryPolicy::TerminalFailure,
+        }
+    }
+
+    fn access_for(self, output: &JobOutputTarget) -> DatasetAccess {
+        self.mutation.access_for(output)
+    }
+
+    fn mutates_input(self, output: &JobOutputTarget) -> bool {
+        matches!(self.access_for(output), DatasetAccess::Write { .. })
+    }
+
+    fn validate_payload(self, value: Value) -> Result<Value, String> {
+        validate_payload_for_kind(self.kind, value)
+    }
+
+    fn owned_artifacts(self, manifest: &JobManifest) -> Result<OwnedArtifactInventory, String> {
+        owned_artifact_inventory_for_kind(self.kind, manifest)
+    }
+
+    fn decode_legacy_result(self, value: Value) -> Result<JobResultDocument, String> {
+        decode_legacy_builtin_result(self.kind, value)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct BeadLayerDistanceJob;
+
+impl TypedJobDefinition for BeadLayerDistanceJob {
+    type Payload = rozt_bead_job::Payload;
+    const KIND: BuiltinJobDefinition = BuiltinJobDefinition::BeadLayerDistance;
+    const VERSION: u32 = rozt_bead_job::DEFINITION_VERSION;
+}
+
+fn definition_descriptor(id: &str) -> Result<JobDefinitionDescriptor, String> {
+    BuiltinJobDefinition::from_id(id)
+        .map(JobDefinitionDescriptor::for_kind)
+        .ok_or_else(|| format!("unknown job definition {id}"))
+}
+
+pub fn definition_contracts(
+    id: &str,
+) -> Result<(JobInputContract, JobOutputContract, JobBatchMode), String> {
+    let descriptor = definition_descriptor(id)?;
+    let reduce = matches!(
+        descriptor.kind,
+        BuiltinJobDefinition::RegisterMerge | BuiltinJobDefinition::BuildCollection
+    );
+    let cardinality = if reduce {
+        DatasetCardinality::Reduce {
+            inputs: CountRange {
+                minimum: if descriptor.kind == BuiltinJobDefinition::RegisterMerge {
+                    2
+                } else {
+                    1
+                },
+                maximum: None,
+            },
+        }
+    } else {
+        DatasetCardinality::MapEach {
+            selection: CountRange {
+                minimum: 1,
+                maximum: None,
+            },
+        }
+    };
+    let input = if descriptor.kind == BuiltinJobDefinition::ConvertOmeZarr {
+        JobInputContract::Uploads {
+            cardinality: CountRange {
+                minimum: 1,
+                maximum: None,
+            },
+            accepted_media_types: Vec::new(),
+            accepted_suffixes: vec![".tif".into(), ".tiff".into(), ".nd2".into(), ".ims".into()],
+        }
+    } else {
+        JobInputContract::Datasets {
+            cardinality: cardinality.clone(),
+            requirements: DatasetRequirements {
+                allowed_kinds: [DatasetKind::Image, DatasetKind::ImageGroup]
+                    .into_iter()
+                    .collect(),
+                required_axes: Default::default(),
+                forbidden_axes: Default::default(),
+                channel_requirement: ChannelRequirement::Any,
+                required_features: Vec::new(),
+                writable_source: descriptor.kind == BuiltinJobDefinition::BuildPyramid,
+            },
+            roles: if descriptor.kind == BuiltinJobDefinition::RegisterMerge {
+                DatasetRoleContract::Ordered {
+                    first: RoleSpec {
+                        role: InputRole("fixed".into()),
+                        display_name: "Fixed image".into(),
+                    },
+                    remaining: RoleSpec {
+                        role: InputRole("moving".into()),
+                        display_name: "Moving images".into(),
+                    },
+                }
+            } else {
+                DatasetRoleContract::Homogeneous {
+                    role: InputRole("source".into()),
+                }
+            },
+        }
+    };
+    let (topology, publication, mode) = match descriptor.kind {
+        BuiltinJobDefinition::RegisterMerge => (
+            OutputTopology::AggregateDataset,
+            PublicationMode::AtomicRename,
+            JobBatchMode::Reduce,
+        ),
+        BuiltinJobDefinition::BuildCollection => (
+            OutputTopology::Collection,
+            PublicationMode::AtomicRename,
+            JobBatchMode::Reduce,
+        ),
+        BuiltinJobDefinition::BuildPyramid => (
+            OutputTopology::MutateInput {
+                namespaces: descriptor
+                    .mutation
+                    .in_place_namespaces
+                    .iter()
+                    .map(|value| (*value).into())
+                    .collect(),
+            },
+            PublicationMode::InPlace,
+            JobBatchMode::MapEach,
+        ),
+        BuiltinJobDefinition::ConvertOmeZarr => (
+            OutputTopology::SeparateDatasetPerInput {
+                suggested_suffix: ".ome.zarr".into(),
+            },
+            PublicationMode::AtomicRename,
+            JobBatchMode::MapEach,
+        ),
+        BuiltinJobDefinition::BeadLayerDistance => (
+            OutputTopology::MutateInput {
+                namespaces: vec![
+                    "labels/bjorn-*".into(),
+                    "tables/bjorn-*".into(),
+                    "bjorn-report".into(),
+                ],
+            },
+            PublicationMode::InPlace,
+            JobBatchMode::MapEach,
+        ),
+        _ => (
+            OutputTopology::DerivedOverlayPerInput {
+                suggested_suffix: "-analysis".into(),
+            },
+            PublicationMode::InPlace,
+            JobBatchMode::MapEach,
+        ),
+    };
+    Ok((
+        input,
+        JobOutputContract {
+            topology,
+            publication,
+            allowed_conflicts: vec![
+                JobOutputConflictPolicy::Fail,
+                JobOutputConflictPolicy::Replace,
+            ],
+            default_conflict: JobOutputConflictPolicy::Fail,
+            cleanup: descriptor.mutation.cleanup,
+        },
+        mode,
+    ))
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -69,34 +387,39 @@ struct PersistedJobBatch {
     owner: String,
     definition_id: String,
     definition_version: u32,
+    #[serde(default = "committed_batch_admission")]
+    admission: BatchAdmissionState,
     result: JobBatchSubmissionResult,
 }
 
-fn viewer_links(summary: &JobSummary, result: Option<&Value>) -> Vec<JobViewerLink> {
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum BatchAdmissionState {
+    Preparing,
+    Committed,
+}
+
+const fn committed_batch_admission() -> BatchAdmissionState {
+    BatchAdmissionState::Committed
+}
+
+fn viewer_links(summary: &JobSummary, result: Option<&JobResultDocument>) -> Vec<JobViewerLink> {
     let emitted = result
-        .and_then(|value| value.get("viewerLinks"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|value| serde_json::from_value::<JobViewerLink>(value.clone()).ok())
-        .filter(|link| {
-            !link.dataset_id.trim().is_empty()
-                || link
-                    .collection_id
-                    .as_ref()
-                    .is_some_and(|id| !id.trim().is_empty())
-        })
-        .collect::<Vec<_>>();
+        .map(JobResultDocument::viewer_links)
+        .unwrap_or_default();
     if !emitted.is_empty() {
-        return emitted;
+        return emitted.to_vec();
     }
-    if summary.state != JobLifecycleState::Succeeded || summary.definition_id == "movie.render" {
+    if summary.state != JobLifecycleState::Succeeded
+        || definition_descriptor(&summary.definition_id)
+            .is_ok_and(|descriptor| descriptor.kind == BuiltinJobDefinition::RenderMovie)
+    {
         return Vec::new();
     }
     let dataset_id = result
-        .and_then(|value| value.get("outputDataset"))
-        .and_then(Value::as_str)
-        .unwrap_or(&summary.input_dataset)
+        .and_then(JobResultDocument::output_dataset)
+        .map(DatasetId::as_str)
+        .unwrap_or(summary.input_dataset.as_str())
         .to_owned();
     vec![JobViewerLink {
         label: "Open output in ROZT".into(),
@@ -104,6 +427,141 @@ fn viewer_links(summary: &JobSummary, result: Option<&Value>) -> Vec<JobViewerLi
         collection_id: None,
         shared_view_url: None,
     }]
+}
+
+fn legacy_string(value: &Value, field: &str) -> Option<String> {
+    value.get(field).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn legacy_u64(value: &Value, field: &str) -> Option<u64> {
+    value.get(field).and_then(Value::as_u64)
+}
+
+fn legacy_dataset(value: &Value, field: &str) -> Option<DatasetId> {
+    legacy_string(value, field).map(DatasetId)
+}
+
+/// Explicit V1 persistence adapter. Built-in result files may contain historical provenance and
+/// runtime diagnostics, but only their typed scientific result crosses the API boundary.
+fn decode_legacy_result(definition_id: &str, value: Value) -> Result<JobResultDocument, String> {
+    if let Ok(descriptor) = definition_descriptor(definition_id) {
+        return descriptor.decode_legacy_result(value);
+    }
+    Ok(JobResultDocument::ExternalPlugin {
+        definition_id: definition_id.to_owned(),
+        opaque: newvolim_protocol::OpaquePluginPayload {
+            schema: legacy_string(&value, "schema")
+                .unwrap_or_else(|| "legacy.external-result/v1".into()),
+            payload: value,
+        },
+    })
+}
+
+fn decode_legacy_builtin_result(
+    kind: BuiltinJobDefinition,
+    value: Value,
+) -> Result<JobResultDocument, String> {
+    let viewer_links = value
+        .get("viewerLinks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|item| serde_json::from_value(item.clone()).map_err(|error| error.to_string()))
+        .collect::<Result<Vec<JobViewerLink>, _>>()?;
+    let document = match kind {
+        BuiltinJobDefinition::InspectDataset | BuiltinJobDefinition::InspectDatasetProcess => {
+            JobResultDocument::DatasetInspection {
+                files: legacy_u64(&value, "files").ok_or("inspection result has no files")?,
+                bytes: legacy_u64(&value, "bytes").ok_or("inspection result has no bytes")?,
+            }
+        }
+        BuiltinJobDefinition::ConvertOmeZarr => JobResultDocument::ImageConversion {
+            series_written: value
+                .get("seriesWritten")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_u64)
+                .map(|item| usize::try_from(item).unwrap_or(usize::MAX))
+                .collect(),
+            input_file: legacy_string(&value, "inputFile").unwrap_or_default(),
+        },
+        BuiltinJobDefinition::BuildCollection => JobResultDocument::AnalysisCollection {
+            collection_id: legacy_string(&value, "collectionId").unwrap_or_default(),
+            observations: legacy_u64(&value, "observations").unwrap_or(0),
+            viewer_links,
+        },
+        BuiltinJobDefinition::RegisterMerge => JobResultDocument::RegisteredMerge {
+            reference_dataset: legacy_dataset(&value, "referenceDataset").unwrap_or_default(),
+            moving_datasets: value
+                .get("movingDatasets")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(DatasetId::from)
+                .collect(),
+            registration_channel: legacy_string(&value, "registrationChannel").unwrap_or_default(),
+            output_dataset: legacy_dataset(&value, "outputDataset"),
+        },
+        BuiltinJobDefinition::BuildPyramid => JobResultDocument::Pyramid {
+            added_levels: value
+                .get("addedLevels")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_u64)
+                .map(|level| usize::try_from(level).unwrap_or(usize::MAX))
+                .collect(),
+            levels: legacy_u64(&value, "levels").unwrap_or(0),
+            image_group: legacy_string(&value, "imageGroup").unwrap_or_default(),
+            layout: legacy_string(&value, "layout").unwrap_or_else(|| {
+                value
+                    .get("layout")
+                    .map(Value::to_string)
+                    .unwrap_or_default()
+            }),
+            uncompressed_bytes: legacy_u64(&value, "uncompressedBytes").unwrap_or(0),
+        },
+        BuiltinJobDefinition::RenderMovie => JobResultDocument::Movie {
+            movie_project_id: legacy_string(&value, "movieProjectId").unwrap_or_default(),
+            movie_project_revision: legacy_u64(&value, "movieProjectRevision").unwrap_or(0),
+            frames: legacy_u64(&value, "frames").unwrap_or(0),
+            artifact: legacy_string(&value, "artifact").unwrap_or_default(),
+            manifest: legacy_string(&value, "manifest").unwrap_or_default(),
+            poster: legacy_string(&value, "poster").unwrap_or_default(),
+        },
+        BuiltinJobDefinition::TrainSamDecoder | BuiltinJobDefinition::LegacyTrainSam2Decoder => {
+            JobResultDocument::ModelTraining {
+                model_id: legacy_string(&value, "modelId").unwrap_or_default(),
+                revision_id: legacy_string(&value, "revisionId").unwrap_or_default(),
+                snapshot_id: legacy_string(&value, "snapshotId").unwrap_or_default(),
+                completed: legacy_u64(&value, "completed").unwrap_or(0),
+                tasks: legacy_u64(&value, "tasks").unwrap_or(0),
+            }
+        }
+        BuiltinJobDefinition::MeasureLabels
+        | BuiltinJobDefinition::SamWholeImage
+        | BuiltinJobDefinition::Cellpose
+        | BuiltinJobDefinition::Stardist => JobResultDocument::LabelObjects {
+            label: legacy_string(&value, "label"),
+            table: legacy_string(&value, "table"),
+            objects: legacy_u64(&value, "objects"),
+            review_required: value
+                .get("reviewRequired")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            reviewed_at_ms: legacy_u64(&value, "reviewedAtMs"),
+            output_dataset: legacy_dataset(&value, "outputDataset"),
+            output_root_id: legacy_string(&value, "outputRootId"),
+        },
+        BuiltinJobDefinition::BeadLayerDistance => JobResultDocument::BuiltinCompletion {
+            definition_id: kind.id().to_owned(),
+            output_dataset: legacy_dataset(&value, "outputDataset"),
+            viewer_links,
+        },
+    };
+    Ok(document)
 }
 
 #[derive(Clone)]
@@ -122,11 +580,93 @@ pub struct JobOutputRoot {
 
 /// Called with a dataset's registry name and root after a job changed that dataset's image in
 /// place, before the job is reported as succeeded, so cached sessions never outlive the change.
-pub type DatasetChangeHook = Arc<dyn Fn(&str, &Path) -> Result<(), String> + Send + Sync>;
+pub type DatasetChangeHook =
+    Arc<dyn Fn(&newvolim_protocol::DatasetId, &Path) -> Result<(), String> + Send + Sync>;
 
 /// Revalidates a durable input publication identity immediately before a queued job executes.
 pub type DatasetVersionValidator =
-    Arc<dyn Fn(&str, DatasetVersion) -> Result<(), String> + Send + Sync>;
+    Arc<dyn Fn(&newvolim_protocol::DatasetId, DatasetVersion) -> Result<(), String> + Send + Sync>;
+
+#[derive(Clone, Default)]
+struct DatasetLeaseManager {
+    locks: Arc<Mutex<HashMap<DatasetId, Arc<RwLock<()>>>>>,
+}
+
+struct OutputReservationGuard {
+    reservations: Arc<Mutex<HashMap<PathBuf, String>>>,
+    path: Option<PathBuf>,
+    job_id: String,
+    committed: bool,
+}
+
+impl OutputReservationGuard {
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for OutputReservationGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if let (Some(path), Ok(mut reservations)) = (&self.path, self.reservations.lock()) {
+            if reservations.get(path) == Some(&self.job_id) {
+                reservations.remove(path);
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+enum DatasetLeaseGuard {
+    Read(OwnedRwLockReadGuard<()>),
+    Write(OwnedRwLockWriteGuard<()>),
+}
+
+impl DatasetLeaseManager {
+    async fn acquire(
+        &self,
+        inputs: &[PinnedDatasetInput],
+    ) -> Result<Vec<DatasetLeaseGuard>, String> {
+        let mut access = inputs
+            .iter()
+            .map(|input| (input.dataset_id.clone(), input.access.clone()))
+            .collect::<Vec<_>>();
+        access.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut merged = Vec::<(DatasetId, DatasetAccess)>::new();
+        for (id, requested) in access {
+            if let Some((_, existing)) = merged.last_mut().filter(|(known, _)| *known == id) {
+                if matches!(requested, DatasetAccess::Write { .. }) {
+                    *existing = requested;
+                }
+            } else {
+                merged.push((id, requested));
+            }
+        }
+        let locks = {
+            let mut known = self
+                .locks
+                .lock()
+                .map_err(|_| "dataset lease registry lock was poisoned".to_owned())?;
+            merged
+                .into_iter()
+                .map(|(id, access)| {
+                    let lock = known.entry(id).or_default().clone();
+                    (lock, access)
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut guards = Vec::with_capacity(locks.len());
+        for (lock, access) in locks {
+            guards.push(match access {
+                DatasetAccess::Read => DatasetLeaseGuard::Read(lock.read_owned().await),
+                DatasetAccess::Write { .. } => DatasetLeaseGuard::Write(lock.write_owned().await),
+            });
+        }
+        Ok(guards)
+    }
+}
 
 #[derive(Clone)]
 pub struct JobStore {
@@ -158,13 +698,20 @@ pub struct JobStore {
     server_artifact: JobArtifact,
     notifications: broadcast::Sender<u64>,
     notification_revision: Arc<AtomicU64>,
+    projection_events: broadcast::Sender<JobProjectionEvent>,
+    projection_snapshot: Arc<Mutex<HashMap<String, JobSummary>>>,
     publications: broadcast::Sender<DatasetPublication>,
-    dataset_change_hooks: Arc<Mutex<Vec<DatasetChangeHook>>>,
-    input_version_validator: Arc<Mutex<Option<DatasetVersionValidator>>>,
+    dataset_change_hooks: Arc<OnceLock<Vec<DatasetChangeHook>>>,
+    input_version_validator: Arc<OnceLock<DatasetVersionValidator>>,
+    dataset_leases: DatasetLeaseManager,
+    output_reservations: Arc<Mutex<HashMap<PathBuf, String>>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DatasetPublication {
+    pub publication_id: String,
+    pub job_id: String,
     pub dataset_name: String,
     pub root: PathBuf,
 }
@@ -179,9 +726,8 @@ struct ConversionJobProgress {
 
 impl img2omezarr::convert::progress::ProgressSink for ConversionJobProgress {
     fn series_started(&self, series: usize, levels: usize, chunks: usize) {
-        let _ = self.store.update(
+        let _ = self.store.update_progress(
             &self.id,
-            JobLifecycleState::Running,
             "converting",
             0,
             chunks.max(1) as u64,
@@ -246,17 +792,21 @@ struct StoredJob {
 struct JobMonitor {
     tail: blockflow_progress::Tail,
     fold: blockflow_progress::Fold,
-    events: VecDeque<(u64, Value)>,
+    events: VecDeque<(u64, JobExecutionEvent)>,
     last_heartbeat_at_ms: Option<u64>,
+    external_definition: Option<String>,
 }
 
 impl JobMonitor {
-    fn new(path: PathBuf) -> Self {
+    fn new(path: PathBuf, definition_id: &str) -> Self {
         Self {
             tail: blockflow_progress::Tail::new(path),
             fold: Default::default(),
             events: Default::default(),
             last_heartbeat_at_ms: None,
+            external_definition: BuiltinJobDefinition::from_id(definition_id)
+                .is_none()
+                .then(|| definition_id.to_owned()),
         }
     }
 
@@ -267,12 +817,15 @@ impl JobMonitor {
             }
             self.fold.feed(&record);
             if let blockflow_progress::Record::Event(event) = &record {
-                let value = record
+                let value: Value = record
                     .json()
                     .ok()
                     .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                     .unwrap_or(Value::Null);
-                self.events.push_back((event.seq, value));
+                self.events.push_back((
+                    event.seq,
+                    decode_legacy_execution_event(value, self.external_definition.as_deref()),
+                ));
                 while self.events.len() > 10_000 {
                     self.events.pop_front();
                 }
@@ -280,6 +833,80 @@ impl JobMonitor {
         }
         Ok(())
     }
+}
+
+fn legacy_event_index(value: &Value) -> Option<[u64; 3]> {
+    let values = value.get("index")?.as_array()?;
+    (values.len() == 3)
+        .then(|| std::array::from_fn(|axis| values[axis].as_u64().unwrap_or_default()))
+}
+
+fn decode_legacy_execution_event(
+    value: Value,
+    external_definition: Option<&str>,
+) -> JobExecutionEvent {
+    if let Some(definition_id) = external_definition {
+        let schema = value
+            .get("schema")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("legacy.{definition_id}.event/v1"));
+        return JobExecutionEvent::ExternalPlugin {
+            opaque: newvolim_protocol::OpaquePluginPayload {
+                schema,
+                payload: value,
+            },
+        };
+    }
+    let event_type = value
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
+    let phase = value.get("phase").and_then(Value::as_u64);
+    let index = legacy_event_index(&value);
+    match (event_type.as_str(), phase, index) {
+        ("task_admitted", Some(phase), Some(index)) => {
+            JobExecutionEvent::TaskAdmitted { phase, index }
+        }
+        ("task_completed", Some(phase), Some(index)) => {
+            JobExecutionEvent::TaskCompleted { phase, index }
+        }
+        ("block_written", Some(phase), Some(index)) => {
+            JobExecutionEvent::BlockWritten { phase, index }
+        }
+        _ => JobExecutionEvent::BuiltinEvent {
+            event_type,
+            phase,
+            index,
+        },
+    }
+}
+
+#[allow(dead_code)]
+fn decode_legacy_lifecycle_event(value: Value) -> Result<JobLifecycleEvent, String> {
+    let at_ms = value
+        .get("atMs")
+        .and_then(Value::as_u64)
+        .ok_or("legacy lifecycle event has no atMs")?;
+    let state_text = value
+        .get("state")
+        .and_then(Value::as_str)
+        .ok_or("legacy lifecycle event has no state")?;
+    let state = if state_text == "cleanup_complete" {
+        JobLifecycleState::Cleaning
+    } else {
+        serde_json::from_value(Value::String(state_text.to_owned()))
+            .map_err(|error| format!("invalid legacy lifecycle state: {error}"))?
+    };
+    Ok(JobLifecycleEvent::Transition {
+        at_ms,
+        state,
+        phase: legacy_string(&value, "phase")
+            .or_else(|| (state_text == "cleanup_complete").then(|| "cleanupComplete".to_owned())),
+        message: legacy_string(&value, "message"),
+        actor: legacy_string(&value, "actor"),
+    })
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -318,6 +945,12 @@ struct OwnedArtifactInventory {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FailureCleanupIntent {
+    message: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 enum OwnedArtifact {
     JobFile { relative_path: String },
@@ -352,6 +985,14 @@ impl OwnedArtifact {
 }
 
 impl JobStore {
+    fn projected_summary(&self, mut summary: JobSummary) -> JobSummary {
+        let supports_pause = definition_descriptor(&summary.definition_id)
+            .map(|descriptor| descriptor.supports_pause)
+            .unwrap_or(false);
+        summary.capabilities = summary.state.capabilities(supports_pause);
+        summary
+    }
+
     pub fn open(
         mut root: PathBuf,
         maximum_memory_per_node: u64,
@@ -439,9 +1080,11 @@ impl JobStore {
             .transpose()?;
         let server_executable =
             std::env::current_exe().map_err(|error| format!("locate ROZT executable: {error}"))?;
-        let mut server_artifact = executable_artifact(&server_executable)?;
-        server_artifact.kind = JobArtifactKind::CompiledIn;
-        server_artifact.identity = "newvolim-server".into();
+        // Compiled-in handlers are trusted as part of this server build. Hashing the complete
+        // server (or test harness) here made startup proportional to binary size; external
+        // executables remain content-addressed below. A build/version identity is stable and
+        // sufficient for the in-process implementation contract.
+        let server_artifact = compiled_in_server_artifact();
         let runner = server_executable.with_file_name(if cfg!(windows) {
             "rozt-job-runner.exe"
         } else {
@@ -478,6 +1121,7 @@ impl JobStore {
             }
         }
         let (notifications, _) = broadcast::channel(64);
+        let (projection_events, _) = broadcast::channel(64);
         let (publications, _) = broadcast::channel(16);
         let store = Self {
             root: Arc::new(root),
@@ -515,15 +1159,18 @@ impl JobStore {
             server_artifact,
             notifications,
             notification_revision: Arc::new(AtomicU64::new(0)),
+            projection_events,
+            projection_snapshot: Default::default(),
             publications,
             dataset_change_hooks: Default::default(),
             input_version_validator: Default::default(),
+            dataset_leases: Default::default(),
+            output_reservations: Default::default(),
         };
         // Definition artifacts are immutable for the life of the server. Hash
         // configured executables once at startup, never once per menu item or
         // compatibility request.
         let _ = store.definitions();
-        store.recover()?;
         Ok(store)
     }
 
@@ -626,7 +1273,7 @@ impl JobStore {
             .map_err(|_| "launch state lock was poisoned".to_owned())?;
         let _ = self.launch_draft(owner, id)?;
         let path = self.launch_draft_path(id)?;
-        fs::remove_file(&path).map_err(|error| format!("delete launch draft: {error}"))
+        remove_file_durable(&path).map_err(|error| format!("delete launch draft: {error}"))
     }
 
     pub fn mark_launch_draft_submitted(
@@ -680,6 +1327,7 @@ impl JobStore {
             owner: owner.to_owned(),
             definition_id: definition_id.to_owned(),
             definition_version,
+            admission: BatchAdmissionState::Committed,
             result: result.clone(),
         };
         let directory = self.root.join("launch-batches");
@@ -689,8 +1337,86 @@ impl JobStore {
         Ok(result)
     }
 
+    /// Persist the complete child identity set before creating any child directory. Until commit,
+    /// recovery removes every listed directory and launches none, making admission atomic across a
+    /// process crash even though the filesystem cannot rename several sibling directories at once.
+    pub fn begin_batch_admission(
+        &self,
+        owner: &str,
+        definition_id: &str,
+        definition_version: u32,
+        mode: JobBatchMode,
+        children: Vec<(String, Option<String>)>,
+    ) -> Result<JobBatchSubmissionResult, String> {
+        let _guard = self
+            .launch_state_lock
+            .lock()
+            .map_err(|_| "launch state lock was poisoned".to_owned())?;
+        let batch_id = JobBatchId(Uuid::new_v4().to_string());
+        let result = JobBatchSubmissionResult {
+            batch_id: batch_id.clone(),
+            mode,
+            jobs: children
+                .into_iter()
+                .map(|(job_id, dataset_id)| JobBatchChild {
+                    job_id: JobId(job_id),
+                    input_dataset_id: dataset_id.map(DatasetId),
+                })
+                .collect(),
+        };
+        let persisted = PersistedJobBatch {
+            owner: owner.to_owned(),
+            definition_id: definition_id.to_owned(),
+            definition_version,
+            admission: BatchAdmissionState::Preparing,
+            result: result.clone(),
+        };
+        let directory = self.root.join("launch-batches");
+        fs::create_dir_all(&directory)
+            .map_err(|error| format!("create launch batch directory: {error}"))?;
+        write_json_atomic(&directory.join(format!("{}.json", batch_id.0)), &persisted)?;
+        Ok(result)
+    }
+
+    pub fn commit_batch_admission(
+        &self,
+        owner: &str,
+        batch_id: &str,
+    ) -> Result<JobBatchSubmissionResult, String> {
+        let _guard = self
+            .launch_state_lock
+            .lock()
+            .map_err(|_| "launch state lock was poisoned".to_owned())?;
+        let mut persisted = self.read_batch(batch_id)?;
+        if persisted.owner != owner {
+            return Err("job batch does not exist".into());
+        }
+        persisted.admission = BatchAdmissionState::Committed;
+        write_json_atomic(
+            &self
+                .root
+                .join("launch-batches")
+                .join(format!("{batch_id}.json")),
+            &persisted,
+        )?;
+        Ok(persisted.result)
+    }
+
     pub fn batch(&self, owner: &str, id: &str) -> Result<JobBatchSubmissionResult, String> {
         self.batch_record(owner, id).map(|(_, _, result)| result)
+    }
+
+    pub fn discard_batch(&self, owner: &str, id: &str) -> Result<(), String> {
+        let _guard = self
+            .launch_state_lock
+            .lock()
+            .map_err(|_| "launch state lock was poisoned".to_owned())?;
+        let stored = self.read_batch(id)?;
+        if stored.owner != owner {
+            return Err("job batch does not exist".into());
+        }
+        remove_file_durable(&self.root.join("launch-batches").join(format!("{id}.json")))
+            .map_err(|error| format!("discard job batch: {error}"))
     }
 
     pub fn batch_record(
@@ -698,19 +1424,97 @@ impl JobStore {
         owner: &str,
         id: &str,
     ) -> Result<(String, u32, JobBatchSubmissionResult), String> {
-        validate_store_id(id)?;
-        let path = self.root.join("launch-batches").join(format!("{id}.json"));
-        let bytes = fs::read(&path).map_err(|_| "job batch does not exist".to_owned())?;
-        let stored: PersistedJobBatch =
-            serde_json::from_slice(&bytes).map_err(|error| format!("decode job batch: {error}"))?;
+        let stored = self.read_batch(id)?;
         if stored.owner != owner {
             return Err("job batch does not exist".into());
+        }
+        if stored.admission != BatchAdmissionState::Committed {
+            return Err("job batch admission is incomplete".into());
         }
         Ok((
             stored.definition_id,
             stored.definition_version,
             stored.result,
         ))
+    }
+
+    /// Fold a batch from the in-memory job projection. This never opens child manifests, logs or
+    /// progress streams, so polling a batch is O(children) over cheap lifecycle summaries.
+    pub fn batch_summary(&self, owner: &str, id: &str) -> Result<JobBatchSummary, String> {
+        let stored = self.read_batch(id)?;
+        if stored.owner != owner {
+            return Err("job batch does not exist".into());
+        }
+        if stored.admission != BatchAdmissionState::Committed {
+            return Err("job batch admission is incomplete".into());
+        }
+        let jobs = self.lock()?;
+        let mut queued = 0_u32;
+        let mut running = 0_u32;
+        let mut succeeded = 0_u32;
+        let mut failed = 0_u32;
+        let mut cancelled = 0_u32;
+        let mut cancelling = false;
+        for child in &stored.result.jobs {
+            let state = jobs
+                .get(&child.job_id.0)
+                .ok_or_else(|| format!("batch child {} does not exist", child.job_id.0))?
+                .summary
+                .state;
+            match state {
+                JobLifecycleState::Accepted => queued += 1,
+                JobLifecycleState::Starting
+                | JobLifecycleState::Running
+                | JobLifecycleState::Paused
+                | JobLifecycleState::AwaitingReview
+                | JobLifecycleState::Cleaning => running += 1,
+                JobLifecycleState::Cancelling => {
+                    running += 1;
+                    cancelling = true;
+                }
+                JobLifecycleState::Succeeded => succeeded += 1,
+                JobLifecycleState::Cancelled => cancelled += 1,
+                JobLifecycleState::Failed
+                | JobLifecycleState::Lost
+                | JobLifecycleState::CleanupFailed => failed += 1,
+            }
+        }
+        let total = stored.result.jobs.len().try_into().unwrap_or(u32::MAX);
+        let state = if cancelling {
+            JobBatchState::Cancelling
+        } else if succeeded == total {
+            JobBatchState::Succeeded
+        } else if cancelled == total {
+            JobBatchState::Cancelled
+        } else if failed == total {
+            JobBatchState::Failed
+        } else if succeeded + failed + cancelled == total {
+            JobBatchState::PartialFailure
+        } else if running > 0 {
+            JobBatchState::Running
+        } else {
+            JobBatchState::Accepted
+        };
+        Ok(JobBatchSummary {
+            batch_id: stored.result.batch_id,
+            definition_id: JobDefinitionId(stored.definition_id),
+            definition_version: JobDefinitionVersion(stored.definition_version),
+            mode: stored.result.mode,
+            state,
+            total,
+            queued,
+            running,
+            succeeded,
+            failed,
+            cancelled,
+        })
+    }
+
+    fn read_batch(&self, id: &str) -> Result<PersistedJobBatch, String> {
+        validate_store_id(id)?;
+        let path = self.root.join("launch-batches").join(format!("{id}.json"));
+        let bytes = fs::read(&path).map_err(|_| "job batch does not exist".to_owned())?;
+        serde_json::from_slice(&bytes).map_err(|error| format!("decode job batch: {error}"))
     }
 
     fn write_launch_draft(&self, owner: &str, draft: &JobLaunchDraft) -> Result<(), String> {
@@ -746,22 +1550,111 @@ impl JobStore {
         self.notifications.subscribe()
     }
 
-    /// Register a hook run when a job has changed an input dataset in place (a pyramid build).
-    pub fn on_dataset_changed(&self, hook: DatasetChangeHook) {
-        if let Ok(mut hooks) = self.dataset_change_hooks.lock() {
-            hooks.push(hook);
-        }
+    pub fn subscribe_projection(&self) -> broadcast::Receiver<JobProjectionEvent> {
+        self.projection_events.subscribe()
     }
 
-    /// Install the catalog publication validator used at the execution boundary.
-    pub fn on_validate_input_version(&self, validator: DatasetVersionValidator) {
-        if let Ok(mut current) = self.input_version_validator.lock() {
-            *current = Some(validator);
-        }
+    pub fn job_projection(&self) -> Result<JobProjectionEvent, String> {
+        let jobs = self.lock()?;
+        let mut upserts = jobs
+            .values()
+            .map(|job| self.projected_summary(job.summary.clone()))
+            .collect::<Vec<_>>();
+        drop(jobs);
+        upserts.sort_by_key(|job| std::cmp::Reverse(job.submitted_at_ms));
+        Ok(JobProjectionEvent {
+            revision: self.notification_revision(),
+            upserts,
+            removals: Vec::new(),
+        })
     }
 
     pub fn subscribe_publications(&self) -> broadcast::Receiver<DatasetPublication> {
         self.publications.subscribe()
+    }
+
+    pub fn pending_publications(&self) -> Vec<DatasetPublication> {
+        let Ok(jobs) = self.lock() else {
+            return Vec::new();
+        };
+        jobs.keys()
+            .filter_map(|id| read_json(&self.root.join(id).join("publication.json")).ok())
+            .collect()
+    }
+
+    /// The catalog calls this only after the immutable snapshot containing the output is visible.
+    pub fn acknowledge_publication(&self, publication_id: &str) -> Result<(), String> {
+        validate_store_id(publication_id)?;
+        let directory = self.root.join(publication_id);
+        let intent: DatasetPublication = read_json(&directory.join("publication.json"))?;
+        if intent.publication_id != publication_id || intent.job_id != publication_id {
+            return Err("publication acknowledgement identity mismatch".into());
+        }
+        let resolved: ResolvedJobInput = read_json(&directory.join("launch/input.json"))?;
+        let mut jobs = self.lock()?;
+        let job = jobs
+            .get_mut(publication_id)
+            .ok_or("publication job disappeared")?;
+        if job.summary.state == JobLifecycleState::Succeeded {
+            drop(jobs);
+            let _ = remove_file_durable(&directory.join("publication.json"));
+            return Ok(());
+        }
+        if job.summary.progress.phase != "publishing" {
+            return Err("job is not awaiting catalog publication".into());
+        }
+        job.summary.state = JobStateMachine::apply(job.summary.state, JobEvent::Succeeded)
+            .map_err(str::to_owned)?;
+        job.summary.finished_at_ms = Some(now_ms());
+        job.summary.progress = JobProgress {
+            phase: "complete".into(),
+            completed: 1,
+            total: 1,
+            message: "Published output is visible in the catalog".into(),
+        };
+        persist_summary(&self.root, &job.summary)?;
+        drop(jobs);
+        if let Some(output) = resolved.separate_output {
+            if output.backup_root.exists() {
+                fs::remove_dir_all(&output.backup_root).map_err(|error| {
+                    format!(
+                        "remove published output backup {}: {error}",
+                        output.backup_root.display()
+                    )
+                })?;
+            }
+        }
+        append_lifecycle_transition(
+            &directory.join("lifecycle.jsonl"),
+            JobLifecycleState::Succeeded,
+            Some("complete"),
+            Some("Published output is visible in the catalog"),
+            None,
+        )?;
+        remove_file_durable(&directory.join("publication.json"))
+            .map_err(|error| format!("remove acknowledged publication intent: {error}"))?;
+        self.release_output_reservation(publication_id);
+        self.notify();
+        Ok(())
+    }
+
+    fn persist_publication_intent(
+        &self,
+        id: &str,
+        output: &ResolvedSeparateOutput,
+    ) -> Result<DatasetPublication, String> {
+        let publication = DatasetPublication {
+            publication_id: id.to_owned(),
+            job_id: id.to_owned(),
+            dataset_name: output.dataset_name.clone(),
+            root: output.destination_root.clone(),
+        };
+        write_json_atomic(&self.root.join(id).join("publication.json"), &publication)?;
+        Ok(publication)
+    }
+
+    fn notify_publication(&self, publication: DatasetPublication) {
+        let _ = self.publications.send(publication);
     }
 
     pub fn notification_revision(&self) -> u64 {
@@ -787,6 +1680,35 @@ impl JobStore {
     fn notify(&self) {
         let revision = self.notification_revision.fetch_add(1, Ordering::AcqRel) + 1;
         let _ = self.notifications.send(revision);
+        let Ok(current) = self.lock().map(|jobs| {
+            jobs.iter()
+                .map(|(id, job)| (id.clone(), self.projected_summary(job.summary.clone())))
+                .collect::<HashMap<_, _>>()
+        }) else {
+            return;
+        };
+        let Ok(mut previous) = self.projection_snapshot.lock() else {
+            return;
+        };
+        let mut upserts = current
+            .iter()
+            .filter(|(id, summary)| previous.get(*id) != Some(*summary))
+            .map(|(_, summary)| summary.clone())
+            .collect::<Vec<_>>();
+        upserts.sort_by_key(|summary| std::cmp::Reverse(summary.submitted_at_ms));
+        let mut removals = previous
+            .keys()
+            .filter(|id| !current.contains_key(*id))
+            .cloned()
+            .map(JobId)
+            .collect::<Vec<_>>();
+        removals.sort_by(|left, right| left.0.cmp(&right.0));
+        *previous = current;
+        let _ = self.projection_events.send(JobProjectionEvent {
+            revision,
+            upserts,
+            removals,
+        });
     }
 
     pub fn definitions(&self) -> Vec<JobDefinitionSummary> {
@@ -797,149 +1719,108 @@ impl JobStore {
 
     fn typed_definition<D: TypedJobDefinition>(
         &self,
-        name: &str,
-        description: &str,
-        supports_pause: bool,
-        artifact: Option<JobArtifact>,
+        descriptor: JobDefinitionDescriptor,
     ) -> JobDefinitionSummary {
+        debug_assert_eq!(D::KIND, descriptor.kind);
+        debug_assert_eq!(D::VERSION, descriptor.version);
         JobDefinitionSummary {
             id: D::KIND.id().into(),
             version: D::VERSION,
-            name: name.into(),
-            description: description.into(),
+            name: descriptor.name.into(),
+            description: descriptor.description.into(),
             payload_schema: payload_schema::<D::Payload>(),
-            profile: self.resources_for_definition(D::KIND.id()),
-            supports_pause,
-            artifact,
+            profile: self.resources_for(descriptor),
+            supports_pause: descriptor.supports_pause,
+            artifact: self.artifact_for(descriptor).ok(),
         }
     }
 
     fn compute_definitions(&self) -> Vec<JobDefinitionSummary> {
-        let mut definitions = vec![
-            self.typed_definition::<InspectDatasetJob>(
-                "Inspect dataset",
-                "Read the selected dataset tree and report its stored files and bytes.",
-                false,
-                Some(self.server_artifact.clone()),
-            ),
-            self.typed_definition::<InspectDatasetProcessJob>(
-                "Inspect dataset (isolated process)",
-                "Run the same typed inspection through the durable process or scheduler backend.",
-                true,
-                self.backend.artifact().ok(),
-            ),
-            self.typed_definition::<ConvertOmeZarrJob>(
-                "Convert uploaded image to OME-Zarr",
-                "Convert a completed raw-image upload into a pyramidal OME-Zarr dataset.",
-                false,
-                Some(self.server_artifact.clone()),
-            ),
-            self.typed_definition::<MeasureLabelsJob>(
-                "Measure label objects",
-                "Build a native spatial object table from an existing label result.",
-                true,
-                self.backend.artifact().ok(),
-            ),
-            self.typed_definition::<BuildCollectionJob>(
-                "Build cross-dataset analysis",
-                "Materialize selected object tables and compute or import a PCA/UMAP embedding into a portable cross-dataset analysis collection.",
-                true,
-                self.backend.artifact().ok(),
-            ),
-            self.typed_definition::<RenderMovieJob>(
-                "Render movie",
-                "Render a frozen movie project and atomically publish its video or frame sequence.",
-                false,
-                Some(self.server_artifact.clone()),
-            ),
-        ];
-        if self.bead_executable.is_some() {
-            definitions.push(JobDefinitionSummary {
-                id: BEAD_LAYER_DEFINITION.into(),
-                version: rozt_bead_job::DEFINITION_VERSION,
-                name: "Bead to epithelium distance".into(),
-                description: "Fit mucus and epithelium surfaces, detect beads and publish labels, tables and reports into each input image.".into(),
-                payload_schema: rozt_bead_job::payload_schema(),
-                profile: self.resources_for_definition(BEAD_LAYER_DEFINITION),
-                supports_pause: true,
-                artifact: self.bead_artifact.clone(),
-            });
-        }
-        if self.registration_executable.is_some() {
-            definitions.push(self.typed_definition::<RegisterMergeJob>(
-                "Register and merge rounds",
-                "Align consecutive datasets on a shared channel, then write their channels into one merged OME-Zarr.",
-                true,
-                self.backend.artifact().ok(),
-            ));
-        }
-        definitions.push(self.typed_definition::<BuildPyramidJob>(
-            "Build image pyramid",
-            "Append coarser intensity levels with renderable (unsharded, page-sized) chunks to the dataset's image; existing levels are not modified.",
-            true,
-            self.backend.artifact().ok(),
-        ));
-        if self.sam_checkpoint.is_some() {
-            definitions.push(self.typed_definition::<SamWholeImageJob>(
-                "SAM whole image",
-                "Run windowed automatic SAM and publish an OME-Zarr label pyramid.",
-                true,
-                self.backend.artifact().ok(),
-            ));
-        }
-        if self.sam_checkpoint.is_some()
-            || self.sam2_small_checkpoint.is_some()
-            || self.sam2_base_plus_checkpoint.is_some()
-            || self.sam2_large_checkpoint.is_some()
-            || self.sam1_checkpoint.is_some()
-        {
-            definitions.push(self.typed_definition::<TrainSamDecoderJob>(
-                "Train SAM mask decoder",
-                "Fine-tune the selected native SAM1 or SAM2 mask decoder from an immutable corrected-annotation snapshot and publish an immutable child model revision.",
-                true,
-                self.backend.artifact().ok(),
-            ));
-        }
-        if let Some(config) = &self.cellpose {
-            definitions.push(self.typed_definition::<CellposeJob>(
-                "Cellpose segmentation",
-                "Run the configured Cellpose OME-Zarr executable as a durable batch job.",
-                true,
-                executable_artifact(&config.executable).ok(),
-            ));
-        }
-        if let Some(config) = &self.stardist {
-            definitions.push(self.typed_definition::<StardistJob>(
-                "StarDist segmentation",
-                "Run the configured StarDist OME-Zarr executable as a durable batch job.",
-                true,
-                executable_artifact(&config.executable).ok(),
-            ));
-        }
-        definitions
+        BuiltinJobDefinition::ALL
+            .into_iter()
+            .map(JobDefinitionDescriptor::for_kind)
+            .filter(|descriptor| self.definition_available(*descriptor))
+            .map(|descriptor| self.definition_summary(descriptor))
+            .collect()
     }
 
-    fn resources_for_definition(&self, definition: &str) -> JobResources {
-        let mut resources = self.profile.clone();
-        if matches!(
-            BuiltinJobDefinition::from_id(definition),
-            Some(
-                BuiltinJobDefinition::InspectDataset
-                    | BuiltinJobDefinition::RenderMovie
-                    | BuiltinJobDefinition::ConvertOmeZarr
-            )
-        ) {
-            resources.backend = "embeddedLocal".into();
-            resources.profile_id = "embedded-short".into();
-            resources.gpus_per_node = 0;
-            resources.gpu_kind = None;
+    fn definition_available(&self, descriptor: JobDefinitionDescriptor) -> bool {
+        match descriptor.availability {
+            JobAvailability::Always => true,
+            JobAvailability::BeadExecutable => self.bead_executable.is_some(),
+            JobAvailability::RegistrationExecutable => self.registration_executable.is_some(),
+            JobAvailability::SamAutomatic => self.sam_checkpoint.is_some(),
+            JobAvailability::SamTraining => {
+                self.sam_checkpoint.is_some()
+                    || self.sam2_small_checkpoint.is_some()
+                    || self.sam2_base_plus_checkpoint.is_some()
+                    || self.sam2_large_checkpoint.is_some()
+                    || self.sam1_checkpoint.is_some()
+            }
+            JobAvailability::Cellpose => self.cellpose.is_some(),
+            JobAvailability::Stardist => self.stardist.is_some(),
+            JobAvailability::LegacyOnly => false,
         }
-        if BuiltinJobDefinition::from_id(definition)
-            == Some(BuiltinJobDefinition::BeadLayerDistance)
-        {
-            resources.profile_id = "bead-layer-cpu".into();
-            resources.gpus_per_node = 0;
-            resources.gpu_kind = None;
+    }
+
+    fn definition_summary(&self, descriptor: JobDefinitionDescriptor) -> JobDefinitionSummary {
+        match descriptor.kind {
+            BuiltinJobDefinition::InspectDataset => {
+                self.typed_definition::<InspectDatasetJob>(descriptor)
+            }
+            BuiltinJobDefinition::InspectDatasetProcess => {
+                self.typed_definition::<InspectDatasetProcessJob>(descriptor)
+            }
+            BuiltinJobDefinition::ConvertOmeZarr => {
+                self.typed_definition::<ConvertOmeZarrJob>(descriptor)
+            }
+            BuiltinJobDefinition::MeasureLabels => {
+                self.typed_definition::<MeasureLabelsJob>(descriptor)
+            }
+            BuiltinJobDefinition::BuildCollection => {
+                self.typed_definition::<BuildCollectionJob>(descriptor)
+            }
+            BuiltinJobDefinition::RenderMovie => {
+                self.typed_definition::<RenderMovieJob>(descriptor)
+            }
+            BuiltinJobDefinition::BeadLayerDistance => {
+                self.typed_definition::<BeadLayerDistanceJob>(descriptor)
+            }
+            BuiltinJobDefinition::RegisterMerge => {
+                self.typed_definition::<RegisterMergeJob>(descriptor)
+            }
+            BuiltinJobDefinition::BuildPyramid => {
+                self.typed_definition::<BuildPyramidJob>(descriptor)
+            }
+            BuiltinJobDefinition::SamWholeImage => {
+                self.typed_definition::<SamWholeImageJob>(descriptor)
+            }
+            BuiltinJobDefinition::TrainSamDecoder => {
+                self.typed_definition::<TrainSamDecoderJob>(descriptor)
+            }
+            BuiltinJobDefinition::LegacyTrainSam2Decoder => {
+                self.typed_definition::<LegacyTrainSam2DecoderJob>(descriptor)
+            }
+            BuiltinJobDefinition::Cellpose => self.typed_definition::<CellposeJob>(descriptor),
+            BuiltinJobDefinition::Stardist => self.typed_definition::<StardistJob>(descriptor),
+        }
+    }
+
+    fn resources_for(&self, descriptor: JobDefinitionDescriptor) -> JobResources {
+        let mut resources = self.profile.clone();
+        match descriptor.resources {
+            JobResourcePolicy::Default => {}
+            JobResourcePolicy::EmbeddedShort => {
+                resources.backend = "embeddedLocal".into();
+                resources.profile_id = "embedded-short".into();
+                resources.gpus_per_node = 0;
+                resources.gpu_kind = None;
+            }
+            JobResourcePolicy::BeadCpu => {
+                resources.profile_id = "bead-layer-cpu".into();
+                resources.gpus_per_node = 0;
+                resources.gpu_kind = None;
+            }
         }
         resources
     }
@@ -964,53 +1845,45 @@ impl JobStore {
         Ok((memory_permit, gpu_permit))
     }
 
-    fn artifact_for_definition(&self, definition: &str) -> Result<JobArtifact, String> {
-        if matches!(
-            BuiltinJobDefinition::from_id(definition),
-            Some(
-                BuiltinJobDefinition::InspectDataset
-                    | BuiltinJobDefinition::RenderMovie
-                    | BuiltinJobDefinition::ConvertOmeZarr
-            )
-        ) {
-            Ok(self.server_artifact.clone())
-        } else {
-            self.backend.artifact()
+    fn artifact_for(&self, descriptor: JobDefinitionDescriptor) -> Result<JobArtifact, String> {
+        match descriptor.execution {
+            JobExecutionClass::Embedded => Ok(self.server_artifact.clone()),
+            JobExecutionClass::Batch => self.backend.artifact(),
         }
     }
 
     fn implementation_artifact_for_definition(
         &self,
-        definition: &str,
+        descriptor: JobDefinitionDescriptor,
     ) -> Result<Option<JobArtifact>, String> {
-        match BuiltinJobDefinition::from_id(definition) {
-            Some(BuiltinJobDefinition::BeadLayerDistance) => Ok(self.bead_artifact.clone()),
-            Some(BuiltinJobDefinition::Cellpose) => self
+        match descriptor.implementation {
+            JobImplementationPolicy::Bead => Ok(self.bead_artifact.clone()),
+            JobImplementationPolicy::Cellpose => self
                 .cellpose
                 .as_ref()
                 .map(|config| executable_artifact(&config.executable))
                 .transpose(),
-            Some(BuiltinJobDefinition::Stardist) => self
+            JobImplementationPolicy::Stardist => self
                 .stardist
                 .as_ref()
                 .map(|config| executable_artifact(&config.executable))
                 .transpose(),
-            Some(BuiltinJobDefinition::RegisterMerge) => self
+            JobImplementationPolicy::Registration => self
                 .registration_executable
                 .as_ref()
                 .map(|path| executable_artifact(path))
                 .transpose(),
-            Some(_) | None => Ok(None),
+            JobImplementationPolicy::None => Ok(None),
         }
     }
 
     fn model_artifacts_for_definition(
         &self,
-        definition: &str,
+        descriptor: JobDefinitionDescriptor,
         payload: &serde_json::Value,
     ) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String> {
-        let kind = BuiltinJobDefinition::from_id(definition);
-        if kind == Some(BuiltinJobDefinition::SamWholeImage) {
+        let kind = descriptor.kind;
+        if kind == BuiltinJobDefinition::SamWholeImage {
             return self
                 .sam_checkpoint
                 .as_deref()
@@ -1019,10 +1892,7 @@ impl JobStore {
         }
         if matches!(
             kind,
-            Some(
-                BuiltinJobDefinition::TrainSamDecoder
-                    | BuiltinJobDefinition::LegacyTrainSam2Decoder
-            )
+            BuiltinJobDefinition::TrainSamDecoder | BuiltinJobDefinition::LegacyTrainSam2Decoder
         ) {
             let family = payload
                 .get("baseModelFamily")
@@ -1045,8 +1915,8 @@ impl JobStore {
                 });
         }
         let config = match kind {
-            Some(BuiltinJobDefinition::Cellpose) => self.cellpose.as_deref(),
-            Some(BuiltinJobDefinition::Stardist) => self.stardist.as_deref(),
+            BuiltinJobDefinition::Cellpose => self.cellpose.as_deref(),
+            BuiltinJobDefinition::Stardist => self.stardist.as_deref(),
             _ => None,
         };
         let Some(config) = config else {
@@ -1076,7 +1946,7 @@ impl JobStore {
                 let _ = monitor.poll();
                 job.summary.last_heartbeat_at_ms = monitor.last_heartbeat_at_ms;
             }
-            jobs.push(job.summary.clone());
+            jobs.push(self.projected_summary(job.summary.clone()));
         }
         jobs.sort_by_key(|job| std::cmp::Reverse(job.submitted_at_ms));
         Ok(jobs)
@@ -1092,16 +1962,21 @@ impl JobStore {
         let result_path = directory.join("result.json");
         let result = result_path
             .is_file()
-            .then(|| read_json(&result_path))
+            .then(|| {
+                read_json(&result_path)
+                    .and_then(|value| decode_legacy_result(&job.manifest.definition_id, value))
+            })
             .transpose()?;
         let viewer_links = viewer_links(&job.summary, result.as_ref());
         Ok(JobDetail {
-            summary: job.summary,
+            summary: self.projected_summary(job.summary),
             manifest: job.manifest,
             result,
-            lifecycle: read_bounded_jsonl(&directory.join("lifecycle.jsonl"), 256 * 1024, 200)?,
-            stdout: read_bounded_text(&directory.join("stdout.log"), 256 * 1024)?,
-            stderr: read_bounded_text(&directory.join("stderr.log"), 256 * 1024)?,
+            // Diagnostics have dedicated paged endpoints. Keeping them out of ordinary detail
+            // makes selection cheap and ensures collapsed browser panels are genuinely lazy.
+            lifecycle: Vec::new(),
+            stdout: String::new(),
+            stderr: String::new(),
             cleanup: directory
                 .join("cleanup/status.json")
                 .is_file()
@@ -1183,7 +2058,10 @@ impl JobStore {
             .last()
             .map_or(since, |(sequence, _)| sequence.saturating_add(1));
         Ok(JobEventPage {
-            events: events.into_iter().map(|(_, event)| event).collect(),
+            events: events
+                .into_iter()
+                .map(|(sequence, event)| SequencedJobExecutionEvent { sequence, event })
+                .collect(),
             next_sequence,
         })
     }
@@ -1235,13 +2113,13 @@ impl JobStore {
         request: &JobSubmission,
         input_root: &Path,
     ) -> Result<(), String> {
-        validate_payload(&request.definition_id, request.payload.clone())?;
+        definition_descriptor(&request.definition_id)?.validate_payload(request.payload.clone())?;
         self.definitions()
             .into_iter()
             .find(|definition| definition.id == request.definition_id)
             .ok_or_else(|| format!("unknown job definition {}", request.definition_id))?;
         self.resolve_separate_output(
-            &request.definition_id,
+            definition_descriptor(&request.definition_id)?,
             &request.output,
             "batch-preflight",
             input_root,
@@ -1255,44 +2133,170 @@ impl JobStore {
         input_root: PathBuf,
         feature_root: PathBuf,
         additional_input_roots: Vec<PathBuf>,
+        additional_inputs: Vec<PinnedDatasetInput>,
         movie_annotations: Option<Vec<crate::annotation_store::AnnotationLayer>>,
         submitter: String,
         retry_of: Option<String>,
     ) -> Result<JobSummary, String> {
-        let payload = validate_payload(&request.definition_id, request.payload)?;
+        self.submit_internal(
+            request,
+            input_root,
+            feature_root,
+            additional_input_roots,
+            additional_inputs,
+            movie_annotations,
+            submitter,
+            retry_of,
+            true,
+            None,
+        )
+    }
+
+    pub fn submit_deferred(
+        &self,
+        request: JobSubmission,
+        input_root: PathBuf,
+        feature_root: PathBuf,
+        additional_input_roots: Vec<PathBuf>,
+        additional_inputs: Vec<PinnedDatasetInput>,
+        movie_annotations: Option<Vec<crate::annotation_store::AnnotationLayer>>,
+        submitter: String,
+        retry_of: Option<String>,
+    ) -> Result<JobSummary, String> {
+        self.submit_internal(
+            request,
+            input_root,
+            feature_root,
+            additional_input_roots,
+            additional_inputs,
+            movie_annotations,
+            submitter,
+            retry_of,
+            false,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_deferred_for_batch(
+        &self,
+        request: JobSubmission,
+        input_root: PathBuf,
+        feature_root: PathBuf,
+        additional_input_roots: Vec<PathBuf>,
+        additional_inputs: Vec<PinnedDatasetInput>,
+        movie_annotations: Option<Vec<crate::annotation_store::AnnotationLayer>>,
+        submitter: String,
+        retry_of: Option<String>,
+        reserved_job_id: String,
+    ) -> Result<JobSummary, String> {
+        validate_store_id(&reserved_job_id)?;
+        self.submit_internal(
+            request,
+            input_root,
+            feature_root,
+            additional_input_roots,
+            additional_inputs,
+            movie_annotations,
+            submitter,
+            retry_of,
+            false,
+            Some(reserved_job_id),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_internal(
+        &self,
+        request: JobSubmission,
+        input_root: PathBuf,
+        feature_root: PathBuf,
+        additional_input_roots: Vec<PathBuf>,
+        additional_inputs: Vec<PinnedDatasetInput>,
+        movie_annotations: Option<Vec<crate::annotation_store::AnnotationLayer>>,
+        submitter: String,
+        retry_of: Option<String>,
+        launch: bool,
+        reserved_job_id: Option<String>,
+    ) -> Result<JobSummary, String> {
+        let descriptor = definition_descriptor(&request.definition_id)?;
+        let payload = descriptor.validate_payload(request.payload)?;
         let definition = self
             .definitions()
             .into_iter()
             .find(|definition| definition.id == request.definition_id)
             .ok_or_else(|| format!("unknown job definition {}", request.definition_id))?;
-        let id = Uuid::new_v4().to_string();
+        let monitor_definition = definition.id.clone();
+        let id = reserved_job_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        if self.root.join(&id).exists() {
+            return Err(format!("job {id} already exists"));
+        }
+        let additional_input_locations = additional_input_roots.clone();
         let resolved_input = ResolvedJobInput {
             input_root: input_root.clone(),
             feature_root,
             additional_input_roots,
             movie_annotations,
             separate_output: self.resolve_separate_output(
-                &request.definition_id,
+                descriptor,
                 &request.output,
                 &id,
                 &input_root,
             )?,
         };
+        let output_reservation =
+            self.reserve_output(&id, resolved_input.separate_output.as_ref())?;
         let submitted_at_ms = now_ms();
-        let resources = self.resources_for_definition(&definition.id);
+        let resources = self.resources_for(descriptor);
         let backend = resources.backend.clone();
-        let artifact = self.artifact_for_definition(&definition.id)?;
-        let implementation_artifact =
-            self.implementation_artifact_for_definition(&definition.id)?;
+        let artifact = self.artifact_for(descriptor)?;
+        let implementation_artifact = self.implementation_artifact_for_definition(descriptor)?;
         let (model_artifact, weights_artifact) =
-            self.model_artifacts_for_definition(&definition.id, &payload)?;
+            self.model_artifacts_for_definition(descriptor, &payload)?;
+        let mut inputs = if descriptor.kind == BuiltinJobDefinition::ConvertOmeZarr {
+            Vec::new()
+        } else {
+            let expected_version = request
+                .input_dataset_version
+                .ok_or("job submission has no pinned input dataset version")?
+                .try_into()
+                .map_err(str::to_owned)?;
+            vec![PinnedDatasetInput {
+                dataset_id: request.input_dataset.clone(),
+                expected_version,
+                locator: PinnedDatasetLocator {
+                    image_root: input_root.clone(),
+                    feature_root: resolved_input.feature_root.clone(),
+                },
+                source_revision: format!("publication:{}", expected_version.get()),
+                access: descriptor.access_for(&request.output),
+            }]
+        };
+        inputs.extend(
+            additional_inputs
+                .into_iter()
+                .enumerate()
+                .map(|(index, mut input)| {
+                    let root = additional_input_locations
+                        .get(index)
+                        .cloned()
+                        .unwrap_or_default();
+                    input.locator = PinnedDatasetLocator {
+                        image_root: root.clone(),
+                        feature_root: root,
+                    };
+                    input.source_revision = format!("publication:{}", input.expected_version.get());
+                    input
+                }),
+        );
         let manifest = JobManifest {
             schema_version: MANIFEST_SCHEMA_VERSION,
             id: id.clone(),
             definition_id: definition.id.clone(),
             definition_version: definition.version,
             input_dataset: request.input_dataset.clone(),
-            input_dataset_version: request.input_dataset_version,
+            input_dataset_version: inputs.first().map(|input| input.expected_version),
+            inputs,
             submitted_at_ms,
             submitter: submitter.clone(),
             backend: backend.clone(),
@@ -1330,6 +2334,7 @@ impl JobStore {
             resources,
             retry_of,
             error: None,
+            capabilities: JobLifecycleState::Accepted.capabilities(descriptor.supports_pause),
         };
         if manifest.backend != "embeddedLocal" {
             self.backend.validate(&manifest)?;
@@ -1346,12 +2351,15 @@ impl JobStore {
         write_json_atomic(&directory.join("manifest.json"), &manifest)?;
         write_json_atomic(
             &directory.join("cleanup/ownership.json"),
-            &owned_artifact_inventory(&manifest)?,
+            &descriptor.owned_artifacts(&manifest)?,
         )?;
         write_json_atomic(&directory.join("status.json"), &summary)?;
-        append_jsonl(
+        append_lifecycle_transition(
             &directory.join("lifecycle.jsonl"),
-            &json!({"atMs": submitted_at_ms, "state": "accepted", "actor": manifest.submitter}),
+            JobLifecycleState::Accepted,
+            None,
+            None,
+            Some(&manifest.submitter),
         )?;
         fs::write(directory.join("stdout.log"), b"")
             .map_err(|error| format!("create stdout log: {error}"))?;
@@ -1367,18 +2375,59 @@ impl JobStore {
                 cancel,
                 monitor: Arc::new(Mutex::new(JobMonitor::new(
                     directory.join("progress/blockflow.jsonl"),
+                    &monitor_definition,
                 ))),
             },
         );
-        let store = self.clone();
-        tokio::spawn(async move { store.run_job(id, resolved_input).await });
+        output_reservation.commit();
+        if launch {
+            let store = self.clone();
+            tokio::spawn(async move { store.run_job(id, resolved_input).await });
+        }
         self.notify();
         Ok(summary)
     }
 
+    pub fn launch_deferred(&self, id: &str) -> Result<(), String> {
+        let input = read_json::<ResolvedJobInput>(&self.root.join(id).join("launch/input.json"))?;
+        let state = self
+            .lock()?
+            .get(id)
+            .map(|job| job.summary.state)
+            .ok_or("job disappeared")?;
+        if state != JobLifecycleState::Accepted {
+            return Err("only an accepted job can be launched".into());
+        }
+        let store = self.clone();
+        let id = id.to_owned();
+        tokio::spawn(async move { store.run_job(id, input).await });
+        Ok(())
+    }
+
+    pub fn discard_deferred(&self, ids: &[String]) {
+        let mut removed = false;
+        if let Ok(mut jobs) = self.lock() {
+            for id in ids {
+                if jobs
+                    .get(id)
+                    .is_some_and(|job| job.summary.state == JobLifecycleState::Accepted)
+                {
+                    jobs.remove(id);
+                    let _ = fs::remove_dir_all(self.root.join(id));
+                    removed = true;
+                    self.release_output_reservation(id);
+                }
+            }
+        }
+        if removed {
+            let _ = sync_directory(&self.root);
+        }
+        self.notify();
+    }
+
     fn resolve_separate_output(
         &self,
-        definition_id: &str,
+        descriptor: JobDefinitionDescriptor,
         target: &JobOutputTarget,
         job_id: &str,
         input_root: &Path,
@@ -1392,8 +2441,10 @@ impl JobStore {
             return Ok(None);
         };
         if matches!(
-            definition_id,
-            INSPECT_DEFINITION | INSPECT_PROCESS_DEFINITION | MOVIE_RENDER_DEFINITION
+            descriptor.kind,
+            BuiltinJobDefinition::InspectDataset
+                | BuiltinJobDefinition::InspectDatasetProcess
+                | BuiltinJobDefinition::RenderMovie
         ) {
             return Err("dataset inspection does not publish a dataset output".into());
         }
@@ -1413,17 +2464,19 @@ impl JobStore {
             .file_name()
             .and_then(|value| value.to_str())
             .ok_or("separate output name must end in valid UTF-8")?;
-        let valid_suffix = if definition_id == BUILD_COLLECTION_DEFINITION {
+        let valid_suffix = if descriptor.kind == BuiltinJobDefinition::BuildCollection {
             leaf.ends_with(".rozt-analysis")
         } else {
             leaf.ends_with(".zarr")
         };
         if !valid_suffix {
-            return Err(if definition_id == BUILD_COLLECTION_DEFINITION {
-                "analysis output name must end in .rozt-analysis".into()
-            } else {
-                "separate output name must end in .zarr or .ome.zarr".into()
-            });
+            return Err(
+                if descriptor.kind == BuiltinJobDefinition::BuildCollection {
+                    "analysis output name must end in .rozt-analysis".into()
+                } else {
+                    "separate output name must end in .zarr or .ome.zarr".into()
+                },
+            );
         }
         let destination_root = configured_root.path.join(relative);
         if destination_root.starts_with(input_root) || input_root.starts_with(&destination_root) {
@@ -1462,6 +2515,85 @@ impl JobStore {
         }))
     }
 
+    fn reserve_output(
+        &self,
+        job_id: &str,
+        output: Option<&ResolvedSeparateOutput>,
+    ) -> Result<OutputReservationGuard, String> {
+        let path = output.map(|output| output.destination_root.clone());
+        let mut already_reserved = false;
+        if let Some(path) = &path {
+            let mut reservations = self
+                .output_reservations
+                .lock()
+                .map_err(|_| "output reservation lock was poisoned".to_owned())?;
+            if let Some(owner) = reservations.get(path) {
+                if owner != job_id {
+                    return Err(format!(
+                        "output {} is already reserved by job {owner}",
+                        path.display()
+                    ));
+                }
+                already_reserved = true;
+            } else {
+                reservations.insert(path.clone(), job_id.to_owned());
+            }
+        }
+        Ok(OutputReservationGuard {
+            reservations: self.output_reservations.clone(),
+            path,
+            job_id: job_id.to_owned(),
+            committed: already_reserved,
+        })
+    }
+
+    /// Resolve and reserve every separate output under one mutex before any child is persisted.
+    /// A later child cannot observe a partially reserved batch.
+    pub fn reserve_batch_outputs(
+        &self,
+        children: &[(String, JobSubmission, PathBuf)],
+    ) -> Result<(), String> {
+        let mut planned = Vec::new();
+        for (job_id, request, input_root) in children {
+            let descriptor = definition_descriptor(&request.definition_id)?;
+            if let Some(output) =
+                self.resolve_separate_output(descriptor, &request.output, job_id, input_root)?
+            {
+                planned.push((output.destination_root, job_id.clone()));
+            }
+        }
+        planned.sort_by(|left, right| left.0.cmp(&right.0));
+        if planned.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err("two batch children resolve to the same output destination".into());
+        }
+        let mut reservations = self
+            .output_reservations
+            .lock()
+            .map_err(|_| "output reservation lock was poisoned".to_owned())?;
+        for (path, _) in &planned {
+            if let Some(owner) = reservations.get(path) {
+                return Err(format!(
+                    "output {} is already reserved by job {owner}",
+                    path.display()
+                ));
+            }
+        }
+        reservations.extend(planned);
+        Ok(())
+    }
+
+    pub fn release_batch_output_reservations(&self, ids: &[String]) {
+        if let Ok(mut reservations) = self.output_reservations.lock() {
+            reservations.retain(|_, owner| !ids.contains(owner));
+        }
+    }
+
+    fn release_output_reservation(&self, id: &str) {
+        if let Ok(mut reservations) = self.output_reservations.lock() {
+            reservations.retain(|_, owner| owner != id);
+        }
+    }
+
     pub fn cancel(&self, id: &str) -> Result<JobSummary, String> {
         let (summary, prepared_review) = {
             let mut jobs = self.lock()?;
@@ -1488,7 +2620,9 @@ impl JobStore {
             }
             let prepared_review = job.summary.state == JobLifecycleState::AwaitingReview;
             job.cancel.store(true, Ordering::Release);
-            job.summary.state = JobLifecycleState::Cancelling;
+            job.summary.state =
+                JobStateMachine::apply(job.summary.state, JobEvent::CancelRequested)
+                    .map_err(str::to_owned)?;
             job.summary.progress.phase = "cancelling".into();
             job.summary.progress.message = "Cancellation requested".into();
             persist_summary(&self.root, &job.summary)?;
@@ -1497,12 +2631,25 @@ impl JobStore {
         if !prepared_review {
             let handle_path = self.root.join(id).join("launch/backend.json");
             if let Ok(handle) = read_backend_handle(&handle_path) {
-                self.backend_for_handle(&handle)?.cancel(&handle)?;
+                if let Err(error) = self
+                    .backend_for_handle(&handle)
+                    .and_then(|backend| backend.cancel(&handle))
+                {
+                    // Cancellation intent is already durable. Keep it authoritative and let the
+                    // runner/recovery path retry or clean up when the backend exits.
+                    append_text(
+                        &self.root.join(id).join("stderr.log"),
+                        &format!("backend cancellation will be retried: {error}\n"),
+                    )?;
+                }
             }
         }
-        append_jsonl(
+        append_lifecycle_transition(
             &self.root.join(id).join("lifecycle.jsonl"),
-            &json!({"atMs": now_ms(), "state": "cancelling", "message": "Cancellation requested"}),
+            JobLifecycleState::Cancelling,
+            None,
+            Some("Cancellation requested"),
+            None,
         )?;
         self.notify();
         if prepared_review {
@@ -1540,16 +2687,20 @@ impl JobStore {
                 let _ = self.backend_for_handle(&handle)?.resume(&handle);
                 return Err("job state changed while it was being paused".into());
             }
-            job.summary.state = JobLifecycleState::Paused;
+            job.summary.state = JobStateMachine::apply(job.summary.state, JobEvent::Pause)
+                .map_err(str::to_owned)?;
             job.summary.progress.phase = "paused".into();
             job.summary.progress.message =
                 "Execution paused; reserved memory and devices are retained".into();
             persist_summary(&self.root, &job.summary)?;
             job.summary.clone()
         };
-        append_jsonl(
+        append_lifecycle_transition(
             &self.root.join(id).join("lifecycle.jsonl"),
-            &json!({"atMs": now_ms(), "state": "paused", "message": "Execution paused"}),
+            JobLifecycleState::Paused,
+            None,
+            Some("Execution paused"),
+            None,
         )?;
         self.notify();
         Ok(summary)
@@ -1575,15 +2726,19 @@ impl JobStore {
             if job.summary.state != JobLifecycleState::Paused {
                 return Err("job state changed while it was being resumed".into());
             }
-            job.summary.state = JobLifecycleState::Running;
+            job.summary.state = JobStateMachine::apply(job.summary.state, JobEvent::Resume)
+                .map_err(str::to_owned)?;
             job.summary.progress.phase = "running".into();
             job.summary.progress.message = "Execution resumed".into();
             persist_summary(&self.root, &job.summary)?;
             job.summary.clone()
         };
-        append_jsonl(
+        append_lifecycle_transition(
             &self.root.join(id).join("lifecycle.jsonl"),
-            &json!({"atMs": now_ms(), "state": "running", "message": "Execution resumed"}),
+            JobLifecycleState::Running,
+            None,
+            Some("Execution resumed"),
+            None,
         )?;
         self.notify();
         Ok(summary)
@@ -1636,37 +2791,67 @@ impl JobStore {
         object.insert("reviewRequired".into(), Value::Bool(false));
         object.insert("reviewedAtMs".into(), Value::from(now_ms()));
         write_json_atomic(&result_path, &result)?;
-        job.summary.state = JobLifecycleState::Succeeded;
-        job.summary.finished_at_ms = Some(now_ms());
+        let awaiting_publication = resolved.separate_output.is_some();
+        let publication = resolved
+            .separate_output
+            .as_ref()
+            .map(|output| self.persist_publication_intent(id, output))
+            .transpose()?;
+        if awaiting_publication {
+            job.summary.state =
+                JobStateMachine::apply(job.summary.state, JobEvent::PublicationStarted)
+                    .map_err(str::to_owned)?;
+        } else {
+            job.summary.state = JobStateMachine::apply(job.summary.state, JobEvent::Succeeded)
+                .map_err(str::to_owned)?;
+        }
+        job.summary.finished_at_ms = (!awaiting_publication).then(now_ms);
         job.summary.progress = JobProgress {
-            phase: "complete".into(),
-            completed: 1,
+            phase: if awaiting_publication {
+                "publishing"
+            } else {
+                "complete"
+            }
+            .into(),
+            completed: if awaiting_publication { 0 } else { 1 },
             total: 1,
-            message: "Reviewed result published".into(),
+            message: if awaiting_publication {
+                "Reviewed output is ready; publishing it to the dataset catalog".into()
+            } else {
+                "Reviewed result published".into()
+            },
         };
         persist_summary(&self.root, &job.summary)?;
         let summary = job.summary.clone();
         drop(jobs);
-        if let Some(output) = &resolved.separate_output {
-            if output.backup_root.exists() {
-                if let Err(error) = fs::remove_dir_all(&output.backup_root) {
-                    append_text(
-                        &directory.join("stderr.log"),
-                        &format!(
-                            "published reviewed output, but failed to remove replacement backup {}: {error}\n",
-                            output.backup_root.display()
-                        ),
-                    )?;
-                }
+        if resolved.separate_output.is_none() {
+            let hooks = self.dataset_change_hooks.get().cloned().unwrap_or_default();
+            for hook in hooks {
+                hook(&summary.input_dataset, &resolved.input_root)?;
             }
-            let _ = self.publications.send(DatasetPublication {
-                dataset_name: output.dataset_name.clone(),
-                root: output.destination_root.clone(),
-            });
         }
-        append_jsonl(
+        if let Some(publication) = publication {
+            self.notify_publication(publication);
+        }
+        let (lifecycle_state, lifecycle_phase, lifecycle_message) = if awaiting_publication {
+            (
+                JobLifecycleState::Running,
+                "publishing",
+                "Reviewed output is ready; publishing it to the dataset catalog",
+            )
+        } else {
+            (
+                JobLifecycleState::Succeeded,
+                "complete",
+                "Reviewed result published",
+            )
+        };
+        append_lifecycle_transition(
             &directory.join("lifecycle.jsonl"),
-            &json!({"atMs": now_ms(), "state": "succeeded", "phase": "complete", "message": "Reviewed result published"}),
+            lifecycle_state,
+            Some(lifecycle_phase),
+            Some(lifecycle_message),
+            None,
         )?;
         self.notify();
         Ok(summary)
@@ -1690,7 +2875,9 @@ impl JobStore {
                     "only a running, paused, or review-pending result can be previewed".into(),
                 );
             }
-            if job.manifest.definition_id != SAM_WHOLE_IMAGE_DEFINITION {
+            if definition_descriptor(&job.manifest.definition_id)?.kind
+                != BuiltinJobDefinition::SamWholeImage
+            {
                 return Err("this job does not produce a SAM label preview".into());
             }
             let payload: SamWholeImageJobPayload =
@@ -1751,7 +2938,7 @@ impl JobStore {
         if !staging.is_dir() || !marker_owned_by_job(&staging.join(OUTPUT_OWNER_FILE), id)? {
             return Err("SAM preview staging is absent or not owned by this job".into());
         }
-        Ok((staging, input_dataset))
+        Ok((staging, input_dataset.0))
     }
 
     pub fn reject_review(&self, id: &str) -> Result<JobSummary, String> {
@@ -1780,14 +2967,57 @@ impl JobStore {
                 return Err("cleanup can only be retried for a cleanup-failed job".into());
             }
         }
-        self.complete_cancellation(id)?;
+        let failure_marker = self.root.join(id).join("cleanup/failure.json");
+        if failure_marker.is_file() {
+            self.resume_failed_cleanup(id)?;
+        } else {
+            self.complete_cancellation(id)?;
+        }
         self.lock()?
             .get(id)
             .map(|job| job.summary.clone())
             .ok_or_else(|| "job disappeared".into())
     }
 
-    pub fn retry_request(&self, id: &str) -> Result<(JobSubmission, String), String> {
+    /// Resume cleanup of an unsuccessful attempt after either an explicit retry or a crash while
+    /// cleanup was already in progress. The durable failure marker disambiguates this path from
+    /// cancellation cleanup; recovery must not require a transient CleanupFailed transition.
+    fn resume_failed_cleanup(&self, id: &str) -> Result<(), String> {
+        let failure_marker = self.root.join(id).join("cleanup/failure.json");
+        let failure: FailureCleanupIntent = read_json(&failure_marker)?;
+        let state = self
+            .lock()?
+            .get(id)
+            .ok_or_else(|| "job does not exist".to_owned())?
+            .summary
+            .state;
+        match state {
+            JobLifecycleState::CleanupFailed => self.update(
+                id,
+                JobEvent::CleanupRetried,
+                "cleaning",
+                0,
+                1,
+                "Retrying cleanup of the failed attempt",
+            )?,
+            JobLifecycleState::Cleaning => {}
+            _ => return Err("failed-attempt cleanup is not pending".into()),
+        }
+        match self.cleanup_cancelled_outputs(id) {
+            Ok(()) => {
+                let _ = fs::remove_file(failure_marker);
+                self.finish_failed(id, failure.message)?;
+                self.release_output_reservation(id);
+            }
+            Err(error) => self.finish_cleanup_failed(id, &error)?,
+        }
+        Ok(())
+    }
+
+    pub fn retry_request(
+        &self,
+        id: &str,
+    ) -> Result<(JobSubmission, String, Vec<PinnedDatasetInput>), String> {
         let jobs = self.lock()?;
         let job = jobs
             .get(id)
@@ -1795,20 +3025,33 @@ impl JobStore {
         if !job.summary.state.terminal() {
             return Err("only a terminal job can be retried".into());
         }
+        if definition_descriptor(&job.manifest.definition_id)?.retry_policy == JobRetryPolicy::Never
+        {
+            return Err("this job definition does not support retries".into());
+        }
+        let additional_inputs = job
+            .manifest
+            .inputs
+            .iter()
+            .filter(|input| input.dataset_id != job.manifest.input_dataset)
+            .cloned()
+            .collect();
         Ok((
             JobSubmission {
-                definition_id: if job.manifest.definition_id == LEGACY_TRAIN_SAM2_DECODER_DEFINITION
+                definition_id: if definition_descriptor(&job.manifest.definition_id)?.kind
+                    == BuiltinJobDefinition::LegacyTrainSam2Decoder
                 {
                     TRAIN_SAM_DECODER_DEFINITION.into()
                 } else {
                     job.manifest.definition_id.clone()
                 },
                 input_dataset: job.manifest.input_dataset.clone(),
-                input_dataset_version: job.manifest.input_dataset_version,
+                input_dataset_version: job.manifest.input_dataset_version.map(DatasetVersion::from),
                 payload: job.manifest.payload.clone(),
                 output: job.manifest.output.clone(),
             },
             job.summary.submitter.clone(),
+            additional_inputs,
         ))
     }
 
@@ -1863,7 +3106,10 @@ impl JobStore {
             let result_path = directory.join("result.json");
             let result = result_path
                 .is_file()
-                .then(|| read_json(&result_path))
+                .then(|| {
+                    read_json(&result_path)
+                        .and_then(|value| decode_legacy_result(&job.manifest.definition_id, value))
+                })
                 .transpose()?;
             let retired_directory = retired_root.join(&id);
             if let Err(error) = fs::rename(&directory, &retired_directory) {
@@ -1899,39 +3145,137 @@ impl JobStore {
     }
 
     async fn run_job(&self, id: String, input: ResolvedJobInput) {
-        let pinned_input = self.lock().ok().and_then(|jobs| {
-            jobs.get(&id).map(|job| {
-                (
-                    job.manifest.input_dataset.clone(),
-                    job.manifest.input_dataset_version,
-                )
-            })
-        });
-        if let Some((dataset, expected_version)) = pinned_input {
-            // Version zero is reserved for manifests written before durable input identities were
-            // introduced. Those retain their historical execution behavior.
-            if expected_version.0 != 0 {
-                let validator = self
-                    .input_version_validator
-                    .lock()
-                    .map_err(|_| "dataset version validator lock was poisoned".to_owned())
-                    .and_then(|validator| {
-                        validator
-                            .clone()
-                            .ok_or_else(|| "dataset version validator is not configured".to_owned())
-                    });
-                let validation = validator.and_then(|validator| {
-                    validator(&dataset, expected_version).map_err(|message| {
-                        format!(
-                            "input dataset {dataset} changed before execution (expected publication {}): {message}",
-                            expected_version.0
-                        )
-                    })
-                });
-                if let Err(message) = validation {
-                    let _ = self.finish_failed(&id, message);
+        let manifest = self
+            .lock()
+            .ok()
+            .and_then(|jobs| jobs.get(&id).map(|job| job.manifest.clone()));
+        let Some(manifest) = manifest else { return };
+        let mut pinned_inputs = if manifest.inputs.is_empty() {
+            match manifest.input_dataset_version {
+                Some(expected_version) => vec![PinnedDatasetInput {
+                    dataset_id: manifest.input_dataset.clone(),
+                    expected_version,
+                    locator: PinnedDatasetLocator {
+                        image_root: input.input_root.clone(),
+                        feature_root: input.feature_root.clone(),
+                    },
+                    source_revision: format!("publication:{}", expected_version.get()),
+                    access: DatasetAccess::Read,
+                }],
+                None if BuiltinJobDefinition::from_id(&manifest.definition_id)
+                    == Some(BuiltinJobDefinition::ConvertOmeZarr) =>
+                {
+                    Vec::new()
+                }
+                None => {
+                    let _ = self.complete_failed_attempt(
+                        &id,
+                        "legacy unpinned job cannot execute; retry it to capture current dataset inputs"
+                            .into(),
+                    );
                     return;
                 }
+            }
+        } else {
+            manifest.inputs.clone()
+        };
+        // V1 manifests stored roots in launch/input.json. Hydrate that legacy representation once
+        // at the persistence boundary; newly admitted manifests already own every locator.
+        let mut upgraded_legacy_pins = manifest.inputs.is_empty();
+        for (index, pinned) in pinned_inputs.iter_mut().enumerate() {
+            if pinned.locator.image_root.as_os_str().is_empty() {
+                upgraded_legacy_pins = true;
+                let image_root = if index == 0 {
+                    input.input_root.clone()
+                } else {
+                    input
+                        .additional_input_roots
+                        .get(index - 1)
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                pinned.locator = PinnedDatasetLocator {
+                    image_root: image_root.clone(),
+                    feature_root: if index == 0 {
+                        input.feature_root.clone()
+                    } else {
+                        image_root
+                    },
+                };
+            }
+            if pinned.source_revision.is_empty() {
+                upgraded_legacy_pins = true;
+                pinned.source_revision = format!("publication:{}", pinned.expected_version.get());
+            }
+        }
+        if upgraded_legacy_pins {
+            let upgraded_manifest = {
+                let mut jobs = match self.lock() {
+                    Ok(jobs) => jobs,
+                    Err(message) => {
+                        let _ = self.complete_failed_attempt(&id, message);
+                        return;
+                    }
+                };
+                let Some(job) = jobs.get_mut(&id) else { return };
+                job.manifest.inputs = pinned_inputs.clone();
+                job.manifest.clone()
+            };
+            if let Err(message) = write_json_atomic(
+                &self.root.join(&id).join("manifest.json"),
+                &upgraded_manifest,
+            ) {
+                let _ = self.complete_failed_attempt(
+                    &id,
+                    format!("persist upgraded input pins: {message}"),
+                );
+                return;
+            }
+        }
+        // Stable-order leases close the validation/use race and avoid deadlocks for multi-input
+        // jobs. Guards deliberately live until execution and publication have finished.
+        let _dataset_leases = match self.dataset_leases.acquire(&pinned_inputs).await {
+            Ok(guards) => guards,
+            Err(message) => {
+                let _ = self.complete_failed_attempt(&id, message);
+                return;
+            }
+        };
+        let validator = self
+            .input_version_validator
+            .get()
+            .cloned()
+            .ok_or_else(|| "dataset version validator is not configured".to_owned());
+        for input in &pinned_inputs {
+            if input.locator.image_root.as_os_str().is_empty() {
+                let _ = self.complete_failed_attempt(
+                    &id,
+                    format!("input dataset {} has no durable locator", input.dataset_id),
+                );
+                return;
+            }
+            let expected_revision = format!("publication:{}", input.expected_version.get());
+            if input.source_revision != expected_revision {
+                let _ = self.complete_failed_attempt(
+                    &id,
+                    format!(
+                        "input dataset {} source revision {:?} does not match pinned publication {}",
+                        input.dataset_id, input.source_revision, input.expected_version.get()
+                    ),
+                );
+                return;
+            }
+            let validation = validator.clone().and_then(|validator| {
+                validator(&input.dataset_id, input.expected_version.into()).map_err(|message| {
+                    format!(
+                        "input dataset {} changed before execution (expected publication {}): {message}",
+                        input.dataset_id.0, input.expected_version.get()
+                    )
+                })
+            });
+            if let Err(message) = validation {
+                let _ = self.complete_failed_attempt(&id, message);
+                return;
             }
         }
         let backend = self
@@ -1946,18 +3290,19 @@ impl JobStore {
                     .and_then(|jobs| jobs.get(&id).map(|job| job.manifest.definition_id.clone()));
                 match definition
                     .as_deref()
-                    .and_then(BuiltinJobDefinition::from_id)
+                    .and_then(|id| definition_descriptor(id).ok())
+                    .and_then(|descriptor| descriptor.embedded_handler)
                 {
-                    Some(BuiltinJobDefinition::InspectDataset) => {
+                    Some(EmbeddedHandler::InspectDataset) => {
                         self.run_embedded_inspection(&id, &input.input_root).await
                     }
-                    Some(BuiltinJobDefinition::RenderMovie) => {
+                    Some(EmbeddedHandler::RenderMovie) => {
                         self.run_embedded_movie(&id, &input).await
                     }
-                    Some(BuiltinJobDefinition::ConvertOmeZarr) => {
+                    Some(EmbeddedHandler::ConvertOmeZarr) => {
                         self.run_embedded_conversion(&id, &input).await
                     }
-                    Some(kind) => Err(format!("embedded job {} is unavailable", kind.id())),
+                    None if definition.is_some() => Err("job has no embedded handler".into()),
                     None => Err("job disappeared".into()),
                 }
             }
@@ -1970,7 +3315,7 @@ impl JobStore {
             if cancelling {
                 let _ = self.complete_cancellation(&id);
             } else {
-                let _ = self.finish_failed(&id, message);
+                let _ = self.complete_failed_attempt(&id, message);
             }
         }
     }
@@ -1979,7 +3324,7 @@ impl JobStore {
         self.check_cancelled(id)?;
         self.update(
             id,
-            JobLifecycleState::Starting,
+            JobEvent::Start,
             "admission",
             0,
             1,
@@ -2007,7 +3352,7 @@ impl JobStore {
         )?;
         self.update(
             id,
-            JobLifecycleState::Running,
+            JobEvent::ExecutionStarted,
             "running",
             0,
             1,
@@ -2060,7 +3405,7 @@ impl JobStore {
         self.check_cancelled(id)?;
         self.update(
             id,
-            JobLifecycleState::Starting,
+            JobEvent::Start,
             "admission",
             0,
             1,
@@ -2093,7 +3438,7 @@ impl JobStore {
         );
         self.update(
             id,
-            JobLifecycleState::Running,
+            JobEvent::ExecutionStarted,
             "rendering",
             0,
             total,
@@ -2123,9 +3468,8 @@ impl JobStore {
                     annotations: &movie_annotations,
                     cancel,
                     progress: &move |phase, completed, total, message| {
-                        progress_store.update(
+                        progress_store.update_progress(
                             &progress_id,
-                            JobLifecycleState::Running,
                             phase,
                             completed,
                             total,
@@ -2150,7 +3494,7 @@ impl JobStore {
         self.check_cancelled(id)?;
         self.update(
             id,
-            JobLifecycleState::Starting,
+            JobEvent::Start,
             "admission",
             0,
             1,
@@ -2181,7 +3525,7 @@ impl JobStore {
         }
         self.update(
             id,
-            JobLifecycleState::Running,
+            JobEvent::ExecutionStarted,
             "converting",
             0,
             1,
@@ -2270,7 +3614,7 @@ impl JobStore {
         self.check_cancelled(id)?;
         self.update(
             id,
-            JobLifecycleState::Starting,
+            JobEvent::Start,
             "admission",
             0,
             1,
@@ -2281,8 +3625,8 @@ impl JobStore {
             .get(id)
             .map(|job| job.manifest.clone())
             .ok_or("job disappeared")?;
-        let definition_kind = BuiltinJobDefinition::from_id(&manifest.definition_id)
-            .ok_or_else(|| format!("unknown job definition {}", manifest.definition_id))?;
+        let descriptor = definition_descriptor(&manifest.definition_id)?;
+        let definition_kind = descriptor.kind;
         let execution_backend = match manifest.backend.as_str() {
             "localProcess" => self.local_backend.clone(),
             "slurm" if self.backend.id() == "slurm" => self.backend.clone(),
@@ -2477,7 +3821,7 @@ impl JobStore {
         };
         if let Err(error) = self.update(
             id,
-            JobLifecycleState::Running,
+            JobEvent::ExecutionStarted,
             "running",
             0,
             1,
@@ -2552,8 +3896,7 @@ impl JobStore {
             .get(id)
             .map(|job| job.manifest.clone())
             .ok_or("job disappeared while preparing output")?;
-        let definition = BuiltinJobDefinition::from_id(&manifest.definition_id)
-            .ok_or_else(|| format!("unknown job definition {}", manifest.definition_id))?;
+        let definition = definition_descriptor(&manifest.definition_id)?.kind;
         if matches!(
             definition,
             BuiltinJobDefinition::RegisterMerge
@@ -2572,7 +3915,7 @@ impl JobStore {
                     &output.staging_root,
                     &input.input_root,
                     &manifest.id,
-                    &manifest.input_dataset,
+                    manifest.input_dataset.as_str(),
                     manifest.definition_version,
                 )?;
             }
@@ -2639,28 +3982,21 @@ impl JobStore {
         };
         let changed_in_place = resolved.separate_output.is_none()
             && self.lock()?.get(id).is_some_and(|job| {
-                matches!(
-                    job.manifest.definition_id.as_str(),
-                    BUILD_PYRAMID_DEFINITION
-                        | BEAD_LAYER_DEFINITION
-                        | MEASURE_LABELS_DEFINITION
-                        | SAM_WHOLE_IMAGE_DEFINITION
-                        | CELLPOSE_DEFINITION
-                        | STARDIST_DEFINITION
-                )
+                definition_descriptor(&job.manifest.definition_id)
+                    .is_ok_and(|definition| definition.mutates_input(&job.manifest.output))
             });
-        if changed_in_place {
+        let review_required = result
+            .get("reviewRequired")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if changed_in_place && !review_required {
             // Evict cached sessions before anyone can observe the success and reload.
             let dataset = self
                 .lock()?
                 .get(id)
                 .map(|job| job.manifest.input_dataset.clone())
                 .unwrap_or_default();
-            let hooks = self
-                .dataset_change_hooks
-                .lock()
-                .map(|hooks| hooks.clone())
-                .unwrap_or_default();
+            let hooks = self.dataset_change_hooks.get().cloned().unwrap_or_default();
             for hook in hooks {
                 hook(&dataset, &resolved.input_root)?;
             }
@@ -2677,12 +4013,9 @@ impl JobStore {
         {
             return Err("cancelled".into());
         }
-        if result
-            .get("reviewRequired")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            job.summary.state = JobLifecycleState::AwaitingReview;
+        if review_required {
+            job.summary.state = JobStateMachine::apply(job.summary.state, JobEvent::ReviewReady)
+                .map_err(str::to_owned)?;
             job.summary.finished_at_ms = None;
             job.summary.progress = JobProgress {
                 phase: "review".into(),
@@ -2692,9 +4025,12 @@ impl JobStore {
             };
             persist_summary(&self.root, &job.summary)?;
             drop(jobs);
-            append_jsonl(
+            append_lifecycle_transition(
                 &self.root.join(id).join("lifecycle.jsonl"),
-                &json!({"atMs": now_ms(), "state": "awaitingReview", "phase": "review", "message": "Result is ready for review before publication"}),
+                JobLifecycleState::AwaitingReview,
+                Some("review"),
+                Some("Result is ready for review before publication"),
+                None,
             )?;
             self.notify();
             return Ok(());
@@ -2717,13 +4053,35 @@ impl JobStore {
                 return Err(error);
             }
         }
-        job.summary.state = JobLifecycleState::Succeeded;
-        job.summary.finished_at_ms = Some(now_ms());
+        let awaiting_publication = resolved.separate_output.is_some();
+        let publication = resolved
+            .separate_output
+            .as_ref()
+            .map(|output| self.persist_publication_intent(id, output))
+            .transpose()?;
+        if awaiting_publication {
+            job.summary.state =
+                JobStateMachine::apply(job.summary.state, JobEvent::PublicationStarted)
+                    .map_err(str::to_owned)?;
+        } else {
+            job.summary.state = JobStateMachine::apply(job.summary.state, JobEvent::Succeeded)
+                .map_err(str::to_owned)?;
+        }
+        job.summary.finished_at_ms = (!awaiting_publication).then(now_ms);
         job.summary.progress = JobProgress {
-            phase: "complete".into(),
-            completed: 1,
+            phase: if awaiting_publication {
+                "publishing"
+            } else {
+                "complete"
+            }
+            .into(),
+            completed: if awaiting_publication { 0 } else { 1 },
             total: 1,
-            message: message.clone(),
+            message: if awaiting_publication {
+                "Output is ready; publishing it to the dataset catalog".into()
+            } else {
+                message.clone()
+            },
         };
         if let Err(error) = persist_summary(&self.root, &job.summary) {
             if let Some(output) = &resolved.separate_output {
@@ -2732,53 +4090,56 @@ impl JobStore {
             return Err(error);
         }
         drop(jobs);
-        if let Some(output) = &resolved.separate_output {
-            if output.backup_root.exists() {
-                if let Err(error) = fs::remove_dir_all(&output.backup_root) {
-                    append_text(
-                        &self.root.join(id).join("stderr.log"),
-                        &format!(
-                            "published output, but failed to remove replacement backup {}: {error}\n",
-                            output.backup_root.display()
-                        ),
-                    )?;
-                }
-            }
-        }
-        append_jsonl(
-            &self.root.join(id).join("lifecycle.jsonl"),
-            &json!({"atMs": now_ms(), "state": "succeeded", "phase": "complete", "message": message}),
-        )?;
-        if let Some(output) = resolved.separate_output {
-            let _ = self.publications.send(DatasetPublication {
-                dataset_name: output.dataset_name,
-                root: output.destination_root,
-            });
+        if let Some(publication) = publication {
+            append_lifecycle_transition(
+                &self.root.join(id).join("lifecycle.jsonl"),
+                JobLifecycleState::Running,
+                Some("publishing"),
+                Some("Output is ready; publishing it to the dataset catalog"),
+                None,
+            )?;
+            self.notify_publication(publication);
+        } else {
+            append_lifecycle_transition(
+                &self.root.join(id).join("lifecycle.jsonl"),
+                JobLifecycleState::Succeeded,
+                Some("complete"),
+                Some(&message),
+                None,
+            )?;
         }
         self.notify();
         Ok(())
     }
 
     fn finish_cancelled(&self, id: &str) -> Result<(), String> {
-        self.update(
-            id,
-            JobLifecycleState::Cancelled,
-            "cancelled",
-            0,
-            1,
-            "Cancelled",
-        )
+        self.update(id, JobEvent::Cancelled, "cancelled", 0, 1, "Cancelled")?;
+        self.release_output_reservation(id);
+        Ok(())
     }
 
     fn complete_cancellation(&self, id: &str) -> Result<(), String> {
-        self.update(
-            id,
-            JobLifecycleState::Cleaning,
-            "cleaning",
-            0,
-            1,
-            "Removing output created by this job attempt",
-        )?;
+        let state = self
+            .lock()?
+            .get(id)
+            .ok_or_else(|| "job does not exist".to_owned())?
+            .summary
+            .state;
+        if state != JobLifecycleState::Cleaning {
+            let cleanup_event = if state == JobLifecycleState::CleanupFailed {
+                JobEvent::CleanupRetried
+            } else {
+                JobEvent::CleanupStarted
+            };
+            self.update(
+                id,
+                cleanup_event,
+                "cleaning",
+                0,
+                1,
+                "Removing output created by this job attempt",
+            )?;
+        }
         match self.cleanup_cancelled_outputs(id) {
             Ok(()) => self.finish_cancelled(id),
             Err(error) => {
@@ -2819,7 +4180,8 @@ impl JobStore {
         )?;
         let mut jobs = self.lock()?;
         let job = jobs.get_mut(id).ok_or("job disappeared")?;
-        job.summary.state = JobLifecycleState::CleanupFailed;
+        job.summary.state = JobStateMachine::apply(job.summary.state, JobEvent::CleanupFailed)
+            .map_err(str::to_owned)?;
         job.summary.finished_at_ms = None;
         job.summary.error = Some(message.into());
         job.summary.progress = JobProgress {
@@ -2830,9 +4192,12 @@ impl JobStore {
         };
         persist_summary(&self.root, &job.summary)?;
         drop(jobs);
-        append_jsonl(
+        append_lifecycle_transition(
             &self.root.join(id).join("lifecycle.jsonl"),
-            &json!({"atMs": now_ms(), "state": "cleanupFailed", "phase": "cleanupFailed", "message": message}),
+            JobLifecycleState::CleanupFailed,
+            Some("cleanupFailed"),
+            Some(&message),
+            None,
         )?;
         self.notify();
         Ok(())
@@ -2844,6 +4209,7 @@ impl JobStore {
             .get(id)
             .map(|job| job.manifest.clone())
             .ok_or("job disappeared")?;
+        let descriptor = definition_descriptor(&manifest.definition_id)?;
         let directory = self.root.join(id);
         let resolved: ResolvedJobInput = read_json(&directory.join("launch/input.json"))?;
         let cleanup_root =
@@ -2861,7 +4227,7 @@ impl JobStore {
         let mut inventory = match read_json::<OwnedArtifactInventory>(&ownership_path) {
             Ok(inventory) => inventory,
             Err(_) => {
-                let inventory = owned_artifact_inventory(&manifest)?;
+                let inventory = descriptor.owned_artifacts(&manifest)?;
                 fs::create_dir_all(directory.join("cleanup"))
                     .map_err(|error| format!("create cleanup directory: {error}"))?;
                 write_json_atomic(&ownership_path, &inventory)?;
@@ -2912,7 +4278,7 @@ impl JobStore {
                 OwnedArtifact::JobDirectory { relative_path }
                     if relative_path == "training"
                         || (relative_path == "artifacts"
-                            && manifest.definition_id == BEAD_LAYER_DEFINITION) =>
+                            && descriptor.kind == BuiltinJobDefinition::BeadLayerDistance) =>
                 {
                     let path = directory.join(relative_path);
                     match fs::remove_dir_all(&path) {
@@ -2981,10 +4347,45 @@ impl JobStore {
                 updated_at_ms: now_ms(),
             },
         )?;
-        append_jsonl(
+        append_lifecycle_transition(
             &directory.join("lifecycle.jsonl"),
-            &json!({"atMs": now_ms(), "state": "cleanup_complete", "removed": removed}),
+            JobLifecycleState::Cleaning,
+            Some("cleanupComplete"),
+            Some(&format!("Removed {} owned artifacts", removed.len())),
+            None,
         )
+    }
+
+    fn complete_failed_attempt(&self, id: &str, message: String) -> Result<(), String> {
+        let marker = self.root.join(id).join("cleanup/failure.json");
+        write_json_atomic(
+            &marker,
+            &FailureCleanupIntent {
+                message: message.clone(),
+            },
+        )?;
+        self.update(
+            id,
+            JobEvent::FailureCleanupStarted,
+            "cleaning",
+            0,
+            1,
+            "Removing output from the failed attempt",
+        )?;
+        match self.cleanup_cancelled_outputs(id) {
+            Ok(()) => {
+                let _ = fs::remove_file(marker);
+                self.finish_failed(id, message)?;
+                self.release_output_reservation(id);
+            }
+            Err(cleanup) => {
+                self.finish_cleanup_failed(
+                    id,
+                    &format!("job failed: {message}; cleanup failed: {cleanup}"),
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn finish_failed(&self, id: &str, message: String) -> Result<(), String> {
@@ -2995,16 +4396,20 @@ impl JobStore {
         append_text(&directory.join("stderr.log"), &(message.clone() + "\n"))?;
         let mut jobs = self.lock()?;
         let job = jobs.get_mut(id).ok_or("job disappeared")?;
-        job.summary.state = JobLifecycleState::Failed;
+        job.summary.state =
+            JobStateMachine::apply(job.summary.state, JobEvent::Failed).map_err(str::to_owned)?;
         job.summary.finished_at_ms = Some(now_ms());
         job.summary.error = Some(message.clone());
         job.summary.progress.phase = "failed".into();
         job.summary.progress.message = message.clone();
         persist_summary(&self.root, &job.summary)?;
         drop(jobs);
-        append_jsonl(
+        append_lifecycle_transition(
             &directory.join("lifecycle.jsonl"),
-            &json!({"atMs": now_ms(), "state": "failed", "phase": "failed", "message": message}),
+            JobLifecycleState::Failed,
+            Some("failed"),
+            Some(&message),
+            None,
         )?;
         self.notify();
         Ok(())
@@ -3013,7 +4418,7 @@ impl JobStore {
     fn update(
         &self,
         id: &str,
-        state: JobLifecycleState,
+        event: JobEvent,
         phase: &str,
         completed: u64,
         total: u64,
@@ -3021,13 +4426,17 @@ impl JobStore {
     ) -> Result<(), String> {
         let mut jobs = self.lock()?;
         let job = jobs.get_mut(id).ok_or("job disappeared")?;
-        if matches!(
-            state,
-            JobLifecycleState::Starting | JobLifecycleState::Running
-        ) && job.cancel.load(Ordering::Acquire)
+        if matches!(event, JobEvent::Start | JobEvent::ExecutionStarted)
+            && job.cancel.load(Ordering::Acquire)
         {
             return Err("cancelled".into());
         }
+        let state = JobStateMachine::apply(job.summary.state, event).map_err(|message| {
+            format!(
+                "{message}: {:?} cannot apply {:?}",
+                job.summary.state, event
+            )
+        })?;
         job.summary.state = state;
         if matches!(
             state,
@@ -3052,10 +4461,14 @@ impl JobStore {
             message: message.into(),
         };
         persist_summary(&self.root, &job.summary)?;
-        append_jsonl(
+        append_lifecycle_transition(
             &self.root.join(id).join("lifecycle.jsonl"),
-            &json!({"atMs": now_ms(), "state": state, "phase": phase, "message": message}),
+            state,
+            Some(phase),
+            Some(message),
+            None,
         )?;
+        drop(jobs);
         self.notify();
         Ok(())
     }
@@ -3087,7 +4500,20 @@ impl JobStore {
         Ok(())
     }
 
-    fn recover(&self) -> Result<(), String> {
+    /// Load durable jobs and only then restart/reconcile work. Callers must install dataset-change
+    /// hooks and the input-version validator before invoking this method.
+    pub fn recover(
+        &self,
+        validator: DatasetVersionValidator,
+        dataset_change_hooks: Vec<DatasetChangeHook>,
+    ) -> Result<(), String> {
+        self.input_version_validator
+            .set(validator)
+            .map_err(|_| "job input validator was already installed".to_owned())?;
+        self.dataset_change_hooks
+            .set(dataset_change_hooks)
+            .map_err(|_| "job dataset-change hooks were already installed".to_owned())?;
+        self.recover_incomplete_batch_admissions()?;
         let entries = fs::read_dir(self.root.as_ref())
             .map_err(|error| format!("read job root {}: {error}", self.root.display()))?;
         let mut jobs = self.lock()?;
@@ -3106,7 +4532,16 @@ impl JobStore {
                 Err(_) => continue,
             };
             if !summary.state.terminal() {
-                if summary.state == JobLifecycleState::AwaitingReview {
+                if directory.join("publication.json").is_file() {
+                    summary.state =
+                        JobStateMachine::apply(summary.state, JobEvent::RecoverPublishing)
+                            .map_err(str::to_owned)?;
+                    summary.finished_at_ms = None;
+                    summary.progress.phase = "publishing".into();
+                    summary.progress.message =
+                        "Recovered output awaiting catalog publication".into();
+                    persist_summary(&self.root, &summary)?;
+                } else if summary.state == JobLifecycleState::AwaitingReview {
                     if !directory.join("review/artifacts.json").is_file()
                         || !directory.join("result.json").is_file()
                     {
@@ -3209,14 +4644,19 @@ impl JobStore {
                     {
                         match read_json::<ResolvedJobInput>(&directory.join("launch/input.json")) {
                             Ok(input) => {
-                                summary.state = JobLifecycleState::Accepted;
+                                summary.state =
+                                    JobStateMachine::apply(summary.state, JobEvent::RecoverQueued)
+                                        .map_err(str::to_owned)?;
                                 summary.started_at_ms = None;
                                 summary.progress.phase = "accepted".into();
                                 summary.progress.message = "Recovered queued job".into();
                                 persist_summary(&self.root, &summary)?;
-                                append_jsonl(
+                                append_lifecycle_transition(
                                     &directory.join("lifecycle.jsonl"),
-                                    &json!({"atMs": now_ms(), "state": "accepted", "phase": "accepted", "message": "Recovered queued job"}),
+                                    JobLifecycleState::Accepted,
+                                    Some("accepted"),
+                                    Some("Recovered queued job"),
+                                    None,
                                 )?;
                                 restart.push((summary.id.clone(), input));
                             }
@@ -3241,6 +4681,7 @@ impl JobStore {
                     | JobLifecycleState::Cleaning
                     | JobLifecycleState::CleanupFailed
             );
+            let monitor_definition = manifest.definition_id.clone();
             jobs.insert(
                 summary.id.clone(),
                 StoredJob {
@@ -3249,11 +4690,28 @@ impl JobStore {
                     cancel: Arc::new(AtomicBool::new(cancelled)),
                     monitor: Arc::new(Mutex::new(JobMonitor::new(
                         directory.join("progress/blockflow.jsonl"),
+                        &monitor_definition,
                     ))),
                 },
             );
         }
         drop(jobs);
+        // Reservations are durable through the resolved launch input. Reconstruct them before
+        // restarting any queued or reattached work so a new submission cannot claim the same
+        // destination during recovery.
+        if let Ok(jobs) = self.lock() {
+            if let Ok(mut reservations) = self.output_reservations.lock() {
+                for (id, _job) in jobs.iter().filter(|(_, job)| !job.summary.state.terminal()) {
+                    if let Ok(input) =
+                        read_json::<ResolvedJobInput>(&self.root.join(id).join("launch/input.json"))
+                    {
+                        if let Some(output) = input.separate_output {
+                            reservations.insert(output.destination_root, id.clone());
+                        }
+                    }
+                }
+            }
+        }
         for (id, handle) in reconcile {
             let store = self.clone();
             tokio::spawn(async move { store.reconcile_backend(id, handle).await });
@@ -3263,12 +4721,48 @@ impl JobStore {
             tokio::spawn(async move { store.run_job(id, input).await });
         }
         for id in recover_cancelled {
-            let _ = self.complete_cancellation(&id);
+            if self.root.join(&id).join("cleanup/failure.json").is_file() {
+                let _ = self.resume_failed_cleanup(&id);
+            } else {
+                let _ = self.complete_cancellation(&id);
+            }
         }
         for id in recover_succeeded {
             let _ = self.finish_succeeded_from_result(&id);
         }
+        self.notify();
         Ok(())
+    }
+
+    fn recover_incomplete_batch_admissions(&self) -> Result<(), String> {
+        let directory = self.root.join("launch-batches");
+        let Ok(entries) = fs::read_dir(&directory) else {
+            return Ok(());
+        };
+        for entry in entries.flatten().filter(|entry| {
+            entry.path().extension().and_then(|value| value.to_str()) == Some("json")
+        }) {
+            let path = entry.path();
+            let persisted = read_json::<PersistedJobBatch>(&path)?;
+            if persisted.admission == BatchAdmissionState::Committed {
+                continue;
+            }
+            for child in &persisted.result.jobs {
+                let child_directory = self.root.join(&child.job_id.0);
+                if child_directory.is_dir() {
+                    fs::remove_dir_all(&child_directory).map_err(|error| {
+                        format!(
+                            "rollback incomplete batch child {}: {error}",
+                            child_directory.display()
+                        )
+                    })?;
+                }
+            }
+            remove_file_durable(&path)
+                .map_err(|error| format!("remove incomplete batch {}: {error}", path.display()))?;
+        }
+        sync_directory(&directory)?;
+        sync_directory(&self.root)
     }
 
     async fn reconcile_backend(&self, id: String, handle: BackendHandle) {
@@ -3337,7 +4831,10 @@ impl JobStore {
     }
 }
 
-fn owned_artifact_inventory(manifest: &JobManifest) -> Result<OwnedArtifactInventory, String> {
+fn owned_artifact_inventory_for_kind(
+    definition: BuiltinJobDefinition,
+    manifest: &JobManifest,
+) -> Result<OwnedArtifactInventory, String> {
     let mut artifacts = vec![
         OwnedArtifact::JobFile {
             relative_path: "result.json".into(),
@@ -3367,8 +4864,6 @@ fn owned_artifact_inventory(manifest: &JobManifest) -> Result<OwnedArtifactInven
             relative_path: "review/artifacts.tmp".into(),
         },
     ];
-    let definition = BuiltinJobDefinition::from_id(&manifest.definition_id)
-        .ok_or_else(|| format!("unknown job definition {}", manifest.definition_id))?;
     if definition == BuiltinJobDefinition::BeadLayerDistance {
         artifacts.push(OwnedArtifact::JobDirectory {
             relative_path: "artifacts".into(),
@@ -4132,9 +5627,8 @@ fn memory_permits(bytes: u64) -> Result<u32, String> {
         .map_err(|_| "local memory admission exceeds the semaphore capacity".into())
 }
 
-fn validate_payload(definition: &str, value: Value) -> Result<Value, String> {
-    let kind = BuiltinJobDefinition::from_id(definition)
-        .ok_or_else(|| format!("unknown job definition {definition}"))?;
+fn validate_payload_for_kind(kind: BuiltinJobDefinition, value: Value) -> Result<Value, String> {
+    let definition = kind.id();
     match kind {
         BuiltinJobDefinition::BeadLayerDistance => {
             let value = if value.is_null() { json!({}) } else { value };
@@ -4555,6 +6049,18 @@ fn model_artifact(path: &Path) -> Result<JobArtifact, String> {
     })
 }
 
+fn compiled_in_server_artifact() -> JobArtifact {
+    let build_id = option_env!("ROZT_BUILD_ID").unwrap_or(env!("CARGO_PKG_VERSION"));
+    let identity = format!("newvolim-server@{build_id}");
+    let mut digest = Sha256::new();
+    digest.update(identity.as_bytes());
+    JobArtifact {
+        kind: JobArtifactKind::CompiledIn,
+        identity,
+        sha256: format!("{:x}", digest.finalize()),
+    }
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -4565,15 +6071,18 @@ fn now_ms() -> u64 {
 }
 
 fn mark_summary_lost(root: &Path, summary: &mut JobSummary, message: &str) -> Result<(), String> {
-    summary.state = JobLifecycleState::Lost;
+    summary.state = JobStateMachine::apply(summary.state, JobEvent::Lost).map_err(str::to_owned)?;
     summary.finished_at_ms = Some(now_ms());
     summary.error = Some(message.into());
     summary.progress.phase = "lost".into();
     summary.progress.message = message.into();
     persist_summary(root, summary)?;
-    append_jsonl(
+    append_lifecycle_transition(
         &root.join(&summary.id).join("lifecycle.jsonl"),
-        &json!({"atMs": now_ms(), "state": "lost", "phase": "lost", "message": message}),
+        JobLifecycleState::Lost,
+        Some("lost"),
+        Some(message),
+        None,
     )
 }
 
@@ -4582,11 +6091,64 @@ fn persist_summary(root: &Path, summary: &JobSummary) -> Result<(), String> {
 }
 
 fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<(), String> {
-    let temporary = path.with_extension("tmp");
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+    fs::create_dir_all(parent).map_err(|error| format!("create {}: {error}", parent.display()))?;
+    let lock_path = path.with_extension(format!(
+        "{}lock",
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .map_or(String::new(), |extension| format!("{extension}."))
+    ));
+    let lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| format!("open {}: {error}", lock_path.display()))?;
+    lock.lock_exclusive()
+        .map_err(|error| format!("lock {}: {error}", lock_path.display()))?;
+    static TEMPORARY_ID: AtomicU64 = AtomicU64::new(0);
+    let leaf = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("job-state");
+    let temporary = parent.join(format!(
+        ".{leaf}.{}.{}.tmp",
+        std::process::id(),
+        TEMPORARY_ID.fetch_add(1, Ordering::Relaxed)
+    ));
     let bytes = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
-    fs::write(&temporary, bytes)
-        .map_err(|error| format!("write {}: {error}", temporary.display()))?;
-    fs::rename(&temporary, path).map_err(|error| format!("publish {}: {error}", path.display()))
+    let mut output = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)
+        .map_err(|error| format!("create {}: {error}", temporary.display()))?;
+    if let Err(error) = output.write_all(&bytes).and_then(|()| output.sync_all()) {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!("write and sync {}: {error}", temporary.display()));
+    }
+    drop(output);
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!("publish {}: {error}", path.display()));
+    }
+    sync_directory(parent)
+}
+
+fn sync_directory(path: &Path) -> Result<(), String> {
+    File::open(path)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| format!("sync {}: {error}", path.display()))
+}
+
+fn remove_file_durable(path: &Path) -> Result<(), std::io::Error> {
+    fs::remove_file(path)?;
+    if let Some(parent) = path.parent() {
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn validate_store_id(id: &str) -> Result<(), String> {
@@ -4606,11 +6168,34 @@ fn append_jsonl(path: &Path, value: &impl Serialize) -> Result<(), String> {
     bytes.push(b'\n');
     let mut file = OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(path)
         .map_err(|error| format!("open {}: {error}", path.display()))?;
+    file.lock_exclusive()
+        .map_err(|error| format!("lock {}: {error}", path.display()))?;
     file.write_all(&bytes)
-        .map_err(|error| format!("append {}: {error}", path.display()))
+        .and_then(|()| file.sync_data())
+        .map_err(|error| format!("append and sync {}: {error}", path.display()))
+}
+
+fn append_lifecycle_transition(
+    path: &Path,
+    state: JobLifecycleState,
+    phase: Option<&str>,
+    message: Option<&str>,
+    actor: Option<&str>,
+) -> Result<(), String> {
+    append_jsonl(
+        path,
+        &JobLifecycleEvent::Transition {
+            at_ms: now_ms(),
+            state,
+            phase: phase.map(str::to_owned),
+            message: message.map(str::to_owned),
+            actor: actor.map(str::to_owned),
+        },
+    )
 }
 
 fn append_text(path: &Path, text: &str) -> Result<(), String> {
@@ -4626,30 +6211,6 @@ fn append_text(path: &Path, text: &str) -> Result<(), String> {
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
     let bytes = fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
     serde_json::from_slice(&bytes).map_err(|error| format!("parse {}: {error}", path.display()))
-}
-
-fn read_bounded_text(path: &Path, maximum: usize) -> Result<String, String> {
-    let mut bytes = fs::read(path).unwrap_or_default();
-    if bytes.len() > maximum {
-        bytes = bytes.split_off(bytes.len() - maximum);
-    }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-fn read_bounded_jsonl(
-    path: &Path,
-    maximum_bytes: usize,
-    maximum_lines: usize,
-) -> Result<Vec<Value>, String> {
-    let text = read_bounded_text(path, maximum_bytes)?;
-    let mut values = text
-        .lines()
-        .rev()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .take(maximum_lines)
-        .collect::<Vec<_>>();
-    values.reverse();
-    Ok(values)
 }
 
 fn read_log_slice(path: &Path, offset: u64, maximum: usize) -> Result<JobLogSlice, String> {
@@ -4676,9 +6237,85 @@ fn read_log_slice(path: &Path, offset: u64, maximum: usize) -> Result<JobLogSlic
 mod tests {
     use super::*;
 
+    #[test]
+    fn descriptor_registry_is_exhaustive_unique_and_versioned() {
+        let descriptors = BuiltinJobDefinition::ALL
+            .into_iter()
+            .map(JobDefinitionDescriptor::for_kind)
+            .collect::<Vec<_>>();
+        assert_eq!(descriptors.len(), BuiltinJobDefinition::ALL.len());
+        let ids = descriptors
+            .iter()
+            .map(|descriptor| descriptor.kind.id())
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(ids.len(), descriptors.len());
+        for descriptor in descriptors {
+            assert_eq!(
+                BuiltinJobDefinition::from_id(descriptor.kind.id()),
+                Some(descriptor.kind)
+            );
+            assert!(descriptor.version > 0);
+            assert!(!descriptor.name.is_empty());
+        }
+        assert_eq!(
+            JobDefinitionDescriptor::for_kind(BuiltinJobDefinition::BeadLayerDistance).version,
+            rozt_bead_job::DEFINITION_VERSION
+        );
+    }
+
+    #[test]
+    fn compiled_in_artifact_uses_stable_build_identity_without_binary_io() {
+        let first = compiled_in_server_artifact();
+        let second = compiled_in_server_artifact();
+        assert_eq!(first.kind, JobArtifactKind::CompiledIn);
+        assert_eq!(first.identity, second.identity);
+        assert_eq!(first.sha256, second.sha256);
+        assert!(first.identity.starts_with("newvolim-server@"));
+        assert_eq!(first.sha256.len(), 64);
+    }
+
+    #[tokio::test]
+    async fn dataset_writer_lease_excludes_readers_until_publication_finishes() {
+        let leases = DatasetLeaseManager::default();
+        let writer = vec![PinnedDatasetInput {
+            dataset_id: DatasetId("cells".into()),
+            expected_version: DatasetVersion(7).try_into().unwrap(),
+            locator: PinnedDatasetLocator::default(),
+            source_revision: "publication:7".into(),
+            access: DatasetAccess::Write {
+                namespaces: vec!["labels".into()],
+            },
+        }];
+        let reader = vec![PinnedDatasetInput {
+            dataset_id: DatasetId("cells".into()),
+            expected_version: DatasetVersion(7).try_into().unwrap(),
+            locator: PinnedDatasetLocator::default(),
+            source_revision: "publication:7".into(),
+            access: DatasetAccess::Read,
+        }];
+        let held = leases.acquire(&writer).await.unwrap();
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            leases.acquire(&reader)
+        )
+        .await
+        .is_err());
+        drop(held);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), leases.acquire(&reader))
+                .await
+                .unwrap()
+                .is_ok()
+        );
+    }
+
     #[cfg(unix)]
-    fn bead_store(root: &Path, enabled: bool) -> JobStore {
-        JobStore::open(
+    fn bead_store_with_validator(
+        root: &Path,
+        enabled: bool,
+        validator: DatasetVersionValidator,
+    ) -> JobStore {
+        let store = JobStore::open(
             root.join("jobs"),
             128 * 1024 * 1024,
             2,
@@ -4705,7 +6342,14 @@ mod tests {
                 allow_symlinks: false,
             }],
         )
-        .unwrap()
+        .unwrap();
+        store.recover(validator, Vec::new()).unwrap();
+        store
+    }
+
+    #[cfg(unix)]
+    fn bead_store(root: &Path, enabled: bool) -> JobStore {
+        bead_store_with_validator(root, enabled, Arc::new(|_, _| Ok(())))
     }
 
     #[cfg(unix)]
@@ -4723,7 +6367,7 @@ mod tests {
             .into_iter()
             .find(|d| d.id == BEAD_LAYER_DEFINITION)
             .unwrap();
-        assert_eq!(definition.version, 1);
+        assert_eq!(definition.version, rozt_bead_job::DEFINITION_VERSION);
         assert_eq!(definition.profile.cpus_per_node, 2);
         assert_eq!(definition.profile.gpus_per_node, 0);
         assert_eq!(definition.profile.gpu_kind, None);
@@ -4732,7 +6376,9 @@ mod tests {
             .get("distanceCapUm")
             .is_some());
         let artifact = enabled
-            .implementation_artifact_for_definition(BEAD_LAYER_DEFINITION)
+            .implementation_artifact_for_definition(JobDefinitionDescriptor::for_kind(
+                BuiltinJobDefinition::BeadLayerDistance,
+            ))
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -4745,13 +6391,13 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn bead_submission_refuses_in_place_output_before_starting_a_job() {
+    async fn submission_requires_a_pinned_input_before_starting_a_job() {
         let root = tempfile::tempdir().unwrap();
-        let store = bead_store(root.path(), true);
+        let store = bead_store(root.path(), false);
         let request = JobSubmission {
-            definition_id: BEAD_LAYER_DEFINITION.into(),
+            definition_id: BuiltinJobDefinition::InspectDataset.id().into(),
             input_dataset: "source".into(),
-            input_dataset_version: Default::default(),
+            input_dataset_version: None,
             payload: json!({}),
             output: JobOutputTarget::default(),
         };
@@ -4761,13 +6407,84 @@ mod tests {
                 root.path().join("source.ome.zarr"),
                 root.path().join("source.ome.zarr"),
                 vec![],
+                vec![],
                 None,
                 "test".into(),
                 None,
             )
             .unwrap_err();
-        assert!(error.contains("separate output"));
+        assert!(error.contains("pinned input dataset version"), "{error}");
         assert!(store.list().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn multi_input_job_does_not_start_when_any_pinned_version_mismatches() {
+        let root = tempfile::tempdir().unwrap();
+        let validated = Arc::new(Mutex::new(Vec::<DatasetId>::new()));
+        let seen = validated.clone();
+        let store = bead_store_with_validator(
+            root.path(),
+            false,
+            Arc::new(move |dataset, _| {
+                seen.lock().unwrap().push(dataset.clone());
+                if dataset.0 == "stale" {
+                    Err("publication changed".into())
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+        let primary = root.path().join("primary.ome.zarr");
+        let stale = root.path().join("stale.ome.zarr");
+        fs::create_dir_all(&primary).unwrap();
+        fs::create_dir_all(&stale).unwrap();
+        let summary = store
+            .submit_deferred(
+                JobSubmission {
+                    definition_id: BuiltinJobDefinition::InspectDataset.id().into(),
+                    input_dataset: DatasetId("primary".into()),
+                    input_dataset_version: Some(DatasetVersion(7)),
+                    payload: json!({}),
+                    output: JobOutputTarget::default(),
+                },
+                primary.clone(),
+                primary,
+                vec![stale],
+                vec![PinnedDatasetInput {
+                    dataset_id: DatasetId("stale".into()),
+                    expected_version: DatasetVersion(8).try_into().unwrap(),
+                    locator: PinnedDatasetLocator::default(),
+                    source_revision: String::new(),
+                    access: DatasetAccess::Read,
+                }],
+                None,
+                "test".into(),
+                None,
+            )
+            .unwrap();
+        store.launch_deferred(&summary.id).unwrap();
+
+        let failed = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                let detail = store.detail(&summary.id).unwrap();
+                if detail.summary.state == JobLifecycleState::Failed {
+                    break detail;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(failed.summary.progress.message.contains("stale"));
+        assert_eq!(
+            *validated.lock().unwrap(),
+            vec![DatasetId("primary".into()), DatasetId("stale".into())]
+        );
+        let directory = store.root.join(&summary.id);
+        assert!(!directory.join("launch/backend.json").exists());
+        assert!(!directory.join("result.json").exists());
     }
 
     #[cfg(unix)]
@@ -4839,7 +6556,8 @@ mod tests {
 
     #[test]
     fn bead_payload_validation_preserves_defaults_and_rejects_invalid_or_unknown_fields() {
-        let value = validate_payload(BEAD_LAYER_DEFINITION, json!({})).unwrap();
+        let bead = JobDefinitionDescriptor::for_kind(BuiltinJobDefinition::BeadLayerDistance);
+        let value = bead.validate_payload(json!({})).unwrap();
         assert_eq!(value["distanceCapUm"], 600.0);
         assert_eq!(value["stainedEpithelium"], false);
         for value in [
@@ -4847,7 +6565,7 @@ mod tests {
             json!({"zarr":"/source"}),
             json!({"maxSamples":0}),
         ] {
-            assert!(validate_payload(BEAD_LAYER_DEFINITION, value).is_err());
+            assert!(bead.validate_payload(value).is_err());
         }
     }
 
@@ -4876,7 +6594,10 @@ mod tests {
             fs::read_to_string(source.join("zarr.json")).unwrap(),
             "source metadata"
         );
-        assert_eq!(fs::read_dir(&stage).unwrap().count(), 2);
+        // Each durable JSON document owns a stable sidecar lock inode. Keeping the inode avoids
+        // the split-lock race where another process still holds the unlinked lock while a third
+        // writer creates and locks a replacement.
+        assert_eq!(fs::read_dir(&stage).unwrap().count(), 4);
     }
 
     #[test]
@@ -4937,6 +6658,163 @@ mod tests {
         cleanup_separate_output(&capability, &output, "job-9").unwrap();
         assert_eq!(fs::read(destination.join("old")).unwrap(), b"previous");
         assert!(!backup.exists());
+    }
+
+    #[test]
+    fn publication_intent_is_durable_before_catalog_acknowledgement() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "publication-job";
+        let expected = DatasetPublication {
+            publication_id: id.into(),
+            job_id: id.into(),
+            dataset_name: "result".into(),
+            root: root.path().join("result.ome.zarr"),
+        };
+        let path = root.path().join("publication.json");
+        write_json_atomic(&path, &expected).unwrap();
+        let recovered: DatasetPublication = read_json(&path).unwrap();
+        assert_eq!(recovered.publication_id, expected.publication_id);
+        assert_eq!(recovered.job_id, id);
+        assert_eq!(recovered.dataset_name, "result");
+        assert_eq!(recovered.root, expected.root);
+    }
+
+    fn conversion_request(output_name: &str) -> JobSubmission {
+        JobSubmission {
+            definition_id: CONVERT_OMEZARR_DEFINITION.into(),
+            input_dataset: DatasetId("upload-fixture".into()),
+            input_dataset_version: None,
+            payload: json!({"uploadId":"fixture", "inputFile":"image.tif"}),
+            output: JobOutputTarget::SeparateDataset {
+                configured_root_id: "derived".into(),
+                relative_name: output_name.into(),
+                conflict_policy: JobOutputConflictPolicy::Fail,
+            },
+        }
+    }
+
+    #[test]
+    fn failed_batch_reservation_creates_no_children_and_leaves_no_reservations() {
+        let root = tempfile::tempdir().unwrap();
+        let store = bead_store(root.path(), false);
+        let children = vec![
+            (
+                "batch-child-a".into(),
+                conversion_request("same.ome.zarr"),
+                root.path().join("upload-a"),
+            ),
+            (
+                "batch-child-b".into(),
+                conversion_request("same.ome.zarr"),
+                root.path().join("upload-b"),
+            ),
+        ];
+
+        let error = store.reserve_batch_outputs(&children).unwrap_err();
+        assert!(error.contains("same output destination"), "{error}");
+        assert!(store.output_reservations.lock().unwrap().is_empty());
+        assert!(store.list().unwrap().is_empty());
+        assert!(!store.root.join("batch-child-a").exists());
+        assert!(!store.root.join("batch-child-b").exists());
+    }
+
+    #[test]
+    fn incomplete_batch_journal_rolls_back_every_predeclared_child() {
+        let root = tempfile::tempdir().unwrap();
+        let store = bead_store(root.path(), false);
+        let admission = store
+            .begin_batch_admission(
+                "owner",
+                CONVERT_OMEZARR_DEFINITION,
+                1,
+                JobBatchMode::MapEach,
+                vec![
+                    ("batch-child-a".into(), Some("a".into())),
+                    ("batch-child-b".into(), Some("b".into())),
+                ],
+            )
+            .unwrap();
+        for child in &admission.jobs {
+            fs::create_dir_all(store.root.join(&child.job_id.0)).unwrap();
+        }
+
+        store.recover_incomplete_batch_admissions().unwrap();
+
+        for child in &admission.jobs {
+            assert!(!store.root.join(&child.job_id.0).exists());
+        }
+        assert!(!store
+            .root
+            .join("launch-batches")
+            .join(format!("{}.json", admission.batch_id.0))
+            .exists());
+        assert!(store.list().unwrap().is_empty());
+        assert!(store.output_reservations.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn separate_output_cannot_succeed_until_publication_is_acknowledged() {
+        let root = tempfile::tempdir().unwrap();
+        let store = bead_store(root.path(), false);
+        let job_id = "publication-gated-job";
+        store
+            .submit_deferred_for_batch(
+                conversion_request("published.ome.zarr"),
+                root.path().join("upload"),
+                root.path().join("upload"),
+                Vec::new(),
+                Vec::new(),
+                None,
+                "owner".into(),
+                None,
+                job_id.into(),
+            )
+            .unwrap();
+        store
+            .update(job_id, JobEvent::Start, "starting", 0, 1, "Starting")
+            .unwrap();
+        store
+            .update(
+                job_id,
+                JobEvent::ExecutionStarted,
+                "running",
+                0,
+                1,
+                "Running",
+            )
+            .unwrap();
+        let resolved: ResolvedJobInput =
+            read_json(&store.root.join(job_id).join("launch/input.json")).unwrap();
+        let output = resolved.separate_output.unwrap();
+        fs::create_dir_all(&output.staging_root).unwrap();
+        write_json_atomic(
+            &output.staging_root.join(OUTPUT_OWNER_FILE),
+            &json!({"schema":"rozt.job-output-owner/v1", "jobId":job_id}),
+        )
+        .unwrap();
+        write_json_atomic(
+            &store.root.join(job_id).join("result.json"),
+            &json!({"seriesWritten":[0], "inputFile":"image.tif"}),
+        )
+        .unwrap();
+
+        store.finish_succeeded_from_result(job_id).unwrap();
+
+        let publishing = store.detail(job_id).unwrap().summary;
+        assert_eq!(publishing.state, JobLifecycleState::Running);
+        assert_eq!(publishing.progress.phase, "publishing");
+        assert!(publishing.finished_at_ms.is_none());
+        assert!(store.root.join(job_id).join("publication.json").is_file());
+        assert_eq!(store.output_reservations.lock().unwrap().len(), 1);
+
+        store.acknowledge_publication(job_id).unwrap();
+
+        let published = store.detail(job_id).unwrap().summary;
+        assert_eq!(published.state, JobLifecycleState::Succeeded);
+        assert_eq!(published.progress.phase, "complete");
+        assert!(published.finished_at_ms.is_some());
+        assert!(!store.root.join(job_id).join("publication.json").exists());
+        assert!(store.output_reservations.lock().unwrap().is_empty());
     }
 
     #[cfg(unix)]
@@ -5030,5 +6908,45 @@ mod tests {
             registry.pointer("/attributes/ome/labels/0"),
             Some(&json!("reviewed"))
         );
+    }
+
+    #[test]
+    fn legacy_result_and_lifecycle_files_decode_at_the_persistence_boundary() {
+        let result = decode_legacy_result(
+            BuiltinJobDefinition::InspectDataset.id(),
+            json!({"files":3,"bytes":17,"provenance":{"old":true}}),
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            JobResultDocument::DatasetInspection {
+                files: 3,
+                bytes: 17
+            }
+        );
+        let lifecycle = decode_legacy_lifecycle_event(
+            json!({"atMs":9,"state":"cleanup_complete","removed":["scratch"]}),
+        )
+        .unwrap();
+        assert_eq!(
+            lifecycle,
+            JobLifecycleEvent::Transition {
+                at_ms: 9,
+                state: JobLifecycleState::Cleaning,
+                phase: Some("cleanupComplete".into()),
+                message: None,
+                actor: None,
+            }
+        );
+        let plugin_event = decode_legacy_execution_event(
+            json!({"schema":"plugin.progress/v3","type":"custom","score":0.8}),
+            Some("plugin.example"),
+        );
+        assert!(matches!(
+            plugin_event,
+            JobExecutionEvent::ExternalPlugin { opaque }
+                if opaque.schema == "plugin.progress/v3"
+                    && opaque.payload.get("score").and_then(Value::as_f64) == Some(0.8)
+        ));
     }
 }

@@ -24,6 +24,7 @@ mod auth_store;
 mod batch_backend;
 mod catalog_index;
 mod collection_store;
+mod dataset_identity;
 mod dataset_version_store;
 mod feature_store;
 mod image_group;
@@ -56,7 +57,10 @@ use feature_store::FeatureStore;
 use job_store::{DatasetPublication, JobOutputRoot, JobStore, ModelJobConfig};
 use model_catalog::{BaseModelRuntime, ModelCatalog};
 use movie_store::MovieStore;
-use render_planner::{admit as admit_render_backend, RenderBackend, RenderSemantics};
+use render_planner::{
+    admit as admit_render_backend, composition_plan_after_backend, finish_composition,
+    CompositionSemantic, ExecutedComposition, OverlayOwner, RenderBackend, RenderSemantics,
+};
 use sam_mask_store::SamMaskStore;
 use sam_worker::{SamImage, SamWorker};
 use upload_store::{UploadStore, UPLOAD_CHUNK_SIZE};
@@ -71,9 +75,22 @@ use axum::{
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, patch, post, put},
+    routing::{delete, get, patch, post, put, MethodRouter},
     Json, Router,
 };
+
+trait ContractRouterExt<S> {
+    fn contract_route<R: newvolim_protocol::RouteContract>(self, handler: MethodRouter<S>) -> Self;
+}
+
+impl<S> ContractRouterExt<S> for Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    fn contract_route<R: newvolim_protocol::RouteContract>(self, handler: MethodRouter<S>) -> Self {
+        self.route(R::PATH, handler)
+    }
+}
 use base64::{engine::general_purpose::STANDARD, Engine};
 use blockflow::sam::{apply_binary_mask_strokes, MaskRasterShape, Sam2Variant};
 use bytes::Bytes;
@@ -84,11 +101,11 @@ use newvolim_portable::{
     render_budget::is_unrenderable,
     routes::{
         composite_scene_overlays, demand_scene_plan, demand_scene_plan_only, empty_scene_frame,
-        full_level_scene_inputs_fitting, palace_annotation_primitives,
-        portable_orthogonal_slice_pngs_for_view, portable_plane_crop_rgba,
-        portable_plane_line_profile, portable_plane_tile_png, portable_pyramid_shapes_xyz,
-        portable_xy_crop_rgba, portable_xy_tile_png, rgba_over_black_rgb,
-        scene_route_frame_for_display_with_markers, source_chunk_plan_only, ChannelStateInput,
+        execute_scene_route_frame_for_display_with_markers, full_level_scene_inputs_fitting,
+        palace_annotation_primitives, portable_orthogonal_slice_pngs_for_view,
+        portable_plane_crop_rgba, portable_plane_line_profile, portable_plane_tile_png,
+        portable_pyramid_shapes_xyz, portable_xy_crop_rgba, portable_xy_tile_png,
+        rgba_over_black_rgb, source_chunk_plan_only, ChannelStateInput, ChannelStateInputExt,
         NativePortableDrawRequest, RouteRenderer,
     },
     session::{DatasetPixels, LayerChannelSummary, LocalSession, PortableRendererContext},
@@ -96,37 +113,38 @@ use newvolim_portable::{
 use newvolim_protocol::{
     decode_sam_mask_patch, encode_sam_preview_binary, encode_source_chunks_binary, endpoints,
     AccessClass, AnnotationLayerCreateRequest, AnnotationSnapshot, AnnotationSnapshotCreate,
-    AnnotationSnapshotSummary, AuthSession, BinaryVolumeFrame, BulkImageMetadataPatchRequest,
-    BulkImageMetadataPatchResponse, CatalogCreateDirectoryRequest, CatalogDirectoryList,
-    CatalogMoveDatasetsRequest, CatalogScanMode, CatalogScanStatus, CatalogSource,
-    CatalogSourceCapabilities, CatalogSourceKind, ChannelRequirement, CleanupContract,
-    CompatibilityIssue, CompatibleJobDefinition, CompatibleJobDefinitions,
-    CompatibleJobDefinitionsRequest, CountRange, CreateJobLaunchDraftRequest, DatasetCardinality,
-    DatasetCatalogMetadata, DatasetCompatibility, DatasetInputRef, DatasetKind, DatasetList,
-    DatasetListEntry, DatasetRequirements, DatasetRoleContract, DatasetVersion,
-    FrameCacheTelemetry, FrameCodec, FrameProgress, FrameRenderer, FrameTimings,
-    ImageInstanceAddRequest, ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit,
-    ImageInstanceTransformEdit, ImageMetadataKeySummary, ImageMetadataPatchOperation,
-    ImageMetadataPatchResult, ImageMetadataPatchStatus, InputRole, JobBatchMode, JobBatchState,
+    AnnotationSnapshotSummary, AuthSession, BinaryVolumeFrame, BuiltinJobDefinition,
+    BulkImageMetadataPatchRequest, BulkImageMetadataPatchResponse, CatalogCreateDirectoryRequest,
+    CatalogDirectoryList, CatalogMoveDatasetsRequest, CatalogScanMode, CatalogScanStatus,
+    CatalogSource, CatalogSourceCapabilities, CatalogSourceKind, ChannelEdit, CompatibilityIssue,
+    CompatibleJobDefinition, CompatibleJobDefinitions, CompatibleJobDefinitionsRequest,
+    CreateJobLaunchDraftRequest, DatasetCatalogMetadata, DatasetCompatibility, DatasetId,
+    DatasetImageDescriptor, DatasetInputRef, DatasetKind, DatasetList, DatasetListEntry,
+    DatasetLocator, DatasetRecord, DatasetVersion, FrameCacheTelemetry, FrameCodec, FrameProgress,
+    FrameRenderer, FrameRequest, FrameSocketControlReply, FrameSocketRequest as SocketRequest,
+    FrameTimings, ImageInstanceAddRequest, ImageInstanceDisplayStateRequest,
+    ImageInstanceOrderEdit, ImageInstanceTransformEdit, ImageMetadataKeySummary,
+    ImageMetadataPatchOperation, ImageMetadataPatchResult, ImageMetadataPatchStatus, JobBatchMode,
     JobBatchSubmission, JobBatchSubmissionResult, JobBatchSummary, JobCompatibilityRequest,
     JobCompatibilityResult, JobDefinitionContractSummary, JobDefinitionId, JobDefinitionVersion,
     JobDetail, JobEventPage, JobInputContract, JobInputSelection, JobLabelPreviewSummary,
     JobLaunchDraft, JobLogSlice, JobNotification, JobNotificationReason, JobOutputContract,
     JobOutputRootSummary, JobOutputTarget, JobRunProgress, JobSubmission, JobSummary,
-    LabelTileQuery, LoginRequest, ModelAliasRequest, ModelArchiveRequest, ModelTrainingScope,
-    MovieProject, MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate,
+    LabelTileQuery, LayerVisibility, LoginRequest, ModelAliasRequest, ModelArchiveRequest,
+    ModelTrainingScope, MovieProject, MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate,
     MovieRenderJobPayload, ObjectOverlayRequest, ObjectsQuery, OperationPolicy, OrthogonalPlane,
-    OutputTopology, PatchJobLaunchDraftRequest, PlateListEntry, PublicationMode,
-    RequestedOutputPlacement, ResolvedDatasetBindings, SamAcceptMode, SamAcceptRequest,
-    SamAcceptResponse, SamMaskCandidate, SamMaskMode, SamMaskSessionCreate, SamMaskSessionState,
-    SamMaskShape, SamMaskStroke, SamPreviewRequest, SamPreviewResponse, SamPromptSet,
-    SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationRequest,
+    PatchJobLaunchDraftRequest, PlateDetail, PlateField, PlateListEntry, PlateTrackingResult,
+    PlateWell, RenderView, RequestedOutputPlacement, ResolvedDatasetBindings, SamAcceptMode,
+    SamAcceptRequest, SamAcceptResponse, SamMaskCandidate, SamMaskMode, SamMaskSessionCreate,
+    SamMaskSessionState, SamMaskShape, SamMaskStroke, SamPreviewRequest, SamPreviewResponse,
+    SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationRequest,
     SamPropagationStatus, SamRleMask, SamWorkArea, SamWorkAreaCreate, SamWorkAreaImageRecipe,
-    SamWorkAreaPublishedResult, SamWorkAreaUpdate, SceneChunksRequest, SegmentationDimensionality,
-    SegmentationModelRevision, SegmentationPromptCapability, SegmentationTaskKind,
-    SelectedLabel3dRequest, SourceChunkScalar, SourcePlaneChunksRequest, TrainSamDecoderJobPayload,
-    UploadCreateRequest, UploadSessionSummary, VolumeRenderIntent, MAX_SAM_MASK_PATCH_BYTES,
-    SAM_MASK_PATCH_CONTENT_TYPE, SAM_PREVIEW_BINARY_CONTENT_TYPE,
+    SamWorkAreaPublishedResult, SamWorkAreaUpdate, SceneChunksRequest, SceneSettings,
+    SegmentationDimensionality, SegmentationModelRevision, SegmentationPromptCapability,
+    SegmentationTaskKind, SelectedLabel3dRequest, SourceChunkScalar, SourcePlaneChunksRequest,
+    TileDisplayRecipe, TrainSamDecoderJobPayload, UploadCreateRequest, UploadSessionSummary,
+    VolumeRenderIntent, MAX_SAM_MASK_PATCH_BYTES, SAM_MASK_PATCH_CONTENT_TYPE,
+    SAM_PREVIEW_BINARY_CONTENT_TYPE,
 };
 use newvolim_render::{ColorEncoding, ColorFormat, DepthAttachment, PhysicalExtent, RenderTarget};
 use newvolim_residency::points::MarkerSet;
@@ -157,6 +175,7 @@ const MAX_FRAME_PIXELS: u64 = 16 * 1024 * 1024;
 const MAX_PENDING_SESSIONS: usize = 8;
 const PENDING_SESSION_LIMIT_MESSAGE: &str = "render session queue is full; retry the newest view";
 static MOVIE_THUMBNAIL_RENDER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static SCIENTIFIC_SESSION_STORE: OnceLock<SessionStore> = OnceLock::new();
 
 #[derive(Parser)]
 struct Args {
@@ -617,14 +636,9 @@ impl CheckpointDigestCache {
 
 #[derive(Clone)]
 struct AppState {
-    /// Browser clients receive only these stable names, never an arbitrary filesystem path.
-    /// Each name maps to the image root its pixels come from.
-    datasets: Arc<RwLock<HashMap<String, PathBuf>>>,
-    /// Overlay datasets: name -> the overlay root its labels, tables and review state live
-    /// under. Its pixels come from the image root in `datasets`. See [`discover_overlays`].
-    overlays: Arc<RwLock<HashMap<String, PathBuf>>>,
-    /// Browser-safe relative disk paths for the dataset picker.
-    dataset_entries: Arc<RwLock<Vec<DatasetListEntry>>>,
+    /// One immutable catalog generation. Image roots, feature roots, browser entries and plates
+    /// are never installed independently, so a request cannot observe a mixed publication.
+    catalog: Arc<RwLock<Arc<LiveCatalogSnapshot>>>,
     catalog_scan: CatalogScanCoordinator,
     registry_config: RegistryConfig,
     /// One portable-renderer session per configured dataset, opened on first use. It is the
@@ -646,7 +660,7 @@ struct AppState {
     views: ViewStore,
     /// Palace tasks are not yet cancellable. The dispatcher retains one active task and only
     /// the newest waiting request, preventing an unbounded stale-render backlog.
-    render_queue: mpsc::Sender<FrameJob>,
+    render_queue: mpsc::Sender<RenderDispatchCommand>,
     next_session_id: Arc<AtomicU64>,
 }
 
@@ -660,12 +674,107 @@ struct RegistryConfig {
     collections: CollectionCatalog,
     catalog_index: CatalogIndex,
     policy: LocalSourcePolicy,
-    /// Plate roots are indexed by the explicit dataset rescan. Listing plates is then a
-    /// metadata-only operation; individual wells are expanded only when a plate is opened.
-    plates: Arc<RwLock<PlateCatalog>>,
     /// Last successful path registry. It makes hundreds of known images available immediately;
     /// the background walk remains authoritative and atomically replaces it.
     snapshot_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct LiveCatalogSnapshot {
+    identity: CatalogIdentityIndex,
+    datasets: HashMap<String, PathBuf>,
+    overlays: HashMap<String, PathBuf>,
+    /// Metadata/publication identity observed when this generation was installed. Controlled
+    /// publications still bump the monotonic dataset version even when this digest is unchanged.
+    fingerprints: HashMap<String, String>,
+    entries: Vec<DatasetListEntry>,
+    plates: PlateCatalog,
+    revision: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CatalogIdentityIndex {
+    by_id: HashMap<DatasetId, (String, PathBuf, PathBuf)>,
+    legacy_routes: HashMap<String, DatasetId>,
+}
+
+impl CatalogIdentityIndex {
+    fn build(
+        datasets: &HashMap<String, PathBuf>,
+        overlays: &HashMap<String, PathBuf>,
+    ) -> Result<Self, String> {
+        let candidates = datasets
+            .iter()
+            .map(|(legacy_name, image_root)| {
+                let feature_root = overlays
+                    .get(legacy_name)
+                    .cloned()
+                    .unwrap_or_else(|| image_root.clone());
+                // Catalog discovery can encounter the same physical store through two symlinked
+                // source paths. Identity intentionally follows the filesystem object, so its
+                // locators must be canonical too; otherwise harmless aliases look like an ID
+                // collision and prevent the server from starting.
+                let image_root = std::fs::canonicalize(image_root).map_err(|error| {
+                    format!("resolve dataset locator {}: {error}", image_root.display())
+                })?;
+                let feature_root = std::fs::canonicalize(&feature_root).map_err(|error| {
+                    format!(
+                        "resolve feature locator {}: {error}",
+                        feature_root.display()
+                    )
+                })?;
+                // Features may be redirected to a writable overlay, but adding/removing that
+                // locator must never change the identity of the image it annotates.
+                let (base_id, physical_key) =
+                    dataset_identity::stable_dataset_identity(&image_root)?;
+                Ok::<_, String>((
+                    base_id,
+                    physical_key,
+                    image_root.clone(),
+                    legacy_name.clone(),
+                    image_root,
+                    feature_root,
+                ))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let resolved_ids = dataset_identity::disambiguate_collisions(candidates.iter().map(
+            |(base_id, physical_key, identity_root, _, _, _)| {
+                (base_id.clone(), physical_key.clone(), identity_root.clone())
+            },
+        ))
+        .into_iter()
+        .map(|(id, path)| (path, id))
+        .collect::<HashMap<_, _>>();
+        let mut candidates = candidates
+            .into_iter()
+            .map(
+                |(_, _, identity_root, legacy_name, image_root, feature_root)| {
+                    (
+                        resolved_ids[&identity_root].clone(),
+                        legacy_name,
+                        image_root,
+                        feature_root,
+                    )
+                },
+            )
+            .collect::<Vec<_>>();
+        candidates.sort_by(|left, right| left.1.cmp(&right.1));
+        let mut index = Self::default();
+        for (id, legacy_name, image_root, feature_root) in candidates {
+            // Equal resolved IDs mean equal physical keys: genuine hash collisions were already
+            // disambiguated above. Some filesystems expose one object through multiple canonical
+            // mount paths, so locator text is not a valid reason to reject the alias. Keep the
+            // lexicographically first route as the opaque-ID locator and map every presentation
+            // route to that same stable record.
+            if !index.by_id.contains_key(&id) {
+                index
+                    .by_id
+                    .insert(id.clone(), (legacy_name.clone(), image_root, feature_root));
+            }
+            index.legacy_routes.insert(legacy_name, id);
+        }
+        Ok(index)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -704,6 +813,10 @@ impl CatalogScanCoordinator {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PersistedCatalogSnapshot {
+    /// Durable canonical identity records. The path maps below remain a backward-compatible
+    /// locator representation for snapshots written before stable IDs existed.
+    #[serde(default)]
+    identity_records: Vec<PersistedDatasetIdentity>,
     datasets: BTreeMap<String, String>,
     #[serde(default)]
     overlays: BTreeMap<String, String>,
@@ -715,6 +828,15 @@ struct PersistedCatalogSnapshot {
     collection_manifests: Vec<PathBuf>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PersistedDatasetIdentity {
+    id: DatasetId,
+    legacy_name: String,
+    image_path: String,
+    feature_path: String,
+}
+
 fn unix_now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -724,64 +846,134 @@ fn unix_now_ms() -> u64 {
 }
 
 impl AppState {
-    fn resolve_dataset(&self, name: &str) -> Result<PathBuf, ApiError> {
-        let datasets = self.datasets.read().map_err(|_| {
+    fn catalog_snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, ApiError> {
+        self.catalog
+            .read()
+            .map(|snapshot| snapshot.clone())
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "catalog snapshot lock failed".into(),
+                )
+            })
+    }
+
+    fn install_catalog(&self, mut snapshot: LiveCatalogSnapshot) -> Result<(), ApiError> {
+        snapshot.identity = CatalogIdentityIndex::build(&snapshot.datasets, &snapshot.overlays)
+            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        *self.catalog.write().map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "dataset registry lock failed".into(),
+                "catalog snapshot lock failed".into(),
             )
-        })?;
-        resolve_frame_dataset(&datasets, name)
+        })? = Arc::new(snapshot);
+        Ok(())
+    }
+
+    fn resolve_dataset_record(
+        &self,
+        locator: impl AsRef<str>,
+    ) -> Result<(DatasetId, String, PathBuf), ApiError> {
+        let locator = locator.as_ref();
+        let snapshot = self.catalog_snapshot()?;
+        let id = snapshot
+            .identity
+            .legacy_routes
+            .get(locator)
+            .cloned()
+            .unwrap_or_else(|| DatasetId(locator.to_owned()));
+        if let Some((legacy_name, image_root, _)) = snapshot.identity.by_id.get(&id) {
+            return Ok((id, legacy_name.clone(), image_root.clone()));
+        }
+        Err((
+            StatusCode::NOT_FOUND,
+            "unknown configured dataset identity or legacy name".into(),
+        ))
+    }
+
+    fn resolve_dataset(&self, name: impl AsRef<str>) -> Result<PathBuf, ApiError> {
+        self.resolve_dataset_record(name).map(|(_, _, root)| root)
     }
 
     /// The root a dataset's labels, tables and review state live under: an overlay dataset's
     /// own root, otherwise the image root.
-    fn resolve_features(&self, name: &str) -> Result<PathBuf, ApiError> {
-        let image_root = self.resolve_dataset(name)?;
-        let overlays = self.overlays.read().map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "overlay registry lock failed".into(),
-            )
-        })?;
-        Ok(overlays.get(name).cloned().unwrap_or(image_root))
+    fn resolve_features(&self, name: impl AsRef<str>) -> Result<PathBuf, ApiError> {
+        let snapshot = self.catalog_snapshot()?;
+        let (id, _, _) = self.resolve_dataset_record(name)?;
+        snapshot
+            .identity
+            .by_id
+            .get(&id)
+            .map(|(_, _, feature_root)| feature_root.clone())
+            .ok_or((StatusCode::NOT_FOUND, "unknown dataset identity".into()))
     }
 
     fn dataset_list(&self) -> Result<DatasetList, ApiError> {
-        let datasets = self.datasets.read().map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "dataset registry lock failed".into(),
-            )
-        })?;
-        let mut names = datasets.keys().cloned().collect::<Vec<_>>();
-        names.sort_unstable();
-        let entries = self
-            .dataset_entries
-            .read()
-            .map_err(|_| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "dataset listing lock failed".into(),
-                )
-            })?
-            .clone();
-        let plates = self
-            .registry_config
+        let snapshot = self.catalog_snapshot()?;
+        let mut entries = snapshot.entries.clone();
+        let entry_by_name = entries
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.clone()))
+            .collect::<HashMap<_, _>>();
+        let mut records = BTreeMap::<DatasetId, DatasetRecord>::new();
+        for entry in &mut entries {
+            let Some(id) = snapshot.identity.legacy_routes.get(&entry.name).cloned() else {
+                continue;
+            };
+            entry.dataset_id = id.clone();
+            let feature_entry = entry
+                .overlays
+                .iter()
+                .find_map(|name| entry_by_name.get(name))
+                .unwrap_or(entry);
+            let version = self
+                .sessions
+                .dataset_versions
+                .version(id.as_str())
+                .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?
+                .try_into()
+                .map_err(|message: &'static str| {
+                    (StatusCode::INTERNAL_SERVER_ERROR, message.to_owned())
+                })?;
+            let record = records.entry(id.clone()).or_insert_with(|| DatasetRecord {
+                id: id.clone(),
+                source_id: entry.source_id.clone(),
+                logical_path: entry.path.clone(),
+                image_locator: DatasetLocator {
+                    source_id: entry.source_id.clone(),
+                    logical_path: entry.path.clone(),
+                },
+                feature_locator: DatasetLocator {
+                    source_id: feature_entry.source_id.clone(),
+                    logical_path: feature_entry.path.clone(),
+                },
+                kind: if entry.overlay_of.is_some() {
+                    DatasetKind::Overlay
+                } else {
+                    DatasetKind::Image
+                },
+                publication_version: version,
+                fingerprint: snapshot
+                    .fingerprints
+                    .get(&entry.name)
+                    .cloned()
+                    .unwrap_or_default(),
+                legacy_names: Vec::new(),
+            });
+            if !record.legacy_names.contains(&entry.name) {
+                record.legacy_names.push(entry.name.clone());
+                record.legacy_names.sort();
+            }
+        }
+        let plates = snapshot
             .plates
-            .read()
-            .map_err(|_| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "plate catalog lock failed".into(),
-                )
-            })?
             .records
             .iter()
             .map(|record| record.summary.clone())
             .collect();
         Ok(DatasetList {
-            datasets: names,
+            records: records.into_values().collect(),
+            legacy_datasets: Vec::new(),
             sources: self
                 .registry_config
                 .sources
@@ -801,7 +993,7 @@ impl AppState {
             metadata_keys: metadata_key_summaries(&entries),
             entries,
             plates,
-            catalog_revision: self.catalog_scan.status().catalog_revision,
+            catalog_revision: snapshot.revision,
             scan: self.catalog_scan.status(),
         })
     }
@@ -851,6 +1043,11 @@ impl SessionStore {
         }
     }
 
+    fn stable_session_key(&self, root: &Path) -> Result<String, String> {
+        let dataset = dataset_identity::stable_dataset_id(root)?;
+        Ok(self.session_key(dataset.as_str()))
+    }
+
     fn touch_session(&self, key: &str) {
         if let Ok(mut lru) = self.session_lru.lock() {
             lru.retain(|candidate| candidate != key);
@@ -880,6 +1077,33 @@ impl SessionStore {
         }
         self.touch_session(key);
     }
+}
+
+fn published_scientific_session(dataset: &str, root: &Path) -> Result<LocalSession, String> {
+    SCIENTIFIC_SESSION_STORE
+        .get_or_init(SessionStore::default)
+        .session_for(dataset, root)
+}
+
+pub(crate) fn published_scientific_revision(dataset: &str, root: &Path) -> Result<String, String> {
+    SCIENTIFIC_SESSION_STORE
+        .get_or_init(SessionStore::default)
+        .revision_for(dataset, root)
+}
+
+pub(crate) fn published_scientific_source_identity(
+    dataset: &str,
+    root: &Path,
+) -> Result<(String, newvolim_protocol::PinnedDatasetVersion, String), String> {
+    let store = SCIENTIFIC_SESSION_STORE.get_or_init(SessionStore::default);
+    let stable = dataset_identity::stable_dataset_id(root)?.0;
+    let publication = store
+        .dataset_versions
+        .version(&stable)?
+        .try_into()
+        .map_err(|message: &'static str| message.to_owned())?;
+    let revision = store.revision_for(dataset, root)?;
+    Ok((stable, publication, revision))
 }
 fn scoped_blocking<F, R>(work: F) -> tokio::task::JoinHandle<R>
 where
@@ -976,8 +1200,15 @@ impl SessionStore {
     /// snapshot is a clone; it shares the store's WGPU device and carries the channel state as
     /// of now, so a render never holds the store's lock.
     fn session_for(&self, dataset: &str, root: &Path) -> Result<LocalSession, String> {
+        let stable_dataset = dataset_identity::stable_dataset_id(root)?.0;
         let source_revision = self.revision_for(dataset, root)?;
-        let key = self.session_key(dataset);
+        let publication = self
+            .dataset_versions
+            .version(&stable_dataset)?
+            .try_into()
+            .map_err(|message: &'static str| message.to_owned())?;
+        let key = self.session_key(&stable_dataset);
+        let requested_root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
         let existing = {
             let sessions = self
                 .sessions
@@ -986,8 +1217,27 @@ impl SessionStore {
             sessions.get(&key).cloned()
         };
         if let Some(session) = existing {
-            self.touch_session(&key);
-            return self.attach_physical_objects(root, session);
+            let primary_matches = session
+                .source_identity(newvolim_scene::LayerId(0), session.timepoint())
+                .is_ok_and(|source| {
+                    source.dataset_id.0 == stable_dataset
+                        && source.publication == publication
+                        && source.source_revision == source_revision
+                });
+            let root_matches = session
+                .dataset_root()
+                .map(|cached| cached.canonicalize().unwrap_or(cached) == requested_root)
+                .unwrap_or(false);
+            if primary_matches && root_matches {
+                self.touch_session(&key);
+                return self.attach_physical_objects(root, session);
+            }
+            if let Ok(mut sessions) = self.sessions.lock() {
+                sessions.remove(&key);
+            }
+            if let Ok(mut lru) = self.session_lru.lock() {
+                lru.retain(|candidate| candidate != &key);
+            }
         }
         // Metadata opening, sampled default windows and source preparation can touch disk. Build
         // outside the registry lock so one user's new tab does not pause every established tab.
@@ -1004,9 +1254,10 @@ impl SessionStore {
             .prepare_default_portable_image_layer()
             .map_err(|error| error.to_string())?;
         session
-            .bind_image_layer_identity(
+            .bind_image_layer_source_identity(
                 newvolim_scene::LayerId(0),
-                dataset.to_owned(),
+                stable_dataset.clone(),
+                publication,
                 source_revision,
             )
             .map_err(|error| error.to_string())?;
@@ -1022,13 +1273,14 @@ impl SessionStore {
             session
         };
         drop(sessions);
-        self.touch_session(&self.session_key(dataset));
+        self.touch_session(&self.session_key(&stable_dataset));
         self.attach_physical_objects(root, session)
     }
 
     /// Stable identity for immutable image tile URLs. Metadata is hashed only once per opened
     /// dataset; explicit dataset eviction invalidates both the session and this revision.
-    fn revision_for(&self, dataset: &str, root: &Path) -> Result<String, String> {
+    fn revision_for(&self, _dataset: &str, root: &Path) -> Result<String, String> {
+        let stable_dataset = dataset_identity::stable_dataset_id(root)?.0;
         {
             let revisions = self
                 .revisions
@@ -1038,29 +1290,33 @@ impl SessionStore {
             // recipe. Using `session_key` here meant a scoped request looked up
             // `scope\0dataset` but inserted `dataset`: every frame in the ordinary UI missed this
             // cache and re-hashed metadata.
-            if let Some(revision) = revisions.get(dataset) {
+            if let Some(revision) = revisions.get(&stable_dataset) {
                 return Ok(revision.clone());
             }
         }
         // Hashing may touch several metadata files. Do not serialize unrelated dataset opens on
         // the map lock; a same-dataset race may compute twice, then converges on one value below.
         let metadata_revision = zarr_metadata_revision(root)?;
-        let dataset_version = self.dataset_versions.version(dataset)?;
+        let dataset_version = self.dataset_versions.version(&stable_dataset)?;
         let revision = format!("dataset-v{dataset_version};{metadata_revision}");
         let mut revisions = self
             .revisions
             .lock()
             .map_err(|_| "dataset revision cache lock was poisoned".to_owned())?;
-        Ok(revisions
-            .entry(dataset.to_owned())
-            .or_insert(revision)
-            .clone())
+        Ok(revisions.entry(stable_dataset).or_insert(revision).clone())
     }
 
     /// Forget every cached session that reads `root` (as its dataset or as an added layer) or is
     /// keyed by `dataset`, so the next request reopens the store and sees changed metadata — a
     /// pyramid level added in place. Channel edits held by those sessions are dropped with them.
     fn evict_dataset(&self, dataset: &str, root: &Path) -> Result<(usize, DatasetVersion), String> {
+        // Publication can atomically replace the root. In that case its inode is already new, so
+        // the typed canonical ID supplied by the job hook is the only correct eviction key.
+        let stable_dataset = if dataset.starts_with("ds_") {
+            dataset.to_owned()
+        } else {
+            dataset_identity::stable_dataset_id(root)?.0
+        };
         let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
         let mut sessions = self
             .sessions
@@ -1068,7 +1324,9 @@ impl SessionStore {
             .map_err(|_| "portable session store lock was poisoned".to_owned())?;
         let before = sessions.len();
         sessions.retain(|name, session| {
-            name != dataset
+            name.rsplit_once('\0')
+                .map_or(name.as_str(), |(_, suffix)| suffix)
+                != stable_dataset
                 && !session
                     .dataset_roots()
                     .iter()
@@ -1080,9 +1338,9 @@ impl SessionStore {
         }
         drop(sessions);
         if let Ok(mut revisions) = self.revisions.lock() {
-            revisions.remove(dataset);
+            revisions.remove(&stable_dataset);
         }
-        let version = self.dataset_versions.bump(dataset)?;
+        let version = self.dataset_versions.bump(&stable_dataset)?;
         Ok((removed, version))
     }
 
@@ -1092,7 +1350,7 @@ impl SessionStore {
         &self,
         dataset: &str,
         root: &Path,
-        layer_dataset: &str,
+        _layer_dataset: &str,
         layer_root: &Path,
         source_revision: &str,
         instance_id: &str,
@@ -1103,12 +1361,19 @@ impl SessionStore {
             .lock()
             .map_err(|_| "portable session store lock was poisoned".to_owned())?;
         let session = sessions
-            .get_mut(&self.session_key(dataset))
+            .get_mut(&self.stable_session_key(root)?)
             .ok_or_else(|| "portable session vanished while adding a layer".to_owned())?;
+        let stable_layer = dataset_identity::stable_dataset_id(layer_root)?.0;
+        let publication = self
+            .dataset_versions
+            .version(&stable_layer)?
+            .try_into()
+            .map_err(|message: &'static str| message.to_owned())?;
         session
-            .add_portable_image_layer_instance(
+            .add_portable_image_layer_instance_with_publication(
                 layer_root,
-                layer_dataset.to_owned(),
+                stable_layer,
+                publication,
                 source_revision.to_owned(),
                 instance_id.to_owned(),
             )
@@ -1128,7 +1393,7 @@ impl SessionStore {
             .lock()
             .map_err(|_| "portable session store lock was poisoned".to_owned())?;
         let session = sessions
-            .get_mut(&self.session_key(dataset))
+            .get_mut(&self.stable_session_key(root)?)
             .ok_or_else(|| "portable session vanished while removing a layer".to_owned())?;
         session
             .remove_image_layer(newvolim_scene::LayerId(layer_id))
@@ -1149,7 +1414,7 @@ impl SessionStore {
             .lock()
             .map_err(|_| "portable session store lock was poisoned".to_owned())?;
         let session = sessions
-            .get_mut(&self.session_key(dataset))
+            .get_mut(&self.stable_session_key(root)?)
             .ok_or_else(|| "portable session vanished while moving a layer".to_owned())?;
         session
             .move_image_layer(newvolim_scene::LayerId(layer_id), direction)
@@ -1170,7 +1435,7 @@ impl SessionStore {
             .lock()
             .map_err(|_| "portable session store lock was poisoned".to_owned())?;
         let session = sessions
-            .get_mut(&self.session_key(dataset))
+            .get_mut(&self.stable_session_key(root)?)
             .ok_or_else(|| "portable session vanished while placing a layer".to_owned())?;
         session
             .set_image_layer_translation(newvolim_scene::LayerId(layer_id), translation)
@@ -1191,7 +1456,7 @@ impl SessionStore {
             .lock()
             .map_err(|_| "portable session store lock was poisoned")?;
         let session = sessions
-            .get_mut(&self.session_key(dataset))
+            .get_mut(&self.stable_session_key(root)?)
             .ok_or("portable session vanished while placing an image")?;
         let layers = session.layer_channels();
         let target = layers
@@ -1220,7 +1485,7 @@ impl SessionStore {
             .lock()
             .map_err(|_| "portable session store lock was poisoned".to_owned())?;
         let session = sessions
-            .get_mut(&self.session_key(dataset))
+            .get_mut(&self.stable_session_key(root)?)
             .ok_or_else(|| "portable session vanished while applying display state".to_owned())?;
         session
             .apply_image_display_states(&state.instances)
@@ -1242,7 +1507,7 @@ impl SessionStore {
             .lock()
             .map_err(|_| "portable session store lock was poisoned".to_owned())?;
         let session = sessions
-            .get_mut(&self.session_key(dataset))
+            .get_mut(&self.stable_session_key(root)?)
             .ok_or_else(|| "portable session vanished while editing".to_owned())?;
         session
             .set_layer_visible(newvolim_scene::LayerId(layer_id), visible)
@@ -1263,7 +1528,7 @@ impl SessionStore {
             .lock()
             .map_err(|_| "portable session store lock was poisoned".to_owned())?;
         let session = sessions
-            .get_mut(&self.session_key(dataset))
+            .get_mut(&self.stable_session_key(root)?)
             .ok_or_else(|| "session vanished while setting the depth scale".to_owned())?;
         let mut next = session.clone();
         next.set_depth_scale(settings.depth_scale)
@@ -1290,7 +1555,7 @@ impl SessionStore {
             .lock()
             .map_err(|_| "portable session store lock was poisoned".to_owned())?;
         let session = sessions
-            .get_mut(&self.session_key(dataset))
+            .get_mut(&self.stable_session_key(root)?)
             .ok_or_else(|| "portable session vanished while editing".to_owned())?;
         session
             .set_channel_state(
@@ -1313,7 +1578,7 @@ struct FrameJob {
     /// Socket scene state is prepared once per immutable scene revision. Camera-only requests
     /// share this cell, so annotation binding, marker extraction and instance placement never
     /// run in the high-frequency camera path.
-    prepared_scene: Option<Arc<std::sync::OnceLock<Result<PreparedVolumeScene, String>>>>,
+    prepared_scene: Option<Arc<std::sync::OnceLock<Result<PreparedScientificScene, String>>>>,
     session_id: SessionId,
     sessions: SessionStore,
     annotations: AnnotationStore,
@@ -1337,16 +1602,21 @@ struct FrameJob {
     response: oneshot::Sender<RenderResult>,
 }
 
+enum RenderDispatchCommand {
+    Render(FrameJob),
+    Close(SessionId),
+}
+
 #[derive(Clone)]
-struct PreparedVolumeScene {
-    session: Option<LocalSession>,
-    markers: Arc<MarkerSet>,
+pub(crate) struct PreparedScientificScene {
+    pub(crate) session: Option<LocalSession>,
+    pub(crate) markers: Arc<MarkerSet>,
 }
 
 #[derive(Clone)]
 struct InstalledVolumeScene {
     scene: newvolim_protocol::VolumeScene,
-    prepared: Arc<std::sync::OnceLock<Result<PreparedVolumeScene, String>>>,
+    prepared: Arc<std::sync::OnceLock<Result<PreparedScientificScene, String>>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1728,8 +1998,10 @@ fn render_volume_frame(
         };
         // Every image layer hidden: overlays over an empty frame of the same camera geometry.
         if !session.has_visible_image_layer() {
-            admit_render_backend(RenderBackend::EmptyScene, semantics)
+            let _empty_plan = admit_render_backend(RenderBackend::EmptyScene, semantics)
                 .map_err(|rejection| rejection.to_string())?;
+            let mut executed_composition = ExecutedComposition::default();
+            let composition = composition_plan_after_backend(semantics, &executed_composition);
             let attachments = composite_scene_overlays(
                 session,
                 request,
@@ -1738,6 +2010,8 @@ fn render_volume_frame(
                 true,
                 false,
             )?;
+            finish_composition(&composition, &mut executed_composition)
+                .map_err(|error| format!("empty-scene composition contract failed: {error:?}"))?;
             stage.release();
             let (png, pfm) =
                 encode_portable_volume_transport(&attachments, wants_depth, image_codec)?;
@@ -1775,6 +2049,8 @@ fn render_volume_frame(
             let annotation_projection_started = Instant::now();
             let annotations = palace_annotation_primitives(session, root, size, controls)?;
             let world_annotations = session.world_graph_annotations().cloned();
+            let projected_on_gpu = !annotations.is_empty();
+            let world_on_gpu = world_annotations.is_some();
             let annotation_projection_ms =
                 annotation_projection_started.elapsed().as_secs_f64() * 1_000.0;
             let marker_camera =
@@ -1836,6 +2112,27 @@ fn render_volume_frame(
             let palace_worker_ms = palace_worker_started.elapsed().as_secs_f64() * 1_000.0;
             match native_result {
                 Ok(native) => {
+                    let mut executed_composition = ExecutedComposition::default();
+                    if projected_on_gpu {
+                        executed_composition.consumed(
+                            CompositionSemantic::ProjectedAnnotations,
+                            OverlayOwner::Backend,
+                        );
+                    }
+                    if world_on_gpu {
+                        executed_composition
+                            .consumed(CompositionSemantic::WorldAnnotations, OverlayOwner::Backend);
+                    }
+                    if points_on_gpu && semantics.marker_points {
+                        executed_composition
+                            .consumed(CompositionSemantic::MarkerPoints, OverlayOwner::Backend);
+                    }
+                    if masks_on_gpu && semantics.mask_volumes {
+                        executed_composition
+                            .consumed(CompositionSemantic::MaskVolumes, OverlayOwner::Backend);
+                    }
+                    let composition =
+                        composition_plan_after_backend(semantics, &executed_composition);
                     // Palace has returned CPU-resident attachments and its dedicated Vulkan
                     // worker is free. Permit the next camera now; overlays and encoding below
                     // run concurrently on this blocking worker.
@@ -1857,13 +2154,20 @@ fn render_volume_frame(
                         if points_on_gpu {
                             cpu_markers.points.clear();
                         }
+                        let composite_annotations = !executed_composition
+                            .is_consumed(CompositionSemantic::ProjectedAnnotations)
+                            || !executed_composition
+                                .is_consumed(CompositionSemantic::WorldAnnotations);
                         let attachments = composite_scene_overlays(
                             session,
                             request,
                             native,
                             &cpu_markers,
+                            composite_annotations,
                             false,
-                            false,
+                        )?;
+                        finish_composition(&composition, &mut executed_composition).map_err(
+                            |error| format!("native composition contract failed: {error:?}"),
                         )?;
                         let overlay_ms = overlay_started.elapsed().as_secs_f64() * 1_000.0;
                         let encode_started = Instant::now();
@@ -1890,6 +2194,9 @@ fn render_volume_frame(
                         });
                     }
                     if !read_depth {
+                        composition.verify(&executed_composition).map_err(|error| {
+                            format!("native backend omitted required composition: {error:?}")
+                        })?;
                         let attachment_ms = attachment_started.elapsed().as_secs_f64() * 1_000.0;
                         let encode_started = Instant::now();
                         let (png, pfm) = encode_palace_volume_transport(
@@ -1935,10 +2242,49 @@ fn render_volume_frame(
         let portable_gpu_before = session.portable_gpu_total_ms();
         let portable_phases_before = session.portable_host_phase_totals();
         let portable_started = Instant::now();
-        let portable_plan = admit_render_backend(RenderBackend::PortableScene, semantics)
-            .map_err(|rejection| rejection.to_string())?;
-        match scene_route_frame_for_display_with_markers(session, request, markers) {
-            Ok((attachments, route)) => {
+        // The server planner owns fallback order and admits one fully concrete renderer at a
+        // time.  Each executor below can only execute or reject that renderer; it cannot choose a
+        // scientifically different backend behind the planner's back.
+        let portable_candidates = [
+            (RenderBackend::PortableDemandScene, RouteRenderer::Demand),
+            (RenderBackend::PortableStaticScene, RouteRenderer::Palace),
+            (RenderBackend::PortableWgpuScene, RouteRenderer::Native),
+        ];
+        let mut portable_failures = Vec::new();
+        let mut portable_result = None;
+        for (backend, renderer) in portable_candidates {
+            match admit_render_backend(backend, semantics) {
+                Ok(_plan) => match execute_scene_route_frame_for_display_with_markers(
+                    session, request, markers, renderer,
+                ) {
+                    Ok(frame) => {
+                        portable_result = Some(Ok(frame));
+                        break;
+                    }
+                    Err(failure) => {
+                        let message = failure.to_string();
+                        if is_unrenderable(&message) {
+                            portable_result = Some(Err(message));
+                            break;
+                        }
+                        portable_failures.push(message);
+                    }
+                },
+                Err(rejection) => portable_failures.push(rejection.to_string()),
+            }
+        }
+        let portable_result = portable_result.unwrap_or_else(|| {
+            Err(if portable_failures.is_empty() {
+                "no portable backend was admitted".to_owned()
+            } else {
+                portable_failures.join("; ")
+            })
+        });
+        match portable_result {
+            Ok(executed_frame) => {
+                let route = executed_frame.renderer;
+                let mut executed_composition = executed_frame.backend_composition;
+                let composition = composition_plan_after_backend(semantics, &executed_composition);
                 let route_ms = portable_started.elapsed().as_secs_f64() * 1_000.0;
                 let portable_gpu_ms =
                     (session.portable_gpu_total_ms() - portable_gpu_before).max(0.0);
@@ -1971,24 +2317,21 @@ fn render_volume_frame(
                     RouteRenderer::Palace => "portable-palace",
                     RouteRenderer::Native => "portable-native",
                 };
-                // The native recorder draws annotations itself; markers go on every route.
                 let overlay_started = Instant::now();
                 let executor_overlays = route.overlay_plan();
-                let planner_composites_annotations = matches!(
-                    portable_plan.overlays.projected_annotations,
-                    render_planner::OverlayOwner::FinalCompositor
-                ) || matches!(
-                    portable_plan.overlays.world_annotations,
-                    render_planner::OverlayOwner::FinalCompositor
-                );
+                let composite_annotations = !executed_composition
+                    .is_consumed(CompositionSemantic::ProjectedAnnotations)
+                    || !executed_composition.is_consumed(CompositionSemantic::WorldAnnotations);
                 let attachments = composite_scene_overlays(
                     session,
                     request,
-                    attachments,
+                    executed_frame.attachments,
                     markers,
-                    planner_composites_annotations && executor_overlays.composite_annotations,
+                    composite_annotations,
                     executor_overlays.physical_surfaces_are_integrated,
                 )?;
+                finish_composition(&composition, &mut executed_composition)
+                    .map_err(|error| format!("portable composition contract failed: {error:?}"))?;
                 stage.release();
                 let overlay_ms = overlay_started.elapsed().as_secs_f64() * 1_000.0;
                 let encode_started = Instant::now();
@@ -2153,100 +2496,14 @@ const MAX_SOCKET_REQUEST_BYTES: usize = 64 * 1024;
 /// local service into an unbounded file reader.
 const MAX_ZARR_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct FrameRequest {
-    /// An opaque configured dataset name. Deliberately do not accept a filesystem path from a
-    /// frame client: the server's registry remains the single authority for both frame and
-    /// browser-chunk requests.
-    dataset: String,
-    width: u32,
-    height: u32,
-    /// Optional cumulative trackball controls. Omitted fields retain the fitted-volume camera.
-    #[serde(default)]
-    orbit_x: i32,
-    #[serde(default)]
-    orbit_y: i32,
-    #[serde(default = "default_zoom")]
-    zoom: f32,
-    /// Camera target normalized to the reference volume's physical extent.
-    #[serde(default)]
-    focus_xyz: Option<[f32; 3]>,
-    /// Camera-local trackball orientation for 3D frames, XYZW. Legacy orbit remains accepted.
-    #[serde(default)]
-    orientation: Option<[f32; 4]>,
-    /// Opaque client sequence number echoed in WebSocket replies. It lets clients drop an old
-    /// final frame without assigning semantic meaning to the server's renderer generation.
-    #[serde(default)]
-    request_id: u64,
-    /// Binary socket identity. Zero is reserved for legacy HTTP/JSON callers.
-    #[serde(default)]
-    view_generation: u64,
-    #[serde(default)]
-    scene_revision: u64,
-    #[serde(default)]
-    view: RenderView,
-    #[serde(default)]
-    render_intent: VolumeRenderIntent,
-    /// Socket volume frames carry the ray-distance PFM only when explicitly requested.
-    #[serde(default)]
-    depth: bool,
-    #[serde(default)]
-    lossy_interactive: bool,
-    #[serde(default)]
-    x: Option<u32>,
-    #[serde(default)]
-    y: Option<u32>,
-    #[serde(default)]
-    z: Option<u32>,
-    /// Cut axis for the 2D pane whose size and zoom this request carries: 2=XY, 1=XZ, 0=YZ.
-    #[serde(default = "default_slice_axis")]
-    slice_axis: u32,
-    #[serde(default)]
-    slice_zooms: Option<[f64; 3]>,
-    #[serde(default)]
-    object_overlays: Vec<ObjectOverlayRequest>,
-    #[serde(default)]
-    selected_label_overlays: Vec<SelectedLabel3dRequest>,
-    #[serde(default)]
-    movie_scene: Option<newvolim_protocol::SceneSnapshot>,
-    #[serde(default)]
-    instance_overlays: Vec<newvolim_protocol::ImageInstanceOverlays>,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "lowercase")]
-enum RenderView {
-    #[default]
-    Volume,
-    Orthogonal,
-}
-
+// Defaults are also part of the canonical `FrameRequest`; these local helpers remain for the
+// legacy query adapters and binary socket decoder that do not deserialize that DTO directly.
 fn default_zoom() -> f32 {
     1.0
 }
 
 fn default_slice_axis() -> u32 {
     2
-}
-
-#[derive(Debug, Serialize)]
-struct Health {
-    status: &'static str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SocketError {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    request_id: Option<u64>,
-    status: u16,
-    message: String,
-    /// `"unrenderable"`: the dataset's storage (chunk size, missing pyramid) rules this view
-    /// out on every route; the client shows the message and does not retry or fall back.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    code: Option<&'static str>,
 }
 
 fn png_target(width: u32, height: u32, has_ray_distance: bool) -> RenderTarget {
@@ -2363,7 +2620,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         collections: collection_catalog,
         catalog_index: catalog_index.clone(),
         policy: policy.clone(),
-        plates: Arc::new(RwLock::new(PlateCatalog::default())),
         snapshot_path: state_root
             .as_ref()
             .map(|root| root.join("catalog-snapshot.json")),
@@ -2380,6 +2636,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut catalog_revision = 0_u64;
     let mut persisted_entries = None;
     let mut persisted_manifests = Vec::new();
+    let mut plate_catalog = PlateCatalog::default();
     match catalog_index.load_snapshot::<PersistedCatalogSnapshot>() {
         Ok(Some((revision, snapshot))) => match restore_persisted_catalog(snapshot, &policy) {
             Ok((cached_datasets, cached_overlays, entries, plates, manifests)) => {
@@ -2395,9 +2652,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 persisted_manifests = manifests;
                 catalog_revision = revision;
-                if let Ok(mut target) = registry_config.plates.write() {
-                    *target = plates;
-                }
+                plate_catalog = plates;
             }
             Err(message) => eprintln!("persistent catalog ignored: {message}"),
         },
@@ -2594,15 +2849,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .as_ref()
                 .map(|root| root.join("physical-objects")),
         );
+    SCIENTIFIC_SESSION_STORE
+        .set(sessions.clone())
+        .map_err(|_| "scientific session store was initialized twice")?;
     if !sessions.prewarm_portable_renderer() {
         eprintln!("portable WGPU renderer unavailable; CPU fallback remains enabled");
     }
     let catalog_scan = CatalogScanCoordinator::default();
     catalog_scan.initialize(catalog_revision, datasets.len());
+    let catalog_identity = CatalogIdentityIndex::build(&datasets, &overlays)?;
     let state = AppState {
-        datasets: Arc::new(RwLock::new(datasets)),
-        overlays: Arc::new(RwLock::new(overlays)),
-        dataset_entries: Arc::new(RwLock::new(dataset_entries)),
+        catalog: Arc::new(RwLock::new(Arc::new(LiveCatalogSnapshot {
+            identity: catalog_identity,
+            datasets,
+            overlays,
+            fingerprints: HashMap::new(),
+            entries: dataset_entries,
+            plates: plate_catalog,
+            revision: catalog_revision,
+        }))),
         catalog_scan,
         registry_config,
         render_queue,
@@ -2622,27 +2887,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let evicting_sessions = state.sessions.clone();
     let invalidating_features = state.features.clone();
-    state
-        .jobs
-        .on_dataset_changed(Arc::new(move |dataset: &str, root: &Path| {
-            evicting_sessions.evict_dataset(dataset, root)?;
-            invalidating_features.invalidate_roots(&HashSet::from([root.to_owned()]))?;
-            Ok(())
-        }));
+    let dataset_change_hook = Arc::new(move |dataset: &DatasetId, root: &Path| {
+        evicting_sessions.evict_dataset(dataset.as_str(), root)?;
+        invalidating_features.invalidate_roots(&HashSet::from([root.to_owned()]))?;
+        Ok(())
+    });
     let validating_versions = state.sessions.dataset_versions.clone();
+    let input_version_validator = Arc::new(move |dataset: &DatasetId, expected| {
+        let current = validating_versions.version(dataset.as_str())?;
+        if current == expected {
+            Ok(())
+        } else {
+            Err(format!(
+                "current publication is {}, not {}",
+                current.0, expected.0
+            ))
+        }
+    });
     state
         .jobs
-        .on_validate_input_version(Arc::new(move |dataset, expected| {
-            let current = validating_versions.version(dataset)?;
-            if current == expected {
-                Ok(())
-            } else {
-                Err(format!(
-                    "current publication is {}, not {}",
-                    current.0, expected.0
-                ))
-            }
-        }));
+        .recover(input_version_validator, vec![dataset_change_hook])?;
     let app = app_router(state.clone(), args.cors_origin, args.page_dir);
     // Open the socket before scheduling the expensive recursive metadata scan. This makes the
     // page and health endpoints reachable while the initial registry is populated in the
@@ -2669,45 +2933,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             mark_catalog_scan_failed(&registry_state, message);
         }
+        let mut retry_publications = tokio::time::interval(Duration::from_secs(5));
         loop {
-            match output_publications.recv().await {
-                Ok(publication) => {
-                    if let Ok(mut status) = registry_state.catalog_scan.status.write() {
-                        status.running = true;
-                        status.mode = CatalogScanMode::Publication;
-                        status.phase = "queued".into();
-                        status.started_at_ms = Some(unix_now_ms());
-                    }
-                    if let Err((_, message)) =
-                        publish_catalog_path(registry_state.clone(), publication).await
-                    {
-                        if let Ok(mut status) = registry_state.catalog_scan.status.write() {
-                            status.running = false;
-                            status.phase = "failed".into();
-                            status.completed_at_ms = Some(unix_now_ms());
-                            status.error = Some(message);
+            let received = tokio::select! {
+                received = output_publications.recv() => Some(received),
+                _ = retry_publications.tick() => None,
+            };
+            let publications = match received {
+                None | Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    registry_state.jobs.pending_publications()
+                }
+                Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                Some(Ok(publication)) => vec![publication],
+            };
+            for publication in publications {
+                if let Ok(mut status) = registry_state.catalog_scan.status.write() {
+                    status.running = true;
+                    status.mode = CatalogScanMode::Publication;
+                    status.phase = "queued".into();
+                    status.started_at_ms = Some(unix_now_ms());
+                }
+                let publication_id = publication.publication_id.clone();
+                match publish_catalog_path(registry_state.clone(), publication).await {
+                    Ok(_) => {
+                        if let Err(message) =
+                            registry_state.jobs.acknowledge_publication(&publication_id)
+                        {
+                            mark_catalog_scan_failed(&registry_state, message);
                         }
                     }
+                    Err((_, message)) => mark_catalog_scan_failed(&registry_state, message),
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    if let Ok(mut status) = registry_state.catalog_scan.status.write() {
-                        status.running = true;
-                        status.mode = CatalogScanMode::Incremental;
-                        status.phase = "queued".into();
-                        status.started_at_ms = Some(unix_now_ms());
-                    }
-                    if let Err((_, message)) = rescan_datasets_impl(
-                        registry_state.clone(),
-                        true,
-                        false,
-                        CatalogScanMode::Incremental,
-                    )
-                    .await
-                    {
-                        mark_catalog_scan_failed(&registry_state, message);
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     });
@@ -2797,254 +3053,153 @@ fn app_router(
 ) -> Router {
     let auth = state.auth.clone();
     let router = Router::new()
-        .route("/health", get(health))
-        .route(
-            "/v1/datasets/{dataset}/vessel-tracing/preview",
-            post(vessel_tracing::preview),
-        )
-        .route("/v1/auth/session", get(auth_session))
-        .route("/v1/auth/login", post(auth_login))
-        .route("/v1/auth/guest", post(auth_guest_login))
-        .route("/v1/auth/logout", post(auth_logout))
-        .route("/v1/auth/policy", get(auth_policy))
-        .route("/v1/models", get(list_models))
-        .route("/v1/model-aliases", post(set_model_alias))
-        .route(
-            "/v1/models/{model_id}/revisions/{revision_id}/archive",
-            post(set_model_archived),
-        )
-        .route(
-            "/v1/models/{model_id}/revisions/{revision_id}/artifacts/{role}",
-            get(get_model_preview_artifact),
-        )
-        .route(
-            "/v1/annotation-snapshots/{id}",
-            get(get_annotation_snapshot),
-        )
-        .route("/v1/frame", post(render_frame))
-        .route("/v1/frames", get(frame_socket))
-        .route("/v1/datasets", get(list_datasets))
-        .route(
-            "/v1/datasets/{dataset}/invalidate",
-            post(invalidate_dataset),
-        )
-        .route(
-            "/v1/catalog/sources/{source}/directories",
-            get(list_catalog_directories),
-        )
-        .route("/v1/catalog/directories", post(create_catalog_directory))
-        .route("/v1/catalog/move", post(move_catalog_datasets))
-        .route(
-            "/v1/datasets/rescan",
+        .contract_route::<endpoints::Health>(get(health))
+        .contract_route::<endpoints::LegacyVesselTracingPreview>(post(vessel_tracing::preview))
+        .contract_route::<endpoints::AuthSessionRoute>(get(auth_session))
+        .contract_route::<endpoints::AuthLogin>(post(auth_login))
+        .contract_route::<endpoints::AuthGuest>(post(auth_guest_login))
+        .contract_route::<endpoints::AuthLogout>(post(auth_logout))
+        .contract_route::<endpoints::AuthPolicy>(get(auth_policy))
+        .contract_route::<endpoints::LegacyModelsList>(get(list_models))
+        .contract_route::<endpoints::LegacyModelsAliasSet>(post(set_model_alias))
+        .contract_route::<endpoints::LegacyModelsArchiveSet>(post(set_model_archived))
+        .contract_route::<endpoints::LegacyModelsPreviewArtifact>(get(get_model_preview_artifact))
+        .contract_route::<endpoints::LegacyAnnotationSnapshotsGet>(get(get_annotation_snapshot))
+        .contract_route::<endpoints::RenderFrame>(post(render_frame))
+        .contract_route::<endpoints::FrameSocket>(get(frame_socket))
+        .contract_route::<endpoints::ListDatasets>(get(list_datasets))
+        .contract_route::<endpoints::InvalidateDataset>(post(invalidate_dataset))
+        .contract_route::<endpoints::CatalogDirectories>(get(list_catalog_directories))
+        .contract_route::<endpoints::CatalogCreateDirectory>(post(create_catalog_directory))
+        .contract_route::<endpoints::CatalogMove>(post(move_catalog_datasets))
+        .contract_route::<endpoints::LegacyDatasetsScanStatus>(
             get(catalog_scan_status).post(rescan_datasets),
         )
-        .route(
-            "/v1/datasets/metadata/refresh",
-            post(refresh_dataset_metadata_catalog),
-        )
-        .route("/v1/datasets/metadata", patch(patch_dataset_metadata))
-        .route("/v1/collections", get(list_collections))
-        .route("/v1/collections/rescan", post(rescan_collections))
-        .route("/v1/collections/{id}", get(get_collection))
-        .route(
-            "/v1/collections/{id}/refresh-metadata",
-            post(refresh_collection_metadata),
-        )
-        .route(
-            "/v1/collections/{id}/embeddings/{embedding_id}",
-            get(get_collection_embedding),
-        )
-        .route(
-            "/v1/collections/{id}/query/embedding",
-            post(query_collection_embedding),
-        )
-        .route(
-            "/v1/collections/{id}/query/histogram",
-            post(query_collection_histogram),
-        )
-        .route(
-            "/v1/collections/{id}/query/objects",
-            post(lookup_collection_objects),
-        )
-        .route(
-            "/v1/collections/{id}/object-crop",
-            get(get_collection_object_crop),
-        )
-        .route("/v1/plates", get(list_plates))
-        .route("/v1/plates/{id}", get(get_plate))
-        .route(endpoints::JOB_DEFINITIONS.path, get(job_definitions))
-        .route("/v2/job-definitions", get(job_definitions_v2))
-        .route(
-            "/v2/job-definitions/compatibility",
-            post(job_definition_compatibility),
-        )
-        .route(
-            endpoints::COMPATIBLE_JOB_DEFINITIONS.path,
-            post(compatible_job_definitions),
-        )
-        .route(
-            endpoints::CREATE_JOB_LAUNCH_DRAFT.path,
-            post(create_job_launch_draft),
-        )
-        .route(
-            "/v2/job-launch-drafts/{id}",
+        .contract_route::<endpoints::LegacyDatasetsMetadataRefresh>(post(
+            refresh_dataset_metadata_catalog,
+        ))
+        .contract_route::<endpoints::LegacyDatasetsMetadataPatch>(patch(patch_dataset_metadata))
+        .contract_route::<endpoints::LegacyCollectionsList>(get(list_collections))
+        .contract_route::<endpoints::LegacyCollectionsRescan>(post(rescan_collections))
+        .contract_route::<endpoints::LegacyCollectionsGet>(get(get_collection))
+        .contract_route::<endpoints::LegacyCollectionsRefreshMetadata>(post(
+            refresh_collection_metadata,
+        ))
+        .contract_route::<endpoints::LegacyCollectionsEmbedding>(get(get_collection_embedding))
+        .contract_route::<endpoints::LegacyCollectionsQueryEmbedding>(post(
+            query_collection_embedding,
+        ))
+        .contract_route::<endpoints::LegacyCollectionsQueryHistogram>(post(
+            query_collection_histogram,
+        ))
+        .contract_route::<endpoints::LegacyCollectionsLookupObjects>(post(
+            lookup_collection_objects,
+        ))
+        .contract_route::<endpoints::LegacyCollectionsObjectCrop>(get(get_collection_object_crop))
+        .contract_route::<endpoints::ListPlates>(get(list_plates))
+        .contract_route::<endpoints::GetPlate>(get(get_plate))
+        .contract_route::<endpoints::JobDefinitions>(get(job_definitions))
+        .contract_route::<endpoints::LegacyJobsDefinitionsV2>(get(job_definitions_v2))
+        .contract_route::<endpoints::LegacyJobsCompatibility>(post(job_definition_compatibility))
+        .contract_route::<endpoints::CompatibleJobDefinitionsRoute>(post(
+            compatible_job_definitions,
+        ))
+        .contract_route::<endpoints::CreateJobLaunchDraft>(post(create_job_launch_draft))
+        .contract_route::<endpoints::LegacyJobsDraftsGet>(
             get(get_job_launch_draft)
                 .patch(patch_job_launch_draft)
                 .delete(delete_job_launch_draft),
         )
-        .route(endpoints::SUBMIT_JOB_BATCH.path, post(submit_job_batch))
-        .route("/v2/job-batches/{id}", get(job_batch_summary))
-        .route("/v2/job-batches/{id}/cancel", post(cancel_job_batch))
-        .route("/v1/job-output-roots", get(job_output_roots))
-        .route("/v1/uploads", post(create_upload))
-        .route("/v1/uploads/{id}", get(get_upload).delete(delete_upload))
-        .route("/v1/uploads/{id}/complete", post(complete_upload))
-        .route(
-            "/v1/uploads/{id}/files/{index}",
+        .contract_route::<endpoints::SubmitJobBatch>(post(submit_job_batch))
+        .contract_route::<endpoints::LegacyJobsBatchGet>(get(job_batch_summary))
+        .contract_route::<endpoints::LegacyJobsBatchCancel>(post(cancel_job_batch))
+        .contract_route::<endpoints::LegacyJobsOutputRoots>(get(job_output_roots))
+        .contract_route::<endpoints::LegacyUploadsCreate>(post(create_upload))
+        .contract_route::<endpoints::LegacyUploadsStatus>(get(get_upload).delete(delete_upload))
+        .contract_route::<endpoints::LegacyUploadsComplete>(post(complete_upload))
+        .contract_route::<endpoints::LegacyUploadsAppend>(
             put(append_upload).layer(DefaultBodyLimit::max(UPLOAD_CHUNK_SIZE)),
         )
-        .route(endpoints::LIST_JOBS.path, get(list_jobs).post(submit_job))
-        .route("/v1/jobs/notifications", get(job_notifications))
-        .route("/v1/jobs/completed", delete(clear_completed_jobs))
-        .route("/v1/jobs/{id}", get(job_detail).delete(clear_job))
-        .route("/v1/jobs/{id}/progress", get(job_progress))
-        .route("/v1/jobs/{id}/events", get(job_events))
-        .route("/v1/jobs/{id}/stdout", get(job_stdout))
-        .route("/v1/jobs/{id}/stderr", get(job_stderr))
-        .route("/v1/jobs/{id}/artifacts/{name}", get(job_artifact))
-        .route("/v1/jobs/{id}/cancel", post(cancel_job))
-        .route("/v1/jobs/{id}/pause", post(pause_job))
-        .route("/v1/jobs/{id}/resume", post(resume_job))
-        .route("/v1/jobs/{id}/approve", post(approve_job_review))
-        .route("/v1/jobs/{id}/reject", post(reject_job_review))
-        .route("/v1/jobs/{id}/preview", get(job_label_preview))
-        .route(
-            "/v1/jobs/{id}/preview/tiles/xy/{level}/{tile_x}/{tile_y}",
-            get(job_label_preview_tile),
-        )
-        .route(
-            "/v1/jobs/{id}/preview/tiles/{plane}/{level}/{cut}/{tile_u}/{tile_v}",
-            get(job_label_preview_plane_tile),
-        )
-        .route("/v1/jobs/{id}/retry-cleanup", post(retry_job_cleanup))
-        .route("/v1/jobs/{id}/retry", post(retry_job))
-        .route("/v1/datasets/{dataset}/zarr/{*asset}", get(read_zarr_asset))
-        .route(
-            "/v1/datasets/{dataset}/tiles/xy/{level}/{tile_x}/{tile_y}",
-            get(dataset_xy_tile),
-        )
-        .route("/v1/datasets/{dataset}/thumbnail", get(dataset_thumbnail))
-        .route(
-            "/v1/datasets/{dataset}/image",
-            get(dataset_image_descriptor),
-        )
-        .route(
-            "/v1/datasets/{dataset}/metadata",
+        .contract_route::<endpoints::ListJobs>(get(list_jobs))
+        .contract_route::<endpoints::SubmitJob>(post(submit_job))
+        .contract_route::<endpoints::JobProjection>(get(job_projection))
+        .contract_route::<endpoints::LegacyJobsProjections>(get(job_projection_notifications))
+        .contract_route::<endpoints::LegacyJobsNotifications>(get(job_notifications))
+        .contract_route::<endpoints::LegacyJobsClearCompleted>(delete(clear_completed_jobs))
+        .contract_route::<endpoints::JobDetailRoute>(get(job_detail).delete(clear_job))
+        .contract_route::<endpoints::LegacyJobsProgress>(get(job_progress))
+        .contract_route::<endpoints::LegacyJobsEvents>(get(job_events))
+        .contract_route::<endpoints::LegacyJobsStdout>(get(job_stdout))
+        .contract_route::<endpoints::LegacyJobsStderr>(get(job_stderr))
+        .contract_route::<endpoints::LegacyJobsArtifact>(get(job_artifact))
+        .contract_route::<endpoints::LegacyJobsCancel>(post(cancel_job))
+        .contract_route::<endpoints::LegacyJobsPause>(post(pause_job))
+        .contract_route::<endpoints::LegacyJobsResume>(post(resume_job))
+        .contract_route::<endpoints::LegacyJobsApprove>(post(approve_job_review))
+        .contract_route::<endpoints::LegacyJobsReject>(post(reject_job_review))
+        .contract_route::<endpoints::LegacyJobsPreview>(get(job_label_preview))
+        .contract_route::<endpoints::LegacyJobsPreviewTile>(get(job_label_preview_tile))
+        .contract_route::<endpoints::LegacyJobsPreviewPlaneTile>(get(job_label_preview_plane_tile))
+        .contract_route::<endpoints::LegacyJobsRetryCleanup>(post(retry_job_cleanup))
+        .contract_route::<endpoints::LegacyJobsRetry>(post(retry_job))
+        .contract_route::<endpoints::LegacyDatasetZarr>(get(read_zarr_asset))
+        .contract_route::<endpoints::LegacyDatasetTile>(get(dataset_xy_tile))
+        .contract_route::<endpoints::LegacyDatasetsThumbnail>(get(dataset_thumbnail))
+        .contract_route::<endpoints::LegacyDatasetImageDescriptor>(get(dataset_image_descriptor))
+        .contract_route::<endpoints::LegacyDatasetMetadataGet>(
             get(dataset_image_metadata).put(replace_dataset_image_metadata),
         )
-        .route(
-            "/v1/datasets/{dataset}/tiles/{plane}/{level}/{cut}/{tile_u}/{tile_v}",
-            get(dataset_plane_tile),
-        )
-        .route("/v1/datasets/{dataset}/features", get(dataset_features))
-        .route(
-            "/v1/datasets/{dataset}/annotation-snapshots",
+        .contract_route::<endpoints::LegacyDatasetPlaneTile>(get(dataset_plane_tile))
+        .contract_route::<endpoints::LegacyDatasetFeatures>(get(dataset_features))
+        .contract_route::<endpoints::LegacyAnnotationSnapshotsList>(
             get(list_annotation_snapshots).post(create_annotation_snapshot),
         )
-        .route(
-            "/v1/datasets/{dataset}/movies",
-            get(list_movies).post(create_movie),
-        )
-        .route(
-            "/v1/datasets/{dataset}/movies/{id}",
+        .contract_route::<endpoints::LegacyMoviesList>(get(list_movies).post(create_movie))
+        .contract_route::<endpoints::LegacyMoviesGet>(
             get(get_movie).put(update_movie).delete(delete_movie),
         )
-        .route(
-            "/v1/datasets/{dataset}/movies/{id}/keyframes/{keyframe}/thumbnail",
-            get(movie_keyframe_thumbnail),
-        )
-        .route(
-            "/v1/datasets/{dataset}/bookmarks",
-            get(list_bookmarks).post(create_bookmark),
-        )
-        .route(
-            "/v1/datasets/{dataset}/bookmarks/{id}",
+        .contract_route::<endpoints::LegacyMoviesThumbnail>(get(movie_keyframe_thumbnail))
+        .contract_route::<endpoints::LegacyBookmarksList>(get(list_bookmarks).post(create_bookmark))
+        .contract_route::<endpoints::LegacyBookmarksGet>(
             get(get_bookmark)
                 .put(update_bookmark)
                 .delete(delete_bookmark),
         )
-        .route(
-            "/v1/datasets/{dataset}/bookmarks/{id}/shares",
-            post(share_bookmark),
-        )
-        .route(
-            "/v1/datasets/{dataset}/shared-views",
+        .contract_route::<endpoints::LegacyBookmarksShare>(post(share_bookmark))
+        .contract_route::<endpoints::LegacySharedViewsList>(
             get(list_shared_views).post(share_current_view),
         )
-        .route(
-            "/v1/shared-views/{token}",
+        .contract_route::<endpoints::LegacySharedViewsGet>(
             get(get_shared_view).delete(revoke_shared_view),
         )
-        .route(
-            "/v1/datasets/{dataset}/sam/work-areas",
+        .contract_route::<endpoints::LegacySamWorkAreaList>(
             get(list_sam_work_areas).post(create_sam_work_area),
         )
-        .route(
-            "/v1/datasets/{dataset}/sam/work-areas/{id}",
+        .contract_route::<endpoints::LegacySamWorkAreaRead>(
             get(get_sam_work_area)
                 .patch(update_sam_work_area)
                 .delete(delete_sam_work_area),
         )
-        .route(
-            "/v1/datasets/{dataset}/sam/work-areas/{id}/preview",
-            get(get_sam_work_area_preview),
-        )
-        .route(
-            "/v1/datasets/{dataset}/sam/work-areas/{id}/prompts",
-            delete(clear_sam_work_area),
-        )
-        .route("/v1/datasets/{dataset}/sam/preview", post(sam_preview))
-        .route(
-            "/v1/datasets/{dataset}/sam/mask-sessions",
-            post(create_sam_mask_session),
-        )
-        .route(
-            "/v1/datasets/{dataset}/sam/mask-sessions/{id}",
+        .contract_route::<endpoints::LegacySamWorkAreaPreview>(get(get_sam_work_area_preview))
+        .contract_route::<endpoints::LegacySamWorkAreaClear>(delete(clear_sam_work_area))
+        .contract_route::<endpoints::LegacySamPreview>(post(sam_preview))
+        .contract_route::<endpoints::LegacySamMaskSessionCreate>(post(create_sam_mask_session))
+        .contract_route::<endpoints::LegacySamMaskSessionEdit>(
             patch(patch_sam_mask_session)
                 .delete(delete_sam_mask_session)
                 .layer(DefaultBodyLimit::max(MAX_SAM_MASK_PATCH_BYTES)),
         )
-        .route("/v1/datasets/{dataset}/sam/accept", post(sam_accept))
-        .route(
-            "/v1/datasets/{dataset}/sam/propagations",
-            post(sam_start_propagation),
-        )
-        .route(
-            "/v1/datasets/{dataset}/sam/propagations/{id}",
+        .contract_route::<endpoints::LegacySamAccept>(post(sam_accept))
+        .contract_route::<endpoints::LegacySamPropagationStart>(post(sam_start_propagation))
+        .contract_route::<endpoints::LegacySamPropagationStatus>(
             get(sam_propagation_status).delete(sam_cancel_propagation),
         )
-        .route(
-            "/v1/datasets/{dataset}/sam/propagations/{id}/slices/{z}",
-            get(sam_propagation_slice),
-        )
-        .route(
-            "/v1/datasets/{dataset}/sam/propagations/{id}/correct",
-            post(sam_correct_propagation),
-        )
-        .route(
-            "/v1/datasets/{dataset}/sam/propagations/{id}/commit",
-            post(sam_commit_propagation),
-        )
-        .route(
-            "/v1/datasets/{dataset}/labels/{label}/tiles/xy/{level}/{tile_x}/{tile_y}",
-            get(dataset_label_tile),
-        )
-        .route(
-            "/v1/datasets/{dataset}/labels/{label}/tiles/{plane}/{level}/{cut}/{tile_u}/{tile_v}",
-            get(dataset_label_plane_tile),
-        )
-        .route(
-            "/v1/datasets/{dataset}/labels/{label}/raw/{plane}/{level}/{cut}/{tile_u}/{tile_v}",
+        .contract_route::<endpoints::LegacySamPropagationSlice>(get(sam_propagation_slice))
+        .contract_route::<endpoints::LegacySamPropagationCorrect>(post(sam_correct_propagation))
+        .contract_route::<endpoints::LegacySamPropagationCommit>(post(sam_commit_propagation))
+        .contract_route::<endpoints::LegacyLabelsTile>(get(dataset_label_tile))
+        .contract_route::<endpoints::LegacyLabelsPlaneTile>(get(dataset_label_plane_tile))
+        .contract_route::<endpoints::LegacyLabelsRawPlaneTile>(
             get(dataset_label_plane_ids).layer(
                 CompressionLayer::new()
                     .gzip(true)
@@ -3052,12 +3207,8 @@ fn app_router(
                     .quality(CompressionLevel::Fastest),
             ),
         )
-        .route(
-            "/v1/datasets/{dataset}/labels/{label}/value",
-            get(dataset_label_value),
-        )
-        .route(
-            "/v1/datasets/{dataset}/objects/{objects}",
+        .contract_route::<endpoints::LegacyLabelsValue>(get(dataset_label_value))
+        .contract_route::<endpoints::LegacyObjectsQuery>(
             get(dataset_objects).layer(
                 CompressionLayer::new()
                     .gzip(true)
@@ -3065,217 +3216,90 @@ fn app_router(
                     .quality(CompressionLevel::Fastest),
             ),
         )
-        .route(
-            "/v1/datasets/{dataset}/objects/{objects}/rows/{row}",
-            get(dataset_object_row),
-        )
-        .route(
-            "/v1/datasets/{dataset}/tracking/{objects}/tracks/{track}",
-            get(dataset_tracking_track),
-        )
-        .route(
-            "/v1/datasets/{dataset}/tracking/{objects}/lineage/{track}",
-            get(dataset_tracking_lineage),
-        )
-        .route(
-            "/v1/datasets/{dataset}/tracking/{objects}/overview",
-            get(dataset_tracking_overview),
-        )
-        .route(
-            "/v1/datasets/{dataset}/tracking/{objects}/annotations",
-            get(dataset_lineage_annotations).patch(mutate_dataset_lineage_annotations),
-        )
-        .route(
-            "/v1/datasets/{dataset}/tracking/{objects}/resolve/{id}",
-            get(dataset_tracking_resolve),
-        )
-        .route(
-            "/v1/datasets/{dataset}/tracking/{objects}/trails",
-            get(dataset_tracking_trails),
-        )
-        .route(
-            "/v1/datasets/{dataset}/tracking/{objects}/series",
-            get(dataset_tracking_series),
-        )
-        .route(
-            "/v1/datasets/{dataset}/tracking/{objects}/series-batch",
-            post(dataset_tracking_series_batch),
-        )
-        .route(
-            "/v1/datasets/{dataset}/tracking/{objects}/band",
-            get(dataset_tracking_band),
-        )
-        .route(
-            "/v1/datasets/{dataset}/tracking/{objects}/edits",
-            post(mutate_dataset_tracking),
-        )
-        .route(
-            "/v1/datasets/{dataset}/objects/{objects}/items/{id}",
-            get(dataset_object_item),
-        )
-        .route(
-            "/v1/datasets/{dataset}/objects/{objects}/review",
+        .contract_route::<endpoints::LegacyObjectsRow>(get(dataset_object_row))
+        .contract_route::<endpoints::TrackingTrack>(get(dataset_tracking_track))
+        .contract_route::<endpoints::TrackingLineage>(get(dataset_tracking_lineage))
+        .contract_route::<endpoints::TrackingOverview>(get(dataset_tracking_overview))
+        .contract_route::<endpoints::TrackingAnnotations>(get(dataset_lineage_annotations))
+        .contract_route::<endpoints::TrackingAnnotationsMutate>(patch(
+            mutate_dataset_lineage_annotations,
+        ))
+        .contract_route::<endpoints::TrackingResolve>(get(dataset_tracking_resolve))
+        .contract_route::<endpoints::TrackingTrails>(get(dataset_tracking_trails))
+        .contract_route::<endpoints::TrackingSeries>(get(dataset_tracking_series))
+        .contract_route::<endpoints::TrackingSeriesBatch>(post(dataset_tracking_series_batch))
+        .contract_route::<endpoints::TrackingBand>(get(dataset_tracking_band))
+        .contract_route::<endpoints::TrackingEdits>(post(mutate_dataset_tracking))
+        .contract_route::<endpoints::LegacyObjectsItem>(get(dataset_object_item))
+        .contract_route::<endpoints::LegacyObjectsReview>(
             get(dataset_object_review).patch(mutate_dataset_object_review),
         )
-        .route(
-            "/v1/datasets/{dataset}/objects/{objects}/gate/plot",
-            post(dataset_object_gate_plot),
-        )
-        .route(
-            "/v1/datasets/{dataset}/objects/{objects}/gate/evaluate",
-            post(dataset_object_gate_evaluate),
-        )
-        .route(
-            "/v1/datasets/{dataset}/objects/{objects}/export",
-            post(dataset_object_export),
-        )
-        .route(
-            "/v1/datasets/{dataset}/objects/{objects}/review/from-gate",
-            post(mutate_dataset_object_review_from_gate),
-        )
-        .route(
-            "/v1/datasets/{dataset}/segmentations/{name}",
-            axum::routing::delete(trash_dataset_segmentation),
-        )
-        .route(
-            "/v1/datasets/{dataset}/labels/{label}/review",
+        .contract_route::<endpoints::ObjectGatePlot>(post(dataset_object_gate_plot))
+        .contract_route::<endpoints::ObjectGateEvaluate>(post(dataset_object_gate_evaluate))
+        .contract_route::<endpoints::ObjectExport>(post(dataset_object_export))
+        .contract_route::<endpoints::ObjectReviewFromGate>(post(
+            mutate_dataset_object_review_from_gate,
+        ))
+        .contract_route::<endpoints::LegacySegmentationsTrash>(axum::routing::delete(
+            trash_dataset_segmentation,
+        ))
+        .contract_route::<endpoints::LegacyLabelsReview>(
             get(dataset_label_review).patch(mutate_dataset_label_review),
         )
-        .route(
-            "/v1/datasets/{dataset}/labels/{label}/review/{id}",
-            get(dataset_label_review_item),
-        )
-        .route(
-            "/v1/datasets/{dataset}/labels/{label}/segment-map",
-            get(dataset_segment_map),
-        )
-        .route(
-            "/v1/datasets/{dataset}/labels/{label}/segment-map/merge",
-            post(merge_dataset_segments),
-        )
-        .route(
-            "/v1/datasets/{dataset}/labels/{label}/segment-map/undo",
-            post(undo_dataset_segment_map),
-        )
-        .route(
-            "/v1/datasets/{dataset}/labels/{label}/segment-map/redo",
-            post(redo_dataset_segment_map),
-        )
-        .route(
-            "/v1/datasets/{dataset}/labels/{label}/segment-map/split",
-            post(split_dataset_segment),
-        )
-        .route(
-            "/v1/datasets/{dataset}/labels/{label}/segment-map/detach",
-            post(detach_dataset_fragment),
-        )
-        .route(
-            "/v1/datasets/{dataset}/labels/{label}/paint",
-            post(paint_dataset_label),
-        )
-        .route(
-            "/v1/datasets/{dataset}/labels/{label}/segment-map/segments/{segment}",
-            get(dataset_segment_info),
-        )
-        .route(
-            "/v1/datasets/{dataset}/segmentations/trash",
-            get(dataset_segmentation_trash),
-        )
-        .route(
-            "/v1/datasets/{dataset}/segmentations/trash/{id}/restore",
-            post(restore_dataset_segmentation),
-        )
-        .route("/v1/datasets/{dataset}/regions", get(dataset_region_counts))
-        .route(
-            "/v1/datasets/{dataset}/profile/{plane}",
-            get(dataset_plane_profile),
-        )
-        .route(
-            "/v1/datasets/{dataset}/channels",
+        .contract_route::<endpoints::LegacyLabelsReviewItem>(get(dataset_label_review_item))
+        .contract_route::<endpoints::SegmentMapStatusRoute>(get(dataset_segment_map))
+        .contract_route::<endpoints::SegmentMapMerge>(post(merge_dataset_segments))
+        .contract_route::<endpoints::SegmentMapUndo>(post(undo_dataset_segment_map))
+        .contract_route::<endpoints::SegmentMapRedo>(post(redo_dataset_segment_map))
+        .contract_route::<endpoints::SegmentMapSplit>(post(split_dataset_segment))
+        .contract_route::<endpoints::SegmentMapDetach>(post(detach_dataset_fragment))
+        .contract_route::<endpoints::LegacyLabelsPaint>(post(paint_dataset_label))
+        .contract_route::<endpoints::SegmentInfoRoute>(get(dataset_segment_info))
+        .contract_route::<endpoints::LegacySegmentationsTrashList>(get(dataset_segmentation_trash))
+        .contract_route::<endpoints::LegacySegmentationsRestore>(post(restore_dataset_segmentation))
+        .contract_route::<endpoints::LegacyDatasetRegions>(get(dataset_region_counts))
+        .contract_route::<endpoints::LegacyDatasetPlaneProfile>(get(dataset_plane_profile))
+        .contract_route::<endpoints::LegacyDisplayChannels>(
             get(dataset_channels).post(set_dataset_channel),
         )
-        .route(
-            "/v1/datasets/{dataset}/annotations/instances",
-            get(instance_annotation_layers),
-        )
-        .route(
-            "/v1/datasets/{dataset}/annotations/instance-owners",
-            get(instance_annotation_owners),
-        )
-        .route(
-            "/v1/datasets/{dataset}/image-group",
-            get(dataset_image_group),
-        )
-        .route("/v1/datasets/{dataset}/layers", post(add_dataset_layer))
-        .route(
-            "/v1/datasets/{dataset}/layers/state",
-            put(set_dataset_image_display_state),
-        )
-        .route(
-            "/v1/datasets/{dataset}/layers/{layer}",
-            axum::routing::delete(remove_dataset_layer),
-        )
-        .route(
-            "/v1/datasets/{dataset}/layers/{layer}/visibility",
-            put(set_dataset_layer_visibility),
-        )
-        .route(
-            "/v1/datasets/{dataset}/layers/{layer}/order",
-            put(move_dataset_layer),
-        )
-        .route(
-            "/v1/datasets/{dataset}/layers/{layer}/transform",
-            put(set_dataset_layer_transform),
-        )
-        .route(
-            "/v1/datasets/{dataset}/layers/{layer}/placement",
-            put(set_dataset_layer_placement),
-        )
-        .route(
-            "/v1/datasets/{dataset}/layers/restore",
-            post(restore_image_comparison),
-        )
-        .route(
-            "/v1/datasets/{dataset}/instance-overlays",
-            post(dataset_instance_overlays),
-        )
-        .route(
-            "/v1/datasets/{dataset}/objects-3d",
-            get(dataset_object_markers),
-        )
-        .route(
-            "/v1/datasets/{dataset}/physical-objects",
+        .contract_route::<endpoints::LegacyAnnotationsInstanceSources>(get(
+            instance_annotation_layers,
+        ))
+        .contract_route::<endpoints::LegacyAnnotationsInstanceOwners>(get(
+            instance_annotation_owners,
+        ))
+        .contract_route::<endpoints::LegacyDatasetImageGroup>(get(dataset_image_group))
+        .contract_route::<endpoints::LegacyDisplayLayerAdd>(post(add_dataset_layer))
+        .contract_route::<endpoints::LegacyDisplayLayersState>(put(set_dataset_image_display_state))
+        .contract_route::<endpoints::LegacyDisplayLayerRemove>(axum::routing::delete(
+            remove_dataset_layer,
+        ))
+        .contract_route::<endpoints::LegacyDisplayLayerVisibility>(put(
+            set_dataset_layer_visibility,
+        ))
+        .contract_route::<endpoints::LegacyDisplayLayerOrder>(put(move_dataset_layer))
+        .contract_route::<endpoints::LegacyDisplayLayerTransform>(put(set_dataset_layer_transform))
+        .contract_route::<endpoints::LegacyDisplayLayerPlacement>(put(set_dataset_layer_placement))
+        .contract_route::<endpoints::LegacyDisplayComparisonRestore>(post(restore_image_comparison))
+        .contract_route::<endpoints::LegacyDisplayInstanceOverlays>(post(dataset_instance_overlays))
+        .contract_route::<endpoints::LegacyObjectsMarkers3d>(get(dataset_object_markers))
+        .contract_route::<endpoints::LegacyPhysicalObjectsList>(
             get(physical_objects)
                 .post(import_physical_objects)
                 .delete(clear_physical_objects)
                 .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
-        .route(
-            "/v1/datasets/{dataset}/physical-objects/{id}",
+        .contract_route::<endpoints::LegacyPhysicalObjectsDisplay>(
             patch(edit_physical_object).delete(remove_physical_object),
         )
-        .route(
-            "/v1/datasets/{dataset}/annotations",
+        .contract_route::<endpoints::LegacyAnnotationsLayers>(
             get(annotation_layers).post(create_annotation_layer),
         )
-        .route(
-            "/v1/datasets/{dataset}/annotations/projection",
-            get(annotation_projection),
-        )
-        .route(
-            "/v1/datasets/{dataset}/landmarks/surface-pick",
-            post(landmark_surface_pick),
-        )
-        .route(
-            "/v1/datasets/{dataset}/annotations/roi-tables",
-            get(annotation_roi_tables),
-        )
-        .route(
-            "/v1/datasets/{dataset}/annotations/roi-tables/{name}",
-            post(import_annotation_roi),
-        )
-        .route(
-            "/v1/datasets/{dataset}/annotations/{layer}",
+        .contract_route::<endpoints::LegacyAnnotationsProjection>(get(annotation_projection))
+        .contract_route::<endpoints::LegacyLandmarksSurfacePick>(post(landmark_surface_pick))
+        .contract_route::<endpoints::LegacyAnnotationsRoiTables>(get(annotation_roi_tables))
+        .contract_route::<endpoints::LegacyAnnotationsRoiImport>(post(import_annotation_roi))
+        .contract_route::<endpoints::LegacyAnnotationsLayer>(
             get(annotation_layer)
                 .post(add_annotation)
                 .delete(delete_annotation_layer)
@@ -3283,71 +3307,40 @@ fn app_router(
                     annotation_store::MAX_ANNOTATION_BYTES,
                 )),
         )
-        .route(
-            "/v1/datasets/{dataset}/annotations/{layer}/geojson",
+        .contract_route::<endpoints::LegacyAnnotationsGeojsonExport>(
             get(export_annotation_geojson)
                 .put(import_annotation_geojson)
                 .layer(DefaultBodyLimit::max(
                     annotation_store::MAX_ANNOTATION_BYTES,
                 )),
         )
-        .route(
-            "/v1/datasets/{dataset}/annotations/{layer}/state",
+        .contract_route::<endpoints::LegacyAnnotationsStateReplace>(
             put(replace_annotation_state).layer(DefaultBodyLimit::max(
                 annotation_store::MAX_ANNOTATION_BYTES,
             )),
         )
-        .route(
-            "/v1/datasets/{dataset}/annotations/{layer}/visibility",
-            put(set_annotation_visibility),
-        )
-        .route(
-            "/v1/datasets/{dataset}/annotations/{layer}/save",
-            post(save_annotation_layer),
-        )
-        .route(
-            "/v1/datasets/{dataset}/annotations/{layer}/save-to",
-            post(save_annotation_to),
-        )
-        .route(
-            "/v1/datasets/{dataset}/annotations/{layer}/save-roi",
-            post(save_annotation_roi),
-        )
-        .route(
-            "/v1/datasets/{dataset}/annotations/{layer}/renest",
-            post(renest_annotation_layer),
-        )
-        .route(
-            "/v1/datasets/{dataset}/annotations/{layer}/{id}",
+        .contract_route::<endpoints::LegacyDisplayAnnotationVisibility>(put(
+            set_annotation_visibility,
+        ))
+        .contract_route::<endpoints::LegacyAnnotationsSave>(post(save_annotation_layer))
+        .contract_route::<endpoints::LegacyAnnotationsSaveTo>(post(save_annotation_to))
+        .contract_route::<endpoints::LegacyAnnotationsSaveRoi>(post(save_annotation_roi))
+        .contract_route::<endpoints::LegacyAnnotationsRenest>(post(renest_annotation_layer))
+        .contract_route::<endpoints::LegacyAnnotationsUpdate>(
             put(update_annotation)
                 .delete(delete_annotation)
                 .layer(DefaultBodyLimit::max(
                     annotation_store::MAX_ANNOTATION_BYTES,
                 )),
         )
-        .route(
-            "/v1/datasets/{dataset}/annotations/{layer}/{id}/detach",
-            post(detach_annotation),
-        )
-        .route(
-            "/v1/datasets/{dataset}/settings",
-            get(dataset_settings).post(set_dataset_settings),
-        )
-        .route("/v1/datasets/{dataset}/portable/scene", get(browser_scene))
-        .route(
-            "/v1/datasets/{dataset}/portable/plan",
-            get(browser_scene_plan),
-        )
-        .route(
-            "/v1/datasets/{dataset}/portable/source-plan",
-            get(browser_source_plan),
-        )
-        .route(
-            "/v1/datasets/{dataset}/portable/rays",
-            get(browser_scene_rays),
-        )
-        .route(
-            "/v1/datasets/{dataset}/portable/chunks",
+        .contract_route::<endpoints::LegacyAnnotationsDetach>(post(detach_annotation))
+        .contract_route::<endpoints::GetSceneSettings>(get(dataset_settings))
+        .contract_route::<endpoints::SetSceneSettings>(post(set_dataset_settings))
+        .contract_route::<endpoints::LegacyPortableScene>(get(browser_scene))
+        .contract_route::<endpoints::LegacyPortablePlan>(get(browser_scene_plan))
+        .contract_route::<endpoints::LegacyPortableSourcePlan>(get(browser_source_plan))
+        .contract_route::<endpoints::LegacyPortableRays>(get(browser_scene_rays))
+        .contract_route::<endpoints::LegacyPortableChunks>(
             post(browser_scene_chunks).layer(
                 CompressionLayer::new()
                     .gzip(true)
@@ -3355,18 +3348,18 @@ fn app_router(
                     .quality(CompressionLevel::Fastest),
             ),
         )
-        .route(
-            "/v1/datasets/{dataset}/portable/source-chunks",
+        .contract_route::<endpoints::LegacyPortableSourceChunks>(
             post(browser_source_chunks).layer(
                 CompressionLayer::new()
                     .gzip(true)
                     .zstd(true)
                     .quality(CompressionLevel::Fastest),
             ),
+            // A route layer, so the gate sees the matched route pattern it looks the policy up by.
         )
-        // A route layer, so the gate sees the matched route pattern it looks the policy up by.
         .route_layer(middleware::from_fn_with_state(auth, auth_gate))
         .route_layer(middleware::from_fn(isolate_view_recipe))
+        .route_layer(middleware::from_fn(canonicalize_api_error_response))
         .with_state(state)
         .layer(
             CorsLayer::new()
@@ -3402,20 +3395,71 @@ fn app_router(
 
 type ApiError = (StatusCode, String);
 
+/// Legacy handlers still return `(StatusCode, String)`. Normalize that single remaining adapter
+/// boundary so every HTTP API failure has the canonical, machine-readable protocol shape while
+/// handlers are migrated independently. JSON failures already produced by typed handlers pass
+/// through unchanged.
+async fn canonicalize_api_error_response(request: Request<Body>, next: Next) -> Response {
+    let response = next.run(request).await;
+    if !(response.status().is_client_error() || response.status().is_server_error())
+        || response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("application/json"))
+    {
+        return response;
+    }
+
+    let status = response.status();
+    let (mut parts, body) = response.into_parts();
+    let message = axum::body::to_bytes(body, 1024 * 1024)
+        .await
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok())
+        .filter(|message| !message.trim().is_empty())
+        .unwrap_or_else(|| {
+            status
+                .canonical_reason()
+                .unwrap_or("request failed")
+                .to_owned()
+        });
+    let code = match status {
+        StatusCode::BAD_REQUEST => "badRequest",
+        StatusCode::UNAUTHORIZED => "unauthorized",
+        StatusCode::FORBIDDEN => "forbidden",
+        StatusCode::NOT_FOUND => "notFound",
+        StatusCode::CONFLICT => "conflict",
+        StatusCode::PAYLOAD_TOO_LARGE => "payloadTooLarge",
+        StatusCode::TOO_MANY_REQUESTS => "tooManyRequests",
+        status if status.is_server_error() => "serverError",
+        _ => "requestFailed",
+    };
+    let body = serde_json::to_vec(&newvolim_protocol::ApiProblem::new(code, message))
+        .expect("ApiProblem is serializable");
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Response::from_parts(parts, Body::from(body))
+}
+
 fn annotation_dataset(state: &AppState, dataset: &str) -> Result<PathBuf, ApiError> {
     // Review data belongs to the overlay, not to its immutable source image.
     state.resolve_features(dataset)
 }
 
+type AnnotationLayerResponse = newvolim_protocol::AnnotationLayerWire<Vec<QuPathAnnotation>>;
+
 async fn annotation_layers(
     State(state): State<AppState>,
     AxumPath(dataset): AxumPath<String>,
-) -> Result<Json<Vec<AnnotationLayer>>, ApiError> {
+) -> Result<Json<Vec<AnnotationLayerResponse>>, ApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     state
         .annotations
         .layers(&dataset, &root)
-        .map(Json)
+        .map(|layers| Json(layers.iter().map(AnnotationLayer::wire).collect()))
         .map_err(|message| (StatusCode::BAD_REQUEST, message))
 }
 
@@ -3423,7 +3467,7 @@ async fn create_annotation_layer(
     State(state): State<AppState>,
     AxumPath(dataset): AxumPath<String>,
     Json(body): Json<AnnotationLayerCreateRequest>,
-) -> Result<Json<AnnotationLayer>, ApiError> {
+) -> Result<Json<AnnotationLayerResponse>, ApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     let source_revision = state
         .sessions
@@ -3439,19 +3483,19 @@ async fn create_annotation_layer(
             source_revision,
             body.coordinate_system,
         )
-        .map(Json)
+        .map(|layer| Json(layer.wire()))
         .map_err(|message| (StatusCode::BAD_REQUEST, message))
 }
 
 async fn annotation_layer(
     State(state): State<AppState>,
     AxumPath((dataset, layer)): AxumPath<(String, u64)>,
-) -> Result<Json<AnnotationLayer>, ApiError> {
+) -> Result<Json<AnnotationLayerResponse>, ApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     state
         .annotations
         .edit(&dataset, &root, layer, |item| Ok(item.clone()))
-        .map(Json)
+        .map(|layer| Json(layer.wire()))
         .map_err(|message| (StatusCode::NOT_FOUND, message))
 }
 
@@ -3560,7 +3604,7 @@ async fn set_annotation_visibility(
     State(state): State<AppState>,
     AxumPath((dataset, layer)): AxumPath<(String, u64)>,
     Json(body): Json<AnnotationVisibility>,
-) -> Result<Json<AnnotationLayer>, ApiError> {
+) -> Result<Json<AnnotationLayerResponse>, ApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     state
         .annotations
@@ -3568,7 +3612,7 @@ async fn set_annotation_visibility(
             item.visible = body.visible;
             Ok(item.clone())
         })
-        .map(Json)
+        .map(|layer| Json(layer.wire()))
         .map_err(|message| (StatusCode::BAD_REQUEST, message))
 }
 
@@ -3700,7 +3744,7 @@ async fn annotation_roi_tables(
 async fn import_annotation_roi(
     State(state): State<AppState>,
     AxumPath((dataset, name)): AxumPath<(String, String)>,
-) -> Result<Json<AnnotationLayer>, ApiError> {
+) -> Result<Json<AnnotationLayerResponse>, ApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     let session = state
         .sessions
@@ -3709,7 +3753,7 @@ async fn import_annotation_roi(
     state
         .annotations
         .import_roi_table(&dataset, &root, &session, &name)
-        .map(Json)
+        .map(|layer| Json(layer.wire()))
         .map_err(|message| (StatusCode::BAD_REQUEST, message))
 }
 
@@ -3731,12 +3775,12 @@ async fn import_annotation_geojson(
     State(state): State<AppState>,
     AxumPath((dataset, layer)): AxumPath<(String, u64)>,
     body: axum::body::Bytes,
-) -> Result<Json<AnnotationLayer>, ApiError> {
+) -> Result<Json<AnnotationLayerResponse>, ApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     state
         .annotations
         .replace_from_geojson(&dataset, &root, layer, &body)
-        .map(Json)
+        .map(|layer| Json(layer.wire()))
         .map_err(|message| (StatusCode::BAD_REQUEST, message))
 }
 
@@ -3744,7 +3788,7 @@ async fn replace_annotation_state(
     State(state): State<AppState>,
     AxumPath((dataset, layer)): AxumPath<(String, u64)>,
     Json(items): Json<Vec<QuPathAnnotation>>,
-) -> Result<Json<AnnotationLayer>, ApiError> {
+) -> Result<Json<AnnotationLayerResponse>, ApiError> {
     let root = annotation_dataset(&state, &dataset)?;
     state
         .annotations
@@ -3752,7 +3796,7 @@ async fn replace_annotation_state(
             current.replace_items(items)?;
             Ok(current.clone())
         })
-        .map(Json)
+        .map(|layer| Json(layer.wire()))
         .map_err(|message| (StatusCode::BAD_REQUEST, message))
 }
 
@@ -3837,16 +3881,7 @@ async fn instance_annotation_owners(
         .map(serde_json::from_str)
         .transpose()
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let roots = state
-        .overlays
-        .read()
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "overlay registry lock failed".into(),
-            )
-        })?
-        .clone();
+    let roots = state.catalog_snapshot()?.overlays.clone();
     bind_instance_annotations(
         &mut session,
         &state.sessions,
@@ -3866,6 +3901,16 @@ async fn instance_annotation_owners(
 
 /// Build ephemeral display geometry for every loaded image instance while all
 /// native annotations remain in their owning dataset's coordinate system/store.
+fn scene_layer_transform(
+    value: newvolim_protocol::LayerTransformValue,
+) -> newvolim_scene::LayerTransform {
+    newvolim_scene::LayerTransform {
+        scale: value.scale,
+        translation: value.translation,
+        placement: value.placement,
+    }
+}
+
 fn bind_instance_annotations(
     session: &mut LocalSession,
     sessions: &SessionStore,
@@ -3983,9 +4028,10 @@ fn bind_instance_annotations(
                 };
                 let landmark = native.is_landmark_annotation(original.id);
                 let mut annotation = original.clone();
-                annotation.geometry = annotation
-                    .geometry
-                    .mapped_between_images(source_transform, image.transform);
+                annotation.geometry = annotation.geometry.mapped_between_images(
+                    scene_layer_transform(source_transform),
+                    scene_layer_transform(image.transform),
+                );
                 if implicit_color_ids.contains(&source_id) {
                     if let Some(color) = fallback_color {
                         annotation.color_srgb = color;
@@ -4068,16 +4114,7 @@ async fn annotation_projection(
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     apply_tile_recipe(&mut session, query.recipe.as_deref())
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let roots = state
-        .overlays
-        .read()
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "overlay registry lock failed".into(),
-            )
-        })?
-        .clone();
+    let roots = state.catalog_snapshot()?.overlays.clone();
     let visibility: Option<Vec<newvolim_protocol::MovieLayerState>> = query
         .annotation_visibility
         .as_deref()
@@ -4213,7 +4250,7 @@ async fn landmark_surface_pick(
             .into_iter()
             .find(|layer| layer.layer_id == target.layer_id)
             .ok_or("picked image instance is absent")?;
-        let voxel_xyz = picked_image.transform.world_to_voxel(physical_xyz);
+        let voxel_xyz = scene_layer_transform(picked_image.transform).world_to_voxel(physical_xyz);
         Ok(newvolim_protocol::LandmarkSurfacePickResponse {
             request_id: request.request_id,
             physical_xyz,
@@ -4232,56 +4269,6 @@ async fn landmark_surface_pick(
     })?
     .map_err(|message| (StatusCode::UNPROCESSABLE_ENTITY, message))?;
     Ok(Json(result))
-}
-
-/// One channel edit for a dataset's portable session, over HTTP or the frame socket.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ChannelEdit {
-    layer_id: u64,
-    channel: usize,
-    state: ChannelStateInput,
-}
-
-/// A frame socket message: a channel edit (which carries `state`) or a frame request. The edit
-/// is tried first because a frame request never has a `state` field.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum SocketRequest {
-    Channel(ChannelRequest),
-    Visibility(VisibilityRequest),
-    Frame(FrameRequest),
-}
-
-/// Show or hide one image layer over the socket; answered like a channel edit.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct VisibilityRequest {
-    dataset: String,
-    #[serde(default)]
-    request_id: u64,
-    layer_id: u64,
-    visible: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ChannelRequest {
-    dataset: String,
-    #[serde(default)]
-    request_id: u64,
-    #[serde(flatten)]
-    edit: ChannelEdit,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SocketChannels {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    request_id: u64,
-    dataset: String,
-    layers: Vec<LayerChannelSummary>,
 }
 
 /// Every image layer's channels of a dataset's portable session, as the desktop's
@@ -4303,27 +4290,18 @@ async fn dataset_channels(
     Ok(Json(session.layer_channels()))
 }
 
-/// Immutable image metadata needed by any intensity pane. This endpoint deliberately avoids the
-/// frame socket and mutable viewport state, so Analysis and future duplicate panes can bind the
-/// same dataset resource independently.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DatasetImageDescriptor {
-    dataset_id: String,
-    source_revision: String,
-    voxel_shape_xyz: [u32; 3],
-    pyramid_shapes_xyz: Vec<[u32; 3]>,
-    voxel_spacing_xyz: [f64; 3],
-    spatial_units_xyz: [Option<String>; 3],
-    timepoint_count: u32,
-    layers: Vec<LayerChannelSummary>,
-}
-
 async fn dataset_image_descriptor(
     State(state): State<AppState>,
     AxumPath(dataset): AxumPath<String>,
 ) -> Result<Json<DatasetImageDescriptor>, (StatusCode, String)> {
-    let root = state.resolve_dataset(&dataset)?;
+    let (dataset_id, _, root) = state.resolve_dataset_record(&dataset)?;
+    let publication = state
+        .sessions
+        .dataset_versions
+        .version(dataset_id.as_str())
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?
+        .try_into()
+        .map_err(|message: &'static str| (StatusCode::INTERNAL_SERVER_ERROR, message.to_owned()))?;
     let sessions = state.sessions.clone();
     scoped_blocking(move || {
         let session = sessions.session_for(&dataset, &root)?;
@@ -4344,7 +4322,8 @@ async fn dataset_image_descriptor(
             .spatial_calibration()
             .map_err(|error| error.to_string())?;
         Ok(DatasetImageDescriptor {
-            dataset_id: dataset,
+            dataset_id: dataset_id.0,
+            publication,
             source_revision,
             voxel_shape_xyz,
             pyramid_shapes_xyz: portable_pyramid_shapes_xyz(&session)?,
@@ -4488,10 +4467,15 @@ fn catalog_metadata(root: &Path) -> DatasetCatalogMetadata {
 }
 
 fn refresh_catalog_entry(state: &AppState, dataset: &str, metadata: DatasetCatalogMetadata) {
-    if let Ok(mut entries) = state.dataset_entries.write() {
-        if let Some(entry) = entries.iter_mut().find(|entry| entry.name == dataset) {
+    let Ok(_gate) = state.catalog_scan.gate.lock() else {
+        return;
+    };
+    if let Ok(current) = state.catalog_snapshot() {
+        let mut next = (*current).clone();
+        if let Some(entry) = next.entries.iter_mut().find(|entry| entry.name == dataset) {
             entry.metadata = Some(metadata.clone());
         }
+        let _ = state.install_catalog(next);
     }
     if let Ok(root) = state.resolve_dataset(dataset) {
         if let Ok(signature) = catalog_index::metadata_signature(&root) {
@@ -4810,20 +4794,6 @@ fn patch_one_dataset_metadata(
         }),
         message: None,
     }
-}
-
-/// Scene-wide render settings of a dataset's session.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SceneSettings {
-    /// See-through depth: a multiplier on the opacity reference, 1 by default.
-    depth_scale: f32,
-    #[serde(default)]
-    timepoint: u32,
-    #[serde(default)]
-    timepoint_count: u32,
-    #[serde(default)]
-    time_selection_policy: newvolim_io::TimeSelectionPolicy,
 }
 
 fn scene_settings(session: &LocalSession) -> SceneSettings {
@@ -5525,21 +5495,11 @@ async fn dataset_image_group(
 ) -> Result<Json<Vec<image_group::GroupImage>>, ApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let registered = {
-        let datasets = state.datasets.read().map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "dataset registry lock failed".to_owned(),
-            )
-        })?;
-        let overlays = state.overlays.read().map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "overlay registry lock failed".to_owned(),
-            )
-        })?;
-        datasets
+        let snapshot = state.catalog_snapshot()?;
+        snapshot
+            .datasets
             .iter()
-            .filter(|(name, _)| !overlays.contains_key(*name))
+            .filter(|(name, _)| !snapshot.overlays.contains_key(*name))
             .map(|(name, root)| (name.clone(), root.clone()))
             .collect()
     };
@@ -5746,6 +5706,7 @@ async fn restore_image_comparison(
     }
     let sessions = state.sessions.clone();
     let layers = scoped_blocking(move || -> Result<Vec<LayerChannelSummary>, String> {
+        let session_key = sessions.stable_session_key(&root)?;
         let mut prepared = sessions.session_for(&dataset, &root)?;
         for image in prepared
             .layer_channels()
@@ -5760,10 +5721,18 @@ async fn restore_image_comparison(
             let id = if image.instance_id == "primary" {
                 newvolim_scene::LayerId(0)
             } else {
+                let source_root = &sources[&image.dataset_id];
+                let stable_source = dataset_identity::stable_dataset_id(source_root)?.0;
+                let publication = sessions
+                    .dataset_versions
+                    .version(&stable_source)?
+                    .try_into()
+                    .map_err(|message: &'static str| message.to_owned())?;
                 prepared
-                    .add_portable_image_layer_instance(
-                        &sources[&image.dataset_id],
-                        image.dataset_id.clone(),
+                    .add_portable_image_layer_instance_with_publication(
+                        source_root,
+                        stable_source,
+                        publication,
                         image.source_revision.clone(),
                         image.instance_id.clone(),
                     )
@@ -5826,7 +5795,7 @@ async fn restore_image_comparison(
             .sessions
             .lock()
             .map_err(|_| "session store lock failed")?
-            .insert(sessions.session_key(&dataset), prepared);
+            .insert(session_key, prepared);
         Ok(result)
     })
     .await
@@ -5921,12 +5890,6 @@ async fn apply_channel_edit(
         )
     })?
     .map_err(|message| (StatusCode::BAD_REQUEST, message))
-}
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct LayerVisibility {
-    visible: bool,
 }
 
 /// Show or hide one image layer; every later frame of the dataset follows. With every image
@@ -6049,16 +6012,7 @@ async fn dataset_instance_overlays(
         .sessions
         .session_for(&dataset, &root)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let roots = state
-        .overlays
-        .read()
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "overlay registry lock failed".into(),
-            )
-        })?
-        .clone();
+    let roots = state.catalog_snapshot()?.overlays.clone();
     let features = state.features.clone();
     let bytes = scoped_blocking(move || {
         placed_instance_overlays(&session, &features, &roots, &requests).map(|m| m.encode())
@@ -6157,8 +6111,10 @@ async fn dataset_object_markers(
     ))
 }
 
-async fn health() -> Json<Health> {
-    Json(Health { status: "ok" })
+async fn health() -> Json<newvolim_protocol::HealthResponse> {
+    Json(newvolim_protocol::HealthResponse {
+        status: "ok".into(),
+    })
 }
 
 /// The access gate: every routed request is checked against the whitelist in
@@ -6586,11 +6542,25 @@ async fn movie_keyframe_thumbnail(
         .layers
         .iter()
         .filter(|layer| layer.kind == newvolim_protocol::MovieLayerKind::Image)
-        .filter_map(|layer| layer.source_dataset.as_deref())
-        .map(|source| state.resolve_dataset(source))
+        .filter_map(|layer| {
+            layer.source_dataset.as_deref().map(|source| {
+                state.resolve_dataset(source).map(|root| {
+                    (
+                        source.to_owned(),
+                        root,
+                        layer
+                            .stable_key
+                            .strip_prefix("image:")
+                            .unwrap_or(&layer.stable_key)
+                            .to_owned(),
+                    )
+                })
+            })
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let annotations = state.annotations.clone();
-    let physical_objects = state.sessions.physical_objects.clone();
+    let sessions = state.sessions.clone();
+    let annotation_roots = state.catalog_snapshot()?.overlays.clone();
     let features = state.features.clone();
     let dataset_for_worker = dataset.clone();
     let aspect = project.default_render.width as f64 / project.default_render.height.max(1) as f64;
@@ -6601,58 +6571,48 @@ async fn movie_keyframe_thumbnail(
             .get_or_init(|| Mutex::new(()))
             .lock()
             .map_err(|_| "movie thumbnail render lock was poisoned")?;
-        let primary = sources.first().unwrap_or(&root);
-        let mut session = LocalSession::default();
-        let summary = session
-            .open_local_omezarr(primary)
-            .map_err(|error| error.to_string())?;
-        session
-            .prepare_default_portable_image_layer()
-            .map_err(|error| error.to_string())?;
-        for source in sources.iter().skip(1) {
+        let (primary_id, primary, _) = sources
+            .first()
+            .cloned()
+            .unwrap_or_else(|| (dataset_for_worker.clone(), root.clone(), "primary".into()));
+        let mut session = sessions.session_for(&primary_id, &primary)?;
+        for (source_id, source, instance_id) in sources.iter().skip(1) {
+            let revision = sessions.revision_for(source_id, source)?;
+            let stable_source = dataset_identity::stable_dataset_id(source)?.0;
+            let publication = sessions
+                .dataset_versions
+                .version(&stable_source)?
+                .try_into()
+                .map_err(|message: &'static str| message.to_owned())?;
             session
-                .add_portable_image_layer(source)
+                .add_portable_image_layer_instance_with_publication(
+                    source,
+                    stable_source,
+                    publication,
+                    revision,
+                    instance_id.clone(),
+                )
                 .map_err(|error| error.to_string())?;
         }
-        movie_job::apply_scene(&mut session, &scene)?;
-        if physical_object_store::PhysicalObjectStore::supports_units(&session) {
-            let objects = physical_objects.list(primary, &session)?;
-            session
-                .set_registered_surfaces(objects.annotations)
-                .map_err(|e| e.to_string())?;
+        let prepared = PreparedSceneBuilder {
+            sessions: &sessions,
+            annotations: &annotations,
+            annotation_roots: &annotation_roots,
+            features: &features,
         }
-        let visible = annotations
-            .layers(&dataset_for_worker, &feature_root)?
-            .into_iter()
-            .filter(|layer| {
-                scene
-                    .layers
-                    .iter()
-                    .find(|state| {
-                        state.stable_key == format!("annotation:{}", layer.id)
-                            || state.stable_key == format!("annotation:primary:{}", layer.id)
-                    })
-                    .map_or(layer.visible, |state| state.visible)
-            })
-            .flat_map(|layer| Arc::unwrap_or_clone(layer.annotations))
-            .collect::<Vec<_>>();
-        session
-            .set_qupath_annotations(&visible)
-            .map_err(|error| error.to_string())?;
-        let spacing = session
-            .portable_level_spacings()
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .next()
-            .ok_or("movie thumbnail needs level-zero spacing")?
-            .map(f64::from);
-        let markers = features.object_markers(
+        .prepare(
+            Some(session),
             &feature_root,
+            Some(&scene),
             &scene.object_overlays,
-            spacing,
-            newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET,
+            &[],
+            &[],
         )?;
-        let shape = summary
+        let session = prepared
+            .session
+            .ok_or("movie thumbnail has no image session")?;
+        let shape = session
+            .summary()
             .voxel_shape_xyz
             .ok_or("movie thumbnail input has no spatial shape")?;
         let focus_xyz = Some(std::array::from_fn(|axis| {
@@ -6661,7 +6621,7 @@ async fn movie_keyframe_thumbnail(
         let mut stage = RenderStageRelease::detached();
         render_volume_frame(
             Some(&session),
-            primary,
+            &primary,
             FrameSize::new(width, height).map_err(|error| error.to_string())?,
             CameraControls {
                 orbit_delta: [0; 2],
@@ -6669,7 +6629,7 @@ async fn movie_keyframe_thumbnail(
                 focus_xyz,
                 orientation: Some(scene.camera.orientation),
             },
-            &markers,
+            &prepared.markers,
             None,
             VolumeRenderIntent::Settled,
             false,
@@ -7131,121 +7091,11 @@ struct JobDefinitionV2 {
     output_contract: JobOutputContract,
 }
 
-fn dataset_range(minimum: u32, maximum: Option<u32>) -> CountRange {
-    CountRange { minimum, maximum }
-}
-
 fn job_contracts(definition_id: &str) -> (JobInputContract, JobOutputContract, JobBatchMode) {
-    let cardinality = if definition_id == "dataset.register-merge"
-        || definition_id == job_store::BUILD_COLLECTION_DEFINITION
-    {
-        DatasetCardinality::Reduce {
-            inputs: dataset_range(
-                if definition_id == "dataset.register-merge" {
-                    2
-                } else {
-                    1
-                },
-                None,
-            ),
-        }
-    } else {
-        DatasetCardinality::MapEach {
-            selection: dataset_range(1, None),
-        }
-    };
-    let input = if definition_id == job_store::CONVERT_OMEZARR_DEFINITION {
-        JobInputContract::Uploads {
-            cardinality: dataset_range(1, None),
-            accepted_media_types: Vec::new(),
-            accepted_suffixes: vec![".tif".into(), ".tiff".into(), ".nd2".into(), ".ims".into()],
-        }
-    } else {
-        JobInputContract::Datasets {
-            cardinality: cardinality.clone(),
-            requirements: DatasetRequirements {
-                allowed_kinds: [DatasetKind::Image, DatasetKind::ImageGroup]
-                    .into_iter()
-                    .collect(),
-                required_axes: std::collections::BTreeSet::new(),
-                forbidden_axes: std::collections::BTreeSet::new(),
-                channel_requirement: ChannelRequirement::Any,
-                required_features: Vec::new(),
-                writable_source: definition_id == "dataset.build-pyramid",
-            },
-            roles: if definition_id == "dataset.register-merge" {
-                DatasetRoleContract::Ordered {
-                    first: newvolim_protocol::RoleSpec {
-                        role: InputRole("fixed".into()),
-                        display_name: "Fixed image".into(),
-                    },
-                    remaining: newvolim_protocol::RoleSpec {
-                        role: InputRole("moving".into()),
-                        display_name: "Moving images".into(),
-                    },
-                }
-            } else {
-                DatasetRoleContract::Homogeneous {
-                    role: InputRole("source".into()),
-                }
-            },
-        }
-    };
-    let (topology, publication, mode) = match definition_id {
-        "dataset.register-merge" => (
-            OutputTopology::AggregateDataset,
-            PublicationMode::AtomicRename,
-            JobBatchMode::Reduce,
-        ),
-        job_store::BUILD_COLLECTION_DEFINITION => (
-            OutputTopology::Collection,
-            PublicationMode::AtomicRename,
-            JobBatchMode::Reduce,
-        ),
-        "dataset.build-pyramid" => (
-            OutputTopology::MutateInput {
-                namespaces: vec!["image".into()],
-            },
-            PublicationMode::InPlace,
-            JobBatchMode::MapEach,
-        ),
-        job_store::CONVERT_OMEZARR_DEFINITION => (
-            OutputTopology::SeparateDatasetPerInput {
-                suggested_suffix: ".ome.zarr".into(),
-            },
-            PublicationMode::AtomicRename,
-            JobBatchMode::MapEach,
-        ),
-        job_store::BEAD_LAYER_DEFINITION => (
-            OutputTopology::MutateInput {
-                namespaces: vec![
-                    "labels/bjorn-*".into(),
-                    "tables/bjorn-*".into(),
-                    "bjorn-report".into(),
-                ],
-            },
-            PublicationMode::InPlace,
-            JobBatchMode::MapEach,
-        ),
-        _ => (
-            OutputTopology::DerivedOverlayPerInput {
-                suggested_suffix: "-analysis".into(),
-            },
-            PublicationMode::InPlace,
-            JobBatchMode::MapEach,
-        ),
-    };
-    let output = JobOutputContract {
-        topology,
-        publication,
-        allowed_conflicts: vec![
-            newvolim_protocol::JobOutputConflictPolicy::Fail,
-            newvolim_protocol::JobOutputConflictPolicy::Replace,
-        ],
-        default_conflict: newvolim_protocol::JobOutputConflictPolicy::Fail,
-        cleanup: CleanupContract::UnpublishedOwnedOutputs,
-    };
-    (input, output, mode)
+    job_store::definition_contracts(definition_id).unwrap_or_else(|_| {
+        job_store::definition_contracts(BuiltinJobDefinition::InspectDataset.id())
+            .expect("built-in inspect contract")
+    })
 }
 
 async fn job_definitions_v2(State(state): State<AppState>) -> Json<Vec<JobDefinitionV2>> {
@@ -7316,7 +7166,7 @@ fn compatibility_for(
         }
         _ => {}
     }
-    let entries = state.dataset_entries.read().ok();
+    let entries = state.catalog_snapshot().ok();
     let current_versions = match state
         .sessions
         .dataset_versions
@@ -7338,8 +7188,9 @@ fn compatibility_for(
                 .get(&selected.dataset_id.0)
                 .copied()
                 .unwrap_or_default();
-            let entry = entries.as_ref().and_then(|entries| {
-                entries
+            let entry = entries.as_ref().and_then(|snapshot| {
+                snapshot
+                    .entries
                     .iter()
                     .find(|entry| entry.name == selected.dataset_id.0)
             });
@@ -7353,9 +7204,12 @@ fn compatibility_for(
                     message: "dataset is no longer available".into(),
                 });
             }
-            if selected.expected_version.0 != 0 && selected.expected_version != current_version {
+            if selected
+                .expected_version
+                .is_some_and(|expected| expected != current_version)
+            {
                 issues.push(CompatibilityIssue::VersionChanged {
-                    expected: selected.expected_version,
+                    expected: selected.expected_version.unwrap(),
                     current: current_version,
                 });
             }
@@ -7483,14 +7337,17 @@ fn pin_current_dataset_versions(
     let JobInputSelection::Datasets { datasets } = inputs else {
         return Ok(());
     };
+    for input in datasets.iter_mut() {
+        input.dataset_id = state.resolve_dataset_record(&input.dataset_id)?.0;
+    }
     let versions = state
         .sessions
         .dataset_versions
         .versions_for(datasets.iter().map(|input| input.dataset_id.0.as_str()))
         .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
     for input in datasets {
-        if input.expected_version.0 == 0 {
-            input.expected_version = versions[&input.dataset_id.0];
+        if input.expected_version.is_none() {
+            input.expected_version = Some(versions[&input.dataset_id.0]);
         }
     }
     Ok(())
@@ -7653,7 +7510,7 @@ fn batch_requests(
     let datasets = selected_batch_datasets(&submission.inputs)?;
     if datasets
         .iter()
-        .any(|dataset| dataset.expected_version.0 == 0)
+        .any(|dataset| dataset.expected_version.is_none())
     {
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -7668,7 +7525,7 @@ fn batch_requests(
             .map(|dataset| {
                 Ok(JobSubmission {
                     definition_id: definition.id.clone(),
-                    input_dataset: dataset.dataset_id.0.clone(),
+                    input_dataset: dataset.dataset_id.clone(),
                     input_dataset_version: dataset.expected_version,
                     payload: submission.payload.clone(),
                     output: batch_output_target(
@@ -7679,7 +7536,7 @@ fn batch_requests(
                 })
             })
             .collect::<Result<Vec<_>, ApiError>>()?,
-        JobBatchMode::Reduce if definition.id == "dataset.register-merge" => {
+        JobBatchMode::Reduce if definition.id == BuiltinJobDefinition::RegisterMerge.id() => {
             let first = datasets.first().ok_or_else(|| {
                 (
                     StatusCode::BAD_REQUEST,
@@ -7706,7 +7563,7 @@ fn batch_requests(
             );
             vec![JobSubmission {
                 definition_id: definition.id,
-                input_dataset: first.dataset_id.0.clone(),
+                input_dataset: first.dataset_id.clone(),
                 input_dataset_version: first.expected_version,
                 payload,
                 output: batch_output_target(&output_placement, &first.dataset_id.0, false)?,
@@ -7768,101 +7625,131 @@ async fn submit_job_batch(
         }
     }
     let (mode, requests) = batch_requests(&state, &submission)?;
-    let mut children = Vec::with_capacity(requests.len());
-    for request in requests {
-        let input = request.input_dataset.clone();
-        let (_, Json(summary)) = submit_job(
-            State(state.clone()),
-            Extension(identity.clone()),
-            Json(request),
-        )
-        .await?;
-        children.push((summary.id, Some(input)));
-    }
-    let result = state
+    let planned_children = requests
+        .iter()
+        .map(|request| {
+            (
+                uuid::Uuid::new_v4().to_string(),
+                Some(request.input_dataset.0.clone()),
+            )
+        })
+        .collect::<Vec<_>>();
+    let planned_output_reservations = planned_children
+        .iter()
+        .zip(&requests)
+        .map(|((job_id, _), request)| {
+            Ok((
+                job_id.clone(),
+                request.clone(),
+                state.resolve_dataset(&request.input_dataset)?,
+            ))
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    state
         .jobs
-        .save_batch(
-            &identity.0,
-            &submission.definition_id.0,
-            submission.definition_version.0,
-            mode,
-            children,
+        .reserve_batch_outputs(&planned_output_reservations)
+        .map_err(|message| (StatusCode::CONFLICT, message))?;
+    let planned_child_ids = planned_children
+        .iter()
+        .map(|child| child.0.clone())
+        .collect::<Vec<_>>();
+    let admission = match state.jobs.begin_batch_admission(
+        &identity.0,
+        &submission.definition_id.0,
+        submission.definition_version.0,
+        mode,
+        planned_children.clone(),
+    ) {
+        Ok(admission) => admission,
+        Err(message) => {
+            state
+                .jobs
+                .release_batch_output_reservations(&planned_child_ids);
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, message));
+        }
+    };
+    let mut children = Vec::with_capacity(requests.len());
+    for (request, (reserved_job_id, _)) in requests.into_iter().zip(&planned_children) {
+        let input = request.input_dataset.clone();
+        let (_, Json(summary)) = match submit_job_impl(
+            state.clone(),
+            identity.clone(),
+            request,
+            true,
+            Some(reserved_job_id.clone()),
         )
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                state.jobs.discard_deferred(
+                    &children
+                        .iter()
+                        .map(|(id, _): &(String, Option<String>)| id.clone())
+                        .collect::<Vec<_>>(),
+                );
+                state
+                    .jobs
+                    .release_batch_output_reservations(&planned_child_ids);
+                let _ = state.jobs.discard_batch(&identity.0, &admission.batch_id.0);
+                return Err(error);
+            }
+        };
+        children.push((summary.id, Some(input.0)));
+    }
+    let child_ids = children
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect::<Vec<_>>();
+    debug_assert_eq!(
+        children.iter().map(|child| &child.0).collect::<Vec<_>>(),
+        planned_children
+            .iter()
+            .map(|child| &child.0)
+            .collect::<Vec<_>>()
+    );
+    let result = match state
+        .jobs
+        .commit_batch_admission(&identity.0, &admission.batch_id.0)
+    {
+        Ok(result) => result,
+        Err(message) => {
+            state.jobs.discard_deferred(&child_ids);
+            state
+                .jobs
+                .release_batch_output_reservations(&planned_child_ids);
+            let _ = state.jobs.discard_batch(&identity.0, &admission.batch_id.0);
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, message));
+        }
+    };
     if let (Some(id), Some(revision)) =
         (submission.launch_draft_id, submission.launch_draft_revision)
     {
+        if let Err(message) = state.jobs.mark_launch_draft_submitted(
+            &identity.0,
+            &id.0,
+            revision,
+            result.batch_id.clone(),
+        ) {
+            state.jobs.discard_deferred(&child_ids);
+            let _ = state.jobs.discard_batch(&identity.0, &result.batch_id.0);
+            return Err((StatusCode::CONFLICT, message));
+        }
+    }
+    for id in &child_ids {
         state
             .jobs
-            .mark_launch_draft_submitted(&identity.0, &id.0, revision, result.batch_id.clone())
-            .map_err(|message| (StatusCode::CONFLICT, message))?;
+            .launch_deferred(id)
+            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
     }
     Ok((StatusCode::ACCEPTED, Json(result)))
 }
 
 fn summarize_batch(state: &AppState, owner: &str, id: &str) -> Result<JobBatchSummary, ApiError> {
-    let (definition_id, definition_version, batch) = state
+    state
         .jobs
-        .batch_record(owner, id)
-        .map_err(|message| (StatusCode::NOT_FOUND, message))?;
-    let mut queued = 0_u32;
-    let mut running = 0_u32;
-    let mut succeeded = 0_u32;
-    let mut failed = 0_u32;
-    let mut cancelled = 0_u32;
-    let mut cancelling = false;
-    for child in &batch.jobs {
-        let detail = state
-            .jobs
-            .detail(&child.job_id.0)
-            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
-        match detail.summary.state {
-            newvolim_protocol::JobLifecycleState::Accepted => queued += 1,
-            newvolim_protocol::JobLifecycleState::Starting
-            | newvolim_protocol::JobLifecycleState::Running
-            | newvolim_protocol::JobLifecycleState::Paused
-            | newvolim_protocol::JobLifecycleState::AwaitingReview
-            | newvolim_protocol::JobLifecycleState::Cleaning => running += 1,
-            newvolim_protocol::JobLifecycleState::Cancelling => {
-                running += 1;
-                cancelling = true;
-            }
-            newvolim_protocol::JobLifecycleState::Succeeded => succeeded += 1,
-            newvolim_protocol::JobLifecycleState::Cancelled => cancelled += 1,
-            newvolim_protocol::JobLifecycleState::Failed
-            | newvolim_protocol::JobLifecycleState::Lost
-            | newvolim_protocol::JobLifecycleState::CleanupFailed => failed += 1,
-        }
-    }
-    let total = batch.jobs.len().try_into().unwrap_or(u32::MAX);
-    let state_value = if cancelling {
-        JobBatchState::Cancelling
-    } else if succeeded == total {
-        JobBatchState::Succeeded
-    } else if cancelled == total {
-        JobBatchState::Cancelled
-    } else if failed == total {
-        JobBatchState::Failed
-    } else if succeeded + failed + cancelled == total {
-        JobBatchState::PartialFailure
-    } else if running > 0 {
-        JobBatchState::Running
-    } else {
-        JobBatchState::Accepted
-    };
-    Ok(JobBatchSummary {
-        batch_id: batch.batch_id,
-        definition_id: JobDefinitionId(definition_id),
-        definition_version: JobDefinitionVersion(definition_version),
-        mode: batch.mode,
-        state: state_value,
-        total,
-        queued,
-        running,
-        succeeded,
-        failed,
-        cancelled,
-    })
+        .batch_summary(owner, id)
+        .map_err(|message| (StatusCode::NOT_FOUND, message))
 }
 
 async fn job_batch_summary(
@@ -7976,6 +7863,60 @@ async fn list_jobs(State(state): State<AppState>) -> Result<Json<Vec<JobSummary>
         .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
 }
 
+async fn job_projection(
+    State(state): State<AppState>,
+) -> Result<Json<newvolim_protocol::JobProjectionEvent>, ApiError> {
+    state
+        .jobs
+        .job_projection()
+        .map(Json)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))
+}
+
+async fn job_projection_notifications(
+    upgrade: WebSocketUpgrade,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    upgrade.on_upgrade(move |socket| serve_job_projection_notifications(socket, state.jobs))
+}
+
+async fn serve_job_projection_notifications(mut socket: WebSocket, jobs: JobStore) {
+    let mut changes = jobs.subscribe_projection();
+    let Ok(initial) = jobs.job_projection() else {
+        return;
+    };
+    if socket
+        .send(Message::Text(
+            serde_json::to_string(&initial).unwrap().into(),
+        ))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    loop {
+        let event = tokio::select! {
+            message = socket.recv() => match message {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                _ => None,
+            },
+            event = changes.recv() => match event {
+                Ok(event) => Some(event),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => jobs.job_projection().ok(),
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            },
+        };
+        let Some(event) = event else { continue };
+        if socket
+            .send(Message::Text(serde_json::to_string(&event).unwrap().into()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
 async fn job_notifications(
     upgrade: WebSocketUpgrade,
     State(state): State<AppState>,
@@ -8024,7 +7965,17 @@ async fn serve_job_notifications(mut socket: WebSocket, jobs: JobStore) {
 async fn submit_job(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
-    Json(mut request): Json<JobSubmission>,
+    Json(request): Json<JobSubmission>,
+) -> Result<(StatusCode, Json<JobSummary>), ApiError> {
+    submit_job_impl(state, identity, request, false, None).await
+}
+
+async fn submit_job_impl(
+    state: AppState,
+    identity: Identity,
+    mut request: JobSubmission,
+    deferred: bool,
+    reserved_job_id: Option<String>,
 ) -> Result<(StatusCode, Json<JobSummary>), ApiError> {
     if request.definition_id == job_store::MOVIE_RENDER_DEFINITION {
         let mut payload: MovieRenderJobPayload =
@@ -8036,7 +7987,11 @@ async fn submit_job(
             })?;
         let project = state
             .movies
-            .get(&identity.0, &request.input_dataset, &payload.project_id)
+            .get(
+                &identity.0,
+                request.input_dataset.as_str(),
+                &payload.project_id,
+            )
             .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
         if project.revision != payload.project_revision {
             return Err((
@@ -8070,7 +8025,7 @@ async fn submit_job(
             .annotation_snapshots
             .get(&payload.snapshot_id)
             .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
-        if snapshot.dataset != request.input_dataset {
+        if snapshot.dataset != request.input_dataset.as_str() {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "training snapshot belongs to another input dataset".into(),
@@ -8132,6 +8087,7 @@ async fn submit_job(
         }
         for source in &mut payload.sources {
             let feature_root = state.resolve_features(&source.dataset_id.0)?;
+            source.dataset_id = state.resolve_dataset_record(&source.dataset_id)?.0;
             let table_root = feature_root.join("tables").join(&source.table_id.0);
             let reader = ngff_object_table::TableReader::open(&table_root).map_err(|error| {
                 (
@@ -8292,7 +8248,9 @@ async fn submit_job(
                     format!("invalid conversion payload: {error}"),
                 )
             })?;
-        if request.input_dataset != format!("upload:{}", payload.upload_id) {
+        if request.input_dataset
+            != newvolim_protocol::DatasetId(format!("upload:{}", payload.upload_id))
+        {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "conversion input must identify its upload session".into(),
@@ -8308,18 +8266,25 @@ async fn submit_job(
         None
     };
     let conversion_input = conversion_upload.is_some();
+    if !conversion_input {
+        request.input_dataset = state.resolve_dataset_record(&request.input_dataset)?.0;
+    }
     let root = match conversion_upload {
         Some(root) => root,
         None => state.resolve_dataset(&request.input_dataset)?,
     };
-    if !conversion_input && request.input_dataset_version.0 == 0 {
-        request.input_dataset_version = state
-            .sessions
-            .dataset_versions
-            .version(&request.input_dataset)
-            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    if !conversion_input && request.input_dataset_version.is_none() {
+        request.input_dataset_version = Some(
+            state
+                .sessions
+                .dataset_versions
+                .version(request.input_dataset.as_str())
+                .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
+        );
     }
-    let additional_roots = if request.definition_id == job_store::BUILD_COLLECTION_DEFINITION {
+    let (additional_roots, additional_dataset_ids) = if request.definition_id
+        == job_store::BUILD_COLLECTION_DEFINITION
+    {
         let payload: newvolim_protocol::BuildCollectionJobPayload =
             serde_json::from_value(request.payload.clone()).map_err(|error| {
                 (
@@ -8327,12 +8292,20 @@ async fn submit_job(
                     format!("invalid collection payload: {error}"),
                 )
             })?;
-        payload
+        let dataset_ids = payload
             .sources
             .iter()
+            .skip(1)
+            .map(|source| source.dataset_id.0.clone())
+            .collect::<Vec<_>>();
+        let roots = payload
+            .sources
+            .iter()
+            .skip(1)
             .map(|source| state.resolve_features(&source.dataset_id.0))
-            .collect::<Result<Vec<_>, _>>()?
-    } else if request.definition_id == "dataset.register-merge" {
+            .collect::<Result<Vec<_>, _>>()?;
+        (roots, dataset_ids)
+    } else if request.definition_id == BuiltinJobDefinition::RegisterMerge.id() {
         if !matches!(request.output, JobOutputTarget::SeparateDataset { .. }) {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -8346,12 +8319,21 @@ async fn submit_job(
                     format!("invalid registration payload: {error}"),
                 )
             })?;
+        let moving_dataset_ids = payload
+            .moving_datasets
+            .iter()
+            .map(|dataset| {
+                state
+                    .resolve_dataset_record(dataset)
+                    .map(|record| record.0 .0)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let roots = payload
             .moving_datasets
             .iter()
             .map(|dataset| state.resolve_dataset(dataset))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut datasets = vec![(request.input_dataset.clone(), root.clone())];
+        let mut datasets = vec![(request.input_dataset.0.clone(), root.clone())];
         datasets.extend(
             payload
                 .moving_datasets
@@ -8407,13 +8389,14 @@ async fn submit_job(
             ));
         }
         payload.resolved_channel_indices = Some(indices);
+        payload.moving_datasets = moving_dataset_ids.clone();
         request.payload = serde_json::to_value(payload).map_err(|error| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("serialize registration payload: {error}"),
             )
         })?;
-        roots
+        (roots, moving_dataset_ids)
     } else if request.definition_id == job_store::MOVIE_RENDER_DEFINITION {
         let payload: MovieRenderJobPayload = serde_json::from_value(request.payload.clone())
             .map_err(|error| {
@@ -8436,7 +8419,15 @@ async fn submit_job(
             .filter(|layer| layer.kind == newvolim_protocol::MovieLayerKind::Image)
             .filter_map(|layer| layer.source_dataset.clone())
             .collect::<Vec<_>>();
-        if sources.first().map(String::as_str) != Some(request.input_dataset.as_str())
+        let canonical_sources = sources
+            .iter()
+            .map(|dataset| {
+                state
+                    .resolve_dataset_record(dataset)
+                    .map(|record| record.0 .0)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if canonical_sources.first().map(String::as_str) != Some(request.input_dataset.as_str())
             || project.scene_keyframes.iter().any(|keyframe| {
                 keyframe
                     .scene
@@ -8452,14 +8443,35 @@ async fn submit_job(
                 "movie image layers changed between keyframes".into(),
             ));
         }
-        sources
-            .into_iter()
-            .skip(1)
+        let dataset_ids = canonical_sources.into_iter().skip(1).collect::<Vec<_>>();
+        let roots = dataset_ids
+            .iter()
             .map(|dataset| state.resolve_dataset(&dataset))
-            .collect::<Result<Vec<_>, _>>()?
+            .collect::<Result<Vec<_>, _>>()?;
+        (roots, dataset_ids)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
+    let additional_versions = state
+        .sessions
+        .dataset_versions
+        .versions_for(additional_dataset_ids.iter().map(String::as_str))
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let additional_inputs = additional_dataset_ids
+        .into_iter()
+        .map(|dataset_id| {
+            Ok(newvolim_protocol::PinnedDatasetInput {
+                expected_version: additional_versions[&dataset_id].try_into().map_err(
+                    |message: &'static str| (StatusCode::BAD_REQUEST, message.to_owned()),
+                )?,
+                dataset_id: newvolim_protocol::DatasetId(dataset_id),
+                // JobStore binds the resolved immutable roots below before persistence.
+                locator: newvolim_protocol::PinnedDatasetLocator::default(),
+                source_revision: String::new(),
+                access: newvolim_protocol::DatasetAccess::Read,
+            })
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
     let feature_root = if request.definition_id == job_store::CONVERT_OMEZARR_DEFINITION {
         root.clone()
     } else {
@@ -8469,25 +8481,50 @@ async fn submit_job(
         Some(
             state
                 .annotations
-                .layers(&request.input_dataset, &feature_root)
+                .layers(request.input_dataset.as_str(), &feature_root)
                 .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
         )
     } else {
         None
     };
     let actor = identity.0;
-    let job = state
-        .jobs
-        .submit(
+    let job = if deferred {
+        match reserved_job_id {
+            Some(id) => state.jobs.submit_deferred_for_batch(
+                request,
+                root,
+                feature_root,
+                additional_roots,
+                additional_inputs,
+                movie_annotations,
+                actor.clone(),
+                None,
+                id,
+            ),
+            None => state.jobs.submit_deferred(
+                request,
+                root,
+                feature_root,
+                additional_roots,
+                additional_inputs,
+                movie_annotations,
+                actor.clone(),
+                None,
+            ),
+        }
+    } else {
+        state.jobs.submit(
             request,
             root,
             feature_root,
             additional_roots,
+            additional_inputs,
             movie_annotations,
             actor.clone(),
             None,
         )
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    }
+    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     state
         .auth
         .audit(&actor, "job.submit", &job.id)
@@ -8726,7 +8763,7 @@ async fn job_label_preview(
     })?;
     Ok(Json(JobLabelPreviewSummary {
         job_id: id,
-        input_dataset,
+        input_dataset: newvolim_protocol::DatasetId(input_dataset),
         shape_xyz,
         levels,
     }))
@@ -8845,7 +8882,7 @@ async fn retry_job(
     Extension(identity): Extension<Identity>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<(StatusCode, Json<JobSummary>), ApiError> {
-    let (request, _) = state
+    let (request, _, additional_inputs) = state
         .jobs
         .retry_request(&id)
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
@@ -8875,7 +8912,12 @@ async fn retry_job(
     } else {
         state.resolve_features(&request.input_dataset)?
     };
-    let additional_roots = if request.definition_id == "dataset.register-merge" {
+    let additional_roots = if request.definition_id == job_store::BUILD_COLLECTION_DEFINITION {
+        additional_inputs
+            .iter()
+            .map(|input| state.resolve_features(&input.dataset_id.0))
+            .collect::<Result<Vec<_>, _>>()?
+    } else if request.definition_id == BuiltinJobDefinition::RegisterMerge.id() {
         let payload: newvolim_protocol::RegisterMergeJobPayload =
             serde_json::from_value(request.payload.clone()).map_err(|error| {
                 (
@@ -8919,7 +8961,7 @@ async fn retry_job(
         Some(
             state
                 .annotations
-                .layers(&request.input_dataset, &feature_root)
+                .layers(request.input_dataset.as_str(), &feature_root)
                 .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
         )
     } else {
@@ -8932,6 +8974,7 @@ async fn retry_job(
             root,
             feature_root,
             additional_roots,
+            additional_inputs,
             movie_annotations,
             identity.0,
             Some(id),
@@ -9280,26 +9323,9 @@ async fn move_catalog_datasets(
     }
     let root = catalog_source_root(&state, &request.source_id, true)?;
     let destination = catalog_directory(&root, &request.destination)?;
-    let entries = state
-        .dataset_entries
-        .read()
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "dataset listing lock failed".into(),
-            )
-        })?
-        .clone();
-    let datasets = state
-        .datasets
-        .read()
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "dataset registry lock failed".into(),
-            )
-        })?
-        .clone();
+    let snapshot = state.catalog_snapshot()?;
+    let entries = snapshot.entries.clone();
+    let datasets = snapshot.datasets.clone();
     let mut sources = Vec::<PathBuf>::new();
     for name in &request.datasets {
         let entry = entries
@@ -9414,38 +9440,24 @@ async fn refresh_dataset_metadata_catalog(
 ) -> Result<Json<DatasetList>, ApiError> {
     let worker_state = state.clone();
     scoped_blocking(move || {
-        let datasets = worker_state
-            .datasets
-            .read()
-            .map_err(|_| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "dataset registry lock failed".into(),
-                )
-            })?
-            .clone();
-        let mut entries = worker_state
-            .dataset_entries
-            .read()
-            .map_err(|_| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "dataset listing lock failed".into(),
-                )
-            })?
-            .clone();
+        let _gate = worker_state.catalog_scan.gate.lock().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "catalog gate failed".into(),
+            )
+        })?;
+        let current = worker_state.catalog_snapshot()?;
+        let datasets = current.datasets.clone();
+        let mut entries = current.entries.clone();
         hydrate_dataset_metadata(
             &mut entries,
             &datasets,
             &worker_state.registry_config.catalog_index,
             true,
         );
-        *worker_state.dataset_entries.write().map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "dataset listing lock failed".into(),
-            )
-        })? = entries;
+        let mut next = (*current).clone();
+        next.entries = entries;
+        worker_state.install_catalog(next)?;
         persist_live_catalog_snapshot(&worker_state).map_err(|message| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -10963,52 +10975,11 @@ struct PlateCatalog {
     records: Vec<PlateRecord>,
 }
 
-/// The expanded plate returned only after a user opens it.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PlateDetail {
-    id: String,
-    name: String,
-    path: Vec<String>,
-    rows: Vec<String>,
-    columns: Vec<String>,
-    wells: Vec<PlateWell>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PlateWell {
-    row: String,
-    column: String,
-    fields: Vec<PlateField>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PlateField {
-    path: String,
-    dataset: Option<String>,
-    tracking: Vec<PlateTrackingResult>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PlateTrackingResult {
-    dataset: String,
-    objects: String,
-    tracks: Option<u64>,
-    detections: Option<u64>,
-}
-
 async fn list_plates(State(state): State<AppState>) -> Result<Json<Vec<PlateListEntry>>, ApiError> {
-    let plates = state.registry_config.plates.read().map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "plate catalog lock failed".to_owned(),
-        )
-    })?;
+    let snapshot = state.catalog_snapshot()?;
     Ok(Json(
-        plates
+        snapshot
+            .plates
             .records
             .iter()
             .map(|record| record.summary.clone())
@@ -11020,16 +10991,9 @@ async fn get_plate(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<PlateDetail>, ApiError> {
-    let record = state
-        .registry_config
+    let snapshot = state.catalog_snapshot()?;
+    let record = snapshot
         .plates
-        .read()
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "plate catalog lock failed".to_owned(),
-            )
-        })?
         .records
         .iter()
         .find(|record| record.summary.id == id)
@@ -11038,26 +11002,8 @@ async fn get_plate(
     if let Some(detail) = record.detail {
         return Ok(Json(detail));
     }
-    let datasets = state
-        .datasets
-        .read()
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "dataset registry lock failed".to_owned(),
-            )
-        })?
-        .clone();
-    let overlays = state
-        .overlays
-        .read()
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "overlay registry lock failed".to_owned(),
-            )
-        })?
-        .clone();
+    let datasets = snapshot.datasets.clone();
+    let overlays = snapshot.overlays.clone();
     let computed = record.clone();
     let detail = scoped_blocking(move || plate_detail(&computed, &datasets, &overlays))
         .await
@@ -11067,14 +11013,18 @@ async fn get_plate(
                 "plate detail task failed".to_owned(),
             )
         })?;
-    if let Ok(mut catalog) = state.registry_config.plates.write() {
-        if let Some(record) = catalog
+    let _gate = state.catalog_scan.gate.lock().ok();
+    if let Ok(current) = state.catalog_snapshot() {
+        let mut next = (*current).clone();
+        if let Some(record) = next
+            .plates
             .records
             .iter_mut()
             .find(|record| record.summary.id == id)
         {
             record.detail = Some(detail.clone());
         }
+        let _ = state.install_catalog(next);
     }
     Ok(Json(detail))
 }
@@ -11097,100 +11047,6 @@ fn group_attributes(directory: &Path) -> Option<serde_json::Value> {
         });
     }
     None
-}
-
-fn discover_plate_catalog(sources: &[CatalogSourceConfig]) -> PlateCatalog {
-    let mut records = Vec::new();
-    for source in sources {
-        let Some(root) = source.root.as_ref() else {
-            continue;
-        };
-        let mut pending = vec![root.clone()];
-        while let Some(directory) = pending.pop() {
-            let attributes = group_attributes(&directory);
-            let plate = attributes
-                .as_ref()
-                .and_then(|a| a.pointer("/ome/plate").or_else(|| a.get("plate")).cloned());
-            if let Some(plate) = plate {
-                let mut path = directory
-                    .strip_prefix(root)
-                    .unwrap_or(&directory)
-                    .components()
-                    .filter_map(|component| match component {
-                        Component::Normal(value) => value.to_str().map(str::to_owned),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-                if let Some(leaf) = path.last_mut() {
-                    *leaf = leaf
-                        .strip_suffix(".ome.zarr")
-                        .or_else(|| leaf.strip_suffix(".zarr"))
-                        .unwrap_or(leaf)
-                        .to_owned();
-                }
-                let names = |key: &str| {
-                    plate
-                        .get(key)
-                        .and_then(serde_json::Value::as_array)
-                        .map_or(0, Vec::len)
-                };
-                let mut digest = Sha256::new();
-                digest.update(directory.to_string_lossy().as_bytes());
-                let digest = format!("{:x}", digest.finalize());
-                let summary = PlateListEntry {
-                    id: digest[..16].to_owned(),
-                    source_id: source.id.clone(),
-                    name: plate
-                        .get("name")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| path.last().cloned().unwrap_or_else(|| "plate".into())),
-                    path,
-                    row_count: names("rows"),
-                    column_count: names("columns"),
-                    well_count: names("wells"),
-                    maximum_field_count: plate
-                        .get("field_count")
-                        .or_else(|| plate.get("fieldCount"))
-                        .and_then(serde_json::Value::as_u64),
-                    acquisition_count: names("acquisitions"),
-                };
-                records.push(PlateRecord {
-                    summary,
-                    directory,
-                    metadata: plate,
-                    detail: None,
-                });
-                continue;
-            }
-            if declares_multiscales(&directory).unwrap_or(false)
-                || is_zarr_array(&directory).unwrap_or(true)
-                || feature_store::declares_overlay(&directory)
-            {
-                continue;
-            }
-            let Ok(entries) = std::fs::read_dir(&directory) else {
-                continue;
-            };
-            let mut children: Vec<PathBuf> = entries
-                .filter_map(Result::ok)
-                .filter(|entry| {
-                    entry
-                        .file_type()
-                        .is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
-                        && !entry
-                            .file_name()
-                            .to_str()
-                            .is_some_and(|n| n.starts_with('.'))
-                })
-                .map(|entry| entry.path())
-                .collect();
-            children.sort_unstable();
-            pending.extend(children.into_iter().rev());
-        }
-    }
-    records.sort_by(|left, right| left.summary.path.cmp(&right.summary.path));
-    PlateCatalog { records }
 }
 
 fn plate_detail(
@@ -11437,26 +11293,17 @@ async fn rescan_datasets_impl(
         );
         let (metadata_reused, metadata_loaded) =
             hydrate_dataset_metadata(&mut entries, &datasets, &config.catalog_index, full_audit);
-        let old_datasets = scan_state
-            .datasets
-            .read()
-            .map_err(|_| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "dataset registry lock failed".into(),
-                )
-            })?
-            .clone();
-        let old_overlays = scan_state
-            .overlays
-            .read()
-            .map_err(|_| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "overlay registry lock failed".into(),
-                )
-            })?
-            .clone();
+        let old_catalog = scan_state.catalog_snapshot()?;
+        let old_datasets = old_catalog.datasets.clone();
+        let old_overlays = old_catalog.overlays.clone();
+        let fingerprints = datasets
+            .iter()
+            .filter_map(|(name, root)| {
+                zarr_metadata_revision(root)
+                    .ok()
+                    .map(|fingerprint| (name.clone(), fingerprint))
+            })
+            .collect::<HashMap<_, _>>();
         let feature_root = |name: &str,
                             dataset_map: &HashMap<String, PathBuf>,
                             overlay_map: &HashMap<String, PathBuf>| {
@@ -11473,9 +11320,21 @@ async fn rescan_datasets_impl(
         {
             let old = feature_root(name, &old_datasets, &old_overlays);
             let new = feature_root(name, &datasets, &overlays);
-            if old != new {
+            if dataset_publication_changed(
+                name,
+                &old_datasets,
+                &datasets,
+                &old_catalog.fingerprints,
+                &fingerprints,
+            ) {
                 changed_roots.extend(old);
                 changed_roots.extend(new);
+                if let Some(root) = old_datasets.get(name).or_else(|| datasets.get(name)) {
+                    scan_state
+                        .sessions
+                        .evict_dataset(name, root)
+                        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+                }
             }
         }
         let revision = scan_state
@@ -11495,30 +11354,15 @@ async fn rescan_datasets_impl(
                 eprintln!("catalog snapshot was not saved: {message}");
             }
         }
-        *scan_state.datasets.write().map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "dataset registry lock failed".into(),
-            )
-        })? = datasets;
-        *scan_state.overlays.write().map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "overlay registry lock failed".into(),
-            )
-        })? = overlays;
-        *scan_state.dataset_entries.write().map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "dataset listing lock failed".into(),
-            )
-        })? = entries;
-        *scan_state.registry_config.plates.write().map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "plate catalog lock failed".into(),
-            )
-        })? = plate_catalog;
+        scan_state.install_catalog(LiveCatalogSnapshot {
+            identity: CatalogIdentityIndex::default(),
+            datasets,
+            overlays,
+            fingerprints,
+            entries,
+            plates: plate_catalog,
+            revision,
+        })?;
         if invalidate_features {
             scan_state
                 .features
@@ -11560,6 +11404,20 @@ async fn rescan_datasets_impl(
         )
     })?;
     result
+}
+
+fn dataset_publication_changed(
+    name: &str,
+    old_datasets: &HashMap<String, PathBuf>,
+    new_datasets: &HashMap<String, PathBuf>,
+    old_fingerprints: &HashMap<String, String>,
+    new_fingerprints: &HashMap<String, String>,
+) -> bool {
+    old_datasets.get(name) != new_datasets.get(name)
+        || old_fingerprints
+            .get(name)
+            .zip(new_fingerprints.get(name))
+            .is_some_and(|(old, new)| old != new)
 }
 
 async fn publish_catalog_path(
@@ -11624,26 +11482,10 @@ async fn publish_catalog_path(
         }
         let discovered = walk_catalog_subtree(&root, &source)
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-        let mut datasets = task_state
-            .datasets
-            .read()
-            .map_err(|_| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "dataset registry lock failed".into(),
-                )
-            })?
-            .clone();
-        let mut overlays = task_state
-            .overlays
-            .read()
-            .map_err(|_| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "overlay registry lock failed".into(),
-                )
-            })?
-            .clone();
+        let current_catalog = task_state.catalog_snapshot()?;
+        let mut datasets = current_catalog.datasets.clone();
+        let mut overlays = current_catalog.overlays.clone();
+        let mut fingerprints = current_catalog.fingerprints.clone();
         let single_dataset = discovered.datasets.len() == 1;
         let mut published_identities = BTreeMap::new();
         for path in &discovered.datasets {
@@ -11677,18 +11519,11 @@ async fn publish_catalog_path(
                 .sessions
                 .evict_dataset(name, path)
                 .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+            if let Ok(fingerprint) = zarr_metadata_revision(path) {
+                fingerprints.insert(name.clone(), fingerprint);
+            }
         }
-        let mut plate_catalog = task_state
-            .registry_config
-            .plates
-            .read()
-            .map_err(|_| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "plate catalog lock failed".into(),
-                )
-            })?
-            .clone();
+        let mut plate_catalog = current_catalog.plates.clone();
         for record in discovered.plates {
             plate_catalog
                 .records
@@ -11703,16 +11538,7 @@ async fn publish_catalog_path(
             .collections
             .upsert_manifests(&discovered.collection_manifests)
             .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
-        let old_entries = task_state
-            .dataset_entries
-            .read()
-            .map_err(|_| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "dataset listing lock failed".into(),
-                )
-            })?
-            .clone();
+        let old_entries = current_catalog.entries.clone();
         let old_metadata = old_entries
             .iter()
             .filter_map(|entry| {
@@ -11774,30 +11600,15 @@ async fn publish_catalog_path(
             }
         }
         let dataset_count = datasets.len();
-        *task_state.datasets.write().map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "dataset registry lock failed".into(),
-            )
-        })? = datasets;
-        *task_state.overlays.write().map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "overlay registry lock failed".into(),
-            )
-        })? = overlays;
-        *task_state.dataset_entries.write().map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "dataset listing lock failed".into(),
-            )
-        })? = entries;
-        *task_state.registry_config.plates.write().map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "plate catalog lock failed".into(),
-            )
-        })? = plate_catalog;
+        task_state.install_catalog(LiveCatalogSnapshot {
+            identity: CatalogIdentityIndex::default(),
+            datasets,
+            overlays,
+            fingerprints,
+            entries,
+            plates: plate_catalog,
+            revision,
+        })?;
         task_state
             .features
             .invalidate_roots(&HashSet::from([root]))
@@ -11897,7 +11708,25 @@ fn persisted_catalog_snapshot(
     plates: &PlateCatalog,
     manifests: &[PathBuf],
 ) -> PersistedCatalogSnapshot {
+    let mut identity_records = CatalogIdentityIndex::build(datasets, overlays)
+        .map(|index| {
+            index
+                .by_id
+                .into_iter()
+                .map(
+                    |(id, (legacy_name, image_path, feature_path))| PersistedDatasetIdentity {
+                        id,
+                        legacy_name,
+                        image_path: image_path.display().to_string(),
+                        feature_path: feature_path.display().to_string(),
+                    },
+                )
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    identity_records.sort_by(|left, right| left.id.cmp(&right.id));
     PersistedCatalogSnapshot {
+        identity_records,
         datasets: datasets
             .iter()
             .map(|(name, path)| (name.clone(), path.display().to_string()))
@@ -11913,26 +11742,10 @@ fn persisted_catalog_snapshot(
 }
 
 fn persist_live_catalog_snapshot(state: &AppState) -> Result<(), String> {
-    let datasets = state
-        .datasets
+    let live = state
+        .catalog
         .read()
-        .map_err(|_| "dataset registry lock failed")?
-        .clone();
-    let overlays = state
-        .overlays
-        .read()
-        .map_err(|_| "overlay registry lock failed")?
-        .clone();
-    let entries = state
-        .dataset_entries
-        .read()
-        .map_err(|_| "dataset listing lock failed")?
-        .clone();
-    let plates = state
-        .registry_config
-        .plates
-        .read()
-        .map_err(|_| "plate catalog lock failed")?
+        .map_err(|_| "catalog snapshot lock failed")?
         .clone();
     let manifests = state
         .registry_config
@@ -11940,12 +11753,17 @@ fn persist_live_catalog_snapshot(state: &AppState) -> Result<(), String> {
         .load_snapshot::<PersistedCatalogSnapshot>()?
         .map(|(_, snapshot)| snapshot.collection_manifests)
         .unwrap_or_default();
-    let snapshot = persisted_catalog_snapshot(&datasets, &overlays, &entries, &plates, &manifests);
-    state.registry_config.catalog_index.save_snapshot(
-        state.catalog_scan.status().catalog_revision,
-        unix_now_ms(),
-        &snapshot,
-    )
+    let snapshot = persisted_catalog_snapshot(
+        &live.datasets,
+        &live.overlays,
+        &live.entries,
+        &live.plates,
+        &manifests,
+    );
+    state
+        .registry_config
+        .catalog_index
+        .save_snapshot(live.revision, unix_now_ms(), &snapshot)
 }
 
 fn load_catalog_snapshot(
@@ -13000,16 +12818,10 @@ async fn mutate_dataset_tracking(
     .await
 }
 
-#[derive(Deserialize)]
-struct LineageQuery {
-    up: Option<u32>,
-    down: Option<u32>,
-}
-
 async fn dataset_tracking_lineage(
     State(state): State<AppState>,
     AxumPath((dataset, objects, track)): AxumPath<(String, String, u64)>,
-    Query(query): Query<LineageQuery>,
+    Query(query): Query<newvolim_protocol::TrackingLineageQuery>,
 ) -> Result<Json<tracking::LineageResponse>, ApiError> {
     tracking_call(state, dataset, true, move |features, root| {
         features.tracking_lineage(root, &objects, track, query.up, query.down)
@@ -13053,33 +12865,10 @@ async fn mutate_dataset_lineage_annotations(
         })
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct OverviewQuery {
-    #[serde(default = "one_usize")]
-    min_branches: usize,
-    #[serde(default)]
-    bubbles: bool,
-    #[serde(default = "three_u32")]
-    bubble_frames: u32,
-    #[serde(default = "default_overview_limit")]
-    limit: usize,
-}
-
-fn one_usize() -> usize {
-    1
-}
-fn three_u32() -> u32 {
-    3
-}
-fn default_overview_limit() -> usize {
-    200
-}
-
 async fn dataset_tracking_overview(
     State(state): State<AppState>,
     AxumPath((dataset, objects)): AxumPath<(String, String)>,
-    Query(query): Query<OverviewQuery>,
+    Query(query): Query<newvolim_protocol::TrackingOverviewQuery>,
 ) -> Result<Json<Vec<tracking::LineageComponent>>, ApiError> {
     tracking_call(state, dataset, false, move |features, root| {
         features.tracking_overview(
@@ -13104,38 +12893,6 @@ async fn dataset_tracking_resolve(
     .await
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TrailsQuery {
-    t: u32,
-    #[serde(default = "five_u32")]
-    back: u32,
-    #[serde(default)]
-    forward: u32,
-    x0: f64,
-    x1: f64,
-    y0: f64,
-    y1: f64,
-    z0: Option<f64>,
-    z1: Option<f64>,
-    #[serde(default)]
-    drift: bool,
-    #[serde(default = "default_trail_tracks")]
-    max: usize,
-    /// Comma-separated track ids: draw only these, wherever they are.
-    tracks: Option<String>,
-    /// Every track in view at any time in the window, not only those present at `t`.
-    #[serde(default)]
-    any_time: bool,
-}
-
-fn five_u32() -> u32 {
-    5
-}
-fn default_trail_tracks() -> usize {
-    2_000
-}
-
 fn parse_ids(list: &str) -> Result<Vec<u64>, String> {
     list.split(',')
         .filter(|part| !part.is_empty())
@@ -13150,7 +12907,7 @@ fn parse_ids(list: &str) -> Result<Vec<u64>, String> {
 async fn dataset_tracking_trails(
     State(state): State<AppState>,
     AxumPath((dataset, objects)): AxumPath<(String, String)>,
-    Query(query): Query<TrailsQuery>,
+    Query(query): Query<newvolim_protocol::TrackingTrailsQuery>,
 ) -> Result<Json<tracking::TrailsResponse>, ApiError> {
     let bounds = [
         query.x0.min(query.x1),
@@ -13183,16 +12940,10 @@ async fn dataset_tracking_trails(
     .await
 }
 
-#[derive(Deserialize)]
-struct SeriesQuery {
-    tracks: String,
-    column: String,
-}
-
 async fn dataset_tracking_series(
     State(state): State<AppState>,
     AxumPath((dataset, objects)): AxumPath<(String, String)>,
-    Query(query): Query<SeriesQuery>,
+    Query(query): Query<newvolim_protocol::TrackingSeriesQuery>,
 ) -> Result<Json<Vec<tracking::TrackSeries>>, ApiError> {
     let tracks = parse_ids(&query.tracks).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     if tracks.len() > 2_000 {
@@ -13207,16 +12958,10 @@ async fn dataset_tracking_series(
     .await
 }
 
-#[derive(Deserialize)]
-struct SeriesBatchQuery {
-    tracks: Vec<u64>,
-    columns: Vec<String>,
-}
-
 async fn dataset_tracking_series_batch(
     State(state): State<AppState>,
     AxumPath((dataset, objects)): AxumPath<(String, String)>,
-    Json(query): Json<SeriesBatchQuery>,
+    Json(query): Json<newvolim_protocol::TrackingSeriesBatchRequest>,
 ) -> Result<Json<Vec<feature_store::FeatureSeries>>, ApiError> {
     if query.tracks.len() > 2_000 || query.columns.len() > 8 {
         return Err((
@@ -13239,30 +12984,10 @@ async fn dataset_tracking_series_batch(
     .await
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BandQuery {
-    column: String,
-    t: u32,
-    x0: f64,
-    x1: f64,
-    y0: f64,
-    y1: f64,
-    z0: Option<f64>,
-    z1: Option<f64>,
-    gate: Option<String>,
-    #[serde(default = "default_band_lines")]
-    lines: usize,
-}
-
-fn default_band_lines() -> usize {
-    50
-}
-
 async fn dataset_tracking_band(
     State(state): State<AppState>,
     AxumPath((dataset, objects)): AxumPath<(String, String)>,
-    Query(query): Query<BandQuery>,
+    Query(query): Query<newvolim_protocol::TrackingBandQuery>,
 ) -> Result<Json<tracking::BandResponse>, ApiError> {
     let bounds = [
         query.x0.min(query.x1),
@@ -13825,31 +13550,6 @@ fn requested_tile_edge(query: &XyTileQuery) -> Result<u32, (StatusCode, String)>
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct TileDisplayRecipe {
-    layers: Vec<TileLayerRecipe>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct TileLayerRecipe {
-    layer_id: u64,
-    #[serde(default)]
-    placement: Option<newvolim_protocol::RigidPlacement>,
-    #[serde(default)]
-    source_revision: Option<String>,
-    visible: bool,
-    channels: Vec<TileChannelRecipe>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct TileChannelRecipe {
-    source_index: usize,
-    state: ChannelStateInput,
-}
-
 fn apply_tile_recipe(session: &mut LocalSession, encoded: Option<&str>) -> Result<(), String> {
     let Some(encoded) = encoded.filter(|value| !value.is_empty()) else {
         return Ok(());
@@ -14405,7 +14105,17 @@ fn build_incremental_registry(
     }
     for (source, discovered) in source_results {
         for overlay in discovered.overlays {
-            let image = config.policy.authorize(&overlay.source)?;
+            let image = match config.policy.authorize(&overlay.source) {
+                Ok(image) => image,
+                Err(error) => {
+                    eprintln!(
+                        "overlay {} refused: source {} is not authorized: {error}",
+                        overlay.root.display(),
+                        overlay.source.display()
+                    );
+                    continue;
+                }
+            };
             if !discovered_image_paths.contains(&image) && !declares_multiscales(&image)? {
                 eprintln!(
                     "overlay {} refused: source {} is not an NGFF image",
@@ -14636,6 +14346,64 @@ struct GroupFacts {
     node_type: Option<String>,
 }
 
+/// The single authority for classifying a filesystem node during full scans, incremental scans
+/// and publication discovery.  Classification deliberately reads metadata once: callers must not
+/// independently reinterpret Zarr v2 and v3 documents and then disagree about traversal.
+#[derive(Debug)]
+struct NgffNodeClassification {
+    kind: NgffNodeKind,
+    plate: Option<serde_json::Value>,
+    ome_container: bool,
+}
+
+#[derive(Debug)]
+enum NgffNodeKind {
+    Image,
+    Overlay { source: Option<PathBuf> },
+    Array,
+    Container,
+}
+
+struct NgffNodeClassifier;
+
+impl NgffNodeClassifier {
+    fn classify(directory: &Path) -> Result<NgffNodeClassification, Box<dyn std::error::Error>> {
+        let facts = read_group_facts(directory)?;
+        let plate = facts.as_ref().and_then(|facts| {
+            facts
+                .attributes
+                .pointer("/ome/plate")
+                .or_else(|| facts.attributes.get("plate"))
+                .cloned()
+        });
+        let ome_container = facts
+            .as_ref()
+            .is_some_and(|facts| facts.attributes.get("ome").is_some());
+        let kind = if facts.as_ref().is_some_and(facts_declare_multiscales) {
+            NgffNodeKind::Image
+        } else if facts.as_ref().is_some_and(facts_declare_overlay) {
+            NgffNodeKind::Overlay {
+                source: facts
+                    .as_ref()
+                    .and_then(|facts| facts_overlay_source(directory, facts)),
+            }
+        } else if directory.join(".zarray").is_file()
+            || facts
+                .as_ref()
+                .is_some_and(|facts| facts.node_type.as_deref() == Some("array"))
+        {
+            NgffNodeKind::Array
+        } else {
+            NgffNodeKind::Container
+        };
+        Ok(NgffNodeClassification {
+            kind,
+            plate,
+            ome_container,
+        })
+    }
+}
+
 fn read_group_facts(directory: &Path) -> Result<Option<GroupFacts>, Box<dyn std::error::Error>> {
     for (file, nested) in [("zarr.json", true), (".zattrs", false)] {
         let path = directory.join(file);
@@ -14676,6 +14444,15 @@ fn facts_declare_multiscales(facts: &GroupFacts) -> bool {
         })
         .and_then(serde_json::Value::as_array)
         .is_some_and(|items| !items.is_empty())
+}
+
+fn facts_declare_overlay(facts: &GroupFacts) -> bool {
+    facts
+        .attributes
+        .get("overlay")
+        .and_then(|overlay| overlay.get("version"))
+        .and_then(serde_json::Value::as_u64)
+        == Some(1)
 }
 
 fn facts_overlay_source(directory: &Path, facts: &GroupFacts) -> Option<PathBuf> {
@@ -14766,39 +14543,31 @@ fn walk_catalog_subtree(
                 continue;
             }
         }
-        let facts = read_group_facts(&directory)?;
-        if let Some(facts) = &facts {
-            if let Some(plate) = facts
-                .attributes
-                .pointer("/ome/plate")
-                .or_else(|| facts.attributes.get("plate"))
-                .cloned()
-            {
-                discovered
-                    .plates
-                    .push(plate_record_from_metadata(source, &directory, plate));
-            }
-            if facts_declare_multiscales(facts) {
+        let classification = NgffNodeClassifier::classify(&directory)?;
+        if let Some(plate) = classification.plate {
+            discovered
+                .plates
+                .push(plate_record_from_metadata(source, &directory, plate));
+        }
+        match classification.kind {
+            NgffNodeKind::Image => {
                 discovered.datasets.push(directory);
                 continue;
             }
-            if let Some(image) = facts_overlay_source(&directory, facts) {
+            NgffNodeKind::Overlay {
+                source: Some(image),
+            } => {
                 discovered.overlays.push(DiscoveredOverlay {
                     root: directory,
                     source: image,
                 });
                 continue;
             }
-            if facts.node_type.as_deref() == Some("array") {
+            NgffNodeKind::Overlay { source: None } | NgffNodeKind::Array => {
                 continue;
             }
+            NgffNodeKind::Container => {}
         }
-        if directory.join(".zarray").is_file() {
-            continue;
-        }
-        let ome_container = facts
-            .as_ref()
-            .is_some_and(|facts| facts.attributes.get("ome").is_some());
         let mut children = std::fs::read_dir(&directory)?
             .filter_map(Result::ok)
             .filter_map(|entry| {
@@ -14813,7 +14582,8 @@ fn walk_catalog_subtree(
                         let reserved = matches!(name, "labels" | "tables" | "annotations");
                         let bulky =
                             matches!(name, "target" | "node_modules") || name.ends_with(".n5");
-                        (!hidden && !bulky && (!ome_container || !reserved)).then(|| entry.path())
+                        (!hidden && !bulky && (!classification.ome_container || !reserved))
+                            .then(|| entry.path())
                     })
             })
             .collect::<Vec<_>>();
@@ -14835,28 +14605,17 @@ fn discover_catalog_source(
     let Some(root) = source.root.as_ref() else {
         return Ok(UnifiedCatalogDiscovery::default());
     };
-    let root_facts = read_group_facts(root)?;
-    if root_facts.as_ref().is_some_and(facts_declare_multiscales)
-        || root_facts
-            .as_ref()
-            .and_then(|facts| facts_overlay_source(root, facts))
-            .is_some()
-    {
+    let root_classification = NgffNodeClassifier::classify(root)?;
+    if matches!(
+        root_classification.kind,
+        NgffNodeKind::Image | NgffNodeKind::Overlay { .. }
+    ) {
         return walk_catalog_subtree(root, source);
     }
     let mut result = UnifiedCatalogDiscovery::default();
     // Preserve plate metadata declared directly on a configured source root, then scan its
     // children independently. A collection artifact is terminal.
-    if let Some(plate) = root_facts
-        .as_ref()
-        .and_then(|facts| {
-            facts
-                .attributes
-                .pointer("/ome/plate")
-                .or_else(|| facts.attributes.get("plate"))
-        })
-        .cloned()
-    {
+    if let Some(plate) = root_classification.plate {
         result
             .plates
             .push(plate_record_from_metadata(source, root, plate));
@@ -14915,15 +14674,16 @@ fn discover_datasets(root: &Path) -> Result<Vec<PathBuf>, Box<dyn std::error::Er
     let mut pending = vec![root.to_owned()];
     let mut datasets = Vec::new();
     while let Some(directory) = pending.pop() {
-        if declares_multiscales(&directory)? {
-            datasets.push(directory);
-            continue;
+        let classification = NgffNodeClassifier::classify(&directory)?;
+        match classification.kind {
+            NgffNodeKind::Image => {
+                datasets.push(directory);
+                continue;
+            }
+            // An overlay's labels belong to the overlay dataset, not beside it.
+            NgffNodeKind::Overlay { .. } | NgffNodeKind::Array => continue,
+            NgffNodeKind::Container => {}
         }
-        // An overlay's labels belong to the overlay dataset, not beside it.
-        if is_zarr_array(&directory)? || feature_store::declares_overlay(&directory) {
-            continue;
-        }
-        let ome_container = declares_ome_container(&directory)?;
         let mut children = std::fs::read_dir(&directory)?
             .filter_map(Result::ok)
             .filter_map(|entry| {
@@ -14940,7 +14700,8 @@ fn discover_datasets(root: &Path) -> Result<Vec<PathBuf>, Box<dyn std::error::Er
                             entry.file_name().to_str(),
                             Some("labels" | "tables" | "annotations")
                         );
-                        (!hidden && (!ome_container || !reserved)).then(|| entry.path())
+                        (!hidden && (!classification.ome_container || !reserved))
+                            .then(|| entry.path())
                     })
             })
             .collect::<Vec<_>>();
@@ -14951,63 +14712,11 @@ fn discover_datasets(root: &Path) -> Result<Vec<PathBuf>, Box<dyn std::error::Er
     Ok(datasets)
 }
 
-fn declares_ome_container(directory: &Path) -> Result<bool, Box<dyn std::error::Error>> {
-    for (file, nested) in [(".zattrs", false), ("zarr.json", true)] {
-        let path = directory.join(file);
-        if !path.is_file() {
-            continue;
-        }
-        let metadata: serde_json::Value =
-            serde_json::from_reader(BufReader::new(std::fs::File::open(path)?))?;
-        let attributes = if nested {
-            metadata.get("attributes").unwrap_or(&metadata)
-        } else {
-            &metadata
-        };
-        if attributes.get("ome").is_some() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 fn declares_multiscales(directory: &Path) -> Result<bool, Box<dyn std::error::Error>> {
-    for (file, nested) in [(".zattrs", false), ("zarr.json", true)] {
-        let path = directory.join(file);
-        if !path.is_file() {
-            continue;
-        }
-        let metadata: serde_json::Value =
-            serde_json::from_reader(BufReader::new(std::fs::File::open(path)?))?;
-        let attributes = if nested {
-            metadata.get("attributes").unwrap_or(&metadata)
-        } else {
-            &metadata
-        };
-        let multiscales = attributes
-            .get("multiscales")
-            .or_else(|| attributes.get("ome").and_then(|ome| ome.get("multiscales")));
-        if multiscales
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|scales| !scales.is_empty())
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn is_zarr_array(directory: &Path) -> Result<bool, Box<dyn std::error::Error>> {
-    if directory.join(".zarray").is_file() {
-        return Ok(true);
-    }
-    let metadata = directory.join("zarr.json");
-    if !metadata.is_file() {
-        return Ok(false);
-    }
-    let metadata: serde_json::Value =
-        serde_json::from_reader(BufReader::new(std::fs::File::open(metadata)?))?;
-    Ok(metadata.get("node_type").and_then(|value| value.as_str()) == Some("array"))
+    Ok(matches!(
+        NgffNodeClassifier::classify(directory)?.kind,
+        NgffNodeKind::Image
+    ))
 }
 
 fn discovered_dataset_name(scan_root: &Path, image_root: &Path) -> String {
@@ -15074,6 +14783,7 @@ fn dataset_list_entries(
                     .to_owned();
             }
             Some(DatasetListEntry {
+                dataset_id: newvolim_protocol::DatasetId(name.clone()),
                 name: name.clone(),
                 source_id: source
                     .map(|source| source.id.clone())
@@ -15111,92 +14821,6 @@ fn scene_catalog_primaries(datasets: &HashMap<String, PathBuf>) -> HashMap<PathB
                 .map(|primary| (container, primary))
         })
         .collect()
-}
-
-/// Overlay datasets below `roots`: Zarr groups declaring an `overlay` attribute
-/// (`{"overlay": {"version": 1, "source": "<path to an image group>"}}`) beside their own
-/// `labels/`, `tables/` and `tracking/`. Each is registered under its own name, mapped to its
-/// source image in `datasets`; the returned map sends the name to the overlay root, where its
-/// features and review state live. A source that does not resolve to an NGFF image inside an
-/// allowed root is refused and reported, never followed.
-fn register_overlays(
-    datasets: &mut HashMap<String, PathBuf>,
-    roots: &[PathBuf],
-    policy: &LocalSourcePolicy,
-) -> HashMap<String, PathBuf> {
-    let mut overlays = HashMap::new();
-    for root in roots {
-        let found = match discover_overlays(root) {
-            Ok(found) => found,
-            Err(error) => {
-                eprintln!("overlay discovery below {} failed: {error}", root.display());
-                continue;
-            }
-        };
-        for overlay in found {
-            let source = match feature_store::overlay_source(&overlay)
-                .ok_or_else(|| "no overlay source".to_owned())
-                .and_then(|source| {
-                    policy
-                        .authorize(&source)
-                        .map_err(|error| format!("source {}: {error}", source.display()))
-                })
-                .and_then(|source| match declares_multiscales(&source) {
-                    Ok(true) => Ok(source),
-                    _ => Err(format!("source {} is not an NGFF image", source.display())),
-                }) {
-                Ok(source) => source,
-                Err(message) => {
-                    eprintln!("overlay {} refused: {message}", overlay.display());
-                    continue;
-                }
-            };
-            let name = discovered_dataset_name(root, &overlay);
-            if datasets.contains_key(&name) || overlays.contains_key(&name) {
-                eprintln!(
-                    "overlay {} refused: dataset name `{name}` is taken",
-                    overlay.display()
-                );
-                continue;
-            }
-            datasets.insert(name.clone(), source);
-            overlays.insert(name, overlay);
-        }
-    }
-    overlays
-}
-
-/// Groups below `root` declaring an `overlay` attribute. Like [`discover_datasets`], the walk
-/// does not descend into images, arrays, hidden directories or an overlay itself.
-fn discover_overlays(root: &Path) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
-    let mut pending = vec![root.to_owned()];
-    let mut overlays = Vec::new();
-    while let Some(directory) = pending.pop() {
-        if feature_store::declares_overlay(&directory) {
-            overlays.push(directory);
-            continue;
-        }
-        if declares_multiscales(&directory)? || is_zarr_array(&directory)? {
-            continue;
-        }
-        let mut children = std::fs::read_dir(&directory)?
-            .filter_map(Result::ok)
-            .filter(|entry| {
-                entry
-                    .file_type()
-                    .is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
-                    && !entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|name| name.starts_with('.'))
-            })
-            .map(|entry| entry.path())
-            .collect::<Vec<_>>();
-        children.sort_unstable();
-        pending.extend(children.into_iter().rev());
-    }
-    overlays.sort_unstable();
-    Ok(overlays)
 }
 
 /// List overlay datasets at their own location, and cross-reference them with the image
@@ -15469,7 +15093,7 @@ async fn enqueue_render_work(
     session_id: SessionId,
     request: FrameRequest,
     render_work: VolumeRenderWork,
-    prepared_scene: Option<Arc<std::sync::OnceLock<Result<PreparedVolumeScene, String>>>>,
+    prepared_scene: Option<Arc<std::sync::OnceLock<Result<PreparedScientificScene, String>>>>,
 ) -> Result<RenderOutput, (StatusCode, String)> {
     let session_started = Instant::now();
     validate_render_extent(request.width, request.height, request.view)
@@ -15530,7 +15154,7 @@ async fn enqueue_render_work(
     let (response, response_receiver) = oneshot::channel();
     state
         .render_queue
-        .try_send(FrameJob {
+        .try_send(RenderDispatchCommand::Render(FrameJob {
             admitted_at: Instant::now(),
             request_generation: request.request_id,
             session_prepare_ms,
@@ -15539,16 +15163,7 @@ async fn enqueue_render_work(
             session_id,
             sessions: state.sessions.clone(),
             annotations: state.annotations.clone(),
-            annotation_roots: state
-                .overlays
-                .read()
-                .map_err(|_| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "overlay registry lock failed".into(),
-                    )
-                })?
-                .clone(),
+            annotation_roots: state.catalog_snapshot()?.overlays.clone(),
             features: state.features.clone(),
             object_overlays: request.object_overlays,
             selected_label_overlays: request.selected_label_overlays,
@@ -15565,7 +15180,7 @@ async fn enqueue_render_work(
             crosshair,
             slice_zooms,
             response,
-        })
+        }))
         .map_err(|error| match error {
             mpsc::error::TrySendError::Full(_) => (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -15654,7 +15269,7 @@ struct SocketRenderCompletion {
     refinement_passes: u16,
     refinement: RefinementTelemetry,
     work: VolumeRenderWork,
-    prepared_scene: Arc<std::sync::OnceLock<Result<PreparedVolumeScene, String>>>,
+    prepared_scene: Arc<std::sync::OnceLock<Result<PreparedScientificScene, String>>>,
     result: Result<RenderOutput, (StatusCode, String)>,
 }
 
@@ -15678,7 +15293,7 @@ fn spawn_socket_render(
     refinement_passes: u16,
     refinement: RefinementTelemetry,
     work: VolumeRenderWork,
-    prepared_scene: Arc<std::sync::OnceLock<Result<PreparedVolumeScene, String>>>,
+    prepared_scene: Arc<std::sync::OnceLock<Result<PreparedScientificScene, String>>>,
     delay: Option<Duration>,
     completed: mpsc::UnboundedSender<SocketRenderCompletion>,
 ) -> tokio::task::JoinHandle<()> {
@@ -15970,13 +15585,12 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                 let request_id = edit.request_id;
                 let dataset = edit.dataset.clone();
                 let reply = match apply_channel_edit(&state, edit.dataset, edit.edit).await {
-                    Ok(layers) => serde_json::to_string(&SocketChannels {
-                        kind: "channels",
+                    Ok(layers) => serde_json::to_string(&FrameSocketControlReply::Channels {
                         request_id,
                         dataset,
                         layers,
                     })
-                    .expect("SocketChannels is serializable"),
+                    .expect("FrameSocketControlReply is serializable"),
                     Err((status, message)) => {
                         if send_socket_error(&mut socket, Some(request_id), status, &message)
                             .await
@@ -15999,13 +15613,12 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                     match apply_layer_visibility(&state, edit.dataset, edit.layer_id, edit.visible)
                         .await
                     {
-                        Ok(layers) => serde_json::to_string(&SocketChannels {
-                            kind: "channels",
+                        Ok(layers) => serde_json::to_string(&FrameSocketControlReply::Channels {
                             request_id,
                             dataset,
                             layers,
                         })
-                        .expect("SocketChannels is serializable"),
+                        .expect("FrameSocketControlReply is serializable"),
                         Err((status, message)) => {
                             if send_socket_error(&mut socket, Some(request_id), status, &message)
                                 .await
@@ -16213,6 +15826,12 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
     if let Some(active) = active {
         active.abort();
     }
+    // Session ids are never reused. Explicitly retire this socket's ordering state and pending
+    // frame instead of relying on an LRU heuristic in the long-lived renderer task.
+    let _ = state
+        .render_queue
+        .send(RenderDispatchCommand::Close(session_id))
+        .await;
 }
 
 async fn send_socket_error(
@@ -16221,15 +15840,14 @@ async fn send_socket_error(
     status: StatusCode,
     message: &str,
 ) -> Result<(), axum::Error> {
-    let error = SocketError {
-        kind: "error",
+    let error = FrameSocketControlReply::Error {
         request_id,
         status: status.as_u16(),
         message: message.to_owned(),
         code: if is_unrenderable(message) {
-            Some("unrenderable")
+            Some("unrenderable".to_owned())
         } else if message == SUPERSEDED_MESSAGE {
-            Some("superseded")
+            Some("superseded".to_owned())
         } else {
             None
         },
@@ -16237,13 +15855,14 @@ async fn send_socket_error(
     socket
         .send(Message::Text(
             serde_json::to_string(&error)
-                .expect("SocketError is serializable")
+                .expect("FrameSocketControlReply is serializable")
                 .into(),
         ))
         .await
 }
 
 const SUPERSEDED_MESSAGE: &str = "superseded by a newer frame request";
+const SESSION_CLOSED_MESSAGE: &str = "frame session closed";
 
 #[derive(Clone, Debug)]
 struct PalaceNativeConfig {
@@ -16501,7 +16120,10 @@ impl PalaceNativeService {
 /// Owns the Palace admission boundary. Exactly one job may be in its serialized GPU stage, while
 /// one preceding job may finish CPU overlays/encoding concurrently. Pending work remains
 /// latest-only per session and interactive presentation outranks background refinement.
-async fn render_dispatcher(mut jobs: mpsc::Receiver<FrameJob>, palace_config: PalaceNativeConfig) {
+async fn render_dispatcher(
+    mut jobs: mpsc::Receiver<RenderDispatchCommand>,
+    palace_config: PalaceNativeConfig,
+) {
     let (completed_tx, mut completed_rx) = mpsc::unbounded_channel::<RenderCompletion>();
     let (stage_tx, mut stage_rx) = mpsc::unbounded_channel::<u64>();
     let palace_native = match PalaceNativeService::start(palace_config) {
@@ -16539,8 +16161,8 @@ async fn render_dispatcher(mut jobs: mpsc::Receiver<FrameJob>, palace_config: Pa
             break;
         }
         tokio::select! {
-            job = jobs.recv(), if input_open => match job {
-                Some(job) => {
+            command = jobs.recv(), if input_open => match command {
+                Some(RenderDispatchCommand::Render(job)) => {
                     let latest = latest_request.entry(job.session_id).or_insert(job.request_generation);
                     if job.request_generation < *latest {
                         let _ = job.response.send(Err(SUPERSEDED_MESSAGE.to_owned()));
@@ -16563,6 +16185,9 @@ async fn render_dispatcher(mut jobs: mpsc::Receiver<FrameJob>, palace_config: Pa
                         admit_pending(&mut pending, job);
                     }
                 }
+                Some(RenderDispatchCommand::Close(session_id)) => {
+                    close_render_session(&mut latest_request, &mut pending, session_id);
+                }
                 None => input_open = false,
             },
             Some(dispatch_id) = stage_rx.recv() => {
@@ -16580,6 +16205,15 @@ async fn render_dispatcher(mut jobs: mpsc::Receiver<FrameJob>, palace_config: Pa
             else => break,
         }
     }
+}
+
+fn close_render_session(
+    latest_request: &mut HashMap<SessionId, u64>,
+    pending: &mut PendingJobs,
+    session_id: SessionId,
+) {
+    latest_request.remove(&session_id);
+    pending.close(session_id);
 }
 
 /// The 3D detection markers for a frame: every requested overlay over the session's level-zero
@@ -16626,49 +16260,123 @@ fn refine_volume_frame(
 /// Materialize every camera-independent part of an immutable socket scene exactly once.
 /// `BinarySetVolumeScene` owns the revision boundary; channel or overlay edits install a new
 /// revision, while camera messages only clone these shared session/marker handles.
-fn prepare_volume_scene(job: &FrameJob) -> Result<PreparedVolumeScene, String> {
-    let mut session = job.captured_session.clone();
-    let markers = if let Some(session) = session.as_mut() {
-        job.movie_scene
-            .as_ref()
-            .map_or(Ok(()), |scene| movie_job::apply_scene(session, scene))?;
-        bind_instance_annotations(
-            session,
-            &job.sessions,
-            &job.annotations,
-            &job.annotation_roots,
-            job.movie_scene
-                .as_ref()
-                .map(|scene| scene.layers.as_slice()),
-        )?;
-        let overlays = job
-            .movie_scene
-            .as_ref()
-            .map(|scene| scene.object_overlays.as_slice())
-            .unwrap_or(&job.object_overlays);
-        let primary = session_object_markers(
-            session,
-            &job.features,
-            &job.feature_root,
-            overlays,
-            &job.selected_label_overlays,
-        )?;
-        let mut markers = (*primary).clone();
-        let peers = placed_instance_overlays(
-            session,
-            &job.features,
-            &job.annotation_roots,
-            &job.instance_overlays,
-        )?;
-        markers.layers.extend(peers.layers);
-        markers.points.extend(peers.points);
-        markers.segments.extend(peers.segments);
-        markers.masks.extend(peers.masks);
-        Arc::new(markers)
-    } else {
-        Arc::new(MarkerSet::default())
-    };
-    Ok(PreparedVolumeScene { session, markers })
+struct PreparedSceneBuilder<'a> {
+    sessions: &'a SessionStore,
+    annotations: &'a AnnotationStore,
+    annotation_roots: &'a HashMap<String, PathBuf>,
+    features: &'a FeatureStore,
+}
+
+impl PreparedSceneBuilder<'_> {
+    fn prepare(
+        &self,
+        mut session: Option<LocalSession>,
+        feature_root: &Path,
+        scene: Option<&newvolim_protocol::SceneSnapshot>,
+        object_overlays: &[ObjectOverlayRequest],
+        selected_label_overlays: &[SelectedLabel3dRequest],
+        instance_overlays: &[newvolim_protocol::ImageInstanceOverlays],
+    ) -> Result<PreparedScientificScene, String> {
+        let markers = if let Some(session) = session.as_mut() {
+            scene.map_or(Ok(()), |scene| movie_job::apply_scene(session, scene))?;
+            bind_instance_annotations(
+                session,
+                self.sessions,
+                self.annotations,
+                self.annotation_roots,
+                scene.map(|scene| scene.layers.as_slice()),
+            )?;
+            let overlays = scene
+                .map(|scene| scene.object_overlays.as_slice())
+                .unwrap_or(object_overlays);
+            let primary = session_object_markers(
+                session,
+                self.features,
+                feature_root,
+                overlays,
+                selected_label_overlays,
+            )?;
+            let mut markers = (*primary).clone();
+            let peers = placed_instance_overlays(
+                session,
+                self.features,
+                self.annotation_roots,
+                instance_overlays,
+            )?;
+            markers.layers.extend(peers.layers);
+            markers.points.extend(peers.points);
+            markers.segments.extend(peers.segments);
+            markers.masks.extend(peers.masks);
+            Arc::new(markers)
+        } else {
+            Arc::new(MarkerSet::default())
+        };
+        Ok(PreparedScientificScene { session, markers })
+    }
+}
+
+/// Frozen jobs already carry the exact annotation layers captured at submission. They still use
+/// the same prepared-scene boundary as interactive and thumbnail rendering; only the annotation
+/// provider differs from the live store.
+pub(crate) fn prepare_frozen_scientific_scene(
+    mut session: LocalSession,
+    scene: &newvolim_protocol::SceneSnapshot,
+    annotations: &[annotation_store::AnnotationLayer],
+    features: &FeatureStore,
+    feature_root: &Path,
+) -> Result<PreparedScientificScene, String> {
+    movie_job::apply_scene(&mut session, scene)?;
+    let visible = annotations
+        .iter()
+        .filter(|layer| {
+            scene
+                .layers
+                .iter()
+                .find(|state| {
+                    state.stable_key == format!("annotation:{}", layer.id)
+                        || state.stable_key == format!("annotation:primary:{}", layer.id)
+                })
+                .map_or(layer.visible, |state| state.visible)
+        })
+        .flat_map(|layer| layer.annotations.iter().cloned())
+        .collect::<Vec<_>>();
+    session
+        .set_qupath_annotations(&visible)
+        .map_err(|error| error.to_string())?;
+    let spacing = session
+        .portable_level_spacings()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .next()
+        .ok_or("prepared export needs level-zero spacing")?
+        .map(f64::from);
+    let markers = features.object_markers(
+        feature_root,
+        &scene.object_overlays,
+        spacing,
+        newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET,
+    )?;
+    Ok(PreparedScientificScene {
+        session: Some(session),
+        markers,
+    })
+}
+
+fn prepare_volume_scene(job: &FrameJob) -> Result<PreparedScientificScene, String> {
+    PreparedSceneBuilder {
+        sessions: &job.sessions,
+        annotations: &job.annotations,
+        annotation_roots: &job.annotation_roots,
+        features: &job.features,
+    }
+    .prepare(
+        job.captured_session.clone(),
+        &job.feature_root,
+        job.movie_scene.as_ref(),
+        &job.object_overlays,
+        &job.selected_label_overlays,
+        &job.instance_overlays,
+    )
 }
 
 fn start_render(
@@ -16965,6 +16673,13 @@ fn admit_pending(pending: &mut PendingJobs, job: FrameJob) {
 }
 
 impl PendingJobs {
+    fn close(&mut self, session_id: SessionId) {
+        self.order.retain(|queued| *queued != session_id);
+        if let Some(job) = self.by_session.remove(&session_id) {
+            let _ = job.response.send(Err(SESSION_CLOSED_MESSAGE.to_owned()));
+        }
+    }
+
     fn take_next(&mut self) -> Option<FrameJob> {
         let position = self
             .order
@@ -17032,6 +16747,149 @@ mod tests {
     };
     use tower::ServiceExt;
 
+    fn test_catalog(
+        datasets: HashMap<String, PathBuf>,
+        overlays: HashMap<String, PathBuf>,
+    ) -> Arc<RwLock<Arc<LiveCatalogSnapshot>>> {
+        let identity = CatalogIdentityIndex::build(&datasets, &overlays).unwrap_or_default();
+        Arc::new(RwLock::new(Arc::new(LiveCatalogSnapshot {
+            identity,
+            datasets,
+            overlays,
+            ..Default::default()
+        })))
+    }
+
+    #[test]
+    fn catalog_readers_observe_one_complete_snapshot_generation() {
+        fn snapshot(generation: u64) -> Arc<LiveCatalogSnapshot> {
+            let name = format!("dataset-{generation}");
+            let image = PathBuf::from(format!("/image/{generation}"));
+            let overlay = PathBuf::from(format!("/overlay/{generation}"));
+            let datasets = HashMap::from([(name.clone(), image)]);
+            let overlays = HashMap::from([(name.clone(), overlay)]);
+            Arc::new(LiveCatalogSnapshot {
+                identity: CatalogIdentityIndex::default(),
+                datasets,
+                overlays,
+                fingerprints: HashMap::from([(name, format!("fingerprint-{generation}"))]),
+                revision: generation,
+                ..Default::default()
+            })
+        }
+
+        fn assert_complete(snapshot: &LiveCatalogSnapshot) {
+            let generation = snapshot.revision;
+            let name = format!("dataset-{generation}");
+            assert_eq!(
+                snapshot.datasets.get(&name),
+                Some(&PathBuf::from(format!("/image/{generation}")))
+            );
+            assert_eq!(
+                snapshot.overlays.get(&name),
+                Some(&PathBuf::from(format!("/overlay/{generation}")))
+            );
+            assert_eq!(
+                snapshot.fingerprints.get(&name),
+                Some(&format!("fingerprint-{generation}"))
+            );
+            assert_eq!(snapshot.datasets.len(), 1);
+            assert_eq!(snapshot.overlays.len(), 1);
+            assert_eq!(snapshot.fingerprints.len(), 1);
+        }
+
+        let catalog = Arc::new(RwLock::new(snapshot(1)));
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let readers = (0..4)
+            .map(|_| {
+                let catalog = catalog.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..256 {
+                        let published = catalog.read().unwrap().clone();
+                        assert_complete(&published);
+                        std::thread::yield_now();
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        barrier.wait();
+        for generation in 2..=128 {
+            *catalog.write().unwrap() = snapshot(generation);
+            std::thread::yield_now();
+        }
+        for reader in readers {
+            reader.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn catalog_identity_index_resolves_legacy_and_opaque_ids_to_one_record() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("cells.ome.zarr");
+        let overlay = temporary.path().join("cells.features.ome.zarr");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&overlay).unwrap();
+        let index = CatalogIdentityIndex::build(
+            &HashMap::from([("cells".to_owned(), root.clone())]),
+            &HashMap::from([("cells".to_owned(), overlay.clone())]),
+        )
+        .unwrap();
+        let id = index.legacy_routes.get("cells").unwrap();
+        let (legacy_name, image_root, feature_root) = index.by_id.get(id).unwrap();
+        assert_eq!(legacy_name, "cells");
+        assert_eq!(image_root, &root);
+        assert_eq!(feature_root, &overlay);
+        assert_eq!(id, &dataset_identity::stable_dataset_id(&root).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn catalog_identity_accepts_two_routes_to_the_same_symlinked_store() {
+        use std::os::unix::fs::symlink;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let target = temporary.path().join("cells.ome.zarr");
+        std::fs::create_dir(&target).unwrap();
+        let first = temporary.path().join("first.ome.zarr");
+        let second = temporary.path().join("second.ome.zarr");
+        symlink(&target, &first).unwrap();
+        symlink(&target, &second).unwrap();
+
+        let index = CatalogIdentityIndex::build(
+            &HashMap::from([("first".to_owned(), first), ("second".to_owned(), second)]),
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(index.legacy_routes["first"], index.legacy_routes["second"]);
+        assert_eq!(index.by_id.len(), 1);
+        assert_eq!(index.by_id.values().next().unwrap().1, target);
+    }
+
+    fn discover_test_registry(
+        root: &Path,
+    ) -> (
+        HashMap<String, PathBuf>,
+        HashMap<String, PathBuf>,
+        PlateCatalog,
+    ) {
+        let root = root.canonicalize().unwrap();
+        let policy = LocalSourcePolicy::new([root.clone()]).unwrap();
+        let config = RegistryConfig {
+            sources: vec![CatalogSourceConfig {
+                id: "test".into(),
+                display_name: "Test".into(),
+                root: Some(root),
+                writable: true,
+            }],
+            policy,
+            ..Default::default()
+        };
+        let (datasets, overlays, plates, _) = build_incremental_registry(&config, true).unwrap();
+        (datasets, overlays, plates)
+    }
+
     fn write_placement_test_store(
         root: &std::path::Path,
         channels: usize,
@@ -17073,6 +16931,31 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn prepared_scene_builder_preserves_the_published_session_recipe() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("image.zarr");
+        write_placement_test_store(&root, 1, 1, [1.0; 3]);
+        let sessions = SessionStore::default();
+        let session = sessions.session_for("image", &root).unwrap();
+        let expected = session.layer_channels();
+        let annotations = AnnotationStore::default();
+        let features = FeatureStore::default();
+        let prepared = PreparedSceneBuilder {
+            sessions: &sessions,
+            annotations: &annotations,
+            annotation_roots: &HashMap::new(),
+            features: &features,
+        }
+        .prepare(Some(session), &root, None, &[], &[], &[])
+        .unwrap();
+        assert_eq!(prepared.session.unwrap().layer_channels(), expected);
+        assert!(prepared.markers.points.is_empty());
+        assert!(prepared.markers.segments.is_empty());
+        assert!(prepared.markers.masks.is_empty());
+    }
+
     #[test]
     fn request_scoped_recipes_and_captured_poses_are_independent() {
         let temp = tempfile::tempdir().unwrap();
@@ -17128,18 +17011,79 @@ mod tests {
 
     #[test]
     fn dataset_revision_cache_is_shared_by_view_scopes() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("image.zarr");
+        std::fs::create_dir(&root).unwrap();
+        let dataset = dataset_identity::stable_dataset_id(&root).unwrap().0;
         let store = SessionStore::default();
         store
             .revisions
             .lock()
             .unwrap()
-            .insert("image".into(), "known-content".into());
-        let missing = Path::new("/this/path/must/not/be-read-for-a-cached-revision");
+            .insert(dataset.clone(), "known-content".into());
         let revision = REQUEST_VIEW_SCOPE.sync_scope(Some("tab-one".into()), || {
-            store.revision_for("image", missing)
+            store.revision_for(&dataset, &root)
         });
         assert_eq!(revision.unwrap(), "known-content");
         assert_eq!(store.revisions.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn scoped_sessions_are_evicted_by_dataset_identity_even_when_root_is_replaced() {
+        let temp = tempfile::tempdir().unwrap();
+        let old = temp.path().join("old.zarr");
+        let replacement = temp.path().join("replacement.zarr");
+        write_placement_test_store(&old, 1, 1, [1.; 3]);
+        write_placement_test_store(&replacement, 1, 1, [1.; 3]);
+        let store = SessionStore::default();
+        REQUEST_VIEW_SCOPE.sync_scope(Some("tab".into()), || {
+            store.session_for("image", &old).unwrap();
+        });
+        let dataset = dataset_identity::stable_dataset_id(&old).unwrap();
+        let session_key = format!("tab\0{dataset}");
+        assert!(store.sessions.lock().unwrap().contains_key(&session_key));
+        let (removed, _) = store.evict_dataset(dataset.as_str(), &replacement).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!store.sessions.lock().unwrap().contains_key(&session_key));
+    }
+
+    #[test]
+    fn session_reuse_proves_the_current_publication_revision() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("image.zarr");
+        write_placement_test_store(&root, 1, 1, [1.; 3]);
+        let store = SessionStore::default();
+        let first = REQUEST_VIEW_SCOPE.sync_scope(Some("tab".into()), || {
+            store.session_for("image", &root).unwrap()
+        });
+        let first_revision = first.layer_channels()[0].source_revision.clone();
+        let dataset = dataset_identity::stable_dataset_id(&root).unwrap();
+        store.dataset_versions.bump(dataset.as_str()).unwrap();
+        store.revisions.lock().unwrap().remove("image");
+        let second = REQUEST_VIEW_SCOPE.sync_scope(Some("tab".into()), || {
+            store.session_for("image", &root).unwrap()
+        });
+        assert_ne!(second.layer_channels()[0].source_revision, first_revision);
+    }
+
+    #[test]
+    fn same_path_fingerprint_change_is_a_new_publication() {
+        let path = PathBuf::from("/dataset/image.zarr");
+        let datasets = HashMap::from([("image".to_owned(), path)]);
+        assert!(dataset_publication_changed(
+            "image",
+            &datasets,
+            &datasets,
+            &HashMap::from([("image".to_owned(), "revision-a".to_owned())]),
+            &HashMap::from([("image".to_owned(), "revision-b".to_owned())]),
+        ));
+        assert!(!dataset_publication_changed(
+            "image",
+            &datasets,
+            &datasets,
+            &HashMap::from([("image".to_owned(), "revision-a".to_owned())]),
+            &HashMap::from([("image".to_owned(), "revision-a".to_owned())]),
+        ));
     }
 
     #[tokio::test]
@@ -17152,12 +17096,10 @@ mod tests {
         let (render_queue, _receiver) = mpsc::channel(1);
         let (jobs, auth) = test_services();
         let state = AppState {
-            datasets: Arc::new(RwLock::new(HashMap::from([
-                ("A".into(), a.clone()),
-                ("B".into(), b.clone()),
-            ]))),
-            dataset_entries: Arc::new(Vec::new().into()),
-            overlays: Arc::new(RwLock::new(HashMap::new())),
+            catalog: test_catalog(
+                HashMap::from([("A".into(), a.clone()), ("B".into(), b.clone())]),
+                HashMap::new(),
+            ),
             catalog_scan: CatalogScanCoordinator::default(),
             registry_config: RegistryConfig::default(),
             render_queue,
@@ -17379,20 +17321,10 @@ mod tests {
         .unwrap();
         std::fs::write(
             overlay.join("tracking/cells/tracking-summary.json"),
-            r#"{"counts":{"tracks":7,"detections":40}}"#,
+            r#"{"counts":{"tracks":7,"detections":40},"outputs":{"detections":"objects.parquet"}}"#,
         )
         .unwrap();
-        let policy = LocalSourcePolicy::new([allowed.path().to_owned()]).unwrap();
-        let roots = vec![allowed.path().canonicalize().unwrap()];
-        let mut datasets = parse_dataset_registry(Vec::new(), roots.clone(), &[], &policy).unwrap();
-        let overlays = register_overlays(&mut datasets, &roots, &policy);
-        let sources = vec![CatalogSourceConfig {
-            id: "test".into(),
-            display_name: "Test".into(),
-            root: Some(roots[0].clone()),
-            writable: true,
-        }];
-        let catalog = discover_plate_catalog(&sources);
+        let (datasets, overlays, catalog) = discover_test_registry(allowed.path());
         assert_eq!(catalog.records.len(), 1);
         assert_eq!(catalog.records[0].summary.source_id, "test");
         assert_eq!(
@@ -17452,7 +17384,6 @@ mod tests {
             &allowed.path().join("results/escape"),
             foreign.to_str().unwrap(),
         );
-        let policy = LocalSourcePolicy::new([allowed.path().to_owned()]).unwrap();
         let roots = vec![allowed.path().canonicalize().unwrap()];
         std::fs::create_dir_all(good.join("labels/cells")).unwrap();
         std::fs::write(
@@ -17460,13 +17391,14 @@ mod tests {
             r#"{"multiscales":[{"datasets":[{"path":"0"}]}]}"#,
         )
         .unwrap();
-        let mut datasets = parse_dataset_registry(Vec::new(), roots.clone(), &[], &policy).unwrap();
+        let policy = LocalSourcePolicy::new([allowed.path().to_owned()]).unwrap();
+        let datasets = parse_dataset_registry(Vec::new(), roots.clone(), &[], &policy).unwrap();
         assert_eq!(
             datasets.len(),
             1,
             "an overlay and its labels are not images"
         );
-        let overlays = register_overlays(&mut datasets, &roots, &policy);
+        let (datasets, overlays, _) = discover_test_registry(allowed.path());
         assert_eq!(overlays.len(), 1);
         let (name, overlay_root) = overlays.iter().next().unwrap();
         assert_eq!(overlay_root, &good.canonicalize().unwrap());
@@ -17579,6 +17511,59 @@ mod tests {
     }
 
     #[test]
+    fn ngff_node_classifier_is_shared_across_v2_v3_images_overlays_and_arrays() {
+        let root = tempfile::tempdir().unwrap();
+        let image_v2 = root.path().join("image-v2.ome.zarr");
+        let image_v3 = root.path().join("image-v3.ome.zarr");
+        let overlay = root.path().join("measurements.ome.zarr");
+        let array = root.path().join("image-v3.ome.zarr/0");
+        for directory in [&image_v2, &image_v3, &overlay, &array] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        std::fs::write(
+            image_v2.join(".zattrs"),
+            r#"{"multiscales":[{"datasets":[{"path":"0"}]}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            image_v3.join("zarr.json"),
+            r#"{"node_type":"group","attributes":{"ome":{"multiscales":[{"datasets":[{"path":"0"}]}]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            array.join("zarr.json"),
+            r#"{"node_type":"array","attributes":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            overlay.join("zarr.json"),
+            r#"{"node_type":"group","attributes":{"overlay":{"version":1,"source":"../image-v2.ome.zarr"}}}"#,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            NgffNodeClassifier::classify(&image_v2).unwrap().kind,
+            NgffNodeKind::Image
+        ));
+        assert!(matches!(
+            NgffNodeClassifier::classify(&image_v3).unwrap().kind,
+            NgffNodeKind::Image
+        ));
+        assert!(matches!(
+            NgffNodeClassifier::classify(&array).unwrap().kind,
+            NgffNodeKind::Array
+        ));
+        let classified = NgffNodeClassifier::classify(&overlay).unwrap();
+        let NgffNodeKind::Overlay {
+            source: Some(source),
+        } = classified.kind
+        else {
+            panic!("overlay was not classified")
+        };
+        assert_eq!(source, image_v2.canonicalize().unwrap());
+    }
+
+    #[test]
     #[ignore = "diagnostic for an explicitly supplied real catalog root"]
     fn unified_catalog_matches_legacy_discovery_on_requested_root() {
         let root = std::env::var_os("ROZT_CATALOG_COMPARE_ROOT")
@@ -17606,26 +17591,6 @@ mod tests {
             "legacy={} unified={} first missing={missing:#?}",
             legacy_paths.len(),
             unified_paths.len()
-        );
-        let legacy_overlays = discover_overlays(source.root.as_ref().unwrap())
-            .unwrap()
-            .into_iter()
-            .collect::<HashSet<_>>();
-        let unified_overlays = unified
-            .overlays
-            .into_iter()
-            .map(|overlay| overlay.root)
-            .collect::<HashSet<_>>();
-        let missing = legacy_overlays
-            .difference(&unified_overlays)
-            .take(50)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            legacy_overlays,
-            unified_overlays,
-            "legacy overlays={} unified overlays={} first missing={missing:#?}",
-            legacy_overlays.len(),
-            unified_overlays.len()
         );
     }
 
@@ -18790,6 +18755,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closing_render_session_prunes_pending_work_explicitly() {
+        let (sender, receiver) = oneshot::channel();
+        let mut pending = PendingJobs::default();
+        admit_pending(&mut pending, test_job(42, sender));
+        let mut latest = HashMap::from([(SessionId(42), 17), (SessionId(7), 3)]);
+        close_render_session(&mut latest, &mut pending, SessionId(42));
+        assert_eq!(latest, HashMap::from([(SessionId(7), 3)]));
+        assert!(pending.by_session.is_empty());
+        assert!(pending.order.is_empty());
+        assert!(matches!(
+            receiver.await.unwrap(),
+            Err(message) if message == SESSION_CLOSED_MESSAGE
+        ));
+    }
+
+    #[tokio::test]
     async fn pending_interaction_outranks_settled_work_and_refinement_cannot_replace_it() {
         let mut pending = PendingJobs::default();
         let (settled_sender, _settled_receiver) = oneshot::channel();
@@ -18903,14 +18884,10 @@ mod tests {
     }
 
     #[test]
-    fn browser_dataset_list_is_name_only_and_deterministic() {
-        let mut datasets = HashMap::new();
-        datasets.insert("zeta".to_owned(), PathBuf::from("/private/zeta.ome.zarr"));
-        datasets.insert("alpha".to_owned(), PathBuf::from("/private/alpha.ome.zarr"));
-        let mut names: Vec<_> = datasets.keys().cloned().collect();
-        names.sort_unstable();
+    fn canonical_dataset_list_never_serializes_the_legacy_name_array() {
         let json = serde_json::to_value(DatasetList {
-            datasets: names,
+            records: Vec::new(),
+            legacy_datasets: vec!["alpha".into(), "zeta".into()],
             sources: Vec::new(),
             entries: Vec::new(),
             metadata_keys: Vec::new(),
@@ -18921,7 +18898,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             json,
-            serde_json::json!({"datasets": ["alpha", "zeta"], "sources": [], "entries": [], "metadataKeys": [], "plates": [], "catalogRevision": 0, "scan": {"catalogRevision":0,"running":false,"mode":"incremental","phase":"idle","startedAtMs":null,"completedAtMs":null,"elapsedMs":null,"datasets":0,"metadataReused":0,"metadataLoaded":0}})
+            serde_json::json!({"records": [], "sources": [], "entries": [], "metadataKeys": [], "plates": [], "catalogRevision": 0, "scan": {"catalogRevision":0,"running":false,"mode":"incremental","phase":"idle","startedAtMs":null,"completedAtMs":null,"elapsedMs":null,"datasets":0,"metadataReused":0,"metadataLoaded":0}})
         );
         assert!(!json.to_string().contains("private"));
     }
@@ -18929,6 +18906,7 @@ mod tests {
     #[test]
     fn catalog_entries_round_trip_when_empty_overlay_lists_are_omitted() {
         let entry = DatasetListEntry {
+            dataset_id: newvolim_protocol::DatasetId("image".into()),
             name: "image".into(),
             source_id: "source".into(),
             path: vec!["image.ome.zarr".into()],
@@ -19116,9 +19094,7 @@ mod tests {
         auth.add_user("viewer", "password1", true).unwrap();
         auth.add_user("editor", "password2", false).unwrap();
         let state = AppState {
-            datasets: Arc::new(RwLock::new(HashMap::new())),
-            dataset_entries: Arc::new(Vec::new().into()),
-            overlays: Arc::new(RwLock::new(HashMap::new())),
+            catalog: test_catalog(HashMap::new(), HashMap::new()),
             catalog_scan: CatalogScanCoordinator::default(),
             registry_config: RegistryConfig::default(),
             render_queue,
@@ -19260,12 +19236,10 @@ mod tests {
         let (render_queue, _receiver) = mpsc::channel(1);
         let (jobs, auth) = test_services();
         let state = AppState {
-            datasets: Arc::new(RwLock::new(HashMap::from([(
-                "em".to_owned(),
-                dataset.path().to_owned(),
-            )]))),
-            dataset_entries: Arc::new(Vec::new().into()),
-            overlays: Arc::new(RwLock::new(HashMap::new())),
+            catalog: test_catalog(
+                HashMap::from([("em".to_owned(), dataset.path().to_owned())]),
+                HashMap::new(),
+            ),
             catalog_scan: CatalogScanCoordinator::default(),
             registry_config: RegistryConfig::default(),
             render_queue,
@@ -19403,12 +19377,10 @@ mod tests {
         let (render_queue, _receiver) = mpsc::channel(1);
         let (jobs, auth) = test_services();
         let state = AppState {
-            datasets: Arc::new(RwLock::new(HashMap::from([(
-                "em".to_owned(),
-                dataset.path().to_owned(),
-            )]))),
-            dataset_entries: Arc::new(Vec::new().into()),
-            overlays: Arc::new(RwLock::new(HashMap::new())),
+            catalog: test_catalog(
+                HashMap::from([("em".to_owned(), dataset.path().to_owned())]),
+                HashMap::new(),
+            ),
             catalog_scan: CatalogScanCoordinator::default(),
             registry_config: RegistryConfig::default(),
             render_queue,
@@ -19522,15 +19494,16 @@ mod tests {
         let (render_queue, _receiver) = mpsc::channel(1);
         let (jobs, auth) = test_services();
         let state = AppState {
-            datasets: Arc::new(RwLock::new(HashMap::from([(
-                "cells3d".to_owned(),
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../test-data/cells3d-anisotropic.ome.zarr")
-                    .canonicalize()
-                    .unwrap(),
-            )]))),
-            dataset_entries: Arc::new(Vec::new().into()),
-            overlays: Arc::new(RwLock::new(HashMap::new())),
+            catalog: test_catalog(
+                HashMap::from([(
+                    "cells3d".to_owned(),
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../test-data/cells3d-anisotropic.ome.zarr")
+                        .canonicalize()
+                        .unwrap(),
+                )]),
+                HashMap::new(),
+            ),
             catalog_scan: CatalogScanCoordinator::default(),
             registry_config: RegistryConfig::default(),
             render_queue,
@@ -19618,9 +19591,10 @@ mod tests {
         let (jobs, auth) = test_services();
         let app = app_router(
             AppState {
-                datasets: Arc::new(RwLock::new(HashMap::from([("cells3d".to_owned(), root)]))),
-                dataset_entries: Arc::new(Vec::new().into()),
-                overlays: Arc::new(RwLock::new(HashMap::new())),
+                catalog: test_catalog(
+                    HashMap::from([("cells3d".to_owned(), root)]),
+                    HashMap::new(),
+                ),
                 catalog_scan: CatalogScanCoordinator::default(),
                 registry_config: RegistryConfig::default(),
                 render_queue,
@@ -19715,12 +19689,10 @@ mod tests {
             let (render_queue, _receiver) = mpsc::channel(1);
             let (jobs, auth) = test_services();
             AppState {
-                datasets: Arc::new(RwLock::new(HashMap::from([(
-                    "cells3d".to_owned(),
-                    root.clone(),
-                )]))),
-                dataset_entries: Arc::new(Vec::new().into()),
-                overlays: Arc::new(RwLock::new(HashMap::new())),
+                catalog: test_catalog(
+                    HashMap::from([("cells3d".to_owned(), root.clone())]),
+                    HashMap::new(),
+                ),
                 catalog_scan: CatalogScanCoordinator::default(),
                 registry_config: RegistryConfig::default(),
                 render_queue,
@@ -19802,9 +19774,10 @@ mod tests {
         let (render_queue, _receiver) = mpsc::channel(1);
         let (jobs, auth) = test_services();
         let state = AppState {
-            datasets: Arc::new(RwLock::new(HashMap::from([("cells3d".to_owned(), root)]))),
-            dataset_entries: Arc::new(Vec::new().into()),
-            overlays: Arc::new(RwLock::new(HashMap::new())),
+            catalog: test_catalog(
+                HashMap::from([("cells3d".to_owned(), root)]),
+                HashMap::new(),
+            ),
             catalog_scan: CatalogScanCoordinator::default(),
             registry_config: RegistryConfig::default(),
             render_queue,
@@ -19983,15 +19956,10 @@ mod tests {
         let (render_queue, _receiver) = mpsc::channel(1);
         let (jobs, auth) = test_services();
         let state = AppState {
-            datasets: Arc::new(RwLock::new(HashMap::from([(
-                "review".into(),
-                source.clone(),
-            )]))),
-            dataset_entries: Arc::new(Vec::new().into()),
-            overlays: Arc::new(RwLock::new(HashMap::from([(
-                "review".into(),
-                overlay.clone(),
-            )]))),
+            catalog: test_catalog(
+                HashMap::from([("review".into(), source.clone())]),
+                HashMap::from([("review".into(), overlay.clone())]),
+            ),
             catalog_scan: CatalogScanCoordinator::default(),
             registry_config: RegistryConfig::default(),
             render_queue,
@@ -20062,9 +20030,7 @@ mod tests {
         let (render_queue, _receiver) = mpsc::channel(1);
         let (jobs, auth) = test_services();
         let state = AppState {
-            datasets: Arc::new(RwLock::new(HashMap::from([("cells3d".into(), root)]))),
-            dataset_entries: Arc::new(Vec::new().into()),
-            overlays: Arc::new(RwLock::new(HashMap::new())),
+            catalog: test_catalog(HashMap::from([("cells3d".into(), root)]), HashMap::new()),
             catalog_scan: CatalogScanCoordinator::default(),
             registry_config: RegistryConfig::default(),
             render_queue,
@@ -20241,9 +20207,10 @@ mod tests {
         ));
         let (jobs, auth) = test_services();
         let state = AppState {
-            datasets: Arc::new(RwLock::new(HashMap::from([("cells3d".to_owned(), root)]))),
-            dataset_entries: Arc::new(Vec::new().into()),
-            overlays: Arc::new(RwLock::new(HashMap::new())),
+            catalog: test_catalog(
+                HashMap::from([("cells3d".to_owned(), root)]),
+                HashMap::new(),
+            ),
             catalog_scan: CatalogScanCoordinator::default(),
             registry_config: RegistryConfig::default(),
             render_queue,
@@ -20433,12 +20400,10 @@ mod tests {
         let sessions =
             SessionStore::default().with_physical_state(Some(persistence.path().to_owned()));
         let state = AppState {
-            datasets: Arc::new(RwLock::new(HashMap::from([(
-                "surface".into(),
-                root.clone(),
-            )]))),
-            dataset_entries: Arc::new(Vec::new().into()),
-            overlays: Arc::new(RwLock::new(HashMap::new())),
+            catalog: test_catalog(
+                HashMap::from([("surface".into(), root.clone())]),
+                HashMap::new(),
+            ),
             catalog_scan: CatalogScanCoordinator::default(),
             registry_config: RegistryConfig::default(),
             render_queue,

@@ -6,10 +6,16 @@
 
 use std::{
     collections::BTreeMap,
+    fs::{File, OpenOptions},
+    io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 
+use fs2::FileExt;
 use newvolim_protocol::DatasetVersion;
 use serde::{Deserialize, Serialize};
 
@@ -57,20 +63,7 @@ impl DatasetVersionStore {
     pub fn open(state_root: Option<&Path>) -> Result<Self, String> {
         let file = state_root.map(|root| root.join("dataset-versions.json"));
         let persisted = match file.as_deref() {
-            Some(path) if path.is_file() => {
-                let bytes = std::fs::read(path)
-                    .map_err(|error| format!("read {}: {error}", path.display()))?;
-                let value: PersistedVersions = serde_json::from_slice(&bytes)
-                    .map_err(|error| format!("decode {}: {error}", path.display()))?;
-                if value.schema_version != SCHEMA_VERSION {
-                    return Err(format!(
-                        "unsupported dataset-version schema {} in {}",
-                        value.schema_version,
-                        path.display()
-                    ));
-                }
-                value
-            }
+            Some(path) if path.is_file() => decode(path)?,
             _ => PersistedVersions::default(),
         };
         Ok(Self {
@@ -94,6 +87,8 @@ impl DatasetVersionStore {
             .inner
             .lock()
             .map_err(|_| "dataset version store lock was poisoned".to_owned())?;
+        let _disk_lock = lock_disk(&inner)?;
+        refresh_from_disk(&mut inner)?;
         let previous = inner.persisted.clone();
         let mut changed = false;
         let mut resolved = BTreeMap::new();
@@ -127,6 +122,8 @@ impl DatasetVersionStore {
             .inner
             .lock()
             .map_err(|_| "dataset version store lock was poisoned".to_owned())?;
+        let _disk_lock = lock_disk(&inner)?;
+        refresh_from_disk(&mut inner)?;
         if !force_new {
             if let Some(version) = inner.persisted.versions.get(dataset).copied() {
                 return Ok(version);
@@ -144,6 +141,48 @@ impl DatasetVersionStore {
     }
 }
 
+fn decode(path: &Path) -> Result<PersistedVersions, String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    let value: PersistedVersions = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("decode {}: {error}", path.display()))?;
+    if value.schema_version != SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported dataset-version schema {} in {}",
+            value.schema_version,
+            path.display()
+        ));
+    }
+    Ok(value)
+}
+
+fn lock_disk(inner: &Inner) -> Result<Option<File>, String> {
+    let Some(file) = inner.file.as_deref() else {
+        return Ok(None);
+    };
+    let parent = file
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", file.display()))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("create {}: {error}", parent.display()))?;
+    let lock_path = parent.join("dataset-versions.lock");
+    let lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| format!("open {}: {error}", lock_path.display()))?;
+    lock.lock_exclusive()
+        .map_err(|error| format!("lock {}: {error}", lock_path.display()))?;
+    Ok(Some(lock))
+}
+
+fn refresh_from_disk(inner: &mut Inner) -> Result<(), String> {
+    if let Some(file) = inner.file.as_deref().filter(|path| path.is_file()) {
+        inner.persisted = decode(file)?;
+    }
+    Ok(())
+}
+
 fn save(inner: &Inner) -> Result<(), String> {
     let Some(file) = inner.file.as_deref() else {
         return Ok(());
@@ -153,12 +192,30 @@ fn save(inner: &Inner) -> Result<(), String> {
         .ok_or_else(|| format!("{} has no parent directory", file.display()))?;
     std::fs::create_dir_all(parent)
         .map_err(|error| format!("create {}: {error}", parent.display()))?;
-    let temporary = file.with_extension("json.tmp");
+    static TEMPORARY_ID: AtomicU64 = AtomicU64::new(0);
+    let temporary = parent.join(format!(
+        ".dataset-versions.{}.{}.tmp",
+        std::process::id(),
+        TEMPORARY_ID.fetch_add(1, Ordering::Relaxed)
+    ));
     let bytes = serde_json::to_vec_pretty(&inner.persisted).map_err(|error| error.to_string())?;
-    std::fs::write(&temporary, bytes)
+    let mut output = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)
+        .map_err(|error| format!("create {}: {error}", temporary.display()))?;
+    output
+        .write_all(&bytes)
         .map_err(|error| format!("write {}: {error}", temporary.display()))?;
+    output
+        .sync_all()
+        .map_err(|error| format!("sync {}: {error}", temporary.display()))?;
+    drop(output);
     std::fs::rename(&temporary, file)
-        .map_err(|error| format!("publish {}: {error}", file.display()))
+        .map_err(|error| format!("publish {}: {error}", file.display()))?;
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| format!("sync {}: {error}", parent.display()))
 }
 
 #[cfg(test)]
@@ -180,5 +237,18 @@ mod tests {
         let reopened = DatasetVersionStore::open(Some(directory.path())).unwrap();
         assert_eq!(reopened.version("a").unwrap(), a2);
         assert_eq!(reopened.version("b").unwrap(), b1);
+    }
+
+    #[test]
+    fn independent_store_handles_refresh_under_the_disk_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = DatasetVersionStore::open(Some(directory.path())).unwrap();
+        let second = DatasetVersionStore::open(Some(directory.path())).unwrap();
+        let a1 = first.version("a").unwrap();
+        let b1 = second.version("b").unwrap();
+        let a2 = first.bump("a").unwrap();
+        assert!(b1.0 > a1.0);
+        assert!(a2.0 > b1.0);
+        assert_eq!(second.version("a").unwrap(), a2);
     }
 }

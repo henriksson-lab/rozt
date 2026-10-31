@@ -23,7 +23,7 @@ use newvolim_io::{
     read_local_exact_timeline, select_timeline_index, CoordinateTransformation, DatasetMetadata,
     MetadataError, Multiscale, TimeSelectionPolicy,
 };
-use newvolim_protocol::ImageInstanceDisplayState;
+use newvolim_protocol::{DatasetVersion, ImageInstanceDisplayState, PinnedDatasetVersion};
 use newvolim_render::{
     annotation_overlay, native_layer_descriptors, AnnotationOverlay, ImageLayerRenderRequest,
     LayerRenderError, LayerRenderLimits, LayerRenderPlan, NativeLayerDescriptor,
@@ -533,6 +533,7 @@ struct LayerDataset {
     metadata: DatasetMetadata,
     instance_id: String,
     dataset_id: String,
+    publication: PinnedDatasetVersion,
     source_revision: String,
     source_transform: LayerTransform,
     /// Unit conversion into the reference scene; original NGFF metadata is untouched.
@@ -540,6 +541,11 @@ struct LayerDataset {
     timeline: Vec<f64>,
     time_unit: Option<String>,
     time_visible: bool,
+}
+
+fn default_publication() -> PinnedDatasetVersion {
+    PinnedDatasetVersion::try_from(DatasetVersion(1))
+        .expect("the compatibility publication is nonzero")
 }
 
 /// Number of times a WGPU device has actually been acquired in this process.
@@ -568,6 +574,26 @@ impl LocalSession {
 
     pub fn dataset_pixels(&self) -> DatasetPixels {
         self.pixels.clone()
+    }
+
+    /// Complete immutable source identity for cache and chunk-request boundaries.  Layer IDs are
+    /// scene-local and may be reused after a tab rebuild, so the authored instance ID and pinned
+    /// publication are both part of the identity.
+    pub fn source_identity(
+        &self,
+        layer_id: LayerId,
+        timepoint: u32,
+    ) -> Result<newvolim_protocol::SourceIdentity, SessionError> {
+        let source = self.layer_datasets.get(&layer_id).ok_or_else(|| {
+            SessionError::LayerSource(format!("scene has no image layer {}", layer_id.0))
+        })?;
+        Ok(newvolim_protocol::SourceIdentity {
+            dataset_id: newvolim_protocol::DatasetId(source.dataset_id.clone()),
+            publication: source.publication,
+            source_revision: source.source_revision.clone(),
+            layer_instance: source.instance_id.clone(),
+            timepoint,
+        })
     }
 
     /// One WGPU device shared by every portable route of this server context.
@@ -684,37 +710,7 @@ pub struct PalacePhysicalRay {
     pub physical_distance_per_palace_unit: f64,
 }
 
-/// One image layer's channels as the UI shows and edits them.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LayerChannelSummary {
-    pub layer_id: u64,
-    pub instance_id: String,
-    pub dataset_id: String,
-    pub source_revision: String,
-    pub source_path: String,
-    pub name: String,
-    pub visible: bool,
-    pub transform: LayerTransform,
-    pub source_transform: LayerTransform,
-    pub channels: Vec<ChannelSummary>,
-    /// Pyramid, chunking and what they permit; `None` when the metadata cannot be assessed.
-    pub storage: Option<StorageBudget>,
-}
-
-/// One channel's transfer state: the source channel index it reads and its display intent.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChannelSummary {
-    pub source_index: usize,
-    pub label: Option<String>,
-    pub enabled: bool,
-    pub color_srgb: [u8; 3],
-    pub window_start: f64,
-    pub window_end: f64,
-    pub opacity: f32,
-    pub inverted: bool,
-}
+pub use newvolim_protocol::{ChannelSummary, LayerChannelSummary};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PalaceNativeScalarChannel {
@@ -1021,6 +1017,7 @@ impl LocalSession {
                 metadata,
                 instance_id: "primary".into(),
                 dataset_id: String::new(),
+                publication: default_publication(),
                 source_revision: String::new(),
                 source_transform,
                 scene_unit_scale: [1.; 3],
@@ -1040,10 +1037,26 @@ impl LocalSession {
         dataset_id: impl Into<String>,
         source_revision: impl Into<String>,
     ) -> Result<(), SessionError> {
+        self.bind_image_layer_source_identity(
+            layer_id,
+            dataset_id,
+            default_publication(),
+            source_revision,
+        )
+    }
+
+    pub fn bind_image_layer_source_identity(
+        &mut self,
+        layer_id: LayerId,
+        dataset_id: impl Into<String>,
+        publication: PinnedDatasetVersion,
+        source_revision: impl Into<String>,
+    ) -> Result<(), SessionError> {
         let source = self.layer_datasets.get_mut(&layer_id).ok_or_else(|| {
             SessionError::LayerSource(format!("scene has no image layer {}", layer_id.0))
         })?;
         source.dataset_id = dataset_id.into();
+        source.publication = publication;
         source.source_revision = source_revision.into();
         Ok(())
     }
@@ -1074,6 +1087,23 @@ impl LocalSession {
         &mut self,
         root: impl AsRef<Path>,
         dataset_id: String,
+        source_revision: String,
+        requested_instance_id: String,
+    ) -> Result<LayerId, SessionError> {
+        self.add_portable_image_layer_instance_with_publication(
+            root,
+            dataset_id,
+            default_publication(),
+            source_revision,
+            requested_instance_id,
+        )
+    }
+
+    pub fn add_portable_image_layer_instance_with_publication(
+        &mut self,
+        root: impl AsRef<Path>,
+        dataset_id: String,
+        publication: PinnedDatasetVersion,
         source_revision: String,
         requested_instance_id: String,
     ) -> Result<LayerId, SessionError> {
@@ -1163,6 +1193,7 @@ impl LocalSession {
                 metadata,
                 instance_id,
                 dataset_id,
+                publication,
                 source_revision,
                 source_transform,
                 scene_unit_scale,
@@ -1425,6 +1456,11 @@ impl LocalSession {
     }
 
     pub fn layer_channels(&self) -> Vec<LayerChannelSummary> {
+        let transform = |value: LayerTransform| newvolim_protocol::LayerTransformValue {
+            scale: value.scale,
+            translation: value.translation,
+            placement: value.placement,
+        };
         self.scene
             .layers()
             .iter()
@@ -1448,10 +1484,11 @@ impl LocalSession {
                         .unwrap_or_default(),
                     name: layer.name.clone(),
                     visible: layer.visible && source.is_none_or(|source| source.time_visible),
-                    transform: layer.transform,
+                    transform: transform(layer.transform),
                     source_transform: source
                         .map(|source| source.source_transform)
-                        .unwrap_or(layer.transform),
+                        .map(transform)
+                        .unwrap_or_else(|| transform(layer.transform)),
                     storage: self.layer_storage_budget(layer.id).ok(),
                     channels: layer
                         .channels

@@ -1,9 +1,8 @@
 # ROZT correctness-by-design and reuse audit
 
-Status: read-only architecture audit, 2026-10-30. This follows the first unification pass recorded in
-`ROZT_UNIFICATION_AUDIT.md`. Three parallel audits examined UI ownership, server rendering/data
-publication, and protocol/jobs/catalog architecture. No implementation changes were made as part of
-this audit.
+Status: architecture audit, 2026-10-30; implementation reconciliation appended 2026-10-31. This
+follows the first unification pass recorded in `ROZT_UNIFICATION_AUDIT.md`. Three parallel audits
+examined UI ownership, server rendering/data publication, and protocol/jobs/catalog architecture.
 
 ## Executive summary
 
@@ -432,3 +431,57 @@ Prefer a small number of state-machine and transaction tests over broad UI repla
 - Every render semantic is consumed exactly once by the backend or final compositor.
 - A dropped cache fetch releases its claim and wakes waiters.
 - Full scan, incremental scan, and publication classify the same NGFF fixture identically.
+
+## 2026-10-31 implementation-status appendix
+
+This appendix audits the current tree against every numbered finding and P2 hardening item above.
+“Implemented” means the correctness boundary described by the finding has one production authority
+and focused invariant coverage. It does not mean that every large module has reached its ideal final
+size or that private/external wire bodies can never be represented opaquely at an explicit adapter.
+
+| # | Status | Current authority/evidence | Boundary/assumption |
+|---|---|---|---|
+| 1 | **Implemented** | `DatasetPublication` is a durable, idempotent outbox intent; separate-output jobs cannot become `Succeeded` before acknowledgement. `LiveCatalogSnapshot` replaces all catalog maps as one `Arc`. Job/publication documents use stable sidecar locks, unique `create_new` temporaries, file sync, atomic rename, and parent-directory sync (`job_store.rs`, `main.rs`). | The catalogue acknowledges only after installing the publication; recovery replays the same idempotent path. |
+| 2 | **Implemented** | Opaque stable `DatasetId`, canonical `DatasetRecord`, `CatalogIdentityIndex`, nonzero publication versions, fingerprints, and root/revision checks replace presentation slugs as internal identity (`newvolim-protocol`, catalog/session code in `main.rs`). | An external writer must publish immutable data or call the invalidation/publication API; silently rewriting chunks in place is outside ROZT's observable contract. |
+| 3 | **Implemented** | Workspace identity is token + opaque dataset ID + nonzero publication + source revision. `DatasetWorkspace`, `DatasetCommandBus`, and domain owners reject stale completions, including close/reopen and same-name/new-publication cases (`dataset_workspace.rs`, `tab_workspace.rs`, `app/dataset_workspace.rs`). | Presentation names remain UI adapters only. |
+| 4 | **Implemented** | `AnalysisStore` uses exhaustive `AnalysisQueryKey` variants and `PlateStore` uses typed plate/field/display/generation keys; both own token-at-commit lifecycles and stale-result tests (`request_store.rs`, `plate_store.rs`). | Serialized URLs are outputs of keys, never request identity. |
+| 5 | **Implemented** | `JobStateMachine::apply` is the lifecycle authority. Durable cancellation/cleanup intents, output reservations, and batch journals predeclare every child, reserve all outputs before persistence, mark the batch committed before launch, and roll back every uncommitted child during recovery (`newvolim-protocol/src/lib.rs`, `job_store.rs`). | Launch happens only after the durable admission commit. |
+| 6 | **Implemented** | Each manifest owns every complete `PinnedDatasetInput` (locator, source revision, nonzero publication, access). The scheduler acquires all leases in stable order and validates every pin while the leases are held; V1 pins are hydrated and rewritten before execution (`job_store.rs`). | Legacy wire versions are adapted at the persistence boundary. |
+| 7 | **Implemented** | Each descriptor owns one first-class `MutationContract`: access, namespaces, publication, cleanup, invalidation, and hooks derive from it (`job_store.rs`). | Definition-specific computation remains behind the descriptor-owned handler. |
+| 8 | **Implemented** | The exhaustive `JobDefinitionDescriptor` registry owns payload validation, typed legacy-result decoding, embedded dispatch, mutation/publication/cleanup policy, retry/resources, and artifact inventory. Parity tests cover every built-in (`job_store.rs`, `job_definition.rs`). | Explicit plugins may carry schema-tagged opaque payloads by contract. |
+| 9 | **Implemented** | Server routing, shared endpoint DTOs, browser URL generation, and access policy derive from `RouteContract`; `ApiProblem` is normalized centrally. Inventory tests reject raw Axum API routes, independent versioned policy paths, and missing policy/contracts (`endpoint.rs`, `access_policy.rs`, `main.rs`, UI API code). | Private or external bodies use an explicit opaque contract marker rather than bypassing the route authority. |
+| 10 | **Implemented** | Plans select exact `PortableDemandScene`, `PortableStaticScene`, or `PortableWgpuScene` backends before execution. The executor executes or rejects that plan, while `CompositionPlan`/`ExecutedComposition` prove every semantic is consumed exactly once (`render_planner.rs`, render dispatch in `main.rs`). | Server-owned fallback creates a new concrete plan rather than silently changing the admitted plan. |
+| 11 | **Implemented** | `CalibratedPlaneTiles` is removed. Main, analysis, and calibrated/multi-image planes use `RawPlaneSurface` and shared raw resources (`app.rs`, plane rendering modules). | No correctness gap identified. |
+| 12 | **Implemented** | `FetchClaim`/residency claims and `PinGuard` are RAII owners. One-shot notifications wake waiters on insert or abandonment; pane cancellation tokens stop superseded fetch/decode/batch-insert work without polling (`resource_cache.rs`, `newvolim-residency`, render stores). | Cancellation is scoped per semantic pane request. |
+| 13 | **Implemented** | `NgffNodeClassifier` in the server catalog code is shared by full/incremental discovery and publication classification, with parity fixtures (`main.rs`). | Moving all remaining orchestration out of `main.rs` is cleanup, not a second classifier/correctness path. |
+| 14 | **Implemented** | Required `SourceIdentity` carries stable dataset ID, nonzero publication, source revision, layer instance, and timepoint. Typed `Xyz`/`Zyx`, `OrthogonalPlane`, plane/chunk requests, and voxel wrappers cross service boundaries; sessions validate the exact source identity (`newvolim-protocol`, source chunk service, UI API). | Raw storage/GPU arrays are permitted only at explicit adapters. |
+| 15 | **Implemented** | Dataset/workspace, annotation, measurement, feature, segmentation, analysis, plate, presentation, placement, and render owners communicate through commands/projections. `RenderStore`/`PaneRenderSession` own pane runtime authority; the root `Session` is held below its structural field budget with no compatibility aliases (`app.rs`, `app/render_store.rs`). | Further splitting `app.rs` is maintainability work, not an alternate state authority. |
+
+### P2 reconciliation
+
+- **Implemented:** `ResourceLifecycle::Failed` is terminal for its request generation.
+- **Implemented:** internal job pins use nonzero `PinnedDatasetVersion`; zero/optional versions are
+  confined to explicit legacy decoding/adaptation.
+- **Implemented:** built-in results and lifecycle records use tagged `JobResultDocument` and
+  `JobLifecycleEvent`; only schema-tagged `OpaquePluginPayload` remains opaque.
+- **Implemented:** `JobProjectionEvent { revision, upserts, removals }` and cheap maintained batch
+  summaries are server-owned projections; clients need not derive lifecycle from logs.
+- **Implemented:** retry policy is definition-owned.
+- **Implemented:** `JobStore::recover` requires the validator and hooks as typed arguments and
+  installs them exactly once; unconfigured recovery is not representable through that API.
+- **Implemented:** dataset versions, jobs, batches, lifecycle, cleanup, and publication documents
+  share locking, unique exclusive temporary creation, file sync, atomic rename, and directory sync.
+- **Implemented:** socket/view close prunes render-dispatch generations.
+- **Implemented:** interactive frames, movies, thumbnails, and exports share
+  `PreparedScientificScene` preparation.
+- **Implemented:** batch summaries fold maintained `JobSummary` state without reading child logs.
+- **Implemented:** `WorkspaceRoute` and popstate restoration are typed.
+
+### Maintained boundary assumptions
+
+The only unavoidable data-coherency assumption is at the external-writer boundary: a writer outside
+ROZT must either publish immutable data or call the invalidation/publication API after changing a
+dataset. ROZT cannot cheaply detect an arbitrary in-place rewrite whose filesystem-visible identity
+does not change. Explicit opaque plugin/private payload markers, storage/GPU array adapters, and
+continued source-file decomposition are documented boundaries or maintenance work, not unfinished
+correctness authorities.

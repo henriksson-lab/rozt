@@ -30,6 +30,7 @@ impl Session {
             return;
         };
         let Some(layer) = self
+            .workspace
             .layers
             .get_untracked()
             .into_iter()
@@ -47,7 +48,7 @@ impl Session {
         let edit = ImageInstancePlacementEdit {
             placement: pose,
             source_revision: layer.source_revision.clone(),
-            physical_unit: self.spatial_units.get_untracked()[0]
+            physical_unit: self.workspace.spatial_units.get_untracked()[0]
                 .clone()
                 .unwrap_or_default(),
         };
@@ -55,7 +56,7 @@ impl Session {
             match put_json::<Vec<LayerChannelSummary>, _>(&url, &edit).await {
                 Ok(layers) if self.dataset.get_untracked().as_ref() == Some(&primary) => {
                     if remember && previous != pose {
-                        self.placement_undo.update_value(|history| {
+                        self.placement.undo.update_value(|history| {
                             let history = history.entry(key).or_default();
                             history.push(previous);
                             if history.len() > 64 {
@@ -73,7 +74,7 @@ impl Session {
     fn import_placement(self, layer_id: u64, text: &str) -> Result<(), String> {
         let candidate: Candidate =
             serde_json::from_str(text).map_err(|e| format!("Candidate: {e}"))?;
-        let layers = self.layers.get_untracked();
+        let layers = self.workspace.layers.get_untracked();
         let moving = layers
             .iter()
             .find(|l| l.layer_id == layer_id)
@@ -90,7 +91,7 @@ impl Session {
         {
             return Err("Candidate sources/revisions do not match these images".into());
         }
-        let unit = self.spatial_units.get_untracked()[0]
+        let unit = self.workspace.spatial_units.get_untracked()[0]
             .clone()
             .unwrap_or_default();
         if candidate.physical_unit != unit {
@@ -112,14 +113,15 @@ pub(super) fn PlacementControls(layer: LayerChannelSummary) -> impl IntoView {
     let offset = RwSignal::new(pose.translation_xyz.map(|x| x.to_string()));
     let preference_key = StoredValue::new(session.placement_key(&layer.instance_id));
     let preferences = session
-        .placement_preferences
+        .placement
+        .preferences
         .get_value()
         .get(&preference_key.get_value())
         .cloned()
         .unwrap_or(("5".into(), false));
     let degrees = RwSignal::new(preferences.0);
     let pivot_landmark = RwSignal::new(preferences.1);
-    let unit = session.spatial_units.get_untracked()[0]
+    let unit = session.workspace.spatial_units.get_untracked()[0]
         .clone()
         .unwrap_or_else(|| "unknown unit".into());
     let fixed = layer_id == 0;
@@ -139,7 +141,7 @@ pub(super) fn PlacementControls(layer: LayerChannelSummary) -> impl IntoView {
             (shape[0].saturating_sub(1)) as f64 / 2.,
         ];
         let pivot = if pivot_landmark.get_untracked() {
-            let id = session.selected_annotation.get_untracked();
+            let id = session.annotations.selected.get_untracked();
             let Some(point) = session
                 .active_annotations()
                 .into_iter()
@@ -171,10 +173,10 @@ pub(super) fn PlacementControls(layer: LayerChannelSummary) -> impl IntoView {
         }
     };
     view! {
-        <details class="image-placement" open=move || session.placement_open.get().contains(&open_key.get_value())
+        <details class="image-placement" open=move || session.placement.open.get().contains(&open_key.get_value())
             on:toggle=move |event: web_sys::Event| {
                 let open = event.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).is_some_and(|e| e.has_attribute("open"));
-                session.placement_open.update(|keys| { if open { keys.insert(open_key.get_value()); } else { keys.remove(&open_key.get_value()); } });
+                session.placement.open.update(|keys| { if open { keys.insert(open_key.get_value()); } else { keys.remove(&open_key.get_value()); } });
             }>
             <summary>"Placement"</summary>
             <div class="hint">{if fixed { "Reference image (fixed)" } else { "Proper rigid placement · Z/contact not fitted" }}</div>
@@ -198,13 +200,13 @@ pub(super) fn PlacementControls(layer: LayerChannelSummary) -> impl IntoView {
                     <button class="plain-button" on:click=move |_| {
                         let key = session.placement_key(&source.get_value().instance_id);
                         let mut previous = None;
-                        session.placement_undo.update_value(|h| previous = h.get_mut(&key).and_then(Vec::pop));
+                        session.placement.undo.update_value(|h| previous = h.get_mut(&key).and_then(Vec::pop));
                         if let Some(previous) = previous { session.set_image_placement(layer_id, previous, false); }
                     }>"Undo"</button>
                     <button class="plain-button" on:click=move |_| session.set_image_placement(layer_id, RigidPlacement::IDENTITY, true)>"Reset"</button>
                 </div>
-                <label>"Rotation step (degrees)"<input type="number" step="any" prop:value=move || degrees.get() on:input=move |e| {let value=event_target_value(&e);degrees.set(value.clone());session.placement_preferences.update_value(|m|m.entry(preference_key.get_value()).or_insert(("5".into(),false)).0=value);}/></label>
-                <label><input type="checkbox" prop:checked=move || pivot_landmark.get() on:change=move |e| {let value=event_target_checked(&e);pivot_landmark.set(value);session.placement_preferences.update_value(|m|m.entry(preference_key.get_value()).or_insert(("5".into(),false)).1=value);}/>
+                <label>"Rotation step (degrees)"<input type="number" step="any" prop:value=move || degrees.get() on:input=move |e| {let value=event_target_value(&e);degrees.set(value.clone());session.placement.preferences.update_value(|m|m.entry(preference_key.get_value()).or_insert(("5".into(),false)).0=value);}/></label>
+                <label><input type="checkbox" prop:checked=move || pivot_landmark.get() on:change=move |e| {let value=event_target_checked(&e);pivot_landmark.set(value);session.placement.preferences.update_value(|m|m.entry(preference_key.get_value()).or_insert(("5".into(),false)).1=value);}/>
                     " Pivot at selected landmark (otherwise image centre)"</label>
                 <div class="row">
                     {["X", "Y", "Z"].into_iter().enumerate().flat_map(|(axis, name)| [-1., 1.].into_iter().map(move |sign| view! {

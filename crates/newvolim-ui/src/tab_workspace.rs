@@ -38,11 +38,6 @@ pub enum RestorePhase<S> {
         token: WorkspaceToken,
         dataset: String,
     },
-    Failed {
-        token: WorkspaceToken,
-        dataset: String,
-        part: MetadataPart,
-    },
 }
 
 pub struct TabWorkspaceStore<C, S> {
@@ -111,11 +106,6 @@ impl<C, S: Clone> TabWorkspaceStore<C, S> {
             | RestorePhase::Ready {
                 token,
                 dataset: current,
-            }
-            | RestorePhase::Failed {
-                token,
-                dataset: current,
-                ..
             } if current == dataset => Some(*token),
             _ => None,
         }
@@ -160,16 +150,33 @@ impl<C, S: Clone> TabWorkspaceStore<C, S> {
         dataset: &str,
         part: MetadataPart,
     ) -> bool {
-        if self.token_for(dataset) != Some(token)
-            || !matches!(self.phase, RestorePhase::Opening { .. })
-        {
+        let RestorePhase::Opening {
+            token: current,
+            dataset: current_dataset,
+            snapshot,
+            image_ready,
+            features_ready,
+        } = &mut self.phase
+        else {
+            return false;
+        };
+        if *current != token || current_dataset != dataset {
             return false;
         }
-        self.phase = RestorePhase::Failed {
-            token,
-            dataset: dataset.to_owned(),
-            part,
-        };
+        // A cached workspace is still useful when one independently loaded metadata family is
+        // unavailable. Treat failure as settled for the restoration barrier; the caller keeps
+        // the error visible and the successful family remains authoritative.
+        match part {
+            MetadataPart::Image => *image_ready = true,
+            MetadataPart::Features => *features_ready = true,
+        }
+        if *image_ready && *features_ready {
+            self.phase = RestorePhase::MetadataReady {
+                token,
+                dataset: dataset.to_owned(),
+                snapshot: snapshot.clone(),
+            };
+        }
         true
     }
 
@@ -243,5 +250,17 @@ mod tests {
             tabs.phase(),
             RestorePhase::Ready { token: current, dataset } if *current == token && dataset == "a"
         ));
+    }
+
+    #[test]
+    fn one_failed_metadata_part_does_not_discard_cached_restore() {
+        let mut tabs = TabWorkspaceStore::<(), &'static str>::default();
+        let token = tabs.begin_open("cells".into(), Some("cached"));
+        assert!(tabs.metadata_failed(token, "cells", MetadataPart::Features));
+        assert!(tabs.metadata_ready(token, "cells", MetadataPart::Image));
+        assert_eq!(
+            tabs.take_metadata_ready(),
+            Some((token, "cells".into(), "cached"))
+        );
     }
 }

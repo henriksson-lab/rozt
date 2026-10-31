@@ -11,6 +11,51 @@ placement is semantically unclear and visually disconnected from both job creati
 details; redesign them as explicit destinations within the Jobs page rather than leaving them in
 the toolbar.
 
+## 2026-10-31 — correctness-by-design architecture
+
+The implementation status of every item in `ROZT_CORRECTNESS_BY_DESIGN_AUDIT.md` is now recorded in
+that document's appendix. The architecture to preserve is:
+
+- **Catalog/publication:** one immutable `LiveCatalogSnapshot` is the read authority. Jobs create a
+  durable, idempotent `DatasetPublication`; a separate-output job stays `Publishing` until that
+  publication is installed and acknowledged. `DatasetId` is opaque and stable, while
+  `DatasetRecord` holds source/logical paths, image/feature locators, kind, publication version, and
+  fingerprint. Legacy dataset names are adapters, not cache or job identity.
+- **Jobs:** built-ins are enumerated by `BuiltinJobDefinition` and described by the shared registry.
+  `JobStateMachine` is the lifecycle authority and also derives UI capabilities. Manifests retain
+  all nonzero pinned inputs; the scheduler acquires ordered read/write leases and revalidates pins
+  under lease. Cancellation, cleanup, retry policy, output reservations, typed result documents,
+  lifecycle events, and revisioned `JobProjectionEvent` updates are server-owned rather than
+  inferred by the browser.
+- **UI ownership:** `DatasetWorkspace`/`DatasetCommandBus`, `AnalysisStore`, and `PlateStore` accept
+  completions only for the current generation and semantic key. `WorkspaceRoute` owns typed browser
+  restoration. Main, analysis, and calibrated/multi-image 2-D views share `RawPlaneSurface`; the old
+  calibrated DOM renderer is gone.
+- **Rendering:** `RenderPlan` and `CompositionPlan` assign each scientific semantic exactly once,
+  and `ExecutedComposition` validates consumption. Interactive, movie, thumbnail, and export paths
+  share `PreparedScientificScene`. Closed views prune dispatch generations.
+- **Discovery/cache/source contracts:** all discovery paths use `NgffNodeClassifier`. Resource
+  fetches and presentation pins have RAII guards. Source/chunk requests carry required typed source,
+  plane, and coordinate identity rather than consulting mutable session defaults.
+
+All numbered audit findings and P2 hardening items are now closed; the appendix in
+`ROZT_CORRECTNESS_BY_DESIGN_AUDIT.md` records the final authorities and focused evidence. In
+particular, batch admission is journaled before launch, publication gates success on catalogue
+acknowledgement, catalogue readers hold one immutable snapshot, persistence is lock/sync/rename
+durable, routes and render backends are concrete contracts, and cache waiters use notification plus
+request cancellation. The focused transaction tests include
+`failed_batch_reservation_creates_no_children_and_leaves_no_reservations`,
+`incomplete_batch_journal_rolls_back_every_predeclared_child`,
+`separate_output_cannot_succeed_until_publication_is_acknowledged`, and
+`catalog_readers_observe_one_complete_snapshot_generation`. Multi-input admission is pinned by
+`multi_input_job_does_not_start_when_any_pinned_version_mismatches`.
+
+The one external coherency assumption remains: writers outside ROZT must publish immutable data or
+call invalidation/publication after in-place changes. Explicit opaque plugin/private payloads,
+storage/GPU array adapters, and further splitting of `app.rs` are maintained boundaries or cleanup,
+not alternate correctness authorities. Do not reintroduce parallel catalog, job-lifecycle, 2-D
+rendering, or NGFF-classification authorities.
+
 ## 2026-10-30 — ownership, contracts, and cache correctness
 
 The eight-part unification pass in `ROZT_UNIFICATION_AUDIT.md` is implemented. The important

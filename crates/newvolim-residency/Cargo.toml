@@ -9,6 +9,7 @@ description = "The demand-driven residency loop as a client: scene plan, chunk c
 newvolim-protocol = { path = "../newvolim-protocol" }
 palace-core = { path = "../../palace-dev/palace-core", default-features = false }
 serde = { version = "1", features = ["derive"] }
+futures = "0.3"
 
 [dev-dependencies]
 serde_json = "1"

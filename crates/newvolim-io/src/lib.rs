@@ -1993,22 +1993,7 @@ pub struct ExactTimeline {
 
 /// Policy for mapping one scene time onto a layer with a non-coincident
 /// acquisition timeline. There is intentionally no implicit index matching.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum TimeSelectionPolicy {
-    /// Closest acquisition; exact ties choose the earlier acquisition.
-    Nearest,
-    /// Most recent acquisition at or before the scene time.
-    HoldPrevious,
-    /// Show only an exact acquisition time.
-    ExactOrHide,
-}
-
-impl Default for TimeSelectionPolicy {
-    fn default() -> Self {
-        Self::Nearest
-    }
-}
+pub use newvolim_protocol::TimeSelectionPolicy;
 
 pub fn select_timeline_index(
     timeline: &[f64],

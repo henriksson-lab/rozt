@@ -41,8 +41,8 @@ mod tests {
             source_path: String::new(),
             name: name.into(),
             visible: true,
-            transform: newvolim_scene::LayerTransform::IDENTITY,
-            source_transform: newvolim_scene::LayerTransform::IDENTITY,
+            transform: newvolim_protocol::LayerTransformValue::IDENTITY,
+            source_transform: newvolim_protocol::LayerTransformValue::IDENTITY,
             channels: vec![crate::api::ChannelSummary {
                 source_index: 0,
                 label: Some(name.into()),
@@ -84,7 +84,7 @@ mod tests {
             .len(),
             2
         );
-        phase.transform = newvolim_scene::LayerTransform::IDENTITY;
+        phase.transform = newvolim_protocol::LayerTransformValue::IDENTITY;
         phase.visible = false;
         assert_eq!(
             display_groups(

@@ -38,6 +38,30 @@ string_id!(IdentityDomain);
 string_id!(EmbeddingId);
 string_id!(DisplayRecipeId);
 
+impl DatasetId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for DatasetId {
+    fn default() -> Self {
+        Self(String::new())
+    }
+}
+
+impl std::fmt::Display for DatasetId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl AsRef<str> for DatasetId {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ObjectRef {

@@ -10,8 +10,8 @@
 //! Everything here is a pure function of shapes, dtype and level count so the decision is
 //! testable without a store; the session supplies the geometry.
 
+pub use newvolim_protocol::StorageBudget;
 use newvolim_render::PortablePageSubmission;
-use serde::Serialize;
 
 /// One GPU page, the bound a single chunk must fit in for any 3D route.
 pub const GPU_PAGE_BYTES: u64 = PortablePageSubmission::PAGE_BYTES;
@@ -99,40 +99,6 @@ impl LevelGeometry {
         }
         Some(pages)
     }
-}
-
-/// What a layer's storage permits, for the layer panel and for the route guards.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StorageBudget {
-    pub levels: u32,
-    pub pyramid: bool,
-    pub dtype: String,
-    pub dtype_bytes: u64,
-    /// Channels a view decodes (the layer's enabled channels, at least one).
-    pub channels: u32,
-    /// Shapes are Z, Y, X: the order a Zarr array of this kind declares them.
-    pub level0_shape_zyx: [u64; 3],
-    pub level0_chunk_zyx: [u64; 3],
-    /// Decoded bytes of one level-0 chunk of one channel.
-    pub level0_chunk_bytes: u64,
-    pub coarsest_shape_zyx: [u64; 3],
-    pub coarsest_chunk_zyx: [u64; 3],
-    pub coarsest_chunk_bytes: u64,
-    /// Decoded bytes of the whole coarsest level, one channel.
-    pub coarsest_level_bytes: u64,
-    /// The finest level whose every chunk fits one GPU page; `None` means no 3D route can work.
-    pub finest_3d_level: Option<u32>,
-    /// The coarsest level fits the four pages whole, so a fitted 3D overview can draw.
-    pub overview_3d: bool,
-    /// Decoded bytes of a fitted 2D view (three central planes, coarsest level): the least any
-    /// 2D view of the whole image costs.
-    pub fit_view_2d_decode_bytes: u64,
-    /// A chunk shape (Z, Y, X) that fits one GPU page, derived from the current one.
-    pub suggested_chunk_zyx: [u64; 3],
-    pub three_d_error: Option<String>,
-    pub three_d_warning: Option<String>,
-    pub two_d_error: Option<String>,
 }
 
 /// Decide what the levels permit. `levels` is finest first, as NGFF orders them; `None` for an

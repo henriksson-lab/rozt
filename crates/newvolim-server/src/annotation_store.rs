@@ -62,6 +62,22 @@ struct AnnotationLayerDescriptor {
 }
 
 impl AnnotationLayer {
+    pub fn wire(&self) -> newvolim_protocol::AnnotationLayerWire<Vec<Annotation>> {
+        newvolim_protocol::AnnotationLayerWire {
+            id: self.id,
+            name: self.name.clone(),
+            visible: self.visible,
+            annotations: self.annotations.as_ref().clone(),
+            dirty: self.dirty,
+            save_target: self.save_target.clone(),
+            kind: self.kind,
+            schema_version: self.schema_version,
+            dataset_id: self.dataset_id.clone(),
+            source_revision: self.source_revision.clone(),
+            coordinate_system: self.coordinate_system.clone(),
+        }
+    }
+
     fn new(id: u64, name: String, annotations: Vec<Annotation>) -> Self {
         // GeoJSON parser IDs are row indices. Standard generated landmark IDs
         // preserve stable numeric ownership across reloads, including deletions.

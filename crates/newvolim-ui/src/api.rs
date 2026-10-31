@@ -8,20 +8,26 @@ pub use newvolim_protocol::{
     decode_sam_preview_binary, encode_sam_mask_patch, AnalysisView, AnnotationClassDefinition,
     AnnotationClassSchema, AnnotationDataSplit, AnnotationLayerCreateRequest, AnnotationLayerKind,
     AnnotationSnapshotCreate, AnnotationSnapshotSelection, AnnotationSnapshotSummary, AuthSession,
-    Axis3, Bookmark, BookmarkCreate, BookmarkSummary, BookmarkUpdate, BoundsColumnNames,
-    BuildCollectionJobPayload, BulkImageMetadataPatchRequest, BulkImageMetadataPatchResponse,
-    CatalogCreateDirectoryRequest, CatalogDirectoryList, CatalogMoveDatasetsRequest,
-    CatalogScanMode, CatalogScanStatus, CatalogSource, CatalogSourceCapabilities,
-    CatalogSourceKind, CellposeJobPayload, CollectionColorEncoding, CollectionColumnRole,
+    Axis3, BandBin, BandResponse, Bookmark, BookmarkCreate, BookmarkSummary, BookmarkUpdate,
+    BoundsColumnNames, BuildCollectionJobPayload, BulkImageMetadataPatchRequest,
+    BulkImageMetadataPatchResponse, CatalogCreateDirectoryRequest, CatalogDirectoryList,
+    CatalogMoveDatasetsRequest, CatalogScanMode, CatalogScanStatus, CatalogSource,
+    CatalogSourceCapabilities, CatalogSourceKind, CellposeJobPayload, ChannelEdit,
+    ChannelStateInput, ChannelSummary, CollectionColorEncoding, CollectionColumnRole,
     CollectionColumnScope, CollectionColumnType, CollectionEmbeddingComputation,
     CollectionEmbeddingQuery, CollectionHistogram, CollectionHistogramRequest, CollectionId,
     CollectionJobEmbedding, CollectionJobSource, CollectionManifest, CollectionRangePredicate,
     CollectionSummary, CompatibleJobDefinitions, CompatibleJobDefinitionsRequest,
     ConversionCompression, ConversionDownsampling, ConvertOmeZarrJobPayload,
-    CreateJobLaunchDraftRequest, DatasetCatalogMetadata, DatasetId, DatasetImageMetadata,
-    DatasetInputRef, DatasetList, DatasetListEntry, DatasetVersion, DaughterOutcome,
-    DaughterOutcomeSuggestion, DivisionAnnotation, DivisionOutcome, EmbeddingId, EmbeddingPoint,
-    EmbeddingSample, ImageChannelDisplayState, ImageInstanceAddRequest, ImageInstanceDisplayState,
+    CreateJobLaunchDraftRequest, DatasetCatalogMetadata, DatasetId, DatasetImageDescriptor,
+    DatasetImageMetadata, DatasetInputRef, DatasetList, DatasetListEntry, DatasetVersion,
+    DaughterOutcome, DaughterOutcomeSuggestion, DetectionPoint, DivisionAnnotation,
+    DivisionOutcome, EmbeddingId, EmbeddingPoint, EmbeddingSample, ExportPopulation, ExportRequest,
+    FeatureManifest, FeatureSeries, FrameGate, FrameRequest,
+    FrameSocketChannelRequest as ChannelRequest, FrameSocketControlReply as SocketReply,
+    GateClause, GateDefinition, GateEvaluateRequest, GateEvaluateResponse, GatePlotKind,
+    GatePlotRequest, GatePlotResponse, GateReviewMutation, GateReviewOperation, GroupImage,
+    HistogramBin, ImageChannelDisplayState, ImageInstanceAddRequest, ImageInstanceDisplayState,
     ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit, ImageInstanceOverlays,
     ImageInstancePlacementEdit, ImageInstanceTransformEdit, ImageMetadataDocument,
     ImageMetadataKeySummary, ImageMetadataPatchOperation, ImageMetadataPatchStatus,
@@ -34,17 +40,20 @@ pub use newvolim_protocol::{
     LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintResponse, LabelPaintTarget,
     LandmarkCoordinateSpace, LandmarkCoordinateSystem, LandmarkData, LandmarkPosition,
     LandmarkSurfacePickRequest, LandmarkSurfacePickResponse, LandmarkSurfaceTarget,
+    LayerChannelSummary, LayerVisibility, LineProfile as LineProfileResponse,
     LineageAnnotationMutation, LineageAnnotationOperation, LineageAnnotationSnapshot,
-    LineagePropertyTarget, LineagePropertyValue, LocatedObject, LocatorCoordinateSpace,
-    LoginRequest, MeasureLabelsJobPayload, ModelAliasRequest, ModelArchiveRequest,
-    ModelTrainingScope, MovieCamera, MovieChannelState, MovieEasing, MovieLabelState,
-    MovieLayerKind, MovieLayerState, MovieOutputFormat, MovieOverlayState, MovieProject,
-    MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate, MovieProjection,
-    MovieRenderJobPayload, MovieRenderQuality, MovieRenderSettings, MovieSceneKeyframe,
-    MovieSelectedLabel3dMode, MovieTrack, ObjectLocator, ObjectOverlayRequest, ObjectRef,
-    ObservationLookupRequest, OrthogonalPlane, PerPlane, PlaneFrame, PlateListEntry,
-    QuaternionKeyframe, RegisterMergeJobPayload, ReplaceImageMetadataRequest,
-    RequestedJobResources, RequestedOutputPlacement, ReviewMutation, ReviewOperation,
+    LineageComponent, LineagePropertyTarget, LineagePropertyValue, LineageResponse, LineageTrack,
+    LocatedObject, LocatorCoordinateSpace, LoginRequest, MeasureLabelsJobPayload,
+    ModelAliasRequest, ModelArchiveRequest, ModelTrainingScope, MovieCamera, MovieChannelState,
+    MovieEasing, MovieLabelState, MovieLayerKind, MovieLayerState, MovieOutputFormat,
+    MovieOverlayState, MovieProject, MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate,
+    MovieProjection, MovieRenderJobPayload, MovieRenderQuality, MovieRenderSettings,
+    MovieSceneKeyframe, MovieSelectedLabel3dMode, MovieTrack, ObjectLocator, ObjectOverlayRequest,
+    ObjectRef, ObservationLookupRequest, OrthogonalPlane, PerPlane, PlaneFrame, PlateDetail,
+    PlateField, PlateListEntry, PlateTrackingResult, PlateWell, PolygonGate, ProfileChannel,
+    ProfileSample, QuaternionKeyframe, RangeGate, RegisterMergeJobPayload, RenderView,
+    ReplaceImageMetadataRequest, RequestedJobResources, RequestedOutputPlacement,
+    ResolvedTrackingObject as Resolved, ReviewMutation, ReviewOperation, ReviewSummary,
     RigidPlacement, SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamBoxPrompt,
     SamMaskCandidate, SamMaskMode, SamMaskPatch, SamMaskPatchHeader, SamMaskSessionCreate,
     SamMaskSessionRef, SamMaskSessionState, SamMaskShape, SamMaskStroke, SamMaskTileDescriptor,
@@ -54,13 +63,19 @@ pub use newvolim_protocol::{
     SamWholeImageJobPayload, SamWorkArea, SamWorkAreaChannel, SamWorkAreaCreate,
     SamWorkAreaImageRecipe, SamWorkAreaUpdate, SavedChannelWindow, SavedGateClause,
     SavedGateDefinition, SavedGatePlot, SavedImageInstance, SavedPanePreset, ScalarKeyframe,
-    SceneChunksRequest, SceneSnapshot, SegmentationModelRevision, SegmentationPromptCapability,
-    SelectedLabel3dRequest, SelectedLabel3dSelection, ShareCurrentView, ShareLink, SharedView,
-    SharedViewSummary, SourceChunkValues, SourcePlaneChunksRequest, StardistJobPayload,
-    TrackingEditRequest, TrackingEditResponse, TrainSamDecoderJobPayload, U32Keyframe,
-    UploadCreateRequest, UploadFileSpec, UploadSessionSummary, Vec3Keyframe, ViewerSnapshot,
-    WorkspaceView, COLLECTION_MANIFEST_VERSION, MOVIE_SCHEMA_VERSION, SAM_MASK_PATCH_CONTENT_TYPE,
-    SAM_MASK_TILE_SIDE, VIEWER_SNAPSHOT_VERSION,
+    ScatterPoint, SceneChunksRequest, SceneSettings, SceneSnapshot, SegmentDetachRequest,
+    SegmentInfo, SegmentMapEditResponse, SegmentMapStatus, SegmentMergeRequest,
+    SegmentSplitRequest, SegmentSplitResponse, SegmentUndoRequest, SegmentationModelRevision,
+    SegmentationPromptCapability, SelectedLabel3dRequest, SelectedLabel3dSelection, SeriesPoint,
+    ShareCurrentView, ShareLink, SharedView, SharedViewSummary, SourceChunkValues,
+    SourcePlaneChunksRequest, StardistJobPayload, StorageBudget, TileChannelRecipe,
+    TileDisplayRecipe, TileLayerRecipe, TimeSelectionPolicy, TrackDetail, TrackEdge, TrackGate,
+    TrackSeries, TrackStat, TrackingBandQuery, TrackingEditRequest, TrackingEditResponse,
+    TrackingLineageQuery, TrackingOverviewQuery, TrackingSeriesBatchRequest, TrackingSeriesQuery,
+    TrackingSummary, TrackingTrailsQuery, TrailEvent, TrailSegment, TrailsResponse,
+    TrainSamDecoderJobPayload, TypedPopulation, U32Keyframe, UploadCreateRequest, UploadFileSpec,
+    UploadSessionSummary, Vec3Keyframe, ViewerSnapshot, WorkspaceView, COLLECTION_MANIFEST_VERSION,
+    MOVIE_SCHEMA_VERSION, SAM_MASK_PATCH_CONTENT_TYPE, SAM_MASK_TILE_SIDE, VIEWER_SNAPSHOT_VERSION,
 };
 use newvolim_protocol::{endpoints, LabelTileQuery, ObjectsQuery};
 pub use newvolim_protocol::{
@@ -69,8 +84,19 @@ pub use newvolim_protocol::{
     RoiTableSummary, SegmentationSummary, TrashEntry,
 };
 use newvolim_scene::qupath::Annotation;
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+
+pub(crate) fn route_url<R: newvolim_protocol::RouteContract, const N: usize>(
+    origin: &str,
+    parameters: [(&str, String); N],
+) -> String {
+    let borrowed = parameters
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect::<Vec<_>>();
+    let path = newvolim_protocol::render_path_values::<R>(&borrowed)
+        .expect("browser route parameters match the contract");
+    format!("{}{path}", origin.trim_end_matches('/'))
+}
 
 pub fn jobs_url(origin: &str) -> String {
     format!("{origin}{}", endpoints::LIST_JOBS.path)
@@ -81,7 +107,7 @@ pub fn completed_jobs_url(origin: &str) -> String {
 }
 
 pub fn collections_url(origin: &str) -> String {
-    format!("{origin}/v1/collections")
+    route_url::<endpoints::LegacyCollectionsList, 0>(origin, [])
 }
 
 pub fn collection_url(origin: &str, id: &str) -> String {
@@ -159,19 +185,18 @@ pub fn collection_object_crop_url(
 }
 
 pub fn label_paint_url(origin: &str, dataset: &str, label: &str) -> String {
-    format!(
-        "{origin}/v1/datasets/{}/labels/{}/paint",
-        encode_path(dataset),
-        encode_path(label)
+    route_url::<endpoints::LegacyLabelsPaint, 2>(
+        origin,
+        [("dataset", dataset.into()), ("label", label.into())],
     )
 }
 
 pub fn movies_url(origin: &str, dataset: &str) -> String {
-    format!("{origin}/v1/datasets/{}/movies", encode_path(dataset))
+    route_url::<endpoints::LegacyMoviesList, 1>(origin, [("dataset", dataset.into())])
 }
 
 pub fn bookmarks_url(origin: &str, dataset: &str) -> String {
-    format!("{origin}/v1/datasets/{}/bookmarks", encode_path(dataset))
+    route_url::<endpoints::LegacyBookmarksList, 1>(origin, [("dataset", dataset.into())])
 }
 
 pub fn bookmark_url(origin: &str, dataset: &str, id: &str) -> String {
@@ -187,11 +212,11 @@ pub fn bookmark_share_url(origin: &str, dataset: &str, id: &str) -> String {
 }
 
 pub fn shared_views_url(origin: &str, dataset: &str) -> String {
-    format!("{origin}/v1/datasets/{}/shared-views", encode_path(dataset))
+    route_url::<endpoints::LegacySharedViewsList, 1>(origin, [("dataset", dataset.into())])
 }
 
 pub fn shared_view_url(origin: &str, token: &str) -> String {
-    format!("{origin}/v1/shared-views/{}", encode_path(token))
+    route_url::<endpoints::LegacySharedViewsGet, 1>(origin, [("token", token.into())])
 }
 
 pub fn movie_url(origin: &str, dataset: &str, id: &str) -> String {
@@ -214,7 +239,7 @@ pub fn movie_keyframe_thumbnail_url(
 }
 
 pub fn job_label_preview_url(origin: &str, id: &str) -> String {
-    format!("{origin}/v1/jobs/{}/preview", encode_path(id))
+    route_url::<endpoints::LegacyJobsPreview, 1>(origin, [("id", id.into())])
 }
 
 pub fn job_label_preview_tile_url(
@@ -227,8 +252,16 @@ pub fn job_label_preview_tile_url(
     z: u32,
 ) -> String {
     format!(
-        "{origin}/v1/jobs/{}/preview/tiles/xy/{level}/{tile_x}/{tile_y}?v={generation}&opacity=1&z={z}",
-        encode_path(id)
+        "{}?v={generation}&opacity=1&z={z}",
+        route_url::<endpoints::LegacyJobsPreviewTile, 4>(
+            origin,
+            [
+                ("id", id.into()),
+                ("level", level.to_string()),
+                ("tile_x", tile_x.to_string()),
+                ("tile_y", tile_y.to_string()),
+            ],
+        )
     )
 }
 
@@ -243,21 +276,34 @@ pub fn job_label_preview_plane_tile_url(
     generation: u64,
 ) -> String {
     format!(
-        "{origin}/v1/jobs/{}/preview/tiles/{}/{level}/{cut}/{tile_u}/{tile_v}?v={generation}&opacity=1",
-        encode_path(id),
-        plane.route_token()
+        "{}?v={generation}&opacity=1",
+        route_url::<endpoints::LegacyJobsPreviewPlaneTile, 6>(
+            origin,
+            [
+                ("id", id.into()),
+                ("plane", plane.route_token().into()),
+                ("level", level.to_string()),
+                ("cut", cut.to_string()),
+                ("tile_u", tile_u.to_string()),
+                ("tile_v", tile_v.to_string()),
+            ],
+        )
     )
 }
 
 pub fn jobs_socket_url(origin: &str) -> String {
     let host = origin.trim_end_matches('/');
     match host.strip_prefix("https://") {
-        Some(rest) => format!("wss://{rest}/v1/jobs/notifications"),
+        Some(rest) => format!("wss://{rest}/v2/jobs/projections"),
         None => format!(
-            "ws://{}/v1/jobs/notifications",
+            "ws://{}/v2/jobs/projections",
             host.trim_start_matches("http://")
         ),
     }
+}
+
+pub fn job_projection_url(origin: &str) -> String {
+    format!("{}/v2/jobs/projection", origin.trim_end_matches('/'))
 }
 
 pub fn job_url(origin: &str, id: &str) -> String {
@@ -312,57 +358,53 @@ pub fn job_batches_url(origin: &str) -> String {
 }
 
 pub fn job_output_roots_url(origin: &str) -> String {
-    format!("{origin}/v1/job-output-roots")
+    route_url::<endpoints::LegacyJobsOutputRoots, 0>(origin, [])
 }
 
 pub fn auth_session_url(origin: &str) -> String {
-    format!("{origin}/v1/auth/session")
+    route_url::<endpoints::AuthSessionRoute, 0>(origin, [])
 }
 
 pub fn auth_login_url(origin: &str) -> String {
-    format!("{origin}/v1/auth/login")
+    route_url::<endpoints::AuthLogin, 0>(origin, [])
 }
 
 pub fn auth_guest_url(origin: &str) -> String {
-    format!("{origin}/v1/auth/guest")
+    route_url::<endpoints::AuthGuest, 0>(origin, [])
 }
 
 pub fn auth_logout_url(origin: &str) -> String {
-    format!("{origin}/v1/auth/logout")
+    route_url::<endpoints::AuthLogout, 0>(origin, [])
 }
 
 pub fn models_url(origin: &str) -> String {
-    format!("{origin}/v1/models")
+    route_url::<endpoints::LegacyModelsList, 0>(origin, [])
 }
 
 pub fn model_aliases_url(origin: &str) -> String {
-    format!("{origin}/v1/model-aliases")
+    route_url::<endpoints::LegacyModelsAliasSet, 0>(origin, [])
 }
 
 pub fn model_archive_url(origin: &str, model_id: &str, revision_id: &str) -> String {
-    format!(
-        "{origin}/v1/models/{}/revisions/{}/archive",
-        encode_path(model_id),
-        encode_path(revision_id)
+    route_url::<endpoints::LegacyModelsArchiveSet, 2>(
+        origin,
+        [
+            ("model_id", model_id.into()),
+            ("revision_id", revision_id.into()),
+        ],
     )
 }
 
 pub fn annotation_snapshots_url(origin: &str, dataset: &str) -> String {
-    format!(
-        "{origin}/v1/datasets/{}/annotation-snapshots",
-        encode_path(dataset)
-    )
+    route_url::<endpoints::LegacyAnnotationSnapshotsList, 1>(origin, [("dataset", dataset.into())])
 }
 
 pub fn sam_preview_url(origin: &str, dataset: &str) -> String {
-    format!("{origin}/v1/datasets/{}/sam/preview", encode_path(dataset))
+    route_url::<endpoints::LegacySamPreview, 1>(origin, [("dataset", dataset.into())])
 }
 
 pub fn sam_work_areas_url(origin: &str, dataset: &str) -> String {
-    format!(
-        "{origin}/v1/datasets/{}/sam/work-areas",
-        encode_path(dataset)
-    )
+    route_url::<endpoints::LegacySamWorkAreaList, 1>(origin, [("dataset", dataset.into())])
 }
 
 pub fn sam_work_area_url(origin: &str, dataset: &str, id: &str) -> String {
@@ -382,14 +424,11 @@ pub fn sam_work_area_prompts_url(origin: &str, dataset: &str, id: &str) -> Strin
 }
 
 pub fn sam_accept_url(origin: &str, dataset: &str) -> String {
-    format!("{origin}/v1/datasets/{}/sam/accept", encode_path(dataset))
+    route_url::<endpoints::LegacySamAccept, 1>(origin, [("dataset", dataset.into())])
 }
 
 pub fn sam_mask_sessions_url(origin: &str, dataset: &str) -> String {
-    format!(
-        "{origin}/v1/datasets/{}/sam/mask-sessions",
-        encode_path(dataset)
-    )
+    route_url::<endpoints::LegacySamMaskSessionCreate, 1>(origin, [("dataset", dataset.into())])
 }
 
 pub fn sam_mask_session_url(origin: &str, dataset: &str, id: &str) -> String {
@@ -401,10 +440,7 @@ pub fn sam_mask_session_url(origin: &str, dataset: &str, id: &str) -> String {
 }
 
 pub fn sam_propagations_url(origin: &str, dataset: &str) -> String {
-    format!(
-        "{origin}/v1/datasets/{}/sam/propagations",
-        encode_path(dataset)
-    )
+    route_url::<endpoints::LegacySamPropagationStart, 1>(origin, [("dataset", dataset.into())])
 }
 
 pub fn sam_propagation_url(origin: &str, dataset: &str, id: &str) -> String {
@@ -427,37 +463,14 @@ pub fn sam_propagation_commit_url(origin: &str, dataset: &str, id: &str) -> Stri
     format!("{}/commit", sam_propagation_url(origin, dataset, id))
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AnnotationLayer {
-    pub id: u64,
-    pub name: String,
-    pub visible: bool,
-    pub annotations: Vec<Annotation>,
-    pub dirty: bool,
-    pub save_target: String,
-    #[serde(default)]
-    pub kind: AnnotationLayerKind,
-    #[serde(default)]
-    pub schema_version: u32,
-    #[serde(default)]
-    pub dataset_id: String,
-    #[serde(default)]
-    pub source_revision: String,
-    #[serde(default)]
-    pub coordinate_system: Option<LandmarkCoordinateSystem>,
-}
+pub type AnnotationLayer = newvolim_protocol::AnnotationLayerWire<Vec<Annotation>>;
 
 pub fn physical_objects_url(origin: &str, dataset: &str) -> String {
-    format!(
-        "{}/v1/datasets/{}/physical-objects",
-        origin.trim_end_matches('/'),
-        encode_path(dataset)
-    )
+    route_url::<endpoints::LegacyPhysicalObjectsList, 1>(origin, [("dataset", dataset.into())])
 }
 
 pub fn annotation_layers_url(origin: &str, dataset: &str) -> String {
-    format!("{origin}/v1/datasets/{}/annotations", encode_path(dataset))
+    route_url::<endpoints::LegacyAnnotationsLayers, 1>(origin, [("dataset", dataset.into())])
 }
 
 pub fn annotation_layer_url(origin: &str, dataset: &str, layer: u64) -> String {
@@ -465,11 +478,7 @@ pub fn annotation_layer_url(origin: &str, dataset: &str, layer: u64) -> String {
 }
 
 pub fn landmark_surface_pick_url(origin: &str, dataset: &str) -> String {
-    format!(
-        "{}/v1/datasets/{}/landmarks/surface-pick",
-        origin.trim_end_matches('/'),
-        encode_path(dataset)
-    )
+    route_url::<endpoints::LegacyLandmarksSurfacePick, 1>(origin, [("dataset", dataset.into())])
 }
 
 pub fn annotation_projection_url(
@@ -515,8 +524,8 @@ pub fn object_markers_url(
     generation: u64,
 ) -> String {
     format!(
-        "{origin}/v1/datasets/{}/objects-3d?render=markers-v6&budget={budget}&v={generation}&overlays={}&labels={}",
-        encode_path(dataset),
+        "{}?render=markers-v6&budget={budget}&v={generation}&overlays={}&labels={}",
+        route_url::<endpoints::LegacyObjectsMarkers3d, 1>(origin, [("dataset", dataset.into())]),
         encode_path(&serde_json::to_string(overlays).unwrap_or_default()),
         encode_path(&serde_json::to_string(labels).unwrap_or_default())
     )
@@ -524,16 +533,16 @@ pub fn object_markers_url(
 
 /// `PUT /v1/datasets/{d}/layers/{layer}/visibility` with `{"visible": bool}`.
 pub fn layer_visibility_url(origin: &str, dataset: &str, layer_id: u64) -> String {
-    format!(
-        "{origin}/v1/datasets/{}/layers/{layer_id}/visibility",
-        encode_path(dataset)
+    route_url::<endpoints::LegacyDisplayLayerVisibility, 2>(
+        origin,
+        [("dataset", dataset.into()), ("layer", layer_id.to_string())],
     )
 }
 
 pub fn layer_url(origin: &str, dataset: &str, layer_id: u64) -> String {
-    format!(
-        "{origin}/v1/datasets/{}/layers/{layer_id}",
-        encode_path(dataset)
+    route_url::<endpoints::LegacyDisplayLayerRemove, 2>(
+        origin,
+        [("dataset", dataset.into()), ("layer", layer_id.to_string())],
     )
 }
 
@@ -566,12 +575,6 @@ pub fn layer_transform_url(origin: &str, dataset: &str, layer_id: u64) -> String
     format!("{}/transform", layer_url(origin, dataset, layer_id))
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LayerVisibility {
-    pub visible: bool,
-}
-
 pub fn annotation_roi_tables_url(origin: &str, dataset: &str) -> String {
     format!("{}/roi-tables", annotation_layers_url(origin, dataset))
 }
@@ -582,46 +585,6 @@ pub fn annotation_roi_import_url(origin: &str, dataset: &str, name: &str) -> Str
         annotation_roi_tables_url(origin, dataset),
         encode_path(name)
     )
-}
-
-/// One image layer of a dataset's session and the transfer state of each of its channels.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LayerChannelSummary {
-    pub layer_id: u64,
-    pub instance_id: String,
-    pub dataset_id: String,
-    pub source_revision: String,
-    pub source_path: String,
-    pub name: String,
-    pub visible: bool,
-    pub transform: newvolim_scene::LayerTransform,
-    pub source_transform: newvolim_scene::LayerTransform,
-    pub channels: Vec<ChannelSummary>,
-    #[serde(default)]
-    pub storage: Option<StorageBudget>,
-}
-
-impl LayerChannelSummary {
-    pub fn canonical_placement(&self) -> RigidPlacement {
-        let delta = std::array::from_fn(|d| {
-            self.transform.translation[d] - self.source_transform.translation[d]
-        });
-        RigidPlacement::new([0., 0., 0., 1.], delta)
-            .expect("valid source origin")
-            .then(self.transform.placement)
-            .expect("valid source placement")
-    }
-}
-/// Raw plane chunks have source-local pixel addresses. They can be drawn directly only
-/// when one primary image is the complete, unchanged reference grid. Comparison images
-/// must be sampled through their physical calibration and placement by the server.
-pub fn raw_plane_source_grid_eligible(layers: &[LayerChannelSummary]) -> bool {
-    layers.len() == 1
-        && layers[0].layer_id == 0
-        && layers[0].instance_id == "primary"
-        && layers[0].transform == layers[0].source_transform
-        && layers[0].transform.placement.is_identity()
 }
 
 pub fn with_annotation_visibility(url: String, layers: &[MovieLayerState]) -> String {
@@ -647,159 +610,6 @@ pub fn with_image_recipe(url: String, recipe: &TileDisplayRecipe) -> String {
     format!("{url}{separator}{query}")
 }
 
-/// What a layer's pyramid and chunking permit, decided by the server from metadata alone
-/// (`newvolim_portable::render_budget::StorageBudget`). Shapes are Z, Y, X.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StorageBudget {
-    pub levels: u32,
-    pub pyramid: bool,
-    pub dtype: String,
-    pub level0_shape_zyx: [u64; 3],
-    pub level0_chunk_zyx: [u64; 3],
-    pub level0_chunk_bytes: u64,
-    pub coarsest_shape_zyx: [u64; 3],
-    pub coarsest_chunk_zyx: [u64; 3],
-    pub finest_3d_level: Option<u32>,
-    pub suggested_chunk_zyx: [u64; 3],
-    #[serde(default)]
-    pub three_d_error: Option<String>,
-    #[serde(default)]
-    pub three_d_warning: Option<String>,
-    #[serde(default)]
-    pub two_d_error: Option<String>,
-}
-
-impl StorageBudget {
-    /// One line for the layer card: "no pyramid (1 level) · chunk 160×640×640 uint16, 131 MB".
-    pub fn summary(&self) -> String {
-        let pyramid = if self.pyramid {
-            format!("pyramid, {} levels", self.levels)
-        } else {
-            "no pyramid (1 level)".to_owned()
-        };
-        let [z, y, x] = self.level0_chunk_zyx;
-        format!(
-            "{pyramid} · chunk {z}×{y}×{x} (z×y×x) {}, {:.1} MB",
-            self.dtype,
-            self.level0_chunk_bytes as f64 / 1e6
-        )
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChannelSummary {
-    pub source_index: usize,
-    #[serde(default)]
-    pub label: Option<String>,
-    pub enabled: bool,
-    pub color_srgb: [u8; 3],
-    pub window_start: f64,
-    pub window_end: f64,
-    pub opacity: f32,
-    #[serde(default)]
-    pub inverted: bool,
-}
-
-impl ChannelSummary {
-    pub fn to_input(&self) -> ChannelStateInput {
-        ChannelStateInput {
-            enabled: self.enabled,
-            color_srgb: self.color_srgb,
-            window_start: self.window_start,
-            window_end: self.window_end,
-            opacity: self.opacity,
-            inverted: self.inverted,
-        }
-    }
-}
-
-/// The editable part of a channel, as `POST /v1/datasets/{d}/channels` takes it.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChannelStateInput {
-    pub enabled: bool,
-    pub color_srgb: [u8; 3],
-    pub window_start: f64,
-    pub window_end: f64,
-    pub opacity: f32,
-    #[serde(default)]
-    pub inverted: bool,
-}
-
-/// Immutable metadata shared by every image pane bound to one source revision.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DatasetImageDescriptor {
-    pub dataset_id: String,
-    pub source_revision: String,
-    pub voxel_shape_xyz: [u32; 3],
-    pub pyramid_shapes_xyz: Vec<[u32; 3]>,
-    pub voxel_spacing_xyz: [f64; 3],
-    pub spatial_units_xyz: [Option<String>; 3],
-    pub timepoint_count: u32,
-    pub layers: Vec<LayerChannelSummary>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TileDisplayRecipe {
-    pub layers: Vec<TileLayerRecipe>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TileLayerRecipe {
-    pub layer_id: u64,
-    pub placement: Option<RigidPlacement>,
-    pub source_revision: Option<String>,
-    pub visible: bool,
-    pub channels: Vec<TileChannelRecipe>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TileChannelRecipe {
-    pub source_index: usize,
-    pub state: ChannelStateInput,
-}
-
-impl TileDisplayRecipe {
-    pub fn from_layers(
-        layers: &[LayerChannelSummary],
-        windows: &HashMap<(u64, usize), [f64; 2]>,
-    ) -> Self {
-        Self {
-            layers: layers
-                .iter()
-                .map(|layer| TileLayerRecipe {
-                    layer_id: layer.layer_id,
-                    placement: Some(layer.canonical_placement()),
-                    source_revision: Some(layer.source_revision.clone()),
-                    visible: layer.visible,
-                    channels: layer
-                        .channels
-                        .iter()
-                        .map(|channel| {
-                            let mut state = channel.to_input();
-                            if let Some(window) =
-                                windows.get(&(layer.layer_id, channel.source_index))
-                            {
-                                [state.window_start, state.window_end] = *window;
-                            }
-                            TileChannelRecipe {
-                                source_index: channel.source_index,
-                                state,
-                            }
-                        })
-                        .collect(),
-                })
-                .collect(),
-        }
-    }
-}
-
 /// The source manifest deliberately lists hidden channels so toggling one does not require a
 /// metadata round trip. Pixel I/O is different: only channels which contribute to this frame may
 /// enter the desired chunk set. Keeping this predicate shared with drawing prevents a hidden
@@ -818,49 +628,6 @@ pub fn raw_plane_channel_enabled(
                 .iter()
                 .any(|channel| channel.source_index as u32 == source_index && channel.enabled)
         })
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChannelEdit {
-    pub layer_id: u64,
-    pub channel: usize,
-    pub state: ChannelStateInput,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct FeatureManifest {
-    pub labels: Vec<LabelSummary>,
-    pub objects: Vec<ObjectSummary>,
-    pub tables: Vec<MeasurementSummary>,
-    pub segmentations: Vec<SegmentationSummary>,
-    /// Tracking results, one per detections table.
-    #[serde(default)]
-    pub tracking: Vec<TrackingSummary>,
-}
-
-/// A tracking result over one object table (`LINEAGE_PLAN.md` items 5–11).
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct TrackingSummary {
-    pub detections: String,
-    pub label: Option<String>,
-    pub track_label: Option<String>,
-    pub track_column: String,
-    pub time_column: Option<String>,
-    pub elapsed_column: Option<String>,
-    pub linker: Option<String>,
-    pub tracks: usize,
-    pub branching_tracks: usize,
-    pub has_drift: bool,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct TrackEdge {
-    pub track: u64,
-    pub kind: u8,
 }
 
 /// Link kind names, as the tracker encodes them.
@@ -890,199 +657,11 @@ pub fn track_reason_name(reason: u8, start: bool) -> &'static str {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct DetectionPoint {
-    pub row: usize,
-    pub id: Option<u64>,
-    pub t: u32,
-    pub x: f64,
-    pub y: f64,
-    pub z: f64,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct TrackDetail {
-    pub track_id: u64,
-    pub t_start: u32,
-    pub t_end: u32,
-    pub start_reason: Option<u8>,
-    pub end_reason: Option<u8>,
-    pub parents: Vec<TrackEdge>,
-    pub children: Vec<TrackEdge>,
-    pub detections: Vec<DetectionPoint>,
-    /// Display name (e.g. a cell name), when the tracks table declares one.
-    #[serde(default)]
-    pub name: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct LineageTrack {
-    pub track_id: u64,
-    pub generation: i32,
-    pub t_start: u32,
-    pub t_end: u32,
-    pub detections: usize,
-    pub parents: Vec<TrackEdge>,
-    pub children: Vec<TrackEdge>,
-    pub start_reason: Option<u8>,
-    pub end_reason: Option<u8>,
-    #[serde(default)]
-    pub name: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct LineageResponse {
-    pub lineage_id: u64,
-    pub root: u64,
-    pub tracks: Vec<LineageTrack>,
-    pub truncated: bool,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct LineageComponent {
-    pub root: u64,
-    #[serde(default)]
-    pub root_name: Option<String>,
-    pub tracks: usize,
-    pub branch_events: usize,
-    #[serde(default)]
-    pub division_events: usize,
-    pub bubbles: usize,
-    pub t_start: u32,
-    pub t_end: u32,
-    #[serde(default)]
-    pub annotated_divisions: usize,
-    #[serde(default)]
-    pub both: usize,
-    #[serde(default)]
-    pub one: usize,
-    #[serde(default)]
-    pub neither: usize,
-    #[serde(default)]
-    pub uncertain: usize,
-    #[serde(default)]
-    pub properties: std::collections::BTreeMap<String, LineagePropertyValue>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct Resolved {
-    pub id: u64,
-    pub row: usize,
-    pub track_id: u64,
-    pub t: u32,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct TrailSegment {
-    pub track: u64,
-    pub kind: Option<u8>,
-    /// `[t, z, y, x]` in level-0 voxels.
-    pub points: Vec<[f64; 4]>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct TrailsResponse {
-    pub t: u32,
-    pub total_tracks: usize,
-    pub drift_applied: bool,
-    pub segments: Vec<TrailSegment>,
-    #[serde(default)]
-    pub events: Vec<TrailEvent>,
-}
-
-/// A division (`kind` 1) or merge (`kind` 2) a trail passes through.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct TrailEvent {
-    pub track: u64,
-    pub kind: u8,
-    /// `[t, z, y, x]` in level-0 voxels.
-    pub at: [f64; 4],
-}
-
 /// The trails one slice pane draws.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PaneTrails {
     pub segments: Vec<TrailSegment>,
     pub events: Vec<TrailEvent>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct SeriesPoint {
-    pub t: u32,
-    pub elapsed: Option<f64>,
-    pub value: Option<f64>,
-    pub id: Option<u64>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct TrackSeries {
-    pub track_id: u64,
-    pub points: Vec<SeriesPoint>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct BandBin {
-    pub t: u32,
-    pub count: usize,
-    pub p10: f64,
-    pub p50: f64,
-    pub p90: f64,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct BandResponse {
-    pub tracks: usize,
-    pub bins: Vec<BandBin>,
-    pub lines: Vec<TrackSeries>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct PlateDetail {
-    pub id: String,
-    pub name: String,
-    pub path: Vec<String>,
-    pub rows: Vec<String>,
-    pub columns: Vec<String>,
-    pub wells: Vec<PlateWell>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct PlateWell {
-    pub row: String,
-    pub column: String,
-    pub fields: Vec<PlateField>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct PlateField {
-    pub path: String,
-    pub dataset: Option<String>,
-    pub tracking: Vec<PlateTrackingResult>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct PlateTrackingResult {
-    pub dataset: String,
-    pub objects: String,
-    pub tracks: Option<u64>,
-    pub detections: Option<u64>,
 }
 
 /// The colour the server gives label id `id` when the label has no colour table — and, for a
@@ -1114,292 +693,21 @@ pub fn default_size_column(summary: &ObjectSummary) -> Option<usize> {
         })
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct FeatureSeries {
-    pub column: String,
-    pub lines: Vec<TrackSeries>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct ReviewSummary {
-    pub revision: u64,
-    pub total: usize,
-    pub toggled: usize,
-    pub deleted: usize,
-    pub reviewable: bool,
-    pub recently_deleted: Vec<u64>,
-    pub can_undo: bool,
-    #[serde(default = "default_true")]
-    pub total_known: bool,
-    #[serde(default)]
-    pub domain: Option<ngff_label_map::DomainId>,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
-pub struct GateDefinition {
-    pub all: Vec<GateClause>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(untagged)]
-pub enum GateClause {
-    Range {
-        range: RangeGate,
-    },
-    Polygon {
-        polygon: PolygonGate,
-    },
-    /// Rows of one timepoint: the "current frame" scope.
-    Frame {
-        frame: FrameGate,
-    },
-    /// Rows whose whole track passes: a statistic of a column over each track.
-    Track {
-        track: TrackGate,
-    },
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct TrackGate {
-    #[serde(default)]
-    pub column: String,
-    /// `mean`, `min`, `max`, `first`, `last`, `delta` or `length`.
-    pub stat: String,
-    pub min: f64,
-    pub max: f64,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct FrameGate {
-    pub t: u32,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct RangeGate {
-    pub column: String,
-    pub min: f64,
-    pub max: f64,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct PolygonGate {
-    pub x: String,
-    pub y: String,
-    pub vertices: Vec<[f64; 2]>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum GatePlotKind {
-    Histogram,
-    Scatter,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GatePlotRequest {
-    pub kind: GatePlotKind,
-    pub x: String,
-    pub y: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub color: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub x_range: Option<[f64; 2]>,
-    pub bins: usize,
-    pub gate: GateDefinition,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum GateReviewOperation {
-    Replace,
-    Include,
-    Exclude,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GateReviewMutation {
-    pub expected_revision: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gate: Option<GateDefinition>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gate_token: Option<String>,
-    pub operation: GateReviewOperation,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct GateEvaluateRequest {
-    pub gate: GateDefinition,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GateEvaluateResponse {
-    pub matching: usize,
-    pub changed_if_replaced: usize,
-    pub gate_token: String,
-    pub review_revision: u64,
-    pub expires_in_seconds: u64,
-    pub population: TypedPopulation,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TypedPopulation {
-    pub domain: ngff_label_map::DomainId,
-    pub generation: ngff_label_map::Generation,
-    pub count: usize,
-    pub token: String,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ExportPopulation {
-    All,
-    Toggled,
-    Gated,
-    Deleted,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExportRequest {
-    pub population: ExportPopulation,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gate: Option<GateDefinition>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct HistogramBin {
-    pub min: f64,
-    pub max: f64,
-    pub count: usize,
-    pub gated: usize,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct ScatterPoint {
-    pub id: u64,
-    pub x: f64,
-    pub y: f64,
-    pub centroid: [f64; 3],
-    pub toggled: bool,
-    pub gated: bool,
-    #[serde(default)]
-    pub color_value: Option<f64>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct GatePlotResponse {
-    pub total: usize,
-    pub matching: usize,
-    pub missing: usize,
-    #[serde(default)]
-    pub mean: Option<f64>,
-    pub x_range: [f64; 2],
-    pub y_range: Option<[f64; 2]>,
-    #[serde(default)]
-    pub color_range: Option<[f64; 2]>,
-    pub histogram: Vec<HistogramBin>,
-    pub points: Vec<ScatterPoint>,
-    pub density_size: Option<[usize; 2]>,
-    pub density: Vec<u32>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct SegmentMapStatus {
-    pub present: bool,
-    pub revision: u64,
-    pub can_undo: bool,
-    #[serde(default)]
-    pub can_redo: bool,
-    /// The label has a region graph, so split is available.
-    #[serde(default)]
-    pub region_graph: bool,
-    pub fragments: usize,
-    pub storage: String,
-}
-
-/// Response of a segment map merge or undo.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct SegmentMapEditResponse {
-    pub status: SegmentMapStatus,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SegmentMergeRequest {
-    pub expected_revision: u64,
-    pub a: u64,
-    pub b: u64,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SegmentUndoRequest {
-    pub expected_revision: u64,
-}
-
-/// `POST .../segment-map/split`; seeds are level-0 voxels `[z, y, x]`.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SegmentSplitRequest {
-    pub expected_revision: u64,
-    pub segment: Option<u64>,
-    pub seeds_a: Vec<[u32; 3]>,
-    pub seeds_b: Vec<[u32; 3]>,
-    pub t: u32,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct SegmentSplitResponse {
-    pub status: SegmentMapStatus,
-    pub segment_a: u64,
-    pub segment_b: u64,
-    pub fragments_a: usize,
-    pub fragments_b: usize,
-    pub cut_edges: usize,
-}
-
-/// `POST .../segment-map/detach`: the fragment at level-0 voxel `point = [z, y, x]`.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SegmentDetachRequest {
-    pub expected_revision: u64,
-    pub point: [u32; 3],
-    pub t: u32,
-}
-
-/// `GET .../segment-map/segments/{segment}`.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct SegmentInfo {
-    pub segment: u64,
-    pub fragment_count: usize,
-}
-
 pub fn segment_map_url(origin: &str, dataset: &str, label: &str) -> String {
     format!(
-        "{origin}/v1/datasets/{}/labels/{}/segment-map",
-        encode_path(dataset),
-        encode_path(label)
+        "{origin}{}",
+        newvolim_protocol::render_path::<endpoints::SegmentMapStatusRoute>(
+            &endpoints::DatasetLabelPath {
+                dataset: dataset.into(),
+                label: label.into()
+            }
+        )
+        .expect("segment-map path contract")
     )
 }
 
 pub fn features_url(origin: &str, dataset: &str) -> String {
-    format!("{origin}/v1/datasets/{}/features", encode_path(dataset))
+    route_url::<endpoints::LegacyDatasetFeatures, 1>(origin, [("dataset", dataset.into())])
 }
 pub fn label_plane_tile_url(
     origin: &str,
@@ -1471,12 +779,19 @@ pub fn label_plane_tile_url(
         highlight_gate,
     })
     .expect("label tile query contains only serializable scalar values");
-    format!(
-        "{origin}/v1/datasets/{}/labels/{}/tiles/{}/{level}/{z}/{tile_x}/{tile_y}?{query}",
-        encode_path(dataset),
-        encode_path(label),
-        plane.route_token()
-    )
+    let route = route_url::<endpoints::LegacyLabelsPlaneTile, 7>(
+        origin,
+        [
+            ("dataset", dataset.into()),
+            ("label", label.into()),
+            ("plane", plane.route_token().into()),
+            ("level", level.to_string()),
+            ("cut", z.to_string()),
+            ("tile_u", tile_x.to_string()),
+            ("tile_v", tile_y.to_string()),
+        ],
+    );
+    format!("{route}?{query}")
 }
 
 pub fn raw_label_plane_tile_url(
@@ -1507,10 +822,19 @@ pub fn raw_label_plane_tile_url(
     }
     let query = serde_urlencoded::to_string(query).expect("raw label query is scalar");
     format!(
-        "{origin}/v1/datasets/{}/labels/{}/raw/{}/{level}/{cut}/{tile_u}/{tile_v}?{query}",
-        encode_path(dataset),
-        encode_path(label),
-        plane.route_token(),
+        "{}?{query}",
+        route_url::<endpoints::LegacyLabelsRawPlaneTile, 7>(
+            origin,
+            [
+                ("dataset", dataset.into()),
+                ("label", label.into()),
+                ("plane", plane.route_token().into()),
+                ("level", level.to_string()),
+                ("cut", cut.to_string()),
+                ("tile_u", tile_u.to_string()),
+                ("tile_v", tile_v.to_string()),
+            ],
+        )
     )
 }
 pub fn label_value_url(
@@ -1523,9 +847,11 @@ pub fn label_value_url(
     t: u32,
 ) -> String {
     format!(
-        "{origin}/v1/datasets/{}/labels/{}/value?x={x}&y={y}&z={z}&t={t}",
-        encode_path(dataset),
-        encode_path(label)
+        "{}?x={x}&y={y}&z={z}&t={t}",
+        route_url::<endpoints::LegacyLabelsValue, 2>(
+            origin,
+            [("dataset", dataset.into()), ("label", label.into())],
+        )
     )
 }
 pub fn objects_url(
@@ -1552,175 +878,94 @@ pub fn objects_url(
     })
     .expect("object query contains only serializable scalar values");
     format!(
-        "{origin}/v1/datasets/{}/objects/{}?{query}",
-        encode_path(dataset),
-        encode_path(objects)
+        "{}?{query}",
+        route_url::<endpoints::LegacyObjectsQuery, 2>(
+            origin,
+            [("dataset", dataset.into()), ("objects", objects.into())],
+        )
     )
 }
 pub fn object_row_url(origin: &str, dataset: &str, objects: &str, row: usize) -> String {
-    format!(
-        "{origin}/v1/datasets/{}/objects/{}/rows/{row}",
-        encode_path(dataset),
-        encode_path(objects)
+    route_url::<endpoints::LegacyObjectsRow, 3>(
+        origin,
+        [
+            ("dataset", dataset.into()),
+            ("objects", objects.into()),
+            ("row", row.to_string()),
+        ],
     )
 }
 pub fn object_item_url(origin: &str, dataset: &str, objects: &str, id: u64) -> String {
-    format!(
-        "{origin}/v1/datasets/{}/objects/{}/items/{id}",
-        encode_path(dataset),
-        encode_path(objects)
+    route_url::<endpoints::LegacyObjectsItem, 3>(
+        origin,
+        [
+            ("dataset", dataset.into()),
+            ("objects", objects.into()),
+            ("id", id.to_string()),
+        ],
     )
 }
 pub fn object_review_url(origin: &str, dataset: &str, objects: &str) -> String {
-    format!(
-        "{origin}/v1/datasets/{}/objects/{}/review",
-        encode_path(dataset),
-        encode_path(objects)
+    route_url::<endpoints::LegacyObjectsReview, 2>(
+        origin,
+        [("dataset", dataset.into()), ("objects", objects.into())],
     )
 }
 pub fn label_review_url(origin: &str, dataset: &str, label: &str) -> String {
-    format!(
-        "{origin}/v1/datasets/{}/labels/{}/review",
-        encode_path(dataset),
-        encode_path(label)
+    route_url::<endpoints::LegacyLabelsReview, 2>(
+        origin,
+        [("dataset", dataset.into()), ("label", label.into())],
     )
 }
 pub fn label_review_item_url(origin: &str, dataset: &str, label: &str, id: u64) -> String {
     format!("{}/{id}", label_review_url(origin, dataset, label))
 }
 pub fn object_gate_plot_url(origin: &str, dataset: &str, objects: &str) -> String {
-    format!(
-        "{origin}/v1/datasets/{}/objects/{}/gate/plot",
-        encode_path(dataset),
-        encode_path(objects)
-    )
+    object_contract_url::<endpoints::ObjectGatePlot>(origin, dataset, objects)
 }
 pub fn object_gate_evaluate_url(origin: &str, dataset: &str, objects: &str) -> String {
-    format!(
-        "{origin}/v1/datasets/{}/objects/{}/gate/evaluate",
-        encode_path(dataset),
-        encode_path(objects)
-    )
+    object_contract_url::<endpoints::ObjectGateEvaluate>(origin, dataset, objects)
 }
 pub fn object_export_url(origin: &str, dataset: &str, objects: &str) -> String {
-    format!(
-        "{origin}/v1/datasets/{}/objects/{}/export",
-        encode_path(dataset),
-        encode_path(objects)
-    )
+    object_contract_url::<endpoints::ObjectExport>(origin, dataset, objects)
 }
 pub fn object_review_from_gate_url(origin: &str, dataset: &str, objects: &str) -> String {
-    format!(
-        "{origin}/v1/datasets/{}/objects/{}/review/from-gate",
-        encode_path(dataset),
-        encode_path(objects)
-    )
+    object_contract_url::<endpoints::ObjectReviewFromGate>(origin, dataset, objects)
+}
+
+fn object_contract_url<R>(origin: &str, dataset: &str, objects: &str) -> String
+where
+    R: newvolim_protocol::RouteContract<Path = endpoints::DatasetObjectsPath>,
+{
+    let path = newvolim_protocol::render_path::<R>(&endpoints::DatasetObjectsPath {
+        dataset: dataset.into(),
+        objects: objects.into(),
+    })
+    .expect("object route path contract");
+    format!("{origin}{path}")
 }
 pub fn segmentation_url(origin: &str, dataset: &str, name: &str) -> String {
-    format!(
-        "{origin}/v1/datasets/{}/segmentations/{}",
-        encode_path(dataset),
-        encode_path(name)
+    route_url::<endpoints::LegacySegmentationsTrash, 2>(
+        origin,
+        [("dataset", dataset.into()), ("name", name.into())],
     )
 }
 pub fn segmentation_trash_url(origin: &str, dataset: &str) -> String {
-    format!(
-        "{origin}/v1/datasets/{}/segmentations/trash",
-        encode_path(dataset)
-    )
+    route_url::<endpoints::LegacySegmentationsTrashList, 1>(origin, [("dataset", dataset.into())])
 }
 pub fn segmentation_restore_url(origin: &str, dataset: &str, id: &str) -> String {
-    format!(
-        "{origin}/v1/datasets/{}/segmentations/trash/{}/restore",
-        encode_path(dataset),
-        encode_path(id)
+    route_url::<endpoints::LegacySegmentationsRestore, 2>(
+        origin,
+        [("dataset", dataset.into()), ("id", id.into())],
     )
 }
 pub fn regions_url(origin: &str, dataset: &str, label: &str, objects: &str) -> String {
     format!(
-        "{origin}/v1/datasets/{}/regions?label={}&objects={}",
-        encode_path(dataset),
+        "{}?label={}&objects={}",
+        route_url::<endpoints::LegacyDatasetRegions, 1>(origin, [("dataset", dataset.into())]),
         encode_path(label),
         encode_path(objects)
     )
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RenderView {
-    Volume,
-    Orthogonal,
-}
-
-/// A frame request over the socket. `x`/`y`/`z` are the crosshair for an orthogonal request
-/// (all three or none); a volume request must omit them.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FrameRequest {
-    pub dataset: String,
-    pub width: u32,
-    pub height: u32,
-    pub orbit_x: i32,
-    pub orbit_y: i32,
-    pub zoom: f32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub focus_xyz: Option<[f32; 3]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub orientation: Option<[f32; 4]>,
-    pub request_id: u64,
-    pub view: RenderView,
-    #[serde(default)]
-    pub render_intent: newvolim_protocol::VolumeRenderIntent,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub x: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub y: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub z: Option<u32>,
-    pub slice_axis: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub slice_zooms: Option<[f64; 3]>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub object_overlays: Vec<ObjectOverlayRequest>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub selected_label_overlays: Vec<SelectedLabel3dRequest>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub movie_scene: Option<SceneSnapshot>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub instance_overlays: Vec<ImageInstanceOverlays>,
-}
-
-/// A channel edit over the socket: the edit plus the dataset and a request id, flattened.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChannelRequest {
-    pub dataset: String,
-    pub request_id: u64,
-    #[serde(flatten)]
-    pub edit: ChannelEdit,
-}
-
-/// Everything the socket sends back, discriminated by `type` (the server's `kind` field is
-/// renamed on the wire). The samples in the tests below are copied from a live server.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(tag = "type", rename_all = "lowercase")]
-pub enum SocketReply {
-    #[serde(rename_all = "camelCase")]
-    Channels {
-        request_id: u64,
-        dataset: String,
-        layers: Vec<LayerChannelSummary>,
-    },
-    #[serde(rename_all = "camelCase")]
-    Error {
-        #[serde(default)]
-        request_id: Option<u64>,
-        status: u16,
-        message: String,
-        /// `"unrenderable"` when the dataset's storage rules the view out on every route.
-        #[serde(default)]
-        code: Option<String>,
-    },
 }
 
 /// Where the API is. An empty box means the page's own origin (the server's `--page-dir`
@@ -1757,72 +1002,61 @@ pub fn api_origin(
 pub fn frames_socket_url(origin: &str) -> String {
     let host = origin.trim_end_matches('/');
     scoped_url(match host.strip_prefix("https://") {
-        Some(rest) => format!("wss://{rest}/v1/frames"),
-        None => format!("ws://{}/v1/frames", host.trim_start_matches("http://")),
+        Some(rest) => format!("wss://{rest}{}", endpoints::FRAME_SOCKET.path),
+        None => format!(
+            "ws://{}{}",
+            host.trim_start_matches("http://"),
+            endpoints::FRAME_SOCKET.path
+        ),
     })
 }
 
 pub fn datasets_url(origin: &str) -> String {
-    format!("{origin}/v1/datasets")
+    route_url::<endpoints::ListDatasets, 0>(origin, [])
 }
 
 pub fn datasets_rescan_url(origin: &str, full: bool) -> String {
     format!(
-        "{origin}/v1/datasets/rescan{}",
+        "{}{}",
+        route_url::<endpoints::LegacyDatasetsScanStatus, 0>(origin, []),
         if full { "?full=true" } else { "" }
     )
 }
 
 pub fn catalog_directories_url(origin: &str, source: &str) -> String {
-    format!(
-        "{origin}/v1/catalog/sources/{}/directories",
-        encode_path(source)
-    )
+    route_url::<endpoints::CatalogDirectories, 1>(origin, [("source", source.into())])
 }
 
 pub fn catalog_create_directory_url(origin: &str) -> String {
-    format!("{origin}/v1/catalog/directories")
+    route_url::<endpoints::CatalogCreateDirectory, 0>(origin, [])
 }
 
 pub fn catalog_move_url(origin: &str) -> String {
-    format!("{origin}/v1/catalog/move")
+    route_url::<endpoints::CatalogMove, 0>(origin, [])
 }
 
 pub fn channels_url(origin: &str, dataset: &str) -> String {
-    format!("{origin}/v1/datasets/{}/channels", encode_path(dataset))
-}
-
-/// Other registered image groups in the current image's container (for example a well).
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct GroupImage {
-    pub dataset_id: String,
-    pub name: String,
-    pub channels: Vec<String>,
-    #[serde(default)]
-    pub same_field: bool,
-    #[serde(default)]
-    pub default_enabled: bool,
+    route_url::<endpoints::LegacyDisplayChannels, 1>(origin, [("dataset", dataset.into())])
 }
 
 pub fn image_group_url(origin: &str, dataset: &str) -> String {
-    format!("{origin}/v1/datasets/{}/image-group", encode_path(dataset))
+    route_url::<endpoints::LegacyDatasetImageGroup, 1>(origin, [("dataset", dataset.into())])
 }
 
 pub fn dataset_image_url(origin: &str, dataset: &str) -> String {
-    format!("{origin}/v1/datasets/{}/image", encode_path(dataset))
+    route_url::<endpoints::LegacyDatasetImageDescriptor, 1>(origin, [("dataset", dataset.into())])
 }
 
 pub fn dataset_metadata_url(origin: &str, dataset: &str) -> String {
-    format!("{origin}/v1/datasets/{}/metadata", encode_path(dataset))
+    route_url::<endpoints::LegacyDatasetMetadataGet, 1>(origin, [("dataset", dataset.into())])
 }
 
 pub fn datasets_metadata_url(origin: &str) -> String {
-    format!("{origin}/v1/datasets/metadata")
+    route_url::<endpoints::LegacyDatasetsMetadataPatch, 0>(origin, [])
 }
 
 pub fn datasets_metadata_refresh_url(origin: &str) -> String {
-    format!("{origin}/v1/datasets/metadata/refresh")
+    route_url::<endpoints::LegacyDatasetsMetadataRefresh, 0>(origin, [])
 }
 
 pub fn xy_tile_url(
@@ -1841,8 +1075,16 @@ pub fn xy_tile_url(
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{origin}/v1/datasets/{}/tiles/xy/{level}/{tile_x}/{tile_y}?render=scalar-v2&t={timepoint}&v={generation}&windows={windows}",
-        encode_path(dataset)
+        "{}?render=scalar-v2&t={timepoint}&v={generation}&windows={windows}",
+        route_url::<endpoints::LegacyDatasetTile, 4>(
+            origin,
+            [
+                ("dataset", dataset.into()),
+                ("level", level.to_string()),
+                ("tile_x", tile_x.to_string()),
+                ("tile_y", tile_y.to_string()),
+            ],
+        )
     )
 }
 
@@ -1873,9 +1115,18 @@ pub fn plane_tile_url(
     ])
     .expect("tile query serializes");
     scoped_url(format!(
-        "{origin}/v1/datasets/{}/tiles/{}/{level}/{cut}/{tile_u}/{tile_v}?{query}",
-        encode_path(dataset),
-        plane.route_token()
+        "{}?{query}",
+        route_url::<endpoints::LegacyDatasetPlaneTile, 6>(
+            origin,
+            [
+                ("dataset", dataset.into()),
+                ("plane", plane.route_token().into()),
+                ("level", level.to_string()),
+                ("cut", cut.to_string()),
+                ("tile_u", tile_u.to_string()),
+                ("tile_v", tile_v.to_string()),
+            ],
+        )
     ))
 }
 
@@ -1890,36 +1141,6 @@ pub fn adaptive_plane_tile_edge(source_to_physical_scale: [f64; 2]) -> u32 {
     ((512.0 / scale).ceil().clamp(64.0, 512.0) as u32)
         .next_power_of_two()
         .min(512)
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct ProfileSample {
-    pub distance: f32,
-    pub x: f32,
-    pub y: f32,
-    pub xyz: [f32; 3],
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct ProfileChannel {
-    pub index: usize,
-    pub values: Vec<f32>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct LineProfileResponse {
-    pub level: u32,
-    pub plane: OrthogonalPlane,
-    pub cut: u32,
-    pub z: u32,
-    pub pixel_length: f64,
-    pub physical_length: Option<f64>,
-    pub physical_unit: Option<String>,
-    pub samples: Vec<ProfileSample>,
-    pub channels: Vec<ProfileChannel>,
 }
 
 /// Scale every profile channel independently so its largest finite intensity is one.
@@ -1955,9 +1176,14 @@ pub fn plane_profile_url(
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{origin}/v1/datasets/{}/profile/{}?level={level}&u0={}&v0={}&u1={}&v1={}&cut={cut}&channels={channels}",
-        encode_path(dataset),
-        plane.route_token(),
+        "{}?level={level}&u0={}&v0={}&u1={}&v1={}&cut={cut}&channels={channels}",
+        route_url::<endpoints::LegacyDatasetPlaneProfile, 2>(
+            origin,
+            [
+                ("dataset", dataset.into()),
+                ("plane", plane.route_token().into()),
+            ],
+        ),
         from[0],
         from[1],
         to[0],
@@ -2014,37 +1240,21 @@ pub fn plane_tile_level(
 }
 
 pub fn layers_url(origin: &str, dataset: &str) -> String {
-    format!("{origin}/v1/datasets/{}/layers", encode_path(dataset))
+    route_url::<endpoints::LegacyDisplayLayerAdd, 1>(origin, [("dataset", dataset.into())])
 }
 
 pub fn layers_state_url(origin: &str, dataset: &str) -> String {
     format!("{}/state", layers_url(origin, dataset))
 }
 
-/// Scene-wide settings of a dataset's session: `GET`/`POST /v1/datasets/{d}/settings`.
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SceneSettings {
-    /// See-through depth: a multiplier on the opacity reference, 1 by default, 0.05..=100.
-    pub depth_scale: f32,
-    pub timepoint: u32,
-    pub timepoint_count: u32,
-    #[serde(default)]
-    pub time_selection_policy: TimeSelectionPolicy,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum TimeSelectionPolicy {
-    #[default]
-    Nearest,
-    HoldPrevious,
-    ExactOrHide,
-}
-
 pub fn settings_url(origin: &str, dataset: &str) -> String {
-    format!("{origin}/v1/datasets/{}/settings", encode_path(dataset))
+    format!(
+        "{origin}{}",
+        newvolim_protocol::render_path::<endpoints::GetSceneSettings>(&endpoints::DatasetPath {
+            dataset: dataset.into()
+        })
+        .expect("settings path contract")
+    )
 }
 
 /// The depth slider is logarithmic: position log10(0.05)..2 is scale 0.05..100.
@@ -2115,8 +1325,8 @@ pub fn scene_plan_url(
     levels: Option<&[u32]>,
 ) -> String {
     let mut url = format!(
-        "{origin}/v1/datasets/{}/portable/plan?width={width}&height={height}&orbitX={orbit_x}&orbitY={orbit_y}&zoom={zoom}",
-        encode_path(dataset)
+        "{}?width={width}&height={height}&orbitX={orbit_x}&orbitY={orbit_y}&zoom={zoom}",
+        route_url::<endpoints::LegacyPortablePlan, 1>(origin, [("dataset", dataset.into())])
     );
     if let Some(levels) = levels {
         url.push_str("&levels=");
@@ -2180,8 +1390,8 @@ pub fn source_plan_url(
     timepoint: u32,
 ) -> String {
     format!(
-        "{origin}/v1/datasets/{}/portable/source-plan?width={width}&height={height}&levels={}&timepoint={timepoint}",
-        encode_path(dataset),
+        "{}?width={width}&height={height}&levels={}&timepoint={timepoint}",
+        route_url::<endpoints::LegacyPortableSourcePlan, 1>(origin, [("dataset", dataset.into())]),
         levels
             .iter()
             .map(u32::to_string)
@@ -2252,17 +1462,11 @@ pub fn roll_orientation(orientation: [f32; 4], delta_radians: f32) -> [f32; 4] {
 }
 
 pub fn scene_chunks_url(origin: &str, dataset: &str) -> String {
-    format!(
-        "{origin}/v1/datasets/{}/portable/chunks",
-        encode_path(dataset)
-    )
+    route_url::<endpoints::LegacyPortableChunks, 1>(origin, [("dataset", dataset.into())])
 }
 
 pub fn source_chunks_url(origin: &str, dataset: &str) -> String {
-    format!(
-        "{origin}/v1/datasets/{}/portable/source-chunks",
-        encode_path(dataset)
-    )
+    route_url::<endpoints::LegacyPortableSourceChunks, 1>(origin, [("dataset", dataset.into())])
 }
 
 /// Little-endian bytes to words; the server's binary routes are whole `u32`s.
@@ -2417,8 +1621,12 @@ mod tests {
             zoom: 1.5,
             orientation: None,
             request_id: 7,
+            view_generation: 0,
+            scene_revision: 0,
             view: RenderView::Volume,
             render_intent: newvolim_protocol::VolumeRenderIntent::Interactive,
+            depth: false,
+            lossy_interactive: false,
             x: None,
             y: None,
             z: None,
@@ -2448,8 +1656,12 @@ mod tests {
             zoom: 1.0,
             orientation: None,
             request_id: 8,
+            view_generation: 0,
+            scene_revision: 0,
             view: RenderView::Orthogonal,
             render_intent: newvolim_protocol::VolumeRenderIntent::Settled,
+            depth: false,
+            lossy_interactive: false,
             x: Some(1),
             y: Some(2),
             z: Some(3),
@@ -2484,8 +1696,12 @@ mod tests {
             zoom: 1.0,
             orientation: Some([0.0, 0.0, 0.0, 1.0]),
             request_id: 9,
+            view_generation: 0,
+            scene_revision: 0,
             view: RenderView::Volume,
             render_intent: newvolim_protocol::VolumeRenderIntent::Settled,
+            depth: false,
+            lossy_interactive: false,
             x: None,
             y: None,
             z: None,
@@ -2640,9 +1856,10 @@ mod tests {
         );
         assert_eq!(frames_socket_url("http://h:1"), "ws://h:1/v1/frames");
         assert_eq!(frames_socket_url("https://h"), "wss://h/v1/frames");
+        assert_eq!(jobs_socket_url("https://h"), "wss://h/v2/jobs/projections");
         assert_eq!(
-            jobs_socket_url("https://h"),
-            "wss://h/v1/jobs/notifications"
+            job_projection_url("http://h"),
+            "http://h/v2/jobs/projection"
         );
         assert_eq!(datasets_url("http://h"), "http://h/v1/datasets");
         assert_eq!(
@@ -2777,17 +1994,26 @@ mod tests {
         assert_eq!(adaptive_plane_tile_edge([4.25, 3.0]), 128);
         assert_eq!(adaptive_plane_tile_edge([20.0, 10.0]), 64);
         let body = serde_json::to_value(SceneChunksRequest {
-            source_key: None,
+            batch_generation: 9,
+            source: newvolim_protocol::SourceIdentity {
+                dataset_id: newvolim_protocol::DatasetId("image".into()),
+                publication: newvolim_protocol::PinnedDatasetVersion::try_from(
+                    newvolim_protocol::DatasetVersion(1),
+                )
+                .unwrap(),
+                source_revision: "rev-1".into(),
+                layer_instance: "primary".into(),
+                timepoint: 0,
+            },
             layer_id: 1,
             level: 2,
             source_index: 0,
-            timepoint: None,
-            chunks: vec![[0, 0, 5]],
+            chunks: vec![newvolim_protocol::Xyz::new(0, 0, 5)],
         })
         .unwrap();
         assert_eq!(
             body,
-            serde_json::json!({"layerId":1,"level":2,"sourceIndex":0,"chunks":[[0,0,5]]})
+            serde_json::json!({"batchGeneration":9,"source":{"datasetId":"image","publication":1,"sourceRevision":"rev-1","layerInstance":"primary","timepoint":0},"layerId":1,"level":2,"sourceIndex":0,"chunks":[[0,0,5]]})
         );
         let mut bytes = Vec::new();
         for words in [[2_u32, 7, 9].as_slice(), [1, 4].as_slice()] {
@@ -2925,19 +2151,38 @@ mod tests {
 }
 
 pub fn tracking_base(origin: &str, dataset: &str, objects: &str) -> String {
-    format!(
-        "{origin}/v1/datasets/{}/tracking/{}",
-        encode_path(dataset),
-        encode_path(objects)
-    )
+    let path = route_url::<endpoints::TrackingAnnotations, 2>(
+        origin,
+        [("dataset", dataset.into()), ("objects", objects.into())],
+    );
+    path.strip_suffix("/annotations")
+        .unwrap_or(&path)
+        .to_owned()
 }
 
 pub fn tracking_track_url(origin: &str, dataset: &str, objects: &str, track: u64) -> String {
-    format!("{}/tracks/{track}", tracking_base(origin, dataset, objects))
+    format!(
+        "{origin}{}",
+        newvolim_protocol::render_path::<endpoints::TrackingTrack>(&endpoints::DatasetTrackPath {
+            dataset: dataset.into(),
+            objects: objects.into(),
+            track,
+        })
+        .expect("tracking track path contract")
+    )
 }
 
 pub fn tracking_annotations_url(origin: &str, dataset: &str, objects: &str) -> String {
-    format!("{}/annotations", tracking_base(origin, dataset, objects))
+    format!(
+        "{origin}{}",
+        newvolim_protocol::render_path::<endpoints::TrackingAnnotations>(
+            &endpoints::DatasetTrackingPath {
+                dataset: dataset.into(),
+                objects: objects.into(),
+            }
+        )
+        .expect("tracking annotations path contract")
+    )
 }
 
 pub fn tracking_lineage_url(
@@ -2948,18 +2193,17 @@ pub fn tracking_lineage_url(
     up: Option<u32>,
     down: Option<u32>,
 ) -> String {
-    let mut query = Vec::new();
-    if let Some(up) = up {
-        query.push(format!("up={up}"));
-    }
-    if let Some(down) = down {
-        query.push(format!("down={down}"));
-    }
-    format!(
-        "{}/lineage/{track}?{}",
-        tracking_base(origin, dataset, objects),
-        query.join("&")
+    let path = newvolim_protocol::render_path::<endpoints::TrackingLineage>(
+        &endpoints::DatasetTrackPath {
+            dataset: dataset.into(),
+            objects: objects.into(),
+            track,
+        },
     )
+    .expect("tracking lineage path contract");
+    let query = serde_urlencoded::to_string(TrackingLineageQuery { up, down })
+        .expect("tracking lineage query contract");
+    format!("{origin}{path}?{query}")
 }
 
 pub fn tracking_overview_url(
@@ -2970,14 +2214,35 @@ pub fn tracking_overview_url(
     bubbles: bool,
     bubble_frames: u32,
 ) -> String {
-    format!(
-        "{}/overview?minBranches={min_branches}&bubbles={bubbles}&bubbleFrames={bubble_frames}&limit=2000",
-        tracking_base(origin, dataset, objects)
+    let path = newvolim_protocol::render_path::<endpoints::TrackingOverview>(
+        &endpoints::DatasetTrackingPath {
+            dataset: dataset.into(),
+            objects: objects.into(),
+        },
     )
+    .expect("tracking overview path contract");
+    let query = serde_urlencoded::to_string(TrackingOverviewQuery {
+        min_branches,
+        bubbles,
+        bubble_frames,
+        limit: 2_000,
+    })
+    .expect("tracking overview query contract");
+    format!("{origin}{path}?{query}")
 }
 
 pub fn tracking_resolve_url(origin: &str, dataset: &str, objects: &str, id: u64) -> String {
-    format!("{}/resolve/{id}", tracking_base(origin, dataset, objects))
+    format!(
+        "{origin}{}",
+        newvolim_protocol::render_path::<endpoints::TrackingResolve>(
+            &endpoints::DatasetTrackingObjectPath {
+                dataset: dataset.into(),
+                objects: objects.into(),
+                id,
+            },
+        )
+        .expect("tracking resolve path contract")
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2994,30 +2259,30 @@ pub fn tracking_trails_url(
     any_time: bool,
     max: u32,
 ) -> String {
-    let mut url = format!(
-        "{}/trails?t={t}&back={back}&forward={forward}&x0={}&x1={}&y0={}&y1={}&z0={}&z1={}&drift={drift}&max={max}",
-        tracking_base(origin, dataset, objects),
-        bounds[0],
-        bounds[1],
-        bounds[2],
-        bounds[3],
-        bounds[4],
-        bounds[5]
-    );
-    if any_time {
-        url.push_str("&anyTime=true");
-    }
-    if let Some(tracks) = tracks {
-        url.push_str("&tracks=");
-        url.push_str(
-            &tracks
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-    }
-    url
+    let path = newvolim_protocol::render_path::<endpoints::TrackingTrails>(
+        &endpoints::DatasetTrackingPath {
+            dataset: dataset.into(),
+            objects: objects.into(),
+        },
+    )
+    .expect("tracking trails path contract");
+    let query = serde_urlencoded::to_string(TrackingTrailsQuery {
+        t,
+        back,
+        forward,
+        x0: bounds[0],
+        x1: bounds[1],
+        y0: bounds[2],
+        y1: bounds[3],
+        z0: Some(bounds[4]),
+        z1: Some(bounds[5]),
+        drift,
+        max: max as usize,
+        tracks: tracks.map(|ids| ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",")),
+        any_time,
+    })
+    .expect("tracking trails query contract");
+    format!("{origin}{path}?{query}")
 }
 
 pub fn tracking_series_url(
@@ -3027,19 +2292,23 @@ pub fn tracking_series_url(
     tracks: &[u64],
     column: &str,
 ) -> String {
-    let query = serde_urlencoded::to_string([
-        (
-            "tracks",
-            tracks
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(","),
-        ),
-        ("column", column.to_owned()),
-    ])
+    let query = serde_urlencoded::to_string(TrackingSeriesQuery {
+        tracks: tracks
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+        column: column.to_owned(),
+    })
     .expect("series query serializes");
-    format!("{}/series?{query}", tracking_base(origin, dataset, objects))
+    let path = newvolim_protocol::render_path::<endpoints::TrackingSeries>(
+        &endpoints::DatasetTrackingPath {
+            dataset: dataset.into(),
+            objects: objects.into(),
+        },
+    )
+    .expect("tracking series path contract");
+    format!("{origin}{path}?{query}")
 }
 
 pub fn tracking_band_url(
@@ -3051,36 +2320,47 @@ pub fn tracking_band_url(
     bounds: [f64; 6],
     gate: Option<&GateDefinition>,
 ) -> String {
-    let mut pairs = vec![
-        ("column".to_owned(), column.to_owned()),
-        ("t".to_owned(), t.to_string()),
-        ("x0".to_owned(), bounds[0].to_string()),
-        ("x1".to_owned(), bounds[1].to_string()),
-        ("y0".to_owned(), bounds[2].to_string()),
-        ("y1".to_owned(), bounds[3].to_string()),
-        ("z0".to_owned(), bounds[4].to_string()),
-        ("z1".to_owned(), bounds[5].to_string()),
-        ("lines".to_owned(), "60".to_owned()),
-    ];
-    if let Some(gate) = gate.and_then(|gate| serde_json::to_string(gate).ok()) {
-        pairs.push(("gate".to_owned(), gate));
-    }
-    let query = serde_urlencoded::to_string(pairs).expect("band query serializes");
-    format!("{}/band?{query}", tracking_base(origin, dataset, objects))
+    let query = serde_urlencoded::to_string(TrackingBandQuery {
+        column: column.to_owned(),
+        t,
+        x0: bounds[0],
+        x1: bounds[1],
+        y0: bounds[2],
+        y1: bounds[3],
+        z0: Some(bounds[4]),
+        z1: Some(bounds[5]),
+        gate: gate.and_then(|gate| serde_json::to_string(gate).ok()),
+        lines: 60,
+    })
+    .expect("band query serializes");
+    let path = newvolim_protocol::render_path::<endpoints::TrackingBand>(
+        &endpoints::DatasetTrackingPath {
+            dataset: dataset.into(),
+            objects: objects.into(),
+        },
+    )
+    .expect("tracking band path contract");
+    format!("{origin}{path}?{query}")
 }
 
 pub fn plates_url(origin: &str) -> String {
-    format!("{origin}/v1/plates")
+    format!("{origin}{}", endpoints::LIST_PLATES.path)
 }
 
 pub fn plate_url(origin: &str, id: &str) -> String {
-    format!("{origin}/v1/plates/{}", encode_path(id))
+    format!(
+        "{origin}{}",
+        newvolim_protocol::render_path::<endpoints::GetPlate>(&endpoints::PlatePath {
+            id: id.into()
+        })
+        .expect("plate path contract")
+    )
 }
 
 pub fn dataset_thumbnail_url(origin: &str, dataset: &str, side: u32) -> String {
     format!(
-        "{origin}/v1/datasets/{}/thumbnail?side={side}",
-        encode_path(dataset)
+        "{}?side={side}",
+        route_url::<endpoints::LegacyDatasetsThumbnail, 1>(origin, [("dataset", dataset.into())])
     )
 }
 
@@ -3110,7 +2390,7 @@ mod tracking_tests {
             10_000,
         );
         assert!(url.starts_with("o/v1/datasets/d%20s/tracking/cells/trails?t=3&back=5"));
-        assert!(url.ends_with("&max=10000&anyTime=true&tracks=7,9"));
+        assert!(url.ends_with("&max=10000&anyTime=true&tracks=7%2C9"));
         let band = tracking_band_url("o", "d", "cells", "mean x", 2, [0.0; 6], None);
         assert!(band.contains("column=mean+x"));
         let gate: GateClause =
@@ -3141,70 +2421,5 @@ mod listing_tests {
             physical_objects_url("http://localhost:9876/", "ahlgren/pancreas left?#"),
             "http://localhost:9876/v1/datasets/ahlgren%2Fpancreas%20left%3F%23/physical-objects"
         );
-    }
-}
-
-#[cfg(test)]
-mod calibrated_plane_dispatch_tests {
-    use super::*;
-    fn layer(id: u64, instance: &str, scale: [f64; 3], origin: [f64; 3]) -> LayerChannelSummary {
-        serde_json::from_value(serde_json::json!({
-            "layerId": id, "instanceId": instance, "datasetId": instance,
-            "sourceRevision": "r1", "sourcePath": "/fixture", "name": instance,
-            "visible": true, "transform": {"scale": scale, "translation": origin},
-            "sourceTransform": {"scale": scale, "translation": origin}, "channels": []
-        }))
-        .unwrap()
-    }
-    #[test]
-    fn raw_dispatch_rejects_different_grid_rotation_and_translation() {
-        let reference = layer(0, "primary", [40.; 3], [-7600., -1120., -494.4132368604092]);
-        let mut moving = layer(
-            1,
-            "moving",
-            [39.445506993, 39.393887122, 40.],
-            [2090.611870629, 1142.42272655, -2560.],
-        );
-        moving.transform.placement = RigidPlacement::new(
-            [0., 0., -0.8401049604669293, 0.542423870602003],
-            [1888.6253286684203, 32494.650845240536, 3265.586763139591],
-        )
-        .unwrap();
-        assert!(raw_plane_source_grid_eligible(std::slice::from_ref(
-            &reference
-        )));
-        assert!(!raw_plane_source_grid_eligible(&[
-            reference.clone(),
-            moving.clone()
-        ]));
-        let source = [116.895, 150.974, 85.];
-        let root = reference
-            .transform
-            .world_to_voxel(moving.transform.voxel_to_world(source));
-        let sampled = moving
-            .transform
-            .world_to_voxel(reference.transform.voxel_to_world(root));
-        for axis in 0..3 {
-            assert!((sampled[axis] - source[axis]).abs() < 1e-9);
-        }
-        // The previous raw path stretched 588x619x192 into 866x785x225 and ignored pose.
-        let source_shape = [588., 619., 192.];
-        let root_shape = [866., 785., 225.];
-        assert!(
-            (0..3).any(|d| (root[d] * source_shape[d] / root_shape[d] - source[d]).abs() > 100.)
-        );
-        moving.layer_id = 0;
-        moving.instance_id = "primary".into();
-        assert!(!raw_plane_source_grid_eligible(&[moving]));
-    }
-    #[test]
-    fn raw_dispatch_rejects_legacy_origin_edits_and_hidden_peers() {
-        let mut primary = layer(0, "primary", [1., 2., 3.], [10., 20., 30.]);
-        primary.transform.translation[0] += 5.;
-        assert!(!raw_plane_source_grid_eligible(&[primary.clone()]));
-        primary.transform = primary.source_transform;
-        let mut peer = layer(1, "peer", [1.; 3], [0.; 3]);
-        peer.visible = false;
-        assert!(!raw_plane_source_grid_eligible(&[primary, peer]));
     }
 }

@@ -1,6 +1,7 @@
 //! Versioned contracts for capability-aware job launch, batching, and output publication.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -65,6 +66,52 @@ pub struct DatasetVersion(pub u64);
 impl std::fmt::Display for DatasetVersion {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(formatter)
+    }
+}
+
+/// A publication version captured for durable execution. Unlike the legacy request boundary this
+/// can never represent the historical "resolve current version" sentinel `0`.
+#[derive(Clone, Copy, Debug, Eq, Hash, JsonSchema, Ord, PartialEq, PartialOrd)]
+pub struct PinnedDatasetVersion(NonZeroU64);
+
+impl PinnedDatasetVersion {
+    pub const fn new(value: NonZeroU64) -> Self {
+        Self(value)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+impl TryFrom<DatasetVersion> for PinnedDatasetVersion {
+    type Error = &'static str;
+
+    fn try_from(value: DatasetVersion) -> Result<Self, Self::Error> {
+        NonZeroU64::new(value.0)
+            .map(Self)
+            .ok_or("dataset publication version must be nonzero")
+    }
+}
+
+impl From<PinnedDatasetVersion> for DatasetVersion {
+    fn from(value: PinnedDatasetVersion) -> Self {
+        Self(value.get())
+    }
+}
+
+impl Serialize for PinnedDatasetVersion {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u64(self.get())
+    }
+}
+
+impl<'de> Deserialize<'de> for PinnedDatasetVersion {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = u64::deserialize(deserializer)?;
+        NonZeroU64::new(value)
+            .map(Self)
+            .ok_or_else(|| serde::de::Error::custom("pinned dataset version must be nonzero"))
     }
 }
 
@@ -226,9 +273,23 @@ pub enum JobInputContract {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DatasetInputRef {
     pub dataset_id: DatasetId,
-    pub expected_version: DatasetVersion,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_legacy_optional_dataset_version"
+    )]
+    pub expected_version: Option<DatasetVersion>,
     pub role: InputRole,
     pub ordinal: u32,
+}
+
+fn deserialize_legacy_optional_dataset_version<'de, D>(
+    deserializer: D,
+) -> Result<Option<DatasetVersion>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<DatasetVersion>::deserialize(deserializer)?.filter(|version| version.0 != 0))
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -576,10 +637,31 @@ mod tests {
     fn selected_dataset() -> DatasetInputRef {
         DatasetInputRef {
             dataset_id: DatasetId("cells".into()),
-            expected_version: DatasetVersion(7),
+            expected_version: Some(DatasetVersion(7)),
             role: InputRole("source".into()),
             ordinal: 0,
         }
+    }
+
+    #[test]
+    fn pinned_dataset_versions_reject_the_legacy_zero_sentinel() {
+        assert!(serde_json::from_value::<PinnedDatasetVersion>(json!(0)).is_err());
+        let pinned = serde_json::from_value::<PinnedDatasetVersion>(json!(7)).unwrap();
+        assert_eq!(pinned.get(), 7);
+        assert_eq!(serde_json::to_value(pinned).unwrap(), json!(7));
+    }
+
+    #[test]
+    fn legacy_zero_input_version_decodes_only_at_the_launch_boundary() {
+        let input: DatasetInputRef = serde_json::from_value(json!({
+            "datasetId":"cells", "expectedVersion":0, "role":"source", "ordinal":0
+        }))
+        .unwrap();
+        assert_eq!(input.expected_version, None);
+        assert!(serde_json::to_value(input)
+            .unwrap()
+            .get("expectedVersion")
+            .is_none());
     }
 
     #[test]

@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{DatasetCatalogMetadata, ImageMetadataKeySummary};
+use crate::{
+    DatasetCatalogMetadata, DatasetId, DatasetKind, ImageMetadataKeySummary, PinnedDatasetVersion,
+};
 
 pub fn default_catalog_source_id() -> String {
     "datasets".to_owned()
@@ -97,6 +99,8 @@ pub struct CatalogSourceCapabilities {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DatasetListEntry {
+    #[serde(default)]
+    pub dataset_id: DatasetId,
     pub name: String,
     #[serde(default = "default_catalog_source_id")]
     pub source_id: String,
@@ -111,11 +115,39 @@ pub struct DatasetListEntry {
     pub metadata: Option<DatasetCatalogMetadata>,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DatasetLocator {
+    pub source_id: String,
+    pub logical_path: Vec<String>,
+}
+
+/// Canonical catalog identity. `id` is opaque and stable; names and logical paths are presentation
+/// and legacy-routing attributes and may change without changing the identity.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DatasetRecord {
+    pub id: DatasetId,
+    pub source_id: String,
+    pub logical_path: Vec<String>,
+    pub image_locator: DatasetLocator,
+    pub feature_locator: DatasetLocator,
+    pub kind: DatasetKind,
+    pub publication_version: PinnedDatasetVersion,
+    pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legacy_names: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DatasetList {
     #[serde(default)]
-    pub datasets: Vec<String>,
+    pub records: Vec<DatasetRecord>,
+    /// Decode-only adapter for catalog responses written before canonical records. It is never
+    /// serialized and therefore cannot become a second catalog authority.
+    #[serde(default, rename = "datasets", skip_serializing)]
+    pub legacy_datasets: Vec<String>,
     #[serde(default)]
     pub sources: Vec<CatalogSource>,
     #[serde(default)]
@@ -159,11 +191,15 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(decoded.entries[0].source_id, "datasets");
+        assert!(decoded.entries[0].dataset_id.0.is_empty());
+        assert!(decoded.records.is_empty());
+        assert_eq!(decoded.legacy_datasets, ["cells"]);
         assert_eq!(decoded.catalog_revision, 7);
         assert_eq!(decoded.scan.phase, "idle");
         let encoded = serde_json::to_value(decoded).unwrap();
         assert_eq!(encoded["catalogRevision"], 7);
         assert_eq!(encoded["entries"][0]["sourceId"], "datasets");
+        assert!(encoded.get("datasets").is_none());
         assert!(encoded.get("catalog_revision").is_none());
     }
 }

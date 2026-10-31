@@ -10,9 +10,11 @@ use crate::api::{
     CatalogSource, CatalogSourceCapabilities, CatalogSourceKind, DatasetList, DatasetListEntry,
     ImageMetadataKeySummary, ImageMetadataProperty, PlateListEntry,
 };
+use newvolim_protocol::DatasetRecord;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CatalogStore {
+    pub records: Vec<DatasetRecord>,
     pub sources: Vec<CatalogSource>,
     pub entries: Vec<DatasetListEntry>,
     pub metadata_keys: Vec<ImageMetadataKeySummary>,
@@ -30,6 +32,7 @@ impl CatalogStore {
     }
 
     pub fn clear(&mut self) {
+        self.records.clear();
         self.sources.clear();
         self.entries.clear();
         self.metadata_keys.clear();
@@ -38,6 +41,7 @@ impl CatalogStore {
     }
 
     pub fn apply_list(&mut self, list: DatasetList) {
+        let records = list.records.clone();
         let mut sources = list.sources;
         if sources.is_empty() {
             sources.push(CatalogSource {
@@ -53,9 +57,10 @@ impl CatalogStore {
             });
         }
         let entries = if list.entries.is_empty() {
-            list.datasets
+            list.legacy_datasets
                 .iter()
                 .map(|name| DatasetListEntry {
+                    dataset_id: newvolim_protocol::DatasetId(name.clone()),
                     name: name.clone(),
                     source_id: sources[0].id.clone(),
                     path: vec![name.clone()],
@@ -85,10 +90,27 @@ impl CatalogStore {
             true
         });
         self.sources = sources;
+        self.records = records;
         self.entries = entries;
         self.metadata_keys = list.metadata_keys;
         self.plates = list.plates;
         self.revision = list.catalog_revision;
+    }
+
+    /// Resolve a route/display name once at the catalog boundary.  All workspace state thereafter
+    /// uses the opaque ID and nonzero publication, never this mutable presentation string.
+    pub fn record_for_route(&self, route_name: &str) -> Option<&DatasetRecord> {
+        if let Some(record) = self
+            .records
+            .iter()
+            .find(|record| record.id.as_str() == route_name)
+        {
+            return Some(record);
+        }
+        let entry = self.entries.iter().find(|entry| entry.name == route_name)?;
+        self.records
+            .iter()
+            .find(|record| record.id == entry.dataset_id)
     }
 
     pub fn source(&self, id: &str) -> Option<&CatalogSource> {
@@ -551,6 +573,7 @@ mod tests {
 
     fn entry(name: &str, path: &[&str], overlay_of: Option<&str>) -> DatasetListEntry {
         DatasetListEntry {
+            dataset_id: newvolim_protocol::DatasetId(name.into()),
             name: name.into(),
             source_id: "test".into(),
             path: path.iter().map(|part| (*part).into()).collect(),

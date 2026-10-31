@@ -24,17 +24,20 @@ use std::time::SystemTime;
 use blockflow::ops::rag::Rag;
 use blockflow::ops::segment_split::{split_segment, RagIndex, SplitOptions};
 
+use super::{FeatureStore, LabelLayer};
 use blockflow_label_edit::{
     dirty_tiles, pixel_bounds, rasterize_brush, BrushStroke, ConflictPolicy, Plane,
 };
 use newvolim_protocol::{LabelPaintRequest, LabelPaintResponse, LabelPaintTarget, OrthogonalPlane};
+pub use newvolim_protocol::{
+    SegmentDetachRequest, SegmentInfo, SegmentMapEdit, SegmentMapEditResponse, SegmentMapStatus,
+    SegmentMergeRequest, SegmentSeedRef as SeedRef, SegmentSplitRequest, SegmentSplitResponse,
+    SegmentUndoRequest,
+};
 use ngff_label_map::store::{self, SegmentMapStore};
 use ngff_label_map::{
     EditMeta, EditRecord, IdentityResolver, LoadedSegmentMap, SegmentMap, SegmentMapState,
 };
-use serde::{Deserialize, Serialize};
-
-use super::{FeatureStore, LabelLayer};
 
 type Slot = Arc<Mutex<Option<CachedMap>>>;
 
@@ -177,144 +180,15 @@ impl RegionGraphCache {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SegmentMapStatus {
-    /// Whether a map exists (in the dataset or the state directory).
-    pub present: bool,
-    /// Number of applied edits; send it back as `expectedRevision`.
-    pub revision: u64,
-    pub can_undo: bool,
-    /// The revision an undo would revert.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub undo_revision: Option<u64>,
-    pub can_redo: bool,
-    /// The undo record a redo would revert.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub redo_revision: Option<u64>,
-    /// The label declares a region graph, so split is available.
-    pub region_graph: bool,
-    /// Fragments with an explicit entry.
-    pub fragments: usize,
-    /// `dataset`, `state` or `none`: where the map in use lives.
-    pub storage: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_edit: Option<SegmentMapEdit>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SegmentMapEdit {
-    pub revision: u64,
-    pub op: ngff_label_map::EditOp,
-    /// Merge: `[survivor, absorbed]`; assign: `[target]`; undo: those of the reverted edit.
-    pub segments: Vec<u64>,
-    pub moved_fragments: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub undoes: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub redoes: Option<u64>,
-}
-
-impl From<&EditRecord> for SegmentMapEdit {
-    fn from(record: &EditRecord) -> Self {
-        Self {
-            revision: record.revision,
-            op: record.op,
-            segments: record.segments.clone(),
-            moved_fragments: record.moves.len(),
-            undoes: record.undoes,
-            redoes: record.redoes,
-        }
+fn segment_map_edit(record: &EditRecord) -> SegmentMapEdit {
+    SegmentMapEdit {
+        revision: record.revision,
+        op: record.op,
+        segments: record.segments.clone(),
+        moved_fragments: record.moves.len(),
+        undoes: record.undoes,
+        redoes: record.redoes,
     }
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SegmentMergeRequest {
-    pub expected_revision: u64,
-    /// Segment ids as shown (for example from label inspection). The smaller segment takes the
-    /// larger one's id.
-    pub a: u64,
-    pub b: u64,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SegmentUndoRequest {
-    pub expected_revision: u64,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SegmentMapEditResponse {
-    pub edit: SegmentMapEdit,
-    pub status: SegmentMapStatus,
-}
-
-/// A seed of a split: a fragment id, or a level-0 voxel `[z, y, x]` whose fragment is used.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(untagged)]
-pub enum SeedRef {
-    Fragment(u64),
-    Voxel([u32; 3]),
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SegmentSplitRequest {
-    pub expected_revision: u64,
-    /// The segment to split; when absent, the segment of the first seed of A.
-    #[serde(default)]
-    pub segment: Option<u64>,
-    pub seeds_a: Vec<SeedRef>,
-    pub seeds_b: Vec<SeedRef>,
-    /// Timepoint the voxel seeds are read at.
-    #[serde(default)]
-    pub t: u32,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SegmentSplitResponse {
-    pub edit: SegmentMapEdit,
-    pub status: SegmentMapStatus,
-    /// The segment id side A keeps (the split segment's id).
-    pub segment_a: u64,
-    /// The new segment id of side B.
-    pub segment_b: u64,
-    pub fragments_a: usize,
-    pub fragments_b: usize,
-    /// RAG edges the cut separates.
-    pub cut_edges: usize,
-    /// Fragments without a RAG path to any seed, given to the larger side.
-    pub unseeded: usize,
-}
-
-/// Detach one fragment into a new segment of its own.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SegmentDetachRequest {
-    pub expected_revision: u64,
-    #[serde(default)]
-    pub fragment: Option<u64>,
-    /// Level-0 voxel `[z, y, x]`, when `fragment` is not given.
-    #[serde(default)]
-    pub point: Option<[u32; 3]>,
-    #[serde(default)]
-    pub t: u32,
-}
-
-/// `GET .../segment-map/segments/{segment}`.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SegmentInfo {
-    pub segment: u64,
-    pub fragment_count: usize,
-    /// The first fragments, ascending (at most [`SEGMENT_INFO_FRAGMENTS`]).
-    pub fragments: Vec<u64>,
-    pub truncated: bool,
-    pub revision: u64,
 }
 
 pub const SEGMENT_INFO_FRAGMENTS: usize = 1000;
@@ -777,7 +651,7 @@ impl FeatureStore {
             redo_revision: dense_status.2.then_some(dense_status.0),
             region_graph,
             fragments: 0,
-            storage: if dense_status.0 == 0 { "none" } else { "dense" },
+            storage: if dense_status.0 == 0 { "none" } else { "dense" }.into(),
             last_edit: None,
         }))
     }
@@ -796,8 +670,8 @@ impl FeatureStore {
             redo_revision: state.redo_target(),
             region_graph,
             fragments: state.map().len(),
-            storage,
-            last_edit: state.records().last().map(SegmentMapEdit::from),
+            storage: storage.into(),
+            last_edit: state.records().last().map(segment_map_edit),
         }
     }
 
@@ -862,7 +736,7 @@ impl FeatureStore {
             )
             .map_err(|error| error.to_string())?;
         Ok(SegmentMapEditResponse {
-            edit: SegmentMapEdit::from(&record),
+            edit: segment_map_edit(&record),
             status: Self::status_of(loaded.state(), storage, label.region_graph.is_some()),
         })
     }
@@ -1488,7 +1362,7 @@ mod tests {
         let store = FeatureStore::default();
         let status = store.segment_map_status(root.path(), "frag").unwrap();
         assert_eq!(
-            (status.present, status.revision, status.storage),
+            (status.present, status.revision, status.storage.as_str()),
             (true, 0, "dataset")
         );
         let before = rgba(&store, root.path(), true);
@@ -1582,7 +1456,7 @@ mod tests {
             )
             .unwrap();
         let status = store.segment_map_status(root.path(), "frag").unwrap();
-        assert_eq!((status.revision, status.storage), (1, "state"));
+        assert_eq!((status.revision, status.storage.as_str()), (1, "state"));
         let dataset_log =
             std::fs::read(root.path().join("labels/frag/segment-map/edits.jsonl")).unwrap();
         assert!(dataset_log.is_empty(), "the dataset map is untouched");
@@ -1607,7 +1481,7 @@ mod tests {
         let root = fixture(false);
         let store = FeatureStore::default();
         let status = store.segment_map_status(root.path(), "frag").unwrap();
-        assert_eq!((status.present, status.storage), (false, "none"));
+        assert_eq!((status.present, status.storage.as_str()), (false, "none"));
         store
             .merge_segments(
                 root.path(),

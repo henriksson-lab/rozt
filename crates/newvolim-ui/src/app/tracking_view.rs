@@ -163,7 +163,8 @@ pub fn is_identity_column(
 
 impl Session {
     fn tracking_for(self, objects: &str) -> Option<TrackingSummary> {
-        self.tracking
+        self.features
+            .tracking
             .get_untracked()
             .into_iter()
             .find(|set| set.detections == objects)
@@ -174,7 +175,7 @@ impl Session {
         if id == 0 {
             return;
         }
-        let sets = self.tracking.get_untracked();
+        let sets = self.features.tracking.get_untracked();
         if let Some(set) = sets
             .iter()
             .find(|set| set.track_label.as_deref() == Some(label))
@@ -214,11 +215,12 @@ impl Session {
 
     pub(super) fn select_track(self, objects: String, track: u64) {
         let scope = self
+            .features
             .selected_track
             .get_untracked()
             .map(|selection| selection.scope)
             .unwrap_or_default();
-        self.selected_track.set(Some(TrackSelection {
+        self.features.selected_track.set(Some(TrackSelection {
             objects: objects.clone(),
             track_id: track,
             detail: None,
@@ -233,7 +235,7 @@ impl Session {
         spawn_local(async move {
             match get_json::<TrackDetail>(&detail_url).await {
                 Ok(detail) => {
-                    self.selected_track.update(|selection| {
+                    self.features.selected_track.update(|selection| {
                         if let Some(selection) = selection.as_mut().filter(|s| s.track_id == track)
                         {
                             selection.detail = Some(detail);
@@ -247,17 +249,18 @@ impl Session {
             }
             if let Ok(lineage) = get_json::<LineageResponse>(&lineage_url).await {
                 if !self
+                    .features
                     .selected_track
                     .get_untracked()
                     .is_some_and(|s| s.track_id == track && s.objects == objects)
                 {
                     return;
                 }
-                self.track_lineage.set(Some(lineage));
+                self.features.track_lineage.set(Some(lineage));
                 self.highlight_track_label();
                 self.reload_trails();
                 self.request_volume();
-                if self.series.get_untracked().mode == SeriesMode::Lineage {
+                if self.features.series.get_untracked().mode == SeriesMode::Lineage {
                     self.load_series();
                 }
             }
@@ -266,13 +269,14 @@ impl Session {
 
     pub(super) fn clear_track(self) {
         let names: Vec<_> = self
+            .features
             .selected_track
             .get_untracked()
             .and_then(|s| self.tracking_for(&s.objects))
             .map(|s| s.label.into_iter().chain(s.track_label).collect())
             .unwrap_or_default();
         self.set_tracking_isolation(false);
-        self.label_layers.update(|layers| {
+        self.features.label_layers.update(|layers| {
             for layer in layers
                 .iter_mut()
                 .filter(|l| names.contains(&l.summary.name))
@@ -281,18 +285,19 @@ impl Session {
                 layer.additional_selected.clear();
             }
         });
-        self.selected_track.set(None);
-        self.track_lineage.set(None);
+        self.features.selected_track.set(None);
+        self.features.track_lineage.set(None);
         self.reload_trails();
-        self.series.update(|series| {
+        self.features.series.update(|series| {
             series.lines.clear();
         });
     }
 
     /// The selected track's detection at the current timepoint, if it has one.
     fn current_detection(self) -> Option<DetectionPoint> {
-        let t = self.timepoint.get_untracked();
-        self.selected_track
+        let t = self.workspace.timepoint.get_untracked();
+        self.features
+            .selected_track
             .get_untracked()?
             .detail?
             .detections
@@ -303,15 +308,15 @@ impl Session {
     /// Make the selected track's detection at this timepoint the selected id of its label layer,
     /// so outline/isolation follows the track from frame to frame.
     fn highlight_track_label(self) {
-        let Some(selection) = self.selected_track.get_untracked() else {
+        let Some(selection) = self.features.selected_track.get_untracked() else {
             return;
         };
         let Some(set) = self.tracking_for(&selection.objects) else {
             return;
         };
         let tracks = self.scoped_tracks();
-        let t = self.timepoint.get_untracked();
-        self.label_layers.update(|layers| {
+        let t = self.workspace.timepoint.get_untracked();
+        self.features.label_layers.update(|layers| {
             for layer in layers.iter_mut().filter(|l| {
                 set.label.as_deref() == Some(l.summary.name.as_str())
                     || set.track_label.as_deref() == Some(l.summary.name.as_str())
@@ -355,7 +360,9 @@ impl Session {
             }
         });
         self.sync_tracking_isolation();
-        self.feature_generation.update(|v| *v = v.wrapping_add(1));
+        self.measurements
+            .feature_generation
+            .update(|v| *v = v.wrapping_add(1));
         self.tile_generation.update(|v| *v = v.wrapping_add(1));
     }
 
@@ -363,13 +370,13 @@ impl Session {
     pub(super) fn on_tracking_timepoint(self) {
         self.highlight_track_label();
         self.reload_trails();
-        if self.series.get_untracked().mode == SeriesMode::Population {
+        if self.features.series.get_untracked().mode == SeriesMode::Population {
             self.load_series();
         }
         // A gate scoped to the current frame follows the timepoint.
-        let t = self.timepoint.get_untracked();
+        let t = self.workspace.timepoint.get_untracked();
         let mut changed = false;
-        self.gate_editor.update(|editor| {
+        self.measurements.gate_editor.update(|editor| {
             if let Some(editor) = editor {
                 for clause in &mut editor.gate.all {
                     if let GateClause::Frame { frame } = clause {
@@ -389,10 +396,15 @@ impl Session {
     /// Step to the previous (`-1`) or next (`1`) timepoint at which the selected track exists,
     /// centred on it.
     pub(super) fn step_track(self, direction: i32) {
-        let Some(detail) = self.selected_track.get_untracked().and_then(|s| s.detail) else {
+        let Some(detail) = self
+            .features
+            .selected_track
+            .get_untracked()
+            .and_then(|s| s.detail)
+        else {
             return;
         };
-        let t = self.timepoint.get_untracked();
+        let t = self.workspace.timepoint.get_untracked();
         let next = if direction < 0 {
             detail.detections.iter().rev().find(|d| d.t < t)
         } else {
@@ -407,7 +419,7 @@ impl Session {
     /// Move the selection to the parent (`false`) or child (`true`). At a division, repeated
     /// presses cycle through the children.
     pub(super) fn jump_lineage(self, down: bool) {
-        let Some(selection) = self.selected_track.get_untracked() else {
+        let Some(selection) = self.features.selected_track.get_untracked() else {
             return;
         };
         let Some(detail) = selection.detail else {
@@ -445,16 +457,16 @@ impl Session {
     }
 
     fn centre_on(self, point: &DetectionPoint) {
-        let z = self.focus.get_untracked()[2];
+        let z = self.workspace.focus.get_untracked()[2];
         self.centre_object([point.x, point.y, if point.z == 0.0 { z } else { point.z }]);
     }
 
     /// The tracks the selection's scope covers, from the loaded lineage.
     fn scoped_tracks(self) -> Vec<u64> {
-        let Some(selection) = self.selected_track.get_untracked() else {
+        let Some(selection) = self.features.selected_track.get_untracked() else {
             return Vec::new();
         };
-        let lineage = self.track_lineage.get_untracked();
+        let lineage = self.features.track_lineage.get_untracked();
         let in_lineage = |keep: &dyn Fn(i32) -> bool| -> Vec<u64> {
             lineage
                 .as_ref()
@@ -479,31 +491,43 @@ impl Session {
 
     pub(super) fn reload_trails(self) {
         // 3D trails travel with the marker request, so a 3D frame redraws them.
-        if self.trail_settings.get_untracked().in_3d {
+        if self.features.trail_settings.get_untracked().in_3d {
             self.request_volume();
         }
         if self
+            .measurements
             .last_plane_object_bounds
             .get_value()
             .iter()
             .all(|(_, bounds)| bounds.is_none())
-            && !self.trail_settings.get_untracked().enabled
+            && !self.features.trail_settings.get_untracked().enabled
         {
-            self.trails
+            self.features
+                .trails
                 .set(PerPlane::from_fn(|_| PaneTrails::default()));
         }
-        if self.trail_settings.get_untracked().enabled
-            && self.last_plane_object_bounds.get_value().xy.is_none()
+        if self.features.trail_settings.get_untracked().enabled
+            && self
+                .measurements
+                .last_plane_object_bounds
+                .get_value()
+                .xy
+                .is_none()
         {
-            if let Some(shape) = self.voxel_shape.get_untracked() {
-                let z = self.crosshair.get_untracked()[2] as f64;
+            if let Some(shape) = self.workspace.voxel_shape.get_untracked() {
+                let z = self.workspace.crosshair.get_untracked()[2] as f64;
                 self.load_trails(
                     Plane::Xy,
                     [0., shape[0] as f64, 0., shape[1] as f64, z, z + 1.],
                 );
             }
         }
-        for (plane, bounds) in self.last_plane_object_bounds.get_value().iter() {
+        for (plane, bounds) in self
+            .measurements
+            .last_plane_object_bounds
+            .get_value()
+            .iter()
+        {
             if let Some(bounds) = *bounds {
                 self.load_trails(plane, bounds);
             }
@@ -513,18 +537,19 @@ impl Session {
     /// The 3D trail request for an object layer, when it is a tracking result's detections and
     /// 3D trails are on.
     pub(super) fn trail_overlay(self, objects: &str, pixel_ratio: f32) -> Option<TrailOverlay> {
-        let settings = self.trail_settings.get_untracked();
+        let settings = self.features.trail_settings.get_untracked();
         if !settings.in_3d {
             return None;
         }
         let set = self
+            .features
             .tracking
             .get_untracked()
             .into_iter()
             .find(|set| set.detections == objects)?;
         let only = if settings.selected_only {
             // Selected-only with no selection in this table draws nothing.
-            let selection = self.selected_track.get_untracked()?;
+            let selection = self.features.selected_track.get_untracked()?;
             if selection.objects != objects {
                 return None;
             }
@@ -547,22 +572,29 @@ impl Session {
     /// Trails of every tracking result for `plane`'s viewport `bounds` (XYZ voxel
     /// ranges, the cut axis a slab around the slice) at the current timepoint.
     pub(super) fn load_trails(self, plane: Plane, bounds: [f64; 6]) {
-        let settings = self.trail_settings.get_untracked();
-        let generation = self.trail_generation.get_value().get(plane).wrapping_add(1);
-        self.trail_generation
+        let settings = self.features.trail_settings.get_untracked();
+        let generation = self
+            .features
+            .trail_generation
+            .get_value()
+            .get(plane)
+            .wrapping_add(1);
+        self.features
+            .trail_generation
             .update_value(|stored| *stored.get_mut(plane) = generation);
-        let sets = self.tracking.get_untracked();
+        let sets = self.features.tracking.get_untracked();
         let Some(dataset) = self.dataset.get_untracked() else {
             return;
         };
         if !settings.enabled || sets.is_empty() {
-            self.trails
+            self.features
+                .trails
                 .update(|trails| *trails.get_mut(plane) = PaneTrails::default());
             return;
         }
         let origin = self.origin.get_untracked();
-        let t = self.timepoint.get_untracked();
-        let selection = self.selected_track.get_untracked();
+        let t = self.workspace.timepoint.get_untracked();
+        let selection = self.features.selected_track.get_untracked();
         let only = settings.selected_only.then(|| self.scoped_tracks());
         let urls: Vec<String> = sets
             .iter()
@@ -603,25 +635,29 @@ impl Session {
                     }
                 }
             }
-            if *self.trail_generation.get_value().get(plane) == generation {
-                self.trails.update(|stored| *stored.get_mut(plane) = trails);
+            if *self.features.trail_generation.get_value().get(plane) == generation {
+                self.features
+                    .trails
+                    .update(|stored| *stored.get_mut(plane) = trails);
             }
         });
     }
 
     /// The time series the panel shows, for its mode and column.
     pub(super) fn load_series(self) {
-        let state = self.series.get_untracked();
+        let state = self.features.series.get_untracked();
         let Some(dataset) = self.dataset.get_untracked() else {
             return;
         };
         let origin = self.origin.get_untracked();
         let objects = self
+            .features
             .selected_track
             .get_untracked()
             .map(|s| s.objects)
             .or_else(|| {
-                self.tracking
+                self.features
+                    .tracking
                     .get_untracked()
                     .first()
                     .map(|set| set.detections.clone())
@@ -639,13 +675,15 @@ impl Session {
         let url = match state.mode {
             SeriesMode::Track | SeriesMode::Lineage => {
                 let tracks = if state.mode == SeriesMode::Track {
-                    self.selected_track
+                    self.features
+                        .selected_track
                         .get_untracked()
                         .map(|s| vec![s.track_id])
                         .unwrap_or_default()
                 } else {
-                    let previous = self.selected_track.get_untracked();
+                    let previous = self.features.selected_track.get_untracked();
                     let tracks = self
+                        .features
                         .track_lineage
                         .get_untracked()
                         .filter(|l| previous.as_ref().is_some_and(|s| s.track_id == l.root))
@@ -654,7 +692,7 @@ impl Session {
                     tracks
                 };
                 if tracks.is_empty() {
-                    self.series.update(|s| {
+                    self.features.series.update(|s| {
                         s.lines.clear();
                         s.band = None;
                     });
@@ -664,6 +702,7 @@ impl Session {
             }
             SeriesMode::Population => {
                 let Some(bounds) = *self
+                    .measurements
                     .last_plane_object_bounds
                     .get_value()
                     .get(OrthogonalPlane::Xy)
@@ -671,6 +710,7 @@ impl Session {
                     return;
                 };
                 let gate = self
+                    .measurements
                     .object_layers
                     .get_untracked()
                     .into_iter()
@@ -678,7 +718,7 @@ impl Session {
                         layer.summary.name == objects
                             && layer.display_mode == ObjectDisplayMode::Gated
                     })
-                    .and(self.gate_editor.get_untracked())
+                    .and(self.measurements.gate_editor.get_untracked())
                     .filter(|editor| editor.object_name == objects)
                     .map(|editor| editor.gate);
                 tracking_band_url(
@@ -686,13 +726,13 @@ impl Session {
                     &dataset,
                     &objects,
                     &column,
-                    self.timepoint.get_untracked(),
+                    self.workspace.timepoint.get_untracked(),
                     bounds,
                     gate.as_ref(),
                 )
             }
         };
-        self.series.update(|s| {
+        self.features.series.update(|s| {
             s.loading = true;
             s.error = None;
             s.column = Some(column.clone());
@@ -708,7 +748,7 @@ impl Session {
                     .await
                     .map(|lines| (lines, None))
             };
-            self.series.update(|s| {
+            self.features.series.update(|s| {
                 if s.mode != mode {
                     return;
                 }
@@ -749,8 +789,8 @@ impl Session {
 
     /// Scope the open gate to the current timepoint (`true`) or to every timepoint.
     pub(super) fn set_gate_frame_scope(self, current_frame: bool) {
-        let t = self.timepoint.get_untracked();
-        self.gate_editor.update(|editor| {
+        let t = self.workspace.timepoint.get_untracked();
+        self.measurements.gate_editor.update(|editor| {
             if let Some(editor) = editor {
                 editor
                     .gate
@@ -767,7 +807,12 @@ impl Session {
     }
 
     pub(super) fn add_track_gate(self, column: String, stat: String, min: f64, max: f64) {
-        self.gate_editor.update(|editor| {
+        let Ok(stat) =
+            serde_json::from_value::<crate::api::TrackStat>(serde_json::Value::String(stat))
+        else {
+            return;
+        };
+        self.measurements.gate_editor.update(|editor| {
             if let Some(editor) = editor {
                 editor.gate.all.push(GateClause::Track {
                     track: TrackGate {
@@ -785,6 +830,7 @@ impl Session {
 
 fn default_series_column(session: Session, objects: &str) -> Option<String> {
     let layer = session
+        .measurements
         .object_layers
         .get_untracked()
         .into_iter()
@@ -826,12 +872,12 @@ fn color_css(id: u64) -> String {
 pub fn TrackingControls() -> impl IntoView {
     let session = expect_context::<Session>();
     view! {
-        <Show when=move || !session.tracking.get().is_empty()>
+        <Show when=move || !session.features.tracking.get().is_empty()>
             <div class="layer-block"><h3>"Tracking"</h3>
-            {move || session.tracking.get().into_iter().map(|set| {
+            {move || session.features.tracking.get().into_iter().map(|set| {
                 let detections = set.detections.clone();
                 let show_name = detections.clone();
-                let visible = move || session.object_layers.get().iter().any(|l| l.summary.name == show_name && l.visible);
+                let visible = move || session.measurements.object_layers.get().iter().any(|l| l.summary.name == show_name && l.visible);
                 let toggle_name = detections.clone();
                 view! {
                     <div class="feature-card">
@@ -842,8 +888,8 @@ pub fn TrackingControls() -> impl IntoView {
                         <div class="card-content">
                             <label><input type="checkbox" prop:checked=visible on:change=move |ev| {
                                 let checked = event_target_checked(&ev);
-                                session.object_layers.update(|layers| if let Some(v) = layers.iter_mut().find(|v| v.summary.name == toggle_name) { v.visible = checked });
-                                session.feature_generation.update(|v| *v = v.wrapping_add(1));
+                                session.measurements.object_layers.update(|layers| if let Some(v) = layers.iter_mut().find(|v| v.summary.name == toggle_name) { v.visible = checked });
+                                session.measurements.feature_generation.update(|v| *v = v.wrapping_add(1));
                             }/>" Show detections (coloured by track)"</label>
                             {set.track_label.clone().map(|label| view! { <div class="hint">{format!("Track-coloured labels: {label}")}</div> })}
                         </div>
@@ -853,10 +899,10 @@ pub fn TrackingControls() -> impl IntoView {
             <div class="hint">"Trails (2D and 3D), track stepping and the lineage and time-series panels are in the ribbon's Tracking tab."</div>
             <div class="feature-card">
                 <div class="card-header"><span class="card-title">"Selected track"</span>
-                    <Show when=move || session.selected_track.get().is_some()><button class="plain-button" title="Clear selection" on:click=move |_| session.clear_track()>"×"</button></Show>
+                    <Show when=move || session.features.selected_track.get().is_some()><button class="plain-button" title="Clear selection" on:click=move |_| session.clear_track()>"×"</button></Show>
                 </div>
                 <div class="card-content">
-                    {move || match session.selected_track.get() {
+                    {move || match session.features.selected_track.get() {
                         None => view! { <div class="hint">"Click a detection or a label to select its track. [ and ] step through its frames; { and } go to its parent and child."</div> }.into_any(),
                         Some(selection) => {
                             let objects = selection.objects.clone();
@@ -870,8 +916,8 @@ pub fn TrackingControls() -> impl IntoView {
                                 d.start_reason.map(|r| track_reason_name(r, true)).unwrap_or("?"),
                                 d.end_reason.map(|r| track_reason_name(r, false)).unwrap_or("?")));
                             let here = move || {
-                                let t = session.timepoint.get();
-                                session.selected_track.get().and_then(|s| s.detail).map(|d| if d.detections.iter().any(|p| p.t == t) { format!("present at frame {t}") } else { format!("not present at frame {t}") }).unwrap_or_default()
+                                let t = session.workspace.timepoint.get();
+                                session.features.selected_track.get().and_then(|s| s.detail).map(|d| if d.detections.iter().any(|p| p.t == t) { format!("present at frame {t}") } else { format!("not present at frame {t}") }).unwrap_or_default()
                             };
                             let parents = detail.as_ref().map(|d| d.parents.clone()).unwrap_or_default();
                             let children = detail.as_ref().map(|d| d.children.clone()).unwrap_or_default();
@@ -898,7 +944,7 @@ pub fn TrackingControls() -> impl IntoView {
                                 </select></label>
                                 <div class="row wrap">
                                     <button class="plain-button" on:click=move |_| session.set_pane_preset(PanePreset::TwoDLineage)>"Lineage pane"</button>
-                                    <button class="plain-button" on:click=move |_| { session.series.update(|s| s.mode = SeriesMode::Track); session.load_series(); session.set_pane_preset(PanePreset::TwoDSeries) }>"Time series"</button>
+                                    <button class="plain-button" on:click=move |_| { session.features.series.update(|s| s.mode = SeriesMode::Track); session.load_series(); session.set_pane_preset(PanePreset::TwoDSeries) }>"Time series"</button>
                                 </div>
                             }.into_any()
                         }
@@ -919,7 +965,7 @@ impl Session {
     }
 
     pub(super) fn set_tracking_scope(self, scope: TrackScope) {
-        self.selected_track.update(|selection| {
+        self.features.selected_track.update(|selection| {
             if let Some(s) = selection {
                 s.scope = scope
             }
@@ -930,19 +976,20 @@ impl Session {
     }
 
     pub(super) fn set_tracking_paths(self, enabled: bool) {
-        self.trail_settings.update(|s| {
+        self.features.trail_settings.update(|s| {
             s.enabled = enabled;
             s.in_3d = enabled;
             s.span = TrailSpan::WholeTracks;
         });
         if enabled {
             let names: Vec<_> = self
+                .features
                 .tracking
                 .get_untracked()
                 .iter()
                 .map(|s| s.detections.clone())
                 .collect();
-            self.object_layers.update(|layers| {
+            self.measurements.object_layers.update(|layers| {
                 for layer in layers
                     .iter_mut()
                     .filter(|l| names.contains(&l.summary.name))
@@ -950,28 +997,33 @@ impl Session {
                     layer.visible = true;
                 }
             });
-            self.feature_generation.update(|g| *g = g.wrapping_add(1));
+            self.measurements
+                .feature_generation
+                .update(|g| *g = g.wrapping_add(1));
         }
         self.reload_trails();
         self.request_volume();
     }
 
     pub(super) fn set_tracking_isolation(self, enabled: bool) {
-        self.trail_settings
-            .update(|s| s.selected_only = enabled && self.selected_track.get_untracked().is_some());
+        self.features.trail_settings.update(|s| {
+            s.selected_only = enabled && self.features.selected_track.get_untracked().is_some()
+        });
         self.sync_tracking_isolation();
         self.highlight_track_label();
-        self.feature_generation.update(|g| *g = g.wrapping_add(1));
+        self.measurements
+            .feature_generation
+            .update(|g| *g = g.wrapping_add(1));
         self.tile_generation.update(|g| *g = g.wrapping_add(1));
-        self.object_marker_cache.set_value(None);
+        self.measurements.object_marker_cache.set_value(None);
         self.reload_trails();
         self.request_volume();
     }
 
     fn sync_tracking_isolation(self) {
-        if !self.trail_settings.get_untracked().selected_only {
-            if let Some(saved) = self.tracking_label_styles.get_value() {
-                self.label_layers.update(|layers| {
+        if !self.features.trail_settings.get_untracked().selected_only {
+            if let Some(saved) = self.features.tracking_label_styles.get_value() {
+                self.features.label_layers.update(|layers| {
                     for (name, visible, isolate, all, highlight) in saved {
                         if let Some(l) = layers.iter_mut().find(|l| l.summary.name == name) {
                             l.visible = visible;
@@ -981,11 +1033,11 @@ impl Session {
                         }
                     }
                 });
-                self.tracking_label_styles.set_value(None);
+                self.features.tracking_label_styles.set_value(None);
             }
             return;
         }
-        let Some(selection) = self.selected_track.get_untracked() else {
+        let Some(selection) = self.features.selected_track.get_untracked() else {
             return;
         };
         let Some(set) = self.tracking_for(&selection.objects) else {
@@ -997,8 +1049,9 @@ impl Session {
             .chain(set.track_label.iter())
             .cloned()
             .collect();
-        if self.tracking_label_styles.get_value().is_none() {
+        if self.features.tracking_label_styles.get_value().is_none() {
             let saved = self
+                .features
                 .label_layers
                 .get_untracked()
                 .iter()
@@ -1013,9 +1066,9 @@ impl Session {
                     )
                 })
                 .collect();
-            self.tracking_label_styles.set_value(Some(saved));
+            self.features.tracking_label_styles.set_value(Some(saved));
         }
-        self.label_layers.update(|layers| {
+        self.features.label_layers.update(|layers| {
             for l in layers
                 .iter_mut()
                 .filter(|l| names.contains(&l.summary.name))
@@ -1037,7 +1090,7 @@ impl Session {
         objects: &str,
         columns: &[ObjectColumn],
     ) -> Option<(usize, HashSet<u64>)> {
-        if !self.trail_settings.get_untracked().selected_only {
+        if !self.features.trail_settings.get_untracked().selected_only {
             return None;
         }
         let set = self.tracking_for(objects)?;
@@ -1046,6 +1099,7 @@ impl Session {
             .position(|c| c.name == set.track_column)
             .unwrap_or(usize::MAX);
         let ids = if self
+            .features
             .selected_track
             .get_untracked()
             .is_some_and(|s| s.objects == objects)
@@ -1061,13 +1115,14 @@ impl Session {
         self,
         request: newvolim_protocol::ObjectOverlayRequest,
     ) -> Vec<newvolim_protocol::ObjectOverlayRequest> {
-        if !self.trail_settings.get_untracked().selected_only {
+        if !self.features.trail_settings.get_untracked().selected_only {
             return vec![request];
         }
         let Some(set) = self.tracking_for(&request.name) else {
             return vec![request];
         };
         if !self
+            .features
             .selected_track
             .get_untracked()
             .is_some_and(|s| s.objects == request.name)
@@ -1212,16 +1267,25 @@ pub fn LineagePanel() -> impl IntoView {
     let source = Memo::new(move |_| {
         session.dataset.get().zip(
             session
+                .features
                 .selected_track
                 .get()
                 .map(|s| s.objects)
-                .or_else(|| session.tracking.get().first().map(|s| s.detections.clone())),
+                .or_else(|| {
+                    session
+                        .features
+                        .tracking
+                        .get()
+                        .first()
+                        .map(|s| s.detections.clone())
+                }),
         )
     });
     let feature_columns = Memo::new(move |_| {
         let objects = source.get().map(|(_, objects)| objects);
-        let tracking = session.tracking.get();
+        let tracking = session.features.tracking.get();
         session
+            .measurements
             .object_layers
             .get()
             .into_iter()
@@ -1309,7 +1373,7 @@ pub fn LineagePanel() -> impl IntoView {
     });
     Effect::new(move |_| {
         let source = source.get();
-        let lineage = session.track_lineage.get();
+        let lineage = session.features.track_lineage.get();
         let columns = chosen_features.get();
         let origin = session.origin.get();
         let request = feature_generation
@@ -1365,7 +1429,7 @@ pub fn LineagePanel() -> impl IntoView {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .wrapping_add(1);
         let generation = generation.clone();
-        session.lineage_overview.set(Vec::new());
+        session.features.lineage_overview.set(Vec::new());
         error.set(None);
         let Some((dataset, objects)) = source else {
             loading.set(false);
@@ -1379,7 +1443,7 @@ pub fn LineagePanel() -> impl IntoView {
                 return;
             }
             match result {
-                Ok(list) => session.lineage_overview.set(list),
+                Ok(list) => session.features.lineage_overview.set(list),
                 Err(message) => error.set(Some(message)),
             }
             loading.set(false);
@@ -1441,12 +1505,12 @@ pub fn LineagePanel() -> impl IntoView {
                     })).collect_view()
                 }}</div>
             </div>
-            <div class="lineage-body" class:has-selection=move || session.selected_track.get().is_some()>
+            <div class="lineage-body" class:has-selection=move || session.features.selected_track.get().is_some()>
                 <div class="lineage-overview">
                     <div class="lineage-list-status" role="status" aria-live="polite">{move || {
                         if loading.get() { "Loading lineages…".to_owned() }
                         else if let Some(message) = error.get() { format!("Could not load lineages: {message}") }
-                        else { let n=session.lineage_overview.get().len();
+                        else { let n=session.features.lineage_overview.get().len();
                             if n==0 { "No lineages match these filters.".to_owned() }
                             else if n==2000 { "Showing the first 2,000 matching lineages".to_owned() }
                             else { format!("{n} lineages · select a row to view its tree") }
@@ -1459,7 +1523,7 @@ pub fn LineagePanel() -> impl IntoView {
                                 let objects = source.get().map(|(_,objects)| objects).unwrap_or_default();
                                 let filter=annotation_filter.get();
                                 let search=annotation_search.get().to_ascii_lowercase();
-                                session.lineage_overview.get().into_iter().filter(|component| {
+                                session.features.lineage_overview.get().into_iter().filter(|component| {
                                     let classification=match filter.as_str() {
                                         "annotated"=>component.annotated_divisions>0,
                                         "one"=>component.one>0,
@@ -1476,7 +1540,7 @@ pub fn LineagePanel() -> impl IntoView {
                                     let click_objects=objects.clone();
                                     let key_objects=objects.clone();
                                     view! {
-                                        <tr tabindex="0" class:selected=move || session.track_lineage.get().is_some_and(|l|l.tracks.iter().any(|t|t.track_id==root))
+                                        <tr tabindex="0" class:selected=move || session.features.track_lineage.get().is_some_and(|l|l.tracks.iter().any(|t|t.track_id==root))
                                             title="Select the whole lineage"
                                             on:click=move |_| session.select_lineage(click_objects.clone(),root)
                                             on:keydown=move |ev: web_sys::KeyboardEvent| {if ev.key()=="Enter" || ev.key()==" " {ev.prevent_default();session.select_lineage(key_objects.clone(),root);}}>
@@ -1491,11 +1555,11 @@ pub fn LineagePanel() -> impl IntoView {
                     </div>
                 </div>
                 {move || {
-                    let Some(lineage) = session.track_lineage.get() else {
+                    let Some(lineage) = session.features.track_lineage.get() else {
                         return view! { <div class="hint">"Select a lineage row or click a cell to view its tree."</div> }.into_any();
                     };
-                    let selected = session.selected_track.get().map(|s| s.track_id);
-                    let objects = session.selected_track.get().map(|s| s.objects).unwrap_or_default();
+                    let selected = session.features.selected_track.get().map(|s| s.track_id);
+                    let objects = session.features.selected_track.get().map(|s| s.objects).unwrap_or_default();
                     let rows = lineage_rows(&lineage);
                     let t0 = rows.iter().map(|t| t.t_start).min().unwrap_or(0);
                     let t1 = rows.iter().map(|t| t.t_end).max().unwrap_or(0).max(t0);
@@ -1595,7 +1659,7 @@ pub fn LineagePanel() -> impl IntoView {
                             </g>
                         }
                     }).collect_view();
-                    let now = move || x(f64::from(session.timepoint.get()) + 0.5);
+                    let now = move || x(f64::from(session.workspace.timepoint.get()) + 0.5);
                     view! {
                         <div class="lineage-detail"><div class="lineage-detail-title">{format!("Selected lineage · {} tracks",rows.len())}</div><div class="lineage-tree">
                             {lineage.truncated.then(|| view! { <div class="hint">"Large lineage: showing the first 2,000 tracks."</div> })}
@@ -1616,7 +1680,7 @@ pub fn LineagePanel() -> impl IntoView {
                             }}</div>
                             {move || annotation_error.get().map(|message|view!{<div class="error">{message}</div>})}
                             {move || {
-                                let Some(track_id)=session.selected_track.get().map(|selection|selection.track_id) else {
+                                let Some(track_id)=session.features.selected_track.get().map(|selection|selection.track_id) else {
                                     return view!{<div class="hint">"Select a branch to classify it or its division event."</div>}.into_any();
                                 };
                                 let Some(track)=rows.iter().find(|track|track.track_id==track_id).cloned() else {
@@ -1700,11 +1764,20 @@ pub fn TimeSeriesPanel() -> impl IntoView {
     let session = expect_context::<Session>();
     let columns = move || {
         let objects = session
+            .features
             .selected_track
             .get()
             .map(|s| s.objects)
-            .or_else(|| session.tracking.get().first().map(|s| s.detections.clone()));
+            .or_else(|| {
+                session
+                    .features
+                    .tracking
+                    .get()
+                    .first()
+                    .map(|s| s.detections.clone())
+            });
         session
+            .measurements
             .object_layers
             .get()
             .into_iter()
@@ -1719,7 +1792,7 @@ pub fn TimeSeriesPanel() -> impl IntoView {
             .unwrap_or_default()
     };
     let export = move |_| {
-        let series = session.series.get_untracked();
+        let series = session.features.series.get_untracked();
         let mut csv = String::from("track_id,t,elapsed_seconds,value\n");
         for line in &series.lines {
             for p in &line.points {
@@ -1749,22 +1822,22 @@ pub fn TimeSeriesPanel() -> impl IntoView {
                    <div class="row wrap">
                        <label class="compact-control">"Show"<select on:change=move |ev| {
                            let mode = match event_target_value(&ev).as_str() { "lineage" => SeriesMode::Lineage, "population" => SeriesMode::Population, _ => SeriesMode::Track };
-                           session.series.update(|s| s.mode = mode);
+                           session.features.series.update(|s| s.mode = mode);
                            session.load_series();
                        }>
-                           <option value="track" prop:selected=move || session.series.get().mode == SeriesMode::Track>"selected track"</option>
-                           <option value="lineage" prop:selected=move || session.series.get().mode == SeriesMode::Lineage>"selected lineage"</option>
-                           <option value="population" prop:selected=move || session.series.get().mode == SeriesMode::Population>"tracks in view (gate if shown)"</option>
+                           <option value="track" prop:selected=move || session.features.series.get().mode == SeriesMode::Track>"selected track"</option>
+                           <option value="lineage" prop:selected=move || session.features.series.get().mode == SeriesMode::Lineage>"selected lineage"</option>
+                           <option value="population" prop:selected=move || session.features.series.get().mode == SeriesMode::Population>"tracks in view (gate if shown)"</option>
                        </select></label>
-                       <label class="compact-control">"Column"<select on:change=move |ev| { let v = event_target_value(&ev); session.series.update(|s| s.column = Some(v)); session.load_series(); }>
-                           {move || { let current = session.series.get().column; columns().into_iter().map(|c| { let label=c.feature.as_ref().map(|f|f.label.clone()).unwrap_or_else(||c.name.clone()); view! { <option value=c.name.clone() prop:selected=current.as_ref() == Some(&c.name)>{label}</option> } }).collect_view() }}
+                       <label class="compact-control">"Column"<select on:change=move |ev| { let v = event_target_value(&ev); session.features.series.update(|s| s.column = Some(v)); session.load_series(); }>
+                           {move || { let current = session.features.series.get().column; columns().into_iter().map(|c| { let label=c.feature.as_ref().map(|f|f.label.clone()).unwrap_or_else(||c.name.clone()); view! { <option value=c.name.clone() prop:selected=current.as_ref() == Some(&c.name)>{label}</option> } }).collect_view() }}
                        </select></label>
                        <button class="plain-button" on:click=move |_| session.load_series()>"Refresh"</button>
                        <button class="plain-button" on:click=export>"Export CSV"</button>
                    </div>
                </header>
                {move || {
-                   let state = session.series.get();
+                   let state = session.features.series.get();
                    if let Some(error) = state.error.clone() {
                        return view! { <div class="error">{error}</div> }.into_any();
                    }
@@ -1788,8 +1861,8 @@ pub fn TimeSeriesPanel() -> impl IntoView {
                    let (y0, y1) = if y1 > y0 { (y0, y1) } else { (y0 - 1.0, y0 + 1.0) };
                    let px = move |v: f64| 50.0 + (v - x0) / (x1 - x0) * 540.0;
                    let py = move |v: f64| 270.0 - (v - y0) / (y1 - y0) * 250.0;
-                   let selected = session.selected_track.get();
-                   let objects = selected.as_ref().map(|s| s.objects.clone()).or_else(|| session.tracking.get().first().map(|s| s.detections.clone())).unwrap_or_default();
+                   let selected = session.features.selected_track.get();
+                   let objects = selected.as_ref().map(|s| s.objects.clone()).or_else(|| session.features.tracking.get().first().map(|s| s.detections.clone())).unwrap_or_default();
                    let thin = state.mode == SeriesMode::Population;
                    let band = state.band.as_ref().map(|band| {
                        let bins: Vec<(f64, &BandBin)> = band.bins.iter().filter_map(|b| band_time(b.t).map(|x| (x, b))).collect();
@@ -1821,7 +1894,7 @@ pub fn TimeSeriesPanel() -> impl IntoView {
                        view! { {paths}{dots} }
                    }).collect_view();
                    let now = {
-                       let t = session.timepoint.get();
+                       let t = session.workspace.timepoint.get();
                        let at = state.lines.iter().flat_map(|l| &l.points).find(|p| p.t == t).map(time_of).unwrap_or(f64::from(t));
                        px(at)
                    };
@@ -1855,6 +1928,7 @@ pub fn GateScopeControls(object_name: String) -> impl IntoView {
         let name = object_name.clone();
         move || {
             session
+                .measurements
                 .object_layers
                 .get()
                 .iter()
@@ -1863,10 +1937,17 @@ pub fn GateScopeControls(object_name: String) -> impl IntoView {
     };
     let tracked = {
         let name = object_name.clone();
-        move || session.tracking.get().iter().any(|s| s.detections == name)
+        move || {
+            session
+                .features
+                .tracking
+                .get()
+                .iter()
+                .any(|s| s.detections == name)
+        }
     };
     let frame_scoped = move || {
-        session.gate_editor.get().is_some_and(|e| {
+        session.measurements.gate_editor.get().is_some_and(|e| {
             e.gate
                 .all
                 .iter()
@@ -1877,6 +1958,7 @@ pub fn GateScopeControls(object_name: String) -> impl IntoView {
         let name = object_name.clone();
         move || {
             session
+                .measurements
                 .object_layers
                 .get()
                 .into_iter()

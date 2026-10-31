@@ -873,20 +873,14 @@ pub fn annotation_placements(session: &LocalSession) -> Vec<AnnotationPlacement>
 /// A channel's transfer state as the webview sends it. The scene's own `ChannelState`
 /// serializes snake_case; this is the camelCase wire form, converted here so the page and the
 /// session never disagree on a field name.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChannelStateInput {
-    pub enabled: bool,
-    pub color_srgb: [u8; 3],
-    pub window_start: f64,
-    pub window_end: f64,
-    pub opacity: f32,
-    #[serde(default)]
-    pub inverted: bool,
+pub use newvolim_protocol::ChannelStateInput;
+
+pub trait ChannelStateInputExt {
+    fn into_state(self) -> Result<ChannelState, String>;
 }
 
-impl ChannelStateInput {
-    pub fn into_state(self) -> Result<ChannelState, String> {
+impl ChannelStateInputExt for ChannelStateInput {
+    fn into_state(self) -> Result<ChannelState, String> {
         let isosurface_value = ((self.window_start + self.window_end) * 0.5) as f32;
         Ok(ChannelState {
             enabled: self.enabled,
@@ -1687,6 +1681,75 @@ pub enum RouteRenderer {
     Native,
 }
 
+/// An ordered, explicit renderer policy for one portable scene request.  Execution functions are
+/// deliberately single-backend: only this plan owner may advance to another candidate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SceneRoutePlan {
+    candidates: Vec<RouteRenderer>,
+}
+
+impl SceneRoutePlan {
+    pub fn candidates(&self) -> &[RouteRenderer] {
+        &self.candidates
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RouteBackendFailure {
+    pub renderer: RouteRenderer,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DirectRoutePlan {
+    candidates: Vec<RouteRenderer>,
+}
+
+impl DirectRoutePlan {
+    pub fn candidates(&self) -> &[RouteRenderer] {
+        &self.candidates
+    }
+}
+
+pub fn plan_direct_route(
+    packet: &newvolim_render::NativePortableCameraDrawInput,
+) -> DirectRoutePlan {
+    // Palace's direct page renderer has no projected-annotation input.  Declaring that
+    // capability here prevents an executor from accidentally dropping those records.
+    let candidates = if packet.draw.annotation_words.is_empty() {
+        vec![RouteRenderer::Palace, RouteRenderer::Native]
+    } else {
+        vec![RouteRenderer::Native]
+    };
+    DirectRoutePlan { candidates }
+}
+
+impl std::fmt::Display for RouteBackendFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:?} renderer rejected the frame: {}",
+            self.renderer, self.message
+        )
+    }
+}
+
+/// Build the complete portable fallback order before executing any renderer.  Store-specific
+/// admission can still reject an individual candidate, but an executor cannot silently choose a
+/// different backend.
+pub fn plan_scene_route(session: &LocalSession) -> Result<SceneRoutePlan, String> {
+    if let Some(reason) = session.three_d_unrenderable() {
+        return Err(reason);
+    }
+    Ok(SceneRoutePlan {
+        candidates: vec![
+            RouteRenderer::Demand,
+            RouteRenderer::Palace,
+            RouteRenderer::Native,
+        ],
+    })
+}
+
 /// Ownership of overlays after a route has produced its image attachment. Keep this decision
 /// beside the renderer identity: callers must not independently guess which annotations were
 /// already drawn or which physical surfaces were integrated into the ray march.
@@ -1728,6 +1791,14 @@ pub struct RouteFrame {
     pub attachments: palace_core::gpu::PortableFrameAttachments,
     pub rays: Vec<newvolim_render::PickRay>,
     pub renderer: RouteRenderer,
+}
+
+/// Backend attachments plus a typed proof of the scientific overlay groups already consumed.
+/// The final compositor extends this proof and verifies it against the admitted composition plan.
+pub struct PortableExecutedFrame {
+    pub attachments: palace_core::gpu::PortableFrameAttachments,
+    pub renderer: RouteRenderer,
+    pub backend_composition: newvolim_render::ExecutedComposition,
 }
 
 /// Pick against a route frame at one pixel: the annotation nearest along that pixel's ray, no
@@ -1785,43 +1856,73 @@ pub fn direct_route_frame(
     if physical_rays.len() != packet.rays.len() {
         return Err("direct route rays do not match the packet".into());
     }
-    let rays = physical_rays.iter().map(|ray| ray.ray).collect::<Vec<_>>();
-    if packet.draw.annotation_words.is_empty() {
-        // A fitted Palace camera can legitimately exceed the bounded page-DVR packet's sample
-        // limit; that packet takes the native route rather than a truncated depth.
-        if let Ok(attachments) = render_palace_portable_camera_draw(session, packet) {
-            return Ok(RouteFrame {
-                attachments,
-                rays,
-                renderer: RouteRenderer::Palace,
-            });
+    let plan = plan_direct_route(packet);
+    let mut failures = Vec::new();
+    for renderer in plan.candidates() {
+        match execute_direct_route_backend(session, packet, physical_rays, *renderer) {
+            Ok(frame) => return Ok(frame),
+            Err(failure) => failures.push(failure),
         }
     }
-    let frame = newvolim_wgpu_frame::render_portable_camera_draw(packet, 0)?;
-    let distances = frame
-        .ray_distances
+    Err(failures
         .iter()
-        .zip(physical_rays)
-        .map(|(distance, ray)| {
-            if distance.is_finite() {
-                (f64::from(*distance) * ray.physical_distance_per_palace_unit) as f32
-            } else {
-                *distance
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; "))
+}
+
+fn execute_direct_route_backend(
+    session: &LocalSession,
+    packet: &newvolim_render::NativePortableCameraDrawInput,
+    physical_rays: &[crate::session::PalacePhysicalRay],
+    renderer: RouteRenderer,
+) -> Result<RouteFrame, RouteBackendFailure> {
+    let fail = |message: String| RouteBackendFailure { renderer, message };
+    let rays = physical_rays.iter().map(|ray| ray.ray).collect::<Vec<_>>();
+    match renderer {
+        RouteRenderer::Palace => {
+            if !packet.draw.annotation_words.is_empty() {
+                return Err(fail("projected annotation records are unsupported".into()));
             }
-        })
-        .collect();
-    let attachments = palace_core::gpu::PortableFrameAttachments::new(
-        packet.draw.extent_pixels[0],
-        packet.draw.extent_pixels[1],
-        frame.rgba.into_iter().flatten().collect(),
-        distances,
-    )
-    .ok_or_else(|| "native WGPU renderer returned an invalid paired frame".to_owned())?;
-    Ok(RouteFrame {
-        attachments,
-        rays,
-        renderer: RouteRenderer::Native,
-    })
+            let attachments = render_palace_portable_camera_draw(session, packet).map_err(fail)?;
+            Ok(RouteFrame {
+                attachments,
+                rays,
+                renderer,
+            })
+        }
+        RouteRenderer::Native => {
+            let frame =
+                newvolim_wgpu_frame::render_portable_camera_draw(packet, 0).map_err(fail)?;
+            let distances = frame
+                .ray_distances
+                .iter()
+                .zip(physical_rays)
+                .map(|(distance, ray)| {
+                    if distance.is_finite() {
+                        (f64::from(*distance) * ray.physical_distance_per_palace_unit) as f32
+                    } else {
+                        *distance
+                    }
+                })
+                .collect();
+            let attachments = palace_core::gpu::PortableFrameAttachments::new(
+                packet.draw.extent_pixels[0],
+                packet.draw.extent_pixels[1],
+                frame.rgba.into_iter().flatten().collect(),
+                distances,
+            )
+            .ok_or_else(|| fail("native WGPU renderer returned an invalid paired frame".into()))?;
+            Ok(RouteFrame {
+                attachments,
+                rays,
+                renderer,
+            })
+        }
+        RouteRenderer::Demand => Err(fail(
+            "demand rendering requires a scene plan, not a direct packet".into(),
+        )),
+    }
 }
 
 /// The volume frame the scene route displays for a request, in the display's own order of
@@ -1853,10 +1954,25 @@ pub fn scene_route_frame_for_display_with_markers(
     request: NativePortableDrawRequest,
     markers: &newvolim_residency::points::MarkerSet,
 ) -> Result<(palace_core::gpu::PortableFrameAttachments, RouteRenderer), String> {
+    let frame = scene_route_frame_for_display_with_markers_report(session, request, markers)?;
+    Ok((frame.attachments, frame.renderer))
+}
+
+pub fn scene_route_frame_for_display_with_markers_report(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    markers: &newvolim_residency::points::MarkerSet,
+) -> Result<PortableExecutedFrame, String> {
     if markers.points.is_empty() && markers.segments.is_empty() && markers.masks.is_empty() {
-        return scene_route_frame_for_display(session, request);
+        let (attachments, renderer) = scene_route_frame_for_display(session, request)?;
+        let backend_composition = backend_composition(session, markers, &attachments);
+        return Ok(PortableExecutedFrame {
+            attachments,
+            renderer,
+            backend_composition,
+        });
     }
-    if session.portable_recorder().is_some() {
+    let (attachments, renderer) = if session.portable_recorder().is_some() {
         let controls = overlay_camera_controls(request)?;
         let camera = session_marker_camera(session, controls)?;
         let packet = newvolim_residency::points::prepare_scene_overlay_fragments(
@@ -1865,10 +1981,92 @@ pub fn scene_route_frame_for_display_with_markers(
             &camera,
             markers,
         )?;
-        scene_route_frame_for_display(&session.with_prepared_scene_overlay(packet), request)
+        scene_route_frame_for_display(&session.with_prepared_scene_overlay(packet), request)?
     } else {
-        scene_route_frame_for_display(&session.with_deferred_portable_annotations(), request)
+        scene_route_frame_for_display(&session.with_deferred_portable_annotations(), request)?
+    };
+    let backend_composition = backend_composition(session, markers, &attachments);
+    Ok(PortableExecutedFrame {
+        attachments,
+        renderer,
+        backend_composition,
+    })
+}
+
+/// Execute one already-selected portable scene backend.  This is the server planner boundary:
+/// the executor may reject the concrete backend, but it cannot silently advance to another
+/// renderer.  Fallback order belongs to the caller that owns the complete render plan.
+pub fn execute_scene_route_frame_for_display_with_markers(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    markers: &newvolim_residency::points::MarkerSet,
+    renderer: RouteRenderer,
+) -> Result<PortableExecutedFrame, RouteBackendFailure> {
+    let prepared_session =
+        if markers.points.is_empty() && markers.segments.is_empty() && markers.masks.is_empty() {
+            session.clone()
+        } else if session.portable_recorder().is_some() {
+            let controls = overlay_camera_controls(request)
+                .map_err(|message| RouteBackendFailure { renderer, message })?;
+            let camera = session_marker_camera(session, controls)
+                .map_err(|message| RouteBackendFailure { renderer, message })?;
+            let packet = newvolim_residency::points::prepare_scene_overlay_fragments(
+                request.width,
+                request.height,
+                &camera,
+                markers,
+            )
+            .map_err(|message| RouteBackendFailure { renderer, message })?;
+            session.with_prepared_scene_overlay(packet)
+        } else {
+            session.with_deferred_portable_annotations()
+        };
+    let frame = execute_scene_route_backend_planned(&prepared_session, request, false, renderer)?;
+    let backend_composition = backend_composition(session, markers, &frame.attachments);
+    Ok(PortableExecutedFrame {
+        attachments: frame.attachments,
+        renderer: frame.renderer,
+        backend_composition,
+    })
+}
+
+fn backend_composition(
+    session: &LocalSession,
+    markers: &newvolim_residency::points::MarkerSet,
+    attachments: &palace_core::gpu::PortableFrameAttachments,
+) -> newvolim_render::ExecutedComposition {
+    use newvolim_render::{CompositionOwner, CompositionSemantic};
+
+    let mut executed = newvolim_render::ExecutedComposition::default();
+    if attachments.annotation_revision.is_some() {
+        if session.has_projected_annotation_fallback() {
+            executed.consumed(
+                CompositionSemantic::ProjectedAnnotations,
+                CompositionOwner::Backend,
+            );
+        }
+        if session.world_graph_annotations().is_some() {
+            executed.consumed(
+                CompositionSemantic::WorldAnnotations,
+                CompositionOwner::Backend,
+            );
+        }
     }
+    if attachments.scene_overlay_revision.is_some() {
+        if !markers.points.is_empty() {
+            executed.consumed(CompositionSemantic::MarkerPoints, CompositionOwner::Backend);
+        }
+        if !markers.segments.is_empty() {
+            executed.consumed(
+                CompositionSemantic::MarkerSegments,
+                CompositionOwner::Backend,
+            );
+        }
+        if !markers.masks.is_empty() {
+            executed.consumed(CompositionSemantic::MaskVolumes, CompositionOwner::Backend);
+        }
+    }
+    executed
 }
 
 fn overlay_camera_controls(request: NativePortableDrawRequest) -> Result<CameraControls, String> {
@@ -1887,13 +2085,90 @@ fn scene_route_frame_inner(
     request: NativePortableDrawRequest,
     include_pick_rays: bool,
 ) -> Result<RouteFrame, String> {
-    // Chunks larger than a GPU page at every level defeat every route below; say so at once
-    // instead of failing through each of them.
-    if let Some(reason) = session.three_d_unrenderable() {
-        return Err(reason);
+    let plan = plan_scene_route(session)?;
+    let mut packet = None;
+    let mut failures = Vec::new();
+    for renderer in plan.candidates() {
+        if *renderer != RouteRenderer::Demand && packet.is_none() {
+            match native_portable_scene_camera_draw_for_session(request, session) {
+                Ok(prepared) => packet = Some(prepared),
+                Err(message) => {
+                    failures.push(RouteBackendFailure {
+                        renderer: *renderer,
+                        message: format!("static scene preparation failed: {message}"),
+                    });
+                    // Palace and native WGPU consume the same immutable prepared packet. If its
+                    // construction failed, neither executor can legally run.
+                    if *renderer == RouteRenderer::Palace {
+                        failures.push(RouteBackendFailure {
+                            renderer: RouteRenderer::Native,
+                            message: format!("static scene preparation failed: {message}"),
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+        match execute_scene_route_backend(
+            session,
+            request,
+            include_pick_rays,
+            *renderer,
+            packet.as_ref(),
+        ) {
+            Ok(frame) => return Ok(frame),
+            Err(failure) => failures.push(failure),
+        }
     }
-    let demand_error = match demand_driven_scene_camera_draw_with_rays(session, request) {
-        Ok((attachments, rays)) => {
+    Err(failures
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; "))
+}
+
+/// Prepare immutable inputs for, and execute, exactly one scene backend.
+fn execute_scene_route_backend_planned(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    include_pick_rays: bool,
+    renderer: RouteRenderer,
+) -> Result<RouteFrame, RouteBackendFailure> {
+    let packet = if renderer == RouteRenderer::Demand {
+        None
+    } else {
+        Some(
+            native_portable_scene_camera_draw_for_session(request, session).map_err(|message| {
+                RouteBackendFailure {
+                    renderer,
+                    message: format!("static scene preparation failed: {message}"),
+                }
+            })?,
+        )
+    };
+    execute_scene_route_backend(
+        session,
+        request,
+        include_pick_rays,
+        renderer,
+        packet.as_ref(),
+    )
+}
+
+/// Execute exactly one backend from an already-declared scene route plan.  This function never
+/// falls back; callers must record the typed rejection before advancing the plan.
+fn execute_scene_route_backend(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    include_pick_rays: bool,
+    renderer: RouteRenderer,
+    packet: Option<&newvolim_render::NativePortableSceneCameraDrawInput>,
+) -> Result<RouteFrame, RouteBackendFailure> {
+    let fail = |message: String| RouteBackendFailure { renderer, message };
+    match renderer {
+        RouteRenderer::Demand => {
+            let (attachments, rays) =
+                demand_driven_scene_camera_draw_with_rays(session, request).map_err(fail)?;
             let rays = if include_pick_rays {
                 rays.iter()
                     .map(|ray| {
@@ -1901,60 +2176,64 @@ fn scene_route_frame_inner(
                             ray.origin().map(f64::from),
                             ray.direction().map(f64::from),
                         )
-                        .map_err(|error| error.to_string())
+                        .map_err(|error| fail(error.to_string()))
                     })
                     .collect::<Result<Vec<_>, _>>()?
             } else {
                 Vec::new()
             };
-            return Ok(RouteFrame {
+            Ok(RouteFrame {
                 attachments,
                 rays,
-                renderer: RouteRenderer::Demand,
-            });
-        }
-        Err(error) => error,
-    };
-    // The fallbacks need the whole level-zero region in the static pages; when they cannot
-    // have it either, say why the demand route declined first — that is the useful message.
-    let packet = native_portable_scene_camera_draw_for_session(request, session)
-        .map_err(|error| format!("{demand_error} (static fallback: {error})"))?;
-    let rays = if include_pick_rays {
-        packet
-            .rays
-            .iter()
-            .map(|ray| {
-                newvolim_render::PickRay::new(ray.origin_world, ray.direction_world)
-                    .map_err(|error| error.to_string())
+                renderer,
             })
-            .collect::<Result<Vec<_>, _>>()?
-    } else {
-        Vec::new()
-    };
-    if let Ok(scene) = palace_dvr_scene_from_native_camera(&packet) {
-        if let Ok((attachments, _, _)) =
-            palace_annotated_scene_on_adapter(session, request, &scene, None)
-        {
-            return Ok(RouteFrame {
+        }
+        RouteRenderer::Palace => {
+            let packet = packet.ok_or_else(|| fail("prepared scene packet is absent".into()))?;
+            let scene = palace_dvr_scene_from_native_camera(packet).map_err(fail)?;
+            let (attachments, _, _) =
+                palace_annotated_scene_on_adapter(session, request, &scene, None).map_err(fail)?;
+            Ok(RouteFrame {
                 attachments,
-                rays,
-                renderer: RouteRenderer::Palace,
-            });
+                rays: scene_packet_rays(packet, include_pick_rays).map_err(fail)?,
+                renderer,
+            })
+        }
+        RouteRenderer::Native => {
+            let packet = packet.ok_or_else(|| fail("prepared scene packet is absent".into()))?;
+            let frame =
+                newvolim_wgpu_frame::render_portable_scene_camera_draw(packet, 0).map_err(fail)?;
+            let attachments = palace_core::gpu::PortableFrameAttachments::new(
+                packet.draw.extent_pixels[0],
+                packet.draw.extent_pixels[1],
+                frame.rgba.into_iter().flatten().collect(),
+                frame.ray_distances,
+            )
+            .ok_or_else(|| fail("native scene renderer returned an invalid paired frame".into()))?;
+            Ok(RouteFrame {
+                attachments,
+                rays: scene_packet_rays(packet, include_pick_rays).map_err(fail)?,
+                renderer,
+            })
         }
     }
-    let frame = newvolim_wgpu_frame::render_portable_scene_camera_draw(&packet, 0)?;
-    let attachments = palace_core::gpu::PortableFrameAttachments::new(
-        packet.draw.extent_pixels[0],
-        packet.draw.extent_pixels[1],
-        frame.rgba.into_iter().flatten().collect(),
-        frame.ray_distances,
-    )
-    .ok_or_else(|| "native scene renderer returned an invalid paired frame".to_owned())?;
-    Ok(RouteFrame {
-        attachments,
-        rays,
-        renderer: RouteRenderer::Native,
-    })
+}
+
+fn scene_packet_rays(
+    packet: &newvolim_render::NativePortableSceneCameraDrawInput,
+    include_pick_rays: bool,
+) -> Result<Vec<newvolim_render::PickRay>, String> {
+    if !include_pick_rays {
+        return Ok(Vec::new());
+    }
+    packet
+        .rays
+        .iter()
+        .map(|ray| {
+            newvolim_render::PickRay::new(ray.origin_world, ray.direction_world)
+                .map_err(|error| error.to_string())
+        })
+        .collect()
 }
 
 /// Convert the already-admitted ordered scene and its one-authority world rays to Palace's
@@ -3314,37 +3593,7 @@ pub struct PortableOrthogonalViewSlices {
 
 /// One point along a temporary XY intensity profile. Coordinates and distance are expressed in
 /// level-zero voxel units so the plot keeps the same scale regardless of the sampled pyramid.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProfileSample {
-    pub distance: f32,
-    /// Plane-local coordinates. The field names are retained for old clients.
-    pub x: f32,
-    pub y: f32,
-    pub xyz: [f32; 3],
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProfileChannel {
-    pub index: usize,
-    pub values: Vec<f32>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LineProfile {
-    pub level: u32,
-    pub plane: OrthogonalPlane,
-    pub cut: u32,
-    /// Compatibility field for the former XY-only response.
-    pub z: u32,
-    pub pixel_length: f64,
-    pub physical_length: Option<f64>,
-    pub physical_unit: Option<String>,
-    pub samples: Vec<ProfileSample>,
-    pub channels: Vec<ProfileChannel>,
-}
+pub use newvolim_protocol::{LineProfile, ProfileChannel, ProfileSample};
 
 /// Sample raw channel values along an XY line while reading only the chunks crossed by it.
 /// The endpoints and Z coordinate use level-zero voxel coordinates; `level` selects the pyramid
@@ -4531,21 +4780,14 @@ pub fn source_chunk_plan_only(
             levels,
         )
         .map_err(|error| error.to_string())?;
-    let sources = source_session.layer_channels();
     let mut ordinal = 0_u32;
     let layers = requests
         .into_iter()
         .zip(levels.iter().copied())
         .map(|(request, level)| {
-            let identity = sources
-                .iter()
-                .find(|source| source.layer_id == request.layer.layer_id.0)
-                .ok_or_else(|| {
-                    format!(
-                        "image layer {} has no source identity",
-                        request.layer.layer_id.0
-                    )
-                })?;
+            let identity = source_session
+                .source_identity(request.layer.layer_id, source_session.timepoint())
+                .map_err(|error| error.to_string())?;
             let channels = request
                 .layer
                 .channels
@@ -4561,14 +4803,21 @@ pub fn source_chunk_plan_only(
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
+            let transform = source_session
+                .portable_layer_level_transform(request.layer.layer_id, level)
+                .map_err(|error| error.to_string())?;
+            let origin = transform.voxel_to_world([0.0; 3]);
+            let voxel_to_world = std::array::from_fn(|row| {
+                let basis = std::array::from_fn::<_, 3, _>(|axis| {
+                    let mut point = [0.0; 3];
+                    point[axis] = 1.0;
+                    transform.voxel_to_world(point)[row] - origin[row]
+                });
+                [basis[0], basis[1], basis[2], origin[row]]
+            });
             Ok(newvolim_residency::SourcePlanLayer {
                 layer_id: request.layer.layer_id.0,
-                source_key: serde_json::to_string(&(
-                    &identity.dataset_id,
-                    &identity.source_revision,
-                    source_session.timepoint(),
-                ))
-                .map_err(|error| error.to_string())?,
+                source: identity,
                 scalar_encoding: palace_scalar_encoding(
                     portable_scalar_type(&request.source.dtype)
                         .map_err(|error| error.to_string())?,
@@ -4580,6 +4829,7 @@ pub fn source_chunk_plan_only(
                 chunk_shape_xyz: std::array::from_fn(|axis| {
                     request.source.spatial_chunk_shape(axis) as u32
                 }),
+                voxel_to_world,
                 channels,
             })
         })
@@ -4683,19 +4933,9 @@ fn demand_scene_plan_inner(
         layers.push(newvolim_residency::PlanLayer {
             layer_id: layer.layer_id.0,
             scalar_encoding: palace_scalar_encoding(layer.scalar_type) as u32,
-            source_key: {
-                let source = session
-                    .layer_channels()
-                    .into_iter()
-                    .find(|s| s.layer_id == layer.layer_id.0)
-                    .ok_or("scene source is absent")?;
-                serde_json::to_string(&(
-                    source.dataset_id,
-                    source.source_revision,
-                    session.timepoint(),
-                ))
-                .map_err(|e| e.to_string())?
-            },
+            source: session
+                .source_identity(layer.layer_id, session.timepoint())
+                .map_err(|error| error.to_string())?,
             level: layer.level,
             dimensions_xyz: layer.dimensions,
             chunk_shape_xyz: layer.grid.chunk_shape_xyz(),
@@ -4735,7 +4975,7 @@ pub fn layer_chunk_words(
     layer_id: u64,
     level: u32,
     source_index: u32,
-    chunks_xyz: &[[u32; 3]],
+    chunks_xyz: &[Xyz<u32>],
 ) -> Result<Vec<Vec<u32>>, String> {
     if chunks_xyz.is_empty() {
         return Ok(Vec::new());
@@ -4755,8 +4995,12 @@ pub fn layer_chunk_words(
     let indices = chunks_xyz
         .iter()
         .map(|chunk| {
-            (chunk[0] < counts[0] && chunk[1] < counts[1] && chunk[2] < counts[2])
-                .then(|| chunk[0] + counts[0] * (chunk[1] + counts[1] * chunk[2]))
+            (chunk[Axis3::X] < counts[0]
+                && chunk[Axis3::Y] < counts[1]
+                && chunk[Axis3::Z] < counts[2])
+                .then(|| {
+                    chunk[Axis3::X] + counts[0] * (chunk[Axis3::Y] + counts[1] * chunk[Axis3::Z])
+                })
                 .ok_or_else(|| format!("chunk {chunk:?} is outside the {counts:?} grid"))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -4779,7 +5023,7 @@ pub fn layer_chunk_native(
     layer_id: u64,
     level: u32,
     source_index: u32,
-    chunks_xyz: &[[u32; 3]],
+    chunks_xyz: &[Xyz<u32>],
 ) -> Result<(crate::session::NativeChunkScalar, Vec<Vec<u8>>), String> {
     if chunks_xyz.is_empty() {
         return Err("native chunk request is empty".into());
@@ -4797,8 +5041,12 @@ pub fn layer_chunk_native(
     let indices = chunks_xyz
         .iter()
         .map(|chunk| {
-            (chunk[0] < counts[0] && chunk[1] < counts[1] && chunk[2] < counts[2])
-                .then(|| chunk[0] + counts[0] * (chunk[1] + counts[1] * chunk[2]))
+            (chunk[Axis3::X] < counts[0]
+                && chunk[Axis3::Y] < counts[1]
+                && chunk[Axis3::Z] < counts[2])
+                .then(|| {
+                    chunk[Axis3::X] + counts[0] * (chunk[Axis3::Y] + counts[1] * chunk[Axis3::Z])
+                })
                 .ok_or_else(|| format!("chunk {chunk:?} is outside the {counts:?} grid"))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -5677,6 +5925,19 @@ mod tests {
     use palace_frame::render_local_zarr_with_camera_attachments;
 
     #[test]
+    fn portable_scene_fallback_order_is_an_explicit_plan() {
+        let plan = plan_scene_route(&LocalSession::default()).unwrap();
+        assert_eq!(
+            plan.candidates(),
+            &[
+                RouteRenderer::Demand,
+                RouteRenderer::Palace,
+                RouteRenderer::Native,
+            ]
+        );
+    }
+
+    #[test]
     fn rgba_model_input_composites_straight_alpha_over_black() {
         assert_eq!(
             rgba_over_black_rgb(&[255, 255, 255, 144, 200, 100, 50, 128, 7, 8, 9, 0]),
@@ -5857,14 +6118,14 @@ mod tests {
             "session clones share packed pages"
         );
         // The chunk route reads through the same cache.
-        let words = layer_chunk_words(&session, layer_id.0, 1, 0, &[[1, 1, 0]]).unwrap();
+        let words = layer_chunk_words(&session, layer_id.0, 1, 0, &[Xyz::from([1, 1, 0])]).unwrap();
         assert_eq!(
             words[0].as_slice(),
             &first[0].words()[3 * 131072..4 * 131072],
             "chunk 3 is the fourth in page 0"
         );
         assert!(
-            layer_chunk_words(&session, layer_id.0, 1, 0, &[[2, 0, 0]]).is_err(),
+            layer_chunk_words(&session, layer_id.0, 1, 0, &[Xyz::from([2, 0, 0])]).is_err(),
             "outside the grid"
         );
         let summary = session.layer_channels()[0].channels[0].clone();
@@ -5888,7 +6149,7 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(
-            layer_chunk_words(&session, layer_id.0, 1, 0, &[[1, 1, 0]]).unwrap()[0],
+            layer_chunk_words(&session, layer_id.0, 1, 0, &[Xyz::from([1, 1, 0])]).unwrap()[0],
             words[0],
             "immutable source access must not depend on display enablement"
         );

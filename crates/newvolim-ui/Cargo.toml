@@ -11,6 +11,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+futures = "0.3"
 newvolim-scene = { path = "../newvolim-scene" }
 blockflow-label-edit = { path = "../../../blockflow/crates/blockflow-label-edit" }
 newvolim-protocol = { path = "../newvolim-protocol" }
@@ -23,7 +24,6 @@ serde_urlencoded = "0.7"
 getrandom = { version = "0.3", features = ["wasm_js"] }
 gloo-net = { version = "0.6", default-features = false, features = ["http", "json"] }
 gloo-timers = { version = "0.3", features = ["futures"] }
-futures = "0.3"
 js-sys = "0.3"
 leptos = { version = "0.8.19", features = ["csr"] }
 newvolim-residency = { path = "../newvolim-residency" }
