@@ -1,0 +1,851 @@
+// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
+use super::*;
+
+pub fn plan_direct_route(
+    packet: &newvolim_render::NativePortableCameraDrawInput,
+) -> DirectRoutePlan {
+    // Palace's direct page renderer has no projected-annotation input.  Declaring that
+    // capability here prevents an executor from accidentally dropping those records.
+    let candidates = if packet.draw.annotation_words.is_empty() {
+        vec![RouteRenderer::Palace, RouteRenderer::Native]
+    } else {
+        vec![RouteRenderer::Native]
+    };
+    DirectRoutePlan { candidates }
+}
+
+/// Build the complete portable fallback order before executing any renderer.  Store-specific
+/// admission can still reject an individual candidate, but an executor cannot silently choose a
+/// different backend.
+pub fn plan_scene_route(session: &LocalSession) -> Result<SceneRoutePlan, String> {
+    if let Some(reason) = session.three_d_unrenderable() {
+        return Err(reason);
+    }
+    Ok(SceneRoutePlan {
+        candidates: vec![
+            RouteRenderer::Demand,
+            RouteRenderer::Palace,
+            RouteRenderer::Native,
+        ],
+    })
+}
+
+/// Pick against a route frame at one pixel: the annotation nearest along that pixel's ray, no
+/// further than the frame's first-opacity distance there (`+infinity` where the ray found no
+/// volume, so nothing is occluded).
+pub fn pick_in_route_frame(
+    frame: &RouteFrame,
+    index: usize,
+    annotations: &[Annotation],
+) -> Result<Option<AnnotationPickPayload>, String> {
+    let distance = *frame
+        .attachments
+        .first_opacity_distance
+        .get(index)
+        .ok_or_else(|| "the route frame omitted the requested depth pixel".to_owned())?;
+    let ray = *frame
+        .rays
+        .get(index)
+        .ok_or_else(|| "the route frame omitted the requested pixel ray".to_owned())?;
+    depth_aware_annotation_pick(annotations, ray, f64::from(distance))
+}
+
+/// The direct route's rays in the physical annotation frame, with the factor that takes the
+/// native recorder's voxel-space ray parameter to physical distance.
+pub fn direct_route_physical_rays(
+    session: &LocalSession,
+    packet: &newvolim_render::NativePortableCameraDrawInput,
+) -> Result<Vec<crate::session::PalacePhysicalRay>, String> {
+    packet
+        .rays
+        .iter()
+        .map(|ray| {
+            let global_origin = std::array::from_fn(|axis| {
+                f64::from(ray.origin_xyz[axis]) + packet.voxel_origin_xyz[axis] as f64
+            });
+            session
+                .portable_voxel_ray_to_physical(global_origin, ray.direction_xyz.map(f64::from))
+                .map_err(|error| error.to_string())
+        })
+        .collect()
+}
+
+/// The frame the direct route displays for an admitted packet.
+///
+/// Palace's page DVR owns an annotation-free packet. A packet carrying projected annotation
+/// records is composited by the native recorder until Palace's overlay pass reaches this route,
+/// and its depth is then the surface on screen. The native recorder's distances are its
+/// voxel-space ray parameter; they are converted per ray to physical here, so the transported
+/// PFM and the pick share one unit, as `newvolim-render`'s `RayDistanceF32` contract requires.
+pub fn direct_route_frame(
+    session: &LocalSession,
+    packet: &newvolim_render::NativePortableCameraDrawInput,
+    physical_rays: &[crate::session::PalacePhysicalRay],
+) -> Result<RouteFrame, String> {
+    if physical_rays.len() != packet.rays.len() {
+        return Err("direct route rays do not match the packet".into());
+    }
+    let plan = plan_direct_route(packet);
+    let mut failures = Vec::new();
+    for renderer in plan.candidates() {
+        match execute_direct_route_backend(session, packet, physical_rays, *renderer) {
+            Ok(frame) => return Ok(frame),
+            Err(failure) => failures.push(failure),
+        }
+    }
+    Err(failures
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; "))
+}
+
+fn execute_direct_route_backend(
+    session: &LocalSession,
+    packet: &newvolim_render::NativePortableCameraDrawInput,
+    physical_rays: &[crate::session::PalacePhysicalRay],
+    renderer: RouteRenderer,
+) -> Result<RouteFrame, RouteBackendFailure> {
+    let fail = |message: String| RouteBackendFailure { renderer, message };
+    let rays = physical_rays.iter().map(|ray| ray.ray).collect::<Vec<_>>();
+    match renderer {
+        RouteRenderer::Palace => {
+            if !packet.draw.annotation_words.is_empty() {
+                return Err(fail("projected annotation records are unsupported".into()));
+            }
+            let attachments = render_palace_portable_camera_draw(session, packet).map_err(fail)?;
+            Ok(RouteFrame {
+                attachments,
+                rays,
+                renderer,
+            })
+        }
+        RouteRenderer::Native => {
+            let frame =
+                newvolim_wgpu_frame::render_portable_camera_draw(packet, 0).map_err(fail)?;
+            let distances = frame
+                .ray_distances
+                .iter()
+                .zip(physical_rays)
+                .map(|(distance, ray)| {
+                    if distance.is_finite() {
+                        (f64::from(*distance) * ray.physical_distance_per_palace_unit) as f32
+                    } else {
+                        *distance
+                    }
+                })
+                .collect();
+            let attachments = palace_core::gpu::PortableFrameAttachments::new(
+                packet.draw.extent_pixels[0],
+                packet.draw.extent_pixels[1],
+                frame.rgba.into_iter().flatten().collect(),
+                distances,
+            )
+            .ok_or_else(|| fail("native WGPU renderer returned an invalid paired frame".into()))?;
+            Ok(RouteFrame {
+                attachments,
+                rays,
+                renderer,
+            })
+        }
+        RouteRenderer::Demand => Err(fail(
+            "demand rendering requires a scene plan, not a direct packet".into(),
+        )),
+    }
+}
+
+/// The volume frame the scene route displays for a request, in the display's own order of
+/// preference: renderer-driven demand over the whole level first (the webview's chunk region is
+/// not consulted), then Palace's static-page scene over that region, then the native scene
+/// recorder. Annotation compositing is the render command's step on top; the pick needs only the
+/// volume surface, which compositing leaves untouched.
+pub fn scene_route_frame(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+) -> Result<RouteFrame, String> {
+    scene_route_frame_inner(session, request, true)
+}
+
+/// Render for display without constructing one `PickRay` per pixel. A pick calls
+/// [`scene_route_frame`] and receives the matching rays from that render instead.
+pub fn scene_route_frame_for_display(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+) -> Result<(palace_core::gpu::PortableFrameAttachments, RouteRenderer), String> {
+    let frame = scene_route_frame_inner(session, request, false)?;
+    Ok((frame.attachments, frame.renderer))
+}
+
+/// Prepare detection geometry independently of the image attachments, then resolve it
+/// on the resident DVR output before vector annotations and the final readback.
+pub fn scene_route_frame_for_display_with_markers(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    markers: &newvolim_residency::points::MarkerSet,
+) -> Result<(palace_core::gpu::PortableFrameAttachments, RouteRenderer), String> {
+    let frame = scene_route_frame_for_display_with_markers_report(session, request, markers)?;
+    Ok((frame.attachments, frame.renderer))
+}
+
+pub fn scene_route_frame_for_display_with_markers_report(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    markers: &newvolim_residency::points::MarkerSet,
+) -> Result<PortableExecutedFrame, String> {
+    if markers.points.is_empty() && markers.segments.is_empty() && markers.masks.is_empty() {
+        let (attachments, renderer) = scene_route_frame_for_display(session, request)?;
+        let backend_composition = backend_composition(session, markers, &attachments);
+        return Ok(PortableExecutedFrame {
+            attachments,
+            renderer,
+            backend_composition,
+        });
+    }
+    let (attachments, renderer) = if session.portable_recorder().is_some() {
+        let controls = overlay_camera_controls(request)?;
+        let camera = session_marker_camera(session, controls)?;
+        let packet = newvolim_residency::points::prepare_scene_overlay_fragments(
+            request.width,
+            request.height,
+            &camera,
+            markers,
+        )?;
+        scene_route_frame_for_display(&session.with_prepared_scene_overlay(packet), request)?
+    } else {
+        scene_route_frame_for_display(&session.with_deferred_portable_annotations(), request)?
+    };
+    let backend_composition = backend_composition(session, markers, &attachments);
+    Ok(PortableExecutedFrame {
+        attachments,
+        renderer,
+        backend_composition,
+    })
+}
+
+/// Execute one already-selected portable scene backend.  This is the server planner boundary:
+/// the executor may reject the concrete backend, but it cannot silently advance to another
+/// renderer.  Fallback order belongs to the caller that owns the complete render plan.
+pub fn execute_scene_route_frame_for_display_with_markers(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    markers: &newvolim_residency::points::MarkerSet,
+    renderer: RouteRenderer,
+) -> Result<PortableExecutedFrame, RouteBackendFailure> {
+    let prepared_session =
+        if markers.points.is_empty() && markers.segments.is_empty() && markers.masks.is_empty() {
+            session.clone()
+        } else if session.portable_recorder().is_some() {
+            let controls = overlay_camera_controls(request)
+                .map_err(|message| RouteBackendFailure { renderer, message })?;
+            let camera = session_marker_camera(session, controls)
+                .map_err(|message| RouteBackendFailure { renderer, message })?;
+            let packet = newvolim_residency::points::prepare_scene_overlay_fragments(
+                request.width,
+                request.height,
+                &camera,
+                markers,
+            )
+            .map_err(|message| RouteBackendFailure { renderer, message })?;
+            session.with_prepared_scene_overlay(packet)
+        } else {
+            session.with_deferred_portable_annotations()
+        };
+    let frame = execute_scene_route_backend_planned(&prepared_session, request, false, renderer)?;
+    let backend_composition = backend_composition(session, markers, &frame.attachments);
+    Ok(PortableExecutedFrame {
+        attachments: frame.attachments,
+        renderer: frame.renderer,
+        backend_composition,
+    })
+}
+
+fn backend_composition(
+    session: &LocalSession,
+    markers: &newvolim_residency::points::MarkerSet,
+    attachments: &palace_core::gpu::PortableFrameAttachments,
+) -> newvolim_render::ExecutedComposition {
+    use newvolim_render::{CompositionOwner, CompositionSemantic};
+
+    let mut executed = newvolim_render::ExecutedComposition::default();
+    if attachments.annotation_revision.is_some() {
+        if session.has_projected_annotation_fallback() {
+            executed.consumed(
+                CompositionSemantic::ProjectedAnnotations,
+                CompositionOwner::Backend,
+            );
+        }
+        if session.world_graph_annotations().is_some() {
+            executed.consumed(
+                CompositionSemantic::WorldAnnotations,
+                CompositionOwner::Backend,
+            );
+        }
+    }
+    if attachments.scene_overlay_revision.is_some() {
+        if !markers.points.is_empty() {
+            executed.consumed(CompositionSemantic::MarkerPoints, CompositionOwner::Backend);
+        }
+        if !markers.segments.is_empty() {
+            executed.consumed(
+                CompositionSemantic::MarkerSegments,
+                CompositionOwner::Backend,
+            );
+        }
+        if !markers.masks.is_empty() {
+            executed.consumed(CompositionSemantic::MaskVolumes, CompositionOwner::Backend);
+        }
+    }
+    executed
+}
+
+pub(super) fn overlay_camera_controls(
+    request: NativePortableDrawRequest,
+) -> Result<CameraControls, String> {
+    CameraControls {
+        focus_xyz: request.focus_xyz,
+        orientation: request.orientation,
+        orbit_delta: [request.orbit_x, request.orbit_y],
+        zoom: request.zoom,
+    }
+    .validate()
+    .map_err(|e| e.to_string())
+}
+
+fn scene_route_frame_inner(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    include_pick_rays: bool,
+) -> Result<RouteFrame, String> {
+    let plan = plan_scene_route(session)?;
+    let mut packet = None;
+    let mut failures = Vec::new();
+    for renderer in plan.candidates() {
+        if *renderer != RouteRenderer::Demand && packet.is_none() {
+            match native_portable_scene_camera_draw_for_session(request, session) {
+                Ok(prepared) => packet = Some(prepared),
+                Err(message) => {
+                    failures.push(RouteBackendFailure {
+                        renderer: *renderer,
+                        message: format!("static scene preparation failed: {message}"),
+                    });
+                    // Palace and native WGPU consume the same immutable prepared packet. If its
+                    // construction failed, neither executor can legally run.
+                    if *renderer == RouteRenderer::Palace {
+                        failures.push(RouteBackendFailure {
+                            renderer: RouteRenderer::Native,
+                            message: format!("static scene preparation failed: {message}"),
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+        match execute_scene_route_backend(
+            session,
+            request,
+            include_pick_rays,
+            *renderer,
+            packet.as_ref(),
+        ) {
+            Ok(frame) => return Ok(frame),
+            Err(failure) => failures.push(failure),
+        }
+    }
+    Err(failures
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; "))
+}
+
+/// Prepare immutable inputs for, and execute, exactly one scene backend.
+fn execute_scene_route_backend_planned(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    include_pick_rays: bool,
+    renderer: RouteRenderer,
+) -> Result<RouteFrame, RouteBackendFailure> {
+    let packet = if renderer == RouteRenderer::Demand {
+        None
+    } else {
+        Some(
+            native_portable_scene_camera_draw_for_session(request, session).map_err(|message| {
+                RouteBackendFailure {
+                    renderer,
+                    message: format!("static scene preparation failed: {message}"),
+                }
+            })?,
+        )
+    };
+    execute_scene_route_backend(
+        session,
+        request,
+        include_pick_rays,
+        renderer,
+        packet.as_ref(),
+    )
+}
+
+/// Execute exactly one backend from an already-declared scene route plan.  This function never
+/// falls back; callers must record the typed rejection before advancing the plan.
+fn execute_scene_route_backend(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    include_pick_rays: bool,
+    renderer: RouteRenderer,
+    packet: Option<&newvolim_render::NativePortableSceneCameraDrawInput>,
+) -> Result<RouteFrame, RouteBackendFailure> {
+    let fail = |message: String| RouteBackendFailure { renderer, message };
+    match renderer {
+        RouteRenderer::Demand => {
+            let (attachments, rays) =
+                demand_driven_scene_camera_draw_with_rays(session, request).map_err(fail)?;
+            let rays = if include_pick_rays {
+                rays.iter()
+                    .map(|ray| {
+                        newvolim_render::PickRay::new(
+                            ray.origin().map(f64::from),
+                            ray.direction().map(f64::from),
+                        )
+                        .map_err(|error| fail(error.to_string()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                Vec::new()
+            };
+            Ok(RouteFrame {
+                attachments,
+                rays,
+                renderer,
+            })
+        }
+        RouteRenderer::Palace => {
+            let packet = packet.ok_or_else(|| fail("prepared scene packet is absent".into()))?;
+            let scene = palace_dvr_scene_from_native_camera(packet).map_err(fail)?;
+            let (attachments, _, _) =
+                palace_annotated_scene_on_adapter(session, request, &scene, None).map_err(fail)?;
+            Ok(RouteFrame {
+                attachments,
+                rays: scene_packet_rays(packet, include_pick_rays).map_err(fail)?,
+                renderer,
+            })
+        }
+        RouteRenderer::Native => {
+            let packet = packet.ok_or_else(|| fail("prepared scene packet is absent".into()))?;
+            let frame =
+                newvolim_wgpu_frame::render_portable_scene_camera_draw(packet, 0).map_err(fail)?;
+            let attachments = palace_core::gpu::PortableFrameAttachments::new(
+                packet.draw.extent_pixels[0],
+                packet.draw.extent_pixels[1],
+                frame.rgba.into_iter().flatten().collect(),
+                frame.ray_distances,
+            )
+            .ok_or_else(|| fail("native scene renderer returned an invalid paired frame".into()))?;
+            Ok(RouteFrame {
+                attachments,
+                rays: scene_packet_rays(packet, include_pick_rays).map_err(fail)?,
+                renderer,
+            })
+        }
+    }
+}
+
+fn scene_packet_rays(
+    packet: &newvolim_render::NativePortableSceneCameraDrawInput,
+    include_pick_rays: bool,
+) -> Result<Vec<newvolim_render::PickRay>, String> {
+    if !include_pick_rays {
+        return Ok(Vec::new());
+    }
+    packet
+        .rays
+        .iter()
+        .map(|ray| {
+            newvolim_render::PickRay::new(ray.origin_world, ray.direction_world)
+                .map_err(|error| error.to_string())
+        })
+        .collect()
+}
+
+/// Convert the already-admitted ordered scene and its one-authority world rays to Palace's
+/// bounded physical scene contract.  Page owners are global static binding slots, never channel
+/// ordinals, so a channel cannot accidentally read a neighbour's resident scalar range.
+pub fn palace_dvr_scene_from_native_camera(
+    input: &newvolim_render::NativePortableSceneCameraDrawInput,
+) -> Result<palace_core::gpu::PortableDvrSceneFrameInput, String> {
+    let scene = &input.draw.scene;
+    let pages = &scene.frame.page_submission.pages;
+    let mut layers = Vec::new();
+    for layer in &scene.layers {
+        let (minimum, maximum) = source_layer_world_box(
+            layer.transform,
+            layer.voxel_origin_xyz,
+            layer.dimensions_xyz,
+        );
+        let mut channels = Vec::new();
+        for channel in &layer.channels {
+            let first = channel.page_offset as usize;
+            let end = first
+                .checked_add(channel.page_count as usize)
+                .ok_or("scene page range overflows")?;
+            let channel_pages = pages
+                .get(first..end)
+                .ok_or("scene page range is outside admission")?
+                .iter()
+                .enumerate()
+                .map(|(offset, words)| {
+                    palace_core::gpu::PortableTensorPage::new(
+                        (first + offset + 1) as u64,
+                        words.clone(),
+                    )
+                    .ok_or("scene page is not admitted")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let volume = palace_core::gpu::PortableDvrVolumeLevel::new(
+                layer.dimensions_xyz,
+                minimum,
+                maximum,
+                channel_pages,
+            )
+            .ok_or("scene volume is invalid")?;
+            let transfer = channel.transfer;
+            let lo = transfer.window_start as f32;
+            let hi = transfer.window_end as f32;
+            if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+                return Err("scene transfer window is invalid".into());
+            }
+            let lut = (0..256)
+                .map(|i| {
+                    let intensity = i as f32 / 255.0;
+                    let intensity = if transfer.inverted {
+                        1.0 - intensity
+                    } else {
+                        intensity
+                    };
+                    [
+                        transfer.color_srgb[0],
+                        transfer.color_srgb[1],
+                        transfer.color_srgb[2],
+                        (intensity * transfer.opacity * 255.0) as u8,
+                    ]
+                })
+                .collect();
+            let transfer = palace_core::gpu::PortableTransferFunction::new(lo, hi, lut)
+                .ok_or("scene transfer is invalid")?;
+            channels.push(
+                palace_core::gpu::PortableDvrSceneChannel::new(volume, transfer)
+                    .with_scalar_encoding(palace_scalar_encoding(layer.scalar_type))
+                    .with_scene_to_source(scene_to_source_rows(layer.transform)?)
+                    .ok_or("scene channel has invalid rigid placement")?,
+            );
+        }
+        layers.push(
+            palace_core::gpu::PortableDvrSceneLayer::new(channels)
+                .ok_or("scene channels exceed bound")?,
+        );
+    }
+    let scene_minimum = scene
+        .layers
+        .iter()
+        .fold([f32::INFINITY; 3], |minimum, layer| {
+            let (origin, _) = layer_world_box(
+                layer.transform,
+                layer.voxel_origin_xyz,
+                layer.dimensions_xyz,
+            );
+            std::array::from_fn(|axis| minimum[axis].min(origin[axis]))
+        });
+    let scene_maximum = scene
+        .layers
+        .iter()
+        .fold([f32::NEG_INFINITY; 3], |maximum, layer| {
+            let (_, end) = layer_world_box(
+                layer.transform,
+                layer.voxel_origin_xyz,
+                layer.dimensions_xyz,
+            );
+            std::array::from_fn(|axis| maximum[axis].max(end[axis]))
+        });
+    // A framed camera necessarily has pixels that miss the admitted scene.  Such a ray is
+    // admitted as a degenerate `near == far` interval, which carries no samples and renders as a
+    // transparent pixel with `+infinity` depth on both the core oracle and the WGPU shader.
+    // Rejecting the packet instead would push almost every realistic camera back onto the native
+    // renderer because one pixel missed.
+    let rays = input
+        .rays
+        .iter()
+        .map(|ray| {
+            let origin = ray.origin_world.map(|v| v as f32);
+            let direction = ray.direction_world.map(|v| v as f32);
+            let ray = palace_core::gpu::PortableRayInterval::new(origin, direction, 0.0, f32::MAX)
+                .ok_or("scene world ray is invalid")?;
+            ray.clipped_to_aabb(scene_minimum, scene_maximum)
+                .or_else(|| palace_core::gpu::PortableRayInterval::new(origin, direction, 0.0, 0.0))
+                .ok_or("scene world ray is not representable as a transparent interval")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let step = scene
+        .layers
+        .iter()
+        .flat_map(|layer| layer.transform.scale)
+        .map(|v| v.abs() as f32 * 0.5)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .fold(f32::INFINITY, f32::min);
+    palace_core::gpu::PortableDvrSceneFrameInput::new(
+        input.draw.extent_pixels[0],
+        input.draw.extent_pixels[1],
+        layers,
+        rays,
+        step,
+        portable_opacity_reference(std::array::from_fn(|axis| {
+            (scene_maximum[axis] - scene_minimum[axis]).abs()
+        }))?,
+    )
+    .ok_or_else(|| "scene DVR packet is not admitted".into())
+}
+
+/// Palace now owns both passes of an ordered scene frame: the volume raymarch and the
+/// depth-tested projected-annotation composite over its own first-opacity attachment. An
+/// annotation-bearing packet is no longer a reason to leave the portable route. The native scene
+/// renderer remains the fallback for a packet Palace cannot admit, a host without an eligible
+/// adapter, or a projected record Palace rejects.
+pub fn render_native_portable_scene_camera_draw_for_session(
+    request: NativePortableDrawRequest,
+    session: &LocalSession,
+) -> Result<FramePayload, String> {
+    // One frame decision for display and pick alike (`scene_route_frame`): renderer-driven
+    // demand first — the scene pass decides which chunks it needs, so the webview-supplied chunk
+    // region is not consulted — then the region-based Palace scene, then the native recorder.
+    let (attachments, renderer) = scene_route_frame_for_display(session, request)?;
+    let overlay_plan = renderer.overlay_plan();
+    let attachments = if overlay_plan.composite_annotations {
+        // A projected record Palace rejects is an error here rather than a quiet switch to the
+        // native recorder: that switch would put a different surface on screen from the one the
+        // pick command tests against.
+        composite_palace_scene_annotations_inner(
+            session,
+            request,
+            attachments,
+            overlay_plan.physical_surfaces_are_integrated,
+        )?
+    } else {
+        attachments
+    };
+    FramePayload::portable_frame_attachments(attachments)
+}
+
+/// Composite this session's projected annotations over a Palace-rendered scene frame.
+///
+/// The returned frame keeps the volume's first-opacity attachment untouched, so the picker and
+/// any later pass still test against the surface the raymarch produced. An empty annotation set
+/// is a no-op, which is why this is on the common path rather than behind a branch.
+pub fn composite_palace_scene_annotations(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    frame: palace_core::gpu::PortableFrameAttachments,
+) -> Result<palace_core::gpu::PortableFrameAttachments, String> {
+    composite_palace_scene_annotations_inner(session, request, frame, false)
+}
+
+fn composite_palace_scene_annotations_inner(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    frame: palace_core::gpu::PortableFrameAttachments,
+    physical_surfaces_are_integrated: bool,
+) -> Result<palace_core::gpu::PortableFrameAttachments, String> {
+    if session.annotations().is_empty() {
+        return Ok(frame);
+    }
+    if let Some(packet) = session.portable_world_annotations() {
+        if frame.annotation_revision == Some(packet.cache_id()) {
+            return Ok(frame);
+        }
+        if let Some(recorder) = session.portable_recorder() {
+            return recorder.record_world_annotation_composite(
+                &frame,
+                packet,
+                portable_world_camera(session, request)?,
+                physical_surfaces_are_integrated,
+            );
+        }
+    }
+    let size = desktop_frame_size(request.width, request.height, 1)?;
+    let controls = CameraControls {
+        focus_xyz: request.focus_xyz,
+        orientation: request.orientation,
+        orbit_delta: [request.orbit_x, request.orbit_y],
+        zoom: request.zoom,
+    }
+    .validate()
+    .map_err(|error| error.to_string())?;
+    let root = session
+        .dataset_root()
+        .ok_or_else(|| "open a local OME-Zarr dataset before compositing annotations".to_owned())?;
+    let mut primitives =
+        palace_annotation_primitives_for_route(session, &root, size, controls, false)?;
+    if physical_surfaces_are_integrated {
+        primitives.retain(|primitive| {
+            primitive.kind() != palace_core::gpu::ProjectedPrimitiveKind::Triangle
+                || primitive.annotation_id() <= (1_u32 << 31)
+        });
+    }
+    // Hidden image volumes use an empty frame rather than the native world-graph pass.
+    // Large graph polylines can exceed the static GPU packet even when their raster work is
+    // small. Keep every segment and composite them with one global private-depth buffer.
+    if primitives.len() > palace_core::gpu::PortableAnnotationCompositeInput::MAX_PRIMITIVES {
+        return palace_core::gpu::PortableAnnotationCompositeInput::composite_sparse_cpu(
+            frame, primitives, 32_000_000,
+        )
+        .ok_or_else(|| {
+            "projected annotation overlay exceeds the sparse CPU work budget".to_owned()
+        });
+    }
+    let input = palace_core::gpu::PortableAnnotationCompositeInput::new(frame, primitives)
+        .ok_or_else(|| "projected annotation packet exceeds the portable bound".to_owned())?;
+    if input.primitives().is_empty() {
+        return Ok(input.frame().clone());
+    }
+    if let Some(composited) = palace_annotation_composite_on_adapter(session, &input) {
+        return Ok(composited);
+    }
+    input.composite_cpu().ok_or_else(|| {
+        "portable annotation composite oracle rejected its admitted input".to_owned()
+    })
+}
+
+/// Composite the 3D overlays over a finished frame of any route. Detection markers and trails are
+/// ordered in a private depth buffer and remain deliberately visible. Selected masks use the
+/// volume's paired depth and accumulated alpha: masks in front composite over it, while embedded
+/// masks are attenuated by its remaining transparency. The returned first-opacity attachment
+/// remains the volume's own and is available to the separate vector-annotation picker.
+pub fn composite_scene_overlays(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    mut frame: palace_core::gpu::PortableFrameAttachments,
+    markers: &newvolim_residency::points::MarkerSet,
+    annotations: bool,
+    physical_surfaces_are_integrated: bool,
+) -> Result<palace_core::gpu::PortableFrameAttachments, String> {
+    if markers.points.is_empty() && markers.segments.is_empty() && markers.masks.is_empty() {
+        return if annotations {
+            composite_palace_scene_annotations_inner(
+                session,
+                request,
+                frame,
+                physical_surfaces_are_integrated,
+            )
+        } else {
+            Ok(frame)
+        };
+    }
+    if frame.scene_overlay_revision.is_some() {
+        return if annotations {
+            composite_palace_scene_annotations_inner(
+                session,
+                request,
+                frame,
+                physical_surfaces_are_integrated,
+            )
+        } else {
+            Ok(frame)
+        };
+    }
+    let controls = overlay_camera_controls(request)?;
+    let camera = session_marker_camera(session, controls)?;
+    if let Some(recorder) = session.portable_recorder() {
+        if frame.annotation_revision.is_none() {
+            let overlay = newvolim_residency::points::prepare_scene_overlay_fragments(
+                request.width,
+                request.height,
+                &camera,
+                markers,
+            )?;
+            let vectors = if annotations {
+                session
+                    .portable_world_annotations()
+                    .map(|p| {
+                        Ok::<_, String>((
+                            p,
+                            portable_world_camera(session, request)?,
+                            physical_surfaces_are_integrated,
+                        ))
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
+            let frame =
+                recorder.composite_scene_overlays_and_world(&frame, Some(&overlay), vectors)?;
+            return if annotations {
+                composite_palace_scene_annotations_inner(
+                    session,
+                    request,
+                    frame,
+                    physical_surfaces_are_integrated,
+                )
+            } else {
+                Ok(frame)
+            };
+        }
+    }
+    if frame.annotation_revision.is_some() {
+        return Err("detection overlays must precede vector annotations".into());
+    }
+    newvolim_residency::points::overlay_marker_set_with_volume_depth(
+        &mut frame.rgba,
+        &frame.first_opacity_distance,
+        frame.width,
+        frame.height,
+        &camera,
+        markers,
+    )?;
+    if annotations {
+        frame = composite_palace_scene_annotations_inner(
+            session,
+            request,
+            frame,
+            physical_surfaces_are_integrated,
+        )?;
+    }
+    Ok(frame)
+}
+
+/// Whether a finished volume frame needs a physical depth attachment for visible overlays.
+/// This is evaluated before native Palace readback so an image-only scene does not copy an f32
+/// surface to the CPU only to discover that no consumer exists.
+pub fn scene_overlays_need_depth(
+    session: &LocalSession,
+    request: NativePortableDrawRequest,
+    markers: &newvolim_residency::points::MarkerSet,
+) -> Result<bool, String> {
+    if !(markers.points.is_empty() && markers.segments.is_empty() && markers.masks.is_empty()) {
+        return Ok(true);
+    }
+    let root = session
+        .dataset_root()
+        .ok_or_else(|| "open a local OME-Zarr dataset before projecting annotations".to_owned())?;
+    Ok(!palace_annotation_primitives(
+        session,
+        &root,
+        FrameSize::new(request.width, request.height).map_err(|error| error.to_string())?,
+        CameraControls {
+            focus_xyz: request.focus_xyz,
+            orientation: request.orientation,
+            orbit_delta: [request.orbit_x, request.orbit_y],
+            zoom: request.zoom,
+        },
+    )?
+    .is_empty())
+}
+
+/// Acquire a local adapter and composite, returning `None` for every host-capability or recording
+/// failure so the caller can fall back to the core oracle.
+pub fn palace_annotation_composite_on_adapter(
+    session: &LocalSession,
+    input: &palace_core::gpu::PortableAnnotationCompositeInput,
+) -> Option<palace_core::gpu::PortableFrameAttachments> {
+    session
+        .portable_recorder()?
+        .record_annotation_composite(input)
+        .ok()
+}

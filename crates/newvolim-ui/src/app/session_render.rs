@@ -1,0 +1,1813 @@
+// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
+use super::*;
+
+impl Session {
+    pub(super) fn refresh_settings(self) {
+        let Some(dataset) = self.dataset.get_untracked() else {
+            return;
+        };
+        let url = settings_url(&self.origin.get_untracked(), &dataset);
+        spawn_local(async move {
+            match get_json::<SceneSettings>(&url).await {
+                Ok(settings) => {
+                    if self.dataset.get_untracked().as_ref() == Some(&dataset) {
+                        self.depth_scale.set(settings.depth_scale);
+                        self.workspace.timepoint.set(settings.timepoint);
+                        self.workspace
+                            .timepoint_count
+                            .set(settings.timepoint_count.max(1));
+                        self.time_selection_policy
+                            .set(settings.time_selection_policy);
+                    }
+                }
+                Err(message) => {
+                    if self.dataset.get_untracked().as_ref() == Some(&dataset) {
+                        self.fail(message);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Re-query every visible timed object layer for the current timepoint, in the XY, XZ and
+    /// YZ panes, and the 3D markers.
+    pub(super) fn reload_timed_objects(self) {
+        let timed = self
+            .measurements
+            .object_layers
+            .get_untracked()
+            .into_iter()
+            .filter(|layer| layer.visible && layer.summary.timepoints.is_some())
+            .map(|layer| layer.summary.name)
+            .collect::<Vec<_>>();
+        if timed.is_empty() {
+            return;
+        }
+        for (plane, bounds) in self
+            .measurements
+            .last_plane_object_bounds
+            .get_value()
+            .iter()
+        {
+            if let Some(bounds) = *bounds {
+                for name in &timed {
+                    self.load_object_layer(name.clone(), bounds, 0, plane);
+                }
+            }
+        }
+    }
+
+    pub(super) fn current_settings(self) -> SceneSettings {
+        SceneSettings {
+            depth_scale: self.depth_scale.get_untracked(),
+            timepoint: self.workspace.timepoint.get_untracked(),
+            timepoint_count: self.workspace.timepoint_count.get_untracked(),
+            time_selection_policy: self.time_selection_policy.get_untracked(),
+        }
+    }
+
+    pub(super) fn queue_settings(self) {
+        let settings = self.current_settings();
+        if self.render.settings_inflight.get_value() {
+            self.render.settings_dirty.set_value(Some(settings));
+            return;
+        }
+        self.post_settings(settings);
+    }
+
+    pub(super) fn post_settings(self, wanted: SceneSettings) {
+        let Some(identity) = self.workspace_request_identity() else {
+            return;
+        };
+        let url = settings_url(&self.origin.get_untracked(), &identity.route_name);
+        self.render.settings_inflight.set_value(true);
+        self.update_busy();
+        spawn_local(async move {
+            match post_json::<SceneSettings, _>(&url, &wanted).await {
+                Ok(settings) => {
+                    if self.accepts_workspace_request(&identity)
+                        && self.render.settings_dirty.get_value().is_none()
+                    {
+                        self.depth_scale.set(settings.depth_scale);
+                        self.workspace.timepoint.set(settings.timepoint);
+                        self.workspace
+                            .timepoint_count
+                            .set(settings.timepoint_count.max(1));
+                        self.time_selection_policy
+                            .set(settings.time_selection_policy);
+                    }
+                    if self.accepts_workspace_request(&identity) {
+                        self.error.set(None);
+                    }
+                }
+                Err(message) if self.accepts_workspace_request(&identity) => self.fail(message),
+                Err(_) => {}
+            }
+            self.render.settings_inflight.set_value(false);
+            self.update_busy();
+            if let Some(next) = self.render.settings_dirty.get_value() {
+                self.render.settings_dirty.set_value(None);
+                self.post_settings(next);
+            } else {
+                if self.accepts_workspace_request(&identity) {
+                    self.render.ortho_dirty.set_value(false);
+                    self.request_orthogonal();
+                    self.request_volume();
+                    self.refresh_line_profile();
+                }
+            }
+        });
+    }
+
+    pub(super) fn open_socket(self) {
+        let generation = self.render.socket_generation.get_value().wrapping_add(1);
+        self.render.socket_generation.set_value(generation);
+        self.render.volume_last_presented_request.set_value(0);
+        // The server's immutable scene map belongs to one WebSocket connection. Never carry the
+        // client's "installed" memo across a replacement socket, even when the dataset and scene
+        // happen to be byte-for-byte identical.
+        self.render.volume_wire_scene.set_value(None);
+        let url = frames_socket_url(&self.origin.get());
+        let ws = match web_sys::WebSocket::new(&url) {
+            Ok(ws) => ws,
+            Err(error) => return self.fail(format!("frame socket {url}: {error:?}")),
+        };
+        ws.set_binary_type(web_sys::BinaryType::Arraybuffer);
+        let socket = Rc::new(RefCell::new(Socket {
+            ws: ws.clone(),
+            open: false,
+            queued_binary: Vec::new(),
+            _closures: Vec::new(),
+        }));
+        let mut closures = Vec::new();
+
+        let on_open = {
+            let socket = socket.clone();
+            Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
+                if self.render.socket_generation.get_value() != generation {
+                    return;
+                }
+                socket.borrow_mut().open = true;
+                let queued_binary = std::mem::take(&mut socket.borrow_mut().queued_binary);
+                for bytes in queued_binary {
+                    let _ = socket.borrow().ws.send_with_u8_array(&bytes);
+                }
+            })
+        };
+        ws.set_onopen(Some(on_open.as_ref().unchecked_ref()));
+        closures.push(on_open);
+
+        let on_message = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
+            if self.render.socket_generation.get_value() != generation {
+                return;
+            }
+            let Ok(event) = event.dyn_into::<web_sys::MessageEvent>() else {
+                return;
+            };
+            let data = event.data();
+            if let Some(text) = data.as_string() {
+                match serde_json::from_str::<SocketReply>(&text) {
+                    Ok(reply) => self.handle_reply(reply),
+                    Err(error) => self.fail(format!("frame socket sent invalid JSON: {error}")),
+                }
+            } else if let Ok(buffer) = data.dyn_into::<js_sys::ArrayBuffer>() {
+                let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+                match BinaryVolumeFrame::decode(&bytes) {
+                    Ok(frame) => self.handle_binary_volume_frame(frame),
+                    Err(error) => {
+                        self.fail(format!("frame socket sent invalid binary data: {error}"))
+                    }
+                }
+            }
+        });
+        ws.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+        closures.push(on_message);
+
+        let on_close = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
+            if self.render.socket_generation.get_value() != generation {
+                return;
+            }
+            self.render.socket.set_value(None);
+            self.render.volume_wire_scene.set_value(None);
+            self.render
+                .volume_lifecycle
+                .update_value(ResourceLifecycle::reset);
+            self.render.browser_request.set_value(None);
+            self.render.volume_request_start.set_value(None);
+            self.render.volume_last_presented_request.set_value(0);
+            self.update_busy();
+            if self.dataset.get_untracked().is_none() {
+                return;
+            }
+            self.status.set("Frame socket closed; reconnecting…".into());
+            spawn_local(async move {
+                gloo_timers::future::TimeoutFuture::new(750).await;
+                if self.render.socket_generation.get_value() == generation
+                    && self.dataset.get_untracked().is_some()
+                {
+                    self.open_socket();
+                    self.request_orthogonal();
+                    self.request_volume();
+                }
+            });
+        });
+        ws.set_onclose(Some(on_close.as_ref().unchecked_ref()));
+        closures.push(on_close);
+
+        let on_error = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
+            if self.render.socket_generation.get_value() == generation
+                && self.dataset.get_untracked().is_some()
+            {
+                self.status.set("Frame socket error; reconnecting…".into());
+            }
+        });
+        ws.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+        closures.push(on_error);
+
+        socket.borrow_mut()._closures = closures;
+        self.render.socket.set_value(Some(socket));
+    }
+
+    pub(super) fn socket_send_binary(self, bytes: Vec<u8>) {
+        let Some(socket) = self.render.socket.get_value() else {
+            return;
+        };
+        let mut inner = socket.borrow_mut();
+        if inner.open {
+            if let Err(error) = inner.ws.send_with_u8_array(&bytes) {
+                drop(inner);
+                self.fail(format!("frame socket binary send: {error:?}"));
+            }
+        } else {
+            inner.queued_binary.push(bytes);
+        }
+    }
+
+    pub(super) fn next_request_id(self) -> u64 {
+        let id = self.render.next_request.get_value();
+        self.render.next_request.set_value(id + 1);
+        id
+    }
+
+    /// The volume frame for the current camera: from the server over the socket, or rendered
+    /// here from the server's scene packet.
+    pub(super) fn frame_presentation_key(self) -> String {
+        serde_json::to_string(&(
+            self.dataset.get_untracked(),
+            self.workspace.layers.get_untracked(),
+            self.current_scientific_scene(),
+            self.image_volume_visible.get_untracked(),
+            self.instance_overlay_requests(),
+        ))
+        .unwrap_or_default()
+    }
+
+    /// Latency learned for one renderer/scene class must not make an unrelated class inherit its
+    /// resolution. In particular, an isosurface and a translucent multi-channel volume have very
+    /// different ray costs even when they share the same dataset and camera.
+    pub(super) fn volume_interaction_profile_key(self) -> String {
+        let scene = self.current_scientific_scene();
+        let channels = scene
+            .channels
+            .into_iter()
+            .filter(|channel| channel.enabled && channel.volume_enabled)
+            .map(|channel| {
+                (
+                    channel.dataset_id,
+                    channel.layer_key,
+                    channel.source_index_fallback,
+                    channel.rendering_mode,
+                    channel.isosurface_value.map(f32::to_bits),
+                    channel.opacity.to_bits(),
+                )
+            })
+            .collect::<Vec<_>>();
+        serde_json::to_string(&(
+            self.dataset.get_untracked(),
+            self.renderer.get_untracked() == Renderer::Browser,
+            self.image_volume_visible.get_untracked(),
+            self.depth_scale.get_untracked().to_bits(),
+            channels,
+            self.selected_label_overlay_requests().len(),
+            self.object_overlay_requests().len(),
+            self.instance_overlay_requests().len(),
+        ))
+        .unwrap_or_default()
+    }
+
+    /// The 3D object overlays: every visible object layer over the whole dataset extent (the
+    /// server decimates above the marker budget), with the layer's colour, size and filters.
+    pub(super) fn object_overlay_requests(self) -> Vec<ObjectOverlayRequest> {
+        let shape = self.workspace.voxel_shape.get_untracked().unwrap_or([1; 3]);
+        // Objects may sit on the outer voxel faces (or slightly beyond, for physical tables);
+        // a margin keeps them in.
+        let extent = [
+            -1.0,
+            shape[0] as f64 + 1.0,
+            -1.0,
+            shape[1] as f64 + 1.0,
+            -1.0,
+            shape[2] as f64 + 1.0,
+        ];
+        let pixel_ratio = window().device_pixel_ratio().max(0.5) as f32;
+        let editor = self.measurements.gate_editor.get_untracked();
+        let layers = self.measurements.object_layers.get_untracked();
+        let isolated = layers.iter().find_map(|layer| {
+            (layer.visible && layer.isolate_selected_3d)
+                .then(|| selected_object_id(layer).map(|id| (layer.summary.name.clone(), id)))
+                .flatten()
+        });
+        layers
+            .into_iter()
+            .filter(|layer| layer.visible)
+            .filter(|layer| {
+                isolated
+                    .as_ref()
+                    .is_none_or(|(name, _)| layer.summary.name == *name)
+            })
+            .map(|layer| {
+                let selected_id = isolated
+                    .as_ref()
+                    .filter(|(name, _)| *name == layer.summary.name)
+                    .map(|(_, id)| *id);
+                let mut gate = GateDefinition::default();
+                for (index, range) in layer.filters.iter().enumerate() {
+                    if let (Some([min, max]), Some(column)) =
+                        (range, layer.summary.columns.get(index))
+                    {
+                        gate.all.push(GateClause::Range {
+                            range: RangeGate {
+                                column: column.name.clone(),
+                                min: *min,
+                                max: *max,
+                            },
+                        });
+                    }
+                }
+                if layer.display_mode == ObjectDisplayMode::Gated {
+                    if let Some(current) = editor
+                        .as_ref()
+                        .filter(|editor| editor.object_name == layer.summary.name)
+                    {
+                        gate.all.extend(current.gate.all.clone());
+                    }
+                }
+                ObjectOverlayRequest {
+                    t: layer
+                        .summary
+                        .timepoints
+                        .map(|_| self.workspace.timepoint.get_untracked()),
+                    name: layer.summary.name.clone(),
+                    color: layer.color,
+                    opacity: layer.opacity.clamp(0.0, 1.0) as f32,
+                    bounds: extent,
+                    size_by: layer.size_by,
+                    radius_pixels: Some(layer.size as f32 * 0.5 * pixel_ratio),
+                    toggled_only: layer.display_mode == ObjectDisplayMode::Toggled,
+                    selected_id,
+                    gate: (!gate.all.is_empty())
+                        .then(|| serde_json::to_string(&gate).expect("gate serializes")),
+                    categorical: layer.categorical && layer.color_by.is_some(),
+                    trails: selected_id
+                        .is_none()
+                        .then(|| {
+                            layer
+                                .summary
+                                .timepoints
+                                .and_then(|_| self.trail_overlay(&layer.summary.name, pixel_ratio))
+                        })
+                        .flatten(),
+                    color_by: layer.color_by,
+                    color_range: layer.color_by.and_then(|column| {
+                        layer
+                            .summary
+                            .columns
+                            .get(column)
+                            .and_then(|metadata| metadata.range)
+                    }),
+                }
+            })
+            .flat_map(|request| self.restrict_tracking_overlay(request))
+            .collect()
+    }
+
+    pub(super) fn selected_label_overlay_requests(self) -> Vec<SelectedLabel3dRequest> {
+        let mut requests = Vec::new();
+        for layer in self.features.label_layers.get_untracked() {
+            if layer.highlight_selected_3d {
+                let selections = layer
+                    .selections()
+                    .filter(|selected| selected.id != 0)
+                    .map(|selected| newvolim_protocol::SelectedLabel3dSelection {
+                        id: selected.id,
+                        entity: selected.display_entity.clone(),
+                        color: layer.selected_3d_color,
+                        identity_generation: Session::selection_generation(&layer, selected),
+                    })
+                    .collect::<Vec<_>>();
+                if !selections.is_empty() {
+                    requests.push(SelectedLabel3dRequest {
+                        name: layer.summary.name.clone(),
+                        all: false,
+                        selections,
+                        color_domain: layer.color_domain.clone(),
+                        shaded: layer.shade_selected_3d,
+                        opacity: 220.0 / 255.0,
+                        surface_only: layer.selected_surface_only,
+                        exclude_volume_boundary: layer.selected_surface_excludes_volume_boundary,
+                        t: self.workspace.timepoint.get_untracked(),
+                        segment_map_revision: layer
+                            .segment_map
+                            .as_ref()
+                            .map(|status| status.revision),
+                    });
+                }
+            }
+            // The selected subset precedes the complete layer so equal-depth voxels retain the
+            // selection style while the complete layer fills every other identity.
+            if layer.show_all_3d {
+                requests.push(SelectedLabel3dRequest {
+                    name: layer.summary.name.clone(),
+                    all: true,
+                    selections: Vec::new(),
+                    color_domain: layer.color_domain.clone(),
+                    shaded: layer.shade_all_3d,
+                    opacity: layer.opacity as f32,
+                    surface_only: layer.all_3d_surface_only,
+                    exclude_volume_boundary: layer.all_3d_excludes_volume_boundary,
+                    t: self.workspace.timepoint.get_untracked(),
+                    segment_map_revision: layer.segment_map.as_ref().map(|status| status.revision),
+                });
+            }
+        }
+        requests
+    }
+
+    pub(super) fn render_in_browser(self, dataset: String) {
+        if self
+            .render
+            .browser_request
+            .get_value()
+            .is_some_and(|(token, key)| {
+                self.render
+                    .volume_lifecycle
+                    .try_get_value()
+                    .is_some_and(|lifecycle| lifecycle.accepts(token, &key))
+            })
+        {
+            self.render.browser_dirty.set_value(true);
+            return;
+        }
+        let Some(canvas) = self.render.volume_canvas.get_untracked() else {
+            return;
+        };
+        let (width, height) = self
+            .render
+            .volume_pane
+            .get_untracked()
+            .map(|pane| {
+                let size = physical_size(&pane);
+                if self.render.volume_preview.get_value() {
+                    scaled_preview_size(size, self.render.volume_interactive_scale.get_value())
+                } else {
+                    size
+                }
+            })
+            .unwrap_or((256, 256));
+        let camera = self.camera.get_untracked();
+        let image_volume_visible = self.image_volume_visible.get_untracked();
+        let focus_xyz = self
+            .workspace
+            .voxel_shape
+            .get_untracked()
+            .map(|shape| normalized_focus_xyz(self.effective_volume_focus(), shape));
+        let origin = self.origin.get_untracked();
+        let presentation_key = self.frame_presentation_key();
+        let lifecycle_token = self
+            .render
+            .volume_lifecycle
+            .try_update_value(|lifecycle| lifecycle.request(presentation_key.clone(), "webgpu"))
+            .expect("volume lifecycle exists while the viewer is mounted");
+        self.render
+            .browser_request
+            .set_value(Some((lifecycle_token, presentation_key.clone())));
+        self.render.browser_dirty.set_value(false);
+        self.update_busy();
+        spawn_local(async move {
+            let canvas: web_sys::HtmlCanvasElement = canvas.clone();
+            let outcome = self
+                .browser_frame(
+                    &origin,
+                    &dataset,
+                    &canvas,
+                    width,
+                    height,
+                    camera,
+                    focus_xyz,
+                    image_volume_visible,
+                    lifecycle_token,
+                    presentation_key.clone(),
+                )
+                .await;
+            let current = self
+                .render
+                .volume_lifecycle
+                .try_get_value()
+                .is_some_and(|lifecycle| lifecycle.accepts(lifecycle_token, &presentation_key));
+            if !current {
+                return;
+            }
+            self.render.browser_request.set_value(None);
+            match outcome {
+                Ok(summary) => {
+                    self.render.volume_lifecycle.update_value(|lifecycle| {
+                        lifecycle.presenting(lifecycle_token, &presentation_key);
+                    });
+                    self.update_busy();
+                    self.error.set(None);
+                    self.status.set(summary);
+                    if self.render.browser_dirty.get_value() {
+                        self.request_volume();
+                    }
+                }
+                Err(message) if is_unrenderable_message(&message) => {
+                    self.render.volume_lifecycle.update_value(|lifecycle| {
+                        lifecycle.fail(lifecycle_token, &presentation_key, message.clone());
+                    });
+                    self.update_busy();
+                    // The server's frames would fail the same way: show why, do not fall back.
+                    self.volume_unrenderable
+                        .set(Some(unrenderable_text(&message)));
+                }
+                Err(message) => {
+                    self.render.volume_lifecycle.update_value(|lifecycle| {
+                        lifecycle.fail(lifecycle_token, &presentation_key, message.clone());
+                    });
+                    self.update_busy();
+                    // No WebGPU, or a failed pass: say so and go back to server frames rather
+                    // than leave the 3D pane empty.
+                    web_sys::console::error_1(&JsValue::from_str(&message));
+                    self.notice.set(Some(format!(
+                        "WebGPU render failed: {message}. Showing server frames."
+                    )));
+                    self.renderer.set(Renderer::Server);
+                    self.request_volume();
+                }
+            }
+        });
+    }
+
+    /// One frame by client-side residency: the plan and its locally expanded rays, then dispatch,
+    /// read the misses, fetch only those chunks, and dispatch again until nothing is missed;
+    /// a level whose working set exceeds the pages is replaced by a coarser one. The chunk
+    /// cache survives into the next frame.
+    pub(super) async fn browser_frame(
+        self,
+        origin: &str,
+        dataset: &str,
+        canvas: &web_sys::HtmlCanvasElement,
+        width: u32,
+        height: u32,
+        camera: Camera,
+        focus_xyz: Option<[f32; 3]>,
+        image_volume_visible: bool,
+        lifecycle_token: RequestToken,
+        expected_key: String,
+    ) -> Result<String, String> {
+        use newvolim_residency::{ChunkCache, ClientResidency, ScenePlan, StepOutcome};
+        let image_recipe =
+            TileDisplayRecipe::from_layers(&self.workspace.layers.get_untracked(), &HashMap::new());
+        install_shader()?;
+        let excluded_channels = self
+            .workspace
+            .volume_channel_exclusions
+            .get_untracked()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let isosurfaces = self
+            .workspace
+            .volume_channel_isosurfaces
+            .get_untracked()
+            .into_iter()
+            .map(|((layer, channel), value)| (layer, channel, value))
+            .collect::<Vec<_>>();
+        let plan: ScenePlan = get_json(&with_image_recipe(
+            scene_plan_url(
+                origin,
+                dataset,
+                width,
+                height,
+                0,
+                0,
+                camera.zoom,
+                Some(camera.orientation),
+                focus_xyz,
+                &excluded_channels,
+                &isosurfaces,
+                None,
+            ),
+            &image_recipe,
+        ))
+        .await?;
+        // Every image layer hidden: the plan carries only the camera. Draw the overlays on an
+        // empty frame of the same geometry.
+        if !image_volume_visible || plan.layers.is_empty() {
+            let (rgba, depths) = newvolim_residency::points::empty_frame(width, height);
+            let drawn = self
+                .composite_browser_overlays(
+                    origin,
+                    dataset,
+                    canvas,
+                    width,
+                    height,
+                    camera,
+                    focus_xyz,
+                    &plan,
+                    rgba,
+                    depths,
+                    None,
+                    lifecycle_token,
+                    expected_key.clone(),
+                )
+                .await?;
+            return Ok(format!("Image volume hidden · overlays only{drawn}"));
+        }
+        let mut ray_words = newvolim_residency::ray_words_for_plan(&plan)?;
+        let cache = self
+            .render
+            .chunk_cache
+            .get_value()
+            .unwrap_or_else(|| ChunkCache::new(CHUNK_CACHE_WORDS));
+        let mut client = ClientResidency::new(plan, &ray_words, cache)?;
+        // Filled imported surfaces belong in the ray march: volume in front attenuates them and
+        // they attenuate volume behind. Other primitives remain screen overlays.
+        let projection_url = annotation_projection_url(
+            origin,
+            dataset,
+            width,
+            height,
+            camera.zoom,
+            camera.orientation,
+            focus_xyz,
+        );
+        let projection_words: Vec<u32> = get_json(&with_annotation_visibility(
+            with_image_recipe(projection_url, &image_recipe),
+            &self.current_scientific_scene().layers,
+        ))
+        .await?;
+        let projected_primitives = projected_annotations_from_words(&projection_words)?;
+        let (surface_primitives, overlay_primitives): (Vec<_>, Vec<_>) =
+            projected_primitives.into_iter().partition(|primitive| {
+                primitive.kind() == palace_core::gpu::ProjectedPrimitiveKind::Triangle
+                    && primitive.annotation_id() > (1_u32 << 31)
+            });
+        let surface_events =
+            palace_core::gpu::projected_triangle_surface_events(width, height, &surface_primitives)
+                .ok_or("physical surfaces cannot be projected into this frame")?;
+        client.set_surface_events(surface_events.clone())?;
+        let (mut passes, mut fetched, mut coarsened) = (0_usize, 0_usize, 0_usize);
+        let summary = loop {
+            if passes > newvolim_residency::MAX_ITERATIONS + 8 {
+                return Err("the residency loop did not converge".into());
+            }
+            let dispatch = client.dispatch()?;
+            let (output, requests) = dispatch_on_gpu(&dispatch).await?;
+            passes += 1;
+            match client.absorb_requests(&requests)? {
+                StepOutcome::Complete => {
+                    let pixels = width as usize * height as usize;
+                    let rgba: Vec<u8> = output
+                        .iter()
+                        .take(pixels)
+                        .flat_map(|word| word.to_le_bytes())
+                        .collect();
+                    let depths: Vec<f32> = output
+                        .get(pixels..pixels * 2)
+                        .ok_or("scene output has no paired depth")?
+                        .iter()
+                        .map(|bits| f32::from_bits(*bits))
+                        .collect();
+                    let hits = depths.iter().filter(|depth| depth.is_finite()).count();
+                    let plan = client.plan().clone();
+                    let drawn = self
+                        .composite_browser_overlays(
+                            origin,
+                            dataset,
+                            canvas,
+                            width,
+                            height,
+                            camera,
+                            focus_xyz,
+                            &plan,
+                            rgba,
+                            depths,
+                            Some(overlay_primitives),
+                            lifecycle_token,
+                            expected_key.clone(),
+                        )
+                        .await?;
+                    let cache = client.cache();
+                    break format!(
+                        "Browser residency: levels {:?}, {passes} passes, {fetched} chunks fetched{}, {hits} of {pixels} pixels hit; cache {} chunks, {} MiB{drawn}",
+                        client.plan().levels,
+                        if coarsened > 0 {
+                            format!(", coarsened {coarsened}×")
+                        } else {
+                            String::new()
+                        },
+                        cache.len(),
+                        cache.total_words() * 4 / (1024 * 1024)
+                    );
+                }
+                StepOutcome::Planned => {
+                    let missing = client.missing_chunks();
+                    fetched += missing.len();
+                    self.status.set(format!(
+                        "Browser residency: pass {passes}, fetching {} chunks…",
+                        missing.len()
+                    ));
+                    fetch_chunks(origin, dataset, &mut client, &missing, lifecycle_token.0).await?;
+                }
+                StepOutcome::ExceedsPortableBound { required_pages } => {
+                    let plan = client.plan();
+                    let coarser =
+                        newvolim_residency::coarser_levels(&plan.levels, &plan.level_counts)
+                            .ok_or_else(|| {
+                                format!(
+                                    "the coarsest levels {:?} still need {required_pages} pages",
+                                    plan.levels
+                                )
+                            })?;
+                    let plan: ScenePlan = get_json(&with_image_recipe(
+                        scene_plan_url(
+                            origin,
+                            dataset,
+                            width,
+                            height,
+                            0,
+                            0,
+                            camera.zoom,
+                            Some(camera.orientation),
+                            focus_xyz,
+                            &excluded_channels,
+                            &isosurfaces,
+                            Some(&coarser),
+                        ),
+                        &image_recipe,
+                    ))
+                    .await?;
+                    ray_words = newvolim_residency::ray_words_for_plan(&plan)?;
+                    client = ClientResidency::new(plan, &ray_words, client.into_cache())?;
+                    client.set_surface_events(surface_events.clone())?;
+                    coarsened += 1;
+                }
+            }
+        };
+        Ok(summary)
+    }
+
+    /// Finish a browser frame: draw 3D detection markers over the intensity result, ordered
+    /// against each other in their own depth buffer, then composite vector annotations and
+    /// present. Returns a status suffix naming the marker counts.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn composite_browser_overlays(
+        self,
+        origin: &str,
+        dataset: &str,
+        canvas: &web_sys::HtmlCanvasElement,
+        width: u32,
+        height: u32,
+        camera: Camera,
+        focus_xyz: Option<[f32; 3]>,
+        plan: &newvolim_residency::ScenePlan,
+        mut rgba: Vec<u8>,
+        depths: Vec<f32>,
+        annotation_primitives: Option<Vec<palace_core::gpu::ProjectedAnnotationPrimitive>>,
+        lifecycle_token: RequestToken,
+        expected_key: String,
+    ) -> Result<String, String> {
+        let image_recipe =
+            TileDisplayRecipe::from_layers(&self.workspace.layers.get_untracked(), &HashMap::new());
+        if let Some((key, markers)) = self.placement.display_markers.get_untracked() {
+            if key == self.instance_overlay_key() {
+                let projection = newvolim_residency::points::ProjectionCamera::from(&plan.camera);
+                newvolim_residency::points::overlay_marker_set_with_volume_depth(
+                    &mut rgba,
+                    &depths,
+                    width,
+                    height,
+                    &projection,
+                    &markers,
+                )?;
+            }
+        }
+        let overlays = self.object_overlay_requests();
+        let selected_labels = self.selected_label_overlay_requests();
+        let mut status = String::new();
+        if overlays.is_empty() && selected_labels.is_empty() {
+            self.measurements.object_marker_stats.set(None);
+        } else {
+            let url = object_markers_url(
+                origin,
+                dataset,
+                &overlays,
+                &selected_labels,
+                newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET,
+                self.measurements.feature_generation.get_untracked(),
+            );
+            let cached = self.measurements.object_marker_cache.with_value(|cache| {
+                cache
+                    .as_ref()
+                    .filter(|(key, _)| *key == url)
+                    .map(|(_, set)| set.clone())
+            });
+            let markers = match cached {
+                Some(markers) => markers,
+                None => {
+                    let bytes = get_bytes(&url).await?;
+                    let markers =
+                        std::sync::Arc::new(newvolim_residency::points::MarkerSet::decode(&bytes)?);
+                    self.measurements
+                        .object_marker_cache
+                        .set_value(Some((url, markers.clone())));
+                    markers
+                }
+            };
+            let projection = newvolim_residency::points::ProjectionCamera::from(&plan.camera);
+            let started = js_sys::Date::now();
+            newvolim_residency::points::overlay_marker_set_with_volume_depth(
+                &mut rgba,
+                &depths,
+                width,
+                height,
+                &projection,
+                &markers,
+            )?;
+            let (shown, total) = (markers.shown(), markers.total());
+            self.measurements
+                .object_marker_stats
+                .set(Some((shown, total)));
+            let masks = markers.masks.len();
+            let contents = match (masks, total) {
+                (0, _) => format!(
+                    "{shown} markers{}",
+                    if shown < total {
+                        format!(" of {total} (sampled)")
+                    } else {
+                        String::new()
+                    }
+                ),
+                (_, 0) => format!("{masks} label volume{}", if masks == 1 { "" } else { "s" }),
+                _ => format!(
+                    "{masks} label volume{} · {shown} markers{}",
+                    if masks == 1 { "" } else { "s" },
+                    if shown < total {
+                        format!(" of {total} (sampled)")
+                    } else {
+                        String::new()
+                    }
+                ),
+            };
+            status = format!("; {contents} in {:.0} ms", js_sys::Date::now() - started);
+        }
+        // Physical imported surfaces are independent of QuPath layers, so request their
+        // shared projection even when the browser has no editable ROI annotations.
+        {
+            let primitives = match annotation_primitives {
+                Some(primitives) => primitives,
+                None => {
+                    let url = annotation_projection_url(
+                        origin,
+                        dataset,
+                        width,
+                        height,
+                        camera.zoom,
+                        camera.orientation,
+                        focus_xyz,
+                    );
+                    let words: Vec<u32> = get_json(&with_annotation_visibility(
+                        with_image_recipe(url, &image_recipe),
+                        &self.current_scientific_scene().layers,
+                    ))
+                    .await?;
+                    projected_annotations_from_words(&words)?
+                }
+            };
+            if !primitives.is_empty() {
+                let frame =
+                    palace_core::gpu::PortableFrameAttachments::new(width, height, rgba, depths)
+                        .ok_or("scene colour and depth cannot form annotation attachments")?;
+                rgba = palace_core::gpu::PortableAnnotationCompositeInput::new(frame, primitives)
+                    .ok_or("annotation projection exceeds compositor capacity")?
+                    .composite_cpu()
+                    .ok_or("annotation compositor rejected the frame")?
+                    .rgba;
+            }
+        }
+        if self.frame_presentation_key() != expected_key
+            || !self
+                .render
+                .volume_lifecycle
+                .try_get_value()
+                .is_some_and(|lifecycle| lifecycle.accepts(lifecycle_token, &expected_key))
+        {
+            return Ok("Discarded a superseded image/camera recipe".into());
+        }
+        scene_webgpu_present(
+            canvas,
+            js_sys::Uint8ClampedArray::from(&rgba[..]),
+            width,
+            height,
+        )
+        .await
+        .map_err(js_error)?;
+        Ok(status)
+    }
+
+    /// Repaint the last valid compressed server frame after a viewer canvas is remounted. A fresh
+    /// request is still sent by the caller; decode generations ensure that whichever completes
+    /// last cannot overwrite a newer accepted reply.
+    pub(super) fn repaint_cached_volume_frame(self) {
+        // Browser rendering owns a different canvas and redraw lifecycle. A server frame may
+        // remain cached after changing renderer, but must never be painted over that canvas.
+        if self.renderer.get_untracked() != Renderer::Server {
+            return;
+        }
+        let Some(frame) = self.render.volume_cached_frame.get_value() else {
+            return;
+        };
+        self.present_binary_volume_frame(
+            frame.color.clone(),
+            frame.codec,
+            frame.width,
+            frame.height,
+            frame.presentation_key.clone(),
+            frame.markers,
+            None,
+            js_sys::Date::now(),
+            0.0,
+        );
+    }
+
+    pub(super) fn present_binary_volume_frame(
+        self,
+        color: Arc<[u8]>,
+        codec: newvolim_protocol::FrameCodec,
+        width: u32,
+        height: u32,
+        presentation_key: String,
+        markers: Option<(u64, u64)>,
+        request_start: Option<VolumeRequestStart>,
+        received_ms: f64,
+        server_ms: f64,
+    ) {
+        let generation = self
+            .render
+            .volume_decode_generation
+            .get_value()
+            .wrapping_add(1);
+        self.render.volume_decode_generation.set_value(generation);
+        let frame = CachedVolumeFrame {
+            color,
+            codec,
+            width,
+            height,
+            presentation_key,
+            markers,
+        };
+        spawn_local(async move {
+            let encoded = js_sys::Uint8Array::from(frame.color.as_ref());
+            let parts = js_sys::Array::new();
+            parts.push(&encoded.buffer());
+            let options = web_sys::BlobPropertyBag::new();
+            options.set_type(frame.codec.mime_type());
+            let decode_started_ms = js_sys::Date::now();
+            let result = async {
+                let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &options)
+                    .map_err(js_error)?;
+                let bitmap = wasm_bindgen_futures::JsFuture::from(
+                    window()
+                        .create_image_bitmap_with_blob(&blob)
+                        .map_err(js_error)?,
+                )
+                .await
+                .map_err(js_error)?
+                .dyn_into::<web_sys::ImageBitmap>()
+                .map_err(js_error)?;
+                let decoded_ms = js_sys::Date::now();
+                if self.render.volume_decode_generation.get_value() != generation
+                    || self.frame_presentation_key() != frame.presentation_key
+                    || request_start.as_ref().is_some_and(|start| {
+                        !self
+                            .render
+                            .volume_lifecycle
+                            .try_get_value()
+                            .is_some_and(|lifecycle| {
+                                lifecycle.accepts(start.lifecycle_token, &start.presentation_key)
+                            })
+                    })
+                {
+                    bitmap.close();
+                    return Ok::<VolumeFramePresentation, String>(
+                        VolumeFramePresentation::Superseded,
+                    );
+                }
+                let Some(canvas) = self.render.volume_server_canvas.get_untracked() else {
+                    // A fast first frame can beat the reactive pane mount (or arrive while a
+                    // layout change remounts it). Keep the valid frame; VolumePane observes its
+                    // own canvas mount and repaints it. Treating this as an error used to leave
+                    // the pane blank until camera input happened to issue another request.
+                    bitmap.close();
+                    return Ok(VolumeFramePresentation::CanvasPending);
+                };
+                let context = canvas
+                    .get_context("2d")
+                    .map_err(js_error)?
+                    .ok_or("server volume canvas has no 2D context")?
+                    .dyn_into::<web_sys::CanvasRenderingContext2d>()
+                    .map_err(|error| js_error(error.into()))?;
+                // Resizing and drawing happen in one browser task after decode, so the previous
+                // correct canvas remains visible throughout network transfer and image decode.
+                canvas.set_width(width);
+                canvas.set_height(height);
+                let draw_started_ms = js_sys::Date::now();
+                context
+                    .draw_image_with_image_bitmap(&bitmap, 0.0, 0.0)
+                    .map_err(js_error)?;
+                bitmap.close();
+                Ok(VolumeFramePresentation::Drawn {
+                    decode_ms: (decoded_ms - decode_started_ms).max(0.0),
+                    draw_ms: (js_sys::Date::now() - draw_started_ms).max(0.0),
+                })
+            }
+            .await;
+            match result {
+                Ok(VolumeFramePresentation::Drawn { decode_ms, draw_ms }) => {
+                    self.render
+                        .volume_presented_key
+                        .set(Some(frame.presentation_key.clone()));
+                    self.measurements.object_marker_stats.set(frame.markers);
+                    self.render
+                        .volume_cached_frame
+                        .set_value(Some(frame.clone()));
+                    self.error.set(None);
+                    let presented_ms = js_sys::Date::now();
+                    let present_fps = self
+                        .render
+                        .volume_last_presented_ms
+                        .get_value()
+                        .map(|previous| 1_000.0 / (presented_ms - previous).max(1.0));
+                    self.render
+                        .volume_last_presented_ms
+                        .set_value(Some(presented_ms));
+                    let (visible_ms, delivery_ms) = request_start
+                        .as_ref()
+                        .map(|start| {
+                            (
+                                (presented_ms - start.input_started_ms).max(0.0),
+                                (received_ms - start.started_ms - server_ms).max(0.0),
+                            )
+                        })
+                        .unwrap_or((decode_ms + draw_ms, 0.0));
+                    let fps = present_fps
+                        .map(|fps| format!("; presented {fps:.0} fps"))
+                        .unwrap_or_default();
+                    let dropped = self.render.volume_superseded_frames.get_value();
+                    let dropped = (dropped > 0)
+                        .then(|| format!("; {dropped} superseded"))
+                        .unwrap_or_default();
+                    self.status.update(|status| {
+                        *status = format!(
+                            "{status}; visible {visible_ms:.0} ms (delivery {delivery_ms:.0}, decode {decode_ms:.1}, draw {draw_ms:.1}){fps}{dropped}"
+                        );
+                    });
+                }
+                Ok(VolumeFramePresentation::Superseded) => self
+                    .render
+                    .volume_superseded_frames
+                    .update_value(|count| *count = count.saturating_add(1)),
+                Ok(VolumeFramePresentation::CanvasPending) => {
+                    self.render.volume_cached_frame.set_value(Some(frame));
+                }
+                Err(error) => self.fail(format!("server frame presentation failed: {error}")),
+            }
+        });
+    }
+
+    pub(super) fn handle_binary_volume_frame(self, frame: BinaryVolumeFrame) {
+        let received_ms = js_sys::Date::now();
+        let request_id = frame.request_id;
+        let expected_scene = self
+            .render
+            .volume_wire_scene
+            .get_value()
+            .map(|(revision, _)| revision);
+        let request_start = self
+            .render
+            .volume_request_start
+            .get_value()
+            .filter(|start| start.request_id == request_id);
+        let latest_request = request_start.as_ref().is_some_and(|start| {
+            self.render
+                .volume_lifecycle
+                .try_get_value()
+                .is_some_and(|lifecycle| {
+                    lifecycle.accepts(start.lifecycle_token, &start.presentation_key)
+                })
+        });
+        if frame.view_generation != request_id
+            || expected_scene != Some(frame.scene_revision)
+            || request_id <= self.render.volume_last_presented_request.get_value()
+        {
+            self.render
+                .volume_superseded_frames
+                .update_value(|count| *count = count.saturating_add(1));
+            return;
+        }
+        self.render
+            .volume_last_presented_request
+            .set_value(request_id);
+        let timings = frame.timings;
+        let render_ms = f64::from(timings.render_ms);
+        let refinement_ms = f64::from(timings.refinement_ms);
+        let queue_ms = f64::from(timings.queue_ms);
+        let server_ms = (render_ms + refinement_ms + queue_ms).max(0.0);
+        // A rapid drag can supersede the request whose start record is retained by the UI. Those
+        // older interactive frames are still the most important overload samples: ignoring them
+        // left the preview scale at the high-quality slow-motion value precisely when the queue
+        // crossed its service-rate limit. Matched replies include end-to-end delivery time;
+        // monotonic superseded previews conservatively adapt from server time alone.
+        let interaction_sample = request_start
+            .as_ref()
+            .filter(|start| start.interactive)
+            .map(|start| {
+                let wall_ms = (received_ms - start.started_ms).max(0.1);
+                (
+                    start.profile_key.clone(),
+                    start.scale,
+                    wall_ms,
+                    (wall_ms - server_ms).max(0.0),
+                )
+            })
+            .or_else(|| {
+                (frame.progress == newvolim_protocol::FrameProgress::Preview).then(|| {
+                    let profile_key = self.volume_interaction_profile_key();
+                    let scale = self
+                        .render
+                        .volume_interaction_profiles
+                        .get_value()
+                        .get(&profile_key)
+                        .map_or(INTERACTION_SCALE_RANGE.0, |profile| profile.scale);
+                    (profile_key, scale, server_ms.max(0.1), 0.0)
+                })
+            });
+        if let Some((profile_key, sample_scale, wall_ms, delivery_ms)) = interaction_sample {
+            let old_profile = self
+                .render
+                .volume_interaction_profiles
+                .get_value()
+                .get(&profile_key)
+                .copied();
+            let smoothed_wall = old_profile
+                .and_then(|profile| profile.telemetry)
+                .map(|old| old.wall_ms * 0.65 + wall_ms * 0.35)
+                .unwrap_or(wall_ms);
+            let adjustment = (INTERACTION_TARGET_MS / smoothed_wall)
+                .sqrt()
+                .clamp(0.75, 1.25);
+            let scale = (sample_scale * adjustment)
+                .clamp(INTERACTION_SCALE_RANGE.0, INTERACTION_SCALE_RANGE.1);
+            let telemetry = VolumeInteractionTelemetry {
+                wall_ms: smoothed_wall,
+                server_ms,
+                delivery_ms,
+                scale: sample_scale,
+            };
+            self.render
+                .volume_interaction_profiles
+                .update_value(|profiles| {
+                    profiles.insert(
+                        profile_key,
+                        VolumeInteractionProfile {
+                            scale,
+                            telemetry: Some(telemetry),
+                            settled_ms: old_profile.and_then(|profile| profile.settled_ms),
+                        },
+                    );
+                });
+            self.render.volume_interactive_scale.set_value(scale);
+            self.render
+                .volume_interaction_telemetry
+                .set_value(Some(telemetry));
+        }
+        let server_refining =
+            latest_request && frame.progress == newvolim_protocol::FrameProgress::Refining;
+        if frame.progress == newvolim_protocol::FrameProgress::Final {
+            if let Some(start) = request_start.as_ref().filter(|start| !start.interactive) {
+                let wall_ms = (received_ms - start.started_ms).max(server_ms).max(0.1);
+                self.render
+                    .volume_interaction_profiles
+                    .update_value(|profiles| {
+                        let profile = profiles.entry(start.profile_key.clone()).or_insert(
+                            VolumeInteractionProfile {
+                                scale: INTERACTION_SCALE_RANGE.0,
+                                telemetry: None,
+                                settled_ms: None,
+                            },
+                        );
+                        profile.settled_ms = Some(
+                            profile
+                                .settled_ms
+                                .map_or(wall_ms, |old| old * 0.7 + wall_ms * 0.3),
+                        );
+                    });
+            }
+        }
+        if latest_request {
+            if let Some(start) = request_start.as_ref() {
+                self.render.volume_lifecycle.update_value(|lifecycle| {
+                    if server_refining {
+                        lifecycle.refining(start.lifecycle_token, &start.presentation_key);
+                    } else {
+                        lifecycle.presenting(start.lifecycle_token, &start.presentation_key);
+                    }
+                });
+            }
+            if !server_refining {
+                self.render.volume_request_start.set_value(None);
+            }
+        }
+        let presentation_key = self.frame_presentation_key();
+        if request_start
+            .as_ref()
+            .is_none_or(|start| start.presentation_key != presentation_key)
+        {
+            self.update_busy();
+            self.request_volume();
+            return;
+        }
+        let markers = frame.objects_shown.zip(frame.objects_total);
+        let first_frame_for_key = self.render.volume_presented_key.get_untracked().as_deref()
+            != Some(presentation_key.as_str());
+        let transport_bytes = frame.color.len()
+            + frame.depth.as_ref().map_or(0, Vec::len)
+            + newvolim_protocol::VOLUME_HEADER_BYTES;
+        let server_total_ms = (render_ms + refinement_ms + queue_ms).max(0.0);
+        let codec_label = match frame.codec {
+            newvolim_protocol::FrameCodec::Png => "PNG",
+            newvolim_protocol::FrameCodec::LosslessWebp => "lossless WebP",
+            newvolim_protocol::FrameCodec::LossyWebp => "lossy WebP",
+        };
+        // An interactive frame which was already on the GPU can arrive after a newer camera was
+        // submitted. The server deliberately publishes that completed frame to keep continuous
+        // motion alive, and the request-id guard above guarantees it cannot move backwards. Do
+        // not let this older frame mark the current presentation key and suppress the newer
+        // preview: that caused an abrupt frame-rate cliff exactly when input first exceeded the
+        // renderer's service rate. Refinement checkpoints are still held after the first image.
+        if should_present_server_volume_frame(frame.progress, first_frame_for_key) {
+            self.present_binary_volume_frame(
+                Arc::from(frame.color.clone()),
+                frame.codec,
+                frame.width,
+                frame.height,
+                presentation_key,
+                markers,
+                request_start,
+                received_ms,
+                server_total_ms,
+            );
+            let interaction = self
+                .render
+                .volume_interaction_telemetry
+                .get_value()
+                .map(|value| {
+                    format!(
+                        "; interaction {:.0} ms ({:.0} fps) at {:.0}% · server {:.0} ms, delivery {:.0} ms",
+                        value.wall_ms,
+                        1_000.0 / value.wall_ms.max(1.0),
+                        value.scale * 100.0,
+                        value.server_ms,
+                        value.delivery_ms,
+                    )
+                })
+                .unwrap_or_default();
+            let cache = frame.cache;
+            self.status.set(format!(
+                "Server volume {} via {} ({}) in {:.0} ms{}{}{}{}{}{}{}",
+                match frame.progress {
+                    newvolim_protocol::FrameProgress::Preview => "preview",
+                    newvolim_protocol::FrameProgress::Refining => "preview; refining",
+                    newvolim_protocol::FrameProgress::Final => "final",
+                },
+                frame.renderer.as_str(),
+                codec_label,
+                render_ms + refinement_ms,
+                markers
+                    .map(|(shown, total)| if shown < total {
+                        format!("; {shown} of {total} detections (sampled)")
+                    } else {
+                        format!("; {shown} detections")
+                    })
+                    .unwrap_or_default(),
+                (frame.portable_passes > 0)
+                    .then(|| format!(
+                        "; portable {} pass{}: pack {:.0} ms, prepare {:.0} ms, submit/wait {:.0} ms, decode {:.0} ms",
+                        frame.portable_passes,
+                        if frame.portable_passes == 1 { "" } else { "es" },
+                        timings.portable_pack_ms,
+                        timings.portable_prepare_ms,
+                        timings.portable_submit_wait_ms,
+                        timings.portable_decode_ms,
+                    ))
+                    .unwrap_or_default(),
+                (queue_ms >= 1.0)
+                    .then(|| format!("; queued {queue_ms:.0} ms"))
+                    .unwrap_or_default(),
+                (timings.gpu_ms
+                    + timings.resolve_ms
+                    + timings.source_ms
+                    + timings.frame_graph_ms
+                    + timings.annotation_projection_ms
+                    + timings.route_ms
+                    + timings.overlay_ms
+                    + timings.encode_ms
+                    >= 1.0)
+                    .then(|| format!(
+                        "; prepare {:.0} ms, annotation projection {:.0} ms, GPU {:.0} ms, source {:.0} ms, graph {:.0} ms, route {:.0} ms, resolve/readback {:.0} ms, overlays {:.0} ms, encode {:.0} ms",
+                        timings.scene_prepare_ms,
+                        timings.annotation_projection_ms,
+                        timings.gpu_ms,
+                        timings.source_ms,
+                        timings.frame_graph_ms,
+                        timings.route_ms,
+                        timings.resolve_ms,
+                        timings.overlay_ms,
+                        timings.encode_ms,
+                    ))
+                    .unwrap_or_default(),
+                (cache.chunk_hits + cache.chunk_misses + cache.page_hits + cache.page_misses > 0)
+                    .then(|| format!(
+                        "; cache chunks {} hit/{} miss, pages {} hit/{} miss",
+                        cache.chunk_hits, cache.chunk_misses, cache.page_hits, cache.page_misses,
+                    ))
+                    .unwrap_or_default(),
+                (frame.refinement_passes > 0)
+                    .then(|| format!(
+                        "; {} hidden GPU refinement pass{} in {:.0} ms + {render_ms:.0} ms presentation; {:.1} MB wire",
+                        frame.refinement_passes,
+                        if frame.refinement_passes == 1 { "" } else { "es" },
+                        refinement_ms,
+                        transport_bytes as f64 / 1_000_000.0,
+                    ))
+                    .unwrap_or_default(),
+                interaction,
+            ));
+        }
+        self.update_busy();
+        if latest_request && self.render.volume_dirty.get_value() {
+            self.request_volume();
+        }
+    }
+
+    pub(super) fn handle_reply(self, reply: SocketReply) {
+        match reply {
+            SocketReply::Channels { layers, .. } => self.workspace.layers.set(layers),
+            SocketReply::Error {
+                request_id,
+                status,
+                message,
+                code,
+            } => {
+                if code.as_deref() == Some("superseded") {
+                    self.render
+                        .volume_superseded_frames
+                        .update_value(|count| *count = count.saturating_add(1));
+                    return;
+                }
+                let start = self
+                    .render
+                    .volume_request_start
+                    .get_value()
+                    .filter(|start| {
+                        request_id == Some(start.request_id)
+                            && self.active_volume_request_id() == Some(start.request_id)
+                    });
+                let volume = start.is_some();
+                if volume {
+                    let start = start.as_ref().expect("volume request was matched");
+                    self.render.volume_lifecycle.update_value(|lifecycle| {
+                        lifecycle.fail(
+                            start.lifecycle_token,
+                            &start.presentation_key,
+                            message.clone(),
+                        );
+                    });
+                    self.render.volume_request_start.set_value(None);
+                }
+                self.update_busy();
+                if code.as_deref() == Some("unrenderable") && volume {
+                    self.volume_unrenderable.set(Some(message.clone()));
+                    self.fail(message);
+                } else {
+                    self.fail(format!("server {status}: {message}"));
+                }
+            }
+        }
+    }
+
+    pub(super) fn show_cached_sam_propagation_slice(self, z: u32) {
+        let Some(status) = self.segmentation.propagation.get_untracked() else {
+            return;
+        };
+        let Some((_, _, mask)) = self
+            .segmentation
+            .propagation_masks
+            .get_untracked()
+            .into_iter()
+            .find(|(revision, loaded, _)| *revision == status.revision && *loaded == z)
+        else {
+            return;
+        };
+        self.segmentation.preview.set(Some(SamPreviewResponse {
+            prompt_revision: status.prompt_revision,
+            image_recipe_revision: self.tile_generation.get_untracked(),
+            candidates: vec![SamMaskCandidate {
+                candidate: 0,
+                score: 1.0,
+                mask: Some(mask),
+                boundary: Vec::new(),
+            }],
+            selected_candidate: 0,
+            predictor: "blockflow-sam2.1-video".into(),
+        }));
+        self.segmentation.candidate.set(0);
+        self.segmentation.propagation_preview_z.set(Some(z));
+    }
+
+    pub(super) fn effective_volume_focus(self) -> [f64; 3] {
+        if self.volume_center_locked.get_untracked() {
+            self.workspace.focus.get_untracked()
+        } else {
+            self.volume_focus.get_untracked()
+        }
+    }
+
+    pub(super) fn copy_view_position(self, plane: Option<Plane>) {
+        let position = if let Some(plane) = plane {
+            ClipboardViewPosition::TwoD {
+                plane,
+                focus: self.workspace.focus.get_untracked(),
+                zoom: *self.workspace.zoom_2d.get_untracked().get(plane),
+                timepoint: self.workspace.timepoint.get_untracked(),
+            }
+        } else {
+            let camera = self.camera.get_untracked();
+            ClipboardViewPosition::ThreeD {
+                focus: self.effective_volume_focus(),
+                zoom: camera.zoom,
+                orientation: camera.orientation,
+                roll_degrees: camera.roll_degrees,
+                timepoint: self.workspace.timepoint.get_untracked(),
+            }
+        };
+        let Ok(text) = serde_json::to_string(&position) else {
+            self.fail("could not encode the view position");
+            return;
+        };
+        spawn_local(async move {
+            if write_browser_clipboard(&text).await.is_ok() {
+                self.status.set("View position copied".into());
+                self.error.set(None);
+                return;
+            }
+            let Some(window) = web_sys::window() else {
+                self.fail("browser window is unavailable");
+                return;
+            };
+            match write_legacy_browser_clipboard(&text) {
+                Ok(()) => {
+                    self.status.set("View position copied".into());
+                    self.error.set(None);
+                    let _ = window.alert_with_message("View position copied to the clipboard.");
+                }
+                Err(message) => {
+                    self.fail(format!("Could not copy view position: {message}"));
+                    let _ = window.alert_with_message(
+                        "The browser refused clipboard access. Use HTTPS or allow clipboard access and try again.",
+                    );
+                }
+            }
+        });
+    }
+
+    pub(super) fn paste_view_position(self, target_plane: Option<Plane>) {
+        spawn_local(async move {
+            let Some(text) = (match read_view_position_text().await {
+                Ok(text) => text,
+                Err(message) => {
+                    self.fail(message);
+                    return;
+                }
+            }) else {
+                return;
+            };
+            let position = match serde_json::from_str::<ClipboardViewPosition>(text.trim()) {
+                Ok(position) => position,
+                Err(error) => {
+                    self.fail(format!("Invalid ROZT view JSON: {error}"));
+                    return;
+                }
+            };
+            match (target_plane, position) {
+                (
+                    Some(target_plane),
+                    ClipboardViewPosition::TwoD {
+                        focus,
+                        zoom,
+                        timepoint,
+                        ..
+                    },
+                ) if focus.iter().all(|value| value.is_finite())
+                    && zoom.is_finite()
+                    && zoom > 0.0 =>
+                {
+                    self.set_timepoint(timepoint);
+                    self.workspace
+                        .zoom_2d
+                        .update(|zooms| *zooms.get_mut(target_plane) = zoom.max(0.01));
+                    self.set_focus(focus);
+                    self.request_orthogonal();
+                }
+                (
+                    None,
+                    ClipboardViewPosition::ThreeD {
+                        focus,
+                        zoom,
+                        orientation,
+                        roll_degrees,
+                        timepoint,
+                    },
+                ) if focus.iter().all(|value| value.is_finite())
+                    && zoom.is_finite()
+                    && zoom > 0.0
+                    && orientation.iter().all(|value| value.is_finite())
+                    && roll_degrees.is_finite() =>
+                {
+                    let norm = orientation
+                        .iter()
+                        .map(|value| value * value)
+                        .sum::<f32>()
+                        .sqrt();
+                    if norm <= f32::EPSILON {
+                        self.fail("Invalid 3D rotation in ROZT view JSON");
+                        return;
+                    }
+                    self.set_timepoint(timepoint);
+                    self.volume_focus.set(focus);
+                    self.volume_center_locked.set(false);
+                    self.camera.set(Camera {
+                        orientation: orientation.map(|value| value / norm),
+                        zoom: zoom.max(MIN_VOLUME_ZOOM),
+                        roll_degrees: roll_degrees.clamp(-180.0, 180.0),
+                    });
+                    self.request_volume();
+                }
+                (Some(_), ClipboardViewPosition::ThreeD { .. }) => {
+                    self.fail("The pasted JSON contains a 3D view position");
+                    return;
+                }
+                (None, ClipboardViewPosition::TwoD { .. }) => {
+                    self.fail("The pasted JSON contains a 2D view position");
+                    return;
+                }
+                _ => {
+                    self.fail("The pasted view position contains invalid numbers");
+                    return;
+                }
+            }
+            self.error.set(None);
+            self.status.set("View position pasted".into());
+        });
+    }
+
+    pub(super) fn request_interactive_volume(self) {
+        self.render
+            .volume_input_started_ms
+            .set_value(Some(js_sys::Date::now()));
+        self.render.volume_preview.set_value(true);
+        let generation = self
+            .render
+            .volume_preview_generation
+            .get_value()
+            .wrapping_add(1);
+        self.render.volume_preview_generation.set_value(generation);
+        // Do not serialize camera updates behind replies. Over a remote connection that inserted
+        // one complete network round trip between every frame even though the renderer itself can
+        // sustain interactive rates. Pointer events are coalesced per browser paint; the socket
+        // and global render queue then discard superseded poses and retain the newest one.
+        if !self.render.volume_interactive_raf_pending.get_value() {
+            self.render.volume_interactive_raf_pending.set_value(true);
+            request_animation_frame(move || {
+                self.render.volume_interactive_raf_pending.set_value(false);
+                self.request_volume();
+            });
+        }
+        let profile_key = self.volume_interaction_profile_key();
+        let settle_ms = self
+            .render
+            .volume_interaction_profiles
+            .get_value()
+            .get(&profile_key)
+            .and_then(|profile| profile.settled_ms);
+        let settle_ms = interaction_settle_delay_ms(settle_ms);
+        spawn_local(async move {
+            gloo_timers::future::TimeoutFuture::new(settle_ms).await;
+            if self.render.volume_preview_generation.get_value() == generation {
+                self.render.volume_preview.set_value(false);
+                self.request_volume();
+            }
+        });
+    }
+
+    pub(super) fn relayout(self) {
+        request_animation_frame(move || {
+            self.layout_tick.update(|tick| *tick += 1);
+            self.request_orthogonal();
+            self.request_volume();
+        });
+    }
+
+    pub(super) fn pane_layout(self) -> PaneLayout {
+        let preset = self.pane_preset.get();
+        if matches!(
+            preset,
+            PanePreset::TwoDGate
+                | PanePreset::TwoDProfile
+                | PanePreset::TwoDLineage
+                | PanePreset::TwoDSeries
+                | PanePreset::VolumeMovie
+                | PanePreset::TwoDMovie
+        ) || self.view_mode.get() == ViewMode::Grid
+        {
+            return preset.layout(self.analysis_split_ratio.get(), self.grid_split_ratio.get());
+        }
+        let content = match self.view_mode.get() {
+            ViewMode::Grid => unreachable!(),
+            ViewMode::Xy => PaneContent::Slice(Plane::Xy),
+            ViewMode::Xz => PaneContent::Slice(Plane::Xz),
+            ViewMode::Yz => PaneContent::Slice(Plane::Yz),
+            ViewMode::Volume => PaneContent::Volume3D,
+        };
+        PaneLayout::Leaf {
+            id: PaneId(0),
+            content,
+        }
+    }
+
+    pub(super) fn set_pane_preset(self, preset: PanePreset) {
+        self.pane_preset.set(preset);
+        match preset {
+            PanePreset::VolumeReview | PanePreset::VolumeGate => self.view_mode.set(ViewMode::Grid),
+            PanePreset::VolumeMovie => self.view_mode.set(ViewMode::Volume),
+            PanePreset::TwoDReview
+            | PanePreset::TwoDGate
+            | PanePreset::TwoDProfile
+            | PanePreset::TwoDLineage
+            | PanePreset::TwoDSeries => self.view_mode.set(ViewMode::Xy),
+            PanePreset::TwoDMovie => self.view_mode.set(ViewMode::Xy),
+        }
+        self.relayout();
+    }
+
+    pub(super) fn post_channel(self, edit: ChannelEdit) {
+        let Some(identity) = self.workspace_request_identity() else {
+            return;
+        };
+        let url = channels_url(&self.origin.get_untracked(), &identity.route_name);
+        self.render.channel_inflight.set_value(true);
+        self.update_busy();
+        spawn_local(async move {
+            match post_json::<Vec<LayerChannelSummary>, _>(&url, &edit).await {
+                Ok(layers) => {
+                    // Keep the page's own newer edits over the server's echo.
+                    if self.accepts_workspace_request(&identity)
+                        && self.render.channel_dirty.get_value().is_none()
+                    {
+                        self.workspace.layers.set(layers);
+                    }
+                    if self.accepts_workspace_request(&identity) {
+                        self.error.set(None);
+                    }
+                }
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.fail(message);
+                    self.refresh_layers();
+                }
+                Err(_) => {}
+            }
+            self.render.channel_inflight.set_value(false);
+            self.update_busy();
+            if let Some(next) = self.render.channel_dirty.get_value() {
+                self.render.channel_dirty.set_value(None);
+                self.post_channel(next);
+            } else {
+                if self.accepts_workspace_request(&identity)
+                    && self.render.channel_tile_dirty.get_value()
+                {
+                    self.render.channel_tile_dirty.set_value(false);
+                    self.tile_generation
+                        .update(|generation| *generation = generation.wrapping_add(1));
+                    self.queue_sam_work_area_save();
+                }
+                if self.accepts_workspace_request(&identity) {
+                    self.request_orthogonal();
+                    self.request_volume();
+                }
+            }
+        });
+    }
+
+    /// Commit a complete image recipe after restoring a bookmark/shared view. Sending one
+    /// identity-keyed transaction avoids transient fifth-channel failures and prevents the
+    /// browser's cards from getting ahead of the session used by tiles and server frames.
+    pub(super) fn sync_image_display_state(self) {
+        let Some(identity) = self.workspace_request_identity() else {
+            return;
+        };
+        let request = ImageInstanceDisplayStateRequest {
+            instances: self
+                .workspace
+                .layers
+                .get_untracked()
+                .into_iter()
+                .map(|layer| {
+                    let pose = effective_placement(&layer);
+                    ImageInstanceDisplayState {
+                        instance_id: layer.instance_id,
+                        visible: layer.visible,
+                        translation_xyz: layer.transform.translation,
+                        channels: layer
+                            .channels
+                            .into_iter()
+                            .map(|channel| ImageChannelDisplayState {
+                                source_index: channel.source_index,
+                                enabled: channel.enabled,
+                                color_srgb: channel.color_srgb,
+                                window: [channel.window_start, channel.window_end],
+                                opacity: channel.opacity,
+                                inverted: channel.inverted,
+                            })
+                            .collect(),
+                        placement: Some(pose),
+                    }
+                })
+                .collect(),
+        };
+        let url = layers_state_url(&self.origin.get_untracked(), &identity.route_name);
+        self.status.set("Applying image display state…".into());
+        spawn_local(async move {
+            match put_json::<Vec<LayerChannelSummary>, _>(&url, &request).await {
+                Ok(layers) if self.accepts_workspace_request(&identity) => {
+                    self.workspace.layers.set(layers);
+                    self.error.set(None);
+                    self.status.set("Image display state applied".into());
+                    self.tile_generation
+                        .update(|generation| *generation = generation.wrapping_add(1));
+                    self.request_orthogonal();
+                    self.request_volume();
+                }
+                Ok(_) => {}
+                Err(message) => {
+                    if self.accepts_workspace_request(&identity) {
+                        self.fail(message);
+                        self.refresh_layers();
+                    }
+                }
+            }
+        });
+    }
+
+    pub(super) fn image_layers_changed(self, layers: Vec<LayerChannelSummary>, status: &str) {
+        let held = layers
+            .iter()
+            .flat_map(|layer| {
+                layer
+                    .channels
+                    .iter()
+                    .map(move |channel| (layer.layer_id, channel.source_index))
+            })
+            .collect::<HashSet<_>>();
+        self.workspace
+            .slice_windows
+            .update(|windows| windows.retain(|key, _| held.contains(key)));
+        self.workspace.layers.set(layers);
+        self.refresh_peer_annotations();
+        self.error.set(None);
+        self.status.set(status.into());
+        self.volume_unrenderable.set(None);
+        self.tile_generation
+            .update(|generation| *generation = generation.wrapping_add(1));
+        self.request_orthogonal();
+        self.request_volume();
+    }
+}

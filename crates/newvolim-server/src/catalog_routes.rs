@@ -1,0 +1,1284 @@
+// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
+use super::*;
+
+pub(super) async fn list_datasets(
+    State(state): State<AppState>,
+) -> Result<Json<DatasetList>, ApiError> {
+    state.dataset_list().map(Json)
+}
+
+/// Publication boundary for writers outside ROZT. NGFF metadata cannot reveal an in-place chunk
+/// replacement, so external tools call this after atomically publishing pixel content.
+pub(super) async fn invalidate_dataset(
+    State(state): State<AppState>,
+    AxumPath(dataset): AxumPath<String>,
+) -> Result<Json<DatasetVersion>, ApiError> {
+    let root = state.resolve_dataset(&dataset)?;
+    let (_, version) = state
+        .sessions
+        .evict_dataset(&dataset, &root)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    state
+        .features
+        .invalidate_roots(&HashSet::from([root]))
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    Ok(Json(version))
+}
+
+fn catalog_source_root(
+    state: &AppState,
+    source_id: &str,
+    require_writable: bool,
+) -> Result<PathBuf, ApiError> {
+    let source = state
+        .registry_config
+        .sources
+        .iter()
+        .find(|source| source.id == source_id)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown catalog source".into()))?;
+    if require_writable && !source.writable {
+        return Err((StatusCode::FORBIDDEN, "catalog source is read-only".into()));
+    }
+    let root = source.root.as_ref().ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "this catalog source has no directory root".into(),
+        )
+    })?;
+    root.canonicalize().map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("open catalog root: {error}"),
+        )
+    })
+}
+
+pub(super) fn validate_catalog_components(components: &[String]) -> Result<(), ApiError> {
+    if components.len() > 128 {
+        return Err((StatusCode::BAD_REQUEST, "directory path is too deep".into()));
+    }
+    for component in components {
+        if component.is_empty()
+            || component.len() > 255
+            || component == "."
+            || component == ".."
+            || component.contains('/')
+            || component.contains('\\')
+            || component.chars().any(char::is_control)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("invalid directory component {component:?}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn catalog_directory(root: &Path, components: &[String]) -> Result<PathBuf, ApiError> {
+    validate_catalog_components(components)?;
+    let joined = components
+        .iter()
+        .fold(root.to_owned(), |path, part| path.join(part));
+    let canonical = joined.canonicalize().map_err(|error| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("destination directory does not exist: {error}"),
+        )
+    })?;
+    if !canonical.starts_with(root) || !canonical.is_dir() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "destination is outside the catalog root or is not a directory".into(),
+        ));
+    }
+    if catalog_path_is_inside_zarr(root, &canonical) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "destination is inside an OME-Zarr dataset".into(),
+        ));
+    }
+    Ok(canonical)
+}
+
+fn is_zarr_container(path: &Path) -> bool {
+    let named_zarr = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".zarr"));
+    named_zarr
+        || path.join("zarr.json").is_file()
+        || path.join(".zgroup").is_file()
+        || path.join(".zarray").is_file()
+        || path.join(".zmetadata").is_file()
+}
+
+fn catalog_path_is_inside_zarr(root: &Path, path: &Path) -> bool {
+    let mut current = path;
+    while current != root {
+        if is_zarr_container(current) {
+            return true;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent;
+    }
+    false
+}
+
+pub(super) fn catalog_directories(root: &Path) -> Result<Vec<Vec<String>>, String> {
+    let mut directories = Vec::new();
+    catalog_directory_branch(root, root, 0, &mut directories)?;
+    directories.sort();
+    Ok(directories)
+}
+
+/// Return whether this branch is useful as catalog structure: it contains an OME-Zarr dataset or
+/// an actually empty destination. Directories containing only unrelated files are deliberately not
+/// offered by the move picker.
+fn catalog_directory_branch(
+    root: &Path,
+    directory: &Path,
+    depth: usize,
+    directories: &mut Vec<Vec<String>>,
+) -> Result<bool, String> {
+    if depth > 128 {
+        return Ok(false);
+    }
+    let children = match std::fs::read_dir(directory) {
+        Ok(children) => children,
+        Err(error) if directory == root => return Err(error.to_string()),
+        Err(_) => return Ok(false),
+    };
+    let mut has_entry = false;
+    let mut relevant_descendant = false;
+    for child in children {
+        let child = child.map_err(|error| error.to_string())?;
+        has_entry = true;
+        let kind = child.file_type().map_err(|error| error.to_string())?;
+        if !kind.is_dir() || kind.is_symlink() {
+            continue;
+        }
+        let path = child.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if is_zarr_container(&path) {
+            relevant_descendant = true;
+            continue;
+        }
+        relevant_descendant |= catalog_directory_branch(root, &path, depth + 1, directories)?;
+    }
+
+    let relevant = !has_entry || relevant_descendant;
+    if relevant && directory != root {
+        let relative = directory
+            .strip_prefix(root)
+            .map_err(|error| error.to_string())?;
+        directories.push(
+            relative
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                .collect(),
+        );
+        if directories.len() >= 100_000 {
+            return Err("catalog contains more than 100,000 directories".into());
+        }
+    }
+    Ok(relevant)
+}
+
+pub(super) async fn list_catalog_directories(
+    State(state): State<AppState>,
+    AxumPath(source): AxumPath<String>,
+) -> Result<Json<CatalogDirectoryList>, ApiError> {
+    let root = catalog_source_root(&state, &source, false)?;
+    let listed = scoped_blocking(move || catalog_directories(&root))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "directory listing task failed".into(),
+            )
+        })?
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    Ok(Json(CatalogDirectoryList {
+        source_id: source,
+        directories: listed,
+    }))
+}
+
+pub(super) async fn create_catalog_directory(
+    State(state): State<AppState>,
+    Json(request): Json<CatalogCreateDirectoryRequest>,
+) -> Result<Json<CatalogDirectoryList>, ApiError> {
+    validate_catalog_components(std::slice::from_ref(&request.name))?;
+    let root = catalog_source_root(&state, &request.source_id, true)?;
+    let parent = catalog_directory(&root, &request.parent)?;
+    let target = parent.join(&request.name);
+    let _gate = state.catalog_scan.gate.lock().map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "catalog mutation gate failed".into(),
+        )
+    })?;
+    if target.exists() {
+        return Err((StatusCode::CONFLICT, "directory already exists".into()));
+    }
+    std::fs::create_dir(&target).map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("create directory: {error}"),
+        )
+    })?;
+    let directories = catalog_directories(&root)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    Ok(Json(CatalogDirectoryList {
+        source_id: request.source_id,
+        directories,
+    }))
+}
+
+pub(super) fn move_catalog_paths(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    let mut completed = Vec::<(PathBuf, PathBuf)>::new();
+    for (source, target) in pairs {
+        if target.exists() {
+            return Err(format!("destination already exists: {}", target.display()));
+        }
+        if let Err(error) = std::fs::rename(source, target) {
+            let mut rollback_errors = Vec::new();
+            for (moved_source, moved_target) in completed.iter().rev() {
+                if let Err(rollback) = std::fs::rename(moved_target, moved_source) {
+                    rollback_errors.push(rollback.to_string());
+                }
+            }
+            return Err(if rollback_errors.is_empty() {
+                format!("move {}: {error}", source.display())
+            } else {
+                format!(
+                    "move {}: {error}; rollback also failed: {}",
+                    source.display(),
+                    rollback_errors.join("; ")
+                )
+            });
+        }
+        completed.push((source.clone(), target.clone()));
+    }
+    Ok(())
+}
+
+pub(super) async fn move_catalog_datasets(
+    State(state): State<AppState>,
+    Json(request): Json<CatalogMoveDatasetsRequest>,
+) -> Result<Json<DatasetList>, ApiError> {
+    if request.datasets.is_empty() || request.datasets.len() > 10_000 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "select between one and 10,000 datasets".into(),
+        ));
+    }
+    let root = catalog_source_root(&state, &request.source_id, true)?;
+    let destination = catalog_directory(&root, &request.destination)?;
+    let snapshot = state.catalog_snapshot()?;
+    let entries = snapshot.entries.clone();
+    let datasets = snapshot.datasets.clone();
+    let mut sources = Vec::<PathBuf>::new();
+    for name in &request.datasets {
+        let entry = entries
+            .iter()
+            .find(|entry| &entry.name == name)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("unknown dataset {name}")))?;
+        if entry.source_id != request.source_id || entry.overlay_of.is_some() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("dataset {name} is not a movable image in this source"),
+            ));
+        }
+        let source = datasets
+            .get(name)
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    format!("dataset {name} is unavailable"),
+                )
+            })?
+            .canonicalize()
+            .map_err(|error| (StatusCode::BAD_REQUEST, format!("open {name}: {error}")))?;
+        if source == root || !source.starts_with(&root) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("dataset {name} is not contained by its catalog root"),
+            ));
+        }
+        let mut ancestor = source.parent();
+        while let Some(path) = ancestor {
+            if path == root {
+                break;
+            }
+            if is_zarr_container(path) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("dataset {name} is an image group inside another Zarr container"),
+                ));
+            }
+            ancestor = path.parent();
+        }
+        if !sources.contains(&source) {
+            sources.push(source);
+        }
+    }
+    for (index, left) in sources.iter().enumerate() {
+        if sources
+            .iter()
+            .enumerate()
+            .any(|(other, right)| index != other && right.starts_with(left))
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "selection contains nested dataset directories".into(),
+            ));
+        }
+        if destination.starts_with(left) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "cannot move a dataset into itself".into(),
+            ));
+        }
+    }
+    let mut targets = HashSet::new();
+    let mut pairs = Vec::new();
+    for source in sources {
+        let file_name = source.file_name().ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "dataset has no directory name".into(),
+            )
+        })?;
+        let target = destination.join(file_name);
+        if target == source {
+            return Err((
+                StatusCode::CONFLICT,
+                "dataset is already in that directory".into(),
+            ));
+        }
+        if target.exists() || !targets.insert(target.clone()) {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "destination already contains {}",
+                    file_name.to_string_lossy()
+                ),
+            ));
+        }
+        pairs.push((source, target));
+    }
+    let mutation_gate = state.catalog_scan.gate.clone();
+    scoped_blocking(move || {
+        let _gate = mutation_gate
+            .lock()
+            .map_err(|_| "catalog mutation gate failed".to_owned())?;
+        move_catalog_paths(&pairs)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "dataset move task failed".into(),
+        )
+    })?
+    .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    rescan_datasets_impl(state.clone(), true, false, CatalogScanMode::Publication).await?;
+    state.dataset_list().map(Json)
+}
+
+pub(super) async fn refresh_dataset_metadata_catalog(
+    State(state): State<AppState>,
+) -> Result<Json<DatasetList>, ApiError> {
+    let worker_state = state.clone();
+    scoped_blocking(move || {
+        let _gate = worker_state.catalog_scan.gate.lock().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "catalog gate failed".into(),
+            )
+        })?;
+        let current = worker_state.catalog_snapshot()?;
+        let datasets = current.datasets.clone();
+        let mut entries = current.entries.clone();
+        hydrate_dataset_metadata(
+            &mut entries,
+            &datasets,
+            &worker_state.registry_config.catalog_index,
+            true,
+        );
+        let mut next = (*current).clone();
+        next.entries = entries;
+        worker_state.install_catalog(next)?;
+        persist_live_catalog_snapshot(&worker_state).map_err(|message| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("persist metadata catalog: {message}"),
+            )
+        })?;
+        worker_state.dataset_list().map(Json)
+    })
+    .await
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+}
+
+pub(super) async fn list_plates(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<PlateListEntry>>, ApiError> {
+    let snapshot = state.catalog_snapshot()?;
+    Ok(Json(
+        snapshot
+            .plates
+            .records
+            .iter()
+            .map(|record| record.summary.clone())
+            .collect(),
+    ))
+}
+
+pub(super) async fn get_plate(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<PlateDetail>, ApiError> {
+    let snapshot = state.catalog_snapshot()?;
+    let record = snapshot
+        .plates
+        .records
+        .iter()
+        .find(|record| record.summary.id == id)
+        .cloned()
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown plate".to_owned()))?;
+    if let Some(detail) = record.detail {
+        return Ok(Json(detail));
+    }
+    let datasets = snapshot.datasets.clone();
+    let overlays = snapshot.overlays.clone();
+    let computed = record.clone();
+    let detail = scoped_blocking(move || plate_detail(&computed, &datasets, &overlays))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "plate detail task failed".to_owned(),
+            )
+        })?;
+    let _gate = state.catalog_scan.gate.lock().ok();
+    if let Ok(current) = state.catalog_snapshot() {
+        let mut next = (*current).clone();
+        if let Some(record) = next
+            .plates
+            .records
+            .iter_mut()
+            .find(|record| record.summary.id == id)
+        {
+            record.detail = Some(detail.clone());
+        }
+        let _ = state.install_catalog(next);
+    }
+    Ok(Json(detail))
+}
+
+fn group_attributes(directory: &Path) -> Option<serde_json::Value> {
+    for (file, nested) in [("zarr.json", true), (".zattrs", false)] {
+        let Ok(bytes) = std::fs::read(directory.join(file)) else {
+            continue;
+        };
+        let Ok(metadata) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        return Some(if nested {
+            metadata
+                .get("attributes")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null)
+        } else {
+            metadata
+        });
+    }
+    None
+}
+
+pub(super) fn plate_detail(
+    record: &PlateRecord,
+    datasets: &HashMap<String, PathBuf>,
+    overlays: &HashMap<String, PathBuf>,
+) -> PlateDetail {
+    let plate = &record.metadata;
+    let directory = &record.directory;
+    let dataset_of: HashMap<&PathBuf, &String> = datasets
+        .iter()
+        .filter(|(name, _)| !overlays.contains_key(*name))
+        .map(|(name, path)| (path, name))
+        .collect();
+    let names = |key: &str| -> Vec<String> {
+        plate
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| {
+                        item.get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_owned()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let rows = names("rows");
+    let columns = names("columns");
+    let mut wells = Vec::new();
+    for well in plate
+        .get("wells")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(path) = well.get("path").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if Path::new(path)
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            continue;
+        }
+        let index = |key: &str, names: &[String]| {
+            well.get(key)
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|i| names.get(i as usize).cloned())
+        };
+        let mut parts = path.split('/');
+        let row = index("rowIndex", &rows).unwrap_or_else(|| parts.next().unwrap_or("").to_owned());
+        let column = index("columnIndex", &columns)
+            .unwrap_or_else(|| path.split('/').nth(1).unwrap_or("").to_owned());
+        let well_root = directory.join(path);
+        let images = group_attributes(&well_root)
+            .and_then(|a| {
+                a.pointer("/ome/well/images")
+                    .or_else(|| a.pointer("/well/images"))
+                    .cloned()
+            })
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        let mut fields = Vec::new();
+        for image in images {
+            let Some(field) = image.get("path").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let image_root = well_root.join(field).canonicalize().ok();
+            let dataset = image_root
+                .as_ref()
+                .and_then(|p| dataset_of.get(p))
+                .map(|n| (*n).clone());
+            let read_tracking = |name: String, root: &Path| {
+                let summary = std::fs::read_dir(root.join("tracking"))
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Result::ok)
+                    .find_map(|entry| {
+                        std::fs::read(entry.path().join("tracking-summary.json"))
+                            .ok()
+                            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                    })?;
+                let count = |key: &str| {
+                    summary
+                        .pointer(&format!("/counts/{key}"))
+                        .and_then(serde_json::Value::as_u64)
+                };
+                let objects = summary
+                    .pointer("/outputs/detections")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|path| Path::new(path).file_name())
+                    .and_then(|name| name.to_str())?
+                    .to_owned();
+                Some(PlateTrackingResult {
+                    dataset: name,
+                    objects,
+                    tracks: count("tracks"),
+                    detections: count("detections"),
+                })
+            };
+            // Tracking normally lives in the field image itself. Separate overlay datasets are
+            // still recognized for old data and isolated regression fixtures.
+            let mut field_tracking: Vec<PlateTrackingResult> = image_root
+                .as_deref()
+                .zip(dataset.clone())
+                .and_then(|(root, name)| read_tracking(name, root))
+                .into_iter()
+                .collect();
+            field_tracking.extend(
+                overlays
+                    .iter()
+                    .filter(|(name, _)| {
+                        image_root.is_some() && datasets.get(*name) == image_root.as_ref()
+                    })
+                    .filter_map(|(name, root)| read_tracking(name.clone(), root)),
+            );
+            field_tracking.sort_by(|a, b| a.dataset.cmp(&b.dataset));
+            fields.push(PlateField {
+                path: field.to_owned(),
+                dataset,
+                tracking: field_tracking,
+            });
+        }
+        wells.push(PlateWell {
+            row,
+            column,
+            fields,
+        });
+    }
+    PlateDetail {
+        id: record.summary.id.clone(),
+        name: record.summary.name.clone(),
+        path: record.summary.path.clone(),
+        rows,
+        columns,
+        wells,
+    }
+}
+
+pub(super) async fn catalog_scan_status(
+    State(state): State<AppState>,
+) -> Result<Json<CatalogScanStatus>, ApiError> {
+    Ok(Json(state.catalog_scan.status()))
+}
+
+pub(super) fn mark_catalog_scan_failed(state: &AppState, message: String) {
+    if let Ok(mut status) = state.catalog_scan.status.write() {
+        let now = unix_now_ms();
+        status.running = false;
+        status.phase = "failed".into();
+        status.completed_at_ms = Some(now);
+        status.elapsed_ms = status
+            .started_at_ms
+            .map(|started| now.saturating_sub(started));
+        status.error = Some(message);
+    }
+}
+
+pub(super) async fn rescan_datasets(
+    State(state): State<AppState>,
+    Query(query): Query<CatalogRescanQuery>,
+) -> Result<(StatusCode, Json<CatalogScanStatus>), ApiError> {
+    let mode = if query.full {
+        CatalogScanMode::FullAudit
+    } else {
+        CatalogScanMode::Incremental
+    };
+    {
+        let mut status = state.catalog_scan.status.write().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "catalog scan lock failed".into(),
+            )
+        })?;
+        if status.running {
+            return Ok((StatusCode::ACCEPTED, Json(status.clone())));
+        }
+        status.running = true;
+        status.mode = mode;
+        status.phase = "queued".into();
+        status.started_at_ms = Some(unix_now_ms());
+        status.completed_at_ms = None;
+        status.elapsed_ms = None;
+        status.error = None;
+    }
+    let worker = state.clone();
+    tokio::spawn(async move {
+        if let Err((_, message)) =
+            rescan_datasets_impl(worker.clone(), true, query.full, mode).await
+        {
+            mark_catalog_scan_failed(&worker, message);
+        }
+    });
+    Ok((StatusCode::ACCEPTED, Json(state.catalog_scan.status())))
+}
+
+pub(super) async fn rescan_datasets_impl(
+    scan_state: AppState,
+    invalidate_features: bool,
+    full_audit: bool,
+    mode: CatalogScanMode,
+) -> Result<CatalogScanStatus, ApiError> {
+    let task_state = scan_state.clone();
+    let result = scoped_blocking(move || {
+        let _gate = task_state.catalog_scan.gate.lock().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "catalog gate failed".into(),
+            )
+        })?;
+        if let Ok(mut status) = task_state.catalog_scan.status.write() {
+            status.phase = "discovering".into();
+        }
+        let scan_state = &task_state;
+        let config = &scan_state.registry_config;
+        let (datasets, overlays, plate_catalog, manifests) =
+            build_incremental_registry(config, full_audit)
+                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        config
+            .collections
+            .replace_from_manifests(&manifests)
+            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        if let Ok(mut status) = scan_state.catalog_scan.status.write() {
+            status.phase = "metadata".into();
+        }
+        let mut entries = with_overlay_entries(
+            dataset_list_entries(&datasets, &config.sources),
+            &datasets,
+            &overlays,
+            &config.sources,
+        );
+        let (metadata_reused, metadata_loaded) =
+            hydrate_dataset_metadata(&mut entries, &datasets, &config.catalog_index, full_audit);
+        let old_catalog = scan_state.catalog_snapshot()?;
+        let old_datasets = old_catalog.datasets.clone();
+        let old_overlays = old_catalog.overlays.clone();
+        let fingerprints = datasets
+            .iter()
+            .filter_map(|(name, root)| {
+                zarr_metadata_revision(root)
+                    .ok()
+                    .map(|fingerprint| (name.clone(), fingerprint))
+            })
+            .collect::<HashMap<_, _>>();
+        let feature_root = |name: &str,
+                            dataset_map: &HashMap<String, PathBuf>,
+                            overlay_map: &HashMap<String, PathBuf>| {
+            overlay_map
+                .get(name)
+                .or_else(|| dataset_map.get(name))
+                .cloned()
+        };
+        let mut changed_roots = HashSet::new();
+        for name in old_datasets
+            .keys()
+            .chain(datasets.keys())
+            .collect::<HashSet<_>>()
+        {
+            let old = feature_root(name, &old_datasets, &old_overlays);
+            let new = feature_root(name, &datasets, &overlays);
+            if dataset_publication_changed(
+                name,
+                &old_datasets,
+                &datasets,
+                &old_catalog.fingerprints,
+                &fingerprints,
+            ) {
+                changed_roots.extend(old);
+                changed_roots.extend(new);
+                if let Some(root) = old_datasets.get(name).or_else(|| datasets.get(name)) {
+                    scan_state
+                        .sessions
+                        .evict_dataset(name, root)
+                        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+                }
+            }
+        }
+        let revision = scan_state
+            .catalog_scan
+            .status()
+            .catalog_revision
+            .saturating_add(1);
+        let persisted =
+            persisted_catalog_snapshot(&datasets, &overlays, &entries, &plate_catalog, &manifests);
+        config
+            .catalog_index
+            .save_snapshot(revision, unix_now_ms(), &persisted)
+            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        let dataset_count = datasets.len();
+        if let Some(path) = config.snapshot_path.as_deref() {
+            if let Err(message) = save_catalog_snapshot(path, &datasets, &overlays) {
+                eprintln!("catalog snapshot was not saved: {message}");
+            }
+        }
+        scan_state.install_catalog(LiveCatalogSnapshot {
+            identity: CatalogIdentityIndex::default(),
+            datasets,
+            overlays,
+            fingerprints,
+            entries,
+            plates: plate_catalog,
+            revision,
+        })?;
+        if invalidate_features {
+            scan_state
+                .features
+                .invalidate_roots(&changed_roots)
+                .map_err(|message| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("feature cache invalidation failed: {message}"),
+                    )
+                })?;
+        }
+        let now = unix_now_ms();
+        let mut completed = scan_state.catalog_scan.status();
+        completed.catalog_revision = revision;
+        completed.running = false;
+        completed.mode = mode;
+        completed.phase = "complete".into();
+        completed.completed_at_ms = Some(now);
+        completed.elapsed_ms = completed
+            .started_at_ms
+            .map(|started| now.saturating_sub(started));
+        completed.datasets = dataset_count;
+        completed.metadata_reused = metadata_reused;
+        completed.metadata_loaded = metadata_loaded;
+        completed.error = None;
+        *scan_state.catalog_scan.status.write().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "catalog scan lock failed".into(),
+            )
+        })? = completed.clone();
+        Ok(completed)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "dataset rescan task failed".into(),
+        )
+    })?;
+    result
+}
+
+pub(super) fn dataset_publication_changed(
+    name: &str,
+    old_datasets: &HashMap<String, PathBuf>,
+    new_datasets: &HashMap<String, PathBuf>,
+    old_fingerprints: &HashMap<String, String>,
+    new_fingerprints: &HashMap<String, String>,
+) -> bool {
+    old_datasets.get(name) != new_datasets.get(name)
+        || old_fingerprints
+            .get(name)
+            .zip(new_fingerprints.get(name))
+            .is_some_and(|(old, new)| old != new)
+}
+
+pub(super) async fn publish_catalog_path(
+    state: AppState,
+    publication: DatasetPublication,
+) -> Result<CatalogScanStatus, ApiError> {
+    let task_state = state.clone();
+    scoped_blocking(move || {
+        let _gate = task_state.catalog_scan.gate.lock().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "catalog gate failed".into(),
+            )
+        })?;
+        let root = task_state
+            .registry_config
+            .policy
+            .authorize(&publication.root)
+            .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+        let source = task_state
+            .registry_config
+            .sources
+            .iter()
+            .filter(|source| {
+                source
+                    .root
+                    .as_ref()
+                    .is_some_and(|source_root| root.starts_with(source_root))
+            })
+            .max_by_key(|source| {
+                source
+                    .root
+                    .as_ref()
+                    .map_or(0, |root| root.components().count())
+            })
+            .cloned()
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "published dataset is outside every catalog source".into(),
+                )
+            })?;
+        if let Some(source_root) = source.root.as_ref() {
+            let cached_subtree = root
+                .strip_prefix(source_root)
+                .ok()
+                .and_then(|relative| relative.components().next())
+                .and_then(|component| match component {
+                    Component::Normal(name) => Some(source_root.join(name)),
+                    _ => None,
+                });
+            if let Some(cached_subtree) = cached_subtree {
+                task_state
+                    .registry_config
+                    .catalog_index
+                    .remove_subtree(&source.id, &cached_subtree)
+                    .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+            }
+        }
+        if let Ok(mut status) = task_state.catalog_scan.status.write() {
+            status.phase = "publishing".into();
+        }
+        let discovered = walk_catalog_subtree(&root, &source)
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        let current_catalog = task_state.catalog_snapshot()?;
+        let mut datasets = current_catalog.datasets.clone();
+        let mut overlays = current_catalog.overlays.clone();
+        let mut fingerprints = current_catalog.fingerprints.clone();
+        let single_dataset = discovered.datasets.len() == 1;
+        let mut published_identities = BTreeMap::new();
+        for path in &discovered.datasets {
+            let name = if path == &root || single_dataset {
+                publication.dataset_name.clone()
+            } else {
+                unified_dataset_name(&task_state.registry_config, &source, path)
+            };
+            published_identities.insert(name.clone(), path.clone());
+            datasets.insert(name, path.clone());
+        }
+        for overlay in &discovered.overlays {
+            let name = if overlay.root == root {
+                publication.dataset_name.clone()
+            } else {
+                unified_dataset_name(&task_state.registry_config, &source, &overlay.root)
+            };
+            let image = task_state
+                .registry_config
+                .policy
+                .authorize(&overlay.source)
+                .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+            published_identities.insert(name.clone(), image.clone());
+            datasets.insert(name.clone(), image);
+            overlays.insert(name, overlay.root.clone());
+        }
+        // Publication is the atomic content boundary. Invalidate old readers and persist a new
+        // generation before the catalog exposes the replacement path.
+        for (name, path) in &published_identities {
+            task_state
+                .sessions
+                .evict_dataset(name, path)
+                .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+            if let Ok(fingerprint) = zarr_metadata_revision(path) {
+                fingerprints.insert(name.clone(), fingerprint);
+            }
+        }
+        let mut plate_catalog = current_catalog.plates.clone();
+        for record in discovered.plates {
+            plate_catalog
+                .records
+                .retain(|existing| existing.directory != record.directory);
+            plate_catalog.records.push(record);
+        }
+        plate_catalog
+            .records
+            .sort_by(|left, right| left.summary.path.cmp(&right.summary.path));
+        task_state
+            .registry_config
+            .collections
+            .upsert_manifests(&discovered.collection_manifests)
+            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        let old_entries = current_catalog.entries.clone();
+        let old_metadata = old_entries
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .metadata
+                    .clone()
+                    .map(|metadata| (entry.name.clone(), (entry.absolute_path.clone(), metadata)))
+            })
+            .collect::<HashMap<_, _>>();
+        let mut entries = with_overlay_entries(
+            dataset_list_entries(&datasets, &task_state.registry_config.sources),
+            &datasets,
+            &overlays,
+            &task_state.registry_config.sources,
+        );
+        for entry in &mut entries {
+            if let Some((path, metadata)) = old_metadata.get(&entry.name) {
+                if path == &entry.absolute_path {
+                    entry.metadata = Some(metadata.clone());
+                }
+            }
+        }
+        let carried_metadata = entries
+            .iter()
+            .filter(|entry| entry.metadata.is_some())
+            .count();
+        let (cached_metadata, metadata_loaded) = hydrate_dataset_metadata(
+            &mut entries,
+            &datasets,
+            &task_state.registry_config.catalog_index,
+            false,
+        );
+        let mut manifests = task_state
+            .registry_config
+            .catalog_index
+            .load_snapshot::<PersistedCatalogSnapshot>()
+            .ok()
+            .flatten()
+            .map(|(_, snapshot)| snapshot.collection_manifests)
+            .unwrap_or_default();
+        manifests.extend(discovered.collection_manifests);
+        manifests.sort_unstable();
+        manifests.dedup();
+        let revision = task_state
+            .catalog_scan
+            .status()
+            .catalog_revision
+            .saturating_add(1);
+        let persisted =
+            persisted_catalog_snapshot(&datasets, &overlays, &entries, &plate_catalog, &manifests);
+        task_state
+            .registry_config
+            .catalog_index
+            .save_snapshot(revision, unix_now_ms(), &persisted)
+            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        if let Some(path) = task_state.registry_config.snapshot_path.as_deref() {
+            if let Err(message) = save_catalog_snapshot(path, &datasets, &overlays) {
+                eprintln!("catalog snapshot was not saved after publication: {message}");
+            }
+        }
+        let dataset_count = datasets.len();
+        task_state.install_catalog(LiveCatalogSnapshot {
+            identity: CatalogIdentityIndex::default(),
+            datasets,
+            overlays,
+            fingerprints,
+            entries,
+            plates: plate_catalog,
+            revision,
+        })?;
+        task_state
+            .features
+            .invalidate_roots(&HashSet::from([root]))
+            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        let now = unix_now_ms();
+        let mut completed = task_state.catalog_scan.status();
+        completed.catalog_revision = revision;
+        completed.running = false;
+        completed.mode = CatalogScanMode::Publication;
+        completed.phase = "complete".into();
+        completed.completed_at_ms = Some(now);
+        completed.elapsed_ms = completed
+            .started_at_ms
+            .map(|started| now.saturating_sub(started));
+        completed.datasets = dataset_count;
+        completed.metadata_reused = carried_metadata.saturating_add(cached_metadata);
+        completed.metadata_loaded = metadata_loaded;
+        completed.error = None;
+        *task_state.catalog_scan.status.write().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "catalog scan lock failed".into(),
+            )
+        })? = completed.clone();
+        Ok(completed)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "catalog publication task failed".into(),
+        )
+    })?
+}
+
+const CATALOG_SNAPSHOT_VERSION: u32 = 1;
+
+type RestoredCatalog = (
+    HashMap<String, PathBuf>,
+    HashMap<String, PathBuf>,
+    Vec<DatasetListEntry>,
+    PlateCatalog,
+    Vec<PathBuf>,
+);
+
+pub(super) fn restore_persisted_catalog(
+    snapshot: PersistedCatalogSnapshot,
+    policy: &LocalSourcePolicy,
+) -> Result<RestoredCatalog, String> {
+    let load_paths = |paths: BTreeMap<String, String>| -> HashMap<String, PathBuf> {
+        paths
+            .into_iter()
+            .filter_map(|(name, path)| {
+                is_dataset_name(&name)
+                    .then(|| policy.authorize(path).ok())
+                    .flatten()
+                    .filter(|path| path.is_dir())
+                    .map(|path| (name, path))
+            })
+            .collect()
+    };
+    let datasets = load_paths(snapshot.datasets);
+    if datasets.is_empty() {
+        return Err("persistent catalog contains no authorized datasets".into());
+    }
+    let overlays = load_paths(snapshot.overlays)
+        .into_iter()
+        .filter(|(name, _)| datasets.contains_key(name))
+        .collect();
+    let available = datasets.keys().collect::<HashSet<_>>();
+    let entries = snapshot
+        .entries
+        .into_iter()
+        .filter(|entry| available.contains(&entry.name))
+        .collect();
+    let manifests = snapshot
+        .collection_manifests
+        .into_iter()
+        .filter_map(|path| policy.authorize(path).ok())
+        .filter(|path| path.is_file())
+        .collect();
+    Ok((datasets, overlays, entries, snapshot.plates, manifests))
+}
+
+fn persisted_catalog_snapshot(
+    datasets: &HashMap<String, PathBuf>,
+    overlays: &HashMap<String, PathBuf>,
+    entries: &[DatasetListEntry],
+    plates: &PlateCatalog,
+    manifests: &[PathBuf],
+) -> PersistedCatalogSnapshot {
+    let mut identity_records = CatalogIdentityIndex::build(datasets, overlays)
+        .map(|index| {
+            index
+                .by_id
+                .into_iter()
+                .map(
+                    |(id, (legacy_name, image_path, feature_path))| PersistedDatasetIdentity {
+                        id,
+                        legacy_name,
+                        image_path: image_path.display().to_string(),
+                        feature_path: feature_path.display().to_string(),
+                    },
+                )
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    identity_records.sort_by(|left, right| left.id.cmp(&right.id));
+    PersistedCatalogSnapshot {
+        identity_records,
+        datasets: datasets
+            .iter()
+            .map(|(name, path)| (name.clone(), path.display().to_string()))
+            .collect(),
+        overlays: overlays
+            .iter()
+            .map(|(name, path)| (name.clone(), path.display().to_string()))
+            .collect(),
+        entries: entries.to_vec(),
+        plates: plates.clone(),
+        collection_manifests: manifests.to_vec(),
+    }
+}
+
+pub(super) fn persist_live_catalog_snapshot(state: &AppState) -> Result<(), String> {
+    let live = state
+        .catalog
+        .read()
+        .map_err(|_| "catalog snapshot lock failed")?
+        .clone();
+    let manifests = state
+        .registry_config
+        .catalog_index
+        .load_snapshot::<PersistedCatalogSnapshot>()?
+        .map(|(_, snapshot)| snapshot.collection_manifests)
+        .unwrap_or_default();
+    let snapshot = persisted_catalog_snapshot(
+        &live.datasets,
+        &live.overlays,
+        &live.entries,
+        &live.plates,
+        &manifests,
+    );
+    state
+        .registry_config
+        .catalog_index
+        .save_snapshot(live.revision, unix_now_ms(), &snapshot)
+}
+
+pub(super) fn load_catalog_snapshot(
+    path: &Path,
+    policy: &LocalSourcePolicy,
+) -> Result<(HashMap<String, PathBuf>, HashMap<String, PathBuf>), String> {
+    if !path.is_file() {
+        return Ok((HashMap::new(), HashMap::new()));
+    }
+    let snapshot: CatalogSnapshot = serde_json::from_reader(BufReader::new(
+        File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?,
+    ))
+    .map_err(|error| format!("parse {}: {error}", path.display()))?;
+    if snapshot.version != CATALOG_SNAPSHOT_VERSION {
+        return Err(format!(
+            "{} has version {}, expected {}",
+            path.display(),
+            snapshot.version,
+            CATALOG_SNAPSHOT_VERSION
+        ));
+    }
+    let load_paths = |paths: BTreeMap<String, String>| {
+        paths
+            .into_iter()
+            .filter_map(|(name, path)| {
+                if !is_dataset_name(&name) {
+                    return None;
+                }
+                policy
+                    .authorize(path)
+                    .ok()
+                    .filter(|path| path.is_dir())
+                    .map(|path| (name, path))
+            })
+            .collect::<HashMap<_, _>>()
+    };
+    Ok((load_paths(snapshot.datasets), load_paths(snapshot.overlays)))
+}
+
+fn save_catalog_snapshot(
+    path: &Path,
+    datasets: &HashMap<String, PathBuf>,
+    overlays: &HashMap<String, PathBuf>,
+) -> Result<(), String> {
+    let snapshot = CatalogSnapshot {
+        version: CATALOG_SNAPSHOT_VERSION,
+        datasets: datasets
+            .iter()
+            .map(|(name, path)| (name.clone(), path.display().to_string()))
+            .collect(),
+        overlays: overlays
+            .iter()
+            .map(|(name, path)| (name.clone(), path.display().to_string()))
+            .collect(),
+    };
+    let parent = path.parent().ok_or("catalog snapshot has no parent")?;
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("create {}: {error}", parent.display()))?;
+    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    let file = File::create(&temporary)
+        .map_err(|error| format!("create {}: {error}", temporary.display()))?;
+    let mut writer = BufWriter::new(file);
+    serde_json::to_writer(&mut writer, &snapshot)
+        .map_err(|error| format!("write {}: {error}", temporary.display()))?;
+    writer
+        .flush()
+        .map_err(|error| format!("flush {}: {error}", temporary.display()))?;
+    drop(writer);
+    std::fs::rename(&temporary, path).map_err(|error| {
+        format!(
+            "replace {} with {}: {error}",
+            path.display(),
+            temporary.display()
+        )
+    })
+}

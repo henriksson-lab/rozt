@@ -1,0 +1,510 @@
+// Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
+use super::*;
+
+/// Portable-renderer sessions keyed by configured dataset name.
+pub(super) struct SessionStore {
+    pub(super) view_scope: Option<String>,
+    pub(super) sessions: Arc<Mutex<HashMap<String, LocalSession>>>,
+    pub(super) session_lru: Arc<Mutex<VecDeque<String>>>,
+    pub(super) revisions: Arc<Mutex<HashMap<String, String>>>,
+    pub(super) dataset_versions: DatasetVersionStore,
+    pub(super) pixels: DatasetPixels,
+    pub(super) portable_renderer: PortableRendererContext,
+    pub(super) physical_objects: physical_object_store::PhysicalObjectStore,
+}
+
+impl Clone for SessionStore {
+    fn clone(&self) -> Self {
+        Self {
+            view_scope: self.view_scope.clone().or_else(current_view_scope),
+            sessions: self.sessions.clone(),
+            session_lru: self.session_lru.clone(),
+            revisions: self.revisions.clone(),
+            dataset_versions: self.dataset_versions.clone(),
+            pixels: self.pixels.clone(),
+            portable_renderer: self.portable_renderer.clone(),
+            physical_objects: self.physical_objects.clone(),
+        }
+    }
+}
+
+impl SessionStore {
+    pub(super) const MAX_RECIPES: usize = 256;
+
+    pub(super) fn session_key(&self, dataset: &str) -> String {
+        match self.view_scope.clone().or_else(current_view_scope) {
+            Some(scope) => format!("{scope}\0{dataset}"),
+            None => dataset.to_owned(),
+        }
+    }
+
+    pub(super) fn stable_session_key(&self, root: &Path) -> Result<String, String> {
+        let dataset = dataset_identity::stable_dataset_id(root)?;
+        Ok(self.session_key(dataset.as_str()))
+    }
+
+    pub(super) fn touch_session(&self, key: &str) {
+        if let Ok(mut lru) = self.session_lru.lock() {
+            lru.retain(|candidate| candidate != key);
+            lru.push_back(key.to_owned());
+        }
+    }
+
+    pub(super) fn admit_session(&self, sessions: &mut HashMap<String, LocalSession>, key: &str) {
+        while sessions.len() >= Self::MAX_RECIPES {
+            let oldest = self
+                .session_lru
+                .lock()
+                .ok()
+                .and_then(|mut lru| {
+                    while let Some(candidate) = lru.pop_front() {
+                        if sessions.contains_key(&candidate) {
+                            return Some(candidate);
+                        }
+                    }
+                    None
+                })
+                .or_else(|| sessions.keys().next().cloned());
+            let Some(oldest) = oldest else { break };
+            // The request keeps its cloned snapshot and decoded pixels live. Evicting here only
+            // discards mutable display recipe state for the least recently used inactive view.
+            sessions.remove(&oldest);
+        }
+        self.touch_session(key);
+    }
+}
+
+impl Default for SessionStore {
+    fn default() -> Self {
+        Self {
+            view_scope: None,
+            sessions: Default::default(),
+            session_lru: Default::default(),
+            revisions: Default::default(),
+            dataset_versions: Default::default(),
+            pixels: Default::default(),
+            portable_renderer: Default::default(),
+            physical_objects: Default::default(),
+        }
+    }
+}
+
+impl SessionStore {
+    pub(super) fn with_pixels(pixels: DatasetPixels) -> Self {
+        Self {
+            view_scope: None,
+            sessions: Default::default(),
+            session_lru: Default::default(),
+            revisions: Default::default(),
+            dataset_versions: Default::default(),
+            pixels,
+            portable_renderer: Default::default(),
+            physical_objects: Default::default(),
+        }
+    }
+
+    pub(super) fn with_physical_state(mut self, root: Option<PathBuf>) -> Self {
+        self.physical_objects = physical_object_store::PhysicalObjectStore::with_root(root);
+        self
+    }
+
+    pub(super) fn with_dataset_versions(mut self, versions: DatasetVersionStore) -> Self {
+        self.dataset_versions = versions;
+        self
+    }
+
+    pub(super) fn prewarm_portable_renderer(&self) -> bool {
+        self.portable_renderer.prewarm()
+    }
+
+    pub(super) fn attach_physical_objects(
+        &self,
+        root: &Path,
+        mut session: LocalSession,
+    ) -> Result<LocalSession, String> {
+        // Unitless images remain viewable; they cannot import physical surfaces.
+        if physical_object_store::PhysicalObjectStore::supports_units(&session) {
+            let objects = self.physical_objects.list(root, &session)?;
+            session
+                .set_registered_surfaces(objects.annotations)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(session)
+    }
+
+    /// A snapshot of the dataset's session, opening it on first use: the dataset is opened and
+    /// its default image layer prepared exactly as the desktop's open command does. The
+    /// snapshot is a clone; it shares the store's WGPU device and carries the channel state as
+    /// of now, so a render never holds the store's lock.
+    pub(super) fn session_for(&self, dataset: &str, root: &Path) -> Result<LocalSession, String> {
+        let stable_dataset = dataset_identity::stable_dataset_id(root)?.0;
+        let source_revision = self.revision_for(dataset, root)?;
+        let publication = self
+            .dataset_versions
+            .version(&stable_dataset)?
+            .try_into()
+            .map_err(|message: &'static str| message.to_owned())?;
+        let key = self.session_key(&stable_dataset);
+        let requested_root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+        let existing = {
+            let sessions = self
+                .sessions
+                .lock()
+                .map_err(|_| "portable session store lock was poisoned".to_owned())?;
+            sessions.get(&key).cloned()
+        };
+        if let Some(session) = existing {
+            let primary_matches = session
+                .source_identity(newvolim_scene::LayerId(0), session.timepoint())
+                .is_ok_and(|source| {
+                    source.dataset_id.0 == stable_dataset
+                        && source.publication == publication
+                        && source.source_revision == source_revision
+                });
+            let root_matches = session
+                .dataset_root()
+                .map(|cached| cached.canonicalize().unwrap_or(cached) == requested_root)
+                .unwrap_or(false);
+            if primary_matches && root_matches {
+                self.touch_session(&key);
+                return self.attach_physical_objects(root, session);
+            }
+            if let Ok(mut sessions) = self.sessions.lock() {
+                sessions.remove(&key);
+            }
+            if let Ok(mut lru) = self.session_lru.lock() {
+                lru.retain(|candidate| candidate != &key);
+            }
+        }
+        // Metadata opening, sampled default windows and source preparation can touch disk. Build
+        // outside the registry lock so one user's new tab does not pause every established tab.
+        // A same-key race is resolved below in favour of the session inserted first, preserving
+        // any display edits it received while this candidate was being prepared.
+        let mut session = LocalSession::with_dataset_pixels_and_renderer(
+            self.pixels.clone(),
+            self.portable_renderer.clone(),
+        );
+        session
+            .open_local_omezarr(root)
+            .map_err(|error| error.to_string())?;
+        session
+            .prepare_default_portable_image_layer()
+            .map_err(|error| error.to_string())?;
+        session
+            .bind_image_layer_source_identity(
+                newvolim_scene::LayerId(0),
+                stable_dataset.clone(),
+                publication,
+                source_revision,
+            )
+            .map_err(|error| error.to_string())?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| "portable session store lock was poisoned".to_owned())?;
+        let session = if let Some(existing) = sessions.get(&key) {
+            existing.clone()
+        } else {
+            self.admit_session(&mut sessions, &key);
+            sessions.insert(key, session.clone());
+            session
+        };
+        drop(sessions);
+        self.touch_session(&self.session_key(&stable_dataset));
+        self.attach_physical_objects(root, session)
+    }
+
+    /// Stable identity for immutable image tile URLs. Metadata is hashed only once per opened
+    /// dataset; explicit dataset eviction invalidates both the session and this revision.
+    pub(super) fn revision_for(&self, _dataset: &str, root: &Path) -> Result<String, String> {
+        let stable_dataset = dataset_identity::stable_dataset_id(root)?.0;
+        {
+            let revisions = self
+                .revisions
+                .lock()
+                .map_err(|_| "dataset revision cache lock was poisoned".to_owned())?;
+            // Content identity belongs to the immutable dataset, not to a tab's mutable view
+            // recipe. Using `session_key` here meant a scoped request looked up
+            // `scope\0dataset` but inserted `dataset`: every frame in the ordinary UI missed this
+            // cache and re-hashed metadata.
+            if let Some(revision) = revisions.get(&stable_dataset) {
+                return Ok(revision.clone());
+            }
+        }
+        // Hashing may touch several metadata files. Do not serialize unrelated dataset opens on
+        // the map lock; a same-dataset race may compute twice, then converges on one value below.
+        let metadata_revision = zarr_metadata_revision(root)?;
+        let dataset_version = self.dataset_versions.version(&stable_dataset)?;
+        let revision = format!("dataset-v{dataset_version};{metadata_revision}");
+        let mut revisions = self
+            .revisions
+            .lock()
+            .map_err(|_| "dataset revision cache lock was poisoned".to_owned())?;
+        Ok(revisions.entry(stable_dataset).or_insert(revision).clone())
+    }
+
+    /// Forget every cached session that reads `root` (as its dataset or as an added layer) or is
+    /// keyed by `dataset`, so the next request reopens the store and sees changed metadata — a
+    /// pyramid level added in place. Channel edits held by those sessions are dropped with them.
+    pub(super) fn evict_dataset(
+        &self,
+        dataset: &str,
+        root: &Path,
+    ) -> Result<(usize, DatasetVersion), String> {
+        // Publication can atomically replace the root. In that case its inode is already new, so
+        // the typed canonical ID supplied by the job hook is the only correct eviction key.
+        let stable_dataset = if dataset.starts_with("ds_") {
+            dataset.to_owned()
+        } else {
+            dataset_identity::stable_dataset_id(root)?.0
+        };
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| "portable session store lock was poisoned".to_owned())?;
+        let before = sessions.len();
+        sessions.retain(|name, session| {
+            name.rsplit_once('\0')
+                .map_or(name.as_str(), |(_, suffix)| suffix)
+                != stable_dataset
+                && !session
+                    .dataset_roots()
+                    .iter()
+                    .any(|reads| reads.starts_with(&root) || root.starts_with(reads))
+        });
+        let removed = before - sessions.len();
+        if let Ok(mut lru) = self.session_lru.lock() {
+            lru.retain(|key| sessions.contains_key(key));
+        }
+        drop(sessions);
+        if let Ok(mut revisions) = self.revisions.lock() {
+            revisions.remove(&stable_dataset);
+        }
+        let version = self.dataset_versions.bump(&stable_dataset)?;
+        Ok((removed, version))
+    }
+
+    /// Add a configured dataset as a further image layer of another dataset's session. Only
+    /// registry names are accepted, never paths: the registry stays the single authority.
+    pub(super) fn add_layer(
+        &self,
+        dataset: &str,
+        root: &Path,
+        _layer_dataset: &str,
+        layer_root: &Path,
+        source_revision: &str,
+        instance_id: &str,
+    ) -> Result<Vec<LayerChannelSummary>, String> {
+        self.session_for(dataset, root)?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| "portable session store lock was poisoned".to_owned())?;
+        let session = sessions
+            .get_mut(&self.stable_session_key(root)?)
+            .ok_or_else(|| "portable session vanished while adding a layer".to_owned())?;
+        let stable_layer = dataset_identity::stable_dataset_id(layer_root)?.0;
+        let publication = self
+            .dataset_versions
+            .version(&stable_layer)?
+            .try_into()
+            .map_err(|message: &'static str| message.to_owned())?;
+        session
+            .add_portable_image_layer_instance_with_publication(
+                layer_root,
+                stable_layer,
+                publication,
+                source_revision.to_owned(),
+                instance_id.to_owned(),
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(session.layer_channels())
+    }
+
+    pub(super) fn remove_layer(
+        &self,
+        dataset: &str,
+        root: &Path,
+        layer_id: u64,
+    ) -> Result<Vec<LayerChannelSummary>, String> {
+        self.session_for(dataset, root)?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| "portable session store lock was poisoned".to_owned())?;
+        let session = sessions
+            .get_mut(&self.stable_session_key(root)?)
+            .ok_or_else(|| "portable session vanished while removing a layer".to_owned())?;
+        session
+            .remove_image_layer(newvolim_scene::LayerId(layer_id))
+            .map_err(|error| error.to_string())?;
+        Ok(session.layer_channels())
+    }
+
+    pub(super) fn move_layer(
+        &self,
+        dataset: &str,
+        root: &Path,
+        layer_id: u64,
+        direction: i8,
+    ) -> Result<Vec<LayerChannelSummary>, String> {
+        self.session_for(dataset, root)?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| "portable session store lock was poisoned".to_owned())?;
+        let session = sessions
+            .get_mut(&self.stable_session_key(root)?)
+            .ok_or_else(|| "portable session vanished while moving a layer".to_owned())?;
+        session
+            .move_image_layer(newvolim_scene::LayerId(layer_id), direction)
+            .map_err(|error| error.to_string())?;
+        Ok(session.layer_channels())
+    }
+
+    pub(super) fn set_layer_translation(
+        &self,
+        dataset: &str,
+        root: &Path,
+        layer_id: u64,
+        translation: [f64; 3],
+    ) -> Result<Vec<LayerChannelSummary>, String> {
+        self.session_for(dataset, root)?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| "portable session store lock was poisoned".to_owned())?;
+        let session = sessions
+            .get_mut(&self.stable_session_key(root)?)
+            .ok_or_else(|| "portable session vanished while placing a layer".to_owned())?;
+        session
+            .set_image_layer_translation(newvolim_scene::LayerId(layer_id), translation)
+            .map_err(|error| error.to_string())?;
+        Ok(session.layer_channels())
+    }
+
+    pub(super) fn set_layer_placement(
+        &self,
+        dataset: &str,
+        root: &Path,
+        layer_id: u64,
+        edit: newvolim_protocol::ImageInstancePlacementEdit,
+    ) -> Result<Vec<LayerChannelSummary>, String> {
+        self.session_for(dataset, root)?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| "portable session store lock was poisoned")?;
+        let session = sessions
+            .get_mut(&self.stable_session_key(root)?)
+            .ok_or("portable session vanished while placing an image")?;
+        let layers = session.layer_channels();
+        let target = layers
+            .iter()
+            .find(|l| l.layer_id == layer_id)
+            .ok_or("image instance is absent")?;
+        if target.source_revision != edit.source_revision {
+            return Err("image source revision changed; refresh before placing it".into());
+        }
+        let pose = validated_image_placement(session, layer_id, &edit)?;
+        session
+            .set_image_layer_placement(newvolim_scene::LayerId(layer_id), pose)
+            .map_err(|e| e.to_string())?;
+        Ok(session.layer_channels())
+    }
+
+    pub(super) fn set_image_display_state(
+        &self,
+        dataset: &str,
+        root: &Path,
+        state: ImageInstanceDisplayStateRequest,
+    ) -> Result<Vec<LayerChannelSummary>, String> {
+        self.session_for(dataset, root)?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| "portable session store lock was poisoned".to_owned())?;
+        let session = sessions
+            .get_mut(&self.stable_session_key(root)?)
+            .ok_or_else(|| "portable session vanished while applying display state".to_owned())?;
+        session
+            .apply_image_display_states(&state.instances)
+            .map_err(|error| error.to_string())?;
+        Ok(session.layer_channels())
+    }
+
+    /// Show or hide one image layer of a dataset's portable session.
+    pub(super) fn set_layer_visible(
+        &self,
+        dataset: &str,
+        root: &Path,
+        layer_id: u64,
+        visible: bool,
+    ) -> Result<Vec<LayerChannelSummary>, String> {
+        self.session_for(dataset, root)?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| "portable session store lock was poisoned".to_owned())?;
+        let session = sessions
+            .get_mut(&self.stable_session_key(root)?)
+            .ok_or_else(|| "portable session vanished while editing".to_owned())?;
+        session
+            .set_layer_visible(newvolim_scene::LayerId(layer_id), visible)
+            .map_err(|error| error.to_string())?;
+        Ok(session.layer_channels())
+    }
+
+    /// Atomically replace scene-wide settings after validating them on a session clone.
+    pub(super) fn set_settings(
+        &self,
+        dataset: &str,
+        root: &Path,
+        settings: SceneSettings,
+    ) -> Result<SceneSettings, String> {
+        self.session_for(dataset, root)?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| "portable session store lock was poisoned".to_owned())?;
+        let session = sessions
+            .get_mut(&self.stable_session_key(root)?)
+            .ok_or_else(|| "session vanished while setting the depth scale".to_owned())?;
+        let mut next = session.clone();
+        next.set_depth_scale(settings.depth_scale)
+            .map_err(|error| error.to_string())?;
+        next.set_timepoint(settings.timepoint)
+            .map_err(|error| error.to_string())?;
+        next.set_time_selection_policy(settings.time_selection_policy)
+            .map_err(|error| error.to_string())?;
+        *session = next;
+        Ok(scene_settings(session))
+    }
+
+    pub(super) fn set_channel_state(
+        &self,
+        dataset: &str,
+        root: &Path,
+        layer_id: u64,
+        channel: usize,
+        state: ChannelStateInput,
+    ) -> Result<Vec<LayerChannelSummary>, String> {
+        self.session_for(dataset, root)?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| "portable session store lock was poisoned".to_owned())?;
+        let session = sessions
+            .get_mut(&self.stable_session_key(root)?)
+            .ok_or_else(|| "portable session vanished while editing".to_owned())?;
+        session
+            .set_channel_state(
+                newvolim_scene::LayerId(layer_id),
+                channel,
+                state.into_state()?,
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(session.layer_channels())
+    }
+}

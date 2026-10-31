@@ -5,6 +5,7 @@ set -eu
 
 cd "$(dirname "$0")/.."
 
+scripts/check_module_sizes.sh
 cargo fmt --check
 cargo clippy --offline --workspace --all-targets --no-deps -- -D warnings
 cargo test --offline --workspace -q

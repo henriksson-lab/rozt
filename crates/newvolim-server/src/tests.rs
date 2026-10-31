@@ -1,0 +1,3789 @@
+// rust-refactor: test-only
+use super::*;
+use axum::{
+    body::{to_bytes, Body},
+    http::Request,
+};
+use tower::ServiceExt;
+
+fn test_catalog(
+    datasets: HashMap<String, PathBuf>,
+    overlays: HashMap<String, PathBuf>,
+) -> Arc<RwLock<Arc<LiveCatalogSnapshot>>> {
+    let identity = CatalogIdentityIndex::build(&datasets, &overlays).unwrap_or_default();
+    Arc::new(RwLock::new(Arc::new(LiveCatalogSnapshot {
+        identity,
+        datasets,
+        overlays,
+        ..Default::default()
+    })))
+}
+
+#[test]
+fn catalog_readers_observe_one_complete_snapshot_generation() {
+    fn snapshot(generation: u64) -> Arc<LiveCatalogSnapshot> {
+        let name = format!("dataset-{generation}");
+        let image = PathBuf::from(format!("/image/{generation}"));
+        let overlay = PathBuf::from(format!("/overlay/{generation}"));
+        let datasets = HashMap::from([(name.clone(), image)]);
+        let overlays = HashMap::from([(name.clone(), overlay)]);
+        Arc::new(LiveCatalogSnapshot {
+            identity: CatalogIdentityIndex::default(),
+            datasets,
+            overlays,
+            fingerprints: HashMap::from([(name, format!("fingerprint-{generation}"))]),
+            revision: generation,
+            ..Default::default()
+        })
+    }
+
+    fn assert_complete(snapshot: &LiveCatalogSnapshot) {
+        let generation = snapshot.revision;
+        let name = format!("dataset-{generation}");
+        assert_eq!(
+            snapshot.datasets.get(&name),
+            Some(&PathBuf::from(format!("/image/{generation}")))
+        );
+        assert_eq!(
+            snapshot.overlays.get(&name),
+            Some(&PathBuf::from(format!("/overlay/{generation}")))
+        );
+        assert_eq!(
+            snapshot.fingerprints.get(&name),
+            Some(&format!("fingerprint-{generation}"))
+        );
+        assert_eq!(snapshot.datasets.len(), 1);
+        assert_eq!(snapshot.overlays.len(), 1);
+        assert_eq!(snapshot.fingerprints.len(), 1);
+    }
+
+    let catalog = Arc::new(RwLock::new(snapshot(1)));
+    let barrier = Arc::new(std::sync::Barrier::new(5));
+    let readers = (0..4)
+        .map(|_| {
+            let catalog = catalog.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..256 {
+                    let published = catalog.read().unwrap().clone();
+                    assert_complete(&published);
+                    std::thread::yield_now();
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    barrier.wait();
+    for generation in 2..=128 {
+        *catalog.write().unwrap() = snapshot(generation);
+        std::thread::yield_now();
+    }
+    for reader in readers {
+        reader.join().unwrap();
+    }
+}
+
+#[test]
+fn catalog_identity_index_resolves_legacy_and_opaque_ids_to_one_record() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("cells.ome.zarr");
+    let overlay = temporary.path().join("cells.features.ome.zarr");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&overlay).unwrap();
+    let index = CatalogIdentityIndex::build(
+        &HashMap::from([("cells".to_owned(), root.clone())]),
+        &HashMap::from([("cells".to_owned(), overlay.clone())]),
+    )
+    .unwrap();
+    let id = index.legacy_routes.get("cells").unwrap();
+    let (legacy_name, image_root, feature_root) = index.by_id.get(id).unwrap();
+    assert_eq!(legacy_name, "cells");
+    assert_eq!(image_root, &root);
+    assert_eq!(feature_root, &overlay);
+    assert_eq!(id, &dataset_identity::stable_dataset_id(&root).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn catalog_identity_accepts_two_routes_to_the_same_symlinked_store() {
+    use std::os::unix::fs::symlink;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let target = temporary.path().join("cells.ome.zarr");
+    std::fs::create_dir(&target).unwrap();
+    let first = temporary.path().join("first.ome.zarr");
+    let second = temporary.path().join("second.ome.zarr");
+    symlink(&target, &first).unwrap();
+    symlink(&target, &second).unwrap();
+
+    let index = CatalogIdentityIndex::build(
+        &HashMap::from([("first".to_owned(), first), ("second".to_owned(), second)]),
+        &HashMap::new(),
+    )
+    .unwrap();
+    assert_eq!(index.legacy_routes["first"], index.legacy_routes["second"]);
+    assert_eq!(index.by_id.len(), 1);
+    assert_eq!(index.by_id.values().next().unwrap().1, target);
+}
+
+fn discover_test_registry(
+    root: &Path,
+) -> (
+    HashMap<String, PathBuf>,
+    HashMap<String, PathBuf>,
+    PlateCatalog,
+) {
+    let root = root.canonicalize().unwrap();
+    let policy = LocalSourcePolicy::new([root.clone()]).unwrap();
+    let config = RegistryConfig {
+        sources: vec![CatalogSourceConfig {
+            id: "test".into(),
+            display_name: "Test".into(),
+            root: Some(root),
+            writable: true,
+        }],
+        policy,
+        ..Default::default()
+    };
+    let (datasets, overlays, plates, _) = build_incremental_registry(&config, true).unwrap();
+    (datasets, overlays, plates)
+}
+
+fn write_placement_test_store(
+    root: &std::path::Path,
+    channels: usize,
+    levels: usize,
+    spacing: [f64; 3],
+) {
+    use serde_json::json;
+    use std::fs;
+    fs::create_dir_all(root).unwrap();
+    let datasets=(0..levels).map(|l|json!({"path":l.to_string(),"coordinateTransformations":[{"type":"scale","scale":[1.,spacing[2],spacing[1]*(1<<l) as f64,spacing[0]*(1<<l) as f64]}]})).collect::<Vec<_>>();
+    let metadata = json!({"zarr_format":3,"node_type":"group","attributes":{
+        "multiscales":[{"version":"0.4","axes":[{"name":"c","type":"channel"},{"name":"z","type":"space","unit":"micrometer"},{"name":"y","type":"space","unit":"micrometer"},{"name":"x","type":"space","unit":"micrometer"}],"datasets":datasets}],
+        "omero":{"channels":(0..channels).map(|_|json!({"active":true,"window":{"start":0,"end":4000,"min":0,"max":65535}})).collect::<Vec<_>>()}
+    }});
+    fs::write(
+        root.join("zarr.json"),
+        serde_json::to_vec(&metadata).unwrap(),
+    )
+    .unwrap();
+    for level in 0..levels {
+        let side = 8 >> level;
+        let array = root.join(level.to_string());
+        fs::create_dir_all(&array).unwrap();
+        let md = json!({"zarr_format":3,"node_type":"array","shape":[channels,4,side,side],"data_type":"uint16","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1,4,side,side]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0,"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"attributes":{}});
+        fs::write(array.join("zarr.json"), serde_json::to_vec(&md).unwrap()).unwrap();
+        for channel in 0..channels {
+            let directory = array.join(format!("c/{channel}/0/0"));
+            fs::create_dir_all(&directory).unwrap();
+            let mut values = Vec::new();
+            for _z in 0..4 {
+                for y in 0..side {
+                    for x in 0..side {
+                        let v = 1000 + 200 * if channel == 0 { x } else { y };
+                        values.extend_from_slice(&(v as u16).to_le_bytes());
+                    }
+                }
+            }
+            fs::write(directory.join("0"), values).unwrap();
+        }
+    }
+}
+
+#[test]
+fn prepared_scene_builder_preserves_the_published_session_recipe() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("image.zarr");
+    write_placement_test_store(&root, 1, 1, [1.0; 3]);
+    let sessions = SessionStore::default();
+    let session = sessions.session_for("image", &root).unwrap();
+    let expected = session.layer_channels();
+    let annotations = AnnotationStore::default();
+    let features = FeatureStore::default();
+    let prepared = PreparedSceneBuilder {
+        sessions: &sessions,
+        annotations: &annotations,
+        annotation_roots: &HashMap::new(),
+        features: &features,
+    }
+    .prepare(Some(session), &root, None, &[], &[], &[])
+    .unwrap();
+    assert_eq!(prepared.session.unwrap().layer_channels(), expected);
+    assert!(prepared.markers.points.is_empty());
+    assert!(prepared.markers.segments.is_empty());
+    assert!(prepared.markers.masks.is_empty());
+}
+
+#[test]
+fn request_scoped_recipes_and_captured_poses_are_independent() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("image.zarr");
+    write_placement_test_store(&root, 1, 1, [1., 2., 3.]);
+    let store = SessionStore::default();
+    let revision = store.revision_for("A", &root).unwrap();
+    let open = |scope: &str| {
+        REQUEST_VIEW_SCOPE.sync_scope(Some(scope.to_owned()), || {
+            store
+                .add_layer("A", &root, "B", &root, &revision, "moving")
+                .unwrap();
+            store.clone()
+        })
+    };
+    let first = open("tab-one");
+    let second = open("tab-two");
+    let before = first.session_for("A", &root).unwrap();
+    let pose = newvolim_protocol::RigidPlacement::new([0.5, 0.5, 0.5, 0.5], [7., 8., 9.]).unwrap();
+    first
+        .set_layer_placement(
+            "A",
+            &root,
+            1,
+            newvolim_protocol::ImageInstancePlacementEdit {
+                placement: pose,
+                source_revision: revision,
+                physical_unit: "micrometer".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        first.session_for("A", &root).unwrap().layer_channels()[1]
+            .transform
+            .placement,
+        pose
+    );
+    assert!(second.session_for("A", &root).unwrap().layer_channels()[1]
+        .transform
+        .placement
+        .is_identity());
+    assert!(before.layer_channels()[1].transform.placement.is_identity());
+    assert_eq!(
+        store
+            .session_for("A", &root)
+            .unwrap()
+            .layer_channels()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn dataset_revision_cache_is_shared_by_view_scopes() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("image.zarr");
+    std::fs::create_dir(&root).unwrap();
+    let dataset = dataset_identity::stable_dataset_id(&root).unwrap().0;
+    let store = SessionStore::default();
+    store
+        .revisions
+        .lock()
+        .unwrap()
+        .insert(dataset.clone(), "known-content".into());
+    let revision = REQUEST_VIEW_SCOPE.sync_scope(Some("tab-one".into()), || {
+        store.revision_for(&dataset, &root)
+    });
+    assert_eq!(revision.unwrap(), "known-content");
+    assert_eq!(store.revisions.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn scoped_sessions_are_evicted_by_dataset_identity_even_when_root_is_replaced() {
+    let temp = tempfile::tempdir().unwrap();
+    let old = temp.path().join("old.zarr");
+    let replacement = temp.path().join("replacement.zarr");
+    write_placement_test_store(&old, 1, 1, [1.; 3]);
+    write_placement_test_store(&replacement, 1, 1, [1.; 3]);
+    let store = SessionStore::default();
+    REQUEST_VIEW_SCOPE.sync_scope(Some("tab".into()), || {
+        store.session_for("image", &old).unwrap();
+    });
+    let dataset = dataset_identity::stable_dataset_id(&old).unwrap();
+    let session_key = format!("tab\0{dataset}");
+    assert!(store.sessions.lock().unwrap().contains_key(&session_key));
+    let (removed, _) = store.evict_dataset(dataset.as_str(), &replacement).unwrap();
+    assert_eq!(removed, 1);
+    assert!(!store.sessions.lock().unwrap().contains_key(&session_key));
+}
+
+#[test]
+fn session_reuse_proves_the_current_publication_revision() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("image.zarr");
+    write_placement_test_store(&root, 1, 1, [1.; 3]);
+    let store = SessionStore::default();
+    let first = REQUEST_VIEW_SCOPE.sync_scope(Some("tab".into()), || {
+        store.session_for("image", &root).unwrap()
+    });
+    let first_revision = first.layer_channels()[0].source_revision.clone();
+    let dataset = dataset_identity::stable_dataset_id(&root).unwrap();
+    store.dataset_versions.bump(dataset.as_str()).unwrap();
+    store.revisions.lock().unwrap().remove("image");
+    let second = REQUEST_VIEW_SCOPE.sync_scope(Some("tab".into()), || {
+        store.session_for("image", &root).unwrap()
+    });
+    assert_ne!(second.layer_channels()[0].source_revision, first_revision);
+}
+
+#[test]
+fn same_path_fingerprint_change_is_a_new_publication() {
+    let path = PathBuf::from("/dataset/image.zarr");
+    let datasets = HashMap::from([("image".to_owned(), path)]);
+    assert!(dataset_publication_changed(
+        "image",
+        &datasets,
+        &datasets,
+        &HashMap::from([("image".to_owned(), "revision-a".to_owned())]),
+        &HashMap::from([("image".to_owned(), "revision-b".to_owned())]),
+    ));
+    assert!(!dataset_publication_changed(
+        "image",
+        &datasets,
+        &datasets,
+        &HashMap::from([("image".to_owned(), "revision-a".to_owned())]),
+        &HashMap::from([("image".to_owned(), "revision-a".to_owned())]),
+    ));
+}
+
+#[tokio::test]
+async fn atomic_comparison_restore_preserves_pose_when_a_source_revision_is_rejected() {
+    let temp = tempfile::tempdir().unwrap();
+    let a = temp.path().join("a.zarr");
+    let b = temp.path().join("b.zarr");
+    write_placement_test_store(&a, 1, 1, [1., 2., 3.]);
+    write_placement_test_store(&b, 1, 1, [2., 3., 4.]);
+    let (render_queue, _receiver) = mpsc::channel(1);
+    let (jobs, auth) = test_services();
+    let state = AppState {
+        catalog: test_catalog(
+            HashMap::from([("A".into(), a.clone()), ("B".into(), b.clone())]),
+            HashMap::new(),
+        ),
+        catalog_scan: CatalogScanCoordinator::default(),
+        registry_config: RegistryConfig::default(),
+        render_queue,
+        next_session_id: Arc::new(AtomicU64::new(1)),
+        sessions: SessionStore::default(),
+        annotations: AnnotationStore::default(),
+        features: FeatureStore::default(),
+        uploads: test_uploads(),
+        jobs,
+        auth,
+        model_catalog: ModelCatalog::default(),
+        sam: None,
+        sam_masks: SamMaskStore::default(),
+        annotation_snapshots: AnnotationSnapshotStore::default(),
+        movies: MovieStore::default(),
+        views: ViewStore::default(),
+    };
+    let ra = state.sessions.revision_for("A", &a).unwrap();
+    let rb = state.sessions.revision_for("B", &b).unwrap();
+    let pose = newvolim_protocol::RigidPlacement::new([0.5; 4], [7., 8., 9.]).unwrap();
+    let mut snapshot:newvolim_protocol::ViewerSnapshot=serde_json::from_value(serde_json::json!({"schemaVersion":2,"scene":{"camera":{"orientation":[0,0,0,1],"focusXyz":[4,4,2],"zoom":1,"projection":"orthographic"},"timepoint":0,"channels":[],"layers":[]},"imageInstances":[{"instanceId":"primary","datasetId":"A","sourceRevision":ra,"visible":true,"translationXyz":[0,0,0],"placement":newvolim_protocol::RigidPlacement::IDENTITY},{"instanceId":"moving","datasetId":"B","sourceRevision":rb,"visible":true,"translationXyz":[0,0,0],"placement":pose}]})).unwrap();
+    let restored = restore_image_comparison(
+        State(state.clone()),
+        AxumPath("A".into()),
+        Json(snapshot.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored.0[1].transform.placement, pose);
+    let before = serde_json::to_value(
+        state
+            .sessions
+            .session_for("A", &a)
+            .unwrap()
+            .layer_channels(),
+    )
+    .unwrap();
+    snapshot.image_instances[1].source_revision = "wrong revision".into();
+    snapshot.image_instances[1].placement = Some(newvolim_protocol::RigidPlacement::IDENTITY);
+    let rejected =
+        restore_image_comparison(State(state.clone()), AxumPath("A".into()), Json(snapshot))
+            .await
+            .err()
+            .unwrap();
+    assert_eq!(rejected.0, StatusCode::CONFLICT);
+    assert_eq!(
+        serde_json::to_value(
+            state
+                .sessions
+                .session_for("A", &a)
+                .unwrap()
+                .layer_channels()
+        )
+        .unwrap(),
+        before
+    );
+}
+
+fn test_services() -> (JobStore, AuthStore) {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "rozt-server-test-services-{}-{serial}",
+        std::process::id()
+    ));
+    let jobs = JobStore::open(
+        root.join("jobs"),
+        128 * 1024 * 1024,
+        1,
+        0,
+        None,
+        3_600,
+        0,
+        1,
+        128 * 1024 * 1024,
+        0,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Vec::new(),
+    )
+    .unwrap();
+    let auth = AuthStore::open(&root.join("auth.sqlite3"), false, false, 1).unwrap();
+    (jobs, auth)
+}
+
+fn test_uploads() -> UploadStore {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+    UploadStore::open(std::env::temp_dir().join(format!(
+        "rozt-server-test-uploads-{}-{serial}",
+        std::process::id()
+    )))
+    .unwrap()
+}
+
+fn test_job(session_id: u64, response: oneshot::Sender<RenderResult>) -> FrameJob {
+    test_job_with_work(
+        session_id,
+        VolumeRenderWork::Present(VolumeRenderIntent::Settled),
+        response,
+    )
+}
+
+fn test_job_with_work(
+    session_id: u64,
+    render_work: VolumeRenderWork,
+    response: oneshot::Sender<RenderResult>,
+) -> FrameJob {
+    FrameJob {
+        admitted_at: Instant::now(),
+        request_generation: session_id,
+        session_prepare_ms: 0.0,
+        captured_session: None,
+        prepared_scene: None,
+        session_id: SessionId(session_id),
+        sessions: SessionStore::default(),
+        annotations: AnnotationStore::default(),
+        annotation_roots: HashMap::new(),
+        features: FeatureStore::default(),
+        object_overlays: Vec::new(),
+        selected_label_overlays: Vec::new(),
+        instance_overlays: Vec::new(),
+        movie_scene: None,
+        root: PathBuf::from("/tmp/test.ome.zarr"),
+        feature_root: PathBuf::from("/tmp/test.ome.zarr"),
+        size: FrameSize::new(1, 1).unwrap(),
+        controls: CameraControls::default(),
+        render_work,
+        wants_depth: false,
+        lossy_interactive: false,
+        view: RenderView::Volume,
+        crosshair: None,
+        slice_zooms: [1.0; 3],
+        response,
+    }
+}
+
+fn png_dimensions(png: &[u8]) -> [u32; 2] {
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(png.len() >= 24 && &png[12..16] == b"IHDR");
+    [
+        u32::from_be_bytes(png[16..20].try_into().unwrap()),
+        u32::from_be_bytes(png[20..24].try_into().unwrap()),
+    ]
+}
+
+#[test]
+fn zarr_revision_stops_at_array_metadata_instead_of_walking_chunks() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("zarr.json"),
+        r#"{"zarr_format":3,"node_type":"group","attributes":{}}"#,
+    )
+    .unwrap();
+    let array = root.path().join("0");
+    std::fs::create_dir_all(array.join("c/0/0")).unwrap();
+    std::fs::write(
+        array.join("zarr.json"),
+        r#"{"zarr_format":3,"node_type":"array","shape":[1],"attributes":{}}"#,
+    )
+    .unwrap();
+    let chunk_metadata_lookalike = array.join("c/0/0/zarr.json");
+    std::fs::write(&chunk_metadata_lookalike, b"first chunk payload").unwrap();
+    let before = zarr_metadata_revision(root.path()).unwrap();
+    std::fs::write(&chunk_metadata_lookalike, b"changed chunk payload").unwrap();
+    assert_eq!(before, zarr_metadata_revision(root.path()).unwrap());
+    // Editable collections are not part of immutable image calibration.
+    let annotations = root.path().join("annotations/mylandmarks");
+    std::fs::create_dir_all(&annotations).unwrap();
+    std::fs::write(
+        annotations.join("zarr.json"),
+        r#"{"zarr_format":3,"node_type":"group","attributes":{"type":"geojson_annotations"}}"#,
+    )
+    .unwrap();
+    assert_eq!(before, zarr_metadata_revision(root.path()).unwrap());
+    std::fs::write(
+        array.join("zarr.json"),
+        r#"{"zarr_format":3,"node_type":"array","shape":[2],"attributes":{}}"#,
+    )
+    .unwrap();
+    assert_ne!(before, zarr_metadata_revision(root.path()).unwrap());
+}
+
+#[test]
+fn plates_map_wells_to_datasets_and_their_tracking_overlays() {
+    let allowed = tempfile::tempdir().unwrap();
+    let plate = allowed.path().join("plate.ome.zarr");
+    let image = plate.join("A/1/0");
+    std::fs::create_dir_all(&image).unwrap();
+    std::fs::write(
+            plate.join("zarr.json"),
+            r#"{"node_type":"group","attributes":{"ome":{"plate":{"name":"P","rows":[{"name":"A"}],"columns":[{"name":"1"},{"name":"2"}],"wells":[{"path":"A/1","rowIndex":0,"columnIndex":0}]}}}}"#,
+        )
+        .unwrap();
+    std::fs::write(
+        plate.join("A/1/zarr.json"),
+        r#"{"node_type":"group","attributes":{"ome":{"well":{"images":[{"path":"0"}]}}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+            image.join("zarr.json"),
+            r#"{"node_type":"group","attributes":{"ome":{"multiscales":[{"datasets":[{"path":"0"}]}]}}}"#,
+        )
+        .unwrap();
+    let overlay = allowed.path().join("results/A-1");
+    std::fs::create_dir_all(overlay.join("tracking/cells")).unwrap();
+    std::fs::write(
+            overlay.join("zarr.json"),
+            r#"{"zarr_format":3,"node_type":"group","attributes":{"overlay":{"version":1,"source":"../../plate.ome.zarr/A/1/0"}}}"#,
+        )
+        .unwrap();
+    std::fs::write(
+        overlay.join("tracking/cells/tracking-summary.json"),
+        r#"{"counts":{"tracks":7,"detections":40},"outputs":{"detections":"objects.parquet"}}"#,
+    )
+    .unwrap();
+    let (datasets, overlays, catalog) = discover_test_registry(allowed.path());
+    assert_eq!(catalog.records.len(), 1);
+    assert_eq!(catalog.records[0].summary.source_id, "test");
+    assert_eq!(
+        (
+            catalog.records[0].summary.name.as_str(),
+            catalog.records[0].summary.column_count
+        ),
+        ("P", 2)
+    );
+    let plate = plate_detail(&catalog.records[0], &datasets, &overlays);
+    let field = &plate.wells[0].fields[0];
+    assert_eq!(
+        (plate.wells[0].row.as_str(), plate.wells[0].column.as_str()),
+        ("A", "1")
+    );
+    assert_eq!(
+        datasets[field.dataset.as_ref().unwrap()],
+        image.canonicalize().unwrap()
+    );
+    assert_eq!(field.tracking.len(), 1);
+    assert_eq!(
+        (field.tracking[0].tracks, field.tracking[0].detections),
+        (Some(7), Some(40))
+    );
+}
+
+#[test]
+fn overlay_datasets_are_registered_beside_their_source_image() {
+    let allowed = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let image = allowed.path().join("plate.ome.zarr/A/1/0");
+    std::fs::create_dir_all(&image).unwrap();
+    std::fs::write(
+            image.join("zarr.json"),
+            r#"{"node_type":"group","attributes":{"ome":{"multiscales":[{"datasets":[{"path":"0"}]}]}}}"#,
+        )
+        .unwrap();
+    let foreign = outside.path().join("other.zarr");
+    std::fs::create_dir_all(&foreign).unwrap();
+    std::fs::write(
+        foreign.join(".zattrs"),
+        r#"{"multiscales":[{"datasets":[{"path":"0"}]}]}"#,
+    )
+    .unwrap();
+    let write_overlay = |path: &Path, source: &str| {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::write(
+                path.join("zarr.json"),
+                format!(r#"{{"zarr_format":3,"node_type":"group","attributes":{{"overlay":{{"version":1,"source":"{source}"}}}}}}"#),
+            )
+            .unwrap();
+    };
+    let good = allowed.path().join("results/A-1");
+    write_overlay(&good, "../../plate.ome.zarr/A/1/0");
+    // An overlay pointing outside the allowed roots is refused, not followed.
+    write_overlay(
+        &allowed.path().join("results/escape"),
+        foreign.to_str().unwrap(),
+    );
+    let roots = vec![allowed.path().canonicalize().unwrap()];
+    std::fs::create_dir_all(good.join("labels/cells")).unwrap();
+    std::fs::write(
+        good.join("labels/cells/.zattrs"),
+        r#"{"multiscales":[{"datasets":[{"path":"0"}]}]}"#,
+    )
+    .unwrap();
+    let policy = LocalSourcePolicy::new([allowed.path().to_owned()]).unwrap();
+    let datasets = parse_dataset_registry(Vec::new(), roots.clone(), &[], &policy).unwrap();
+    assert_eq!(
+        datasets.len(),
+        1,
+        "an overlay and its labels are not images"
+    );
+    let (datasets, overlays, _) = discover_test_registry(allowed.path());
+    assert_eq!(overlays.len(), 1);
+    let (name, overlay_root) = overlays.iter().next().unwrap();
+    assert_eq!(overlay_root, &good.canonicalize().unwrap());
+    assert_eq!(datasets[name], image.canonicalize().unwrap());
+    let sources = vec![CatalogSourceConfig {
+        id: "test".into(),
+        display_name: "Test".into(),
+        root: Some(roots[0].clone()),
+        writable: true,
+    }];
+    let entries = with_overlay_entries(
+        dataset_list_entries(&datasets, &sources),
+        &datasets,
+        &overlays,
+        &sources,
+    );
+    let overlay_entry = entries.iter().find(|e| &e.name == name).unwrap();
+    assert_eq!(overlay_entry.path, ["results", "A-1"]);
+    let image_name = overlay_entry.overlay_of.clone().unwrap();
+    let image_entry = entries.iter().find(|e| e.name == image_name).unwrap();
+    assert_eq!(image_entry.overlays, [name.clone()]);
+}
+
+#[test]
+fn dataset_directory_discovers_image_groups_recursively() {
+    let root = tempfile::tempdir().unwrap();
+    let direct = root.path().join("direct.zarr");
+    let converted = root.path().join("nested/sample.ome.zarr/0");
+    let label = direct.join("labels/cells");
+    for directory in [&direct, &converted, &label] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    std::fs::write(
+        direct.join(".zattrs"),
+        r#"{"multiscales":[{"datasets":[{"path":"0"}]}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+            converted.join("zarr.json"),
+            r#"{"node_type":"group","attributes":{"ome":{"multiscales":[{"datasets":[{"path":"0"}]}]}}}"#,
+        )
+        .unwrap();
+    std::fs::write(
+        label.join(".zattrs"),
+        r#"{"multiscales":[{"datasets":[{"path":"0"}]}]}"#,
+    )
+    .unwrap();
+    let policy = LocalSourcePolicy::new([root.path().to_owned()]).unwrap();
+    let registry =
+        parse_dataset_registry(Vec::new(), vec![root.path().to_owned()], &[], &policy).unwrap();
+
+    assert_eq!(registry.len(), 2);
+    assert_eq!(registry["direct"], direct.canonicalize().unwrap());
+    assert_eq!(registry["nested-sample"], converted.canonicalize().unwrap());
+    assert!(!registry.values().any(|path| path == &label));
+
+    let source = CatalogSourceConfig {
+        id: "test".into(),
+        display_name: "Test".into(),
+        root: Some(root.path().canonicalize().unwrap()),
+        writable: true,
+    };
+    let unified = discover_catalog_source(&source, &CatalogIndex::default(), true).unwrap();
+    assert_eq!(unified.datasets.len(), 2);
+    assert!(unified.datasets.contains(&direct.canonicalize().unwrap()));
+    assert!(unified
+        .datasets
+        .contains(&converted.canonicalize().unwrap()));
+    assert!(!unified.datasets.contains(&label.canonicalize().unwrap()));
+}
+
+#[test]
+fn incremental_catalog_reuses_signed_subtrees_and_full_audit_finds_deep_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let branch = root.path().join("experiment");
+    let first = branch.join("first.ome.zarr");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(branch.join("nested")).unwrap();
+    std::fs::write(
+        first.join(".zattrs"),
+        r#"{"multiscales":[{"datasets":[{"path":"0"}]}]}"#,
+    )
+    .unwrap();
+    let source = CatalogSourceConfig {
+        id: "test".into(),
+        display_name: "Test".into(),
+        root: Some(root.path().canonicalize().unwrap()),
+        writable: true,
+    };
+    let index = CatalogIndex::open(Some(state.path())).unwrap();
+    let initial = discover_catalog_source(&source, &index, false).unwrap();
+    assert_eq!(initial.datasets, [first.canonicalize().unwrap()]);
+
+    // A producer outside ROZT may alter a deep descendant without updating the immediate
+    // source child's directory entry. Incremental scans intentionally trust that signed
+    // subtree; the explicit full audit is the correctness escape hatch for such writers.
+    let second = branch.join("nested/second.ome.zarr");
+    std::fs::create_dir_all(&second).unwrap();
+    std::fs::write(
+        second.join(".zattrs"),
+        r#"{"multiscales":[{"datasets":[{"path":"0"}]}]}"#,
+    )
+    .unwrap();
+    let incremental = discover_catalog_source(&source, &index, false).unwrap();
+    assert_eq!(incremental.datasets, initial.datasets);
+    let audited = discover_catalog_source(&source, &index, true).unwrap();
+    assert_eq!(audited.datasets.len(), 2);
+    assert!(audited.datasets.contains(&second.canonicalize().unwrap()));
+}
+
+#[test]
+fn ngff_node_classifier_is_shared_across_v2_v3_images_overlays_and_arrays() {
+    let root = tempfile::tempdir().unwrap();
+    let image_v2 = root.path().join("image-v2.ome.zarr");
+    let image_v3 = root.path().join("image-v3.ome.zarr");
+    let overlay = root.path().join("measurements.ome.zarr");
+    let array = root.path().join("image-v3.ome.zarr/0");
+    for directory in [&image_v2, &image_v3, &overlay, &array] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    std::fs::write(
+        image_v2.join(".zattrs"),
+        r#"{"multiscales":[{"datasets":[{"path":"0"}]}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+            image_v3.join("zarr.json"),
+            r#"{"node_type":"group","attributes":{"ome":{"multiscales":[{"datasets":[{"path":"0"}]}]}}}"#,
+        )
+        .unwrap();
+    std::fs::write(
+        array.join("zarr.json"),
+        r#"{"node_type":"array","attributes":{}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+            overlay.join("zarr.json"),
+            r#"{"node_type":"group","attributes":{"overlay":{"version":1,"source":"../image-v2.ome.zarr"}}}"#,
+        )
+        .unwrap();
+
+    assert!(matches!(
+        NgffNodeClassifier::classify(&image_v2).unwrap().kind,
+        NgffNodeKind::Image
+    ));
+    assert!(matches!(
+        NgffNodeClassifier::classify(&image_v3).unwrap().kind,
+        NgffNodeKind::Image
+    ));
+    assert!(matches!(
+        NgffNodeClassifier::classify(&array).unwrap().kind,
+        NgffNodeKind::Array
+    ));
+    let classified = NgffNodeClassifier::classify(&overlay).unwrap();
+    let NgffNodeKind::Overlay {
+        source: Some(source),
+    } = classified.kind
+    else {
+        panic!("overlay was not classified")
+    };
+    assert_eq!(source, image_v2.canonicalize().unwrap());
+}
+
+#[test]
+#[ignore = "diagnostic for an explicitly supplied real catalog root"]
+fn unified_catalog_matches_legacy_discovery_on_requested_root() {
+    let root = std::env::var_os("ROZT_CATALOG_COMPARE_ROOT")
+        .map(PathBuf::from)
+        .expect("set ROZT_CATALOG_COMPARE_ROOT");
+    let root = root.canonicalize().unwrap();
+    let policy = LocalSourcePolicy::new([root.clone()]).unwrap();
+    let legacy = parse_dataset_registry(Vec::new(), vec![root.clone()], &[], &policy).unwrap();
+    let source = CatalogSourceConfig {
+        id: "compare".into(),
+        display_name: "Compare".into(),
+        root: Some(root),
+        writable: false,
+    };
+    let unified = discover_catalog_source(&source, &CatalogIndex::default(), true).unwrap();
+    let legacy_paths = legacy.values().cloned().collect::<HashSet<_>>();
+    let unified_paths = unified.datasets.iter().cloned().collect::<HashSet<_>>();
+    let missing = legacy_paths
+        .difference(&unified_paths)
+        .take(50)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        legacy_paths,
+        unified_paths,
+        "legacy={} unified={} first missing={missing:#?}",
+        legacy_paths.len(),
+        unified_paths.len()
+    );
+}
+
+#[test]
+fn dataset_directory_does_not_expose_labels_inside_an_ome_container() {
+    let root = tempfile::tempdir().unwrap();
+    let container = root.path().join("sample.ome.zarr");
+    let image = container.join("0");
+    let label = container.join("labels/cells");
+    std::fs::create_dir_all(&image).unwrap();
+    std::fs::create_dir_all(&label).unwrap();
+    std::fs::write(
+        container.join("zarr.json"),
+        r#"{"node_type":"group","attributes":{"ome":{"version":"0.5","bioformats2raw.layout":3}}}"#,
+    )
+    .unwrap();
+    for group in [&image, &label] {
+        std::fs::write(
+                group.join("zarr.json"),
+                r#"{"node_type":"group","attributes":{"ome":{"multiscales":[{"datasets":[{"path":"0"}]}]}}}"#,
+            )
+            .unwrap();
+    }
+    let policy = LocalSourcePolicy::new([root.path().to_owned()]).unwrap();
+    let registry =
+        parse_dataset_registry(Vec::new(), vec![root.path().to_owned()], &[], &policy).unwrap();
+    assert_eq!(registry.len(), 1);
+    assert_eq!(registry["sample"], image.canonicalize().unwrap());
+    assert!(!registry.values().any(|path| path == &label));
+}
+
+#[test]
+fn explicit_dataset_alias_suppresses_its_discovered_name() {
+    let root = tempfile::tempdir().unwrap();
+    let image = root.path().join("sample.ome.zarr");
+    std::fs::create_dir_all(&image).unwrap();
+    std::fs::write(
+        image.join(".zattrs"),
+        r#"{"multiscales":[{"datasets":[{"path":"0"}]}]}"#,
+    )
+    .unwrap();
+    let policy = LocalSourcePolicy::new([root.path().to_owned()]).unwrap();
+    let registry = parse_dataset_registry(
+        vec![format!("preferred={}", image.display())],
+        vec![root.path().to_owned()],
+        &[],
+        &policy,
+    )
+    .unwrap();
+
+    assert_eq!(registry.len(), 1);
+    assert_eq!(registry["preferred"], image.canonicalize().unwrap());
+}
+
+#[test]
+fn overlapping_job_output_root_does_not_duplicate_discovered_datasets() {
+    let root = tempfile::tempdir().unwrap();
+    let image = root.path().join("sample.ome.zarr");
+    std::fs::create_dir_all(&image).unwrap();
+    std::fs::write(
+        image.join(".zattrs"),
+        r#"{"multiscales":[{"datasets":[{"path":"0"}]}]}"#,
+    )
+    .unwrap();
+    let policy = LocalSourcePolicy::new([root.path().to_owned()]).unwrap();
+    let output_root = JobOutputRoot {
+        id: "results".into(),
+        path: root.path().canonicalize().unwrap(),
+        allow_symlinks: false,
+    };
+    let registry = parse_dataset_registry(
+        Vec::new(),
+        vec![root.path().to_owned()],
+        &[output_root],
+        &policy,
+    )
+    .unwrap();
+
+    assert_eq!(registry.len(), 1);
+    assert_eq!(registry["sample"], image.canonicalize().unwrap());
+}
+
+#[test]
+fn frame_budget_uses_wide_multiplication_and_rejects_excess() {
+    assert!(validate_frame_extent(4_096, 4_096).is_ok());
+    assert!(validate_frame_extent(u32::MAX, u32::MAX).is_err());
+    assert!(validate_render_extent(2_000, 2_000, RenderView::Orthogonal).is_ok());
+    assert!(validate_render_extent(4_096, 4_096, RenderView::Orthogonal).is_err());
+}
+
+#[test]
+fn authorized_fixture_extent_uses_declared_ngff_axis_order() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-data/cells3d-anisotropic.ome.zarr");
+    assert_eq!(dataset_xyz_extent(&root).unwrap(), [128, 128, 32]);
+}
+
+#[test]
+fn socket_requests_parse_frames_and_channel_edits() {
+    // Poses must decode through serde's buffered untagged socket envelope.
+    let placed = serde_json::from_str::<SocketRequest>(
+        r#"{
+            "dataset":"cells3d","width":32,"height":24,"requestId":8,
+            "instanceOverlays":[{"instanceId":"moving","sourceRevision":"rev1",
+                "placement":{"rotationXyzw":[0.5,0.5,0.5,0.5],"translationXyz":[10,20,30]},
+                "labels":[],"objects":[]}]
+        }"#,
+    )
+    .unwrap();
+    assert!(matches!(placed, SocketRequest::Frame(request)
+            if request.instance_overlays.len()==1
+                && request.instance_overlays[0].placement.translation_xyz==[10.,20.,30.]));
+    let frame = serde_json::from_str::<SocketRequest>(
+        r#"{"dataset":"cells3d","width":32,"height":24,"requestId":7,"zoom":1.5}"#,
+    )
+    .unwrap();
+    assert!(
+        matches!(frame, SocketRequest::Frame(request) if request.request_id == 7 && request.zoom == 1.5)
+    );
+    let edit = serde_json::from_str::<SocketRequest>(
+            r#"{"dataset":"cells3d","requestId":9,"layerId":1,"channel":0,"state":{"enabled":true,"colorSrgb":[255,0,0],"windowStart":100,"windowEnd":4000,"opacity":0.5}}"#,
+        )
+        .unwrap();
+    match edit {
+        SocketRequest::Channel(request) => {
+            assert_eq!(
+                (
+                    request.request_id,
+                    request.edit.layer_id,
+                    request.edit.channel
+                ),
+                (9, 1, 0)
+            );
+            assert_eq!(request.edit.state.into_state().unwrap().opacity, 0.5);
+        }
+        SocketRequest::Frame(_) | SocketRequest::Visibility(_) => {
+            panic!("a message carrying `state` is a channel edit")
+        }
+    }
+    let hide = serde_json::from_str::<SocketRequest>(
+        r#"{"dataset":"demo","requestId":4,"layerId":1,"visible":false}"#,
+    )
+    .unwrap();
+    assert!(
+        matches!(hide, SocketRequest::Visibility(ref request) if request.layer_id == 1 && !request.visible && request.request_id == 4),
+        "a message carrying `visible` and `layerId` is a visibility edit"
+    );
+}
+
+/// The store opens a dataset once, and a channel edit reaches the session every later frame
+/// snapshot is taken from.
+#[test]
+fn channel_edits_persist_in_the_dataset_session() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-data/cells3d-anisotropic.ome.zarr");
+    let store = SessionStore::default();
+    let first = store.session_for("cells3d", &root).unwrap();
+    let layers = first.layer_channels();
+    assert_eq!(layers.len(), 1);
+    assert_eq!(layers[0].channels[0].opacity, 1.0);
+    let edited = store
+        .set_channel_state(
+            "cells3d",
+            &root,
+            layers[0].layer_id,
+            0,
+            ChannelStateInput {
+                enabled: true,
+                color_srgb: [1, 2, 3],
+                window_start: 100.0,
+                window_end: 4000.0,
+                opacity: 0.25,
+                inverted: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(edited[0].channels[0].opacity, 0.25);
+    assert_eq!(edited[0].channels[0].color_srgb, [1, 2, 3]);
+    // The earlier snapshot is unchanged; a new snapshot carries the edit.
+    assert_eq!(first.layer_channels()[0].channels[0].opacity, 1.0);
+    let again = store.session_for("cells3d", &root).unwrap();
+    assert_eq!(again.layer_channels()[0].channels[0].opacity, 0.25);
+    assert_eq!(store.sessions.lock().unwrap().len(), 1);
+    assert!(store
+        .set_channel_state(
+            "cells3d",
+            &root,
+            layers[0].layer_id,
+            5,
+            ChannelStateInput {
+                enabled: true,
+                color_srgb: [0; 3],
+                window_start: 0.0,
+                window_end: 1.0,
+                opacity: 1.0,
+                inverted: false,
+            }
+        )
+        .is_err());
+}
+
+#[test]
+fn a_registry_dataset_can_join_another_dataset_session_as_a_layer() {
+    let cells = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-data/cells3d-anisotropic.ome.zarr");
+    let gradient = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-data/two-channel-gradient.ome.zarr");
+    let store = SessionStore::default();
+    let layers = store
+        .add_layer(
+            "cells3d",
+            &cells,
+            "gradient",
+            &gradient,
+            "gradient-revision",
+            "comparison",
+        )
+        .unwrap();
+    assert_eq!(layers.len(), 2);
+    assert_eq!(layers[1].channels.len(), 2);
+    assert_eq!(layers[0].dataset_id, "cells3d");
+    assert!(!layers[0].source_revision.is_empty());
+    assert_eq!(layers[1].dataset_id, "gradient");
+    assert_eq!(layers[1].source_revision, "gradient-revision");
+    assert_eq!(layers[1].instance_id, "comparison");
+    assert_eq!(
+        store
+            .session_for("cells3d", &cells)
+            .unwrap()
+            .layer_channels()
+            .len(),
+        2
+    );
+}
+
+/// The browser packet, consumed exactly as the page consumes it — decoded from base64,
+/// nine bindings in the documented order, the packet's own WGSL, the packet's workgroup
+/// count, the output decoded as colour words then depth bits — renders the frame the
+/// desktop displays for the same session and camera, pixel for pixel.
+#[test]
+#[ignore = "requires a local WGPU adapter"]
+fn browser_scene_packet_reproduces_the_desktop_frame_on_the_local_adapter() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-data/cells3d-anisotropic.ome.zarr");
+    let store = SessionStore::default();
+    let session = store.session_for("cells3d", &root).unwrap();
+    let size = FrameSize::new(96, 64).unwrap();
+    let controls = CameraControls {
+        focus_xyz: None,
+        orientation: None,
+        orbit_delta: [12, -7],
+        zoom: 1.3,
+    }
+    .validate()
+    .unwrap();
+    let packet = browser_scene_packet(&session, size, controls).unwrap();
+    assert_eq!((packet.width, packet.height), (96, 64));
+    assert_eq!(
+        packet.output_words,
+        96 * 64 * 2 + palace_wgpu::SCENE_TRACE_WORDS as u32
+    );
+    let words = |encoded: &str| -> Vec<u32> {
+        STANDARD
+            .decode(encoded)
+            .unwrap()
+            .chunks_exact(4)
+            .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+            .collect()
+    };
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .unwrap();
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::default(),
+        ..Default::default()
+    }))
+    .unwrap();
+    let storage = |label: &str, words: &[u32], writable: bool| {
+        let bytes = words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect::<Vec<_>>();
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: bytes.len().max(4) as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | if writable {
+                    wgpu::BufferUsages::COPY_SRC
+                } else {
+                    wgpu::BufferUsages::empty()
+                },
+            mapped_at_creation: false,
+        });
+        if !bytes.is_empty() {
+            queue.write_buffer(&buffer, 0, &bytes);
+        }
+        buffer
+    };
+    let pages: Vec<_> = packet
+        .pages
+        .iter()
+        .enumerate()
+        .map(|(index, page)| storage(&format!("page {index}"), &words(page), false))
+        .collect();
+    let scene_data = storage("scene data", &words(&packet.scene_data), false);
+    let rays = storage("rays", &words(&packet.rays), false);
+    let output = storage("output", &vec![0; packet.output_words as usize], true);
+    let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("params"),
+        size: 64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(
+        &uniform,
+        0,
+        &packet
+            .params
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect::<Vec<_>>(),
+    );
+    let requests = storage(
+        "requests",
+        &vec![u32::MAX; packet.request_capacity as usize],
+        true,
+    );
+    let entry = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("browser scene layout"),
+        entries: &[
+            entry(0, true),
+            entry(1, true),
+            entry(2, true),
+            entry(3, true),
+            entry(4, true),
+            entry(5, true),
+            entry(6, false),
+            wgpu::BindGroupLayoutEntry {
+                binding: 7,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            entry(8, false),
+        ],
+    });
+    fn bind(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+        wgpu::BindGroupEntry {
+            binding,
+            resource: buffer.as_entire_binding(),
+        }
+    }
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("browser scene group"),
+        layout: &layout,
+        entries: &[
+            bind(0, &pages[0]),
+            bind(1, &pages[1]),
+            bind(2, &pages[2]),
+            bind(3, &pages[3]),
+            bind(4, &scene_data),
+            bind(5, &rays),
+            bind(6, &output),
+            bind(7, &uniform),
+            bind(8, &requests),
+        ],
+    });
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("browser scene shader"),
+        source: wgpu::ShaderSource::Wgsl(packet.shader.into()),
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: Some(&pipeline_layout),
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("readback"),
+        size: u64::from(packet.output_words) * 4,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(packet.workgroups, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, u64::from(packet.output_words) * 4);
+    queue.submit([encoder.finish()]);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    readback
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    receiver.recv().unwrap().unwrap();
+    let output_words = {
+        let mapped = readback.slice(..).get_mapped_range().unwrap();
+        mapped
+            .chunks_exact(4)
+            .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+            .collect::<Vec<_>>()
+    };
+    readback.unmap();
+    let (frame, _) = palace_wgpu::scene_frame_from_output(96, 64, &output_words).unwrap();
+
+    let desktop = scene_route_frame(
+        &session,
+        NativePortableDrawRequest {
+            focus_xyz: None,
+            orientation: None,
+            origin_xyz: [0; 3],
+            extent_xyz: [1; 3],
+            width: 96,
+            height: 64,
+            orbit_x: 12,
+            orbit_y: -7,
+            zoom: 1.3,
+        },
+    )
+    .unwrap();
+    assert_eq!(desktop.renderer, RouteRenderer::Demand);
+    assert_eq!(
+        frame.first_opacity_distance,
+        desktop.attachments.first_opacity_distance
+    );
+    assert_eq!(frame.rgba, desktop.attachments.rgba);
+    assert!(frame.first_opacity_distance.iter().any(|d| d.is_finite()));
+}
+
+/// The page dispatches the packet exactly as the test above does: the endpoint path, and
+/// the nine bindings in order.
+#[test]
+fn webview_dispatches_the_browser_scene_packet_with_the_documented_bindings() {
+    let source = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../newvolim-ui/scene-webgpu.js"),
+    )
+    .unwrap();
+    let start = source.find("async function dispatch(").unwrap();
+    let body = &source[start..];
+    let body = &body[..body.find("async function present(").unwrap_or(body.len())];
+    // The page fetches a fitted camera plan and chunks, then expands the rays locally.
+    let api = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../newvolim-ui/src/api.rs"),
+    )
+    .unwrap();
+    for route in ["/portable/plan?", "/portable/chunks"] {
+        assert!(api.contains(route), "the page does not name {route}");
+    }
+    let app = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../newvolim-ui/src/app.rs"),
+    )
+    .unwrap();
+    assert!(app.contains("ray_words_for_plan(&plan)"));
+    assert!(!app.contains("scene_rays_url("));
+    let mut last = 0;
+    for (binding, resource) in [
+        (0, "pageBuffers[0]"),
+        (1, "pageBuffers[1]"),
+        (2, "pageBuffers[2]"),
+        (3, "pageBuffers[3]"),
+        (4, "sceneBuffer"),
+        (5, "rayBuffer"),
+        (6, "output"),
+        (7, "uniform"),
+        (8, "requests"),
+    ] {
+        let needle = format!("{{ binding: {binding}, resource: {{ buffer: {resource} }} }}");
+        let at = body
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing {needle}"));
+        assert!(at > last, "binding {binding} is out of order");
+        last = at;
+    }
+    assert!(body.contains("dispatchWorkgroups(workgroups)"));
+    assert!(body.contains("window.newvolimSceneWebGpu.shader"));
+}
+
+/// A server volume frame is the portable route frame: its PFM decodes to exactly the depth
+/// `scene_route_frame` produces for the same session and camera, and the route is named.
+#[test]
+#[ignore = "requires a local WGPU adapter"]
+fn server_volume_frame_is_the_portable_route_frame() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-data/cells3d-anisotropic.ome.zarr");
+    let store = SessionStore::default();
+    let session = store.session_for("cells3d", &root).unwrap();
+    let size = FrameSize::new(48, 32).unwrap();
+    let controls = CameraControls {
+        focus_xyz: None,
+        orientation: None,
+        orbit_delta: [3, -2],
+        zoom: 1.2,
+    }
+    .validate()
+    .unwrap();
+    let mut stage = RenderStageRelease::detached();
+    let rendered = render_volume_frame(
+        Some(&session),
+        &root,
+        size,
+        controls,
+        &MarkerSet::default(),
+        None,
+        VolumeRenderIntent::Settled,
+        false,
+        VolumeImageCodec::Png,
+        &mut stage,
+    )
+    .unwrap();
+    assert_eq!(rendered.renderer, "portable-demand");
+    assert_eq!(png_dimensions(&rendered.png), [48, 32]);
+    let pfm = rendered
+        .ray_distance_pfm
+        .expect("portable frames carry the paired depth");
+    let header = b"Pf\n48 32\n-1.0\n";
+    assert!(pfm.starts_with(header));
+    let distances = pfm[header.len()..]
+        .chunks_exact(4)
+        .map(|word| f32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+        .collect::<Vec<_>>()
+        .chunks_exact(48)
+        .rev()
+        .flat_map(|row| row.to_vec())
+        .collect::<Vec<_>>();
+    let frame = scene_route_frame(
+        &session,
+        NativePortableDrawRequest {
+            focus_xyz: None,
+            orientation: None,
+            origin_xyz: [0; 3],
+            extent_xyz: [1; 3],
+            width: 48,
+            height: 32,
+            orbit_x: 3,
+            orbit_y: -2,
+            zoom: 1.2,
+        },
+    )
+    .unwrap();
+    assert_eq!(distances, frame.attachments.first_opacity_distance);
+    assert!(distances.iter().any(|distance| distance.is_finite()));
+    // Without a session the same request is Palace's Vulkan frame, as before.
+    let mut stage = RenderStageRelease::detached();
+    let rendered = render_volume_frame(
+        None,
+        &root,
+        size,
+        controls,
+        &MarkerSet::default(),
+        None,
+        VolumeRenderIntent::Settled,
+        false,
+        VolumeImageCodec::Png,
+        &mut stage,
+    )
+    .unwrap();
+    assert_eq!(rendered.renderer, "vulkan");
+    assert!(rendered.ray_distance_pfm.is_some());
+}
+
+#[test]
+#[ignore = "requires local Vulkan"]
+fn native_palace_route_keeps_annotations_and_object_markers() {
+    use newvolim_residency::points::{MarkerLayerStats, MarkerPoint, MaskVolume};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("native-overlays.zarr");
+    write_placement_test_store(&root, 1, 1, [1., 2., 3.]);
+    let store = SessionStore::default();
+    let session = store.session_for("cells3d", &root).unwrap();
+    let service = PalaceNativeService::start(PalaceNativeConfig::default()).unwrap();
+    let size = FrameSize::new(64, 48).unwrap();
+    let controls = CameraControls::default();
+    let render = |session: &LocalSession, markers: &MarkerSet| {
+        let mut stage = RenderStageRelease::detached();
+        render_volume_frame(
+            Some(session),
+            &root,
+            size,
+            controls,
+            markers,
+            Some(&service),
+            VolumeRenderIntent::Settled,
+            false,
+            VolumeImageCodec::Png,
+            &mut stage,
+        )
+        .unwrap()
+    };
+
+    let baseline = render(&session, &MarkerSet::default());
+    assert!(baseline.renderer.starts_with("palace-vulkan"));
+    assert!(baseline.native_timings.is_some());
+
+    let mut annotated = session.clone();
+    for x in [0, 7] {
+        for y in [0, 7] {
+            for z in [0, 3] {
+                annotated
+                    .add_point_annotation(format!("corner {x},{y},{z}"), [x, y, z])
+                    .unwrap();
+            }
+        }
+    }
+    assert!(
+        !palace_annotation_primitives(&annotated, &root, size, controls)
+            .unwrap()
+            .is_empty()
+    );
+    let annotation_frame = render(&annotated, &MarkerSet::default());
+    assert!(annotation_frame.renderer.starts_with("palace-vulkan"));
+    assert!(annotation_frame.native_timings.is_some());
+
+    let marker_camera =
+        newvolim_portable::routes::session_marker_camera(&session, controls).unwrap();
+    let marker_position =
+        std::array::from_fn(|axis| marker_camera.origin[axis] + marker_camera.forward[axis]);
+    let markers = MarkerSet {
+        layers: vec![MarkerLayerStats { total: 1, shown: 1 }],
+        points: vec![MarkerPoint {
+            position_zyx: marker_position,
+            radius_world: 0.0,
+            radius_pixels: 7.0,
+            rgba: [0, 255, 0, 255],
+        }],
+        ..MarkerSet::default()
+    };
+    let marker_frame = render(&session, &markers);
+    assert!(marker_frame.renderer.starts_with("palace-vulkan"));
+    assert_ne!(marker_frame.png, baseline.png);
+    assert!(marker_frame.ray_distance_pfm.is_none());
+    assert_eq!(
+        marker_frame.overlay_ms, 0.0,
+        "point sphere stayed on the GPU path"
+    );
+    let empty_cpu_only_mask = MaskVolume {
+        cache_id: 0,
+        placement: newvolim_protocol::RigidPlacement::IDENTITY,
+        dimensions_xyz: [1; 3],
+        occupied_min_xyz: [0; 3],
+        occupied_max_xyz: [0; 3],
+        voxel_size_xyz: [1.0; 3],
+        occupancy: Vec::new().into(),
+        palette_indices: vec![0].into(),
+        palette: Vec::new().into(),
+        rgba: [0; 4],
+        shaded: false,
+        surface_only: false,
+        exclude_volume_boundary: false,
+    };
+    let mut cpu_markers = markers.clone();
+    cpu_markers.masks.push(empty_cpu_only_mask);
+    let cpu_marker_frame = render(&session, &cpu_markers);
+    assert!(
+        cpu_marker_frame.overlay_ms > 0.0,
+        "unsupported empty mask forced the exact CPU marker fallback"
+    );
+    assert_eq!(
+        marker_frame.png, cpu_marker_frame.png,
+        "GPU and CPU point-sphere compositors must agree exactly"
+    );
+
+    let mut mask_session = session.clone();
+    let mut mask_channel = mask_session.palace_native_scalar_channel().unwrap().channel;
+    mask_channel.opacity = 0.05;
+    mask_session
+        .set_channel_state(newvolim_scene::LayerId(0), 0, mask_channel)
+        .unwrap();
+    let mask_baseline = render(&mask_session, &MarkerSet::default());
+    let mask = MaskVolume {
+        cache_id: 1,
+        placement: newvolim_protocol::RigidPlacement::new([0., 0., 0., 1.], [-0.5, -1.0, -1.5])
+            .unwrap(),
+        dimensions_xyz: [8, 8, 4],
+        occupied_min_xyz: [0, 0, 0],
+        occupied_max_xyz: [8, 8, 4],
+        voxel_size_xyz: [1.0, 2.0, 3.0],
+        occupancy: Vec::new().into(),
+        palette_indices: vec![1; 8 * 8 * 4].into(),
+        palette: vec![[0, 64, 255, 180]].into(),
+        rgba: [0, 64, 255, 180],
+        shaded: true,
+        surface_only: true,
+        exclude_volume_boundary: false,
+    };
+    let mask_frame = render(
+        &mask_session,
+        &MarkerSet {
+            masks: vec![mask.clone()],
+            ..MarkerSet::default()
+        },
+    );
+    assert!(mask_frame.renderer.starts_with("palace-vulkan"));
+    assert_ne!(mask_frame.png, mask_baseline.png);
+    assert_eq!(mask_frame.overlay_ms, 0.0, "mask stayed on the GPU path");
+    let warm_mask_frame = render(
+        &mask_session,
+        &MarkerSet {
+            masks: vec![mask.clone()],
+            ..MarkerSet::default()
+        },
+    );
+    assert_ne!(warm_mask_frame.png, mask_baseline.png);
+    let mixed_frame = render(
+        &mask_session,
+        &MarkerSet {
+            points: markers.points.clone(),
+            masks: vec![mask.clone()],
+            ..MarkerSet::default()
+        },
+    );
+    let mut cpu_mixed_mask = mask.clone();
+    cpu_mixed_mask.cache_id = 0;
+    let cpu_mixed_frame = render(
+        &mask_session,
+        &MarkerSet {
+            points: markers.points.clone(),
+            masks: vec![cpu_mixed_mask],
+            ..MarkerSet::default()
+        },
+    );
+    assert!(cpu_mixed_frame.overlay_ms > 0.0);
+    assert!(
+        mixed_frame.overlay_ms > 0.0,
+        "mixed masks and points retain exact CPU depth ordering"
+    );
+    assert_eq!(mixed_frame.png, cpu_mixed_frame.png);
+    let mut uncached_mask = mask;
+    uncached_mask.cache_id = 0;
+    let cpu_mask_frame = render(
+        &mask_session,
+        &MarkerSet {
+            masks: vec![uncached_mask],
+            ..MarkerSet::default()
+        },
+    );
+    eprintln!(
+            "categorical mask compositor: cold GPU {:.2} ms, warm GPU {:.2} ms + overlay {:.2} ms; CPU worker {:.2} ms + overlay {:.2} ms",
+            mask_frame.portable_gpu_ms,
+            warm_mask_frame.portable_gpu_ms,
+            warm_mask_frame.overlay_ms,
+            cpu_mask_frame.portable_gpu_ms,
+            cpu_mask_frame.overlay_ms,
+        );
+    assert!(
+        cpu_mask_frame.overlay_ms > 0.0,
+        "zero-id mask used CPU fallback"
+    );
+    assert_eq!(
+        warm_mask_frame.png, cpu_mask_frame.png,
+        "GPU and CPU categorical mask compositors must agree exactly"
+    );
+
+    let moving_root = temp.path().join("native-secondary.zarr");
+    write_placement_test_store(&moving_root, 1, 1, [1., 2., 3.]);
+    let mut placed = session.clone();
+    let moving = placed
+        .add_portable_image_layer_with_identity(&moving_root, "moving".into(), "moving-r1".into())
+        .unwrap();
+    placed
+        .set_layer_visible(newvolim_scene::LayerId(0), false)
+        .unwrap();
+    placed
+        .set_image_layer_placement(
+            moving,
+            newvolim_scene::RigidPlacement::new([0., 0., 0., 1.], [3., 0., 0.]).unwrap(),
+        )
+        .unwrap();
+    let placed_frame = render(&placed, &MarkerSet::default());
+    assert!(placed_frame.renderer.starts_with("palace-vulkan"));
+    assert_ne!(placed_frame.png, baseline.png);
+
+    let multi_root = temp.path().join("native-four-channel.zarr");
+    write_placement_test_store(&multi_root, 4, 1, [1., 2., 3.]);
+    let mut multi_session = store.session_for("four-channel", &multi_root).unwrap();
+    for (index, color) in [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0]]
+        .into_iter()
+        .enumerate()
+    {
+        let mut channel = multi_session.palace_native_scalar_channels().unwrap()[index]
+            .channel
+            .clone();
+        channel.color_srgb = color;
+        channel.opacity = 0.04;
+        multi_session
+            .set_channel_state(newvolim_scene::LayerId(0), index, channel)
+            .unwrap();
+    }
+    let render_multi = |session: &LocalSession| {
+        for _ in 0..16 {
+            let mut stage = RenderStageRelease::detached();
+            let frame = render_volume_frame(
+                Some(session),
+                &multi_root,
+                size,
+                controls,
+                &MarkerSet::default(),
+                Some(&service),
+                VolumeRenderIntent::Settled,
+                false,
+                VolumeImageCodec::Png,
+                &mut stage,
+            )
+            .unwrap();
+            if frame.renderer == "palace-vulkan-final" {
+                return frame;
+            }
+        }
+        panic!("multi-channel Palace frame did not converge")
+    };
+    let multi_frame = render_multi(&multi_session);
+    assert!(multi_frame.native_timings.is_some());
+    for index in 0..4 {
+        let mut without_channel = multi_session.clone();
+        let mut channel = without_channel.palace_native_scalar_channels().unwrap()[index]
+            .channel
+            .clone();
+        channel.enabled = false;
+        without_channel
+            .set_channel_state(newvolim_scene::LayerId(0), index, channel)
+            .unwrap();
+        let frame = render_multi(&without_channel);
+        assert!(frame.renderer.starts_with("palace-vulkan"));
+        assert_ne!(
+            multi_frame.png, frame.png,
+            "channel {index} must affect native compositing"
+        );
+    }
+
+    let aligned_root = temp.path().join("native-aligned-secondary.zarr");
+    write_placement_test_store(&aligned_root, 1, 1, [1., 2., 3.]);
+    let mut aligned_scene = session.clone();
+    let aligned_id = aligned_scene
+        .add_portable_image_layer_with_identity(
+            &aligned_root,
+            "aligned".into(),
+            "aligned-r1".into(),
+        )
+        .unwrap();
+    let mut aligned_channel = aligned_scene.palace_native_scalar_channels().unwrap()[1]
+        .channel
+        .clone();
+    aligned_channel.color_srgb = [0, 255, 0];
+    aligned_scene
+        .set_channel_state(aligned_id, 0, aligned_channel)
+        .unwrap();
+    let mut primary_channel = aligned_scene.palace_native_scalar_channels().unwrap()[0]
+        .channel
+        .clone();
+    primary_channel.opacity = 0.1;
+    aligned_scene
+        .set_channel_state(newvolim_scene::LayerId(0), 0, primary_channel)
+        .unwrap();
+    let sources = aligned_scene.palace_native_scalar_channels().unwrap();
+    assert_eq!(sources.len(), 2);
+    assert_ne!(sources[0].root, sources[1].root);
+    let aligned_frame = render(&aligned_scene, &MarkerSet::default());
+    assert!(aligned_frame.renderer.starts_with("palace-vulkan"));
+    let mut independently_placed = aligned_scene.clone();
+    independently_placed
+        .set_image_layer_placement(
+            aligned_id,
+            newvolim_scene::RigidPlacement::new(
+                [0.0, 0.0, 0.382_683_43, 0.923_879_5],
+                [3.0, -2.0, 0.0],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let placed_sources = independently_placed
+        .palace_native_scalar_channels()
+        .expect("matched pyramids with independent rigid placements stay native");
+    assert_eq!(placed_sources.len(), 2);
+    assert_ne!(placed_sources[0].placement, placed_sources[1].placement);
+    let independently_placed_frame = render(&independently_placed, &MarkerSet::default());
+    assert!(independently_placed_frame
+        .renderer
+        .starts_with("palace-vulkan"));
+    let warm_independently_placed_frame = render(&independently_placed, &MarkerSet::default());
+    assert_eq!(
+        independently_placed_frame.png, warm_independently_placed_frame.png,
+        "a warm independently placed scene must preserve its pixels"
+    );
+    assert_ne!(
+        aligned_frame.png, independently_placed_frame.png,
+        "the second source's rigid placement must affect native compositing"
+    );
+    eprintln!(
+            "two-source native scene: co-registered worker {:.2} ms; independently placed cold {:.2} ms, warm {:.2} ms",
+            aligned_frame.portable_gpu_ms,
+            independently_placed_frame.portable_gpu_ms,
+            warm_independently_placed_frame.portable_gpu_ms,
+        );
+    let mut aligned_hidden = aligned_scene.clone();
+    aligned_hidden.set_layer_visible(aligned_id, false).unwrap();
+    let aligned_hidden_frame = render(&aligned_hidden, &MarkerSet::default());
+    assert_ne!(aligned_frame.png, aligned_hidden_frame.png);
+    drop(service);
+    std::thread::sleep(Duration::from_millis(100));
+}
+
+#[test]
+fn fixture_volume_response_carries_the_paired_palace_depth_attachment() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-data/cells3d-anisotropic.ome.zarr");
+    let size = FrameSize::new(32, 24).unwrap();
+    let attachments =
+        render_local_zarr_with_camera_attachments(root, size, CameraControls::default()).unwrap();
+    // The header alone is not the contract. A surface that is entirely `+infinity` encodes
+    // to a perfectly valid PFM, and that is exactly what every real dataset produced until
+    // the raycaster recorded a NaN `t` on saturation; the header check passed throughout.
+    let depth = attachments
+        .ray_distance()
+        .expect("Palace volume response must carry a paired first-opacity surface");
+    let finite = depth
+        .distances()
+        .iter()
+        .filter(|distance| distance.is_finite())
+        .count();
+    assert!(
+        finite > 0,
+        "the fixture paints volume, so its first-opacity surface must have finite distances"
+    );
+    assert!(depth
+        .distances()
+        .iter()
+        .all(|d| (d.is_finite() && *d >= 0.0) || *d == f32::INFINITY));
+    let (png, ray_distance_pfm) = palace_png::encode_attachments(&attachments).into_parts();
+    let ray_distance_pfm = ray_distance_pfm.expect("Palace volume response must carry PFM");
+    assert_eq!(png_dimensions(&png), [32, 24]);
+    assert!(ray_distance_pfm.starts_with(b"Pf\n32 24\n-1.0\n"));
+}
+
+#[test]
+fn frame_request_requires_a_named_dataset_and_defaults_camera_controls() {
+    let legacy: FrameRequest =
+        serde_json::from_str(r#"{"dataset":"cells3d","width":32,"height":24}"#).unwrap();
+    assert_eq!(legacy.dataset, "cells3d");
+    assert_eq!((legacy.orbit_x, legacy.orbit_y, legacy.zoom), (0, 0, 1.0));
+
+    let controlled: FrameRequest = serde_json::from_str(
+        r#"{"dataset":"cells3d","width":32,"height":24,"orbitX":11,"orbitY":-7,"zoom":1.5}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        (controlled.orbit_x, controlled.orbit_y, controlled.zoom),
+        (11, -7, 1.5)
+    );
+    assert_eq!(controlled.request_id, 0);
+
+    let quaternion: FrameRequest = serde_json::from_str(
+            r#"{"dataset":"cells3d","width":32,"height":24,"orientation":[0,-0.47942555,0,0.87758255]}"#,
+        )
+        .unwrap();
+    assert!(quaternion.orientation.is_some());
+    assert!(CameraControls {
+        focus_xyz: None,
+        orientation: quaternion.orientation,
+        orbit_delta: [0, 0],
+        zoom: 1.0,
+    }
+    .validate()
+    .is_ok());
+    assert!(parse_orientation_query(Some("0,-0.47942555,0,0.87758255")).is_ok());
+    assert!(parse_orientation_query(Some("0,0,0")).is_err());
+
+    let focused: FrameRequest = serde_json::from_str(
+        r#"{"dataset":"cells3d","width":32,"height":24,"focusXyz":[0.25,0.5,0.75]}"#,
+    )
+    .unwrap();
+    assert_eq!(focused.focus_xyz, Some([0.25, 0.5, 0.75]));
+    assert_eq!(
+        parse_focus_query(Some("0.25,0.5,0.75")).unwrap(),
+        focused.focus_xyz
+    );
+    assert!(parse_focus_query(Some("1.01,0.5,0.5")).is_err());
+    assert!(CameraControls {
+        focus_xyz: None,
+        orientation: Some([0.0; 4]),
+        orbit_delta: [0, 0],
+        zoom: 1.0,
+    }
+    .validate()
+    .is_err());
+
+    let socket_request: FrameRequest =
+        serde_json::from_str(r#"{"dataset":"cells3d","width":32,"height":24,"requestId":73}"#)
+            .unwrap();
+    assert_eq!(socket_request.request_id, 73);
+    let orthogonal: FrameRequest = serde_json::from_str(
+        r#"{"dataset":"cells3d","width":32,"height":24,"view":"orthogonal","x":5,"y":6,"z":7}"#,
+    )
+    .unwrap();
+    assert_eq!(orthogonal.view, RenderView::Orthogonal);
+    assert_eq!(
+        orthogonal.x.zip(orthogonal.y).zip(orthogonal.z),
+        Some(((5, 6), 7))
+    );
+    assert!(serde_json::from_str::<FrameRequest>(
+        r#"{"datasetPath":"/tmp/a.ome.zarr","width":32,"height":24}"#
+    )
+    .is_err());
+}
+#[test]
+fn frame_controls_are_rejected_before_renderer_admission() {
+    assert!(CameraControls {
+        focus_xyz: None,
+        orientation: None,
+        orbit_delta: [10_000, -10_000],
+        zoom: 0.25,
+    }
+    .validate()
+    .is_ok());
+    assert!(CameraControls {
+        focus_xyz: None,
+        orientation: None,
+        orbit_delta: [10_001, 0],
+        zoom: 1.0,
+    }
+    .validate()
+    .is_err());
+    assert!(CameraControls {
+        focus_xyz: None,
+        orientation: None,
+        orbit_delta: [0, 0],
+        zoom: f32::NAN,
+    }
+    .validate()
+    .is_err());
+    assert!(CameraControls {
+        focus_xyz: None,
+        orientation: None,
+        orbit_delta: [0, 0],
+        zoom: 0.24,
+    }
+    .validate()
+    .is_err());
+}
+
+#[test]
+fn frame_crosshair_is_all_or_nothing_and_orthogonal_only() {
+    let request = |view, x, y, z| FrameRequest {
+        focus_xyz: None,
+        dataset: "cells3d".to_owned(),
+        width: 32,
+        height: 24,
+        orbit_x: 0,
+        orbit_y: 0,
+        zoom: 1.0,
+        orientation: None,
+        request_id: 0,
+        view_generation: 0,
+        scene_revision: 0,
+        view,
+        render_intent: VolumeRenderIntent::Settled,
+        depth: false,
+        lossy_interactive: false,
+        x,
+        y,
+        z,
+        slice_axis: 2,
+        slice_zooms: None,
+        object_overlays: Vec::new(),
+        selected_label_overlays: Vec::new(),
+        instance_overlays: Vec::new(),
+        movie_scene: None,
+    };
+    assert_eq!(
+        request_crosshair(&request(RenderView::Orthogonal, Some(5), Some(6), Some(7))),
+        Ok(Some([5, 6, 7]))
+    );
+    assert_eq!(
+        request_crosshair(&request(RenderView::Orthogonal, None, None, None)),
+        Ok(None)
+    );
+    assert!(request_crosshair(&request(RenderView::Orthogonal, Some(5), None, Some(7))).is_err());
+    assert!(request_crosshair(&request(RenderView::Volume, Some(5), Some(6), Some(7))).is_err());
+}
+
+#[tokio::test]
+async fn newest_pending_request_replaces_only_its_own_session() {
+    let (first_sender, first_receiver) = oneshot::channel();
+    let (same_session_sender, _same_session_receiver) = oneshot::channel();
+    let (other_session_sender, mut other_session_receiver) = oneshot::channel();
+    let mut pending = PendingJobs::default();
+    admit_pending(&mut pending, test_job(3, first_sender));
+    admit_pending(&mut pending, test_job(4, other_session_sender));
+
+    admit_pending(&mut pending, test_job(3, same_session_sender));
+
+    assert!(matches!(
+        first_receiver.await.unwrap(),
+        Err(message) if message == SUPERSEDED_MESSAGE
+    ));
+    assert!(other_session_receiver.try_recv().is_err());
+    assert_eq!(pending.order, VecDeque::from([SessionId(3), SessionId(4)]));
+    assert_eq!(pending.take_next().unwrap().session_id, SessionId(3));
+    assert_eq!(pending.take_next().unwrap().session_id, SessionId(4));
+}
+
+#[tokio::test]
+async fn pending_admission_uses_camera_generation_not_task_arrival_order() {
+    let mut pending = PendingJobs::default();
+    let (new_sender, _new_receiver) = oneshot::channel();
+    let mut newer = test_job(7, new_sender);
+    newer.request_generation = 20;
+    admit_pending(&mut pending, newer);
+
+    let (old_sender, old_receiver) = oneshot::channel();
+    let mut older = test_job(7, old_sender);
+    older.request_generation = 2;
+    admit_pending(&mut pending, older);
+
+    assert!(matches!(
+        old_receiver.await.unwrap(),
+        Err(message) if message == SUPERSEDED_MESSAGE
+    ));
+    assert_eq!(
+        pending.take_next().unwrap().request_generation,
+        20,
+        "late scene preparation must not replace a newer camera"
+    );
+}
+
+#[tokio::test]
+async fn closing_render_session_prunes_pending_work_explicitly() {
+    let (sender, receiver) = oneshot::channel();
+    let mut pending = PendingJobs::default();
+    admit_pending(&mut pending, test_job(42, sender));
+    let mut latest = HashMap::from([(SessionId(42), 17), (SessionId(7), 3)]);
+    close_render_session(&mut latest, &mut pending, SessionId(42));
+    assert_eq!(latest, HashMap::from([(SessionId(7), 3)]));
+    assert!(pending.by_session.is_empty());
+    assert!(pending.order.is_empty());
+    assert!(matches!(
+        receiver.await.unwrap(),
+        Err(message) if message == SESSION_CLOSED_MESSAGE
+    ));
+}
+
+#[tokio::test]
+async fn pending_interaction_outranks_settled_work_and_refinement_cannot_replace_it() {
+    let mut pending = PendingJobs::default();
+    let (settled_sender, _settled_receiver) = oneshot::channel();
+    admit_pending(&mut pending, test_job(1, settled_sender));
+
+    let (rejected_refine_sender, rejected_refine_receiver) = oneshot::channel();
+    admit_pending(
+        &mut pending,
+        test_job_with_work(1, VolumeRenderWork::Refine, rejected_refine_sender),
+    );
+    assert!(matches!(
+        rejected_refine_receiver.await.unwrap(),
+        Err(message) if message == SUPERSEDED_MESSAGE
+    ));
+
+    let (refine_sender, _refine_receiver) = oneshot::channel();
+    admit_pending(
+        &mut pending,
+        test_job_with_work(2, VolumeRenderWork::Refine, refine_sender),
+    );
+    let (interactive_sender, _interactive_receiver) = oneshot::channel();
+    admit_pending(
+        &mut pending,
+        test_job_with_work(
+            3,
+            VolumeRenderWork::Present(VolumeRenderIntent::Interactive),
+            interactive_sender,
+        ),
+    );
+
+    assert_eq!(pending.take_next().unwrap().session_id, SessionId(3));
+    assert_eq!(pending.take_next().unwrap().session_id, SessionId(1));
+    assert_eq!(pending.take_next().unwrap().session_id, SessionId(2));
+}
+
+#[tokio::test]
+async fn pending_session_bound_rejects_a_new_session_without_evicting_another() {
+    let mut pending = PendingJobs::default();
+    for session_id in 0..MAX_PENDING_SESSIONS as u64 {
+        let (sender, _receiver) = oneshot::channel();
+        admit_pending(&mut pending, test_job(session_id, sender));
+    }
+    let (sender, receiver) = oneshot::channel();
+    admit_pending(&mut pending, test_job(99, sender));
+
+    assert!(matches!(
+        receiver.await.unwrap(),
+        Err(message) if message == PENDING_SESSION_LIMIT_MESSAGE
+    ));
+    assert_eq!(pending.by_session.len(), MAX_PENDING_SESSIONS);
+    assert!(!pending.by_session.contains_key(&SessionId(99)));
+}
+
+#[test]
+fn xy_tile_windows_are_validated_before_rendering() {
+    assert_eq!(
+        parse_xy_tile_windows(Some("0:10:200,3:4.5:9")).unwrap(),
+        vec![(0, [10.0, 200.0]), (3, [4.5, 9.0])]
+    );
+    assert!(parse_xy_tile_windows(Some("0:200:10")).is_err());
+    assert!(parse_xy_tile_windows(Some("0:nan:10")).is_err());
+    assert!(parse_xy_tile_windows(Some("0:1")).is_err());
+}
+
+#[test]
+fn profile_channels_are_nonempty_numeric_and_deduplicated() {
+    assert_eq!(parse_profile_channels("3,1,3,0").unwrap(), vec![0, 1, 3]);
+    assert!(parse_profile_channels("").is_err());
+    assert!(parse_profile_channels("0,DAPI").is_err());
+}
+
+#[test]
+fn browser_dataset_names_are_stable_route_segments() {
+    assert!(is_dataset_name("cells3d"));
+    assert!(is_dataset_name("study_2026-09"));
+    assert!(!is_dataset_name(""));
+    assert!(!is_dataset_name("../cells"));
+    assert!(!is_dataset_name("cells/other"));
+    assert!(!is_dataset_name(&"a".repeat(65)));
+}
+
+#[test]
+fn frame_dataset_resolution_never_accepts_a_client_path() {
+    let datasets = HashMap::from([(
+        "cells3d".to_owned(),
+        PathBuf::from("/private/cells3d.ome.zarr"),
+    )]);
+    assert_eq!(
+        resolve_frame_dataset(&datasets, "cells3d").unwrap(),
+        PathBuf::from("/private/cells3d.ome.zarr")
+    );
+    assert_eq!(
+        resolve_frame_dataset(&datasets, "missing").unwrap_err().0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        resolve_frame_dataset(&datasets, "../cells3d")
+            .unwrap_err()
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[test]
+fn zarr_asset_paths_reject_non_normal_components_before_file_access() {
+    let root = Path::new("/tmp/newvolim-zarr-test-root");
+    assert!(zarr_asset_path(root, "../secret").is_err());
+    assert!(zarr_asset_path(root, "/etc/passwd").is_err());
+    assert!(zarr_asset_path(root, "").is_err());
+    assert!(zarr_asset_path(root, "c/0/0/0").is_err());
+}
+
+#[test]
+fn canonical_dataset_list_never_serializes_the_legacy_name_array() {
+    let json = serde_json::to_value(DatasetList {
+        records: Vec::new(),
+        legacy_datasets: vec!["alpha".into(), "zeta".into()],
+        sources: Vec::new(),
+        entries: Vec::new(),
+        metadata_keys: Vec::new(),
+        plates: Vec::new(),
+        catalog_revision: 0,
+        scan: CatalogScanStatus::default(),
+    })
+    .unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"records": [], "sources": [], "entries": [], "metadataKeys": [], "plates": [], "catalogRevision": 0, "scan": {"catalogRevision":0,"running":false,"mode":"incremental","phase":"idle","startedAtMs":null,"completedAtMs":null,"elapsedMs":null,"datasets":0,"metadataReused":0,"metadataLoaded":0}})
+    );
+    assert!(!json.to_string().contains("private"));
+}
+
+#[test]
+fn catalog_entries_round_trip_when_empty_overlay_lists_are_omitted() {
+    let entry = DatasetListEntry {
+        dataset_id: newvolim_protocol::DatasetId("image".into()),
+        name: "image".into(),
+        source_id: "source".into(),
+        path: vec!["image.ome.zarr".into()],
+        absolute_path: Some("/allowed/image.ome.zarr".into()),
+        overlay_of: None,
+        overlays: Vec::new(),
+        metadata: None,
+    };
+    let encoded = serde_json::to_string(&entry).unwrap();
+    assert!(!encoded.contains("overlays"));
+    let decoded: DatasetListEntry = serde_json::from_str(&encoded).unwrap();
+    assert!(decoded.overlays.is_empty());
+    assert_eq!(decoded.name, entry.name);
+}
+
+#[test]
+fn dataset_listing_follows_the_scanned_disk_hierarchy() {
+    let root = PathBuf::from("/data");
+    let datasets = HashMap::from([
+        ("alias".to_owned(), root.join("nested/sample.ome.zarr/0")),
+        ("top".to_owned(), root.join("top.zarr")),
+    ]);
+    let sources = vec![CatalogSourceConfig {
+        id: "data".into(),
+        display_name: "Data".into(),
+        root: Some(root),
+        writable: true,
+    }];
+    let entries = dataset_list_entries(&datasets, &sources);
+    assert_eq!(entries[0].name, "alias");
+    assert_eq!(entries[0].source_id, "data");
+    assert_eq!(entries[0].path, ["nested", "sample"]);
+    assert_eq!(entries[1].name, "top");
+    assert_eq!(entries[1].path, ["top"]);
+}
+
+#[test]
+fn catalog_directory_listing_includes_empty_folders_but_not_zarr_internals() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("project/empty")).unwrap();
+    std::fs::create_dir_all(root.path().join("project/image.ome.zarr/0/internal")).unwrap();
+    std::fs::create_dir_all(root.path().join("project/incomplete.ome.zarr/0/internal")).unwrap();
+    std::fs::create_dir_all(root.path().join("unrelated/raw/tree")).unwrap();
+    std::fs::write(
+        root.path().join("unrelated/raw/tree/image.tif"),
+        b"not a zarr",
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("project/image.ome.zarr/zarr.json"),
+        br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#,
+    )
+    .unwrap();
+    let directories = catalog_directories(root.path()).unwrap();
+    assert!(directories.contains(&vec!["project".into()]));
+    assert!(directories.contains(&vec!["project".into(), "empty".into()]));
+    assert!(!directories
+        .iter()
+        .any(|path| path.iter().any(|part| part == "0")));
+    assert!(!directories
+        .iter()
+        .any(|path| path.iter().any(|part| part.ends_with(".zarr"))));
+    assert!(!directories.iter().any(|path| path[0] == "unrelated"));
+    assert!(catalog_directory(
+        root.path(),
+        &["project".into(), "incomplete.ome.zarr".into(), "0".into()]
+    )
+    .is_err());
+}
+
+#[test]
+fn catalog_moves_never_replace_an_existing_destination() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source.ome.zarr");
+    let destination = root.path().join("destination/source.ome.zarr");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir_all(&destination).unwrap();
+    assert!(move_catalog_paths(&[(source.clone(), destination.clone())]).is_err());
+    assert!(source.is_dir());
+    assert!(destination.is_dir());
+    assert!(validate_catalog_components(&["..".into()]).is_err());
+    assert!(validate_catalog_components(&["a/b".into()]).is_err());
+}
+
+#[test]
+fn dataset_listing_publishes_an_06_scene_once_but_keeps_native_sources_registered() {
+    let root = tempfile::tempdir().unwrap();
+    let container = root.path().join("ceh37.ome.zarr");
+    let dic = container.join("DIC");
+    let gfp = container.join("GFP");
+    let derived = container.join("GFPmax");
+    for path in [&dic, &gfp, &derived] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    std::fs::write(
+        container.join("zarr.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": {"ome": {"version": "0.6", "scene": {
+                "coordinateSystems": [],
+                "coordinateTransformations": [
+                    {"type": "identity", "input": {"path": "DIC"}, "output": {"name": "recording"}},
+                    {"type": "identity", "input": {"path": "GFP"}, "output": {"name": "recording"}}
+                ]
+            }}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let datasets = HashMap::from([
+        ("ceh37-DIC".to_owned(), dic.clone()),
+        ("ceh37-GFP".to_owned(), gfp.clone()),
+        ("ceh37-GFPmax".to_owned(), derived.clone()),
+    ]);
+    let sources = vec![CatalogSourceConfig {
+        id: "test".into(),
+        display_name: "Test".into(),
+        root: Some(root.path().to_owned()),
+        writable: true,
+    }];
+
+    let entries = dataset_list_entries(&datasets, &sources);
+
+    assert_eq!(datasets.len(), 3, "native image routes remain addressable");
+    assert_eq!(entries.len(), 1, "the scene is one catalog image");
+    assert_eq!(entries[0].name, "ceh37-DIC");
+    assert_eq!(entries[0].path, ["ceh37"]);
+    assert_eq!(entries[0].absolute_path.as_deref(), container.to_str());
+}
+
+#[test]
+fn dataset_listing_treats_an_older_ost_imageset_as_one_image() {
+    let root = tempfile::tempdir().unwrap();
+    let container = root.path().join("embryo.ome.zarr");
+    let dic = container.join("DIC");
+    let rfp = container.join("RFP");
+    let projection = container.join("RFPmax");
+    for path in [&dic, &rfp, &projection] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    std::fs::write(
+        container.join("zarr.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": {
+                "ome": {"version": "0.5"},
+                "img2omezarr": {"ost": {"recording": "embryo", "images": [
+                    {"path": "DIC", "derived": false},
+                    {"path": "RFP", "derived": false},
+                    {"path": "RFPmax", "derived": true}
+                ]}}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let datasets = HashMap::from([
+        ("embryo-DIC".to_owned(), dic),
+        ("embryo-RFP".to_owned(), rfp),
+        ("embryo-RFPmax".to_owned(), projection),
+    ]);
+    let sources = vec![CatalogSourceConfig {
+        id: "test".into(),
+        display_name: "Test".into(),
+        root: Some(root.path().to_owned()),
+        writable: true,
+    }];
+
+    let entries = dataset_list_entries(&datasets, &sources);
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "embryo-DIC");
+    assert_eq!(entries[0].path, ["embryo"]);
+}
+
+#[tokio::test]
+async fn the_access_gate_enforces_the_policy_readonly_accounts_and_audit() {
+    let (render_queue, _receiver) = mpsc::channel(1);
+    let (jobs, _) = test_services();
+    let root = tempfile::tempdir().unwrap();
+    let auth = AuthStore::open(&root.path().join("auth.sqlite3"), true, false, 1).unwrap();
+    auth.add_user("viewer", "password1", true).unwrap();
+    auth.add_user("editor", "password2", false).unwrap();
+    let state = AppState {
+        catalog: test_catalog(HashMap::new(), HashMap::new()),
+        catalog_scan: CatalogScanCoordinator::default(),
+        registry_config: RegistryConfig::default(),
+        render_queue,
+        next_session_id: Arc::new(AtomicU64::new(1)),
+        sessions: SessionStore::default(),
+        annotations: AnnotationStore::default(),
+        features: FeatureStore::default(),
+        uploads: test_uploads(),
+        jobs,
+        auth: auth.clone(),
+        model_catalog: ModelCatalog::default(),
+        sam: None,
+        sam_masks: SamMaskStore::default(),
+        annotation_snapshots: AnnotationSnapshotStore::default(),
+        movies: MovieStore::default(),
+        views: ViewStore::default(),
+    };
+    let app = app_router(state, Vec::new(), None);
+    let call = |method: &str, uri: &str, headers: Option<&HeaderMap>| {
+        let mut request = Request::builder().method(method).uri(uri);
+        if let Some(headers) = headers {
+            for (name, value) in headers {
+                request = request.header(name, value);
+            }
+        }
+        let body = if method == "GET" {
+            Body::empty()
+        } else {
+            Body::from("{}")
+        };
+        app.clone().oneshot(
+            request
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .unwrap(),
+        )
+    };
+    // Public operations need no session; others do.
+    assert_eq!(
+        call("GET", "/v1/auth/session", None)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call("GET", "/v1/datasets", None).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let viewer = auth_store_test_headers(&auth.login("viewer", "password1").unwrap().1);
+    assert_eq!(
+        call("GET", "/v1/datasets", Some(&viewer))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    // Read-only: no jobs, no data changes; display state is fine to reach its handler.
+    let refused = call("POST", "/v1/jobs", Some(&viewer)).await.unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let body = axum::body::to_bytes(refused.into_body(), 4096)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("jobs.submit"));
+    for (method, uri) in [
+        ("POST", "/v1/jobs/x/retry"),
+        ("POST", "/v1/datasets/rescan"),
+        ("POST", "/v1/datasets/d/annotations"),
+        ("PATCH", "/v1/datasets/d/objects/o/review"),
+    ] {
+        assert_eq!(
+            call(method, uri, Some(&viewer)).await.unwrap().status(),
+            StatusCode::FORBIDDEN,
+            "{method} {uri}"
+        );
+    }
+    assert_ne!(
+        call("POST", "/v1/datasets/d/settings", Some(&viewer))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // A full account passes the gate, and the audited operation is logged before it runs.
+    let editor = auth_store_test_headers(&auth.login("editor", "password2").unwrap().1);
+    assert_ne!(
+        call("POST", "/v1/datasets/rescan", Some(&editor))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let audited: i64 = rusqlite::Connection::open(root.path().join("auth.sqlite3"))
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_events WHERE actor='editor' AND action='op:datasets.rescan'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+    assert_eq!(audited, 1);
+
+    // The policy endpoint tells each account what it may do.
+    let policy = call("GET", "/v1/auth/policy", Some(&viewer)).await.unwrap();
+    let body = axum::body::to_bytes(policy.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let policy: Vec<OperationPolicy> = serde_json::from_slice(&body).unwrap();
+    let submit = policy.iter().find(|op| op.name == "jobs.submit").unwrap();
+    assert!(!submit.allowed && submit.audited);
+}
+
+fn auth_store_test_headers(cookies: &[String]) -> HeaderMap {
+    let pairs: Vec<&str> = cookies
+        .iter()
+        .map(|cookie| cookie.split(';').next().unwrap())
+        .collect();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::COOKIE,
+        HeaderValue::from_str(&pairs.join("; ")).unwrap(),
+    );
+    let csrf = pairs
+        .iter()
+        .find_map(|pair| pair.strip_prefix("rozt_csrf="))
+        .unwrap();
+    headers.insert(
+        auth_store::CSRF_HEADER_NAME,
+        HeaderValue::from_str(csrf).unwrap(),
+    );
+    headers
+}
+
+#[tokio::test]
+async fn segment_map_routes_split_redo_detach_and_list_fragments() {
+    let dataset = feature_store::segment_map_split_fixture();
+    let (render_queue, _receiver) = mpsc::channel(1);
+    let (jobs, auth) = test_services();
+    let state = AppState {
+        catalog: test_catalog(
+            HashMap::from([("em".to_owned(), dataset.path().to_owned())]),
+            HashMap::new(),
+        ),
+        catalog_scan: CatalogScanCoordinator::default(),
+        registry_config: RegistryConfig::default(),
+        render_queue,
+        next_session_id: Arc::new(AtomicU64::new(1)),
+        sessions: SessionStore::default(),
+        annotations: AnnotationStore::default(),
+        features: FeatureStore::default(),
+        uploads: test_uploads(),
+        jobs,
+        auth,
+        model_catalog: ModelCatalog::default(),
+        sam: None,
+        sam_masks: SamMaskStore::default(),
+        annotation_snapshots: AnnotationSnapshotStore::default(),
+        movies: MovieStore::default(),
+        views: ViewStore::default(),
+    };
+    let app = app_router(state, Vec::new(), None);
+    let call = |method: &'static str, uri: String, body: Option<serde_json::Value>| {
+        let app = app.clone();
+        async move {
+            let mut request = Request::builder().method(method).uri(uri);
+            if body.is_some() {
+                request = request.header(header::CONTENT_TYPE, "application/json");
+            }
+            let body = body.map_or_else(Body::empty, |json| Body::from(json.to_string()));
+            let response = app.oneshot(request.body(body).unwrap()).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (status, bytes)
+        }
+    };
+    let json = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).unwrap();
+    let base = "/v1/datasets/em/labels/frag";
+
+    let (status, body) = call("GET", format!("{base}/segment-map/segments/10"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&body)["fragmentCount"], 5);
+
+    let split = |expected: u64| {
+        Some(serde_json::json!({
+            "expectedRevision": expected, "segment": 10,
+            "seedsA": [[0, 0, 0]], "seedsB": [4]
+        }))
+    };
+    let (status, body) = call("POST", format!("{base}/segment-map/split"), split(0)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let body = json(&body);
+    assert_eq!(
+        (body["segmentA"].as_u64(), body["segmentB"].as_u64()),
+        (Some(10), Some(11))
+    );
+    assert_eq!(
+        (body["fragmentsA"].as_u64(), body["fragmentsB"].as_u64()),
+        (Some(2), Some(3))
+    );
+    assert_eq!(body["status"]["revision"], 1);
+    assert_eq!(body["status"]["regionGraph"], true);
+    let (status, _) = call("POST", format!("{base}/segment-map/split"), split(0)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, body) = call(
+        "POST",
+        format!("{base}/segment-map/undo"),
+        Some(serde_json::json!({"expectedRevision": 1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&body)["status"]["canRedo"], true);
+    let (status, _) = call(
+        "POST",
+        format!("{base}/segment-map/redo"),
+        Some(serde_json::json!({"expectedRevision": 1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, body) = call(
+        "POST",
+        format!("{base}/segment-map/redo"),
+        Some(serde_json::json!({"expectedRevision": 2})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = json(&body);
+    assert_eq!(
+        (body["edit"]["op"].as_str(), body["edit"]["redoes"].as_u64()),
+        (Some("redo"), Some(2))
+    );
+    assert_eq!(body["status"]["canRedo"], false);
+
+    let (status, body) = call("GET", format!("{base}/value?x=5&y=0"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&body)["id"], 11);
+
+    // detach fragment 1 (voxel z=0, y=2, x=1) out of segment 10
+    let (status, body) = call(
+        "POST",
+        format!("{base}/segment-map/detach"),
+        Some(serde_json::json!({"expectedRevision": 3, "point": [0, 2, 1]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(json(&body)["edit"]["segments"], serde_json::json!([12]));
+    let (status, body) = call("GET", format!("{base}/segment-map/segments/10"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&body)["fragments"], serde_json::json!([2]));
+    let (status, _) = call(
+        "POST",
+        format!("{base}/segment-map/detach"),
+        Some(serde_json::json!({"expectedRevision": 4, "fragment": 2})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "2 is alone in segment 10 now"
+    );
+
+    // show-fragments tiles
+    let (status, body) = call(
+        "GET",
+        format!("{base}/tiles/xy/0/0/0/0?outline=true&fragments=true&segmentMapRevision=4"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert!(body.starts_with(b"\x89PNG"));
+}
+
+#[tokio::test]
+async fn segment_map_routes_merge_refuse_stale_revisions_and_undo() {
+    let dataset = feature_store::segment_map_fixture(true);
+    let (render_queue, _receiver) = mpsc::channel(1);
+    let (jobs, auth) = test_services();
+    let state = AppState {
+        catalog: test_catalog(
+            HashMap::from([("em".to_owned(), dataset.path().to_owned())]),
+            HashMap::new(),
+        ),
+        catalog_scan: CatalogScanCoordinator::default(),
+        registry_config: RegistryConfig::default(),
+        render_queue,
+        next_session_id: Arc::new(AtomicU64::new(1)),
+        sessions: SessionStore::default(),
+        annotations: AnnotationStore::default(),
+        features: FeatureStore::default(),
+        uploads: test_uploads(),
+        jobs,
+        auth,
+        model_catalog: ModelCatalog::default(),
+        sam: None,
+        sam_masks: SamMaskStore::default(),
+        annotation_snapshots: AnnotationSnapshotStore::default(),
+        movies: MovieStore::default(),
+        views: ViewStore::default(),
+    };
+    let app = app_router(state, Vec::new(), None);
+    let call = |method: &'static str, uri: String, body: Option<serde_json::Value>| {
+        let app = app.clone();
+        async move {
+            let mut request = Request::builder().method(method).uri(uri);
+            if body.is_some() {
+                request = request.header(header::CONTENT_TYPE, "application/json");
+            }
+            let body = body.map_or_else(Body::empty, |json| Body::from(json.to_string()));
+            let response = app.oneshot(request.body(body).unwrap()).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (status, bytes)
+        }
+    };
+    let json = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).unwrap();
+    let base = "/v1/datasets/em/labels/frag";
+
+    let (status, body) = call("GET", format!("{base}/segment-map"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = json(&body);
+    assert_eq!(
+        (body["present"].as_bool(), body["revision"].as_u64()),
+        (Some(true), Some(0))
+    );
+
+    let (status, body) = call("GET", format!("{base}/value?x=4&y=1"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = json(&body);
+    assert_eq!(
+        (body["id"].as_u64(), body["fragment"].as_u64()),
+        (Some(10), Some(2))
+    );
+
+    let merge =
+        |expected: u64| Some(serde_json::json!({"expectedRevision": expected, "a": 20, "b": 30}));
+    let (status, body) = call("POST", format!("{base}/segment-map/merge"), merge(0)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let body = json(&body);
+    assert_eq!(body["status"]["revision"], 1);
+    assert_eq!(body["edit"]["op"], "merge");
+    assert_eq!(body["edit"]["segments"], serde_json::json!([20, 30]));
+
+    let (status, _) = call("POST", format!("{base}/segment-map/merge"), merge(0)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = call(
+        "POST",
+        format!("{base}/segment-map/merge"),
+        Some(serde_json::json!({"expectedRevision": 1, "a": 20, "b": 20})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // The tile route accepts the map revision as its cache identity.
+    let (status, body) = call(
+        "GET",
+        format!("{base}/tiles/xy/0/0/0/0?outline=true&segmentMapRevision=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert!(body.starts_with(b"\x89PNG"));
+
+    let (status, _) = call(
+        "POST",
+        format!("{base}/segment-map/undo"),
+        Some(serde_json::json!({"expectedRevision": 0})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, body) = call(
+        "POST",
+        format!("{base}/segment-map/undo"),
+        Some(serde_json::json!({"expectedRevision": 1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = json(&body);
+    assert_eq!(
+        (
+            body["status"]["revision"].as_u64(),
+            body["edit"]["undoes"].as_u64()
+        ),
+        (Some(2), Some(1))
+    );
+    assert_eq!(body["status"]["canUndo"], false);
+}
+
+#[tokio::test]
+async fn cors_allows_only_configured_origins_on_discovery_and_chunk_routes() {
+    let (render_queue, _receiver) = mpsc::channel(1);
+    let (jobs, auth) = test_services();
+    let state = AppState {
+        catalog: test_catalog(
+            HashMap::from([(
+                "cells3d".to_owned(),
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../test-data/cells3d-anisotropic.ome.zarr")
+                    .canonicalize()
+                    .unwrap(),
+            )]),
+            HashMap::new(),
+        ),
+        catalog_scan: CatalogScanCoordinator::default(),
+        registry_config: RegistryConfig::default(),
+        render_queue,
+        next_session_id: Arc::new(AtomicU64::new(1)),
+        sessions: SessionStore::default(),
+        annotations: AnnotationStore::default(),
+        features: FeatureStore::default(),
+        uploads: test_uploads(),
+        jobs,
+        auth,
+        model_catalog: ModelCatalog::default(),
+        sam: None,
+        sam_masks: SamMaskStore::default(),
+        annotation_snapshots: AnnotationSnapshotStore::default(),
+        movies: MovieStore::default(),
+        views: ViewStore::default(),
+    };
+    let app = app_router(
+        state,
+        vec![HeaderValue::from_static("https://viewer.example")],
+        None,
+    );
+    let allowed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/datasets")
+                .header(header::ORIGIN, "https://viewer.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), StatusCode::OK);
+    assert_eq!(
+        allowed.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+        Some(&HeaderValue::from_static("https://viewer.example"))
+    );
+
+    let chunk = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/datasets/cells3d/zarr/zarr.json")
+                .header(header::ORIGIN, "https://viewer.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chunk.status(), StatusCode::OK);
+    assert_eq!(
+        chunk.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+        Some(&HeaderValue::from_static("https://viewer.example"))
+    );
+    assert_eq!(
+        chunk.headers().get(header::CONTENT_TYPE),
+        Some(&HeaderValue::from_static("application/json"))
+    );
+
+    let denied = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/datasets")
+                .header(header::ORIGIN, "https://untrusted.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::OK);
+    assert!(denied
+        .headers()
+        .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        .is_none());
+}
+
+#[tokio::test]
+async fn loopback_routes_expose_only_named_dataset_metadata_and_normal_assets() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-data/cells3d-anisotropic.ome.zarr")
+        .canonicalize()
+        .unwrap();
+    let (render_queue, _receiver) = mpsc::channel(1);
+    let (jobs, auth) = test_services();
+    let app = app_router(
+        AppState {
+            catalog: test_catalog(
+                HashMap::from([("cells3d".to_owned(), root)]),
+                HashMap::new(),
+            ),
+            catalog_scan: CatalogScanCoordinator::default(),
+            registry_config: RegistryConfig::default(),
+            render_queue,
+            next_session_id: Arc::new(AtomicU64::new(1)),
+            sessions: SessionStore::default(),
+            annotations: AnnotationStore::default(),
+            features: FeatureStore::default(),
+            uploads: test_uploads(),
+            jobs,
+            auth,
+            model_catalog: ModelCatalog::default(),
+            sam: None,
+            sam_masks: SamMaskStore::default(),
+            annotation_snapshots: AnnotationSnapshotStore::default(),
+            movies: MovieStore::default(),
+            views: ViewStore::default(),
+        },
+        vec![],
+        None,
+    );
+
+    let discovery = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/datasets")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(discovery.status(), StatusCode::OK);
+    let discovery = to_bytes(discovery.into_body(), 4 * 1024).await.unwrap();
+    assert_eq!(discovery.as_ref(), br#"{"datasets":["cells3d"]}"#);
+
+    let metadata = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/datasets/cells3d/zarr/zarr.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metadata.status(), StatusCode::OK);
+    assert_eq!(
+        metadata.headers().get(header::CONTENT_TYPE),
+        Some(&HeaderValue::from_static("application/json"))
+    );
+    let metadata = to_bytes(metadata.into_body(), MAX_ZARR_ASSET_BYTES as usize)
+        .await
+        .unwrap();
+    assert!(std::str::from_utf8(&metadata)
+        .unwrap()
+        .contains("multiscales"));
+
+    for route in [
+        "/v1/datasets/missing/zarr/zarr.json",
+        "/v1/datasets/cells3d/zarr/../Cargo.toml",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(route).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_ne!(
+            response.status(),
+            StatusCode::OK,
+            "unsafe route {route} was served"
+        );
+    }
+}
+
+/// With `--page-dir` the built page is served from the API's own origin: `/` is the
+/// directory's `index.html`, its assets resolve beside it, API routes still win, unknown
+/// paths are 404, and without the option `/` is 404 as before.
+#[tokio::test]
+async fn page_dir_serves_the_built_page_beside_the_api() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-data/cells3d-anisotropic.ome.zarr")
+        .canonicalize()
+        .unwrap();
+    let page = tempfile::tempdir().unwrap();
+    std::fs::write(
+        page.path().join("index.html"),
+        "<title>newvolim page</title>",
+    )
+    .unwrap();
+    std::fs::write(page.path().join("app.js"), "window.newvolim = 1;").unwrap();
+    let state = || {
+        let (render_queue, _receiver) = mpsc::channel(1);
+        let (jobs, auth) = test_services();
+        AppState {
+            catalog: test_catalog(
+                HashMap::from([("cells3d".to_owned(), root.clone())]),
+                HashMap::new(),
+            ),
+            catalog_scan: CatalogScanCoordinator::default(),
+            registry_config: RegistryConfig::default(),
+            render_queue,
+            next_session_id: Arc::new(AtomicU64::new(1)),
+            sessions: SessionStore::default(),
+            annotations: AnnotationStore::default(),
+            features: FeatureStore::default(),
+            uploads: test_uploads(),
+            jobs,
+            auth,
+            model_catalog: ModelCatalog::default(),
+            sam: None,
+            sam_masks: SamMaskStore::default(),
+            annotation_snapshots: AnnotationSnapshotStore::default(),
+            movies: MovieStore::default(),
+            views: ViewStore::default(),
+        }
+    };
+    let get = |app: Router, uri: &str| {
+        let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let content_type = response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .map(|value| value.to_str().unwrap().to_owned());
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (
+                status,
+                content_type,
+                String::from_utf8_lossy(&body).into_owned(),
+            )
+        }
+    };
+
+    let app = app_router(state(), vec![], Some(page.path().to_path_buf()));
+    let (status, content_type, body) = get(app.clone(), "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(content_type.as_deref(), Some("text/html"));
+    assert_eq!(body, "<title>newvolim page</title>");
+    let (status, content_type, body) = get(app.clone(), "/app.js").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        content_type
+            .as_deref()
+            .unwrap()
+            .starts_with("text/javascript"),
+        "{content_type:?}"
+    );
+    assert_eq!(body, "window.newvolim = 1;");
+    let (status, _, body) = get(app.clone(), "/v1/datasets").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "API routes take precedence over files"
+    );
+    assert!(body.contains("cells3d"));
+    let (status, _, _) = get(app.clone(), "/missing.js").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = get(app, "/../Cargo.toml").await;
+    assert_ne!(status, StatusCode::OK, "no path escapes the page directory");
+
+    let bare = app_router(state(), vec![], None);
+    let (status, _, _) = get(bare, "/").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "no page without --page-dir");
+}
+
+/// The settings route reads and writes the session's depth scale, refuses a scale outside
+/// the session's bounds without changing it, and the scale then reaches the browser plan.
+#[tokio::test]
+async fn settings_route_sets_the_depth_scale_the_plan_renders_with() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-data/cells3d-anisotropic.ome.zarr")
+        .canonicalize()
+        .unwrap();
+    let (render_queue, _receiver) = mpsc::channel(1);
+    let (jobs, auth) = test_services();
+    let state = AppState {
+        catalog: test_catalog(
+            HashMap::from([("cells3d".to_owned(), root)]),
+            HashMap::new(),
+        ),
+        catalog_scan: CatalogScanCoordinator::default(),
+        registry_config: RegistryConfig::default(),
+        render_queue,
+        next_session_id: Arc::new(AtomicU64::new(1)),
+        sessions: SessionStore::default(),
+        annotations: AnnotationStore::default(),
+        features: FeatureStore::default(),
+        uploads: test_uploads(),
+        jobs,
+        auth,
+        model_catalog: ModelCatalog::default(),
+        sam: None,
+        sam_masks: SamMaskStore::default(),
+        annotation_snapshots: AnnotationSnapshotStore::default(),
+        movies: MovieStore::default(),
+        views: ViewStore::default(),
+    };
+    let app = app_router(state, vec![], None);
+    let call = |app: Router, method: &str, uri: &str, body: Option<String>| {
+        let mut request = Request::builder().method(method).uri(uri);
+        if body.is_some() {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+        }
+        let request = request
+            .body(body.map(Body::from).unwrap_or_else(Body::empty))
+            .unwrap();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 24)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+    };
+    let (status, body) = call(app.clone(), "GET", "/v1/datasets/cells3d/settings", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({"depthScale": 1.0, "timepoint": 0, "timepointCount": 1})
+    );
+    let (status, plan_body) = call(
+        app.clone(),
+        "GET",
+        "/v1/datasets/cells3d/portable/plan?width=32&height=24",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let plan_at_one: serde_json::Value = serde_json::from_str(&plan_body).unwrap();
+    assert_eq!(
+        plan_at_one["camera"]["forwardZyx"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(
+        plan_body.len() < 20_000,
+        "the plan should carry a fitted camera, not 768 pixel rays"
+    );
+    let (status, oriented_body) = call(
+            app.clone(), "GET",
+            "/v1/datasets/cells3d/portable/plan?width=32&height=24&orientation=0,-0.47942555,0,0.87758255",
+            None,
+        ).await;
+    assert_eq!(status, StatusCode::OK, "{oriented_body}");
+    let oriented: serde_json::Value = serde_json::from_str(&oriented_body).unwrap();
+    assert_ne!(
+        oriented["camera"]["originZyx"],
+        plan_at_one["camera"]["originZyx"]
+    );
+    let (status, focused_body) = call(
+        app.clone(),
+        "GET",
+        "/v1/datasets/cells3d/portable/plan?width=32&height=24&focusXyz=0.25,0.5,0.75",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{focused_body}");
+    let focused: serde_json::Value = serde_json::from_str(&focused_body).unwrap();
+    assert_ne!(
+        focused["camera"]["originZyx"],
+        plan_at_one["camera"]["originZyx"]
+    );
+    let (status, body) = call(
+        app.clone(),
+        "POST",
+        "/v1/datasets/cells3d/settings",
+        Some(r#"{"depthScale": 2.5}"#.into()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({"depthScale": 2.5, "timepoint": 0, "timepointCount": 1})
+    );
+    let (status, body) = call(
+        app.clone(),
+        "POST",
+        "/v1/datasets/cells3d/settings",
+        Some(r#"{"depthScale": 0}"#.into()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (_, body) = call(app.clone(), "GET", "/v1/datasets/cells3d/settings", None).await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["depthScale"],
+        2.5,
+        "a refused write leaves the old scale"
+    );
+    let plan_at_two_and_a_half: serde_json::Value = serde_json::from_str(
+        &call(
+            app.clone(),
+            "GET",
+            "/v1/datasets/cells3d/portable/plan?width=32&height=24",
+            None,
+        )
+        .await
+        .1,
+    )
+    .unwrap();
+    let ratio = plan_at_two_and_a_half["opacityReference"].as_f64().unwrap()
+        / plan_at_one["opacityReference"].as_f64().unwrap();
+    assert!(
+        (ratio - 2.5).abs() < 1e-4,
+        "the plan's opacity reference scales: {ratio}"
+    );
+    let (status, body) = call(
+        app.clone(),
+        "POST",
+        "/v1/datasets/cells3d/settings",
+        Some(r#"{"depthScale":100}"#.into()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let plan_at_hundred: serde_json::Value = serde_json::from_str(
+        &call(
+            app.clone(),
+            "GET",
+            "/v1/datasets/cells3d/portable/plan?width=32&height=24",
+            None,
+        )
+        .await
+        .1,
+    )
+    .unwrap();
+    let ratio = plan_at_hundred["opacityReference"].as_f64().unwrap()
+        / plan_at_one["opacityReference"].as_f64().unwrap();
+    assert!(
+        (ratio - 100.0).abs() < 1e-3,
+        "the plan reaches the slider maximum: {ratio}"
+    );
+    let (status, _) = call(
+        app,
+        "POST",
+        "/v1/datasets/cells3d/settings",
+        Some(r#"{"depthScale":100.01}"#.into()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn trace_graph_overlay_saves_without_modifying_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.ome.zarr");
+    let overlay = temp.path().join("review.ome.zarr");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir_all(&overlay).unwrap();
+    // Self-contained metadata fixture: revision binding must not depend on optional test downloads.
+    std::fs::write(source.join("zarr.json"),r#"{"zarr_format":3,"node_type":"group","attributes":{"ome":{"version":"0.5","multiscales":[{"axes":[{"name":"z","type":"space","unit":"micrometer"},{"name":"y","type":"space","unit":"micrometer"},{"name":"x","type":"space","unit":"micrometer"}],"datasets":[{"path":"0","coordinateTransformations":[{"type":"scale","scale":[7,3,2]}]}]}]}}}"#).unwrap();
+    std::fs::create_dir_all(source.join("0")).unwrap();
+    std::fs::write(source.join("0/zarr.json"),r#"{"zarr_format":3,"node_type":"array","shape":[8,32,32],"data_type":"uint16","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[8,32,32]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0,"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"attributes":{}}"#).unwrap();
+    std::fs::write(overlay.join("zarr.json"),serde_json::to_vec(&serde_json::json!({"zarr_format":3,"node_type":"group","attributes":{"overlay":{"version":1,"source":source}}})).unwrap()).unwrap();
+    let (render_queue, _receiver) = mpsc::channel(1);
+    let (jobs, auth) = test_services();
+    let state = AppState {
+        catalog: test_catalog(
+            HashMap::from([("review".into(), source.clone())]),
+            HashMap::from([("review".into(), overlay.clone())]),
+        ),
+        catalog_scan: CatalogScanCoordinator::default(),
+        registry_config: RegistryConfig::default(),
+        render_queue,
+        next_session_id: Arc::new(AtomicU64::new(1)),
+        sessions: SessionStore::default(),
+        annotations: AnnotationStore::default(),
+        features: FeatureStore::default(),
+        uploads: test_uploads(),
+        jobs,
+        auth,
+        model_catalog: ModelCatalog::default(),
+        sam: None,
+        sam_masks: SamMaskStore::default(),
+        annotation_snapshots: AnnotationSnapshotStore::default(),
+        movies: MovieStore::default(),
+        views: ViewStore::default(),
+    };
+    assert_eq!(annotation_dataset(&state, "review").unwrap(), overlay);
+    // No prior image request: the layer must bind the image revision rather than the overlay's metadata.
+    let layer = create_annotation_layer(
+        State(state.clone()),
+        AxumPath("review".into()),
+        Json(AnnotationLayerCreateRequest {
+            name: "network".into(),
+            kind: newvolim_protocol::AnnotationLayerKind::Annotation,
+            coordinate_system: None,
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    let revision = state.sessions.revision_for("review", &source).unwrap();
+    assert_eq!(layer.source_revision, revision);
+    let semantic=serde_json::from_value(serde_json::json!({"kind":"graph","data":{
+            "graphId":"trace","coordinateSystem":{"id":"native","datasetId":"review","sourceRevision":revision,"axes":["x","y","z"],"units":[null,null,null],"space":"levelZeroVoxelCenter"},
+            "nodes":[{"id":"0","position":[1.,2.,3.]},{"id":"1","position":[4.,5.,6.]}],"edges":[{"id":"edge","source":"0","target":"1"}]
+        }})).unwrap();
+    let item = QuPathAnnotation {
+        semantic: Some(semantic),
+        locked: true,
+        ..Default::default()
+    };
+    let _ = add_annotation(
+        State(state.clone()),
+        AxumPath(("review".into(), layer.id)),
+        Json(item),
+    )
+    .await
+    .unwrap();
+    let saved = save_annotation_layer(State(state), AxumPath(("review".into(), layer.id)))
+        .await
+        .unwrap()
+        .0;
+    assert!(Path::new(&saved).starts_with(&overlay));
+    assert!(overlay
+        .join("annotations/network/annotations.geojson")
+        .is_file());
+    assert!(!source.join("annotations").exists());
+    assert!(revision.ends_with(&zarr_metadata_revision(&source).unwrap()));
+}
+
+#[tokio::test]
+async fn annotation_routes_edit_geojson_and_project_into_the_3d_camera() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-data/cells3d-anisotropic.ome.zarr")
+        .canonicalize()
+        .unwrap();
+    let (render_queue, _receiver) = mpsc::channel(1);
+    let (jobs, auth) = test_services();
+    let state = AppState {
+        catalog: test_catalog(HashMap::from([("cells3d".into(), root)]), HashMap::new()),
+        catalog_scan: CatalogScanCoordinator::default(),
+        registry_config: RegistryConfig::default(),
+        render_queue,
+        next_session_id: Arc::new(AtomicU64::new(1)),
+        sessions: SessionStore::default(),
+        annotations: AnnotationStore::default(),
+        features: FeatureStore::default(),
+        uploads: test_uploads(),
+        jobs,
+        auth,
+        model_catalog: ModelCatalog::default(),
+        sam: None,
+        sam_masks: SamMaskStore::default(),
+        annotation_snapshots: AnnotationSnapshotStore::default(),
+        movies: MovieStore::default(),
+        views: ViewStore::default(),
+    };
+    let app = app_router(state, vec![], None);
+    let call = |app: Router, method: &str, uri: String, body: Option<String>| {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body.map(Body::from).unwrap_or_else(Body::empty))
+            .unwrap();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            (status, bytes)
+        }
+    };
+    let prefix = "/v1/datasets/cells3d/annotations";
+    let (status, layer) = call(
+        app.clone(),
+        "POST",
+        prefix.into(),
+        Some(r#"{"name":"test"}"#.into()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let layer: AnnotationLayer = serde_json::from_slice(&layer).unwrap();
+    let uri = format!("{prefix}/{}", layer.id);
+    let mut point = QuPathAnnotation::point(8.0, 8.0, newvolim_scene::qupath::Plane::at(1, 0));
+    point.z_extent = 2;
+    let (status, stored) = call(
+        app.clone(),
+        "POST",
+        uri.clone(),
+        Some(serde_json::to_string(&point).unwrap()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&stored)
+    );
+    let stored: QuPathAnnotation = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(stored.id, 1);
+    let (status, exported) = call(app.clone(), "GET", format!("{uri}/geojson"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(qupath_geojson::parse(&exported).unwrap().len(), 1);
+    let (status, projection) = call(
+        app.clone(),
+        "GET",
+        format!("{prefix}/projection?width=64&height=48"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&projection)
+    );
+    let words: Vec<u32> = serde_json::from_slice(&projection).unwrap();
+    assert!(!words.is_empty());
+    assert_eq!(words.len() % 13, 0);
+    assert!(
+        words.len() >= 39,
+        "a Z span projects its start, end and connector"
+    );
+    let (status, hidden) = call(
+        app.clone(),
+        "PUT",
+        format!("{uri}/visibility"),
+        Some(r#"{"visible":false}"#.into()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !serde_json::from_slice::<AnnotationLayer>(&hidden)
+            .unwrap()
+            .visible
+    );
+    let (status, projection) = call(
+        app.clone(),
+        "GET",
+        format!("{prefix}/projection?width=64&height=48"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(serde_json::from_slice::<Vec<u32>>(&projection)
+        .unwrap()
+        .is_empty());
+    let (status, _) = call(
+        app.clone(),
+        "PUT",
+        format!("{uri}/visibility"),
+        Some(r#"{"visible":true}"#.into()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(app.clone(), "DELETE", format!("{uri}/{}", stored.id), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, projection) = call(
+        app.clone(),
+        "GET",
+        format!("{prefix}/projection?width=64&height=48"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(serde_json::from_slice::<Vec<u32>>(&projection)
+        .unwrap()
+        .is_empty());
+    let (status, _) = call(app.clone(), "DELETE", uri.clone(), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, layers) = call(app, "GET", prefix.into(), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(serde_json::from_slice::<Vec<AnnotationLayer>>(&layers)
+        .unwrap()
+        .is_empty());
+}
+
+/// A socket frame request carries the ray-distance PFM only when it asks (`depth: true`);
+/// the page never asks, which saves 888 KB of base64 per pane-sized frame.
+#[test]
+fn socket_frame_requests_ask_for_depth_explicitly() {
+    let plain = serde_json::from_str::<SocketRequest>(
+        r#"{"dataset":"d","width":2,"height":1,"requestId":1,"view":"volume"}"#,
+    )
+    .unwrap();
+    let SocketRequest::Frame(plain) = plain else {
+        panic!("a frame request")
+    };
+    assert!(!plain.depth);
+    let with = serde_json::from_str::<SocketRequest>(
+        r#"{"dataset":"d","width":2,"height":1,"requestId":1,"view":"volume","depth":true}"#,
+    )
+    .unwrap();
+    let SocketRequest::Frame(with) = with else {
+        panic!("a frame request")
+    };
+    assert!(with.depth);
+    // The socket branch drops the PFM unless asked: pinned by reading the branch itself.
+    let source = include_str!("main.rs");
+    let branch = &source[source.find("let wants_depth = request.depth;").unwrap()..];
+    assert!(branch[..600].contains("rendered.ray_distance_pfm = None;"));
+}
+
+#[tokio::test]
+async fn named_local_frame_route_renders_a_real_palace_png_without_a_tcp_listener() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-data/cells3d-anisotropic.ome.zarr")
+        .canonicalize()
+        .unwrap();
+    let (render_queue, queue_receiver) = mpsc::channel(1);
+    tokio::spawn(render_dispatcher(
+        queue_receiver,
+        PalaceNativeConfig::default(),
+    ));
+    let (jobs, auth) = test_services();
+    let state = AppState {
+        catalog: test_catalog(
+            HashMap::from([("cells3d".to_owned(), root)]),
+            HashMap::new(),
+        ),
+        catalog_scan: CatalogScanCoordinator::default(),
+        registry_config: RegistryConfig::default(),
+        render_queue,
+        next_session_id: Arc::new(AtomicU64::new(1)),
+        sessions: SessionStore::default(),
+        annotations: AnnotationStore::default(),
+        features: FeatureStore::default(),
+        uploads: test_uploads(),
+        jobs,
+        auth,
+        model_catalog: ModelCatalog::default(),
+        sam: None,
+        sam_masks: SamMaskStore::default(),
+        annotation_snapshots: AnnotationSnapshotStore::default(),
+        movies: MovieStore::default(),
+        views: ViewStore::default(),
+    };
+    let app = app_router(state.clone(), vec![], None);
+
+    let invalid_controls = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/frame")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"dataset":"cells3d","width":32,"height":24,"zoom":0.24}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid_controls.status(), StatusCode::BAD_REQUEST);
+
+    let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/frame")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"dataset":"cells3d","width":32,"height":24,"orbitX":24,"orbitY":-12,"zoom":1.1}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE),
+        Some(&HeaderValue::from_static("image/png"))
+    );
+    let timing = response
+        .headers()
+        .get(header::HeaderName::from_static("server-timing"))
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        timing
+            .strip_prefix("render;dur=")
+            .and_then(|value| value.split(',').next())
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .is_some_and(|value| value.is_finite() && value >= 0.0),
+        "frame route returned an invalid Server-Timing value: {timing:?}"
+    );
+    // The second metric names the route; on a host with a WGPU adapter that is the portable
+    // demand route, otherwise Palace's Vulkan raycaster.
+    assert!(
+        [
+            "portable-demand",
+            "portable-palace",
+            "portable-native",
+            "vulkan"
+        ]
+        .iter()
+        .any(|route| timing.contains(&format!("route;desc=\"{route}\""))),
+        "frame route did not name its renderer: {timing:?}"
+    );
+    let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    assert!(body.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(png_dimensions(&body), [32, 24]);
+
+    let default_view = enqueue_render(
+        &state,
+        SessionId(1),
+        FrameRequest {
+            focus_xyz: None,
+            dataset: "cells3d".to_owned(),
+            width: 32,
+            height: 24,
+            orbit_x: 0,
+            orbit_y: 0,
+            zoom: 1.0,
+            orientation: None,
+            request_id: 1,
+            view_generation: 0,
+            scene_revision: 0,
+            view: RenderView::Volume,
+            render_intent: VolumeRenderIntent::Settled,
+            depth: false,
+            lossy_interactive: false,
+            x: None,
+            y: None,
+            z: None,
+            slice_axis: 2,
+            slice_zooms: None,
+            object_overlays: Vec::new(),
+            selected_label_overlays: Vec::new(),
+            instance_overlays: Vec::new(),
+            movie_scene: None,
+        },
+    )
+    .await
+    .unwrap();
+    let RenderOutput::Volume(default_view) = default_view else {
+        panic!("default volume request returned orthogonal panes")
+    };
+    assert!(default_view.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(png_dimensions(&default_view.png), [32, 24]);
+    assert_ne!(
+        default_view.png,
+        body.as_ref(),
+        "non-default orbit/zoom must alter the rendered Palace frame"
+    );
+
+    let orthogonal = enqueue_render(
+        &state,
+        SessionId(2),
+        FrameRequest {
+            focus_xyz: None,
+            dataset: "cells3d".to_owned(),
+            width: 32,
+            height: 24,
+            orbit_x: 0,
+            orbit_y: 0,
+            zoom: 1.0,
+            orientation: None,
+            request_id: 2,
+            view_generation: 0,
+            scene_revision: 0,
+            view: RenderView::Orthogonal,
+            render_intent: VolumeRenderIntent::Settled,
+            depth: false,
+            lossy_interactive: false,
+            // Deliberately outside the fixture extent: the shared renderer boundary must
+            // clamp all three linked panes before it reaches Palace.
+            x: Some(u32::MAX),
+            y: Some(u32::MAX),
+            z: Some(u32::MAX),
+            slice_axis: 2,
+            slice_zooms: None,
+            object_overlays: Vec::new(),
+            selected_label_overlays: Vec::new(),
+            instance_overlays: Vec::new(),
+            movie_scene: None,
+        },
+    )
+    .await
+    .unwrap();
+    let RenderOutput::Orthogonal(orthogonal) = orthogonal else {
+        panic!("orthogonal request returned a volume frame")
+    };
+    assert_eq!(orthogonal.voxel_shape_xyz, [128, 128, 32]);
+    assert_eq!(orthogonal.crosshair_xyz, [127, 127, 31]);
+    assert!(orthogonal.render_ms.is_finite() && orthogonal.render_ms >= 0.0);
+    assert!(orthogonal
+        .png
+        .iter()
+        .all(|png| png.starts_with(b"\x89PNG\r\n\x1a\n")));
+    // Interactive orthogonal responses are pane-sized viewports for every plane. Their
+    // capture metadata registers them back into voxel space while the next viewport loads.
+    assert!(orthogonal.viewport);
+    assert_eq!(png_dimensions(&orthogonal.png[0]), [32, 24], "XY");
+    assert_eq!(png_dimensions(&orthogonal.png[1]), [32, 24], "XZ");
+    assert_eq!(png_dimensions(&orthogonal.png[2]), [32, 24], "YZ");
+}
+#[tokio::test]
+async fn physical_surface_http_import_coexists_with_roi_refresh_and_persists() {
+    let data = tempfile::tempdir().unwrap();
+    physical_object_store::test_fixture(data.path());
+    let root = data.path().canonicalize().unwrap();
+    let persistence = tempfile::tempdir().unwrap();
+    let (render_queue, _receiver) = mpsc::channel(1);
+    let (jobs, auth) = test_services();
+    let sessions = SessionStore::default().with_physical_state(Some(persistence.path().to_owned()));
+    let state = AppState {
+        catalog: test_catalog(
+            HashMap::from([("surface".into(), root.clone())]),
+            HashMap::new(),
+        ),
+        catalog_scan: CatalogScanCoordinator::default(),
+        registry_config: RegistryConfig::default(),
+        render_queue,
+        next_session_id: Arc::new(AtomicU64::new(1)),
+        sessions: sessions.clone(),
+        annotations: AnnotationStore::default(),
+        features: FeatureStore::default(),
+        uploads: test_uploads(),
+        jobs,
+        auth,
+        model_catalog: ModelCatalog::default(),
+        sam: None,
+        sam_masks: SamMaskStore::default(),
+        annotation_snapshots: AnnotationSnapshotStore::default(),
+        movies: MovieStore::default(),
+        views: ViewStore::default(),
+    };
+    let app = app_router(state, vec![], None);
+    let call = |app: Router, method: &str, uri: String, body: Option<serde_json::Value>| {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                body.map(|v| Body::from(v.to_string()))
+                    .unwrap_or_else(Body::empty),
+            )
+            .unwrap();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            (status, bytes)
+        }
+    };
+    let prefix = "/v1/datasets/surface/physical-objects";
+    let document = serde_json::json!({"formatVersion":2,"datasetRoot":root.display().to_string(),"coordinateUnits":"micrometer","annotations":[{"id":0,"label":"fit","geometry":{"TriangleMesh":{"vertices":[[10.,20.,30.],[11.5,20.,30.],[10.,26.,40.]],"triangles":[[0,1,2]],"wireframe":true}},"color_srgb":[0,255,255],"visible":true}]});
+    let (status, body) = call(app.clone(), "POST", prefix.into(), Some(document.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let saved: physical_object_store::Document = serde_json::from_slice(&body).unwrap();
+    let id = saved.annotations[0].id.0;
+    assert_eq!(id, physical_object_store::ID_BASE);
+    let (status, body) = call(
+        app.clone(),
+        "POST",
+        "/v1/datasets/surface/annotations".into(),
+        Some(serde_json::json!({"name":"keep"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let roi: AnnotationLayer = serde_json::from_slice(&body).unwrap();
+    let point = QuPathAnnotation::point(1., 1., newvolim_scene::qupath::Plane::at(1, 0));
+    let (status, _) = call(
+        app.clone(),
+        "POST",
+        format!("/v1/datasets/surface/annotations/{}", roi.id),
+        Some(serde_json::to_value(point).unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(
+        app.clone(),
+        "GET",
+        "/v1/datasets/surface/annotations/projection?width=64&height=48".into(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let words: Vec<u32> = serde_json::from_slice(&body).unwrap();
+    assert!(
+        words.contains(&(id as u32 + 1)),
+        "surface ID must survive QuPath refresh and project"
+    );
+    let (status, _) = call(
+            app.clone(),
+            "PATCH",
+            format!("{prefix}/{id}"),
+            Some(serde_json::json!({"visible":false,"wireframe":false,"label":"Renamed fit","color_srgb":[12,34,56],"opacity":0.4,"color_override_srgb":[70,80,90]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let snapshot = sessions.session_for("surface", &root).unwrap();
+    let store =
+        physical_object_store::PhysicalObjectStore::with_root(Some(persistence.path().to_owned()));
+    let reloaded = store.list(&root, &snapshot).unwrap();
+    assert!(!reloaded.annotations[0].visible);
+    assert_eq!(reloaded.annotations[0].label, "Renamed fit");
+    assert_eq!(reloaded.annotations[0].color_srgb, [12, 34, 56]);
+    assert_eq!(reloaded.annotations[0].opacity, 0.4);
+    assert_eq!(
+        reloaded.annotations[0].color_override_srgb,
+        Some([70, 80, 90])
+    );
+    let (status, body) = call(app.clone(), "DELETE", format!("{prefix}/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let remaining: physical_object_store::Document = serde_json::from_slice(&body).unwrap();
+    assert!(remaining.annotations.is_empty());
+    let mut invalid = document;
+    invalid["coordinateUnits"] = serde_json::json!("nanometer");
+    let (status, _) = call(app.clone(), "POST", prefix.into(), Some(invalid)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(app.clone(), "DELETE", prefix.into(), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(app, "GET", "/v1/datasets/surface/annotations".into(), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let rois: Vec<AnnotationLayer> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(rois[0].annotations.len(), 1);
+}
+#[test]
+fn physical_surface_unitless_and_mixed_unit_images_remain_viewable() {
+    for mode in ["unitless", "mixed"] {
+        let data = tempfile::tempdir().unwrap();
+        physical_object_store::test_fixture(data.path());
+        let path = data.path().join(".zattrs");
+        let mut metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let axes = metadata["multiscales"][0]["axes"].as_array_mut().unwrap();
+        if mode == "unitless" {
+            for axis in axes {
+                axis.as_object_mut().unwrap().remove("unit");
+            }
+        } else {
+            axes[0]["unit"] = serde_json::json!("nanometer");
+        }
+        std::fs::write(path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+        let session = SessionStore::default()
+            .session_for("image", data.path())
+            .unwrap();
+        assert_eq!(session.layer_channels().len(), 1);
+        assert!(!physical_object_store::PhysicalObjectStore::supports_units(
+            &session
+        ));
+        assert!(physical_object_store::PhysicalObjectStore::default()
+            .list(data.path(), &session)
+            .is_err());
+    }
+}
