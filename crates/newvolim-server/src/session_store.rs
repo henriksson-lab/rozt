@@ -10,7 +10,7 @@ use super::{
 pub(super) struct SessionStore {
     pub(super) view_scope: Option<String>,
     pub(super) sessions: Arc<Mutex<HashMap<String, LocalSession>>>,
-    pub(super) session_lru: Arc<Mutex<VecDeque<String>>>,
+    session_lru: Arc<Mutex<VecDeque<String>>>,
     pub(super) revisions: Arc<Mutex<HashMap<String, String>>>,
     pub(super) dataset_versions: DatasetVersionStore,
     pub(super) pixels: DatasetPixels,
@@ -34,7 +34,7 @@ impl Clone for SessionStore {
 }
 
 impl SessionStore {
-    pub(super) const MAX_RECIPES: usize = 256;
+    const MAX_RECIPES: usize = 256;
 
     pub(super) fn session_key(&self, dataset: &str) -> String {
         match self.view_scope.clone().or_else(current_view_scope) {
@@ -48,14 +48,14 @@ impl SessionStore {
         Ok(self.session_key(dataset.as_str()))
     }
 
-    pub(super) fn touch_session(&self, key: &str) {
+    fn touch_session(&self, key: &str) {
         if let Ok(mut lru) = self.session_lru.lock() {
             lru.retain(|candidate| candidate != key);
             lru.push_back(key.to_owned());
         }
     }
 
-    pub(super) fn admit_session(&self, sessions: &mut HashMap<String, LocalSession>, key: &str) {
+    fn admit_session(&self, sessions: &mut HashMap<String, LocalSession>, key: &str) {
         while sessions.len() >= Self::MAX_RECIPES {
             let oldest = self
                 .session_lru
@@ -122,7 +122,7 @@ impl SessionStore {
         self.portable_renderer.prewarm()
     }
 
-    pub(super) fn attach_physical_objects(
+    fn attach_physical_objects(
         &self,
         root: &Path,
         mut session: LocalSession,
