@@ -3,12 +3,11 @@ use super::{
     api, spawn_local, AnnotationCommand, AnnotationTool, DatasetCommand, HashMap, Plane, Session,
 };
 use crate::api::{
-    decode_sam_preview_binary, route_target, AnnotationClassDefinition, AnnotationDataSplit,
+    decode_sam_preview_binary, AnnotationClassDefinition, AnnotationDataSplit,
     AnnotationSnapshotCreate, AnnotationSnapshotSelection, SamPromptSet, SamWorkAreaCreate,
     SamWorkAreaUpdate,
 };
 use leptos::prelude::*;
-use wasm_bindgen::prelude::*;
 
 impl Session {
     pub(super) fn create_sam_training_snapshot(self) {

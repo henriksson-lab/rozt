@@ -1,14 +1,29 @@
-use super::http_client::{get_route, post_route};
+use super::http_client::{get_route_abortable, post_route_abortable};
+use super::request_authority::RequestAuthority;
 use super::{
     api, spawn_local, update_workspace_url, HashMap, HashSet, PlateDisplayMode, Rc, Session,
     WorkspacePage,
 };
 use crate::api::{
-    dataset_thumbnail_url, route_target, GateDefinition, GatePlotKind, GatePlotRequest,
-    GatePlotResponse, PlateDetail, PlateWell,
+    dataset_thumbnail_url, GateDefinition, GatePlotKind, GatePlotRequest, GatePlotResponse,
+    PlateDetail, PlateWell,
 };
 use leptos::prelude::*;
-use wasm_bindgen::prelude::*;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PlateStatisticCatalogKey {
+    origin: String,
+    connection_generation: u64,
+    plate_id: String,
+    sources: Vec<(String, String, String)>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PlateStatisticPlotKey {
+    catalog: PlateStatisticCatalogKey,
+    column: String,
+    x_range: Option<[u64; 2]>,
+}
 
 fn plate_well_metric(well: &PlateWell, mode: PlateDisplayMode) -> Option<u64> {
     let values = well
@@ -116,7 +131,13 @@ fn PlateWorkspace(plate: PlateDetail) -> impl IntoView {
     let statistic_loading = RwSignal::new(false);
     let statistic_catalog_loading = RwSignal::new(false);
     let statistic_error = RwSignal::new(None::<String>);
-    let statistic_generation = StoredValue::new(0_u64);
+    let statistic_plate_id = StoredValue::new(plate.id.clone());
+    let catalog_authority = RequestAuthority::<PlateStatisticCatalogKey>::new();
+    let plot_authority = RequestAuthority::<PlateStatisticPlotKey>::new();
+    on_cleanup(move || {
+        catalog_authority.retire();
+        plot_authority.retire();
+    });
     let statistic_sources = Rc::new(
         plate
             .wells
@@ -155,6 +176,16 @@ fn PlateWorkspace(plate: PlateDetail) -> impl IntoView {
         statistic_error.set(None);
         let origin = session.origin.get_untracked();
         let sources = Rc::clone(&catalog_sources);
+        let key = PlateStatisticCatalogKey {
+            origin: origin.clone(),
+            connection_generation: session.connection_generation.get_value(),
+            plate_id: statistic_plate_id.get_value(),
+            sources: sources.as_ref().clone(),
+        };
+        let Ok(ticket) = catalog_authority.issue(key) else {
+            return;
+        };
+        let request_authority = catalog_authority;
         spawn_local(async move {
             let mut common: Option<HashMap<String, [f64; 2]>> = None;
             let mut failures = 0usize;
@@ -168,7 +199,7 @@ fn PlateWorkspace(plate: PlateDetail) -> impl IntoView {
                         &newvolim_protocol::NoParameters {},
                     );
                 let Ok(manifest) = (match target {
-                    Ok(target) => get_route(&target).await,
+                    Ok(target) => get_route_abortable(&target, ticket.signal()).await,
                     Err(error) => Err(error.into()),
                 }) else {
                     failures += 1;
@@ -200,6 +231,9 @@ fn PlateWorkspace(plate: PlateDetail) -> impl IntoView {
                 } else {
                     common = Some(current);
                 }
+            }
+            if !request_authority.finish(&ticket) {
+                return;
             }
             let ranges = common.unwrap_or_default();
             let mut columns = ranges.keys().cloned().collect::<Vec<_>>();
@@ -238,13 +272,26 @@ fn PlateWorkspace(plate: PlateDetail) -> impl IntoView {
             return;
         }
         let x_range = statistic_ranges.get().get(&column).copied();
-        let generation = statistic_generation.get_value().wrapping_add(1);
-        statistic_generation.set_value(generation);
         statistic_plots.set(HashMap::new());
         statistic_loading.set(true);
         statistic_error.set(None);
         let origin = session.origin.get_untracked();
         let sources = Rc::clone(&plot_sources);
+        let catalog = PlateStatisticCatalogKey {
+            origin: origin.clone(),
+            connection_generation: session.connection_generation.get_value(),
+            plate_id: statistic_plate_id.get_value(),
+            sources: sources.as_ref().clone(),
+        };
+        let key = PlateStatisticPlotKey {
+            catalog,
+            column: column.clone(),
+            x_range: x_range.map(|range| range.map(f64::to_bits)),
+        };
+        let Ok(ticket) = plot_authority.issue(key) else {
+            return;
+        };
+        let request_authority = plot_authority;
         spawn_local(async move {
             let mut failures = 0usize;
             for (well, dataset, objects) in sources.iter() {
@@ -266,10 +313,10 @@ fn PlateWorkspace(plate: PlateDetail) -> impl IntoView {
                     &newvolim_protocol::NoParameters {},
                 );
                 match match target {
-                    Ok(target) => post_route(&target, &request).await,
+                    Ok(target) => post_route_abortable(&target, &request, ticket.signal()).await,
                     Err(error) => Err(error.into()),
                 } {
-                    Ok(plot) if statistic_generation.get_value() == generation => {
+                    Ok(plot) if request_authority.accepts(&ticket) => {
                         statistic_plots.update(|plots| {
                             plots.insert(well.clone(), plot);
                         });
@@ -278,7 +325,7 @@ fn PlateWorkspace(plate: PlateDetail) -> impl IntoView {
                     Err(_) => failures += 1,
                 }
             }
-            if statistic_generation.get_value() == generation {
+            if request_authority.finish(&ticket) {
                 statistic_loading.set(false);
                 if failures > 0 {
                     statistic_error.set(Some(format!(

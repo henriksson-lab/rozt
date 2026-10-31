@@ -2,15 +2,14 @@
 
 use super::feature_store::{FeatureEffects, LayerId};
 use super::{
-    Arc, DatasetTabId, FeatureCommand, FrameGate, GateClause, GateDefinition, GateEditorState,
-    GatePlotKind, GatePlotResponse, HashMap, LabelPaintConflictPolicy, LineProfileResponse,
+    Arc, DatasetTabId, FeatureCommand, FrameGate, GateClause, GateEditorState, GatePlotKind,
+    GatePlotResponse, GatePlotSpec, HashMap, LabelPaintConflictPolicy, LineProfileResponse,
     LineProfileView, MeasurementLut, MeasurementUiState, ObjectContextMenu, ObjectManifestSnapshot,
     ObjectPresentation, ObjectRuntime, ObjectUiState, Plane, PolygonGate, ProofTool,
     ProofreadState, RangeGate, SeedSide, TrackGate, TrackStat,
 };
 use crate::api::{ObjectOverlayRequest, PerPlane, SelectedLabel3dRequest};
 use leptos::prelude::*;
-use wasm_bindgen::prelude::*;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ObjectMarkerCacheKey {
@@ -97,10 +96,6 @@ impl ObjectLayerStore {
         let layers = self.get();
         read(&layers)
     }
-    pub fn with_untracked<T>(self, read: impl FnOnce(&Vec<ObjectUiState>) -> T) -> T {
-        let layers = self.get_untracked();
-        read(&layers)
-    }
     fn update_runtime(
         self,
         layer: &LayerId,
@@ -111,17 +106,6 @@ impl ObjectLayerStore {
                 (state.manifests.get(layer), state.runtimes.get_mut(layer))
             {
                 edit(manifest, runtime)
-            }
-        });
-    }
-    fn update_all_runtime(self, mut edit: impl FnMut(&ObjectManifestSnapshot, &mut ObjectRuntime)) {
-        self.0.update(|state| {
-            for id in state.order.clone() {
-                if let (Some(manifest), Some(runtime)) =
-                    (state.manifests.get(&id), state.runtimes.get_mut(&id))
-                {
-                    edit(manifest, runtime);
-                }
             }
         });
     }
@@ -181,12 +165,12 @@ pub(super) enum ProofreadTransition {
     ToolSelected(Option<ProofTool>),
     MessageFinished(String),
     TargetSelected {
-        layer: String,
+        layer: LayerId,
         id: Option<u64>,
         has_map: bool,
     },
     FragmentCountResolved {
-        layer: String,
+        layer: LayerId,
         id: u64,
         count: usize,
     },
@@ -198,8 +182,7 @@ pub(super) enum ProofreadTransition {
         first: bool,
     },
     LayerSelected {
-        layer: String,
-        id: Option<u64>,
+        layer: LayerId,
     },
     SplitReset {
         message: Option<String>,
@@ -231,7 +214,6 @@ pub(super) enum GateTransition {
     },
     ColorSelected(Option<String>),
     LutSelected(MeasurementLut),
-    DefinitionChanged(GateDefinition),
     FrameAdvanced(u32),
     RangeSet {
         endpoint: usize,
@@ -280,7 +262,6 @@ pub(super) enum MeasurementCommand {
         plane: usize,
         counts: HashMap<String, usize>,
     },
-    ClearObjectDrawCounts,
     Gate(GateTransition),
     GateDraftCleared,
     GateDraftPointAdded([f64; 2]),
@@ -369,9 +350,6 @@ impl MeasurementDomainStore {
                     *target = counts;
                 }
             }
-            MeasurementCommand::ClearObjectDrawCounts => self
-                .object_drawn_counts
-                .set(std::array::from_fn(|_| HashMap::new())),
             MeasurementCommand::Gate(transition) => self.reduce_gate(transition),
             MeasurementCommand::GateDraftCleared => self.gate_polygon_draft.set(Vec::new()),
             MeasurementCommand::GateDraftPointAdded(point) => {
@@ -435,9 +413,8 @@ impl MeasurementDomainStore {
                 state.busy = false;
             }
             ProofreadTransition::TargetSelected { layer, id, has_map } => {
-                state.layer = Some(layer);
-                state.selected = id;
-                state.selected_fragments = None;
+                state.target_layer = Some(layer);
+                state.fragment_count = None;
                 state.message = Some(match id {
                     None => "No label at this position".into(),
                     Some(id) if has_map => format!("Selected segment {id}"),
@@ -445,8 +422,8 @@ impl MeasurementDomainStore {
                 });
             }
             ProofreadTransition::FragmentCountResolved { layer, id, count } => {
-                if state.layer.as_deref() == Some(&layer) && state.selected == Some(id) {
-                    state.selected_fragments = Some(count);
+                if state.target_layer.as_ref() == Some(&layer) {
+                    state.fragment_count = Some((layer, id, count));
                 }
             }
             ProofreadTransition::MergeSourceSelected(id) => {
@@ -478,10 +455,9 @@ impl MeasurementDomainStore {
                     }
                 ));
             }
-            ProofreadTransition::LayerSelected { layer, id } => {
-                state.layer = Some(layer);
-                state.selected = id;
-                state.selected_fragments = None;
+            ProofreadTransition::LayerSelected { layer } => {
+                state.target_layer = Some(layer);
+                state.fragment_count = None;
             }
             ProofreadTransition::SplitReset { message } => {
                 state.split_segment = None;
@@ -506,8 +482,7 @@ impl MeasurementDomainStore {
             ProofreadTransition::PaintLockSet(value) => state.paint_lock_target = value,
             ProofreadTransition::PaintConflictSet(value) => state.paint_conflict = value,
             ProofreadTransition::SelectionCleared => {
-                state.selected = None;
-                state.selected_fragments = None;
+                state.fragment_count = None;
             }
         });
     }
@@ -519,21 +494,34 @@ impl MeasurementDomainStore {
             GateTransition::RequestStarted { generation, abort } => { if let Some(previous) = self.gate_abort.get_value() { previous.abort(); } self.gate_generation.set_value(generation); self.gate_abort.set_value(abort); self.gate_editor.update(|e| if let Some(e)=e { e.loading=true; e.error=None; }); }
             GateTransition::RequestFinished { generation, result } => if self.gate_generation.get_value() == generation { self.gate_abort.set_value(None); self.gate_editor.update(|e| if let Some(e)=e { e.loading=false; match result { Ok(response)=>e.response=Some(response), Err(message)=>e.error=Some(message) } }); self.feature_generation.update(|v| *v=v.wrapping_add(1)); },
             GateTransition::RequestScheduled(generation) => { self.gate_generation.set_value(generation); self.gate_editor.update(|e| if let Some(e)=e { e.loading=true; e.error=None; }); }
-            GateTransition::KindSelected(value) => self.gate_editor.update(|e| if let Some(e)=e { e.kind=value; }),
-            GateTransition::AxisSelected { axis, column } => self.gate_editor.update(|e| if let Some(e)=e { if axis==0 { e.x=column; } else { e.y=Some(column); } }),
-            GateTransition::ColorSelected(value) => self.gate_editor.update(|e| if let Some(e)=e { e.color=value; }),
+            GateTransition::KindSelected(value) => self.gate_editor.update(|editor| if let Some(editor)=editor {
+                let x=editor.plot.x().to_owned();
+                editor.plot=match value {
+                    GatePlotKind::Histogram=>GatePlotSpec::Histogram{x},
+                    GatePlotKind::Scatter=>GatePlotSpec::Scatter{x:x.clone(),y:editor.plot.y().unwrap_or(&x).to_owned(),color:editor.plot.color().map(str::to_owned)},
+                };
+            }),
+            GateTransition::AxisSelected { axis, column } => self.gate_editor.update(|editor| if let Some(editor)=editor {
+                match &mut editor.plot {
+                    GatePlotSpec::Histogram{x} if axis==0=>*x=column,
+                    GatePlotSpec::Scatter{x,..} if axis==0=>*x=column,
+                    GatePlotSpec::Scatter{y,..} if axis==1=>*y=column,
+                    _=>{}
+                }
+            }),
+            GateTransition::ColorSelected(value) => self.gate_editor.update(|editor| if let Some(editor)=editor { if let GatePlotSpec::Scatter{color,..}=&mut editor.plot {*color=value;} }),
             GateTransition::LutSelected(value) => self.gate_editor.update(|e| if let Some(e)=e { e.lut=value; }),
-            GateTransition::DefinitionChanged(value) => self.gate_editor.update(|e| if let Some(e)=e { e.gate=value; }),
             GateTransition::FrameAdvanced(t) => self.gate_editor.update(|e| if let Some(e)=e { for clause in &mut e.gate.all { if let GateClause::Frame { frame }=clause { frame.t=t; } } }),
             GateTransition::RangeSet { endpoint, value, additive } => self.gate_editor.update(|editor| if let Some(editor)=editor {
                 let fallback=editor.response.as_ref().map(|r|r.x_range).unwrap_or([value,value]);
-                let mut values=editor.gate.all.iter().find_map(|clause| match clause { GateClause::Range { range } if range.column==editor.x => Some([range.min,range.max]), _=>None }).unwrap_or(fallback);
+                let x=editor.plot.x().to_owned();
+                let mut values=editor.gate.all.iter().find_map(|clause| match clause { GateClause::Range { range } if range.column==x => Some([range.min,range.max]), _=>None }).unwrap_or(fallback);
                 if endpoint < values.len() { values[endpoint]=value; }
-                let column=editor.x.clone();
+                let column=x;
                 if additive { editor.gate.all.retain(|clause| !matches!(clause, GateClause::Range { range } if range.column==column)); } else { editor.gate.all.clear(); }
                 editor.gate.all.push(GateClause::Range { range: RangeGate { column, min: values[0].min(values[1]), max: values[0].max(values[1]) } });
             }),
-            GateTransition::PolygonSet { vertices, additive } => self.gate_editor.update(|editor| if let Some(editor)=editor { if let Some(y)=editor.y.clone() { let x=editor.x.clone(); if additive { editor.gate.all.retain(|clause| !matches!(clause, GateClause::Polygon { polygon } if polygon.x==x && polygon.y==y)); } else { editor.gate.all.clear(); } editor.gate.all.push(GateClause::Polygon { polygon: PolygonGate { x,y,vertices } }); } }),
+            GateTransition::PolygonSet { vertices, additive } => self.gate_editor.update(|editor| if let Some(editor)=editor { if let GatePlotSpec::Scatter{x,y,..}=&editor.plot { let x=x.clone();let y=y.clone(); if additive { editor.gate.all.retain(|clause| !matches!(clause, GateClause::Polygon { polygon } if polygon.x==x && polygon.y==y)); } else { editor.gate.all.clear(); } editor.gate.all.push(GateClause::Polygon { polygon: PolygonGate { x,y,vertices } }); } }),
             GateTransition::ClauseRemoved(index) => self.gate_editor.update(|editor| if let Some(editor)=editor { if index < editor.gate.all.len() { editor.gate.all.remove(index); } }),
             GateTransition::FrameScopeSet { current, timepoint } => self.gate_editor.update(|editor| if let Some(editor)=editor { editor.gate.all.retain(|clause| !matches!(clause, GateClause::Frame { .. })); if current { editor.gate.all.push(GateClause::Frame { frame: FrameGate { t: timepoint } }); } }),
             GateTransition::TrackGateAdded { column, stat, min, max } => self.gate_editor.update(|editor| if let Some(editor)=editor { editor.gate.all.push(GateClause::Track { track: TrackGate { column, stat, min, max } }); }),
@@ -594,9 +582,6 @@ impl MeasurementDomainStore {
     }
     pub(super) fn gate_generation(self) -> u64 {
         self.gate_generation.get_value()
-    }
-    pub(super) fn gate_abort(self) -> Option<web_sys::AbortController> {
-        self.gate_abort.get_value()
     }
     pub fn new() -> Self {
         Self {

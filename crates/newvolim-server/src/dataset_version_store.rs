@@ -60,6 +60,7 @@ impl Inner {
             .create(true)
             .read(true)
             .write(true)
+            .truncate(false)
             .open(&lock_path)
             .map_err(|error| format!("open {}: {error}", lock_path.display()))?;
         lock.lock_exclusive()

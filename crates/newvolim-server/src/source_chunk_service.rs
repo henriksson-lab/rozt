@@ -35,7 +35,7 @@ struct ChunkDecodeKey {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct BatchKey {
-    view_scope: String,
+    view_scope: newvolim_protocol::ViewSessionId,
     source: SourceIdentity,
     layer_id: u64,
     source_index: u32,
@@ -56,7 +56,8 @@ struct ChunkScheduler {
 
 impl ChunkScheduler {
     fn retire(&self, stream: RenderStreamId) -> Result<(), String> {
-        let view_scope = crate::current_view_scope().unwrap_or_else(|| "anonymous".into());
+        let view_scope = crate::current_view_scope()
+            .ok_or("source stream requests require a bound view session")?;
         self.latest
             .lock()
             .map_err(|_| "source batch registry lock was poisoned")?
@@ -70,7 +71,8 @@ impl ChunkScheduler {
         generation: u64,
     ) -> Result<BatchKey, String> {
         let key = BatchKey {
-            view_scope: crate::current_view_scope().unwrap_or_else(|| "anonymous".into()),
+            view_scope: crate::current_view_scope()
+                .ok_or("source chunk requests require a bound view session")?,
             source: selector.source.clone(),
             layer_id: selector.layer_id,
             source_index: selector.source_index,
@@ -317,9 +319,7 @@ pub fn read_plane(
 
 #[cfg(test)]
 mod tests {
-    use newvolim_protocol::{
-        Axis3, DatasetId, OrthogonalPlane, RenderStreamId, SourceIdentity, Xyz,
-    };
+    use newvolim_protocol::{Axis3, OrthogonalPlane, RenderStreamId, SourceIdentity, Xyz};
 
     use super::{ChunkScheduler, SourceSelector, SUPERSEDED_BATCH};
 
@@ -349,7 +349,7 @@ mod tests {
         let selector = SourceSelector {
             layer_id: 7,
             source: SourceIdentity {
-                dataset_id: DatasetId("cells".into()),
+                dataset_id: newvolim_protocol::CanonicalDatasetId::new("ds_cells".into()).unwrap(),
                 publication: newvolim_protocol::PinnedDatasetVersion::try_from(
                     newvolim_protocol::DatasetVersion(1),
                 )

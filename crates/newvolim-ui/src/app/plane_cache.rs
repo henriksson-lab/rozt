@@ -1,7 +1,5 @@
-use super::{placement, Arc, FetchClaim, Rc, RefCell, ResourceCache};
+use super::{Arc, FetchClaim, Rc, RefCell, ResourceCache};
 use crate::api::LayerChannelSummary;
-use leptos::prelude::*;
-use wasm_bindgen::prelude::*;
 
 const LABEL_TILE_CACHE_BYTES: usize = 256 * 1024 * 1024;
 

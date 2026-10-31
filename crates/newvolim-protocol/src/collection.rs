@@ -38,15 +38,65 @@ string_id!(IdentityDomain);
 string_id!(EmbeddingId);
 string_id!(DisplayRecipeId);
 
-impl DatasetId {
+/// Opaque identity assigned by a catalog authority. User-entered names and paths are locators and
+/// must never be converted into this type without catalog resolution.
+#[derive(
+    Clone, Debug, Deserialize, Eq, Hash, JsonSchema, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[serde(try_from = "String", into = "String")]
+pub struct CanonicalDatasetId(String);
+
+impl CanonicalDatasetId {
+    pub fn new(value: String) -> Result<Self, &'static str> {
+        let valid = !value.is_empty()
+            && value.len() <= 255
+            && value != "."
+            && value != ".."
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'));
+        valid
+            .then_some(Self(value))
+            .ok_or("canonical dataset ID is invalid")
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-impl Default for DatasetId {
-    fn default() -> Self {
-        Self(String::new())
+impl TryFrom<String> for CanonicalDatasetId {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<CanonicalDatasetId> for String {
+    fn from(value: CanonicalDatasetId) -> Self {
+        value.0
+    }
+}
+
+impl std::fmt::Display for CanonicalDatasetId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl AsRef<str> for CanonicalDatasetId {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+/// A user-facing catalog name or other resolver input. It is never cache/publication identity.
+pub type DatasetLocatorId = DatasetId;
+
+impl DatasetId {
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 

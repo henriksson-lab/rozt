@@ -6,6 +6,15 @@ use crate::api::{
 };
 use leptos::prelude::*;
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct AnalysisImageRequestKey {
+    pub(super) origin: String,
+    pub(super) connection_generation: u64,
+    pub(super) dataset: String,
+    pub(super) publication: Option<u64>,
+    pub(super) source_revision: Option<String>,
+}
+
 pub(super) enum AnalysisCommand {
     CollectionsLoaded(Vec<CollectionSummary>),
     DisplayCollection(Option<CollectionManifest>),
@@ -27,7 +36,7 @@ pub(super) enum AnalysisCommand {
     ColorColumnChosen(Option<String>),
     RestorePendingSelection(Vec<ObjectRef>),
     ImageDescriptorCached {
-        key: (String, String),
+        key: AnalysisImageRequestKey,
         descriptor: DatasetImageDescriptor,
     },
 }
@@ -72,7 +81,7 @@ pub(super) struct AnalysisDomainStore {
     write_color_column: WriteSignal<Option<String>>,
     pending_selection: StoredValue<Vec<ObjectRef>>,
     requests: StoredValue<AnalysisStore>,
-    image_descriptors: StoredValue<HashMap<(String, String), DatasetImageDescriptor>>,
+    image_descriptors: StoredValue<HashMap<AnalysisImageRequestKey, DatasetImageDescriptor>>,
 }
 
 impl AnalysisDomainStore {
@@ -197,7 +206,7 @@ impl AnalysisDomainStore {
     }
     pub(super) fn cached_image_descriptor(
         self,
-        key: &(String, String),
+        key: &AnalysisImageRequestKey,
     ) -> Option<DatasetImageDescriptor> {
         self.image_descriptors
             .with_value(|cache| cache.get(key).cloned())

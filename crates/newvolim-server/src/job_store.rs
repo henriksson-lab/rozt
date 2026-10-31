@@ -49,6 +49,14 @@ use crate::batch_backend::{
 };
 use crate::job_review::{SamJobReview, SAM_REVIEW_SCHEMA_VERSION};
 
+mod lifecycle;
+mod publication;
+use lifecycle::{
+    append_lifecycle_transition, commit_projection_transition, lost_summary_from_manifest,
+    mark_summary_lost, quarantine_corrupt_record, recover_projection_transition,
+    recovery_manifest_from_summary,
+};
+
 const MANIFEST_SCHEMA_VERSION: u32 = 2;
 const TRAIN_SAM_DECODER_DEFINITION: &str = BuiltinJobDefinition::TrainSamDecoder.id();
 pub const CONVERT_OMEZARR_DEFINITION: &str = BuiltinJobDefinition::ConvertOmeZarr.id();
@@ -1671,7 +1679,8 @@ fn decode_collection(value: Value) -> Result<JobResultDocument, String> {
 }
 fn decode_registration(value: Value) -> Result<JobResultDocument, String> {
     Ok(JobResultDocument::RegisteredMerge {
-        reference_dataset: legacy_dataset(&value, "referenceDataset").unwrap_or_default(),
+        reference_dataset: legacy_dataset(&value, "referenceDataset")
+            .ok_or("legacy registration result lacks referenceDataset")?,
         moving_datasets: value
             .get("movingDatasets")
             .and_then(Value::as_array)
@@ -1782,6 +1791,63 @@ struct OutputReservationGuard {
     committed: bool,
 }
 
+struct UploadLeaseGuard {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl UploadLeaseGuard {
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for UploadLeaseGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn acquire_upload_lease(input_root: &Path, job_id: &str) -> Result<UploadLeaseGuard, String> {
+    if input_root.file_name().and_then(|name| name.to_str()) != Some("data") {
+        return Err("conversion upload root is not an upload session data directory".into());
+    }
+    let session = input_root
+        .parent()
+        .ok_or("conversion upload root has no session directory")?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(session.join("manifest.lock"))
+        .map_err(|error| format!("open upload session lock: {error}"))?;
+    lock.lock_exclusive()
+        .map_err(|error| format!("lock upload session for job admission: {error}"))?;
+    let leases = session.join("leases");
+    fs::create_dir_all(&leases).map_err(|error| format!("create upload leases: {error}"))?;
+    let path = leases.join(format!("{job_id}.json"));
+    let lease = serde_json::json!({"jobId": job_id, "createdAtMs": now_ms()});
+    write_json_atomic(&path, &lease)?;
+    sync_directory(&leases)?;
+    Ok(UploadLeaseGuard {
+        path,
+        committed: false,
+    })
+}
+
+fn release_upload_lease(input_root: &Path, job_id: &str) {
+    let Some(session) = input_root.parent() else {
+        return;
+    };
+    let path = session.join("leases").join(format!("{job_id}.json"));
+    if path.is_file() {
+        let _ = remove_file_durable(&path);
+    }
+}
+
 impl OutputReservationGuard {
     fn commit(mut self) {
         self.committed = true;
@@ -1860,10 +1926,9 @@ fn create_durable_reservation(
     }
 }
 
-#[allow(dead_code)]
 enum DatasetLeaseGuard {
-    Read(OwnedRwLockReadGuard<()>),
-    Write(OwnedRwLockWriteGuard<()>),
+    Read { _guard: OwnedRwLockReadGuard<()> },
+    Write { _guard: OwnedRwLockWriteGuard<()> },
 }
 
 impl DatasetLeaseManager {
@@ -1902,8 +1967,12 @@ impl DatasetLeaseManager {
         let mut guards = Vec::with_capacity(locks.len());
         for (lock, access) in locks {
             guards.push(match access {
-                DatasetAccess::Read => DatasetLeaseGuard::Read(lock.read_owned().await),
-                DatasetAccess::Write { .. } => DatasetLeaseGuard::Write(lock.write_owned().await),
+                DatasetAccess::Read => DatasetLeaseGuard::Read {
+                    _guard: lock.read_owned().await,
+                },
+                DatasetAccess::Write { .. } => DatasetLeaseGuard::Write {
+                    _guard: lock.write_owned().await,
+                },
             });
         }
         Ok(guards)
@@ -1920,6 +1989,17 @@ pub struct DatasetPublication {
     pub job_id: String,
     pub dataset_name: String,
     pub root: PathBuf,
+}
+
+/// Durable acknowledgement that the catalogue has installed a publication.  This record is
+/// deliberately separate from `publication.json`: recovery must be able to distinguish an output
+/// which still needs catalogue work from one whose remaining work is only idempotent local
+/// finalization.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PublicationFinalization {
+    publication: DatasetPublication,
+    acknowledged_at_ms: u64,
 }
 
 #[derive(Clone)]
@@ -2089,35 +2169,9 @@ fn decode_legacy_execution_event(
     }
 }
 
-#[allow(dead_code)]
-fn decode_legacy_lifecycle_event(value: Value) -> Result<JobLifecycleEvent, String> {
-    let at_ms = value
-        .get("atMs")
-        .and_then(Value::as_u64)
-        .ok_or("legacy lifecycle event has no atMs")?;
-    let state_text = value
-        .get("state")
-        .and_then(Value::as_str)
-        .ok_or("legacy lifecycle event has no state")?;
-    let state = if state_text == "cleanup_complete" {
-        JobLifecycleState::Cleaning
-    } else {
-        serde_json::from_value(Value::String(state_text.to_owned()))
-            .map_err(|error| format!("invalid legacy lifecycle state: {error}"))?
-    };
-    Ok(JobLifecycleEvent::Transition {
-        at_ms,
-        state,
-        phase: legacy_string(&value, "phase")
-            .or_else(|| (state_text == "cleanup_complete").then(|| "cleanupComplete".to_owned())),
-        message: legacy_string(&value, "message"),
-        actor: legacy_string(&value, "actor"),
-    })
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ResolvedJobInput {
+pub(crate) struct ResolvedJobInput {
     input_root: PathBuf,
     /// Dataset root containing labels, object tables and annotations for the primary image.
     #[serde(default)]
@@ -2144,7 +2198,7 @@ struct ResolvedSeparateOutput {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct OwnedArtifactInventory {
+pub(crate) struct OwnedArtifactInventory {
     schema_version: u32,
     job_id: String,
     artifacts: Vec<OwnedArtifact>,
@@ -2154,6 +2208,23 @@ struct OwnedArtifactInventory {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct FailureCleanupIntent {
     message: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BackendCancellationIntent {
+    attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_error: Option<String>,
+    updated_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DurableClearIntent {
+    id: String,
+    job_ids: Vec<String>,
+    created_at_ms: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -2587,7 +2658,7 @@ fn validate_output_paths<'a>(
     parent: &Path,
     leaves: impl IntoIterator<Item = &'a PathBuf>,
     create_parent: bool,
-) -> Result<(), String> {
+) -> Result<Option<crate::filesystem_capability::RetainedDirectory>, String> {
     let relative = parent.strip_prefix(&root.path).map_err(|_| {
         format!(
             "job output parent {} escapes configured root {}",
@@ -2600,55 +2671,55 @@ fn validate_output_paths<'a>(
             fs::create_dir_all(parent)
                 .map_err(|error| format!("create separate output parent: {error}"))?;
         }
-        return Ok(());
+        return Ok(None);
     }
-
-    let mut current = root.path.clone();
-    for component in relative.components() {
-        let Component::Normal(name) = component else {
-            return Err("job output path contains a non-normal component".into());
-        };
-        current.push(name);
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() {
-                    return Err(format!(
-                        "job output path traverses symbolic link {}; start with --allow-job-output-symlinks only for a trusted layout",
-                        current.display()
-                    ));
-                }
-                if !metadata.is_dir() {
-                    return Err(format!(
-                        "job output parent component is not a directory: {}",
-                        current.display()
-                    ));
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && create_parent => {
-                fs::create_dir(&current).map_err(|error| {
-                    format!("create output directory {}: {error}", current.display())
-                })?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-            Err(error) => {
-                return Err(format!(
-                    "inspect output directory {}: {error}",
-                    current.display()
-                ));
-            }
-        }
-    }
+    let capability = crate::filesystem_capability::RetainedDirectory::open(&root.path)?
+        .descendant(relative, create_parent)?;
     for leaf in leaves {
-        if let Ok(metadata) = fs::symlink_metadata(leaf) {
-            if metadata.file_type().is_symlink() {
-                return Err(format!(
-                    "job output path is a symbolic link: {}",
-                    leaf.display()
-                ));
-            }
+        let name = leaf
+            .file_name()
+            .ok_or_else(|| format!("job output has no child name: {}", leaf.display()))?;
+        if capability.child_is_symlink(name)? {
+            return Err(format!(
+                "job output path is a symbolic link: {}",
+                leaf.display()
+            ));
         }
     }
-    Ok(())
+    Ok(Some(capability))
+}
+
+fn capability_child_path(
+    capability: Option<&crate::filesystem_capability::RetainedDirectory>,
+    path: &Path,
+) -> Result<PathBuf, String> {
+    match capability {
+        Some(capability) => capability.anchored_child_path(
+            path.file_name()
+                .ok_or_else(|| format!("output has no child name: {}", path.display()))?,
+        ),
+        None => Ok(path.to_owned()),
+    }
+}
+
+fn rename_output_child(
+    capability: Option<&crate::filesystem_capability::RetainedDirectory>,
+    source: &Path,
+    target: &Path,
+) -> Result<(), String> {
+    if let Some(capability) = capability {
+        capability.rename_child_to(
+            source
+                .file_name()
+                .ok_or_else(|| format!("output has no child name: {}", source.display()))?,
+            capability,
+            target
+                .file_name()
+                .ok_or_else(|| format!("output has no child name: {}", target.display()))?,
+        )
+    } else {
+        fs::rename(source, target).map_err(|error| error.to_string())
+    }
 }
 
 fn remove_owned_tree(root: &Path, job_id: &str) -> Result<(), String> {
@@ -2668,7 +2739,7 @@ fn cleanup_separate_output(
         .destination_root
         .parent()
         .ok_or("separate output has no parent")?;
-    validate_output_paths(
+    let capability = validate_output_paths(
         root,
         parent,
         [
@@ -2678,15 +2749,23 @@ fn cleanup_separate_output(
         ],
         false,
     )?;
-    remove_owned_tree(&output.staging_root, job_id)?;
-    remove_owned_tree(&output.destination_root, job_id)?;
-    if output.backup_root.exists() {
-        if output.destination_root.exists() {
+    let staging = capability_child_path(capability.as_ref(), &output.staging_root)?;
+    let destination = capability_child_path(capability.as_ref(), &output.destination_root)?;
+    let backup = capability_child_path(capability.as_ref(), &output.backup_root)?;
+    remove_owned_tree(&staging, job_id)?;
+    remove_owned_tree(&destination, job_id)?;
+    if backup.exists() {
+        if destination.exists() {
             return Err(
                 "cannot restore separate-output backup over an existing destination".into(),
             );
         }
-        fs::rename(&output.backup_root, &output.destination_root).map_err(|error| {
+        rename_output_child(
+            capability.as_ref(),
+            &output.backup_root,
+            &output.destination_root,
+        )
+        .map_err(|error| {
             format!(
                 "restore replaced output {}: {error}",
                 output.destination_root.display()
@@ -2705,7 +2784,7 @@ fn publish_separate_output(
         .destination_root
         .parent()
         .ok_or("separate output has no parent")?;
-    validate_output_paths(
+    let capability = validate_output_paths(
         root,
         parent,
         [
@@ -2715,8 +2794,11 @@ fn publish_separate_output(
         ],
         false,
     )?;
-    if output.destination_root.exists() {
-        if verify_attempt_owner(&output.destination_root, job_id).is_ok() {
+    let destination = capability_child_path(capability.as_ref(), &output.destination_root)?;
+    let staging = capability_child_path(capability.as_ref(), &output.staging_root)?;
+    let backup = capability_child_path(capability.as_ref(), &output.backup_root)?;
+    if destination.exists() {
+        if verify_attempt_owner(&destination, job_id).is_ok() {
             return Ok(());
         }
         if output.conflict_policy == JobOutputConflictPolicy::Fail {
@@ -2725,29 +2807,46 @@ fn publish_separate_output(
                 output.destination_root.display()
             ));
         }
-        if output.backup_root.exists() {
+        if backup.exists() {
             return Err(format!(
                 "replacement backup already exists: {}",
                 output.backup_root.display()
             ));
         }
-        fs::rename(&output.destination_root, &output.backup_root).map_err(|error| {
+        rename_output_child(
+            capability.as_ref(),
+            &output.destination_root,
+            &output.backup_root,
+        )
+        .map_err(|error| {
             format!(
                 "stage existing output {} for replacement: {error}",
                 output.destination_root.display()
             )
         })?;
     }
-    if !output.staging_root.exists() {
-        if output.backup_root.exists() {
-            let _ = fs::rename(&output.backup_root, &output.destination_root);
+    if !staging.exists() {
+        if backup.exists() {
+            let _ = rename_output_child(
+                capability.as_ref(),
+                &output.backup_root,
+                &output.destination_root,
+            );
         }
         return Err("separate output staging disappeared before publication".into());
     }
-    verify_attempt_owner(&output.staging_root, job_id)?;
-    if let Err(error) = fs::rename(&output.staging_root, &output.destination_root) {
-        if output.backup_root.exists() {
-            let _ = fs::rename(&output.backup_root, &output.destination_root);
+    verify_attempt_owner(&staging, job_id)?;
+    if let Err(error) = rename_output_child(
+        capability.as_ref(),
+        &output.staging_root,
+        &output.destination_root,
+    ) {
+        if backup.exists() {
+            let _ = rename_output_child(
+                capability.as_ref(),
+                &output.backup_root,
+                &output.destination_root,
+            );
         }
         return Err(format!(
             "publish separate output {}: {error}",
@@ -3354,22 +3453,6 @@ fn now_ms() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-fn mark_summary_lost(root: &Path, summary: &mut JobSummary, message: &str) -> Result<(), String> {
-    summary.state = JobStateMachine::apply(summary.state, JobEvent::Lost).map_err(str::to_owned)?;
-    summary.finished_at_ms = Some(now_ms());
-    summary.error = Some(message.into());
-    summary.progress.phase = "lost".into();
-    summary.progress.message = message.into();
-    persist_summary(root, summary)?;
-    append_lifecycle_transition(
-        &root.join(&summary.id).join("lifecycle.jsonl"),
-        JobLifecycleState::Lost,
-        Some("lost"),
-        Some(message),
-        None,
-    )
-}
-
 fn persist_summary(root: &Path, summary: &JobSummary) -> Result<(), String> {
     write_json_atomic(&root.join(&summary.id).join("status.json"), summary)
 }
@@ -3389,6 +3472,7 @@ fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<(), String> 
         .create(true)
         .read(true)
         .write(true)
+        .truncate(false)
         .open(&lock_path)
         .map_err(|error| format!("open {}: {error}", lock_path.display()))?;
     lock.lock_exclusive()
@@ -3461,25 +3545,6 @@ fn append_jsonl(path: &Path, value: &impl Serialize) -> Result<(), String> {
     file.write_all(&bytes)
         .and_then(|()| file.sync_data())
         .map_err(|error| format!("append and sync {}: {error}", path.display()))
-}
-
-fn append_lifecycle_transition(
-    path: &Path,
-    state: JobLifecycleState,
-    phase: Option<&str>,
-    message: Option<&str>,
-    actor: Option<&str>,
-) -> Result<(), String> {
-    append_jsonl(
-        path,
-        &JobLifecycleEvent::Transition {
-            at_ms: now_ms(),
-            state,
-            phase: phase.map(str::to_owned),
-            message: message.map(str::to_owned),
-            actor: actor.map(str::to_owned),
-        },
-    )
 }
 
 fn append_text(path: &Path, text: &str) -> Result<(), String> {
@@ -4204,7 +4269,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_result_and_lifecycle_files_decode_at_the_persistence_boundary() {
+    fn legacy_result_and_execution_files_decode_at_the_persistence_boundary() {
         let result = decode_legacy_result(
             BuiltinJobDefinition::InspectDataset.id(),
             json!({"files":3,"bytes":17,"provenance":{"old":true}}),
@@ -4215,20 +4280,6 @@ mod tests {
             JobResultDocument::DatasetInspection {
                 files: 3,
                 bytes: 17
-            }
-        );
-        let lifecycle = decode_legacy_lifecycle_event(
-            json!({"atMs":9,"state":"cleanup_complete","removed":["scratch"]}),
-        )
-        .unwrap();
-        assert_eq!(
-            lifecycle,
-            JobLifecycleEvent::Transition {
-                at_ms: 9,
-                state: JobLifecycleState::Cleaning,
-                phase: Some("cleanupComplete".into()),
-                message: None,
-                actor: None,
             }
         );
         let plugin_event = decode_legacy_execution_event(

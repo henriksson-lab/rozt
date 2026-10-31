@@ -1,4 +1,4 @@
-use super::Session;
+use super::{Session, VolumeChannelMode};
 use crate::api::{color_hex, parse_color_hex, ChannelStateInput, ChannelSummary};
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
@@ -337,10 +337,17 @@ pub(super) fn ChannelRow(layer_id: u64, channel: ChannelSummary) -> impl IntoVie
                                 }
                                 on:change=move |ev| {
                                     let default = slice_window.get_untracked();
+                                    let mode = match VolumeChannelMode::try_from(event_target_value(&ev).as_str()) {
+                                        Ok(mode) => mode,
+                                        Err(message) => {
+                                            session.fail(message);
+                                            return;
+                                        }
+                                    };
                                     session.set_volume_channel_mode(
                                         layer_id,
                                         index,
-                                        &event_target_value(&ev),
+                                        mode,
                                         ((default[0] + default[1]) * 0.5) as f32,
                                     );
                                 }>

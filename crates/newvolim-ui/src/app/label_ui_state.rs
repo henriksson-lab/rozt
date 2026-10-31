@@ -7,7 +7,7 @@ use crate::api::{LabelInspection, LabelSummary, ReviewSummary, SegmentMapStatus}
 /// Read-only join returned to components. Ownership lives in three keyed stores; this value is a
 /// snapshot and deliberately has no `DerefMut` escape hatch.
 #[derive(Clone, Debug, PartialEq)]
-pub struct LabelUiState {
+pub(super) struct LabelUiState {
     pub id: LayerId,
     pub summary: LabelSummary,
     pub selected: Option<LabelInspection>,
@@ -30,13 +30,13 @@ pub struct LabelUiState {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct FeatureManifestSnapshot {
+pub(super) struct FeatureManifestSnapshot {
     pub id: LayerId,
     pub summary: LabelSummary,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct LayerRuntime {
+pub(super) struct LayerRuntime {
     pub selected: Option<LabelInspection>,
     pub additional_selected: Vec<LabelInspection>,
     pub review: Option<ReviewSummary>,
@@ -45,7 +45,7 @@ pub struct LayerRuntime {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct LayerPresentation {
+pub(super) struct LayerPresentation {
     pub expanded: bool,
     pub visible: bool,
     pub opacity: f64,
@@ -70,28 +70,6 @@ impl LabelUiState {
     pub(super) fn replace_manifest(&mut self, summary: LabelSummary) {
         self.summary = summary;
     }
-    pub(super) fn select_inspection(&mut self, value: LabelInspection, additive: bool) {
-        if value.id == 0 {
-            if !additive {
-                self.selected = None;
-                self.additional_selected.clear();
-            }
-        } else if !additive {
-            self.selected = Some(value);
-            self.additional_selected.clear();
-        } else if self.selected.as_ref().is_some_and(|v| v.id == value.id) {
-            self.selected = self.additional_selected.pop();
-        } else if let Some(index) = self
-            .additional_selected
-            .iter()
-            .position(|v| v.id == value.id)
-        {
-            self.additional_selected.remove(index);
-        } else if let Some(previous) = self.selected.replace(value) {
-            self.additional_selected.push(previous);
-        }
-    }
-
     pub(super) fn into_domains(self) -> (FeatureManifestSnapshot, LayerRuntime, LayerPresentation) {
         let manifest = FeatureManifestSnapshot {
             id: self.id,

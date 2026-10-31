@@ -8,9 +8,10 @@ use super::{
 
 /// Portable-renderer sessions keyed by configured dataset name.
 pub(super) struct SessionStore {
-    pub(super) view_scope: Option<String>,
+    pub(super) view_scope: Option<newvolim_protocol::ViewSessionId>,
     pub(super) sessions: Arc<Mutex<HashMap<String, LocalSession>>>,
     session_lru: Arc<Mutex<VecDeque<String>>>,
+    publication_gates: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     pub(super) revisions: Arc<Mutex<HashMap<String, String>>>,
     pub(super) dataset_versions: DatasetVersionStore,
     pub(super) pixels: DatasetPixels,
@@ -24,6 +25,7 @@ impl Clone for SessionStore {
             view_scope: self.view_scope.clone().or_else(current_view_scope),
             sessions: self.sessions.clone(),
             session_lru: self.session_lru.clone(),
+            publication_gates: self.publication_gates.clone(),
             revisions: self.revisions.clone(),
             dataset_versions: self.dataset_versions.clone(),
             pixels: self.pixels.clone(),
@@ -36,9 +38,23 @@ impl Clone for SessionStore {
 impl SessionStore {
     const MAX_RECIPES: usize = 256;
 
+    /// A dataset publication and every recipe installed for it share this gate. Expensive opens
+    /// for unrelated datasets remain concurrent, while an old publication can no longer finish
+    /// opening after eviction and re-enter the registry.
+    pub(super) fn publication_gate(&self, dataset: &str) -> Result<Arc<Mutex<()>>, String> {
+        let mut gates = self
+            .publication_gates
+            .lock()
+            .map_err(|_| "dataset publication-gate registry lock was poisoned".to_owned())?;
+        Ok(gates
+            .entry(dataset.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone())
+    }
+
     pub(super) fn session_key(&self, dataset: &str) -> String {
         match self.view_scope.clone().or_else(current_view_scope) {
-            Some(scope) => format!("{scope}\0{dataset}"),
+            Some(scope) => format!("{}\0{dataset}", scope.as_str()),
             None => dataset.to_owned(),
         }
     }
@@ -85,6 +101,7 @@ impl Default for SessionStore {
             view_scope: None,
             sessions: Default::default(),
             session_lru: Default::default(),
+            publication_gates: Default::default(),
             revisions: Default::default(),
             dataset_versions: Default::default(),
             pixels: Default::default(),
@@ -100,6 +117,7 @@ impl SessionStore {
             view_scope: None,
             sessions: Default::default(),
             session_lru: Default::default(),
+            publication_gates: Default::default(),
             revisions: Default::default(),
             dataset_versions: Default::default(),
             pixels,
@@ -122,6 +140,25 @@ impl SessionStore {
         self.portable_renderer.prewarm()
     }
 
+    pub(super) fn source_authority(
+        &self,
+        dataset: &str,
+        root: &Path,
+    ) -> Result<(newvolim_protocol::PinnedDatasetVersion, String), String> {
+        let stable_dataset = dataset_identity::stable_dataset_id(root)?;
+        let publication_gate = self.publication_gate(stable_dataset.as_str())?;
+        let _publication = publication_gate
+            .lock()
+            .map_err(|_| "dataset publication gate was poisoned".to_owned())?;
+        let publication = self
+            .dataset_versions
+            .version(stable_dataset.as_str())?
+            .try_into()
+            .map_err(|message: &'static str| message.to_owned())?;
+        let revision = self.revision_for(dataset, root)?;
+        Ok((publication, revision))
+    }
+
     fn attach_physical_objects(
         &self,
         root: &Path,
@@ -142,14 +179,18 @@ impl SessionStore {
     /// snapshot is a clone; it shares the store's WGPU device and carries the channel state as
     /// of now, so a render never holds the store's lock.
     pub(super) fn session_for(&self, dataset: &str, root: &Path) -> Result<LocalSession, String> {
-        let stable_dataset = dataset_identity::stable_dataset_id(root)?.0;
+        let stable_dataset = dataset_identity::stable_dataset_id(root)?;
+        let publication_gate = self.publication_gate(stable_dataset.as_str())?;
+        let _publication = publication_gate
+            .lock()
+            .map_err(|_| "dataset publication gate was poisoned".to_owned())?;
         let source_revision = self.revision_for(dataset, root)?;
         let publication = self
             .dataset_versions
-            .version(&stable_dataset)?
+            .version(stable_dataset.as_str())?
             .try_into()
             .map_err(|message: &'static str| message.to_owned())?;
-        let key = self.session_key(&stable_dataset);
+        let key = self.session_key(stable_dataset.as_str());
         let requested_root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
         let existing = {
             let sessions = self
@@ -162,7 +203,7 @@ impl SessionStore {
             let primary_matches = session
                 .source_identity(newvolim_scene::LayerId(0), session.timepoint())
                 .is_ok_and(|source| {
-                    source.dataset_id.0 == stable_dataset
+                    source.dataset_id == stable_dataset
                         && source.publication == publication
                         && source.source_revision == source_revision
                 });
@@ -215,14 +256,14 @@ impl SessionStore {
             session
         };
         drop(sessions);
-        self.touch_session(&self.session_key(&stable_dataset));
+        self.touch_session(&self.session_key(stable_dataset.as_str()));
         self.attach_physical_objects(root, session)
     }
 
     /// Stable identity for immutable image tile URLs. Metadata is hashed only once per opened
     /// dataset; explicit dataset eviction invalidates both the session and this revision.
     pub(super) fn revision_for(&self, _dataset: &str, root: &Path) -> Result<String, String> {
-        let stable_dataset = dataset_identity::stable_dataset_id(root)?.0;
+        let stable_dataset = dataset_identity::stable_dataset_id(root)?;
         {
             let revisions = self
                 .revisions
@@ -232,20 +273,23 @@ impl SessionStore {
             // recipe. Using `session_key` here meant a scoped request looked up
             // `scope\0dataset` but inserted `dataset`: every frame in the ordinary UI missed this
             // cache and re-hashed metadata.
-            if let Some(revision) = revisions.get(&stable_dataset) {
+            if let Some(revision) = revisions.get(stable_dataset.as_str()) {
                 return Ok(revision.clone());
             }
         }
         // Hashing may touch several metadata files. Do not serialize unrelated dataset opens on
         // the map lock; a same-dataset race may compute twice, then converges on one value below.
         let metadata_revision = zarr_metadata_revision(root)?;
-        let dataset_version = self.dataset_versions.version(&stable_dataset)?;
+        let dataset_version = self.dataset_versions.version(stable_dataset.as_str())?;
         let revision = format!("dataset-v{dataset_version};{metadata_revision}");
         let mut revisions = self
             .revisions
             .lock()
             .map_err(|_| "dataset revision cache lock was poisoned".to_owned())?;
-        Ok(revisions.entry(stable_dataset).or_insert(revision).clone())
+        Ok(revisions
+            .entry(stable_dataset.as_str().to_owned())
+            .or_insert(revision)
+            .clone())
     }
 
     /// Forget every cached session that reads `root` (as its dataset or as an added layer) or is
@@ -261,8 +305,14 @@ impl SessionStore {
         let stable_dataset = if dataset.starts_with("ds_") {
             dataset.to_owned()
         } else {
-            dataset_identity::stable_dataset_id(root)?.0
+            dataset_identity::stable_dataset_id(root)?
+                .as_str()
+                .to_owned()
         };
+        let publication_gate = self.publication_gate(&stable_dataset)?;
+        let _publication = publication_gate
+            .lock()
+            .map_err(|_| "dataset publication gate was poisoned".to_owned())?;
         let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
         let mut sessions = self
             .sessions
@@ -309,16 +359,16 @@ impl SessionStore {
         let session = sessions
             .get_mut(&self.stable_session_key(root)?)
             .ok_or_else(|| "portable session vanished while adding a layer".to_owned())?;
-        let stable_layer = dataset_identity::stable_dataset_id(layer_root)?.0;
+        let stable_layer = dataset_identity::stable_dataset_id(layer_root)?;
         let publication = self
             .dataset_versions
-            .version(&stable_layer)?
+            .version(stable_layer.as_str())?
             .try_into()
             .map_err(|message: &'static str| message.to_owned())?;
         session
             .add_portable_image_layer_instance_with_publication(
                 layer_root,
-                stable_layer,
+                stable_layer.as_str().to_owned(),
                 publication,
                 source_revision.to_owned(),
                 instance_id.to_owned(),

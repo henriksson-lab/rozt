@@ -1,12 +1,11 @@
 use super::http_client::{get_route, patch_route, put_route};
 use super::{api, spawn_local, HashSet, MetadataDraftRow, Session};
 use crate::api::{
-    route_target, BulkImageMetadataPatchRequest, DatasetImageMetadata, ImageMetadataDocument,
+    BulkImageMetadataPatchRequest, DatasetImageMetadata, ImageMetadataDocument,
     ImageMetadataPatchOperation, ImageMetadataPatchStatus, ImageMetadataProperty,
     ReplaceImageMetadataRequest,
 };
 use leptos::prelude::*;
-use wasm_bindgen::prelude::*;
 
 fn metadata_draft(key: String, property: ImageMetadataProperty) -> MetadataDraftRow {
     let (kind, value, display_name, unit, description) = match property {

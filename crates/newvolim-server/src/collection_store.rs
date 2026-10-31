@@ -247,6 +247,7 @@ impl CollectionCatalog {
         Ok(Some(()))
     }
 
+    #[cfg(test)]
     pub fn replace_from_roots(&self, roots: &[PathBuf]) -> Result<(), String> {
         let manifests = roots
             .iter()
@@ -263,24 +264,6 @@ impl CollectionCatalog {
     /// out of this module.
     pub fn replace_from_manifests(&self, manifests: &[PathBuf]) -> Result<(), String> {
         let generation = self.generation_from_manifests(manifests)?;
-        let records = generation
-            .records
-            .read()
-            .map_err(|_| "collection catalog lock was poisoned".to_owned())?
-            .clone();
-        *self
-            .records
-            .write()
-            .map_err(|_| "collection catalog lock was poisoned".to_owned())? = records;
-        self.locators
-            .write()
-            .map_err(|_| "collection locator cache lock was poisoned".to_owned())?
-            .clear();
-        Ok(())
-    }
-
-    pub fn upsert_manifests(&self, manifests: &[PathBuf]) -> Result<(), String> {
-        let generation = self.generation_with_upserts(manifests)?;
         let records = generation
             .records
             .read()
@@ -329,16 +312,6 @@ impl CollectionCatalog {
             .map_err(|_| "collection catalog lock was poisoned".to_owned())?
             .get(id)
             .map(|record| record.manifest.clone()))
-    }
-
-    #[allow(dead_code)]
-    pub fn manifest_path(&self, id: &CollectionId) -> Result<Option<PathBuf>, String> {
-        Ok(self
-            .records
-            .read()
-            .map_err(|_| "collection catalog lock was poisoned".to_owned())?
-            .get(id)
-            .map(|record| record.manifest_path.clone()))
     }
 
     pub fn refresh_image_metadata<F>(
@@ -1157,6 +1130,7 @@ fn optional_integer_field(
     }
 }
 
+#[cfg(test)]
 fn discover_manifests(root: &Path) -> Result<Vec<PathBuf>, String> {
     let mut pending = vec![root.to_owned()];
     let mut manifests = Vec::new();

@@ -1,9 +1,9 @@
 //! Physical mapped surfaces are separate from editable QuPath ROI layers.
 use super::http_client::{delete_route, get_route, patch_route};
 use super::{api, spawn_local, Session, WorkspaceRequestIdentity};
-use crate::api::{color_hex, parse_color_hex, route_target};
+use crate::api::{color_hex, parse_color_hex};
 use leptos::prelude::*;
-use wasm_bindgen::prelude::*;
+use newvolim_scene::{Annotation, AnnotationGeometry};
 #[derive(Clone)]
 struct Target {
     origin: String,
@@ -27,20 +27,14 @@ impl Target {
 }
 fn update(
     session: Session,
-    rows: RwSignal<Vec<serde_json::Value>>,
+    rows: RwSignal<Vec<Annotation>>,
     target: &Target,
     value: newvolim_api_contracts::endpoints::PhysicalObjectDocument,
 ) {
     if !target.active(session) {
         return;
     }
-    rows.set(
-        value
-            .annotations
-            .into_iter()
-            .filter_map(|annotation| serde_json::to_value(annotation).ok())
-            .collect(),
-    );
+    rows.set(value.annotations);
     session.error.set(None);
     session.request_volume();
 }
@@ -49,7 +43,7 @@ fn fail(session: Session, target: &Target, message: String) {
         session.fail(message.to_string())
     }
 }
-fn refresh(session: Session, rows: RwSignal<Vec<serde_json::Value>>) {
+fn refresh(session: Session, rows: RwSignal<Vec<Annotation>>) {
     rows.set(vec![]);
     let Some(target) = Target::current(session) else {
         return;
@@ -83,19 +77,15 @@ fn refresh(session: Session, rows: RwSignal<Vec<serde_json::Value>>) {
 }
 fn edit(
     session: Session,
-    rows: RwSignal<Vec<serde_json::Value>>,
+    rows: RwSignal<Vec<Annotation>>,
     id: u64,
-    body: serde_json::Value,
+    body: newvolim_api_contracts::endpoints::PhysicalObjectDisplayEdit,
 ) {
     let Some(target) = Target::current(session) else {
         return;
     };
     spawn_local(async move {
         let result = async {
-            let body = serde_json::from_value::<
-                newvolim_api_contracts::endpoints::PhysicalObjectDisplayEdit,
-            >(body)
-            .map_err(|error| error.to_string())?;
             let route = api::route_target::<
                 newvolim_api_contracts::endpoints::LegacyPhysicalObjectsDisplay,
             >(
@@ -120,7 +110,7 @@ fn edit(
         }
     });
 }
-fn remove(session: Session, rows: RwSignal<Vec<serde_json::Value>>, id: u64) {
+fn remove(session: Session, rows: RwSignal<Vec<Annotation>>, id: u64) {
     let Some(target) = Target::current(session) else {
         return;
     };
@@ -148,7 +138,7 @@ fn remove(session: Session, rows: RwSignal<Vec<serde_json::Value>>, id: u64) {
 #[component]
 pub(super) fn SurfaceControls() -> impl IntoView {
     let session = expect_context::<Session>();
-    let rows = RwSignal::new(Vec::<serde_json::Value>::new());
+    let rows = RwSignal::new(Vec::<Annotation>::new());
     let expanded = RwSignal::new(false);
     let selected = RwSignal::new(None::<u64>);
     Effect::new(move || {
@@ -160,7 +150,7 @@ pub(super) fn SurfaceControls() -> impl IntoView {
     let active = move || {
         rows.get()
             .into_iter()
-            .find(|item| item["id"].as_u64() == selected.get())
+            .find(|item| Some(item.id.0) == selected.get())
     };
     view! {
         <div class="layer-block add-layer">
@@ -173,37 +163,37 @@ pub(super) fn SurfaceControls() -> impl IntoView {
             <Show when=move || expanded.get()>
                 <div class="annotation-list">
                     {move || rows.get().into_iter().map(|item| {
-                        let id = item["id"].as_u64().unwrap_or(0);
-                        let label = item["label"].as_str().unwrap_or("Surface").to_owned();
+                        let id = item.id.0;
+                        let label = item.label.clone();
                         view! { <button class="annotation-row" class:active=move || selected.get() == Some(id)
                             on:click=move |_| selected.set(Some(id))>{label}</button> }
                     }).collect_view()}
                 </div>
                 {move || active().map(|item| {
-                    let id = item["id"].as_u64().unwrap_or(0);
-                    let name = item["label"].as_str().unwrap_or("Surface").to_owned();
-                    let visible = item["visible"].as_bool().unwrap_or(true);
-                    let wire = item["geometry"]["TriangleMesh"]["wireframe"].as_bool().unwrap_or(false);
-                    let original_color = serde_json::from_value::<[u8; 3]>(item["color_srgb"].clone()).unwrap_or([255;3]);
-                    let override_color = serde_json::from_value::<[u8; 3]>(item["color_override_srgb"].clone()).ok();
+                    let id = item.id.0;
+                    let name = item.label.clone();
+                    let visible = item.visible;
+                    let wire = matches!(&item.geometry, AnnotationGeometry::TriangleMesh{wireframe:true,..});
+                    let original_color = item.color_srgb;
+                    let override_color = item.color_override_srgb;
                     let color = override_color.unwrap_or(original_color);
-                    let opacity = RwSignal::new((item["opacity"].as_f64().unwrap_or(1.0) * 100.0).round() as u32);
+                    let opacity = RwSignal::new((item.opacity * 100.0).round() as u32);
                     view! {
                         <div class="row"><label>"Name "<input type="text" aria-label="Surface name" prop:value=name disabled=move || session.readonly()
-                            on:change=move |ev| edit(session, rows, id, serde_json::json!({"label":event_target_value(&ev)}))/></label></div>
+                            on:change=move |ev| edit(session, rows, id, newvolim_api_contracts::endpoints::PhysicalObjectDisplayEdit { label:Some(event_target_value(&ev)), ..Default::default() })/></label></div>
                         <div class="annotation-edit">
                             <label><input type="checkbox" aria-label="Show surface" prop:checked=visible disabled=move || session.readonly()
-                                on:change=move |ev| edit(session, rows, id, serde_json::json!({"visible":event_target_checked(&ev)}))/>" Show"</label>
+                                on:change=move |ev| edit(session, rows, id, newvolim_api_contracts::endpoints::PhysicalObjectDisplayEdit { visible:Some(event_target_checked(&ev)), ..Default::default() })/>" Show"</label>
                             <label>"Opacity "<input type="range" min="0" max="100" step="1" aria-label="Surface opacity" prop:value=move || opacity.get().to_string() disabled=move || session.readonly()
                                 on:input=move |ev| { if let Ok(value) = event_target_value(&ev).parse::<u32>() { opacity.set(value); } }
-                                on:change=move |_| { edit(session, rows, id, serde_json::json!({"opacity":opacity.get_untracked() as f64 / 100.0})); } />
+                                on:change=move |_| { edit(session, rows, id, newvolim_api_contracts::endpoints::PhysicalObjectDisplayEdit { opacity:Some(opacity.get_untracked() as f32 / 100.0), ..Default::default() }); } />
                                 <span>{move || format!("{}%", opacity.get())}</span></label>
                             <label><input type="checkbox" aria-label="Override surface color" prop:checked=override_color.is_some() disabled=move || session.readonly()
-                                on:change=move |ev| edit(session, rows, id, if event_target_checked(&ev) { serde_json::json!({"color_override_srgb":color}) } else { serde_json::json!({"reset_color":true}) })/>" Override color"</label>
+                                on:change=move |ev| edit(session, rows, id, if event_target_checked(&ev) { newvolim_api_contracts::endpoints::PhysicalObjectDisplayEdit { color_override_srgb:Some(color), ..Default::default() } } else { newvolim_api_contracts::endpoints::PhysicalObjectDisplayEdit { reset_color:Some(true), ..Default::default() } })/>" Override color"</label>
                             <label>"Color "<input type="color" aria-label="Surface color" prop:value=color_hex(color) disabled=move || session.readonly() || override_color.is_none()
-                                on:change=move |ev| if let Some(color) = parse_color_hex(&event_target_value(&ev)) { edit(session, rows, id, serde_json::json!({"color_override_srgb":color})); }/></label>
+                                on:change=move |ev| if let Some(color) = parse_color_hex(&event_target_value(&ev)) { edit(session, rows, id, newvolim_api_contracts::endpoints::PhysicalObjectDisplayEdit { color_override_srgb:Some(color), ..Default::default() }); }/></label>
                             <label><input type="checkbox" aria-label="Surface wireframe" prop:checked=wire disabled=move || session.readonly()
-                                on:change=move |ev| edit(session, rows, id, serde_json::json!({"wireframe":event_target_checked(&ev)}))/>" Wireframe"</label>
+                                on:change=move |ev| edit(session, rows, id, newvolim_api_contracts::endpoints::PhysicalObjectDisplayEdit { wireframe:Some(event_target_checked(&ev)), ..Default::default() })/>" Wireframe"</label>
                         </div>
                         <button class="plain-button" disabled=move || session.readonly() on:click=move |_| {
                             remove(session, rows, id);

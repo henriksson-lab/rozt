@@ -245,6 +245,30 @@ where
     send_json::<R>("GET", request, url).await
 }
 
+pub(super) async fn get_route_abortable<R>(
+    target: &api::RouteTarget<R>,
+    signal: &web_sys::AbortSignal,
+) -> Result<R::Response, RouteClientError<R::Error>>
+where
+    R: api::JsonRoute + newvolim_api_contracts::GetRouteContract,
+    R::Path: serde::Serialize,
+    R::Query: serde::Serialize,
+    R::Body: serde::Serialize,
+    R::Response: serde::de::DeserializeOwned,
+    R::Error: serde::de::DeserializeOwned,
+{
+    let url = target.as_str();
+    let request = view_get(url)
+        .abort_signal(Some(signal))
+        .build()
+        .map_err(|error| RouteClientError::Transport {
+            method: "GET",
+            url: url.to_owned(),
+            message: error.to_string(),
+        })?;
+    send_json::<R>("GET", request, url).await
+}
+
 pub(super) async fn post_route<R>(
     target: &api::RouteTarget<R>,
     body: &R::Body,

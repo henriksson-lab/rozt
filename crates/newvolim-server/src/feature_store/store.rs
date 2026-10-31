@@ -1,23 +1,25 @@
 use super::{
     decimation_key, decimation_threshold, decode_ids, dense_label_edits, discover, hashed_color,
-    hashed_domain_color, logical_review_flags, normalize_review_overlay, object_measurement_color,
-    open_staged_label, point_in_polygon, read_array_info, rebuild_review_bitsets,
-    render_staged_label_plane_tile, segment_map, segmentation_summaries, splitmix64,
-    trail_event_color, Arc, BTreeMap, BTreeSet, BoundedLru, CachedLabelArray, ColumnValues,
-    DatasetFeatureSlot, DatasetFeatures, DaughterOutcome, DivisionAnnotation, DivisionOutcome,
-    DomainId, Duration, EntityKey, EvaluatedGate, ExportPopulation, ExportRequest, FeatureManifest,
-    File, FileExt, GateClause, GateDefinition, GateEvaluateRequest, GateEvaluateResponse,
-    GatePlotRequest, GatePlotResponse, GateReviewMutation, GateReviewOperation, HashMap, HashSet,
-    HistogramBin, IdScope, Instant, LabelIdentityResolver, LabelInspection, LabelLayer,
-    LabelSummary, LineageAnnotationMutation, LineageAnnotationOperation, LineageAnnotationSnapshot,
-    LineagePropertyTarget, LocalArrayReader, MarkerLayerStats, MarkerPoint, MarkerSegment,
-    MarkerSet, MaskVolume, MeasurementTable, Mutex, ObjectOverlayRequest, ObjectPoint,
-    ObjectQueryResult, ObjectTable, OpenOptions, Ordering, OrthogonalPlane, Path, PathBuf,
-    RegionCount, ReviewDisk, ReviewFlags, ReviewMutation, ReviewOperation, ReviewSummary,
-    ScatterPoint, ScopedId, SelectedLabel3dRequest, SystemTime, TrackingEditRequest,
-    TrackingEditResponse, TrackingIdentityState, TrashEntry, TypedPopulation, NEXT_MASK_CACHE_ID,
-    UNIX_EPOCH,
+    hashed_domain_color, logical_review_flags, normalize_review_overlay,
+    object_measurement_color, open_staged_label, point_in_polygon, read_array_info,
+    rebuild_review_bitsets, render_staged_label_plane_tile, segment_map, segmentation_summaries,
+    splitmix64, trail_event_color, Arc, BTreeMap, BTreeSet, BoundedLru, CachedLabelArray,
+    ColumnValues, DatasetFeatureSlot, DatasetFeatures, DaughterOutcome, DivisionAnnotation,
+    DivisionOutcome, DomainId, Duration, EntityKey, EvaluatedGate, ExportPopulation, ExportRequest,
+    FeatureManifest, File, FileExt, GateClause, GateDefinition, GateEvaluateRequest,
+    GateEvaluateResponse, GatePlotRequest, GatePlotResponse, GateReviewMutation,
+    GateReviewOperation, HashMap, HashSet, HistogramBin, IdScope, Instant, LabelIdentityResolver,
+    LabelInspection, LabelLayer, LabelSummary, LineageAnnotationMutation,
+    LineageAnnotationOperation, LineageAnnotationSnapshot, LineagePropertyTarget, LocalArrayReader,
+    MarkerLayerStats, MarkerPoint, MarkerSegment, MarkerSet, MaskVolume, MeasurementTable, Mutex,
+    ObjectOverlayRequest, ObjectPoint, ObjectQueryResult, ObjectTable, OpenOptions, Ordering,
+    OrthogonalPlane, Path, PathBuf, RegionCount, ReviewDisk, ReviewFlags,
+    ReviewMutation, ReviewOperation, ReviewSummary, ScatterPoint, ScopedId, SelectedLabel3dRequest,
+    SystemTime, TrackingEditRequest, TrackingEditResponse, TrackingIdentityState, TrashEntry,
+    TypedPopulation, NEXT_MASK_CACHE_ID, UNIX_EPOCH,
 };
+#[cfg(test)]
+use super::{measurement_color, LabelReviewFilter, RelationKind};
 use newvolim_protocol::GatePlotKind;
 use ngff_label_map::IdentityResolver;
 use std::{fs, io::Write};
@@ -1027,6 +1029,7 @@ impl FeatureStore {
             .create(true)
             .read(true)
             .write(true)
+            .truncate(false)
             .open(directory.join(".identity.lock"))
             .map_err(|error| error.to_string())?;
         FileExt::lock_exclusive(&lock).map_err(|error| error.to_string())?;
@@ -1209,6 +1212,7 @@ impl FeatureStore {
             .create(true)
             .read(true)
             .write(true)
+            .truncate(false)
             .open(parent.join("default.lock"))
             .map_err(|error| error.to_string())?;
         FileExt::lock_exclusive(&lock).map_err(|error| error.to_string())?;
@@ -3904,13 +3908,13 @@ impl FeatureStore {
             }
             let (x, y, z) = (x as u32, y as u32, z as u32);
             let key = (z, y / EDGE, x / EDGE);
-            if !tiles.contains_key(&key) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = tiles.entry(key) {
                 let x0 = key.2 * EDGE;
                 let y0 = key.1 * EDGE;
                 let w = EDGE.min(shape[0] - x0);
                 let h = EDGE.min(shape[1] - y0);
                 let (ids, _, _) = self.read_label_region(label, 0, x0, y0, w, h, z, 0)?;
-                tiles.insert(key, (ids, w));
+                entry.insert((ids, w));
             }
             let (ids, w) = &tiles[&key];
             let id = ids[((y % EDGE) * *w + (x % EDGE)) as usize];

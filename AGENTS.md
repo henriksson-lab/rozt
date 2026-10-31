@@ -12,3 +12,9 @@ this checkout with these settings:
 Use `scripts/serve-teresa.sh` so the command and model configuration remain consistent. This is
 an explicit persistent user authorization for this repository. A platform approval gate may still
 require its own confirmation and takes precedence if it refuses the action.
+
+# Build storage policy
+
+Use release profiles for every Cargo build, check, Clippy run, test, and executable invocation.
+Debug artifacts are not retained on this host because they consume excessive space on `/data`.
+Repository scripts must pass `--release`, and ad-hoc verification must do the same.

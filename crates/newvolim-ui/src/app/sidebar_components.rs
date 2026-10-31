@@ -8,8 +8,8 @@ use super::{
 };
 use crate::api::{
     annotation_layer_url, color_hex, movie_keyframe_thumbnail_url, parse_color_hex,
-    AnnotationLayerKind, Bookmark, ExportPopulation, LandmarkPosition, LayerChannelSummary,
-    LayerVisibility, MovieEasing, MovieOutputFormat, MovieTrack, ReviewOperation,
+    AnnotationLayerKind, ExportPopulation, LandmarkPosition, LayerChannelSummary, MovieEasing,
+    MovieOutputFormat, MovieTrack, ReviewOperation,
 };
 use leptos::prelude::*;
 use newvolim_scene::qupath;
@@ -30,7 +30,7 @@ pub(super) fn Sidebar() -> impl IntoView {
                 <div class="row add-image-instance">
                     <select aria-label="Dataset to superimpose" on:change=move |ev| add_choice.set(event_target_value(&ev))>
                         <option value="">"Add image…"</option>
-                        {move || session.datasets.get().into_iter().map(|name| { let value = name.clone(); view! { <option value=value>{name}</option> } }).collect_view()}
+                        {move || session.dataset_locators.get().into_iter().map(|name| { let value = name.clone(); view! { <option value=value>{name}</option> } }).collect_view()}
                     </select>
                     <button class="accent-button" disabled=move || add_choice.get().is_empty()
                         title="Superimpose this dataset in the shared 2D and 3D views"
@@ -61,7 +61,7 @@ fn BookmarkControls() -> impl IntoView {
         <div class="layer-block bookmark-controls">
             <div class="card-header section-card-header">
                 <button class="card-disclosure" aria-label="Show or hide bookmarks" aria-expanded=move||expanded.get().to_string()
-                    on:click=move |_|expanded.update(|value|*value=!*value)>{move||if expanded.get(){"▼"}else{"▶"}}</button>
+                    on:click=move |_|expanded.update(|value| *value = !*value)>{move||if expanded.get(){"▼"}else{"▶"}}</button>
                 <h3>"Bookmarks"</h3>
                 <button class="plain-button compact-button" title="Create a link to the current view" on:click=move |_|session.share_current_view()>"Share"</button>
                 <button class="plain-button compact-button" on:click=move |_|{
@@ -621,8 +621,8 @@ fn FeatureControls() -> impl IntoView {
                         })).collect_view()}
                     </div></details>
                     {(layer.visible&&layer.plane_decimated.iter().any(|(_,value)|*value)).then(||view!{<div class="feature-inspection">{format!("XZ/YZ: sampled {} of {} / {} of {} in slab",layer.plane_points.xz.len(),layer.plane_totals.xz,layer.plane_points.yz.len(),layer.plane_totals.yz)}</div>})}
-                    {selected_id.map(|id|(id,layer.selected.as_ref().and_then(|selected|selected.get("toggled")).and_then(|v|v.as_bool()).unwrap_or(true))).map(|(id,toggled)|{let toggle_name=name.clone();let delete_object_name=name.clone();view!{<div class="row"><button class="plain-button" on:click=move|_|session.mutate_object_review(toggle_name.clone(),vec![id],if toggled{ReviewOperation::Exclude}else{ReviewOperation::Include})>{if toggled{"Exclude"}else{"Include"}}</button><button class="plain-button" on:click=move|_|session.mutate_object_review(delete_object_name.clone(),vec![id],ReviewOperation::Delete)>"Delete object"</button></div>}})}
-                    {layer.selected.clone().map(|selected|view!{<ObjectInspectionTable value=selected/>})}
+                    {selected_id.map(|id|(id,layer.selected.as_ref().and_then(|selected|selected.values.get("toggled")).and_then(|v|v.as_bool()).unwrap_or(true))).map(|(id,toggled)|{let toggle_name=name.clone();let delete_object_name=name.clone();view!{<div class="row"><button class="plain-button" on:click=move|_|session.mutate_object_review(toggle_name.clone(),vec![id],if toggled{ReviewOperation::Exclude}else{ReviewOperation::Include})>{if toggled{"Exclude"}else{"Include"}}</button><button class="plain-button" on:click=move|_|session.mutate_object_review(delete_object_name.clone(),vec![id],ReviewOperation::Delete)>"Delete object"</button></div>}})}
+                    {layer.selected.clone().map(|selected|view!{<ObjectInspectionTable value=selected.values/>})}
                 </LayerCardShell>
             }}/>
             {move||session.measurement_store().object_marker_stats().get().filter(|_|session.measurement_store().object_layers().get().iter().any(|v|v.visible)).map(|(shown,total)|view!{<div class="feature-inspection" title="Above the 3D budget a deterministic hash of each object ID selects an unbiased sample">{if shown<total{format!("3D: showing {shown} of {total} detections (sampled)")}else{format!("3D: showing all {total} detections")}}</div>})}
@@ -793,7 +793,7 @@ fn AnnotationControls() -> impl IntoView {
     view! {
         <div class="annotation-editor-panel" on:pointerdown=move |_|{session.activate_annotation_editor(false);} on:focusin=move |_|{session.activate_annotation_editor(false);}>
         <div class="card-header section-card-header">
-            <button class="card-disclosure" aria-label="Show or hide annotation settings" aria-expanded=move||expanded.get().to_string() on:click=move|_|expanded.update(|value|*value=!*value)>{move||if expanded.get(){"▼"}else{"▶"}}</button>
+            <button class="card-disclosure" aria-label="Show or hide annotation settings" aria-expanded=move||expanded.get().to_string() on:click=move|_|expanded.update(|value| *value = !*value)>{move||if expanded.get(){"▼"}else{"▶"}}</button>
             <h3>"Annotations"</h3>
             <Show when=move||session.annotation_store().loading.get()>
                 <span class="layer-meta busy">{move||session.annotation_store().loading_count.get().map(|count|format!("drawing {count}…")).unwrap_or_else(||"loading…".into())}</span>
@@ -1164,8 +1164,10 @@ pub(super) fn LayerCard(
             })}
             <div class="card-content image-layer-content" class:hidden=move || !expanded()>
                 <PlacementControls layer=layer.clone()/>
-                <InstanceOverlaysControl layer=layer.clone()/>
-                {layer.channels.into_iter().map(|channel| view! { <ChannelRow layer_id=layer_id channel=channel/> }).collect_view()}
+                <InstanceOverlaysControl instance_id=layer.instance_id.clone()/>
+                <For each=move || layer.channels.clone() key=|channel| channel.source_index children=move |channel| {
+                    view! { <ChannelRow layer_id=layer_id channel=channel/> }
+                }/>
                 <div class="row image-instance-actions">
                     <button class="plain-button" disabled=!can_move_up title="Composite earlier"
                         on:click=move |_| session.move_image_layer(layer_id, -1)>"↑"</button>

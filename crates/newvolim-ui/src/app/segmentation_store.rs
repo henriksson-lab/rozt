@@ -8,7 +8,6 @@ use crate::api::{
     SegmentationModelRevision,
 };
 use leptos::prelude::*;
-use wasm_bindgen::prelude::*;
 
 #[derive(Clone, Copy)]
 pub(super) struct SegmentationDomainStore {
@@ -136,7 +135,6 @@ impl SegmentationDomainStore {
         (candidate, candidate, u32),
         (inference, inference, bool),
         (propagation, propagation, Option<SamPropagationStatus>),
-        (propagation_preview_z, propagation_preview_z, Option<u32>),
         (
             propagation_masks,
             propagation_masks,

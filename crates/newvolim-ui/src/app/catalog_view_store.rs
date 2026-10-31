@@ -3,8 +3,8 @@
 //! Keeping these signals outside the page component prevents an in-flight refresh or a page/tab
 //! round trip from silently replacing the user's source, selection, filters, or tree projection.
 
-use super::{saved_catalog_source, saved_metadata_columns};
-use crate::catalog::MetadataPredicate;
+use super::{saved_catalog_expanded_paths, saved_catalog_source, saved_metadata_columns};
+use crate::catalog::{CatalogDatasetKey, MetadataPredicate};
 use leptos::prelude::*;
 use std::collections::{HashMap, HashSet};
 
@@ -12,8 +12,8 @@ use std::collections::{HashMap, HashSet};
 pub(super) struct CatalogViewStore {
     pub(super) active_source: ReadSignal<Option<String>>,
     write_active_source: WriteSignal<Option<String>>,
-    pub(super) selected: ReadSignal<HashSet<String>>,
-    write_selected: WriteSignal<HashSet<String>>,
+    pub(super) selected: ReadSignal<HashSet<CatalogDatasetKey>>,
+    write_selected: WriteSignal<HashSet<CatalogDatasetKey>>,
     pub(super) search: ReadSignal<String>,
     write_search: WriteSignal<String>,
     pub(super) filters: ReadSignal<Vec<MetadataPredicate>>,
@@ -32,15 +32,23 @@ pub(super) struct CatalogViewStore {
     write_filter_collapsed_paths: WriteSignal<HashMap<String, HashSet<String>>>,
     pub(super) directories_loading: ReadSignal<bool>,
     write_directories_loading: WriteSignal<bool>,
+    pub(super) expanded_paths: ReadSignal<HashMap<String, HashSet<String>>>,
+    write_expanded_paths: WriteSignal<HashMap<String, HashSet<String>>>,
 }
 
 pub(super) enum CatalogViewCommand {
     SourceSelected(Option<String>),
     SelectionCleared,
-    SelectionExtended(Vec<String>),
-    SelectionRemoved(Vec<String>),
-    DescendantsToggled { names: Vec<String>, selected: bool },
-    DatasetToggled { name: String, selected: bool },
+    SelectionExtended(Vec<CatalogDatasetKey>),
+    SelectionRemoved(Vec<CatalogDatasetKey>),
+    DescendantsToggled {
+        datasets: Vec<CatalogDatasetKey>,
+        selected: bool,
+    },
+    DatasetToggled {
+        dataset: CatalogDatasetKey,
+        selected: bool,
+    },
     SearchEntered(String),
     DraftFilterKeyChosen(String),
     DraftFilterModeChosen(String),
@@ -53,7 +61,19 @@ pub(super) enum CatalogViewCommand {
     DirectoriesLoadingFinished,
     DirectoriesLoaded(Vec<Vec<String>>),
     DirectoriesCleared,
-    CollapsedPathToggled { source: String, path: String },
+    CollapsedPathToggled {
+        source: String,
+        path: String,
+    },
+    FolderToggled {
+        source: String,
+        path: String,
+    },
+    AncestorsExpanded {
+        source: String,
+        path: String,
+    },
+    ExpandedPathsReconciled(HashMap<String, HashSet<String>>),
 }
 
 impl CatalogViewStore {
@@ -69,6 +89,7 @@ impl CatalogViewStore {
         let (directories, write_directories) = signal(Vec::new());
         let (filter_collapsed_paths, write_filter_collapsed_paths) = signal(HashMap::new());
         let (directories_loading, write_directories_loading) = signal(false);
+        let (expanded_paths, write_expanded_paths) = signal(saved_catalog_expanded_paths());
         Self {
             active_source,
             write_active_source,
@@ -92,6 +113,8 @@ impl CatalogViewStore {
             write_filter_collapsed_paths,
             directories_loading,
             write_directories_loading,
+            expanded_paths,
+            write_expanded_paths,
         }
     }
     pub(super) fn apply(self, c: CatalogViewCommand) {
@@ -103,23 +126,23 @@ impl CatalogViewStore {
                 let v = v.into_iter().collect::<HashSet<_>>();
                 self.write_selected.update(|s| s.retain(|n| !v.contains(n)));
             }
-            CatalogViewCommand::DescendantsToggled { names, selected } => {
+            CatalogViewCommand::DescendantsToggled { datasets, selected } => {
                 self.write_selected.update(|s| {
-                    for n in names {
+                    for dataset in datasets {
                         if selected {
-                            s.insert(n);
+                            s.insert(dataset);
                         } else {
-                            s.remove(&n);
+                            s.remove(&dataset);
                         }
                     }
                 })
             }
-            CatalogViewCommand::DatasetToggled { name, selected } => {
+            CatalogViewCommand::DatasetToggled { dataset, selected } => {
                 self.write_selected.update(|s| {
                     if selected {
-                        let _ = s.insert(name);
+                        let _ = s.insert(dataset);
                     } else {
-                        let _ = s.remove(&name);
+                        let _ = s.remove(&dataset);
                     }
                 })
             }
@@ -159,6 +182,38 @@ impl CatalogViewStore {
                         paths.insert(path);
                     }
                 })
+            }
+            CatalogViewCommand::FolderToggled { source, path } => {
+                self.write_expanded_paths.update(|sources| {
+                    let paths = sources.entry(source).or_default();
+                    if paths.remove(&path) {
+                        let prefix = format!("{path}/");
+                        paths.retain(|candidate| !candidate.starts_with(&prefix));
+                    } else {
+                        paths.insert(path);
+                    }
+                });
+            }
+            CatalogViewCommand::AncestorsExpanded { source, path } => {
+                self.write_expanded_paths.update(|sources| {
+                    let expanded = sources.entry(source).or_default();
+                    let mut parts = Vec::new();
+                    for part in path.split('/').filter(|part| !part.is_empty()) {
+                        parts.push(part);
+                        expanded.insert(parts.join("/"));
+                    }
+                });
+            }
+            CatalogViewCommand::ExpandedPathsReconciled(available) => {
+                self.write_expanded_paths.update(|sources| {
+                    sources.retain(|source, paths| {
+                        let Some(valid) = available.get(source) else {
+                            return false;
+                        };
+                        paths.retain(|path| valid.contains(path));
+                        true
+                    });
+                });
             }
         }
     }

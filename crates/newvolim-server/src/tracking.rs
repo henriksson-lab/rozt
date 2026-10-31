@@ -21,16 +21,13 @@ pub use newvolim_protocol::{
 use ngff_label_map::TrackingIdentityState;
 use serde::Deserialize;
 
-/// Link kinds as the tracker encodes them in the links table's `kind` column. The server passes
-/// kinds through as numbers; the names are for readers and tests.
-#[allow(dead_code)]
+/// Link kinds as the tracker encodes them in the links table's `kind` column. Production needs
+/// the continuation value while the remaining names keep graph fixtures readable.
 pub const KIND_CONTINUE: u8 = 0;
-#[allow(dead_code)]
+#[cfg(test)]
 pub const KIND_DIVIDE: u8 = 1;
-#[allow(dead_code)]
+#[cfg(test)]
 pub const KIND_MERGE: u8 = 2;
-#[allow(dead_code)]
-pub const KIND_GAP: u8 = 3;
 
 /// The declared tracking role of a table, from its `tracking` extension.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]

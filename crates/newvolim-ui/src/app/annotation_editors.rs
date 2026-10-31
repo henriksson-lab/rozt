@@ -6,7 +6,6 @@ use super::{
 };
 use crate::api::{AnnotationLayer, AnnotationLayerKind};
 use leptos::prelude::*;
-use wasm_bindgen::prelude::*;
 #[derive(Clone, Debug)]
 pub(super) struct EditorTarget {
     pub instance: String,
@@ -26,21 +25,6 @@ impl Default for EditorTarget {
 pub(super) struct EditorMemory {
     styles: HashMap<u64, AnnotationViewStyle>,
     undo: Vec<(u64, Vec<Annotation>)>,
-}
-#[derive(Clone)]
-pub(super) struct EditorWorkspace {
-    pub targets: [EditorTarget; 2],
-    pub memories: [EditorMemory; 2],
-    pub active: usize,
-}
-impl Default for EditorWorkspace {
-    fn default() -> Self {
-        Self {
-            targets: std::array::from_fn(|_| EditorTarget::default()),
-            memories: std::array::from_fn(|_| EditorMemory::default()),
-            active: 1,
-        }
-    }
 }
 impl Session {
     fn editor_index(landmarks: bool) -> usize {
@@ -121,21 +105,6 @@ impl Session {
             },
         );
         self.annotation_store().change_editor_target(index, target);
-    }
-    pub(super) fn capture_annotation_editors(self) -> EditorWorkspace {
-        self.remember_annotation_editor();
-        EditorWorkspace {
-            targets: self.annotation_store().editor_targets.get_untracked(),
-            memories: self.annotation_store().editor_memories(),
-            active: self.annotation_store().editor_active.get_untracked(),
-        }
-    }
-    pub(super) fn restore_annotation_editors(self, workspace: EditorWorkspace) {
-        self.annotation_store()
-            .restore_editor_targets(workspace.targets);
-        self.annotation_store()
-            .restore_editor_memories(workspace.memories);
-        self.annotation_store().select_editor(workspace.active);
     }
     /// Native rows (including dirty drafts) live in the shared source cache. They are not
     /// copied into another image or saved merely because a different panel receives focus.

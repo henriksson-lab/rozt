@@ -674,7 +674,7 @@ pub(super) fn draw_object_overlay(
         let selected_row = layer
             .selected
             .as_ref()
-            .and_then(|value| value.get("row"))
+            .and_then(|record| record.values.get("row"))
             .and_then(|value| value.as_u64())
             .map(|value| value as usize);
         let selected_id = selected_object_id(layer);

@@ -2,10 +2,9 @@
 use super::feature_store::FeatureDomainCommand;
 use super::http_client::post_route;
 use super::{annotation_svg_path, instance_annotations, spawn_local, Annotation, Plane, Session};
-use crate::api::{route_target, AnnotationLayerKind, Axis3, LandmarkCoordinateSpace};
+use crate::api::AnnotationLayerKind;
 use leptos::prelude::*;
 use newvolim_protocol::{AnnotationSemantic, TraceGraphData};
-use wasm_bindgen::prelude::*;
 #[derive(Clone, Default)]
 pub(super) struct TraceWorkspace {
     pub dataset: String,
@@ -376,8 +375,8 @@ pub(super) fn VesselTraceTab() -> impl IntoView {
           </span>
         </super::ribbon::RibbonGroup>
         <super::ribbon::RibbonGroup label="Options">
-          <button class="tool-button" aria-expanded=move||parameters.get().to_string() on:click=move |_|parameters.update(|v|*v=!*v)>{move||if parameters.get(){"Hide parameters"}else{"Show parameters"}}</button>
-          <button class="tool-button" aria-expanded=move||editing.get().to_string() title="Refit the selected graph or replace one selected edge" on:click=move |_|editing.update(|v|*v=!*v)>{move||if editing.get(){"Hide editing"}else{"Edit existing"}}</button>
+          <button class="tool-button" aria-expanded=move||parameters.get().to_string() on:click=move |_|parameters.update(|v| *v = !*v)>{move||if parameters.get(){"Hide parameters"}else{"Show parameters"}}</button>
+          <button class="tool-button" aria-expanded=move||editing.get().to_string() title="Refit the selected graph or replace one selected edge" on:click=move |_|editing.update(|v| *v = !*v)>{move||if editing.get(){"Hide editing"}else{"Edit existing"}}</button>
         </super::ribbon::RibbonGroup>
       </div>
       <Show when=move||parameters.get()>

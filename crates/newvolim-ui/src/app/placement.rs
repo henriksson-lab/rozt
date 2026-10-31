@@ -1,8 +1,7 @@
 //! Rigid scene placement only. Native voxel coordinates and authored calibration stay fixed.
-use super::http_client::put_route;
-use super::{api, js_error, spawn_local, Session};
+use super::{js_error, spawn_local, SceneMutation, Session};
 use crate::api::{
-    route_target, ImageInstancePlacementEdit, LandmarkPosition, LayerChannelSummary, RigidPlacement,
+    ImageInstancePlacementEdit, LandmarkPosition, LayerChannelSummary, RigidPlacement,
 };
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
@@ -32,10 +31,9 @@ impl Session {
         )
     }
     pub(super) fn set_image_placement(self, layer_id: u64, pose: RigidPlacement, remember: bool) {
-        let Some(identity) = self.workspace_request_identity() else {
+        if self.workspace_request_identity().is_none() {
             return;
-        };
-        let primary = identity.route_name.clone();
+        }
         let Some(layer) = self
             .workspace_store()
             .layers
@@ -51,7 +49,6 @@ impl Session {
         }
         let key = self.placement_key(&layer.instance_id);
         let previous = effective_placement(&layer);
-        let origin = self.origin.get_untracked();
         let edit = ImageInstancePlacementEdit {
             placement: pose,
             source_revision: layer.source_revision.clone(),
@@ -59,35 +56,10 @@ impl Session {
                 .clone()
                 .unwrap_or_default(),
         };
-        spawn_local(async move {
-            let result = async {
-                let target = api::route_target::<
-                    newvolim_api_contracts::endpoints::LegacyDisplayLayerPlacement,
-                >(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
-                        dataset: primary.clone(),
-                        layer: layer_id,
-                    },
-                    &newvolim_protocol::NoParameters {},
-                )?;
-                put_route(&target, &edit).await
-            }
-            .await;
-            match result {
-                Ok(layers) if self.accepts_workspace_metadata(&identity) => {
-                    if remember && previous != pose {
-                        self.placement_store()
-                            .apply(super::PlacementCommand::RememberPlacement {
-                                key,
-                                placement: previous,
-                            });
-                    }
-                    self.image_layers_changed(layers, "Image placement applied; source unchanged");
-                }
-                Ok(_) => {}
-                Err(message) => self.fail(message.to_string()),
-            }
+        self.queue_scene_mutation(SceneMutation::Placement {
+            layer: layer_id,
+            edit,
+            remember_previous: (remember && previous != pose).then_some((key, previous)),
         });
     }
     fn import_placement(self, layer_id: u64, text: &str) -> Result<(), String> {

@@ -7,7 +7,10 @@ use crate::lifecycle::{CancellationSource, CancellationToken, RequestToken, Reso
 use leptos::prelude::*;
 
 use super::{
-    CachedVolumeFrame, ChannelEdit, RawChunkCache, RawLabelTileCache, RawSourcePlanCache, Socket,
+    scene_mutation::{
+        SceneMutation, SceneMutationCompletion, SceneMutationCoordinator, SceneMutationTicket,
+    },
+    CachedVolumeFrame, RawChunkCache, RawLabelTileCache, RawSourcePlanCache, Socket,
     VolumeInteractionProfile, VolumeInteractionTelemetry, VolumePresentationKey, VolumeProfileKey,
     VolumeRequestStart, CHUNK_CACHE_WORDS, INTERACTION_SCALE_RANGE, RAW_CHUNK_CACHE_BYTES,
 };
@@ -38,8 +41,7 @@ pub(super) struct RenderStore {
     volume_preview: StoredValue<bool>,
     volume_preview_generation: StoredValue<u64>,
     volume_interactive_raf_pending: StoredValue<bool>,
-    channel_inflight: StoredValue<bool>,
-    channel_dirty: StoredValue<Option<ChannelEdit>>,
+    scene_mutations: StoredValue<SceneMutationCoordinator>,
     channel_tile_dirty: StoredValue<bool>,
     settings_inflight: StoredValue<bool>,
     settings_dirty: StoredValue<Option<SceneSettings>>,
@@ -96,14 +98,9 @@ pub(super) enum RenderCommand {
         key: VolumeProfileKey,
         wall_ms: f64,
     },
-    InteractivePreviewStarted(f64),
     InteractivePreviewFinished,
     InteractiveFrameScheduled,
     InteractiveFrameDispatched,
-    ChannelQueued(ChannelEdit),
-    ChannelWriteStarted,
-    ChannelWriteFinished,
-    ChannelQueueDrained,
     ChannelTilesInvalidated,
     ChannelTilesSynchronized,
 }
@@ -115,6 +112,27 @@ macro_rules! render_reads {
 }
 
 impl RenderStore {
+    pub(super) fn enqueue_scene_mutation(
+        self,
+        mutation: SceneMutation,
+    ) -> Option<SceneMutationTicket> {
+        self.scene_mutations
+            .try_update_value(|coordinator| coordinator.enqueue(mutation))
+            .flatten()
+    }
+
+    pub(super) fn complete_scene_mutation(self, revision: u64) -> Option<SceneMutationCompletion> {
+        self.scene_mutations
+            .try_update_value(|coordinator| coordinator.complete(revision))
+            .flatten()
+    }
+
+    pub(super) fn scene_mutation_busy(self) -> bool {
+        self.scene_mutations
+            .try_with_value(SceneMutationCoordinator::busy)
+            .unwrap_or(false)
+    }
+
     pub(super) fn request_volume(
         self,
         key: VolumePresentationKey,
@@ -137,10 +155,8 @@ impl RenderStore {
             Option<(RequestToken, VolumePresentationKey)>
         ),
         (volume_dirty, volume_dirty, bool),
-        (ortho_dirty, ortho_dirty, bool),
         (browser_dirty, browser_dirty, bool),
         (socket_generation, socket_generation, u64),
-        (next_request, next_request, u64),
         (
             volume_input_started_ms,
             volume_input_started_ms,
@@ -173,7 +189,6 @@ impl RenderStore {
             volume_wire_scene,
             Option<(u64, newvolim_protocol::VolumeScene)>
         ),
-        (next_volume_scene_revision, next_volume_scene_revision, u64),
         (
             volume_cached_frame,
             volume_cached_frame,
@@ -187,8 +202,6 @@ impl RenderStore {
             volume_interactive_raf_pending,
             bool
         ),
-        (channel_inflight, channel_inflight, bool),
-        (channel_dirty, channel_dirty, Option<ChannelEdit>),
         (channel_tile_dirty, channel_tile_dirty, bool),
         (settings_inflight, settings_inflight, bool),
         (settings_dirty, settings_dirty, Option<SceneSettings>),
@@ -325,10 +338,6 @@ impl RenderStore {
                     );
                 })
             }
-            RenderCommand::InteractivePreviewStarted(v) => {
-                self.volume_input_started_ms.set_value(Some(v));
-                self.volume_preview.set_value(true);
-            }
             RenderCommand::InteractivePreviewFinished => self.volume_preview.set_value(false),
             RenderCommand::InteractiveFrameScheduled => {
                 self.volume_interactive_raf_pending.set_value(true)
@@ -336,10 +345,6 @@ impl RenderStore {
             RenderCommand::InteractiveFrameDispatched => {
                 self.volume_interactive_raf_pending.set_value(false)
             }
-            RenderCommand::ChannelQueued(v) => self.channel_dirty.set_value(Some(v)),
-            RenderCommand::ChannelWriteStarted => self.channel_inflight.set_value(true),
-            RenderCommand::ChannelWriteFinished => self.channel_inflight.set_value(false),
-            RenderCommand::ChannelQueueDrained => self.channel_dirty.set_value(None),
             RenderCommand::ChannelTilesInvalidated => self.channel_tile_dirty.set_value(true),
             RenderCommand::ChannelTilesSynchronized => self.channel_tile_dirty.set_value(false),
         }
@@ -403,8 +408,7 @@ impl RenderStore {
             volume_preview: StoredValue::new(false),
             volume_preview_generation: StoredValue::new(0),
             volume_interactive_raf_pending: StoredValue::new(false),
-            channel_inflight: StoredValue::new(false),
-            channel_dirty: StoredValue::new(None),
+            scene_mutations: StoredValue::new(SceneMutationCoordinator::default()),
             channel_tile_dirty: StoredValue::new(false),
             settings_inflight: StoredValue::new(false),
             settings_dirty: StoredValue::new(None),
@@ -447,8 +451,8 @@ impl RenderStore {
         self.volume_request_start.set_value(None);
         self.volume_preview.set_value(false);
         self.volume_interactive_raf_pending.set_value(false);
-        self.channel_inflight.set_value(false);
-        self.channel_dirty.set_value(None);
+        self.scene_mutations
+            .update_value(SceneMutationCoordinator::reset);
         self.channel_tile_dirty.set_value(false);
         self.settings_inflight.set_value(false);
         self.settings_dirty.set_value(None);

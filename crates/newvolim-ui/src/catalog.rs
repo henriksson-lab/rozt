@@ -10,7 +10,31 @@ use crate::api::{
     CatalogSource, CatalogSourceCapabilities, CatalogSourceKind, DatasetList, DatasetListEntry,
     ImageMetadataKeySummary, ImageMetadataProperty, PlateListEntry,
 };
-use newvolim_protocol::DatasetRecord;
+use newvolim_protocol::{CanonicalDatasetId, DatasetRecord};
+
+/// Stable identity issued by one catalog source. Display names and logical paths cannot be used
+/// as keys because both may change and different sources may expose the same name.
+#[derive(
+    Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Deserialize, serde::Serialize,
+)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CatalogDatasetKey {
+    pub source_id: String,
+    pub dataset_id: CanonicalDatasetId,
+}
+
+impl CatalogDatasetKey {
+    pub fn from_entry(entry: &DatasetListEntry) -> Self {
+        Self {
+            source_id: entry.source_id.clone(),
+            dataset_id: entry.dataset_id.clone(),
+        }
+    }
+
+    pub fn route_token(&self) -> String {
+        format!("{}::{}", self.source_id, self.dataset_id.as_str())
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CatalogStore {
@@ -19,18 +43,10 @@ pub struct CatalogStore {
     pub entries: Vec<DatasetListEntry>,
     pub metadata_keys: Vec<ImageMetadataKeySummary>,
     pub plates: Vec<PlateListEntry>,
-    pub expanded_paths: HashMap<String, HashSet<String>>,
     pub revision: u64,
 }
 
 impl CatalogStore {
-    pub fn with_expanded_paths(expanded_paths: HashMap<String, HashSet<String>>) -> Self {
-        Self {
-            expanded_paths,
-            ..Self::default()
-        }
-    }
-
     pub fn clear(&mut self) {
         self.records.clear();
         self.sources.clear();
@@ -56,39 +72,8 @@ impl CatalogStore {
                 error: None,
             });
         }
-        let entries = if list.entries.is_empty() {
-            list.legacy_datasets
-                .iter()
-                .map(|name| DatasetListEntry {
-                    dataset_id: newvolim_protocol::DatasetId(name.clone()),
-                    name: name.clone(),
-                    source_id: sources[0].id.clone(),
-                    path: vec![name.clone()],
-                    absolute_path: None,
-                    overlay_of: None,
-                    overlays: Vec::new(),
-                    metadata: None,
-                })
-                .collect()
-        } else {
-            list.entries
-        };
+        let entries = list.entries;
 
-        let mut available = HashMap::<String, HashSet<String>>::new();
-        for entry in &entries {
-            let folders = &entry.path[..entry.path.len().saturating_sub(1)];
-            let paths = available.entry(entry.source_id.clone()).or_default();
-            for depth in 0..folders.len() {
-                paths.insert(folders[..=depth].join("/"));
-            }
-        }
-        self.expanded_paths.retain(|source, paths| {
-            let Some(valid) = available.get(source) else {
-                return false;
-            };
-            paths.retain(|path| valid.contains(path));
-            true
-        });
         self.sources = sources;
         self.records = records;
         self.entries = entries;
@@ -100,17 +85,54 @@ impl CatalogStore {
     /// Resolve a route/display name once at the catalog boundary.  All workspace state thereafter
     /// uses the opaque ID and nonzero publication, never this mutable presentation string.
     pub fn record_for_route(&self, route_name: &str) -> Option<&DatasetRecord> {
-        if let Some(record) = self
+        let mut canonical = self
             .records
             .iter()
-            .find(|record| record.id.as_str() == route_name)
-        {
-            return Some(record);
+            .filter(|record| record.id.as_str() == route_name);
+        if let Some(record) = canonical.next() {
+            return canonical.next().is_none().then_some(record);
         }
-        let entry = self.entries.iter().find(|entry| entry.name == route_name)?;
+        let mut matches = self.entries.iter().filter(|entry| entry.name == route_name);
+        let entry = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
         self.records
             .iter()
             .find(|record| record.id == entry.dataset_id)
+    }
+
+    pub fn key_for_route(&self, route_name: &str) -> Option<CatalogDatasetKey> {
+        if let Some((source_id, dataset_id)) = route_name.split_once("::") {
+            return self
+                .entries
+                .iter()
+                .find(|entry| {
+                    entry.source_id == source_id && entry.dataset_id.as_str() == dataset_id
+                })
+                .map(CatalogDatasetKey::from_entry);
+        }
+        let record = self.record_for_route(route_name)?;
+        Some(CatalogDatasetKey {
+            source_id: record.source_id.clone(),
+            dataset_id: record.id.clone(),
+        })
+    }
+
+    pub fn entry(&self, key: &CatalogDatasetKey) -> Option<&DatasetListEntry> {
+        self.entries
+            .iter()
+            .find(|entry| entry.source_id == key.source_id && entry.dataset_id == key.dataset_id)
+    }
+
+    pub fn record(&self, key: &CatalogDatasetKey) -> Option<&DatasetRecord> {
+        self.records
+            .iter()
+            .find(|record| record.source_id == key.source_id && record.id == key.dataset_id)
+    }
+
+    pub fn route_name(&self, key: &CatalogDatasetKey) -> Option<String> {
+        self.entry(key).map(|entry| entry.name.clone())
     }
 
     pub fn source(&self, id: &str) -> Option<&CatalogSource> {
@@ -125,7 +147,7 @@ impl CatalogStore {
             .collect()
     }
 
-    pub fn descendant_images(&self, source: &str, folder: &str) -> Vec<String> {
+    pub fn descendant_images(&self, source: &str, folder: &str) -> Vec<CatalogDatasetKey> {
         let prefix = format!("{folder}/");
         self.entries
             .iter()
@@ -134,27 +156,20 @@ impl CatalogStore {
                     && entry.overlay_of.is_none()
                     && entry.path.join("/").starts_with(&prefix)
             })
-            .map(|entry| entry.name.clone())
+            .map(CatalogDatasetKey::from_entry)
             .collect()
     }
 
-    pub fn toggle_folder(&mut self, source: &str, folder: &str) {
-        let expanded = self.expanded_paths.entry(source.to_owned()).or_default();
-        if expanded.remove(folder) {
-            let prefix = format!("{folder}/");
-            expanded.retain(|path| !path.starts_with(&prefix));
-        } else {
-            expanded.insert(folder.to_owned());
+    pub fn available_folder_paths(&self) -> HashMap<String, HashSet<String>> {
+        let mut available = HashMap::<String, HashSet<String>>::new();
+        for entry in &self.entries {
+            let folders = &entry.path[..entry.path.len().saturating_sub(1)];
+            let paths = available.entry(entry.source_id.clone()).or_default();
+            for depth in 0..folders.len() {
+                paths.insert(folders[..=depth].join("/"));
+            }
         }
-    }
-
-    pub fn expand_ancestors(&mut self, source: &str, path: &str) {
-        let expanded = self.expanded_paths.entry(source.to_owned()).or_default();
-        let mut parts = Vec::new();
-        for part in path.split('/').filter(|part| !part.is_empty()) {
-            parts.push(part);
-            expanded.insert(parts.join("/"));
-        }
+        available
     }
 
     pub fn project(
@@ -245,9 +260,18 @@ pub struct CatalogTreeState {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum CatalogNodeId {
-    Folder { source: String, path: String },
-    Dataset { source: String, dataset: String },
-    FilteredOverlay { source: String, dataset: String },
+    Folder {
+        source: String,
+        path: String,
+    },
+    Dataset {
+        source: String,
+        dataset: CanonicalDatasetId,
+    },
+    FilteredOverlay {
+        source: String,
+        dataset: CanonicalDatasetId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -281,7 +305,7 @@ pub struct CatalogRow {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CatalogProjection {
     pub rows: Vec<CatalogRow>,
-    pub matching_images: Vec<String>,
+    pub matching_images: Vec<CatalogDatasetKey>,
 }
 
 impl CatalogProjection {
@@ -339,10 +363,10 @@ impl CatalogIndex {
         }
     }
 
-    fn dataset_id(&self, dataset: &str) -> CatalogNodeId {
+    fn dataset_id(&self, dataset: &CanonicalDatasetId) -> CatalogNodeId {
         CatalogNodeId::Dataset {
             source: self.source.clone(),
-            dataset: dataset.into(),
+            dataset: dataset.clone(),
         }
     }
 
@@ -362,7 +386,7 @@ impl CatalogIndex {
         let matching_images = entries
             .iter()
             .filter(|entry| entry.overlay_of.is_none())
-            .map(|entry| entry.name.clone())
+            .map(CatalogDatasetKey::from_entry)
             .collect::<Vec<_>>();
         let mut overlays = HashMap::<String, Vec<DatasetListEntry>>::new();
         let mut images = Vec::new();
@@ -473,7 +497,7 @@ impl CatalogIndex {
                     if !visible {
                         continue;
                     }
-                    let image_id = self.dataset_id(&entry.name);
+                    let image_id = self.dataset_id(&entry.dataset_id);
                     let parent = (!folders.is_empty()).then(|| self.folder_id(folders));
                     let depth = folders.len();
                     let image_name = entry.name.clone();
@@ -491,7 +515,7 @@ impl CatalogIndex {
                             .map(|entry| CatalogRow {
                                 id: CatalogNodeId::Dataset {
                                     source: self.source.clone(),
-                                    dataset: entry.name.clone(),
+                                    dataset: entry.dataset_id.clone(),
                                 },
                                 parent: Some(image_id.clone()),
                                 depth: depth + 1,
@@ -522,7 +546,7 @@ impl CatalogIndex {
                     .map(|(declared_image, entry)| CatalogRow {
                         id: CatalogNodeId::FilteredOverlay {
                             source: self.source.clone(),
-                            dataset: entry.name.clone(),
+                            dataset: entry.dataset_id.clone(),
                         },
                         parent: None,
                         depth: entry.path.len().saturating_sub(1),
@@ -573,7 +597,7 @@ mod tests {
 
     fn entry(name: &str, path: &[&str], overlay_of: Option<&str>) -> DatasetListEntry {
         DatasetListEntry {
-            dataset_id: newvolim_protocol::DatasetId(name.into()),
+            dataset_id: newvolim_protocol::CanonicalDatasetId::new(format!("ds_{name}")).unwrap(),
             name: name.into(),
             source_id: "test".into(),
             path: path.iter().map(|part| (*part).into()).collect(),
@@ -638,7 +662,7 @@ mod tests {
             overlay.parent,
             Some(CatalogNodeId::Dataset {
                 source: "test".into(),
-                dataset: "image".into()
+                dataset: CanonicalDatasetId::new("ds_image".into()).unwrap()
             })
         );
     }
@@ -667,18 +691,5 @@ mod tests {
             &projection.rows[0].kind,
             CatalogRowKind::FilteredOverlay { declared_image, .. } if declared_image == "image"
         ));
-    }
-
-    #[test]
-    fn closing_folder_removes_descendant_expansion() {
-        let mut store = CatalogStore {
-            expanded_paths: HashMap::from([(
-                "test".into(),
-                HashSet::from(["a".into(), "a/b".into(), "a/b/c".into()]),
-            )]),
-            ..CatalogStore::default()
-        };
-        store.toggle_folder("test", "a");
-        assert!(store.expanded_paths["test"].is_empty());
     }
 }

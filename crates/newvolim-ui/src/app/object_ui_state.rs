@@ -1,16 +1,22 @@
 use super::{feature_store::LayerId, ObjectDisplayMode};
 use crate::api::{ObjectPoint, ObjectSummary, PerPlane, ReviewSummary};
 
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct SelectedObjectRecord {
+    pub id: u64,
+    pub values: serde_json::Value,
+}
+
 /// Explicit join of the independently-owned manifest, runtime and presentation records.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ObjectUiState {
+pub(super) struct ObjectUiState {
     pub id: LayerId,
     pub summary: ObjectSummary,
     pub plane_points: PerPlane<Vec<ObjectPoint>>,
     pub plane_totals: PerPlane<usize>,
     pub plane_too_dense: PerPlane<bool>,
     pub plane_decimated: PerPlane<bool>,
-    pub selected: Option<serde_json::Value>,
+    pub selected: Option<SelectedObjectRecord>,
     pub review: Option<ReviewSummary>,
     pub expanded: bool,
     pub visible: bool,
@@ -27,23 +33,23 @@ pub struct ObjectUiState {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct ObjectManifestSnapshot {
+pub(super) struct ObjectManifestSnapshot {
     pub id: LayerId,
     pub summary: ObjectSummary,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct ObjectRuntime {
+pub(super) struct ObjectRuntime {
     pub plane_points: PerPlane<Vec<ObjectPoint>>,
     pub plane_totals: PerPlane<usize>,
     pub plane_too_dense: PerPlane<bool>,
     pub plane_decimated: PerPlane<bool>,
-    pub selected: Option<serde_json::Value>,
+    pub selected: Option<SelectedObjectRecord>,
     pub review: Option<ReviewSummary>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct ObjectPresentation {
+pub(super) struct ObjectPresentation {
     pub expanded: bool,
     pub visible: bool,
     pub color: [u8; 3],

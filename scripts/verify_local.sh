@@ -7,18 +7,18 @@ cd "$(dirname "$0")/.."
 
 scripts/check_module_sizes.sh
 cargo fmt --check
-cargo clippy --offline --workspace --all-targets --no-deps -- -D warnings
-cargo test --offline --workspace -q
+scripts/check_actionable_lints.sh
+cargo test --offline --release --workspace -q
 
 # Portable code coverage only; this is not a Windows/D3D12 adapter execution.
-cargo check --offline -p newvolim-wgpu-frame --target x86_64-pc-windows-gnu
+cargo check --offline --release -p newvolim-wgpu-frame --target x86_64-pc-windows-gnu
 
 # Palace's GPU tests create Vulkan devices and must not compete in the Rust test harness.
-cargo test --offline -p palace-core -q -- --test-threads=1
+cargo test --offline --release -p palace-core -q -- --test-threads=1
 
 # Exercise the native host's complete bounded local-data path, including paired Palace PFM
 # transport and linked orthogonal panes, against the committed anisotropic fixture.
-cargo run --offline -q -p newvolim-desktop -- --smoke-local test-data/cells3d-anisotropic.ome.zarr
+cargo run --offline --release -q -p newvolim-desktop -- --smoke-local test-data/cells3d-anisotropic.ome.zarr
 
 # Operator and storage resource-use declarations stay backend-neutral; Vulkan conversion belongs
 # in the backend implementation rather than leaking into portable operator code.
@@ -29,23 +29,23 @@ cargo run --offline -q -p newvolim-desktop -- --smoke-local test-data/cells3d-an
     cd palace-dev
     # ZIP is a local OME-Zarr container option. Its append-only writer must finalize readable
     # archives and reject mutation operations rather than silently producing duplicate keys.
-    cargo test --offline -q -p palace-zarr
-    cargo run --offline -q -p palace-shader-spike
+    cargo test --offline --release -q -p palace-zarr
+    cargo run --offline --release -q -p palace-shader-spike
     # The shared core must remain usable by portable consumers without a Python ABI, while
     # bindings remain available only when their explicit feature is requested.
-    cargo check --offline -q -p palace-core --no-default-features
-    cargo check --offline -q -p palace-core --features python
+    cargo check --offline --release -q -p palace-core --no-default-features
+    cargo check --offline --release -q -p palace-core --features python
     # Keep the public Python tensor route buildable without requiring the optional FFmpeg/video
     # development packages that are not part of the portable local baseline.
-    cargo check --offline -q -p palace --no-default-features --features png
-    cargo test --offline -q -p palace-wgpu-spike
+    cargo check --offline --release -q -p palace --no-default-features --features png
+    cargo test --offline --release -q -p palace-wgpu-spike
     # The ignored subset is the real local WGPU adapter/runtime contract: it validates the
     # portable operator recorder, chunk-origin/padding uniforms, and recorder-selected tensor
     # scheduling rather than only compiling the spike.
-    cargo test --offline -q -p palace-wgpu-spike -- --ignored --test-threads=1
-    cargo check --offline -q -p palace-core --no-default-features --target wasm32-unknown-unknown
-    cargo run --offline -q -p palace-wgpu-spike
-    cargo run --offline -q -p palace-wgpu-spike -- \
+    cargo test --offline --release -q -p palace-wgpu-spike -- --ignored --test-threads=1
+    cargo check --offline --release -q -p palace-core --no-default-features --target wasm32-unknown-unknown
+    cargo run --offline --release -q -p palace-wgpu-spike
+    cargo run --offline --release -q -p palace-wgpu-spike -- \
         --raw-u16 ../test-data/cells3d-anisotropic.ome.zarr/0/c/0/0/0 --shape 8,32,32
 )
 

@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     path::Path,
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
@@ -9,7 +10,7 @@ use argon2::{
     Argon2,
 };
 use axum::http::HeaderMap;
-use newvolim_protocol::{AuthSession, JobDetail};
+use newvolim_protocol::{AuthSession, JobDetail, ViewSessionId};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -27,6 +28,7 @@ pub struct AuthStore {
     required: bool,
     secure_cookie: bool,
     session_lifetime_ms: u64,
+    view_sessions: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 /// The authenticated actor of a request, as the access gate resolved it.
@@ -51,6 +53,46 @@ pub struct Principal {
 }
 
 impl AuthStore {
+    const MAX_VIEW_SESSIONS: usize = 16_384;
+
+    fn issue_view_session(&self) -> Result<ViewSessionId, String> {
+        let now = now_ms();
+        let expires = now.saturating_add(self.session_lifetime_ms.max(60 * 60 * 1000));
+        let mut sessions = self
+            .view_sessions
+            .lock()
+            .map_err(|_| "view-session registry lock was poisoned".to_owned())?;
+        sessions.retain(|_, expiry| *expiry > now);
+        while sessions.len() >= Self::MAX_VIEW_SESSIONS {
+            let Some(oldest) = sessions
+                .iter()
+                .min_by_key(|(_, expiry)| **expiry)
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            sessions.remove(&oldest);
+        }
+        let token = Uuid::new_v4().to_string();
+        sessions.insert(token.clone(), expires);
+        ViewSessionId::from_server_token(token).map_err(str::to_owned)
+    }
+
+    pub fn validate_view_session(&self, id: &str) -> Result<ViewSessionId, String> {
+        let parsed = ViewSessionId::from_server_token(id.to_owned()).map_err(str::to_owned)?;
+        let now = now_ms();
+        let mut sessions = self
+            .view_sessions
+            .lock()
+            .map_err(|_| "view-session registry lock was poisoned".to_owned())?;
+        sessions.retain(|_, expiry| *expiry > now);
+        let expiry = sessions
+            .get_mut(id)
+            .ok_or_else(|| "unknown or expired view session".to_owned())?;
+        *expiry = now.saturating_add(self.session_lifetime_ms.max(60 * 60 * 1000));
+        Ok(parsed)
+    }
+
     pub fn open(
         path: &Path,
         required: bool,
@@ -111,6 +153,7 @@ impl AuthStore {
             required,
             secure_cookie,
             session_lifetime_ms: session_lifetime_hours.saturating_mul(60 * 60 * 1000),
+            view_sessions: Default::default(),
         };
         // Accounts come only from the database, created with the `users` commands: an empty
         // database creates none, so nobody can sign in until an administrator adds one.
@@ -132,34 +175,7 @@ impl AuthStore {
     }
 
     pub fn record_job_tombstone(&self, detail: &JobDetail, actor: &str) -> Result<(), String> {
-        let output_json = serde_json::to_string(&serde_json::json!({
-            "target": detail.summary.output,
-            "result": detail.result,
-        }))
-        .map_err(|error| format!("serialize tombstone output: {error}"))?;
-        self.connection()?
-            .execute(
-                "INSERT INTO job_tombstones(
-                    job_id,definition_id,submitter,actor,submitted_at_ms,finished_at_ms,
-                    outcome,output_json,cleared_at_ms
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
-                 ON CONFLICT(job_id) DO UPDATE SET
-                    actor=excluded.actor,outcome=excluded.outcome,output_json=excluded.output_json,
-                    cleared_at_ms=excluded.cleared_at_ms",
-                params![
-                    detail.summary.id,
-                    detail.summary.definition_id,
-                    detail.summary.submitter,
-                    actor,
-                    detail.summary.submitted_at_ms,
-                    detail.summary.finished_at_ms,
-                    format!("{:?}", detail.summary.state),
-                    output_json,
-                    now_ms(),
-                ],
-            )
-            .map_err(|error| format!("record job tombstone: {error}"))?;
-        Ok(())
+        self.record_job_tombstones(std::slice::from_ref(detail), actor)
     }
 
     /// Record a bulk clear with one SQLite commit instead of two commits per job.
@@ -216,6 +232,30 @@ impl AuthStore {
         transaction
             .commit()
             .map_err(|error| format!("commit job tombstones: {error}"))
+    }
+
+    pub fn remove_job_tombstones<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), String> {
+        let mut connection = self.connection()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| format!("begin tombstone rollback: {error}"))?;
+        for id in ids {
+            transaction
+                .execute("DELETE FROM job_tombstones WHERE job_id = ?1", params![id])
+                .map_err(|error| format!("roll back job tombstone {id}: {error}"))?;
+            transaction
+                .execute(
+                    "DELETE FROM audit_events WHERE action = 'job.clear' AND subject = ?1",
+                    params![id],
+                )
+                .map_err(|error| format!("roll back job clear audit {id}: {error}"))?;
+        }
+        transaction
+            .commit()
+            .map_err(|error| format!("commit tombstone rollback: {error}"))
     }
 
     pub fn add_user(&self, username: &str, password: &str, readonly: bool) -> Result<(), String> {
@@ -464,6 +504,7 @@ impl AuthStore {
                 readonly,
                 guest_available: self.guest_available()?,
                 no_accounts: self.no_accounts()?,
+                view_session: self.issue_view_session()?,
             },
             vec![session_cookie, csrf_cookie],
         ))
@@ -494,6 +535,7 @@ impl AuthStore {
             username: principal.map(|p| p.username),
             guest_available: self.guest_available()?,
             no_accounts: self.no_accounts()?,
+            view_session: self.issue_view_session()?,
         })
     }
 
@@ -723,5 +765,21 @@ mod tests {
         let (_root, open) = self::store(false);
         open.set_guest(true, false).unwrap();
         assert!(!open.guest_available().unwrap());
+    }
+
+    #[test]
+    fn view_sessions_are_server_issued_and_registry_bound() {
+        let (_root, store) = store(false);
+        let session = store.session(&HeaderMap::new()).unwrap();
+        assert_eq!(
+            store
+                .validate_view_session(session.view_session.as_str())
+                .unwrap(),
+            session.view_session
+        );
+        assert!(store
+            .validate_view_session("00000000-0000-0000-0000-000000000000")
+            .is_err());
+        assert!(store.validate_view_session("anonymous").is_err());
     }
 }

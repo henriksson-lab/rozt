@@ -109,7 +109,8 @@ impl LocalSession {
             SessionError::LayerSource(format!("scene has no image layer {}", layer_id.0))
         })?;
         Ok(newvolim_protocol::SourceIdentity {
-            dataset_id: newvolim_protocol::DatasetId(source.dataset_id.clone()),
+            dataset_id: newvolim_protocol::CanonicalDatasetId::new(source.dataset_id.clone())
+                .map_err(|message| SessionError::LayerSource(message.to_owned()))?,
             publication: source.publication,
             source_revision: source.source_revision.clone(),
             layer_instance: source.instance_id.clone(),

@@ -2,11 +2,16 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    fs,
-    path::Path,
-    sync::{Arc, Mutex},
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 
+use fs2::FileExt;
 use newvolim_portable::session::LocalSession;
 use newvolim_protocol::{AnnotationLayerKind, LandmarkCoordinateSystem};
 pub use newvolim_protocol::{AnnotationSaveReport, RoiSaveReport, RoiTableSummary};
@@ -16,6 +21,8 @@ use newvolim_scene::{
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+
+use crate::SessionStore;
 
 mod anndata;
 
@@ -458,26 +465,85 @@ impl AnnotationBindingCache {
 
 #[derive(Clone, Default)]
 pub struct AnnotationStore {
-    datasets: Arc<Mutex<HashMap<String, AnnotationDataset>>>,
+    datasets: Arc<Mutex<HashMap<AnnotationDatasetKey, AnnotationDataset>>>,
     bindings: Arc<Mutex<AnnotationBindingCache>>,
     prepared_bindings: Arc<Mutex<HashMap<Vec<u8>, LocalSession>>>,
+    authority: SessionStore,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct AnnotationDatasetKey {
+    dataset: newvolim_protocol::CanonicalDatasetId,
+    canonical_root: PathBuf,
+    publication: newvolim_protocol::PinnedDatasetVersion,
+    source_revision: String,
+}
+
+impl AnnotationDatasetKey {
+    fn new(authority: &SessionStore, _dataset: &str, root: &Path) -> Result<Self, String> {
+        let canonical_root = root
+            .canonicalize()
+            .map_err(|error| format!("resolve annotation root {}: {error}", root.display()))?;
+        let dataset = crate::dataset_identity::stable_dataset_id(&canonical_root)?;
+        let (publication, source_revision) = authority.source_authority(dataset.as_str(), root)?;
+        Ok(Self {
+            dataset,
+            canonical_root,
+            publication,
+            source_revision,
+        })
+    }
 }
 
 impl AnnotationStore {
+    pub(super) fn with_session_authority(authority: SessionStore) -> Self {
+        Self {
+            authority,
+            ..Self::default()
+        }
+    }
+
     fn with_dataset<T>(
         &self,
         dataset: &str,
         root: &Path,
         action: impl FnOnce(&mut AnnotationDataset) -> Result<T, String>,
     ) -> Result<T, String> {
+        let key = AnnotationDatasetKey::new(&self.authority, dataset, root)?;
         let mut guard = self
             .datasets
             .lock()
             .map_err(|_| "annotation store lock poisoned".to_owned())?;
-        if !guard.contains_key(dataset) {
-            guard.insert(dataset.into(), load_dataset(root)?);
+        if !guard.contains_key(&key) {
+            guard.insert(key.clone(), load_dataset(&key.canonical_root)?);
         }
-        action(guard.get_mut(dataset).expect("dataset was inserted"))
+        action(guard.get_mut(&key).expect("dataset was inserted"))
+    }
+
+    /// Retire annotation state together with the dataset publication that supplied it. Both the
+    /// old and replacement roots are passed by catalog publication, so same-name remaps cannot
+    /// inherit stale layers or prepared scene bindings.
+    pub fn invalidate_roots(&self, roots: &HashSet<PathBuf>) -> Result<(), String> {
+        if roots.is_empty() {
+            return Ok(());
+        }
+        let canonical = roots
+            .iter()
+            .map(|root| root.canonicalize().unwrap_or_else(|_| root.clone()))
+            .collect::<HashSet<_>>();
+        self.datasets
+            .lock()
+            .map_err(|_| "annotation store lock poisoned".to_owned())?
+            .retain(|key, _| !canonical.contains(&key.canonical_root));
+        self.bindings
+            .lock()
+            .map_err(|_| "annotation binding cache lock poisoned".to_owned())?
+            .clear();
+        self.prepared_bindings
+            .lock()
+            .map_err(|_| "prepared annotation cache lock poisoned".to_owned())?
+            .clear();
+        Ok(())
     }
 
     fn with_dataset_mut<T>(
@@ -627,23 +693,24 @@ impl AnnotationStore {
     ) -> Result<String, String> {
         let name = safe_name(name)?;
         self.edit(dataset, root, id, |layer| {
-            let path = prepare_child_directory(root, "annotations", &name)?;
-            let target = path.join("annotations.geojson");
-            let bytes =
-                qupath_geojson::write(&layer.annotations).map_err(|error| error.to_string())?;
-            let temporary = path.join("annotations.geojson.tmp");
-            fs::write(&temporary, bytes).map_err(|error| error.to_string())?;
-            fs::rename(&temporary, &target).map_err(|error| error.to_string())?;
-            let descriptor = serde_json::to_vec_pretty(&layer.descriptor())
-                .map_err(|error| error.to_string())?;
-            let descriptor_target = path.join("rozt-layer.json");
-            let descriptor_temporary = path.join("rozt-layer.json.tmp");
-            fs::write(&descriptor_temporary, descriptor).map_err(|error| error.to_string())?;
-            fs::rename(&descriptor_temporary, &descriptor_target)
-                .map_err(|error| error.to_string())?;
-            write_group_metadata(root, &name)?;
+            with_retained_annotation_group(root, "annotations", &name, |path, parent| {
+                let target = path.join("annotations.geojson");
+                let bytes =
+                    qupath_geojson::write(&layer.annotations).map_err(|error| error.to_string())?;
+                atomic_write_file(&target, &bytes)?;
+                let descriptor = serde_json::to_vec_pretty(&layer.descriptor())
+                    .map_err(|error| error.to_string())?;
+                atomic_write_file(&path.join("rozt-layer.json"), &descriptor)?;
+                write_group_metadata_locked(root, &name, &parent)?;
+                Ok(())
+            })?;
             layer.dirty = false;
-            Ok(target.display().to_string())
+            Ok(root
+                .join("annotations")
+                .join(&name)
+                .join("annotations.geojson")
+                .display()
+                .to_string())
         })
     }
 
@@ -681,7 +748,6 @@ impl AnnotationStore {
                     "ROI boxes cannot preserve graph topology; export graph GeoJSON instead".into(),
                 );
             }
-            let path = prepare_child_directory(root, "tables", &name)?;
             let mut writer = csv::Writer::from_writer(Vec::new());
             writer
                 .write_record([
@@ -727,13 +793,19 @@ impl AnnotationStore {
                     .map_err(|error| error.to_string())?;
             }
             let bytes = writer.into_inner().map_err(|error| error.to_string())?;
-            let target = path.join("table.csv");
-            let temporary = path.join("table.csv.tmp");
-            fs::write(&temporary, bytes).map_err(|error| error.to_string())?;
-            fs::rename(&temporary, &target).map_err(|error| error.to_string())?;
-            write_roi_group_metadata(root, &name)?;
+            with_retained_annotation_group(root, "tables", &name, |path, parent| {
+                let target = path.join("table.csv");
+                atomic_write_file(&target, &bytes)?;
+                write_roi_group_metadata_locked(root, &name, &parent)?;
+                Ok(())
+            })?;
             Ok(RoiSaveReport {
-                target: target.display().to_string(),
+                target: root
+                    .join("tables")
+                    .join(&name)
+                    .join("table.csv")
+                    .display()
+                    .to_string(),
                 flattened,
             })
         })
@@ -1180,8 +1252,80 @@ fn is_axis_aligned_roi(item: &Annotation) -> bool {
     }
 }
 
-fn write_roi_group_metadata(root: &Path, name: &str) -> Result<(), String> {
-    let parent = root.join("tables");
+static METADATA_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("{} has no UTF-8 file name", path.display()))?;
+    let temporary = parent.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        METADATA_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut output = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)
+        .map_err(|error| format!("create {}: {error}", temporary.display()))?;
+    output
+        .write_all(bytes)
+        .and_then(|()| output.sync_all())
+        .map_err(|error| format!("write {}: {error}", temporary.display()))?;
+    drop(output);
+    fs::rename(&temporary, path).map_err(|error| format!("publish {}: {error}", path.display()))?;
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| format!("sync {}: {error}", parent.display()))
+}
+
+fn with_group_metadata_lock<T>(
+    parent: &Path,
+    action: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let lock_path = parent.join(".rozt-metadata.lock");
+    let lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| format!("open {}: {error}", lock_path.display()))?;
+    lock.lock_exclusive()
+        .map_err(|error| format!("lock {}: {error}", lock_path.display()))?;
+    action()
+}
+
+fn with_retained_annotation_group<T>(
+    root: &Path,
+    group: &str,
+    name: &str,
+    action: impl FnOnce(&Path, &Path) -> Result<T, String>,
+) -> Result<T, String> {
+    let root_capability = crate::filesystem_capability::RetainedDirectory::open(root)?;
+    let parent_capability = root_capability.descendant(Path::new(group), true)?;
+    let parent = parent_capability.anchored_path();
+    if parent.as_os_str().is_empty() {
+        return Err("anchored annotation writes are unsupported on this platform".into());
+    }
+    with_group_metadata_lock(&parent, || {
+        let name_os = std::ffi::OsStr::new(name);
+        if !parent_capability.child_exists(name_os)? {
+            parent_capability.create_child_directory(name_os)?;
+        }
+        let child_capability = parent_capability.descendant(Path::new(name), false)?;
+        let child = child_capability.anchored_path();
+        action(&child, &parent)
+    })
+}
+
+fn write_roi_group_metadata_locked(root: &Path, name: &str, parent: &Path) -> Result<(), String> {
     let set = parent.join(name);
     let v3 = root.join("zarr.json").is_file();
     let parent_file = parent.join(if v3 { "zarr.json" } else { ".zattrs" });
@@ -1203,37 +1347,31 @@ fn write_roi_group_metadata(root: &Path, name: &str) -> Result<(), String> {
         names.push(serde_json::json!(name));
     }
     *listed = serde_json::Value::Array(names);
-    fs::write(
+    atomic_write_file(
         &parent_file,
-        serde_json::to_vec_pretty(&parent_metadata).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())?;
+        &serde_json::to_vec_pretty(&parent_metadata).map_err(|error| error.to_string())?,
+    )?;
     let attrs = serde_json::json!({"type":"roi_table", "table_version":"1", "backend":"csv", "index_key":"FieldIndex", "index_type":"str"});
     if v3 {
-        fs::write(
-            set.join("zarr.json"),
-            serde_json::to_vec_pretty(
+        atomic_write_file(
+            &set.join("zarr.json"),
+            &serde_json::to_vec_pretty(
                 &serde_json::json!({"zarr_format":3,"node_type":"group","attributes":attrs}),
             )
             .map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| error.to_string())?;
+        )?;
     } else {
-        fs::write(parent.join(".zgroup"), b"{\"zarr_format\":2}")
-            .map_err(|error| error.to_string())?;
-        fs::write(set.join(".zgroup"), b"{\"zarr_format\":2}")
-            .map_err(|error| error.to_string())?;
-        fs::write(
-            set.join(".zattrs"),
-            serde_json::to_vec_pretty(&attrs).map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| error.to_string())?;
+        atomic_write_file(&parent.join(".zgroup"), b"{\"zarr_format\":2}")?;
+        atomic_write_file(&set.join(".zgroup"), b"{\"zarr_format\":2}")?;
+        atomic_write_file(
+            &set.join(".zattrs"),
+            &serde_json::to_vec_pretty(&attrs).map_err(|error| error.to_string())?,
+        )?;
     }
     Ok(())
 }
 
-fn write_group_metadata(root: &Path, name: &str) -> Result<(), String> {
-    let parent = root.join("annotations");
+fn write_group_metadata_locked(root: &Path, name: &str, parent: &Path) -> Result<(), String> {
     let set = parent.join(name);
     let v3 = root.join("zarr.json").is_file();
     let attrs = serde_json::json!({
@@ -1266,30 +1404,25 @@ fn write_group_metadata(root: &Path, name: &str) -> Result<(), String> {
         names.push(serde_json::json!(name));
     }
     *listed = serde_json::Value::Array(names);
-    fs::write(
+    atomic_write_file(
         &parent_file,
-        serde_json::to_vec_pretty(&parent_metadata).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())?;
+        &serde_json::to_vec_pretty(&parent_metadata).map_err(|error| error.to_string())?,
+    )?;
     if v3 {
-        fs::write(
-            set.join("zarr.json"),
-            serde_json::to_vec_pretty(
+        atomic_write_file(
+            &set.join("zarr.json"),
+            &serde_json::to_vec_pretty(
                 &serde_json::json!({"zarr_format":3,"node_type":"group","attributes":attrs}),
             )
             .map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| error.to_string())?;
+        )?;
     } else {
-        fs::write(parent.join(".zgroup"), b"{\"zarr_format\":2}")
-            .map_err(|error| error.to_string())?;
-        fs::write(set.join(".zgroup"), b"{\"zarr_format\":2}")
-            .map_err(|error| error.to_string())?;
-        fs::write(
-            set.join(".zattrs"),
-            serde_json::to_vec_pretty(&attrs).map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| error.to_string())?;
+        atomic_write_file(&parent.join(".zgroup"), b"{\"zarr_format\":2}")?;
+        atomic_write_file(&set.join(".zgroup"), b"{\"zarr_format\":2}")?;
+        atomic_write_file(
+            &set.join(".zattrs"),
+            &serde_json::to_vec_pretty(&attrs).map_err(|error| error.to_string())?,
+        )?;
     }
     Ok(())
 }
@@ -1309,65 +1442,6 @@ fn safe_name(name: &str) -> Result<String, String> {
         );
     }
     Ok(name.into())
-}
-
-fn prepare_child_directory(
-    root: &Path,
-    group: &str,
-    name: &str,
-) -> Result<std::path::PathBuf, String> {
-    let canonical_root = root.canonicalize().map_err(|error| error.to_string())?;
-    let parent = root.join(group);
-    if parent.exists()
-        && fs::symlink_metadata(&parent)
-            .map_err(|error| error.to_string())?
-            .file_type()
-            .is_symlink()
-    {
-        return Err("annotation group is a symlink".into());
-    }
-    fs::create_dir_all(&parent).map_err(|error| error.to_string())?;
-    if !parent
-        .canonicalize()
-        .map_err(|error| error.to_string())?
-        .starts_with(&canonical_root)
-    {
-        return Err("annotation group escapes the configured dataset".into());
-    }
-    let child = parent.join(name);
-    if child.exists()
-        && fs::symlink_metadata(&child)
-            .map_err(|error| error.to_string())?
-            .file_type()
-            .is_symlink()
-    {
-        return Err("annotation target is a symlink".into());
-    }
-    fs::create_dir_all(&child).map_err(|error| error.to_string())?;
-    if !child
-        .canonicalize()
-        .map_err(|error| error.to_string())?
-        .starts_with(canonical_root)
-    {
-        return Err("annotation target escapes the configured dataset".into());
-    }
-    for file in [
-        parent.join(".zattrs"),
-        parent.join(".zgroup"),
-        parent.join("zarr.json"),
-        child.join(".zattrs"),
-        child.join(".zgroup"),
-        child.join("zarr.json"),
-        child.join("annotations.geojson.tmp"),
-        child.join("rozt-layer.json"),
-        child.join("rozt-layer.json.tmp"),
-        child.join("table.csv.tmp"),
-    ] {
-        if fs::symlink_metadata(&file).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-            return Err(format!("annotation target {} is a symlink", file.display()));
-        }
-    }
-    Ok(child)
 }
 
 fn load_dataset(root: &Path) -> Result<AnnotationDataset, String> {
@@ -1504,6 +1578,55 @@ fn load_annotation_layer(
 mod tests {
     use super::*;
     use newvolim_scene::qupath::{Geometry, Plane};
+
+    #[test]
+    fn annotation_cache_is_root_qualified_and_publication_invalidation_retires_it() {
+        let temporary = tempfile::tempdir().unwrap();
+        let first = temporary.path().join("first.zarr");
+        let second = temporary.path().join("second.zarr");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        let store = AnnotationStore::default();
+        store.layers("ds_fixture", &first).unwrap();
+        store.layers("ds_fixture", &second).unwrap();
+        assert_eq!(store.datasets.lock().unwrap().len(), 2);
+        store
+            .invalidate_roots(&HashSet::from([first.canonicalize().unwrap()]))
+            .unwrap();
+        let retained = store.datasets.lock().unwrap();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(
+            retained.keys().next().unwrap().canonical_root,
+            second.canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn annotation_cache_does_not_reuse_an_old_dataset_publication() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("image.zarr");
+        fs::create_dir_all(&root).unwrap();
+        let store = AnnotationStore::default();
+        store.layers("alias", &root).unwrap();
+        let first = store
+            .datasets
+            .lock()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        store
+            .authority
+            .evict_dataset(first.dataset.as_str(), &root)
+            .unwrap();
+        store.layers("another-alias", &root).unwrap();
+        let keys = store.datasets.lock().unwrap();
+        assert_eq!(keys.len(), 2);
+        assert!(keys
+            .keys()
+            .any(|key| key.dataset == first.dataset && key.publication != first.publication));
+    }
 
     #[test]
     fn annotation_reload_preserves_declared_layer_order() {

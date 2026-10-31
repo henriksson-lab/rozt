@@ -3,7 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    DatasetCatalogMetadata, DatasetId, DatasetKind, ImageMetadataKeySummary, PinnedDatasetVersion,
+    CanonicalDatasetId, DatasetCatalogMetadata, DatasetKind, ImageMetadataKeySummary,
+    PinnedDatasetVersion,
 };
 
 pub fn default_catalog_source_id() -> String {
@@ -110,8 +111,7 @@ pub struct CatalogSourceCapabilities {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DatasetListEntry {
-    #[serde(default)]
-    pub dataset_id: DatasetId,
+    pub dataset_id: CanonicalDatasetId,
     pub name: String,
     #[serde(default = "default_catalog_source_id")]
     pub source_id: String,
@@ -138,7 +138,7 @@ pub struct DatasetLocator {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DatasetRecord {
-    pub id: DatasetId,
+    pub id: CanonicalDatasetId,
     pub source_id: String,
     pub logical_path: Vec<String>,
     pub image_locator: DatasetLocator,
@@ -194,17 +194,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_json_spelling_and_legacy_defaults_are_stable() {
-        let decoded: DatasetList = serde_json::from_value(serde_json::json!({
-            "datasets": ["cells"],
+    fn catalog_json_requires_canonical_dataset_identity() {
+        assert!(serde_json::from_value::<DatasetList>(serde_json::json!({
             "entries": [{"name": "cells", "path": ["cells.ome.zarr"]}],
+            "catalogRevision": 7
+        }))
+        .is_err());
+        let decoded: DatasetList = serde_json::from_value(serde_json::json!({
+            "entries": [{"datasetId":"ds_cells","name": "cells", "path": ["cells.ome.zarr"]}],
             "catalogRevision": 7
         }))
         .unwrap();
         assert_eq!(decoded.entries[0].source_id, "datasets");
-        assert!(decoded.entries[0].dataset_id.0.is_empty());
+        assert_eq!(decoded.entries[0].dataset_id.as_str(), "ds_cells");
         assert!(decoded.records.is_empty());
-        assert_eq!(decoded.legacy_datasets, ["cells"]);
         assert_eq!(decoded.catalog_revision, 7);
         assert_eq!(decoded.scan.phase, "idle");
         let encoded = serde_json::to_value(decoded).unwrap();

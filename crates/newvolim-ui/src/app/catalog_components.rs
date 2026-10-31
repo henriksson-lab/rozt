@@ -8,12 +8,11 @@ use super::{
     MetadataPredicate, Session, WorkspacePage,
 };
 use crate::api::{
-    route_target, CatalogCreateDirectoryRequest, CatalogMoveDatasetsRequest, CatalogSourceKind,
+    CatalogCreateDirectoryRequest, CatalogMoveDatasetsRequest, CatalogSourceKind,
     CompatibleJobDefinitionsRequest, CreateJobLaunchDraftRequest, JobDefinitionContractSummary,
     JobLaunchSource,
 };
 use leptos::prelude::*;
-use wasm_bindgen::prelude::*;
 
 /// The opened dataset's first view was refused for its storage (or its storage rules out every
 /// view): the loading overlay then shows why and how to fix it instead of waiting.
@@ -113,7 +112,10 @@ pub(super) fn FrontPage() -> impl IntoView {
             .entries
             .iter()
             .filter(|entry| {
-                Some(&entry.source_id) == source.as_ref() && selected.get().contains(&entry.name)
+                Some(&entry.source_id) == source.as_ref()
+                    && selected
+                        .get()
+                        .contains(&crate::catalog::CatalogDatasetKey::from_entry(entry))
             })
             .count()
     });
@@ -125,8 +127,10 @@ pub(super) fn FrontPage() -> impl IntoView {
         };
         let catalog = session.catalog.get();
         let tree = CatalogTreeState {
-            expanded: catalog
+            expanded: session
+                .catalog_view
                 .expanded_paths
+                .get()
                 .get(&source)
                 .cloned()
                 .unwrap_or_default(),
@@ -395,7 +399,7 @@ pub(super) fn FrontPage() -> impl IntoView {
                         let source_entries = session.catalog.get().entries.into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref()).collect::<Vec<_>>();
                         let total = source_entries.iter().filter(|entry| entry.overlay_of.is_none()).count();
                         let visible = catalog_rows.get().matching_images.len();
-                        let selected_count = source_entries.iter().filter(|entry| selected.get().contains(&entry.name)).count();
+                        let selected_count = source_entries.iter().filter(|entry| selected.get().contains(&crate::catalog::CatalogDatasetKey::from_entry(entry))).count();
                         format!("{visible} of {total} images · {selected_count} selected")
                     }}</span>
                     <button class="plain-button" on:click=move |_| {
@@ -405,8 +409,8 @@ pub(super) fn FrontPage() -> impl IntoView {
                     <Show when=move || { active_selection_count.get() > 0 }>
                         <button class="plain-button" on:click=move |_| {
                             let source = active_source.get_untracked();
-                            let names = session.catalog.get_untracked().entries.into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref()).map(|entry| entry.name).collect::<HashSet<_>>();
-                            session.catalog_view.apply(super::CatalogViewCommand::SelectionRemoved(names.into_iter().collect()));
+                            let datasets = session.catalog.get_untracked().entries.into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref()).map(|entry| crate::catalog::CatalogDatasetKey::from_entry(&entry)).collect::<Vec<_>>();
+                            session.catalog_view.apply(super::CatalogViewCommand::SelectionRemoved(datasets));
                         }>"Clear selection"</button>
                     </Show>
                     <Show when=move || { active_selection_count.get() > 0 }>
@@ -466,7 +470,8 @@ pub(super) fn FrontPage() -> impl IntoView {
                     <Show when=move || { active_selection_count.get() > 0 }>
                         <button class="accent-button catalog-metadata-action" disabled=move || session.readonly() on:click=move |_| {
                             let source = active_source.get_untracked();
-                            let active = session.catalog.get_untracked().entries.into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref() && selected.get_untracked().contains(&entry.name)).map(|entry| entry.name).collect();
+                            let selected = selected.get_untracked();
+                            let active = session.catalog.get_untracked().entries.into_iter().filter(|entry| Some(&entry.source_id) == source.as_ref() && selected.contains(&crate::catalog::CatalogDatasetKey::from_entry(entry))).map(|entry| entry.name).collect();
                             bulk_selected.set(active);
                             bulk_open.set(true);
                         }>{move || format!("Edit metadata ({})", active_selection_count.get())}</button>
@@ -497,14 +502,12 @@ pub(super) fn FrontPage() -> impl IntoView {
                         {move || displayed_metadata_columns.get().into_iter().map(|key| view! { <span>{key}</span> }).collect_view()}
                         <span></span>
                     </div>
-                    {move || {
-                        let source = active_source.get();
-                        let rows = catalog_rows.get().rows;
-                        if rows.is_empty() {
-                            view! { <div class="hint">"No datasets match."</div> }.into_any()
-                        } else {
-                            let columns = displayed_metadata_columns.get();
-                            rows.into_iter().map(|row| match row {
+                    <Show when=move || !catalog_rows.get().rows.is_empty()
+                        fallback=|| view! { <div class="hint">"No datasets match."</div> }>
+                        <For each=move || catalog_rows.get().rows key=|row| row.id.clone() children=move |row| {
+                            let source = active_source.get_untracked();
+                            let columns = displayed_metadata_columns.get_untracked();
+                            match row {
                                 crate::catalog::CatalogRow { depth, kind: CatalogRowKind::Folder { name, path: key, open, plate, descendant_plate_count }, .. } => {
                                     let plate_id = StoredValue::new(plate.as_ref().map(|plate| plate.id.clone()));
                                     let action = plate.as_ref().map(|_| "Open plate".to_owned()).or_else(||
@@ -519,20 +522,20 @@ pub(super) fn FrontPage() -> impl IntoView {
                                         <input type="checkbox" title="Select all images in folder" prop:checked=move || {
                                             let source = active_source.get();
                                             let descendants = source.as_ref().map(|source| session.catalog.get().descendant_images(source, &folder_key.get_value())).unwrap_or_default();
-                                            !descendants.is_empty() && descendants.iter().all(|name| selected.get().contains(name))
+                                            !descendants.is_empty() && descendants.iter().all(|dataset| selected.get().contains(dataset))
                                         } on:change=move |event| {
                                             let checked = event_target_checked(&event);
                                             let source = active_source.get_untracked();
                                             let descendants = source.as_ref().map(|source| session.catalog.get_untracked().descendant_images(source, &folder_key.get_value())).unwrap_or_default();
-                                            session.catalog_view.apply(super::CatalogViewCommand::DescendantsToggled { names: descendants, selected: checked });
+                                            session.catalog_view.apply(super::CatalogViewCommand::DescendantsToggled { datasets: descendants, selected: checked });
                                         }/>
                                         <button class="browser-folder-main" on:click=move |_| {
                                             let source = folder_source.get_value();
                                             if !search.get_untracked().trim().is_empty() || !filters.get_untracked().is_empty() {
                                                 session.catalog_view.apply(super::CatalogViewCommand::CollapsedPathToggled { source, path: key.clone() });
                                             } else {
-                                                session.catalog.update(|catalog| catalog.toggle_folder(&source, &key));
-                                                save_catalog_expanded_paths(&session.catalog.get_untracked().expanded_paths);
+                                                session.catalog_view.apply(super::CatalogViewCommand::FolderToggled { source, path: key.clone() });
+                                                save_catalog_expanded_paths(&session.catalog_view.expanded_paths.get_untracked());
                                             }
                                         }>
                                             <span class="icon">{if open { "▾" } else { "▸" }}</span>
@@ -549,8 +552,8 @@ pub(super) fn FrontPage() -> impl IntoView {
                                 crate::catalog::CatalogRow { depth, kind: CatalogRowKind::Image(entry), .. }
                                 | crate::catalog::CatalogRow { depth, kind: CatalogRowKind::Overlay { entry, .. }, .. }
                                 | crate::catalog::CatalogRow { depth, kind: CatalogRowKind::FilteredOverlay { entry, .. }, .. } => {
-                                    let open_name = entry.name.clone();
-                                    let select_name = StoredValue::new(entry.name.clone());
+                                    let open_name = crate::catalog::CatalogDatasetKey::from_entry(&entry).route_token();
+                                    let select_key = StoredValue::new(crate::catalog::CatalogDatasetKey::from_entry(&entry));
                                     let edit_name = StoredValue::new(entry.name.clone());
                                     let label = entry.path.last().cloned().unwrap_or_else(|| entry.name.clone());
                                     let kind = if entry.overlay_of.is_some() {
@@ -568,9 +571,9 @@ pub(super) fn FrontPage() -> impl IntoView {
                                     let selectable = entry.overlay_of.is_none() && entry.metadata.as_ref().is_some_and(|metadata| metadata.error.is_none());
                                     view! {
                                         <div class="browser-dataset-row catalog-row" class:no-metadata=columns.is_empty() style=format!("--tree-indent:{}px;--metadata-columns:{}", depth * 14, columns.len())>
-                                            <input type="checkbox" disabled=!selectable prop:checked=move || selected.get().contains(&select_name.get_value()) on:change=move |event| {
-                                                let name = select_name.get_value();
-                                                session.catalog_view.apply(super::CatalogViewCommand::DatasetToggled { name, selected: event_target_checked(&event) });
+                                            <input type="checkbox" disabled=!selectable prop:checked=move || selected.get().contains(&select_key.get_value()) on:change=move |event| {
+                                                let dataset = select_key.get_value();
+                                                session.catalog_view.apply(super::CatalogViewCommand::DatasetToggled { dataset, selected: event_target_checked(&event) });
                                             }/>
                                             <button class="browser-row" style=format!("--tree-indent:{}px", depth * 14) title=title on:click=move |_| session.open(open_name.clone())>
                                                 <span class="icon">{if entry.overlay_of.is_some() { "◫" } else { "▣" }}</span>
@@ -582,9 +585,9 @@ pub(super) fn FrontPage() -> impl IntoView {
                                         </div>
                                     }.into_any()
                                 }
-                            }).collect_view().into_any()
-                        }
-                    }}
+                            }
+                        }/>
+                    </Show>
                 </div>
             </div>
             <div class="front-connection">
@@ -631,7 +634,7 @@ pub(super) fn FrontPage() -> impl IntoView {
                                     Ok(list) if session.accepts_connection(connection_generation,&origin) && session.catalog_refresh_generation.get_value()==request_generation=>{
                                         let path=Some(created_components.join("/"));
                                         session.catalog_view.apply(super::CatalogViewCommand::DirectoriesLoaded(list.directories));
-                                        if let Some(path)=path {session.catalog.update(|catalog|catalog.expand_ancestors(&source_id,&path));save_catalog_expanded_paths(&session.catalog.get_untracked().expanded_paths);}
+                                        if let Some(path)=path {session.catalog_view.apply(super::CatalogViewCommand::AncestorsExpanded { source: source_id.clone(), path });save_catalog_expanded_paths(&session.catalog_view.expanded_paths.get_untracked());}
                                         create_directory_open.set(false);
                                         session.status.set(format!("Created folder {name}"));
                                     }
@@ -658,7 +661,8 @@ pub(super) fn FrontPage() -> impl IntoView {
                         on:submit=move |event| {
                             event.prevent_default();
                             let Some(source_id)=active_source.get_untracked() else {return};
-                            let datasets=session.catalog.get_untracked().entries.into_iter().filter(|entry|entry.source_id==source_id&&selected.get_untracked().contains(&entry.name)&&entry.overlay_of.is_none()).map(|entry|entry.name).collect::<Vec<_>>();
+                            let selected=selected.get_untracked();
+                            let datasets=session.catalog.get_untracked().entries.into_iter().filter(|entry|entry.source_id==source_id&&selected.contains(&crate::catalog::CatalogDatasetKey::from_entry(entry))&&entry.overlay_of.is_none()).map(|entry|entry.name).collect::<Vec<_>>();
                             if datasets.is_empty(){return;}
                             let destination=move_destination.get_untracked().split('/').filter(|part|!part.is_empty()).map(str::to_owned).collect();
                             let origin=session.origin.get_untracked();
@@ -685,7 +689,7 @@ pub(super) fn FrontPage() -> impl IntoView {
                                 if session.accepts_connection(connection_generation,&origin) && move_generation.get_value()==request_generation {organizing.set(false);}
                             });
                         }>
-                        <header><h3>{move||{let source=active_source.get();let count=session.catalog.get().entries.iter().filter(|entry|Some(&entry.source_id)==source.as_ref()&&selected.get().contains(&entry.name)).count();format!("Move {count} image{}",if count==1{""}else{"s"})}}</h3></header>
+                        <header><h3>{move||{let source=active_source.get();let selected=selected.get();let count=session.catalog.get().entries.iter().filter(|entry|Some(&entry.source_id)==source.as_ref()&&selected.contains(&crate::catalog::CatalogDatasetKey::from_entry(entry))).count();format!("Move {count} image{}",if count==1{""}else{"s"})}}</h3></header>
                         <label>"Destination folder"<select prop:value=move||move_destination.get() on:change=move|event|move_destination.set(event_target_value(&event))>
                             <option value="">"/ (source root)"</option>
                             {move||catalog_directories.get().into_iter().map(|path|{let value=path.join("/");view!{<option value=value.clone()>{value.clone()}</option>}}).collect_view()}

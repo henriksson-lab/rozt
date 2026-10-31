@@ -845,7 +845,7 @@ pub(super) async fn dataset_image_descriptor(
     State(state): State<AppState>,
     AxumPath(dataset): AxumPath<String>,
 ) -> Result<Json<DatasetImageDescriptor>, CanonicalApiError> {
-    let (dataset_id, _, root) = state.resolve_dataset_record(&dataset)?;
+    let (dataset_id, _, root) = state.resolve_canonical_dataset_record(&dataset)?;
     let publication = state
         .sessions
         .dataset_versions
@@ -875,7 +875,7 @@ pub(super) async fn dataset_image_descriptor(
             .spatial_calibration()
             .map_err(|error| error.to_string())?;
         Ok(DatasetImageDescriptor {
-            dataset_id: dataset_id.0,
+            dataset_id: dataset_id.as_str().to_owned(),
             publication,
             source_revision,
             voxel_shape_xyz,
@@ -1773,6 +1773,7 @@ fn set_volume_isosurfaces(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn parse_orientation_query(
     value: Option<&str>,
 ) -> Result<Option<[f32; 4]>, CanonicalApiError> {
@@ -1802,6 +1803,7 @@ pub(super) fn parse_orientation_query(
     Ok(Some(quaternion))
 }
 
+#[cfg(test)]
 pub(super) fn parse_focus_query(
     value: Option<&str>,
 ) -> Result<Option<[f32; 3]>, CanonicalApiError> {
@@ -2073,16 +2075,16 @@ pub(super) async fn restore_image_comparison(
                 newvolim_scene::LayerId(0)
             } else {
                 let source_root = &sources[&image.dataset_id];
-                let stable_source = dataset_identity::stable_dataset_id(source_root)?.0;
+                let stable_source = dataset_identity::stable_dataset_id(source_root)?;
                 let publication = sessions
                     .dataset_versions
-                    .version(&stable_source)?
+                    .version(stable_source.as_str())?
                     .try_into()
                     .map_err(|message: &'static str| message.to_owned())?;
                 prepared
                     .add_portable_image_layer_instance_with_publication(
                         source_root,
-                        stable_source,
+                        stable_source.into(),
                         publication,
                         image.source_revision.clone(),
                         image.instance_id.clone(),

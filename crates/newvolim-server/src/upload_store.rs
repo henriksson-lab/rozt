@@ -189,6 +189,13 @@ impl UploadStore {
         let _guard = self.lock.lock().map_err(|_| "upload lock failed")?;
         let _durable_guard = self.lock_session(id)?;
         self.read_owned_unlocked(id, owner)?;
+        let leases = self.root.join(id).join("leases");
+        if leases
+            .read_dir()
+            .is_ok_and(|mut entries| entries.any(|entry| entry.is_ok()))
+        {
+            return Err("upload is in use by a queued or running conversion job".into());
+        }
         fs::remove_dir_all(self.root.join(id)).map_err(|error| format!("remove upload: {error}"))
     }
 
@@ -228,6 +235,7 @@ impl UploadStore {
             .create(true)
             .read(true)
             .write(true)
+            .truncate(false)
             .open(&path)
             .map_err(|error| format!("open upload lock: {error}"))?;
         file.lock_exclusive()
@@ -311,4 +319,34 @@ fn safe_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durable_job_lease_prevents_upload_deletion() {
+        let root = tempfile::tempdir().unwrap();
+        let store = UploadStore::open(root.path().join("uploads")).unwrap();
+        let upload = store
+            .create(
+                "guest",
+                UploadCreateRequest {
+                    files: vec![newvolim_protocol::UploadFileSpec {
+                        name: "image.tif".into(),
+                        size: 3,
+                    }],
+                },
+            )
+            .unwrap();
+        store.append(&upload.id, "guest", 0, 0, b"abc").unwrap();
+        store.complete(&upload.id, "guest").unwrap();
+        let leases = store.root.join(&upload.id).join("leases");
+        fs::create_dir_all(&leases).unwrap();
+        fs::write(leases.join("job-1.json"), b"{}").unwrap();
+        assert!(store.remove(&upload.id, "guest").is_err());
+        fs::remove_file(leases.join("job-1.json")).unwrap();
+        store.remove(&upload.id, "guest").unwrap();
+    }
 }

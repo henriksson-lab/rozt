@@ -42,6 +42,7 @@ pub const MAX_ITERATIONS: usize = 24;
 /// A ray on the wire: origin, direction, near, far as `f32` bits.
 pub const RAY_WORDS: usize = 8;
 
+#[cfg(test)]
 fn identity_scene_to_source() -> [[f32; 4]; 3] {
     [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]]
 }
@@ -807,7 +808,7 @@ mod tests {
 
     fn source(dataset: &str, revision: &str, timepoint: u32) -> SourceIdentity {
         SourceIdentity {
-            dataset_id: newvolim_protocol::DatasetId(dataset.into()),
+            dataset_id: newvolim_protocol::CanonicalDatasetId::new(dataset.into()).unwrap(),
             publication: newvolim_protocol::PinnedDatasetVersion::try_from(
                 newvolim_protocol::DatasetVersion(1),
             )

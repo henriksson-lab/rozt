@@ -158,6 +158,8 @@ pub struct RouteInventoryEntry {
     pub compatibility: Option<CompatibilityPolicy>,
 }
 
+inventory::collect!(RouteInventoryEntry);
+
 pub const fn route_inventory_entry<R: RouteContract>() -> RouteInventoryEntry {
     RouteInventoryEntry {
         method: R::METHOD,
@@ -272,6 +274,7 @@ macro_rules! declare_route {
 
         impl TypedJsonRouteContract for $marker {}
         impl_method_contract!($marker, $method);
+        inventory::submit! { route_inventory_entry::<$marker>() }
 
         pub const $constant: Endpoint<$body, $response> = Endpoint::new(HttpMethod::$method, $path);
     };
@@ -299,6 +302,7 @@ macro_rules! declare_route {
 
         impl TypedJsonRouteContract for $marker {}
         impl_method_contract!($marker, $method);
+        inventory::submit! { route_inventory_entry::<$marker>() }
 
         pub const $constant: Endpoint<$body, $response> = Endpoint::new(HttpMethod::$method, $path);
     };
@@ -331,6 +335,7 @@ macro_rules! declare_transport_route {
             const RESPONSE_CONTENT: WireContentType = $response_content;
         }
         impl_method_contract!($marker, $method);
+        inventory::submit! { route_inventory_entry::<$marker>() }
     };
 }
 
@@ -366,6 +371,7 @@ macro_rules! declare_compat_json_route {
         }
         impl TypedJsonRouteContract for $marker {}
         impl_method_contract!($marker, $method);
+        inventory::submit! { route_inventory_entry::<$marker>() }
     };
 }
 
@@ -400,6 +406,7 @@ macro_rules! declare_compat_transport_route {
             });
         }
         impl_method_contract!($marker, $method);
+        inventory::submit! { route_inventory_entry::<$marker>() }
     };
 }
 
@@ -1269,6 +1276,7 @@ pub mod endpoints {
             WireContentType::Binary("text/csv; charset=utf-8");
     }
     impl PostRouteContract for ObjectExport {}
+    inventory::submit! { route_inventory_entry::<ObjectExport>() }
     pub const OBJECT_EXPORT: Endpoint<ExportRequest, Vec<u8>> =
         Endpoint::new(HttpMethod::Post, ObjectExport::PATH);
 
@@ -1289,6 +1297,7 @@ pub mod endpoints {
         const RESPONSE_CONTENT: WireContentType = WireContentType::Binary("image/*");
     }
     impl PostRouteContract for RenderFrame {}
+    inventory::submit! { route_inventory_entry::<RenderFrame>() }
     pub const RENDER_FRAME: Endpoint<FrameRequest, Vec<u8>> =
         Endpoint::new(HttpMethod::Post, RenderFrame::PATH);
 
@@ -1310,6 +1319,7 @@ pub mod endpoints {
         const RESPONSE_CONTENT: WireContentType = WireContentType::WebSocket;
     }
     impl GetRouteContract for FrameSocket {}
+    inventory::submit! { route_inventory_entry::<FrameSocket>() }
     impl WebSocketRouteContract for FrameSocket {
         type ClientTextMessage = newvolim_protocol::FrameSocketRequest;
         type ClientBinaryMessage = newvolim_protocol::FrameSocketBinaryCommand;
@@ -2720,9 +2730,8 @@ pub mod endpoints {
 
     /// Iterate every route contract from the declaration-generated canonical registry.
     pub fn inventory() -> impl Iterator<Item = &'static RouteInventoryEntry> {
-        TYPED_INVENTORY.iter()
+        inventory::iter::<RouteInventoryEntry>.into_iter()
     }
-    include!(concat!(env!("OUT_DIR"), "/route_inventory.rs"));
 }
 
 #[cfg(test)]

@@ -1,6 +1,4 @@
 use crate::api::MeasurementSummary;
-use leptos::prelude::*;
-use wasm_bindgen::prelude::*;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeasurementUiState {

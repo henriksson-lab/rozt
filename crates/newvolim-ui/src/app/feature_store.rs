@@ -14,7 +14,6 @@ use crate::api::{
 use leptos::prelude::*;
 use newvolim_protocol::TraceGraphData;
 use std::collections::HashMap;
-use wasm_bindgen::prelude::*;
 
 /// Stable identity for a feature layer inside one published dataset workspace. Layer names are
 /// part of the NGFF path contract; display labels must never be used as mutation selectors.
@@ -119,17 +118,6 @@ impl LabelLayerStore {
     }
     fn reconcile_discovery(self, layers: Vec<LabelUiState>) {
         self.0.set(LabelLayerAuthorities::from_joined(layers));
-    }
-    fn clear(self) {
-        self.0.set(LabelLayerAuthorities::default());
-    }
-    pub fn with<T>(self, read: impl FnOnce(&Vec<LabelUiState>) -> T) -> T {
-        let layers = self.get();
-        read(&layers)
-    }
-    pub fn with_untracked<T>(self, read: impl FnOnce(&Vec<LabelUiState>) -> T) -> T {
-        let layers = self.get_untracked();
-        read(&layers)
     }
     fn update_runtime(
         self,
@@ -509,7 +497,7 @@ pub(super) enum FeatureCommand {
     },
     SetObjectSelection {
         layer: LayerId,
-        value: Option<serde_json::Value>,
+        value: Option<super::SelectedObjectRecord>,
     },
     SetObjectReview {
         layer: LayerId,

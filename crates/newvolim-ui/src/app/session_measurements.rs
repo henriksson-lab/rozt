@@ -5,20 +5,17 @@ use super::http_client::{
 };
 use super::{
     api, assign_distinct_colors, gateable_columns, label_supports_plane, selected_object_id,
-    spawn_local, FeatureCommand, GateEditorState, HashMap, LabelUiState, MeasurementLut,
-    MeasurementUiState, MergePick, ObjectContextMenu, ObjectDisplayMode, ObjectUiState, PanePreset,
-    Plane, ProofContext, Session, ViewMode, WorkspaceRequestIdentity,
+    spawn_local, typed_object_record, FeatureCommand, GateEditorState, HashMap, LabelUiState,
+    MeasurementLut, MeasurementUiState, MergePick, ObjectContextMenu, ObjectDisplayMode,
+    ObjectUiState, PanePreset, Plane, ProofContext, Session, ViewMode, WorkspaceRequestIdentity,
 };
 use crate::api::{
-    default_size_column, features_target, label_review_target, label_value_target,
-    object_item_target, object_review_target, object_row_target, objects_target, route_target,
-    segment_map_target, ExportPopulation, ExportRequest, GateClause, GateDefinition,
-    GateEvaluateRequest, GatePlotKind, GatePlotRequest, GateReviewMutation, GateReviewOperation,
-    LabelInspection, PaneTrails, PerPlane, PolygonGate, RangeGate, ReviewMutation, ReviewOperation,
-    SegmentMapStatus, SegmentMergeRequest, SegmentUndoRequest,
+    default_size_column, ExportPopulation, ExportRequest, GateDefinition, GateEvaluateRequest,
+    GatePlotKind, GatePlotRequest, GateReviewMutation, GateReviewOperation, LabelInspection,
+    PaneTrails, PerPlane, ReviewMutation, ReviewOperation, SegmentMapStatus, SegmentMergeRequest,
+    SegmentUndoRequest,
 };
 use leptos::prelude::*;
-use wasm_bindgen::prelude::*;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ReviewSync {
@@ -481,14 +478,6 @@ impl Session {
         true
     }
 
-    /// The label's segment map revision to put in tile URLs.
-    pub(super) fn segment_map_revision(layer: &LabelUiState) -> Option<u64> {
-        layer
-            .segment_map
-            .as_ref()
-            .and_then(|status| (status.revision > 0).then_some(status.revision))
-    }
-
     pub(super) fn identity_generation(layer: &LabelUiState) -> Option<&ngff_label_map::Generation> {
         let target = layer.color_domain.as_ref().or_else(|| {
             layer
@@ -923,17 +912,13 @@ impl Session {
             self.fail("gating requires a numeric column");
             return;
         };
-        let y = numeric.get(1).cloned().or_else(|| Some(x.clone()));
         self.measurement_store()
             .apply(super::MeasurementCommand::GateDraftCleared);
         self.measurement_store()
             .apply(super::MeasurementCommand::Gate(
                 super::GateTransition::Open(GateEditorState {
                     object_name: name,
-                    kind: GatePlotKind::Histogram,
-                    x,
-                    y,
-                    color: None,
+                    plot: super::GatePlotSpec::Histogram { x },
                     lut: MeasurementLut::default(),
                     gate: GateDefinition::default(),
                     response: None,
@@ -1042,13 +1027,17 @@ impl Session {
             },
             &empty,
         );
+        let (kind, x, y, color) = match editor.plot {
+            super::GatePlotSpec::Histogram { x } => (GatePlotKind::Histogram, x, None, None),
+            super::GatePlotSpec::Scatter { x, y, color } => {
+                (GatePlotKind::Scatter, x, Some(y), color)
+            }
+        };
         let request = GatePlotRequest {
-            kind: editor.kind,
-            x: editor.x,
-            y: (editor.kind == GatePlotKind::Scatter).then_some(editor.y.unwrap_or_default()),
-            color: (editor.kind == GatePlotKind::Scatter)
-                .then_some(editor.color)
-                .flatten(),
+            kind,
+            x,
+            y,
+            color,
             x_range: None,
             bins: 64,
             gate: editor.gate,
@@ -1347,13 +1336,22 @@ impl Session {
     /// Keep object selection in one place so every selection route updates the slice highlight
     /// and, when requested, the isolated 3D overlay from the same typed identity.
     pub(super) fn store_selected_object(self, name: &str, item: serde_json::Value) {
-        let isolate = self
+        let Some((isolate, record)) = self
             .measurement_store()
             .object_layers()
             .get_untracked()
             .iter()
             .find(|layer| layer.summary.name == name)
-            .is_some_and(|layer| layer.isolate_selected_3d);
+            .and_then(|layer| {
+                typed_object_record(&layer.summary, item)
+                    .map(|record| (layer.isolate_selected_3d, record))
+            })
+        else {
+            self.fail(format!(
+                "object inspection for {name} did not contain its declared identity"
+            ));
+            return;
+        };
         let object_ids = self
             .measurement_store()
             .object_layers()
@@ -1363,7 +1361,7 @@ impl Session {
             .collect::<Vec<_>>();
         for layer in object_ids {
             self.dispatch_feature(FeatureCommand::SetObjectSelection {
-                value: (layer.as_str() == name).then(|| item.clone()),
+                value: (layer.as_str() == name).then(|| record.clone()),
                 layer,
             });
         }

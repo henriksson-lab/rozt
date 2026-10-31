@@ -1,14 +1,23 @@
 //! Basic source-owned label/object inspection for a placed image; no resampled store.
-use super::http_client::{get_route, post_route_bytes};
-use super::{api, effective_placement, placement, spawn_local, Arc, Plane, Session};
+use super::http_client::{get_route_abortable, post_route_bytes};
+use super::request_authority::RequestAuthority;
+use super::{api, effective_placement, spawn_local, Arc, Plane, Session};
 use crate::api::{
-    route_target, FeatureManifest, ImageInstanceOverlays, LayerChannelSummary,
-    ObjectOverlayRequest, SelectedLabel3dRequest,
+    FeatureManifest, ImageInstanceOverlays, LayerChannelSummary, ObjectOverlayRequest,
+    SelectedLabel3dRequest,
 };
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct InstanceOverlayKey(pub Vec<ImageInstanceOverlays>);
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct InstanceManifestKey {
+    origin: String,
+    connection_generation: u64,
+    dataset: String,
+    instance_id: String,
+    source_revision: String,
+}
 #[derive(Clone)]
 pub(super) struct SourceOverlaySelection {
     pub labels: Vec<String>,
@@ -181,42 +190,75 @@ impl Session {
     }
 }
 #[component]
-pub(super) fn InstanceOverlaysControl(layer: LayerChannelSummary) -> impl IntoView {
+pub(super) fn InstanceOverlaysControl(instance_id: String) -> impl IntoView {
     let session = expect_context::<Session>();
-    let source = StoredValue::new(layer);
+    let instance_id = StoredValue::new(instance_id);
     let open = RwSignal::new(false);
-    let manifest = RwSignal::new(None::<FeatureManifest>);
+    let manifest = RwSignal::new(None::<(InstanceManifestKey, FeatureManifest)>);
+    let authority = RequestAuthority::<InstanceManifestKey>::new();
+    on_cleanup(move || authority.retire());
     Effect::new(move |_| {
-        if !open.get() || manifest.get_untracked().is_some() {
+        if !open.get() {
             return;
         }
+        let Some(source) = session
+            .workspace_store()
+            .layers
+            .get()
+            .into_iter()
+            .find(|layer| layer.instance_id == instance_id.get_value())
+        else {
+            authority.retire();
+            manifest.set(None);
+            return;
+        };
+        let key = InstanceManifestKey {
+            origin: session.origin.get(),
+            connection_generation: session.connection_generation.get_value(),
+            dataset: source.dataset_id.clone(),
+            instance_id: source.instance_id.clone(),
+            source_revision: source.source_revision.clone(),
+        };
+        if manifest
+            .get_untracked()
+            .as_ref()
+            .is_some_and(|(held, _)| held == &key)
+        {
+            return;
+        }
+        let Ok(ticket) = authority.issue(key.clone()) else {
+            return;
+        };
+        let request_authority = authority;
         let target = api::route_target::<newvolim_api_contracts::endpoints::LegacyDatasetFeatures>(
-            &session.origin.get_untracked(),
+            &key.origin,
             &newvolim_api_contracts::endpoints::DatasetPath {
-                dataset: source.get_value().dataset_id,
+                dataset: key.dataset.clone(),
             },
             &newvolim_protocol::NoParameters {},
         );
         spawn_local(async move {
             let result = match target {
-                Ok(target) => get_route(&target).await,
+                Ok(target) => get_route_abortable(&target, ticket.signal()).await,
                 Err(error) => Err(error.into()),
             };
             match result {
-                Ok(m) => manifest.set(Some(m)),
-                Err(e) => session.fail(e.to_string()),
+                Ok(m) if request_authority.finish(&ticket) => manifest.set(Some((key, m))),
+                Ok(_) => {}
+                Err(e) if request_authority.finish(&ticket) => session.fail(e.to_string()),
+                Err(_) => {}
             }
         });
     });
     view! { <details on:toggle=move |e:web_sys::Event| {open.set(e.target().and_then(|t|t.dyn_into::<web_sys::Element>().ok()).is_some_and(|e|e.has_attribute("open")));}>
         <summary>"Source labels and objects"</summary>
         <div class="hint">"Categorical mask preview uses a bounded source pyramid. Native labels and object coordinates stay unchanged."</div>
-        {move || manifest.get().map(|m| {
+        {move || manifest.get().map(|(_,m)| {
             let mut rows=Vec::new(); for l in m.labels {rows.push((l.name,true));} for o in m.objects {rows.push((o.name,false));}
             if rows.is_empty() {return view!{<div class="hint">"No source labels or objects found."</div>}.into_any();}
             rows.into_iter().map(|(name,label)| {let check=name.clone();let edit=name.clone();view!{
-                <label><input type="checkbox" prop:checked=move || session.placement_store().overlay_states().get().get(&source.get_value().instance_id).is_some_and(|s|(if label {&s.labels} else {&s.objects}).contains(&check))
-                    on:change=move |e|session.set_instance_overlay(&source.get_value().instance_id,edit.clone(),label,event_target_checked(&e))/>{format!("{}: {}",if label {"Labels"} else {"Objects"},name)}</label>
+                <label><input type="checkbox" prop:checked=move || session.placement_store().overlay_states().get().get(&instance_id.get_value()).is_some_and(|s|(if label {&s.labels} else {&s.objects}).contains(&check))
+                    on:change=move |e|session.set_instance_overlay(&instance_id.get_value(),edit.clone(),label,event_target_checked(&e))/>{format!("{}: {}",if label {"Labels"} else {"Objects"},name)}</label>
             }}).collect_view().into_any()
         })}
     </details> }

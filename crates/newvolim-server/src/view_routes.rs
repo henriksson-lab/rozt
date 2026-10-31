@@ -491,16 +491,16 @@ pub(super) async fn movie_keyframe_thumbnail(
         let mut session = sessions.session_for(&primary_id, &primary)?;
         for (source_id, source, instance_id) in sources.iter().skip(1) {
             let revision = sessions.revision_for(source_id, source)?;
-            let stable_source = dataset_identity::stable_dataset_id(source)?.0;
+            let stable_source = dataset_identity::stable_dataset_id(source)?;
             let publication = sessions
                 .dataset_versions
-                .version(&stable_source)?
+                .version(stable_source.as_str())?
                 .try_into()
                 .map_err(|message: &'static str| message.to_owned())?;
             session
                 .add_portable_image_layer_instance_with_publication(
                     source,
-                    stable_source,
+                    stable_source.into(),
                     publication,
                     revision,
                     instance_id.clone(),
@@ -991,6 +991,13 @@ pub(super) async fn auth_logout(
             no_accounts: state.auth.no_accounts().map_err(|message| {
                 CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
             })?,
+            view_session: state
+                .auth
+                .session(&HeaderMap::new())
+                .map_err(|message| {
+                    CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+                })?
+                .view_session,
         }),
     ))
 }

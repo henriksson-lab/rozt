@@ -18,8 +18,6 @@
 //! * on failure the runner removes the unlisted directories it created; on cancellation (the
 //!   process is killed) the server does the same through [`cleanup_attempt`].
 
-#![allow(dead_code)]
-
 use std::{
     fs,
     io::Write,

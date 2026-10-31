@@ -89,12 +89,6 @@ impl PresentationDomainStore {
     pub(super) fn preview_generation(self) -> u64 {
         self.preview_generation.get_value()
     }
-    pub(super) fn take_pending_shared_view(self) -> Option<SharedView> {
-        let v = self.pending_shared_view.get_value();
-        self.pending_shared_view.set_value(None);
-        v
-    }
-
     pub(super) fn apply(self, command: PresentationCommand) {
         match command {
             PresentationCommand::CameraChanged(v) => self.camera.set(v),

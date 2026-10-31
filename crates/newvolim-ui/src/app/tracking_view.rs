@@ -50,26 +50,6 @@ pub enum TrailSpan {
     WholeMovie,
 }
 
-impl TrailSpan {
-    pub const ALL: [TrailSpan; 3] = [Self::Recent, Self::WholeTracks, Self::WholeMovie];
-
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::Recent => "recent",
-            Self::WholeTracks => "tracks",
-            Self::WholeMovie => "movie",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Recent => "recent",
-            Self::WholeTracks => "whole tracks",
-            Self::WholeMovie => "all tracks, whole movie",
-        }
-    }
-}
-
 /// Larger than any series: the server clamps it to what exists.
 const WHOLE_SERIES: u32 = 100_000;
 
@@ -316,18 +296,6 @@ impl Session {
             });
         }
         self.commit_tracking_transition(FeatureDomainCommand::TrackSelectionCleared);
-    }
-
-    /// The selected track's detection at the current timepoint, if it has one.
-    fn current_detection(self) -> Option<DetectionPoint> {
-        let t = self.workspace_store().timepoint.get_untracked();
-        self.feature_store()
-            .selected_track()
-            .get_untracked()?
-            .detail?
-            .detections
-            .into_iter()
-            .find(|d| d.t == t)
     }
 
     /// Make the selected track's detection at this timepoint the selected id of its label layer,

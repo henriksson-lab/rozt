@@ -122,13 +122,6 @@ impl JobStore {
             }
         });
     }
-    pub(super) fn job_submitted(self, summary: JobSummary) {
-        self.jobs.update(|jobs| {
-            if !jobs.iter().any(|job| job.id == summary.id) {
-                jobs.insert(0, summary);
-            }
-        });
-    }
     pub(super) fn jobs_retired(self, ids: &HashSet<String>) {
         self.jobs
             .update(|jobs| jobs.retain(|job| !ids.contains(&job.id)));

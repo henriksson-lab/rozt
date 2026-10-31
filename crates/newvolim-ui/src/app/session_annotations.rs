@@ -5,12 +5,11 @@ use super::{
     Geometry, HashMap, LineProfileView, PanePreset, Plane, Session,
 };
 use crate::api::{
-    normalized_focus_xyz, route_target, AnnotationLayer, AnnotationLayerCreateRequest,
-    AnnotationLayerKind, Axis3, LandmarkCoordinateSpace, LandmarkCoordinateSystem, LandmarkData,
-    LandmarkPosition, LandmarkSurfacePickRequest, LandmarkSurfaceTarget,
+    normalized_focus_xyz, AnnotationLayer, AnnotationLayerCreateRequest, AnnotationLayerKind,
+    Axis3, LandmarkCoordinateSpace, LandmarkCoordinateSystem, LandmarkData, LandmarkPosition,
+    LandmarkSurfacePickRequest, LandmarkSurfaceTarget,
 };
 use leptos::prelude::*;
-use wasm_bindgen::prelude::*;
 
 impl Session {
     pub(super) fn refresh_annotations(self) {

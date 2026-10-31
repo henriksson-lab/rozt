@@ -14,9 +14,8 @@ use super::{
 use crate::dataset_workspace::DatasetAuthority;
 use crate::lifecycle::CancellationSource;
 use leptos::prelude::*;
-use newvolim_protocol::{DatasetId, PinnedDatasetVersion};
+use newvolim_protocol::{CanonicalDatasetId, PinnedDatasetVersion};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
-use wasm_bindgen::prelude::*;
 
 #[derive(Clone, Copy)]
 pub(super) struct DatasetRuntimeStore {
@@ -95,7 +94,8 @@ impl Default for DatasetTabRegistry {
             staging: Rc::new(DatasetTabOwner::staging(DatasetTabId {
                 authority: DatasetAuthority {
                     origin: String::new(),
-                    dataset_id: DatasetId("__staging__".into()),
+                    dataset_id: CanonicalDatasetId::new("ds_staging".into())
+                        .expect("internal staging identity is valid"),
                     publication: PinnedDatasetVersion::new(one),
                     source_revision: String::new(),
                 },
@@ -253,18 +253,13 @@ impl DatasetTabOwner {
         self.request_scope.borrow().token()
     }
 
-    pub(super) fn cached_image_descriptor(&self) -> Option<crate::api::DatasetImageDescriptor> {
-        self.image_resources
-            .try_update_value(|pool| pool.descriptor(&self.id.authority))
-            .flatten()
-    }
-
     pub(super) fn cache_image_descriptor(
         &self,
         descriptor: crate::api::DatasetImageDescriptor,
     ) -> Option<super::DatasetResourceKey> {
         self.image_resources
             .try_update_value(|pool| pool.bind(self.id.authority.clone(), descriptor))
+            .flatten()
     }
 
     pub fn accepts(&self, id: &DatasetTabId, token: &CancellationToken) -> bool {
@@ -275,7 +270,7 @@ impl DatasetTabOwner {
         self.request_scope.borrow().cancel();
         if let Some(workspace) = self.workspace.identity.get_untracked() {
             let origin = self.id.authority.origin.clone();
-            let dataset = self.id.authority.dataset_id.0.clone();
+            let dataset = self.id.authority.dataset_id.as_str().to_owned();
             let stream = newvolim_protocol::RenderStreamId::workspace_volume(workspace.token);
             spawn_local(async move {
                 let _ = retire_source_stream(&origin, &dataset, stream).await;

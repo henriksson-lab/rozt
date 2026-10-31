@@ -4,9 +4,8 @@ use super::{
     annotation_svg_path, api, effective_placement, spawn_local, Annotation, AnnotationCommand,
     AnnotationTool, Geometry, HashMap, Plane, Session,
 };
-use crate::api::{route_target, LandmarkPosition, LayerChannelSummary};
+use crate::api::{LandmarkPosition, LayerChannelSummary};
 use leptos::prelude::*;
-use wasm_bindgen::prelude::*;
 pub(super) type AnnotationDatasetSource =
     newvolim_api_contracts::endpoints::AnnotationDatasetSource;
 

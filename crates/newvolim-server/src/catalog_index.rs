@@ -25,13 +25,20 @@ pub struct PathSignature {
     pub modified_ns: u128,
     pub device: u64,
     pub inode: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_generation: Option<String>,
 }
 
 impl PathSignature {
     pub fn read(path: &Path) -> Result<Self, String> {
         let metadata = std::fs::symlink_metadata(path)
             .map_err(|error| format!("stat {}: {error}", path.display()))?;
-        Ok(Self::from_metadata(&metadata))
+        let mut signature = Self::from_metadata(&metadata);
+        if metadata.is_dir() {
+            signature.managed_generation =
+                std::fs::read_to_string(path.join(".rozt-generation")).ok();
+        }
+        Ok(signature)
     }
 
     fn from_metadata(metadata: &Metadata) -> Self {
@@ -62,6 +69,7 @@ impl PathSignature {
             modified_ns,
             device,
             inode,
+            managed_generation: None,
         }
     }
 }

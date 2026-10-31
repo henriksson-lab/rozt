@@ -11,6 +11,7 @@ newvolim-scene = { path = "../newvolim-scene" }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+inventory = "0.3"
 
 [dev-dependencies]
 serde_urlencoded = "0.7"

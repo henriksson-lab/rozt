@@ -997,6 +997,44 @@ pub struct LoginRequest {
     pub password: String,
 }
 
+/// Opaque server-issued identity for one browser view session. Clients only echo this value;
+/// server-side issuance and registration make independently invented scopes invalid.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ViewSessionId(String);
+
+impl ViewSessionId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn from_server_token(token: String) -> Result<Self, &'static str> {
+        if token.len() == 36
+            && token
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        {
+            Ok(Self(token))
+        } else {
+            Err("invalid server view-session token")
+        }
+    }
+}
+
+impl TryFrom<String> for ViewSessionId {
+    type Error = &'static str;
+
+    fn try_from(token: String) -> Result<Self, Self::Error> {
+        Self::from_server_token(token)
+    }
+}
+
+impl From<ViewSessionId> for String {
+    fn from(id: ViewSessionId) -> Self {
+        id.0
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AuthSession {
@@ -1013,6 +1051,7 @@ pub struct AuthSession {
     /// in until an administrator adds one with the `users` commands.
     #[serde(default)]
     pub no_accounts: bool,
+    pub view_session: ViewSessionId,
 }
 
 /// What an operation in the server's access policy does. Every API route is one listed
@@ -1623,7 +1662,7 @@ pub struct Xyz<T>(pub [T; 3]);
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SourceIdentity {
-    pub dataset_id: DatasetId,
+    pub dataset_id: CanonicalDatasetId,
     pub publication: PinnedDatasetVersion,
     pub source_revision: String,
     pub layer_instance: String,
@@ -1635,7 +1674,7 @@ impl SourceIdentity {
     pub fn cache_key(&self) -> String {
         format!(
             "{}\0{}\0{}\0{}\0{}",
-            self.dataset_id.0,
+            self.dataset_id.as_str(),
             self.publication.get(),
             self.source_revision,
             self.layer_instance,
@@ -3794,7 +3833,7 @@ mod tests {
             render_stream: RenderStreamId::pane(2),
             layer_id: 7,
             source: SourceIdentity {
-                dataset_id: DatasetId("cells".into()),
+                dataset_id: CanonicalDatasetId::new("ds_cells".into()).unwrap(),
                 publication: PinnedDatasetVersion::new(
                     std::num::NonZeroU64::new(1).expect("test publication is nonzero"),
                 ),

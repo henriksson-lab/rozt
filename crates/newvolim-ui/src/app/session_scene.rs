@@ -1,19 +1,18 @@
 use super::feature_store::Label3dMode;
 use super::http_client::{get_route, post_route};
 use super::{
-    api, apply_saved_pane, camera, effective_placement, instance_overlays, load_gate, save_gate,
+    api, apply_saved_pane, effective_placement, instance_overlays, load_gate, save_gate,
     save_pane_preset, spawn_local, Camera, DatasetCommand, FeatureCommand, GateEditorState,
     HashMap, HashSet, MeasurementLut, ObjectDisplayMode, Renderer, Session,
     WorkspaceRequestIdentity,
 };
 use crate::api::{
-    route_target, AnalysisView, GateClause, GatePlotKind, LabelInspection, MovieCamera,
-    MovieChannelState, MovieLabelState, MovieLayerKind, MovieLayerState, MovieOverlayState,
-    MovieProjection, MovieSelectedLabel3dMode, PerPlane, SavedChannelWindow, SavedGatePlot,
-    SavedImageInstance, SceneSnapshot, ViewerSnapshot, WorkspaceView, VIEWER_SNAPSHOT_VERSION,
+    AnalysisView, GateClause, LabelInspection, MovieCamera, MovieChannelState, MovieLabelState,
+    MovieLayerKind, MovieLayerState, MovieOverlayState, MovieProjection, MovieSelectedLabel3dMode,
+    PerPlane, SavedChannelWindow, SavedGatePlot, SavedImageInstance, SceneSnapshot, ViewerSnapshot,
+    WorkspaceView, VIEWER_SNAPSHOT_VERSION,
 };
 use leptos::prelude::*;
-use wasm_bindgen::prelude::*;
 
 fn movie_label_mode(value: Label3dMode) -> MovieSelectedLabel3dMode {
     match value {
@@ -630,16 +629,23 @@ impl Session {
                 self.measurement_store()
                     .gate_editor()
                     .get_untracked()
-                    .map(|editor| AnalysisView::Gate {
-                        object_table: editor.object_name,
-                        plot: match editor.kind {
-                            GatePlotKind::Histogram => SavedGatePlot::Histogram,
-                            GatePlotKind::Scatter => SavedGatePlot::Scatter,
-                        },
-                        x: editor.x,
-                        y: editor.y,
-                        color: editor.color,
-                        gate: save_gate(&editor.gate),
+                    .map(|editor| {
+                        let (plot, x, y, color) = match editor.plot {
+                            super::GatePlotSpec::Histogram { x } => {
+                                (SavedGatePlot::Histogram, x, None, None)
+                            }
+                            super::GatePlotSpec::Scatter { x, y, color } => {
+                                (SavedGatePlot::Scatter, x, Some(y), color)
+                            }
+                        };
+                        AnalysisView::Gate {
+                            object_table: editor.object_name,
+                            plot,
+                            x,
+                            y,
+                            color,
+                            gate: save_gate(&editor.gate),
+                        }
                     })
             };
         ViewerSnapshot {
@@ -874,25 +880,29 @@ impl Session {
                     .iter()
                     .any(|layer| layer.summary.name == object_table)
                 {
-                    self.measurement_store()
-                        .apply(super::MeasurementCommand::Gate(
-                            super::GateTransition::Open(GateEditorState {
-                                object_name: object_table,
-                                kind: match plot {
-                                    SavedGatePlot::Histogram => GatePlotKind::Histogram,
-                                    SavedGatePlot::Scatter => GatePlotKind::Scatter,
-                                },
-                                x,
-                                y,
-                                color,
-                                lut: MeasurementLut::default(),
-                                gate: load_gate(gate),
-                                response: None,
-                                loading: true,
-                                error: None,
-                            }),
-                        ));
-                    self.request_gate_plot();
+                    let plot = match plot {
+                        SavedGatePlot::Histogram => Some(super::GatePlotSpec::Histogram { x }),
+                        SavedGatePlot::Scatter => {
+                            y.map(|y| super::GatePlotSpec::Scatter { x, y, color })
+                        }
+                    };
+                    if let Some(plot) = plot {
+                        self.measurement_store()
+                            .apply(super::MeasurementCommand::Gate(
+                                super::GateTransition::Open(GateEditorState {
+                                    object_name: object_table,
+                                    plot,
+                                    lut: MeasurementLut::default(),
+                                    gate: load_gate(gate),
+                                    response: None,
+                                    loading: true,
+                                    error: None,
+                                }),
+                            ));
+                        self.request_gate_plot();
+                    } else {
+                        warnings.push("saved scatter gate has no Y axis".into());
+                    }
                 } else {
                     warnings.push("saved gate object table is no longer present".into());
                 }

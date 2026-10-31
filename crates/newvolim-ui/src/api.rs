@@ -170,14 +170,6 @@ where
     serde_json::from_str(text).map_err(|error| error.to_string())
 }
 
-pub(crate) fn encode_websocket_text<R>(message: &R::ClientTextMessage) -> Result<String, String>
-where
-    R: newvolim_api_contracts::WebSocketRouteContract,
-    R::ClientTextMessage: Serialize,
-{
-    serde_json::to_string(message).map_err(|error| error.to_string())
-}
-
 pub(crate) trait WebSocketBinaryEncode {
     fn encode_for_socket(&self) -> Result<Vec<u8>, String>;
 }
@@ -773,12 +765,26 @@ pub fn layer_order_url(origin: &str, dataset: &str, layer_id: u64) -> String {
     format!("{}/order", layer_url(origin, dataset, layer_id))
 }
 
-/// Unique per page load, including duplicate tabs. Source identity is independent of this key.
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static VIEW_SESSION: std::cell::RefCell<String> = const {
+        std::cell::RefCell::new(String::new())
+    };
+}
+
+/// Server-issued scope unique to this page connection. Source identity is independent of it.
 #[cfg(target_arch = "wasm32")]
 pub fn view_scope() -> String {
-    thread_local! { static TOKEN: String = format!("view-{:x}-{:x}", js_sys::Date::now() as u64, (js_sys::Math::random() * 9007199254740991.) as u64); }
-    TOKEN.with(Clone::clone)
+    VIEW_SESSION.with(|token| token.borrow().clone())
 }
+
+#[cfg(target_arch = "wasm32")]
+pub fn install_view_scope(scope: &newvolim_protocol::ViewSessionId) {
+    VIEW_SESSION.with(|token| *token.borrow_mut() = scope.as_str().to_owned());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn install_view_scope(_scope: &newvolim_protocol::ViewSessionId) {}
 pub fn scoped_url(url: String) -> String {
     #[cfg(target_arch = "wasm32")]
     {
@@ -2222,7 +2228,7 @@ mod tests {
             batch_generation: 9,
             render_stream: newvolim_protocol::RenderStreamId::VOLUME,
             source: newvolim_protocol::SourceIdentity {
-                dataset_id: newvolim_protocol::DatasetId("image".into()),
+                dataset_id: newvolim_protocol::CanonicalDatasetId::new("ds_image".into()).unwrap(),
                 publication: newvolim_protocol::PinnedDatasetVersion::try_from(
                     newvolim_protocol::DatasetVersion(1),
                 )

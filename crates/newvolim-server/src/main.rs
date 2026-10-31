@@ -725,14 +725,14 @@ use newvolim_api_contracts::endpoints::{
     AnnotationDatasetSource, AnnotationImageInstance, AnnotationVisibility,
     InstanceAnnotationQuery, InstanceAnnotationSources,
 };
-use newvolim_io::{read_array_info, read_dataset_metadata, LocalSourcePolicy};
+use newvolim_io::LocalSourcePolicy;
 use newvolim_portable::{
     render_budget::is_unrenderable,
     routes::{
         composite_scene_overlays, demand_scene_plan_only, empty_scene_frame,
         execute_portable_render_plan, palace_annotation_primitives, planned_scene_route_frame,
-        portable_orthogonal_slice_pngs_for_view, portable_plane_crop_rgba,
-        portable_plane_line_profile, portable_plane_tile_png, portable_pyramid_shapes_xyz,
+        portable_plane_crop_rgba, portable_plane_line_profile, portable_plane_tile_png,
+        portable_pyramid_shapes_xyz,
         portable_xy_crop_rgba, portable_xy_tile_png, rgba_over_black_rgb, scene_render_plan,
         source_chunk_plan_only, ChannelStateInput, ChannelStateInputExt, NativePortableDrawRequest,
         RouteRenderer,
@@ -777,12 +777,16 @@ use newvolim_protocol::{
 };
 use newvolim_residency::points::MarkerSet;
 use newvolim_scene::{qupath::Annotation as QuPathAnnotation, qupath_geojson, LayerId};
+#[cfg(test)]
+use newvolim_portable::routes::portable_orthogonal_slice_pngs_for_view;
 use palace_frame::{
-    render_local_zarr_orthogonal_at_png, render_local_zarr_with_camera_attachments, CameraControls,
+    render_local_zarr_with_camera_attachments, CameraControls,
     FrameSize, NativeMaskVolume, NativeProjectedMarker, PersistentFrameRenderer,
     PersistentRefineResult, PersistentRenderResult, ProgressiveFramePolicy, ScalarPlacement,
     ScalarRenderMode, ScalarTransfer, ScalarVolumeSelection, ScalarVolumeSource,
 };
+#[cfg(test)]
+use palace_frame::render_local_zarr_orthogonal_at_png;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use tokio::sync::{mpsc, oneshot};
@@ -877,8 +881,9 @@ struct Args {
     #[arg(long, value_name = "ID=DIR")]
     job_output_root: Vec<String>,
 
-    /// Permit configured job-output paths to traverse pre-existing symbolic links. Disabled by
-    /// default so browser-submitted relative paths remain beneath the selected physical root.
+    /// Permit configured job-output paths to traverse pre-existing symbolic links. This trusts
+    /// the entire linked target hierarchy, including replacement of entries by other writers.
+    /// Disabled by default so browser-submitted paths remain beneath the selected physical root.
     #[arg(long)]
     allow_job_output_symlinks: bool,
 
@@ -1238,6 +1243,7 @@ struct LiveCatalogSnapshot {
 
 mod catalog_identity_index;
 use catalog_identity_index::CatalogIdentityIndex;
+mod filesystem_capability;
 
 #[derive(Clone, Debug)]
 struct CatalogSourceConfig {
@@ -1271,7 +1277,7 @@ struct PersistedCatalogSnapshot {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PersistedDatasetIdentity {
-    id: DatasetId,
+    id: newvolim_protocol::CanonicalDatasetId,
     legacy_name: String,
     image_path: String,
     feature_path: String,
@@ -1317,10 +1323,10 @@ impl AppState {
             .map(|snapshot| snapshot.collections.clone())
     }
 
-    fn resolve_dataset_record(
+    fn resolve_canonical_dataset_record(
         &self,
         locator: impl AsRef<str>,
-    ) -> Result<(DatasetId, String, PathBuf), CanonicalApiError> {
+    ) -> Result<(newvolim_protocol::CanonicalDatasetId, String, PathBuf), CanonicalApiError> {
         let locator = locator.as_ref();
         let snapshot = self.catalog_snapshot()?;
         let id = snapshot
@@ -1328,7 +1334,17 @@ impl AppState {
             .legacy_routes
             .get(locator)
             .cloned()
-            .unwrap_or_else(|| DatasetId(locator.to_owned()));
+            .or_else(|| {
+                newvolim_protocol::CanonicalDatasetId::new(locator.to_owned())
+                    .ok()
+                    .filter(|id| snapshot.identity.by_id.contains_key(id))
+            });
+        let Some(id) = id else {
+            return Err(CanonicalApiError::new(
+                StatusCode::NOT_FOUND,
+                "unknown configured dataset identity or legacy name".into(),
+            ));
+        };
         if let Some((legacy_name, image_root, _)) = snapshot.identity.by_id.get(&id) {
             return Ok((id, legacy_name.clone(), image_root.clone()));
         }
@@ -1338,15 +1354,27 @@ impl AppState {
         )))
     }
 
+    /// Compatibility adapter for job payloads whose historical `DatasetId` field is a resolver
+    /// input on admission and a canonical string after pinning. New cache/publication code must
+    /// call `resolve_canonical_dataset_record` and retain the distinct canonical type.
+    fn resolve_dataset_record(
+        &self,
+        locator: impl AsRef<str>,
+    ) -> Result<(DatasetId, String, PathBuf), CanonicalApiError> {
+        self.resolve_canonical_dataset_record(locator)
+            .map(|(id, name, root)| (DatasetId::from(id.as_str()), name, root))
+    }
+
     fn resolve_dataset(&self, name: impl AsRef<str>) -> Result<PathBuf, CanonicalApiError> {
-        self.resolve_dataset_record(name).map(|(_, _, root)| root)
+        self.resolve_canonical_dataset_record(name)
+            .map(|(_, _, root)| root)
     }
 
     /// The root a dataset's labels, tables and review state live under: an overlay dataset's
     /// own root, otherwise the image root.
     fn resolve_features(&self, name: impl AsRef<str>) -> Result<PathBuf, CanonicalApiError> {
         let snapshot = self.catalog_snapshot()?;
-        let (id, _, _) = self.resolve_dataset_record(name)?;
+        let (id, _, _) = self.resolve_canonical_dataset_record(name)?;
         snapshot
             .identity
             .by_id
@@ -1364,7 +1392,7 @@ impl AppState {
             .iter()
             .map(|entry| (entry.name.clone(), entry.clone()))
             .collect::<HashMap<_, _>>();
-        let mut records = BTreeMap::<DatasetId, DatasetRecord>::new();
+        let mut records = BTreeMap::<newvolim_protocol::CanonicalDatasetId, DatasetRecord>::new();
         for entry in &mut entries {
             let Some(id) = snapshot.identity.legacy_routes.get(&entry.name).cloned() else {
                 continue;
@@ -1457,8 +1485,8 @@ mod session_store;
 use session_store::SessionStore;
 
 // A tab gets its own mutable recipe. Native readers/chunk caches remain shared.
-tokio::task_local! { static REQUEST_VIEW_SCOPE: Option<String>; }
-fn current_view_scope() -> Option<String> {
+tokio::task_local! { static REQUEST_VIEW_SCOPE: Option<newvolim_protocol::ViewSessionId>; }
+fn current_view_scope() -> Option<newvolim_protocol::ViewSessionId> {
     REQUEST_VIEW_SCOPE.try_with(Clone::clone).ok().flatten()
 }
 
@@ -1479,14 +1507,9 @@ pub(crate) fn published_scientific_source_identity(
     root: &Path,
 ) -> Result<(String, newvolim_protocol::PinnedDatasetVersion, String), String> {
     let store = SCIENTIFIC_SESSION_STORE.get_or_init(SessionStore::default);
-    let stable = dataset_identity::stable_dataset_id(root)?.0;
-    let publication = store
-        .dataset_versions
-        .version(&stable)?
-        .try_into()
-        .map_err(|message: &'static str| message.to_owned())?;
-    let revision = store.revision_for(dataset, root)?;
-    Ok((stable, publication, revision))
+    let stable = dataset_identity::stable_dataset_id(root)?;
+    let (publication, revision) = store.source_authority(dataset, root)?;
+    Ok((stable.as_str().to_owned(), publication, revision))
 }
 fn scoped_blocking<F, R>(work: F) -> tokio::task::JoinHandle<R>
 where
@@ -1496,7 +1519,13 @@ where
     let scope = current_view_scope();
     tokio::task::spawn_blocking(move || REQUEST_VIEW_SCOPE.sync_scope(scope, work))
 }
-async fn isolate_view_recipe(request: Request<Body>, next: middleware::Next) -> Response {
+async fn isolate_view_recipe(
+    State(auth): State<AuthStore>,
+    request: Request<Body>,
+    next: middleware::Next,
+) -> Response {
+    let bootstrap_route =
+        request.uri().path() == "/health" || request.uri().path().starts_with("/v1/auth/");
     let query_scope = request.uri().query().and_then(|query| {
         serde_urlencoded::from_str::<HashMap<String, String>>(query)
             .ok()
@@ -1506,17 +1535,16 @@ async fn isolate_view_recipe(request: Request<Body>, next: middleware::Next) -> 
         .headers()
         .get("x-rozt-view")
         .and_then(|h| h.to_str().ok())
+        .filter(|scope| !scope.is_empty())
         .map(str::to_owned)
         .or(query_scope);
-    if scope.as_ref().is_some_and(|s| {
-        s.is_empty()
-            || s.len() > 96
-            || !s
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    }) {
-        return (StatusCode::BAD_REQUEST, "invalid view scope").into_response();
-    }
+    let scope = match scope.filter(|_| !bootstrap_route) {
+        Some(scope) => match auth.validate_view_session(&scope) {
+            Ok(scope) => Some(scope),
+            Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
+        },
+        None => None,
+    };
     REQUEST_VIEW_SCOPE.scope(scope, next.run(request)).await
 }
 
@@ -1549,7 +1577,9 @@ struct FrameJob {
     wants_depth: bool,
     lossy_interactive: bool,
     view: RenderView,
+    #[cfg(test)]
     crosshair: Option<[u32; 3]>,
+    #[cfg(test)]
     slice_zooms: [f64; 3],
     response: oneshot::Sender<RenderResult>,
 }
@@ -2322,24 +2352,18 @@ struct RenderedRefinement {
 // Orthogonal movie/export work still uses the serialized render worker even though interactive
 // panes use raw source chunks. Keep this internal result distinct from the removed legacy HTTP
 // slice contract.
+#[cfg(test)]
 struct RenderedOrthogonal {
     png: [Vec<u8>; 3],
     render_ms: f64,
     voxel_shape_xyz: [u32; 3],
     crosshair_xyz: [u32; 3],
-    pyramid_levels: Option<[u32; 3]>,
     viewport: bool,
-    pyramid_shapes_xyz: Vec<[u32; 3]>,
-    voxel_spacing_xyz: [f64; 3],
-    spatial_units_xyz: [Option<String>; 3],
-    timepoint: u32,
-    timepoint_count: u32,
-    queue_ms: f64,
-    session_prepare_ms: f64,
 }
 
 enum RenderOutput {
     Volume(RenderedFrame),
+    #[cfg(test)]
     Orthogonal(RenderedOrthogonal),
     Refinement(RenderedRefinement),
 }
@@ -2397,8 +2421,7 @@ fn default_slice_axis() -> u32 {
     2
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let auth_db = args
         .auth_db
@@ -2731,8 +2754,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         registry_config,
         render_queue,
         next_session_id: Arc::new(AtomicU64::new(1)),
+        annotations: AnnotationStore::with_session_authority(sessions.clone()),
         sessions,
-        annotations: AnnotationStore::default(),
         features: FeatureStore::with_state_root(state_root),
         jobs,
         uploads,
@@ -2746,9 +2769,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let evicting_sessions = state.sessions.clone();
     let invalidating_features = state.features.clone();
+    let invalidating_annotations = state.annotations.clone();
+    let managed_catalog_config = state.registry_config.clone();
     let dataset_change_hook = Arc::new(move |dataset: &DatasetId, root: &Path| {
+        catalog_routes::mark_managed_catalog_generation(&managed_catalog_config, root)?;
         evicting_sessions.evict_dataset(dataset.as_str(), root)?;
-        invalidating_features.invalidate_roots(&HashSet::from([root.to_owned()]))?;
+        let changed = HashSet::from([root.to_owned()]);
+        invalidating_features.invalidate_roots(&changed)?;
+        invalidating_annotations.invalidate_roots(&changed)?;
         Ok(())
     });
     let validating_versions = state.sessions.dataset_versions.clone();
@@ -2793,11 +2821,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             mark_catalog_scan_failed(&registry_state, error.into_message());
         }
         let mut retry_publications = tokio::time::interval(Duration::from_secs(5));
+        let mut verified_audits = tokio::time::interval(Duration::from_secs(60 * 60));
+        // `interval` ticks immediately; the startup scan just completed, so schedule the first
+        // unmanaged-root verification one hour from now instead of repeating it at once.
+        verified_audits.tick().await;
         loop {
-            let received = tokio::select! {
-                received = output_publications.recv() => Some(received),
-                _ = retry_publications.tick() => None,
+            let (received, audit_due) = tokio::select! {
+                received = output_publications.recv() => (Some(received), false),
+                _ = retry_publications.tick() => (None, false),
+                _ = verified_audits.tick() => (None, true),
             };
+            if audit_due {
+                let status = registry_state.catalog_scan.status();
+                let due = status
+                    .next_full_audit_due_ms
+                    .is_none_or(|due| due <= unix_now_ms());
+                if due && !status.running {
+                    if let Ok(mut status) = registry_state.catalog_scan.status.write() {
+                        status.running = true;
+                        status.mode = CatalogScanMode::FullAudit;
+                        status.phase = "queued".into();
+                        status.started_at_ms = Some(unix_now_ms());
+                    }
+                    if let Err(error) = rescan_datasets_impl(
+                        registry_state.clone(),
+                        true,
+                        true,
+                        CatalogScanMode::FullAudit,
+                    )
+                    .await
+                    {
+                        mark_catalog_scan_failed(&registry_state, error.into_message());
+                    }
+                }
+                continue;
+            }
             let publications = match received {
                 None | Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
                     registry_state.jobs.pending_publications()
@@ -2911,6 +2969,7 @@ fn app_router(
     page_dir: Option<PathBuf>,
 ) -> Router {
     let auth = state.auth.clone();
+    let view_sessions = auth.clone();
     let router = Router::new()
         .bound_json_route::<endpoints::Health, _, _>(health)
         .bound_json_route::<endpoints::LegacyVesselTracingPreview, _, _>(vessel_tracing::preview)
@@ -3235,7 +3294,10 @@ fn app_router(
         .bound_json_route::<endpoints::LegacyPortableSourceStreamRetire, _, _>(retire_source_stream)
         // A route layer, so the gate sees the matched route pattern it looks the policy up by.
         .route_layer(middleware::from_fn_with_state(auth, auth_gate))
-        .route_layer(middleware::from_fn(isolate_view_recipe))
+        .route_layer(middleware::from_fn_with_state(
+            view_sessions,
+            isolate_view_recipe,
+        ))
         .with_state(state)
         .layer(
             CorsLayer::new()

@@ -1,9 +1,7 @@
 //! Typed semantic identities for volume presentation and adaptive quality.
 
 use super::feature_store::{LabelContentRevision, LabelPresentationRevision};
-use crate::api::DatasetId;
-use leptos::prelude::*;
-use wasm_bindgen::prelude::*;
+use newvolim_protocol::CanonicalDatasetId;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct VolumePresentationKey {
@@ -58,7 +56,7 @@ impl VolumeRenderingMode {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct VolumeChannelProfileKey {
-    pub dataset_id: DatasetId,
+    pub dataset_id: CanonicalDatasetId,
     pub layer: VolumeLayerProfileId,
     pub source_index: usize,
     pub rendering_mode: VolumeRenderingMode,

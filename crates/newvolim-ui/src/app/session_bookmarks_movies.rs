@@ -4,13 +4,12 @@ use super::{
     Session,
 };
 use crate::api::{
-    route_target, Bookmark, BookmarkCreate, BookmarkUpdate, JobOutputTarget, JobSubmission,
-    MovieEasing, MovieOutputFormat, MovieOverlayState, MovieProject, MovieProjectCreate,
-    MovieProjectUpdate, MovieRenderJobPayload, MovieRenderSettings, MovieSceneKeyframe, MovieTrack,
-    QuaternionKeyframe, RouteTarget, ScalarKeyframe, ShareCurrentView, U32Keyframe, Vec3Keyframe,
+    BookmarkCreate, BookmarkUpdate, JobOutputTarget, MovieEasing, MovieOutputFormat,
+    MovieOverlayState, MovieProject, MovieProjectCreate, MovieProjectUpdate, MovieRenderJobPayload,
+    MovieRenderSettings, MovieSceneKeyframe, MovieTrack, QuaternionKeyframe, ScalarKeyframe,
+    ShareCurrentView, U32Keyframe, Vec3Keyframe,
 };
 use leptos::prelude::*;
-use wasm_bindgen::prelude::*;
 
 fn dataset_route<R>(origin: &str, dataset: &str) -> Result<api::RouteTarget<R>, String>
 where
@@ -775,31 +774,12 @@ impl Session {
             settings: project.default_render,
             project: None,
         };
-        let request = JobSubmission::typed::<RenderMovieJob>(
-            project.dataset_id.clone(),
-            &payload,
+        self.submit_typed_job::<RenderMovieJob>(
+            project.dataset_id,
+            payload,
             JobOutputTarget::default(),
-        )
-        .expect("the built-in movie payload is serializable");
-        let origin = self.origin.get_untracked();
-        spawn_local(async move {
-            let result = async {
-                let empty = newvolim_protocol::NoParameters {};
-                let target = api::route_target::<newvolim_api_contracts::endpoints::SubmitJob>(
-                    &origin, &empty, &empty,
-                )?;
-                post_route(&target, &request).await
-            }
-            .await;
-            match result {
-                Ok(job) => {
-                    self.job_store.clear_selection();
-                    self.show_jobs();
-                    self.select_job(job.id);
-                }
-                Err(message) => self.fail(message.to_string()),
-            }
-        });
+        );
+        self.show_jobs();
     }
 
     pub(super) fn replace_movie_keyframe(self, id: String) {

@@ -1,18 +1,17 @@
 use super::http_client::{delete_route, download_bytes, get_route, post_route};
 use super::{
     api, close_job_diagnostic_sections, dataset_ids_from_inputs, job_dataset_inputs,
-    job_kind_for_definition, spawn_local, update_workspace_url, BuildCollectionJob, CellposeJob,
-    HashSet, JobDefinition, JobProjectionEvent, PendingJobSubmission, PyramidJobView, Rc, RefCell,
-    RegisterMergeJob, SamWholeImageJob, Session, Socket, StardistJob, TrainSamDecoderJob,
-    WorkspacePage,
+    job_kind_for_definition, spawn_local, update_workspace_url, BuildCollectionJob,
+    BuildPyramidJob, CellposeJob, HashSet, JobDefinition, JobProjectionEvent, PendingJobSubmission,
+    PyramidJobView, Rc, RefCell, RegisterMergeJob, SamWholeImageJob, Session, Socket, StardistJob,
+    TrainSamDecoderJob, WorkspacePage,
 };
 use crate::api::{
-    decode_websocket_text, jobs_socket_url, route_target, BuildCollectionJobPayload,
-    CellposeJobPayload, JobBatchSubmission, JobDefinitionId, JobDefinitionVersion, JobLaunchDraft,
-    JobLifecycleState, JobOutputConflictPolicy, JobOutputTarget, JobSubmission, JobSummary,
-    ModelAliasRequest, ModelArchiveRequest, RegisterMergeJobPayload, RequestedJobResources,
-    RequestedOutputPlacement, SamWholeImageJobPayload, StardistJobPayload,
-    TrainSamDecoderJobPayload,
+    jobs_socket_url, BuildCollectionJobPayload, CellposeJobPayload, JobBatchSubmission,
+    JobDefinitionId, JobDefinitionVersion, JobLaunchDraft, JobLifecycleState,
+    JobOutputConflictPolicy, JobOutputTarget, JobSummary, ModelAliasRequest, ModelArchiveRequest,
+    RegisterMergeJobPayload, RequestedJobResources, RequestedOutputPlacement,
+    SamWholeImageJobPayload, StardistJobPayload, TrainSamDecoderJobPayload,
 };
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
@@ -338,10 +337,6 @@ impl Session {
         self.job_store.install_socket(socket);
     }
 
-    pub(super) fn invalidate_selected_job_request(self) {
-        self.job_store.invalidate_selected_request();
-    }
-
     /// Close the editor synchronously and put an acknowledgement in the job list before the
     /// network request starts. Returning false makes repeated clicks harmless even if a browser
     /// delivers two click events before it redraws the disabled button.
@@ -387,12 +382,6 @@ impl Session {
         }
         self.job_store.clear_submission();
         self.fail(message.to_string());
-    }
-
-    pub(super) fn job_submission_accepted(self, summary: JobSummary) {
-        self.job_store.job_submitted(summary);
-        self.job_store.clear_submission();
-        self.refresh_job_projection();
     }
 
     /// Submit one homogeneous map job per selected image. Catalog handoffs, direct Jobs-page
@@ -485,8 +474,21 @@ impl Session {
         let Some(tracked) = self.job_store.pyramid().get_untracked() else {
             return;
         };
-        let Some(job) = jobs.iter().find(|job| job.id == tracked.id) else {
+        let Some(job) = jobs.iter().find(|job| {
+            job.id == tracked.id
+                || (tracked.id.is_empty()
+                    && job.definition_id == BuildPyramidJob::KIND.id()
+                    && job.input_dataset.0 == tracked.dataset)
+        }) else {
             return;
+        };
+        let tracked = if tracked.id.is_empty() {
+            PyramidJobView {
+                id: job.id.clone(),
+                ..tracked
+            }
+        } else {
+            tracked
         };
         if job.state == JobLifecycleState::Succeeded {
             self.job_store.clear_pyramid();
@@ -563,25 +565,65 @@ impl Session {
         dataset: String,
         payload: D::Payload,
         output: JobOutputTarget,
-    ) {
-        let definition = D::KIND.id();
-        if !self.begin_job_submission(definition, 1) {
-            return;
+    ) -> bool {
+        let definition_id = D::KIND.id();
+        if !self.begin_job_submission(definition_id, 1) {
+            return false;
         }
+        let Some(definition) = self
+            .job_store
+            .definitions()
+            .get_untracked()
+            .into_iter()
+            .find(|definition| definition.id == definition_id)
+        else {
+            self.job_submission_failed(format!("Job definition {definition_id} is unavailable."));
+            return false;
+        };
         let origin = self.origin.get_untracked();
         let connection_generation = self.connection_generation.get_value();
-        let request = match JobSubmission::typed::<D>(dataset, &payload, output) {
-            Ok(request) => request,
+        let payload = match serde_json::to_value(&payload) {
+            Ok(payload) => payload,
             Err(error) => {
                 self.job_submission_failed(format!(
-                    "Could not serialize {definition} payload: {error}"
+                    "Could not serialize {definition_id} payload: {error}"
                 ));
-                return;
+                return false;
             }
+        };
+        let request = JobBatchSubmission {
+            definition_id: JobDefinitionId(definition.id.clone()),
+            definition_version: JobDefinitionVersion(definition.version),
+            launch_draft_id: None,
+            launch_draft_revision: None,
+            inputs: job_dataset_inputs(definition_id, std::slice::from_ref(&dataset)),
+            payload,
+            output: match output {
+                JobOutputTarget::InInputDataset {
+                    group_name,
+                    conflict_policy,
+                } => RequestedOutputPlacement::InputDataset {
+                    namespace: group_name.unwrap_or_default(),
+                    conflict_policy,
+                },
+                JobOutputTarget::SeparateDataset {
+                    configured_root_id,
+                    relative_name,
+                    conflict_policy,
+                } => RequestedOutputPlacement::ConfiguredRoot {
+                    root_id: newvolim_protocol::OutputRootId(configured_root_id),
+                    relative_name_template: relative_name,
+                    conflict_policy,
+                },
+            },
+            resources: RequestedJobResources {
+                profile_id: definition.profile.profile_id,
+                maximum_memory_per_node: Some(definition.profile.maximum_memory_per_node),
+            },
         };
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
-            let result = match api::route_target::<newvolim_api_contracts::endpoints::SubmitJob>(
+            let result = match api::route_target::<newvolim_api_contracts::endpoints::SubmitJobBatch>(
                 &origin, &empty, &empty,
             ) {
                 Ok(target) => post_route(&target, &request).await,
@@ -591,10 +633,17 @@ impl Session {
                 return;
             }
             match result {
-                Ok(summary) => self.job_submission_accepted(summary),
+                Ok(batch) => {
+                    self.job_store.accept_submission(
+                        batch.jobs.iter().map(|job| job.job_id.0.clone()).collect(),
+                        "Accepted job; loading status…".into(),
+                    );
+                    self.refresh_job_projection();
+                }
                 Err(message) => self.job_submission_failed(message.to_string()),
             }
         });
+        true
     }
 
     pub(super) fn select_job(self, id: String) {

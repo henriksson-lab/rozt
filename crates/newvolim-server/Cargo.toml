@@ -2,8 +2,21 @@
 name = "newvolim-server"
 version = "0.1.0"
 edition = "2021"
+autobins = false
 license = "MPL-2.0"
 description = "Local allow-listed Palace frame service for newvolim"
+
+[[bin]]
+name = "newvolim-server"
+path = "src/bin/newvolim-server.rs"
+
+[[bin]]
+name = "rozt-job-runner"
+path = "src/bin/rozt-job-runner.rs"
+
+[[bin]]
+name = "rozt-sam-probe"
+path = "src/bin/rozt-sam-probe.rs"
 
 [features]
 default = []

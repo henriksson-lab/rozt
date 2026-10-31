@@ -45,6 +45,9 @@ fn resolve_dataset_bindings(
         });
         return (resolved, issues);
     };
+    let feature_root = state
+        .resolve_features(&dataset_id)
+        .unwrap_or_else(|_| root.clone());
     if !requirements.allowed_kinds.is_empty()
         && !requirements.allowed_kinds.contains(&DatasetKind::Image)
         && !requirements
@@ -146,49 +149,82 @@ fn resolve_dataset_bindings(
     }
 
     if !requirements.required_features.is_empty() {
-        match state.features.manifest(&root) {
+        match state.features.manifest(&feature_root) {
             Ok(manifest) => {
                 for requirement in &requirements.required_features {
                     use newvolim_protocol::FeatureRequirement as R;
-                    let (kind, requested, available) = match requirement {
-                        R::Label { name } => (
-                            "label",
-                            name,
-                            manifest
-                                .labels
-                                .iter()
-                                .map(|item| item.name.as_str())
-                                .collect(),
-                        ),
-                        R::ObjectTable { name } => (
-                            "objectTable",
-                            name,
-                            manifest
-                                .objects
-                                .iter()
-                                .map(|item| item.name.as_str())
-                                .collect(),
-                        ),
-                        R::MeasurementTable { name } => (
-                            "measurementTable",
-                            name,
-                            manifest
-                                .tables
-                                .iter()
-                                .map(|item| item.name.as_str())
-                                .collect(),
-                        ),
-                        R::Tracking { name } => (
-                            "tracking",
-                            name,
-                            manifest
-                                .tracking
-                                .iter()
-                                .map(|item| item.detections.as_str())
-                                .collect(),
-                        ),
-                        R::AnnotationLayer { name } => ("annotationLayer", name, Vec::new()),
-                    };
+                    if let R::AnnotationLayer { name } = requirement {
+                        match state
+                            .annotations
+                            .layers(&selected.dataset_id.0, &feature_root)
+                        {
+                            Ok(layers) => {
+                                let found = name
+                                    .as_deref()
+                                    .and_then(|requested| {
+                                        layers.iter().find(|layer| layer.name == requested)
+                                    })
+                                    .or_else(|| name.is_none().then(|| layers.first()).flatten());
+                                if let Some(found) = found {
+                                    resolved.features.insert(
+                                        name.clone().unwrap_or_else(|| "annotationLayer".into()),
+                                        found.name.clone(),
+                                    );
+                                } else {
+                                    issues.push(CompatibilityIssue::MissingFeature {
+                                        feature: name.as_ref().map_or_else(
+                                            || "annotationLayer".into(),
+                                            |name| format!("annotationLayer:{name}"),
+                                        ),
+                                    });
+                                }
+                            }
+                            Err(message) => {
+                                issues.push(CompatibilityIssue::IncompatibleGroup { message })
+                            }
+                        }
+                        continue;
+                    }
+                    let (kind, requested, available): (&str, &Option<String>, Vec<&str>) =
+                        match requirement {
+                            R::Label { name } => (
+                                "label",
+                                name,
+                                manifest
+                                    .labels
+                                    .iter()
+                                    .map(|item| item.name.as_str())
+                                    .collect(),
+                            ),
+                            R::ObjectTable { name } => (
+                                "objectTable",
+                                name,
+                                manifest
+                                    .objects
+                                    .iter()
+                                    .map(|item| item.name.as_str())
+                                    .collect(),
+                            ),
+                            R::MeasurementTable { name } => (
+                                "measurementTable",
+                                name,
+                                manifest
+                                    .tables
+                                    .iter()
+                                    .map(|item| item.name.as_str())
+                                    .collect(),
+                            ),
+                            R::Tracking { name } => (
+                                "tracking",
+                                name,
+                                manifest
+                                    .tracking
+                                    .iter()
+                                    .map(|item| item.detections.as_str())
+                                    .collect(),
+                            ),
+                            R::AnnotationLayer { .. } => unreachable!("handled above"),
+                        };
                     let found = requested
                         .as_deref()
                         .map(|name| available.iter().copied().find(|item| *item == name))
@@ -223,6 +259,9 @@ fn resolve_payload_bindings(
     let Ok((dataset_id, _name, root)) = state.resolve_dataset_record(&selected.dataset_id) else {
         return;
     };
+    let feature_root = state
+        .resolve_features(&dataset_id)
+        .unwrap_or_else(|_| root.clone());
     let Ok(session) = state.sessions.session_for(&dataset_id.0, &root) else {
         return;
     };
@@ -233,7 +272,7 @@ fn resolve_payload_bindings(
     else {
         return;
     };
-    if let (Some(channel), Some(timepoint)) = (bindings.channel, bindings.timepoint) {
+    if let Some(channel) = bindings.channel {
         if channel as usize >= channel_count {
             issues.push(CompatibilityIssue::IncompatibleGroup {
                 message: format!("channel {channel} is outside {channel_count} available channels"),
@@ -241,6 +280,8 @@ fn resolve_payload_bindings(
         } else {
             resolved.channels.insert("channel".into(), channel);
         }
+    }
+    if let Some(timepoint) = bindings.timepoint {
         if timepoint >= timepoint_count as usize {
             issues.push(CompatibilityIssue::IncompatibleGroup {
                 message: format!(
@@ -248,16 +289,16 @@ fn resolve_payload_bindings(
                 ),
             });
         }
-        if let Some(label) = bindings.label {
-            match state.features.manifest(&root) {
-                Ok(manifest) if manifest.labels.iter().any(|item| item.name == label) => {
-                    resolved.features.insert("label".into(), label);
-                }
-                Ok(_) => issues.push(CompatibilityIssue::MissingFeature {
-                    feature: format!("label:{label}"),
-                }),
-                Err(message) => issues.push(CompatibilityIssue::IncompatibleGroup { message }),
+    }
+    if let Some(label) = bindings.label {
+        match state.features.manifest(&feature_root) {
+            Ok(manifest) if manifest.labels.iter().any(|item| item.name == label) => {
+                resolved.features.insert("label".into(), label);
             }
+            Ok(_) => issues.push(CompatibilityIssue::MissingFeature {
+                feature: format!("label:{label}"),
+            }),
+            Err(message) => issues.push(CompatibilityIssue::IncompatibleGroup { message }),
         }
     }
     if let Some(named_channel) = bindings.named_channel {
@@ -419,15 +460,21 @@ fn compatibility_for_request(
             }
         })
         .collect::<Vec<_>>();
-    if validate_payload {
-        if let Err(message) = job_store::DEFINITION_REGISTRY.resolve_submission_payload(
+    let canonical_payload = if validate_payload {
+        match job_store::DEFINITION_REGISTRY.resolve_submission_payload(
             &request.definition_id.0,
             request.payload.clone(),
             &datasets,
         ) {
-            group_issues.push(CompatibilityIssue::IncompatibleGroup { message });
+            Ok(payload) => Some(payload),
+            Err(message) => {
+                group_issues.push(CompatibilityIssue::IncompatibleGroup { message });
+                None
+            }
         }
-    }
+    } else {
+        Some(request.payload.clone())
+    };
     let mut result = JobCompatibilityResult {
         definition_id: request.definition_id.clone(),
         definition_version: request.definition_version,
@@ -436,17 +483,10 @@ fn compatibility_for_request(
         group_issues,
         compatibility_token: String::new(),
     };
-    let canonical_payload = if validate_payload {
-        job_store::DEFINITION_REGISTRY
-            .resolve_submission_payload(
-                &request.definition_id.0,
-                request.payload.clone(),
-                &result.datasets,
-            )
-            .unwrap_or_else(|_| request.payload.clone())
-    } else {
-        request.payload.clone()
-    };
+    if !result.compatible {
+        return result;
+    }
+    let canonical_payload = canonical_payload.expect("compatible payload was resolved");
     let resolved_locators = selected
         .iter()
         .map(|input| {
@@ -600,14 +640,7 @@ pub(super) async fn job_definition_compatibility(
             result
                 .group_issues
                 .push(CompatibilityIssue::IncompatibleGroup { message });
-            let token = serde_json::to_vec(&(
-                &identity.0,
-                &request,
-                &result.datasets,
-                &result.group_issues,
-            ))
-            .expect("compatibility failure evidence is serializable");
-            result.compatibility_token = format!("sha256:{:x}", Sha256::digest(token));
+            result.compatibility_token.clear();
             Ok(Json(result))
         }
     }
@@ -2423,17 +2456,24 @@ pub(super) async fn clear_job(
         .detail(&id)
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     state
-        .jobs
-        .clear(&id)
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    state
         .auth
         .record_job_tombstone(&detail, &identity.0)
         .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
-    state
-        .auth
-        .audit(&identity.0, "job.clear", &id)
-        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let retired = match state.jobs.clear(&id) {
+        Ok(retired) => retired,
+        Err(message) => {
+            let _ = state.auth.remove_job_tombstones([id.as_str()]);
+            return Err(CanonicalApiError::new(StatusCode::BAD_REQUEST, message));
+        }
+    };
+    tokio::task::spawn_blocking(move || {
+        if let Err(error) = std::fs::remove_dir_all(&retired) {
+            eprintln!(
+                "warning: could not remove retired job directory {}: {error}",
+                retired.display()
+            );
+        }
+    });
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2441,10 +2481,26 @@ pub(super) async fn clear_completed_jobs(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
 ) -> Result<Json<Vec<String>>, CanonicalApiError> {
-    let (cleared, retired_directories) = state
+    let planned = state
         .jobs
-        .clear_completed()
+        .completed_details_for_clear()
         .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    state
+        .auth
+        .record_job_tombstones(&planned, &identity.0)
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let (cleared, retired_directories) = match state.jobs.clear_completed(&planned) {
+        Ok(cleared) => cleared,
+        Err(message) => {
+            let _ = state
+                .auth
+                .remove_job_tombstones(planned.iter().map(|detail| detail.summary.id.as_str()));
+            return Err(CanonicalApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                message,
+            ));
+        }
+    };
     if !retired_directories.is_empty() {
         tokio::task::spawn_blocking(move || {
             for directory in retired_directories {
@@ -2457,10 +2513,6 @@ pub(super) async fn clear_completed_jobs(
             }
         });
     }
-    state
-        .auth
-        .record_job_tombstones(&cleared, &identity.0)
-        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     Ok(Json(
         cleared
             .into_iter()

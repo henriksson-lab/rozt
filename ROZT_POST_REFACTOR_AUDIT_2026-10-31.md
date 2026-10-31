@@ -2,9 +2,11 @@
 
 ## Final closure checkpoint (2026-10-31)
 
-All P0 and P1 findings recorded below are closed in the current tree. The original findings and
-line references are retained as audit history; they describe the pre-refactor implementation and
-are superseded by this checkpoint.
+All P0 and P1 findings recorded below, plus the follow-up parallel audit findings, are closed in
+the current tree. The authoritative checklist and evidence are in
+`ROZT_CORRECTNESS_REMEDIATION_2026-10-31.md`. The original findings and line references below are
+retained as audit history; they describe the pre-refactor implementation and are superseded by
+that checklist and this checkpoint.
 
 - UI state is owned per server-qualified dataset tab. Workspace, annotation, feature,
   segmentation, measurement, render, presentation, placement, analysis, catalogue, plate, route,
@@ -30,9 +32,10 @@ are superseded by this checkpoint.
 - Every non-generated production Rust file is below the 5,000-line ceiling enforced by
   `scripts/check_module_sizes.sh`.
 
-Focused verification at closure: server binaries and the WASM UI compile; API-contract tests pass
-5/5, cache-policy tests 3/3, renderer-planner tests 2/2; `git diff --check` and the module-size guard
-pass. This deliberately avoids an exhaustive test run, per the requested batched workflow.
+Focused release verification at closure: server binaries and the native/WASM UI compile; the
+server library test target compiles; API-contract tests pass 5/5 and cache-policy tests 3/3. The
+correctness-oriented lint baseline, `git diff --check`, formatting, and the module-size guard pass.
+This deliberately avoids an exhaustive test run, per the requested batched workflow.
 
 Status: fresh audit of the 2026-10-31 tree. This document is additive to
 `ROZT_CORRECTNESS_BY_DESIGN_AUDIT.md` and `ROZT_UNIFICATION_AUDIT.md`. It records current bypasses

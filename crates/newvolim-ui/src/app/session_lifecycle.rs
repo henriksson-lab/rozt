@@ -1,14 +1,13 @@
 use super::http_client::{delete_route, post_route};
 use super::{
-    api, dataset_tab_session, save_catalog_expanded_paths, save_open_datasets,
-    saved_catalog_expanded_paths, saved_open_datasets, spawn_local, update_workspace_url,
-    AnalysisDomainStore, AnnotationTool, CatalogStore, CatalogViewStore, DatasetCommand,
-    DatasetResourceKey, DatasetTabId, HashSet, JobStore, PaneId, PanePreset, PendingImageView,
-    Plane, PlateDomainStore, ResourcePhase, RouteStore, Session, ViewMode, VoxelFocus,
-    WorkspacePage, WorkspaceRoute,
+    api, dataset_tab_session, save_catalog_expanded_paths, save_open_datasets, saved_open_datasets,
+    spawn_local, update_workspace_url, AnalysisDomainStore, AnnotationTool, CatalogStore,
+    CatalogViewCommand, CatalogViewStore, DatasetCommand, DatasetResourceKey, DatasetTabId,
+    HashSet, JobStore, PaneId, PanePreset, PendingImageView, Plane, PlateDomainStore,
+    ResourcePhase, RouteStore, Session, ViewMode, VoxelFocus, WorkspacePage, WorkspaceRoute,
 };
 use crate::api::{
-    route_target, DatasetImageDescriptor, DatasetList, LoginRequest, SegmentationPromptCapability,
+    DatasetImageDescriptor, DatasetList, LoginRequest, SegmentationPromptCapability,
     TimeSelectionPolicy,
 };
 use crate::dataset_workspace::DatasetAuthority;
@@ -22,17 +21,6 @@ impl Session {
         PaneId(id)
     }
 
-    pub(super) fn cached_image_descriptor(self, dataset: &str) -> Option<DatasetImageDescriptor> {
-        let authority = self
-            .tab_owners
-            .with_value(|owners| owners.current().id.authority.clone());
-        if authority.dataset_id.0 != dataset {
-            return None;
-        }
-        self.tab_owners
-            .with_value(|owners| owners.current().cached_image_descriptor())
-    }
-
     pub(super) fn cache_image_descriptor(
         self,
         descriptor: DatasetImageDescriptor,
@@ -40,7 +28,7 @@ impl Session {
         let authority = self
             .tab_owners
             .with_value(|owners| owners.current().id.authority.clone());
-        if authority.dataset_id.0 != descriptor.dataset_id {
+        if authority.dataset_id.as_str() != descriptor.dataset_id {
             return None;
         }
         self.tab_owners
@@ -166,12 +154,11 @@ impl Session {
             analysis,
             origin: RwSignal::new(String::new()),
             origin_entry: RwSignal::new(String::new()),
-            datasets: RwSignal::new(Vec::new()),
-            catalog: RwSignal::new(CatalogStore::with_expanded_paths(
-                saved_catalog_expanded_paths(),
-            )),
+            dataset_locators: RwSignal::new(Vec::new()),
+            catalog: RwSignal::new(CatalogStore::default()),
             catalog_view: CatalogViewStore::new(),
             dataset: RwSignal::new(None),
+            dataset_key: RwSignal::new(None),
             open_datasets: RwSignal::new(saved_open_datasets()),
             tab_owners: StoredValue::new_local(dataset_tab_session::DatasetTabRegistry::default()),
             route: RouteStore::new(WorkspaceRoute::parse(
@@ -182,7 +169,6 @@ impl Session {
             connection_generation: StoredValue::new(0),
             auth_request_generation: StoredValue::new(0),
             catalog_refresh_generation: StoredValue::new(0),
-            pyramid_submit_generation: StoredValue::new(0),
             job_store: JobStore::new(),
             next_pane_id: StoredValue::new(128),
             pending_image_view: StoredValue::new(None),
@@ -229,7 +215,7 @@ impl Session {
 
     pub(super) fn update_busy(self) {
         let busy = self.volume_lifecycle_pending()
-            || self.render_store().channel_inflight()
+            || self.render_store().scene_mutation_busy()
             || self.render_store().settings_inflight()
             || self.annotation_store().loading.get_untracked()
             || self.measurement_store().feature_loading().get_untracked();
@@ -331,7 +317,7 @@ impl Session {
             } {
                 Ok(auth) if self.accepts_auth_request(&origin, connection, request_generation) => {
                     self.auth_session.set(Some(auth));
-                    self.datasets.set(Vec::new());
+                    self.dataset_locators.set(Vec::new());
                     self.analysis
                         .apply(super::AnalysisCommand::CollectionsLoaded(Vec::new()));
                     self.analysis
@@ -360,16 +346,26 @@ impl Session {
             .iter()
             .map(|entry| entry.name.clone())
             .collect::<Vec<_>>();
-        let available = dataset_names.iter().cloned().collect::<HashSet<_>>();
-        self.open_datasets
-            .update(|open| open.retain(|name| available.contains(name)));
-        save_open_datasets(&self.open_datasets.get_untracked());
-        self.datasets.set(dataset_names);
         self.catalog.update(|catalog| catalog.apply_list(list));
-        if let Some(active_route) = self.dataset.get_untracked() {
+        let available = self
+            .catalog
+            .get_untracked()
+            .entries
+            .iter()
+            .map(crate::catalog::CatalogDatasetKey::from_entry)
+            .collect::<HashSet<_>>();
+        self.open_datasets
+            .update(|open| open.retain(|key| available.contains(key)));
+        save_open_datasets(&self.open_datasets.get_untracked());
+        self.dataset_locators.set(dataset_names);
+        self.catalog_view
+            .apply(CatalogViewCommand::ExpandedPathsReconciled(
+                self.catalog.get_untracked().available_folder_paths(),
+            ));
+        if let Some(active_key) = self.dataset_key.get_untracked() {
             let replacement = self
                 .catalog
-                .with_untracked(|catalog| catalog.record_for_route(&active_route).cloned());
+                .with_untracked(|catalog| catalog.record(&active_key).cloned());
             let current = self.workspace_store().identity.get_untracked();
             if let Some(authority) = replacement.and_then(|record| {
                 let authority = DatasetAuthority {
@@ -400,7 +396,7 @@ impl Session {
                 self.refresh_features();
             }
         }
-        save_catalog_expanded_paths(&self.catalog.get_untracked().expanded_paths);
+        save_catalog_expanded_paths(&self.catalog_view.expanded_paths.get_untracked());
     }
 
     pub(super) fn refresh_catalog_metadata(self) {
@@ -511,6 +507,7 @@ impl Session {
             }
         }
         self.dataset.set(None);
+        self.dataset_key.set(None);
         self.job_store.clear_label_preview();
         self.dataset_runtime()
             .apply(super::DatasetRuntimeCommand::LayoutReadinessChanged(false));

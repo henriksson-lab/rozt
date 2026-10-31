@@ -1,9 +1,10 @@
-use super::{dataset_identity, DatasetId, HashMap, PathBuf};
+use super::{dataset_identity, HashMap, PathBuf};
+use newvolim_protocol::CanonicalDatasetId;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct CatalogIdentityIndex {
-    pub(super) by_id: HashMap<DatasetId, (String, PathBuf, PathBuf)>,
-    pub(super) legacy_routes: HashMap<String, DatasetId>,
+    pub(super) by_id: HashMap<CanonicalDatasetId, (String, PathBuf, PathBuf)>,
+    pub(super) legacy_routes: HashMap<String, CanonicalDatasetId>,
 }
 
 impl CatalogIdentityIndex {

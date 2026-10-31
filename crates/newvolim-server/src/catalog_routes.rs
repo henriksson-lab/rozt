@@ -9,12 +9,40 @@ use super::{
     PersistedDatasetIdentity, PlateCatalog, PlateDetail, PlateField, PlateListEntry, PlateRecord,
     PlateTrackingResult, PlateWell, Query, State, StatusCode,
 };
+
+/// Advance the generation of the immediate configured-root child containing a managed write.
+/// Incremental discovery signs exactly this node, so deep chunk/metadata changes cannot remain
+/// hidden behind an unchanged ancestor mtime.
+pub(super) fn mark_managed_catalog_generation(
+    config: &super::RegistryConfig,
+    dataset_root: &Path,
+) -> Result<(), String> {
+    let root = config
+        .sources
+        .iter()
+        .filter(|source| source.writable)
+        .filter_map(|source| source.root.as_ref())
+        .find(|root| dataset_root.starts_with(root));
+    let Some(root) = root else { return Ok(()) };
+    let relative = dataset_root
+        .strip_prefix(root)
+        .map_err(|error| format!("resolve managed catalog generation root: {error}"))?;
+    let Some(first) = relative.components().next() else {
+        return Ok(());
+    };
+    let child = root.join(first.as_os_str());
+    let marker = child.join(".rozt-generation");
+    let temporary = child.join(format!(".rozt-generation.{}.tmp", uuid::Uuid::new_v4()));
+    std::fs::write(&temporary, format!("{}\n", unix_now_ms()))
+        .map_err(|error| format!("write managed catalog generation: {error}"))?;
+    std::fs::rename(&temporary, &marker)
+        .map_err(|error| format!("publish managed catalog generation: {error}"))
+}
 pub(super) async fn list_datasets(
     State(state): State<AppState>,
 ) -> Result<Json<DatasetList>, CanonicalApiError> {
     state.dataset_list().map(Json).map_err(Into::into)
 }
-
 /// Publication boundary for writers outside ROZT. NGFF metadata cannot reveal an in-place chunk
 /// replacement, so external tools call this after atomically publishing pixel content.
 pub(super) async fn invalidate_dataset(
@@ -26,9 +54,14 @@ pub(super) async fn invalidate_dataset(
         .sessions
         .evict_dataset(&dataset, &root)
         .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let changed = HashSet::from([root]);
     state
         .features
-        .invalidate_roots(&HashSet::from([root]))
+        .invalidate_roots(&changed)
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    state
+        .annotations
+        .invalidate_roots(&changed)
         .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     Ok(Json(version))
 }
@@ -236,25 +269,37 @@ pub(super) async fn create_catalog_directory(
     validate_catalog_components(std::slice::from_ref(&request.name))?;
     let root = catalog_source_root(&state, &request.source_id, true)?;
     let parent = catalog_directory(&root, &request.parent)?;
-    let target = parent.join(&request.name);
     let _gate = state.catalog_scan.gate.lock().map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             "catalog mutation gate failed".into(),
         )
     })?;
-    if target.exists() {
+    let capability = crate::filesystem_capability::RetainedDirectory::open(&root)
+        .and_then(|root_capability| {
+            let relative = parent
+                .strip_prefix(&root)
+                .map_err(|_| "catalog parent escapes its retained root".to_owned())?;
+            root_capability.descendant(relative, false)
+        })
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+    if capability
+        .child_exists(std::ffi::OsStr::new(&request.name))
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?
+    {
         return Err(CanonicalApiError::new(
             StatusCode::CONFLICT,
             "directory already exists".into(),
         ));
     }
-    std::fs::create_dir(&target).map_err(|error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("create directory: {error}"),
-        )
-    })?;
+    capability
+        .create_child_directory(std::ffi::OsStr::new(&request.name))
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("create directory: {error}"),
+            )
+        })?;
     let directories = catalog_directories(&root)
         .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     Ok(Json(CatalogDirectoryList {
@@ -263,6 +308,7 @@ pub(super) async fn create_catalog_directory(
     }))
 }
 
+#[cfg(test)]
 pub(super) fn move_catalog_paths(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
     let mut completed = Vec::<(PathBuf, PathBuf)>::new();
     for (source, target) in pairs {
@@ -287,6 +333,58 @@ pub(super) fn move_catalog_paths(pairs: &[(PathBuf, PathBuf)]) -> Result<(), Str
             });
         }
         completed.push((source.clone(), target.clone()));
+    }
+    Ok(())
+}
+
+fn move_catalog_paths_beneath(root: &Path, pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    let root_capability = crate::filesystem_capability::RetainedDirectory::open(root)?;
+    let split = |path: &Path| -> Result<(PathBuf, std::ffi::OsString), String> {
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| format!("catalog path escapes retained root: {}", path.display()))?;
+        let name = relative
+            .file_name()
+            .ok_or_else(|| "catalog path has no child name".to_owned())?
+            .to_owned();
+        Ok((
+            relative
+                .parent()
+                .unwrap_or_else(|| Path::new(""))
+                .to_owned(),
+            name,
+        ))
+    };
+    let mut completed = Vec::<(PathBuf, std::ffi::OsString, PathBuf, std::ffi::OsString)>::new();
+    for (source, target) in pairs {
+        let (source_parent, source_name) = split(source)?;
+        let (target_parent, target_name) = split(target)?;
+        let source_capability = root_capability.descendant(&source_parent, false)?;
+        let target_capability = root_capability.descendant(&target_parent, false)?;
+        if let Err(error) =
+            source_capability.rename_child_to(&source_name, &target_capability, &target_name)
+        {
+            let mut rollback_errors = Vec::new();
+            for (old_parent, old_name, new_parent, new_name) in completed.iter().rev() {
+                let old_capability = root_capability.descendant(old_parent, false)?;
+                let new_capability = root_capability.descendant(new_parent, false)?;
+                if let Err(rollback) =
+                    new_capability.rename_child_to(new_name, &old_capability, old_name)
+                {
+                    rollback_errors.push(rollback);
+                }
+            }
+            return Err(if rollback_errors.is_empty() {
+                format!("move {}: {error}", source.display())
+            } else {
+                format!(
+                    "move {}: {error}; rollback also failed: {}",
+                    source.display(),
+                    rollback_errors.join("; ")
+                )
+            });
+        }
+        completed.push((source_parent, source_name, target_parent, target_name));
     }
     Ok(())
 }
@@ -413,7 +511,7 @@ pub(super) async fn move_catalog_datasets(
         let _gate = mutation_gate
             .lock()
             .map_err(|_| "catalog mutation gate failed".to_owned())?;
-        move_catalog_paths(&pairs)
+        move_catalog_paths_beneath(&root, &pairs)
     })
     .await
     .map_err(|_| {
@@ -875,6 +973,15 @@ pub(super) async fn rescan_datasets_impl(
                     )
                 })?;
         }
+        scan_state
+            .annotations
+            .invalidate_roots(&changed_roots)
+            .map_err(|message| {
+                CanonicalApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("annotation cache invalidation failed: {message}"),
+                )
+            })?;
         let now = unix_now_ms();
         let mut completed = scan_state.catalog_scan.status();
         completed.catalog_revision = revision;
@@ -947,6 +1054,9 @@ pub(super) async fn publish_catalog_path(
             .policy
             .authorize(&publication.root)
             .map_err(|error| CanonicalApiError::new(StatusCode::BAD_REQUEST, error.to_string()))?;
+        mark_managed_catalog_generation(&task_state.registry_config, &root).map_err(|message| {
+            CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+        })?;
         let source = task_state
             .registry_config
             .sources
@@ -1265,13 +1375,4 @@ pub(super) fn persist_catalog_generation(
         .registry_config
         .catalog_index
         .save_snapshot(live.revision, unix_now_ms(), &snapshot)
-}
-
-pub(super) fn persist_live_catalog_snapshot(state: &AppState) -> Result<(), String> {
-    let live = state
-        .catalog
-        .read()
-        .map_err(|_| "catalog snapshot lock failed")?
-        .clone();
-    persist_catalog_generation(state, &live)
 }

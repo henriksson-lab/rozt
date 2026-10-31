@@ -216,6 +216,7 @@ pub(super) fn attach(root: &Path, data: &mut DatasetFeatures) -> Result<(), Stri
 mod tests {
     use super::super::tests::tracking_fixture;
     use super::*;
+    use crate::feature_store::FeatureStore;
 
     fn publish(root: &Path, csv: &str) -> PathBuf {
         let array = root.join("labels/cells/0");

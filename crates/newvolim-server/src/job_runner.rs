@@ -50,7 +50,7 @@ use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::job_definition_catalog;
+use crate::{inspect_job, job_definition_catalog, job_review, pyramid_job};
 
 const TRAINING_CHECKPOINT_POINTER_SCHEMA_VERSION: u32 = 1;
 
@@ -61,13 +61,6 @@ struct TrainingCheckpointPointer {
     completed_epochs: u32,
     resume_key: String,
 }
-
-#[path = "inspect_job.rs"]
-mod inspect_job;
-#[path = "job_review.rs"]
-mod job_review;
-#[path = "pyramid_job.rs"]
-mod pyramid_job;
 
 pub fn main() {
     if let Err(error) = run() {

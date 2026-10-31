@@ -1,8 +1,9 @@
 use super::{
-    catalog_index, catalog_metadata, image_group, CatalogIndex, CatalogSourceConfig, Component,
-    DatasetListEntry, DiscoveredOverlay, GroupFacts, HashMap, HashSet, JobOutputRoot,
-    LocalSourcePolicy, Mutex, NgffNodeClassifier, NgffNodeKind, Ordering, Path, PathBuf,
-    PlateCatalog, PlateListEntry, PlateRecord, RegistryConfig, Sha256, UnifiedCatalogDiscovery,
+    catalog_index, catalog_metadata, dataset_identity, image_group, CatalogIndex,
+    CatalogSourceConfig, Component, DatasetListEntry, DiscoveredOverlay, GroupFacts, HashMap,
+    HashSet, JobOutputRoot, LocalSourcePolicy, Mutex, NgffNodeClassifier, NgffNodeKind, Ordering,
+    Path, PathBuf, PlateCatalog, PlateListEntry, PlateRecord, RegistryConfig, Sha256,
+    UnifiedCatalogDiscovery,
 };
 use sha2::Digest;
 use std::io::BufReader;
@@ -755,7 +756,7 @@ pub(super) fn dataset_list_entries(
                     .to_owned();
             }
             Some(DatasetListEntry {
-                dataset_id: newvolim_protocol::DatasetId(name.clone()),
+                dataset_id: dataset_identity::stable_dataset_id(image_root).ok()?,
                 name: name.clone(),
                 source_id: source
                     .map(|source| source.id.clone())

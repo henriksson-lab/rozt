@@ -3,23 +3,29 @@ use super::{
     MAX_SOCKET_REQUEST_BYTES, PALACE_REFINEMENT_IDLE, REQUEST_VIEW_SCOPE,
 };
 use super::{
-    current_view_scope, endpoints, header, is_dataset_name, is_unrenderable, movie_job, mpsc,
-    oneshot, palace_native_scalar_request, portable_orthogonal_slice_pngs_for_view,
-    read_array_info, read_dataset_metadata, render_local_zarr_orthogonal_at_png,
-    render_volume_frame, scoped_blocking, AppState, Arc, BinaryRouteResponse, BinaryVolumeFrame,
+    current_view_scope, endpoints, header, is_unrenderable, mpsc, oneshot,
+    palace_native_scalar_request, render_volume_frame, scoped_blocking, AppState, Arc,
+    BinaryRouteResponse, BinaryVolumeFrame,
     CameraControls, CanonicalApiError, Duration, FeatureStore, FrameCacheTelemetry, FrameJob,
     FrameProgress, FrameRenderer, FrameRequest, FrameSize, FrameSocketControlReply, FrameTimings,
     HashMap, HashSet, HeaderValue, InstalledVolumeScene, Instant, Json, LocalSession, MarkerSet,
-    ObjectOverlayRequest, Ordering, PalaceNativeConfig, PalaceNativeService, Path, PathBuf,
+    ObjectOverlayRequest, Ordering, PalaceNativeConfig, PalaceNativeService, Path,
     PendingJobs, PersistentRefineResult, PreparedSceneBuilder, PreparedScientificScene,
     RefinementTelemetry, RenderCompletion, RenderDispatchCommand, RenderOutput, RenderStageRelease,
-    RenderView, RenderedFrame, RenderedOrthogonal, RenderedRefinement, Response,
+    RenderView, RenderedFrame, RenderedRefinement, Response,
     SelectedLabel3dRequest, SessionId, SocketRenderCompletion, State, StatusCode, VolumeImageCodec,
     VolumeRenderIntent, VolumeRenderWork, WebSocket, WebSocketUpgrade, MAX_FRAME_PIXELS,
     PALACE_REFINEMENT_BUDGET,
 };
+#[cfg(test)]
+use super::{
+    is_dataset_name, movie_job, portable_orthogonal_slice_pngs_for_view,
+    render_local_zarr_orthogonal_at_png, PathBuf, RenderedOrthogonal,
+};
 use crate::pending_jobs::{PENDING_SESSION_LIMIT_MESSAGE, SUPERSEDED_MESSAGE};
 use axum::response::IntoResponse;
+#[cfg(test)]
+use newvolim_io::{read_array_info, read_dataset_metadata};
 
 pub(super) async fn render_frame(
     State(state): State<AppState>,
@@ -158,7 +164,11 @@ async fn enqueue_render_work(
             controls
         }
     };
+    #[cfg(test)]
     let crosshair = request_crosshair(&request)
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+    #[cfg(not(test))]
+    request_crosshair(&request)
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let root = state.resolve_dataset(&request.dataset)?;
     let feature_root = state.resolve_features(&request.dataset)?;
@@ -195,7 +205,9 @@ async fn enqueue_render_work(
             wants_depth: request.depth,
             lossy_interactive: request.lossy_interactive,
             view: request.view,
+            #[cfg(test)]
             crosshair,
+            #[cfg(test)]
             slice_zooms,
             response,
         }))
@@ -251,6 +263,7 @@ pub(super) fn request_crosshair(request: &FrameRequest) -> Result<Option<[u32; 3
     }
 }
 
+#[cfg(test)]
 pub(super) fn resolve_frame_dataset(
     datasets: &HashMap<String, PathBuf>,
     dataset: &str,
@@ -274,10 +287,16 @@ pub(super) async fn frame_socket(
     State(state): State<AppState>,
 ) -> Response {
     let session_id = SessionId(state.next_session_id.fetch_add(1, Ordering::Relaxed));
-    let scope = current_view_scope();
+    let Some(scope) = current_view_scope() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "frame socket requires a server-issued view session",
+        )
+            .into_response();
+    };
     upgrade
         .on_upgrade(move |socket| {
-            REQUEST_VIEW_SCOPE.scope(scope, serve_frame_socket(socket, state, session_id))
+            REQUEST_VIEW_SCOPE.scope(Some(scope), serve_frame_socket(socket, state, session_id))
         })
         .into_response()
 }
@@ -425,6 +444,7 @@ async fn send_socket_volume(
 async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: SessionId) {
     const MAX_REFINEMENT_PASSES: u16 = 128;
     const REFINEMENT_CHECKPOINT_MS: f64 = 600.0;
+    const MAX_RETAINED_VOLUME_SCENES: usize = 8;
     let (completed_tx, mut completed_rx) = mpsc::unbounded_channel();
     let mut generation = 0_u64;
     let mut last_presented_generation = 0_u64;
@@ -445,6 +465,43 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                 Ok(crate::websocket_contract::InboundWebSocket::Binary(
                     newvolim_protocol::FrameSocketBinaryCommand::SetVolumeScene(message),
                 )) => {
+                    let authority = state
+                        .resolve_canonical_dataset_record(&message.scene.dataset_id)
+                        .and_then(|(dataset_id, _, root)| {
+                            state
+                                .sessions
+                                .source_authority(dataset_id.as_str(), &root)
+                                .map_err(|error| {
+                                    crate::CanonicalApiError::new(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        error,
+                                    )
+                                })
+                                .map(|(publication, source_revision)| {
+                                    (dataset_id, publication, source_revision)
+                                })
+                        });
+                    let authority_matches = authority.is_ok_and(
+                        |(dataset_id, publication, source_revision)| {
+                            dataset_id == message.scene.dataset_id
+                                && publication == message.scene.publication
+                                && source_revision == message.scene.source_revision
+                        },
+                    );
+                    if !authority_matches {
+                        if send_socket_error(
+                            &mut socket,
+                            None,
+                            StatusCode::CONFLICT,
+                            "volume scene dataset publication changed; reload the scene",
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
                     if let Some(existing) = volume_scenes.get(&message.scene_revision) {
                         if existing.scene != message.scene
                             && send_socket_error(
@@ -459,6 +516,12 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                             break;
                         }
                     } else {
+                        while volume_scenes.len() >= MAX_RETAINED_VOLUME_SCENES {
+                            let Some(oldest) = volume_scenes.keys().copied().min() else {
+                                break;
+                            };
+                            volume_scenes.remove(&oldest);
+                        }
                         volume_scenes.insert(
                             message.scene_revision,
                             InstalledVolumeScene {
@@ -467,6 +530,12 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                             },
                         );
                     }
+                    continue;
+                }
+                Ok(crate::websocket_contract::InboundWebSocket::Binary(
+                    newvolim_protocol::FrameSocketBinaryCommand::RetireVolumeScene(message),
+                )) => {
+                    volume_scenes.remove(&message.scene_revision);
                     continue;
                 }
                 Ok(crate::websocket_contract::InboundWebSocket::Binary(
@@ -487,7 +556,7 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                         continue;
                     };
                     let request = FrameRequest {
-                        dataset: installed.scene.dataset,
+                        dataset: installed.scene.dataset_id.as_str().to_owned(),
                         width: camera.width,
                         height: camera.height,
                         orbit_x: 0,
@@ -761,7 +830,10 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                         ));
                     }
                 }
-                Ok(RenderOutput::Orthogonal(_)) => unreachable!("orthogonal socket requests are rejected"),
+                #[cfg(test)]
+                Ok(RenderOutput::Orthogonal(_)) => {
+                    unreachable!("orthogonal socket requests are rejected")
+                }
                 Err(error) => {
                     let (status, message) = error.into_parts();
                     if completion.work == VolumeRenderWork::Refine
@@ -1109,6 +1181,7 @@ fn start_render(
                         })
                     })
             }
+            #[cfg(test)]
             RenderView::Orthogonal => {
                 // Select a level from pane size and 2D zoom, then slice the whole base layer on
                 // the CPU. Palace's Vulkan slicer remains the fallback for unsupported stores.
@@ -1122,16 +1195,6 @@ fn start_render(
                         }
                         Ok(session)
                     });
-                let calibration = session
-                    .as_ref()
-                    .ok()
-                    .and_then(|session| session.spatial_calibration().ok())
-                    .unwrap_or(([1.0; 3], [None, None, None]));
-                let time = session
-                    .as_ref()
-                    .ok()
-                    .map(|session| (session.timepoint(), session.timepoint_count()))
-                    .unwrap_or((0, 1));
                 let portable = session.and_then(|session| {
                     portable_orthogonal_slice_pngs_for_view(
                         &session,
@@ -1146,15 +1209,7 @@ fn start_render(
                         png,
                         voxel_shape_xyz: slices.voxel_shape_xyz,
                         crosshair_xyz: slices.crosshair_xyz,
-                        pyramid_levels: Some(slices.levels),
                         viewport: true,
-                        pyramid_shapes_xyz: slices.pyramid_shapes_xyz,
-                        voxel_spacing_xyz: calibration.0,
-                        spatial_units_xyz: calibration.1.clone(),
-                        timepoint: time.0,
-                        timepoint_count: time.1,
-                        queue_ms,
-                        session_prepare_ms: job.session_prepare_ms,
                         render_ms: started.elapsed().as_secs_f64() * 1_000.0,
                     })),
                     // Over the per-view decode budget: the Vulkan slicer would read even more.
@@ -1183,21 +1238,17 @@ fn start_render(
                                 png,
                                 voxel_shape_xyz: shape,
                                 crosshair_xyz: crosshair,
-                                pyramid_levels: None,
                                 viewport: false,
-                                pyramid_shapes_xyz: Vec::new(),
-                                voxel_spacing_xyz: calibration.0,
-                                spatial_units_xyz: calibration.1.clone(),
-                                timepoint: time.0,
-                                timepoint_count: time.1,
-                                queue_ms,
-                                session_prepare_ms: job.session_prepare_ms,
                                 render_ms: started.elapsed().as_secs_f64() * 1_000.0,
                             })
                         })
                     }),
                 }
             }
+            #[cfg(not(test))]
+            RenderView::Orthogonal => Err(
+                "orthogonal socket rendering was retired; 2D panes use raw source chunks".into(),
+            ),
         };
         let _ = completed_tx.send(RenderCompletion {
             dispatch_id,
@@ -1207,6 +1258,7 @@ fn start_render(
     });
 }
 
+#[cfg(test)]
 pub(super) fn dataset_xyz_extent(root: &Path) -> Result<[u32; 3], String> {
     let metadata = read_dataset_metadata(root).map_err(|error| error.to_string())?;
     let multiscale = metadata

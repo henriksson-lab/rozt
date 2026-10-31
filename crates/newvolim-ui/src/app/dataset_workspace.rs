@@ -6,8 +6,28 @@ use crate::dataset_workspace::{
     DatasetCommand, DatasetCommandBus, DatasetWorkspaceIdentity, WorkspaceCommand,
 };
 use leptos::prelude::*;
-use newvolim_protocol::{DatasetId, PinnedDatasetVersion};
+use newvolim_protocol::{CanonicalDatasetId, PinnedDatasetVersion};
 use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum VolumeChannelMode {
+    Volume,
+    Isosurface,
+    Hidden,
+}
+
+impl TryFrom<&str> for VolumeChannelMode {
+    type Error = String;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "volume" => Ok(Self::Volume),
+            "isosurface" => Ok(Self::Isosurface),
+            "hidden" => Ok(Self::Hidden),
+            other => Err(format!("unknown volume channel mode {other:?}")),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct DatasetWorkspace {
@@ -119,7 +139,7 @@ impl DatasetWorkspace {
     pub fn activate(
         self,
         origin: String,
-        dataset_id: DatasetId,
+        dataset_id: CanonicalDatasetId,
         publication: PinnedDatasetVersion,
         source_revision: String,
     ) -> DatasetWorkspaceIdentity {
@@ -179,23 +199,6 @@ impl DatasetWorkspace {
                 self.write_volume_channel_exclusions.set(exclusions);
                 self.write_volume_channel_isosurfaces.set(isosurfaces);
             }
-            DatasetCommand::WorkspaceClosed => {
-                self.write_layers.set(Vec::new());
-                self.write_source_revision.set(String::new());
-                self.write_voxel_shape.set(None);
-                self.write_voxel_spacing.set([1.0; 3]);
-                self.write_spatial_units.set([None, None, None]);
-                self.write_pyramid_shapes_xyz.set(Vec::new());
-                self.write_timepoint.set(0);
-                self.write_timepoint_count.set(1);
-                self.write_crosshair.set([0; 3]);
-                self.write_focus.set([0.0; 3]);
-                self.write_zoom_2d.set(PerPlane::from_fn(|_| 1.0));
-                self.write_slice_windows.set(HashMap::new());
-                self.write_volume_channel_exclusions.set(HashSet::new());
-                self.write_volume_channel_isosurfaces.set(HashMap::new());
-            }
-            DatasetCommand::ImageTilesInvalidated => {}
         }
         true
     }
@@ -313,15 +316,20 @@ impl DatasetWorkspace {
             });
     }
 
-    pub fn volume_channel_mode_changed(self, key: (u64, usize), mode: &str, default_isovalue: f32) {
+    pub fn volume_channel_mode_changed(
+        self,
+        key: (u64, usize),
+        mode: VolumeChannelMode,
+        default_isovalue: f32,
+    ) {
         let mut exclusions = self.volume_channel_exclusions.get_untracked();
         let mut isosurfaces = self.volume_channel_isosurfaces.get_untracked();
-        if mode == "hidden" {
+        if mode == VolumeChannelMode::Hidden {
             exclusions.insert(key);
         } else {
             exclusions.remove(&key);
         }
-        if mode == "isosurface" {
+        if mode == VolumeChannelMode::Isosurface {
             isosurfaces.entry(key).or_insert(default_isovalue);
         } else {
             isosurfaces.remove(&key);
@@ -341,10 +349,5 @@ impl DatasetWorkspace {
                 exclusions: self.volume_channel_exclusions.get_untracked(),
                 isosurfaces,
             });
-    }
-
-    pub fn reset(self) {
-        self.commands().dispatch(DatasetCommand::WorkspaceClosed);
-        self.deactivate();
     }
 }

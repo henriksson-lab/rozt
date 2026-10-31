@@ -1,6 +1,8 @@
 //! Dataset-workspace identity and typed command boundary.
 
-use newvolim_protocol::{DatasetId, LayerChannelSummary, OrthogonalPlane, PinnedDatasetVersion};
+use newvolim_protocol::{
+    CanonicalDatasetId, LayerChannelSummary, OrthogonalPlane, PinnedDatasetVersion,
+};
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU64,
@@ -9,7 +11,7 @@ use std::{
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct DatasetAuthority {
     pub origin: String,
-    pub dataset_id: DatasetId,
+    pub dataset_id: CanonicalDatasetId,
     pub publication: PinnedDatasetVersion,
     pub source_revision: String,
 }
@@ -24,7 +26,7 @@ pub struct DatasetTabId {
 pub struct DatasetWorkspaceIdentity {
     pub token: u64,
     pub origin: String,
-    pub dataset_id: DatasetId,
+    pub dataset_id: CanonicalDatasetId,
     pub publication: PinnedDatasetVersion,
     pub source_revision: String,
 }
@@ -34,7 +36,7 @@ pub struct DatasetWorkspaceIdentity {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct DatasetTabKey {
     pub origin: String,
-    pub dataset_id: DatasetId,
+    pub dataset_id: CanonicalDatasetId,
     pub publication: PinnedDatasetVersion,
 }
 
@@ -80,8 +82,6 @@ pub(crate) enum DatasetCommand {
         exclusions: HashSet<(u64, usize)>,
         isosurfaces: HashMap<(u64, usize), f32>,
     },
-    WorkspaceClosed,
-    ImageTilesInvalidated,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -115,7 +115,7 @@ impl DatasetCommandBus {
     pub fn activate(
         &mut self,
         origin: String,
-        dataset_id: DatasetId,
+        dataset_id: CanonicalDatasetId,
         publication: PinnedDatasetVersion,
         source_revision: String,
     ) -> DatasetWorkspaceIdentity {
@@ -167,7 +167,7 @@ mod tests {
     fn activate(bus: &mut DatasetCommandBus, id: &str, version: u64) -> DatasetWorkspaceIdentity {
         bus.activate(
             "http://server-a".into(),
-            DatasetId(id.into()),
+            CanonicalDatasetId::new(format!("ds_{id}")).unwrap(),
             publication(version),
             format!("revision-{version}"),
         )
@@ -190,7 +190,7 @@ mod tests {
         bus.deactivate();
         assert!(!bus.accepts(&WorkspaceCommand {
             workspace: other,
-            command: DatasetCommand::ImageTilesInvalidated,
+            command: DatasetCommand::TimepointSelected(0),
         }));
     }
 
@@ -213,7 +213,7 @@ mod tests {
         let old = activate(&mut bus, "stable-id", 4);
         let stale = WorkspaceCommand {
             workspace: old,
-            command: DatasetCommand::ImageTilesInvalidated,
+            command: DatasetCommand::TimepointSelected(0),
         };
         let replacement = activate(&mut bus, "stable-id", 5);
         assert_eq!(replacement.dataset_id, stale.workspace.dataset_id);

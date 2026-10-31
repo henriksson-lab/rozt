@@ -5,12 +5,11 @@ use super::{
     RequestToken, Session, WorkspacePage, ANALYSIS_WORKSPACE_CACHE_VERSION,
 };
 use crate::api::{
-    route_target, CollectionColumnRole, CollectionColumnType, CollectionEmbeddingQuery,
+    CollectionColumnRole, CollectionColumnType, CollectionEmbeddingQuery,
     CollectionHistogramRequest, CollectionId, CollectionRangePredicate, EmbeddingId,
     EmbeddingPoint, ObservationLookupRequest,
 };
 use leptos::prelude::*;
-use wasm_bindgen::prelude::*;
 
 impl Session {
     pub(super) fn show_analysis(self) {

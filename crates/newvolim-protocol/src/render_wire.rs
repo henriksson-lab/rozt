@@ -9,12 +9,14 @@ const KIND_VOLUME_FRAME: u8 = 1;
 const KIND_SET_VOLUME_SCENE: u8 = 2;
 const KIND_RENDER_VOLUME: u8 = 3;
 const KIND_LABEL_TILE: u8 = 4;
+const KIND_RETIRE_VOLUME_SCENE: u8 = 5;
 const ENVELOPE_BYTES: usize = 16;
 pub const VOLUME_HEADER_BYTES: usize = 196;
 const SET_SCENE_HEADER_BYTES: usize = 8;
 const RENDER_VOLUME_HEADER_BYTES: usize = 72;
 const LABEL_TILE_HEADER_BYTES: usize = 24;
 pub const MAX_RENDER_WIRE_PAYLOAD: usize = 128 * 1024 * 1024;
+pub const VOLUME_SCENE_VERSION: u16 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -333,8 +335,12 @@ impl BinaryVolumeFrame {
 
 /// Stable scene state installed once and referenced by high-frequency camera messages.
 #[derive(Clone, Debug, serde::Deserialize, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VolumeScene {
-    pub dataset: String,
+    pub wire_version: u16,
+    pub dataset_id: crate::CanonicalDatasetId,
+    pub publication: crate::PinnedDatasetVersion,
+    pub source_revision: String,
     #[serde(default)]
     pub object_overlays: Vec<crate::ObjectOverlayRequest>,
     #[serde(default)]
@@ -351,10 +357,47 @@ pub struct BinarySetVolumeScene {
     pub scene: VolumeScene,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BinaryRetireVolumeScene {
+    pub scene_revision: u64,
+}
+
+impl BinaryRetireVolumeScene {
+    pub fn encode(self) -> Result<Vec<u8>, String> {
+        if self.scene_revision == 0 {
+            return Err("volume scene revision zero is reserved".into());
+        }
+        encode_message(
+            KIND_RETIRE_VOLUME_SCENE,
+            0,
+            &self.scene_revision.to_le_bytes(),
+            &[],
+        )
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let (flags, header, payload) = decode_message(bytes, KIND_RETIRE_VOLUME_SCENE)?;
+        if flags != 0 || header.len() != 8 || !payload.is_empty() {
+            return Err("invalid retire-volume-scene envelope".into());
+        }
+        let scene_revision = u64::from_le_bytes(header.try_into().expect("header length checked"));
+        if scene_revision == 0 {
+            return Err("volume scene revision zero is reserved".into());
+        }
+        Ok(Self { scene_revision })
+    }
+}
+
 impl BinarySetVolumeScene {
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         if self.scene_revision == 0 {
             return Err("volume scene revision zero is reserved".into());
+        }
+        if self.scene.wire_version != VOLUME_SCENE_VERSION {
+            return Err(format!(
+                "unsupported volume scene version {}; expected {VOLUME_SCENE_VERSION}",
+                self.scene.wire_version
+            ));
         }
         // Named MessagePack is intentional. Scene DTOs are shared with the low-frequency JSON
         // APIs and use `skip_serializing_if` for optional fields; a positional codec would shift
@@ -379,8 +422,14 @@ impl BinarySetVolumeScene {
         if scene_revision == 0 {
             return Err("volume scene revision zero is reserved".into());
         }
-        let scene = rmp_serde::from_slice(payload)
+        let scene: VolumeScene = rmp_serde::from_slice(payload)
             .map_err(|error| format!("could not decode volume scene: {error}"))?;
+        if scene.wire_version != VOLUME_SCENE_VERSION {
+            return Err(format!(
+                "unsupported volume scene version {}; expected {VOLUME_SCENE_VERSION}",
+                scene.wire_version
+            ));
+        }
         Ok(Self {
             scene_revision,
             scene,
@@ -412,6 +461,7 @@ pub struct BinaryRenderVolume {
 pub enum FrameSocketBinaryCommand {
     SetVolumeScene(BinarySetVolumeScene),
     RenderVolume(BinaryRenderVolume),
+    RetireVolumeScene(BinaryRetireVolumeScene),
 }
 
 impl FrameSocketBinaryCommand {
@@ -419,6 +469,7 @@ impl FrameSocketBinaryCommand {
         match self {
             Self::SetVolumeScene(message) => message.encode(),
             Self::RenderVolume(message) => message.encode(),
+            Self::RetireVolumeScene(message) => message.encode(),
         }
     }
 
@@ -428,6 +479,9 @@ impl FrameSocketBinaryCommand {
                 BinarySetVolumeScene::decode(bytes).map(Self::SetVolumeScene)
             }
             Some(KIND_RENDER_VOLUME) => BinaryRenderVolume::decode(bytes).map(Self::RenderVolume),
+            Some(KIND_RETIRE_VOLUME_SCENE) => {
+                BinaryRetireVolumeScene::decode(bytes).map(Self::RetireVolumeScene)
+            }
             _ => Err("unknown binary frame message".into()),
         }
     }
@@ -818,7 +872,10 @@ mod tests {
     #[test]
     fn named_scene_payload_round_trips_omitted_optional_overlay_fields() {
         let scene = VolumeScene {
-            dataset: "fixture".into(),
+            wire_version: VOLUME_SCENE_VERSION,
+            dataset_id: crate::CanonicalDatasetId::new("ds_fixture".into()).unwrap(),
+            publication: crate::PinnedDatasetVersion::try_from(crate::DatasetVersion(7)).unwrap(),
+            source_revision: "fixture-revision".into(),
             object_overlays: vec![crate::ObjectOverlayRequest {
                 name: "cells".into(),
                 color: [12, 34, 56],
@@ -846,6 +903,27 @@ mod tests {
         let encoded = message.encode().unwrap();
         assert_eq!(&encoded[..8], b"ROZT\x04\x00\x02\x00");
         assert_eq!(BinarySetVolumeScene::decode(&encoded).unwrap(), message);
+
+        let mut extended = serde_json::to_value(&message.scene).unwrap();
+        extended
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpectedField".into(), serde_json::json!(true));
+        let payload = rmp_serde::to_vec_named(&extended).unwrap();
+        let unknown = encode_message(
+            KIND_SET_VOLUME_SCENE,
+            0,
+            &message.scene_revision.to_le_bytes(),
+            &payload,
+        )
+        .unwrap();
+        assert!(BinarySetVolumeScene::decode(&unknown).is_err());
+
+        let retire = BinaryRetireVolumeScene { scene_revision: 17 };
+        assert_eq!(
+            BinaryRetireVolumeScene::decode(&retire.encode().unwrap()).unwrap(),
+            retire
+        );
     }
 
     #[test]

@@ -1,19 +1,19 @@
-use super::http_client::{get_route, retire_source_stream};
+use super::http_client::{get_route_abortable, retire_source_stream};
+use super::request_authority::RequestAuthority;
 use super::{
-    api, build_raw_plane_tiles, camera, format_gate_axis_value, format_job_timestamp,
+    api, build_raw_plane_tiles, format_gate_axis_value, format_job_timestamp,
     metadata_property_text, physical_size, present_raw_plane_tiles, progressive_raw_plane_tiles,
     raw_plane_display_key, reproject_raw_plane_tiles, spawn_local, AnalysisHistogramMode,
-    AnalysisLabelPreference, Arc, ChannelColorPicker, ContrastRange, Embedding3dTransform,
-    EmbeddingCanvasTransform, EmbeddingProjector, HashMap, HashSet, ImageViewState,
-    PaneRenderSession, PendingImageView, PinGuard, Plane, PlanePaneController, PlaneViewport,
-    PresentedRawPlane, RawChunkKey, RawLabelLayer, RawPlaneIdentity, RawPlaneState, Session,
-    PLANE_FETCH_SETTLE_MS, RAW_BULK_BATCH_CHUNKS, RAW_FIRST_BATCH_CHUNKS,
+    AnalysisImageRequestKey, AnalysisLabelPreference, Arc, ChannelColorPicker, ContrastRange,
+    Embedding3dTransform, EmbeddingCanvasTransform, EmbeddingProjector, HashMap, HashSet,
+    ImageViewState, PaneRenderSession, PendingImageView, PinGuard, Plane, PlanePaneController,
+    PlaneViewport, PresentedRawPlane, RawChunkKey, RawLabelLayer, RawPlaneIdentity, RawPlaneState,
+    Session, PLANE_FETCH_SETTLE_MS, RAW_BULK_BATCH_CHUNKS, RAW_FIRST_BATCH_CHUNKS,
 };
 use crate::api::{
-    collection_object_crop_url, route_target, ChannelSummary, CollectionColorEncoding,
-    CollectionColumnRole, CollectionColumnScope, CollectionColumnType, DatasetImageDescriptor,
-    EmbeddingPoint, EmbeddingSample, LabelSummary, LayerChannelSummary, ObjectRef,
-    SourceChunkValues,
+    collection_object_crop_url, ChannelSummary, CollectionColorEncoding, CollectionColumnRole,
+    CollectionColumnScope, CollectionColumnType, DatasetImageDescriptor, EmbeddingPoint,
+    EmbeddingSample, LabelSummary, LayerChannelSummary, ObjectRef, SourceChunkValues,
 };
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
@@ -98,7 +98,7 @@ pub(super) fn AnalysisPage() -> impl IntoView {
                             </section>
                             <section class="analysis-pane analysis-source-pane">
                                 <header class="analysis-pane-heading"><h3>"Source image"</h3></header>
-                                <div class="source-object-content"><SourceObjectPane/></div>
+                                <div class="source-object-content">{source_object_pane()}</div>
                             </section>
                         </div>
                     </section>
@@ -1478,7 +1478,7 @@ fn ImagePaneCore(controller: PlanePaneController) -> impl IntoView {
     }
 }
 
-fn SourceObjectPane() -> impl IntoView {
+fn source_object_pane() -> impl IntoView {
     let session = expect_context::<Session>();
     let descriptor = RwSignal::new(None::<DatasetImageDescriptor>);
     let layers = RwSignal::new(Vec::<LayerChannelSummary>::new());
@@ -1494,7 +1494,17 @@ fn SourceObjectPane() -> impl IntoView {
     let cut = RwSignal::new(0_u32);
     let timepoint = RwSignal::new(0_u32);
     let pane_id = session.allocate_pane_id();
-    let requested_dataset = StoredValue::new(None::<String>);
+    let requested_dataset = StoredValue::new(None::<AnalysisImageRequestKey>);
+    let feature_request = RequestAuthority::<AnalysisImageRequestKey>::new();
+    let descriptor_request = RequestAuthority::<AnalysisImageRequestKey>::new();
+    on_cleanup({
+        let feature_request = feature_request.clone();
+        let descriptor_request = descriptor_request.clone();
+        move || {
+            feature_request.retire();
+            descriptor_request.retire();
+        }
+    });
     let descriptor_error = RwSignal::new(None::<String>);
     let descriptor_retry = RwSignal::new(0_u32);
     let fitted_object = StoredValue::new(None::<ObjectRef>);
@@ -1543,8 +1553,26 @@ fn SourceObjectPane() -> impl IntoView {
             return;
         };
         let dataset = point.object.dataset_id.0.clone();
-        if requested_dataset.get_value().as_ref() != Some(&dataset) {
-            requested_dataset.set_value(Some(dataset.clone()));
+        let origin = session.origin.get();
+        let record = session
+            .catalog
+            .get()
+            .records
+            .into_iter()
+            .find(|record| record.id.as_str() == dataset.as_str());
+        let request_key = AnalysisImageRequestKey {
+            origin: origin.clone(),
+            connection_generation: session.connection_generation.get_value(),
+            dataset: dataset.clone(),
+            publication: record
+                .as_ref()
+                .map(|record| record.publication_version.get()),
+            source_revision: record.map(|record| record.fingerprint),
+        };
+        if requested_dataset.get_value().as_ref() != Some(&request_key) {
+            feature_request.retire();
+            descriptor_request.retire();
+            requested_dataset.set_value(Some(request_key.clone()));
             descriptor.set(None);
             descriptor_error.set(None);
             label_summaries.set(Vec::new());
@@ -1552,21 +1580,22 @@ fn SourceObjectPane() -> impl IntoView {
             labels_error.set(None);
             let feature_target =
                 api::route_target::<newvolim_api_contracts::endpoints::LegacyDatasetFeatures>(
-                    &session.origin.get_untracked(),
+                    &request_key.origin,
                     &newvolim_api_contracts::endpoints::DatasetPath {
                         dataset: dataset.clone(),
                     },
                     &newvolim_protocol::NoParameters {},
                 );
-            let feature_dataset = dataset.clone();
+            let Ok(feature_ticket) = feature_request.issue(request_key.clone()) else {
+                return;
+            };
+            let feature_authority = feature_request.clone();
             spawn_local(async move {
                 match match feature_target {
-                    Ok(target) => get_route(&target).await,
+                    Ok(target) => get_route_abortable(&target, feature_ticket.signal()).await,
                     Err(error) => Err(error.into()),
                 } {
-                    Ok(manifest)
-                        if requested_dataset.get_value().as_ref() == Some(&feature_dataset) =>
-                    {
+                    Ok(manifest) if feature_authority.finish(&feature_ticket) => {
                         // Preferences deliberately live outside this dataset's summaries. A
                         // same-named label therefore inherits its previous display choices.
                         label_preferences.update(|preferences| {
@@ -1578,17 +1607,15 @@ fn SourceObjectPane() -> impl IntoView {
                         labels_loading.set(false);
                     }
                     Ok(_) => {}
-                    Err(message)
-                        if requested_dataset.get_value().as_ref() == Some(&feature_dataset) =>
-                    {
+                    Err(message) if feature_authority.finish(&feature_ticket) => {
                         labels_loading.set(false);
                         labels_error.set(Some(message.to_string()));
                     }
                     Err(_) => {}
                 }
             });
-            let analysis_origin = session.origin.get_untracked();
-            let descriptor_key = (analysis_origin.clone(), dataset.clone());
+            let analysis_origin = request_key.origin.clone();
+            let descriptor_key = request_key.clone();
             let cached = session.analysis.cached_image_descriptor(&descriptor_key);
             if let Some(cached) = cached {
                 set_analysis_descriptor_display(
@@ -1609,12 +1636,18 @@ fn SourceObjectPane() -> impl IntoView {
                     },
                     &newvolim_protocol::NoParameters {},
                 );
+                let Ok(descriptor_ticket) = descriptor_request.issue(request_key) else {
+                    return;
+                };
+                let descriptor_authority = descriptor_request.clone();
                 spawn_local(async move {
                     match match target {
-                        Ok(target) => get_route(&target).await,
+                        Ok(target) => {
+                            get_route_abortable(&target, descriptor_ticket.signal()).await
+                        }
                         Err(error) => Err(error.into()),
                     } {
-                        Ok(image) if requested_dataset.get_value().as_ref() == Some(&dataset) => {
+                        Ok(image) if descriptor_authority.finish(&descriptor_ticket) => {
                             if image.dataset_id != dataset {
                                 session
                                     .fail("Image descriptor authority did not match its request");
@@ -1636,9 +1669,7 @@ fn SourceObjectPane() -> impl IntoView {
                             descriptor.set(Some(image));
                         }
                         Ok(_) => {}
-                        Err(message)
-                            if requested_dataset.get_value().as_ref() == Some(&dataset) =>
-                        {
+                        Err(message) if descriptor_authority.finish(&descriptor_ticket) => {
                             descriptor_error.set(Some(message.to_string()));
                             session.fail(message.to_string());
                         }
@@ -1679,7 +1710,7 @@ fn SourceObjectPane() -> impl IntoView {
                     <div class="source-object-heading">
                         <span><strong>{dataset}</strong>{format!(" · object {}", point.object.object_id)}</span>
                         <button class="plain-button" disabled=move || descriptor.get().is_none() on:click=move |_| {
-                            if let Some(image) = descriptor.get_untracked() {
+                            if let Some(_image) = descriptor.get_untracked() {
                                 session.open_from_image_view(PendingImageView {
                                     dataset: open_dataset.clone(), focus: focus.get_untracked(), zoom: zoom.get_untracked(),
                                     cut: cut.get_untracked(), timepoint: timepoint.get_untracked(),

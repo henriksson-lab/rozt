@@ -13,7 +13,6 @@ use crate::api::{
     SamPropagationState,
 };
 use leptos::prelude::*;
-use wasm_bindgen::prelude::*;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum RibbonTab {
@@ -88,7 +87,7 @@ pub fn Ribbon() -> impl IntoView {
                         if let Some(layer) = session.proof_layer() {
                             let name = layer.summary.name;
                             session.measurement_store().apply(super::MeasurementCommand::Proofread(
-                                super::ProofreadTransition::LayerSelected { layer: name.clone(), id: layer.selected.as_ref().map(|selected| selected.id) },
+                                super::ProofreadTransition::LayerSelected { layer: LayerId::new(name.clone()) },
                             ));
                             session.dispatch_feature(FeatureCommand::SetVisible {
                                 layer: LayerId::new(name), value: true,

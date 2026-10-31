@@ -7,7 +7,7 @@ use super::{
     Plane, SegmentationDomainStore, Session, WorkspaceRequestIdentity,
 };
 use crate::api::{
-    decode_sam_preview_binary, encode_sam_mask_patch, route_target, Axis3, PerPlane, SamAcceptMode,
+    decode_sam_preview_binary, encode_sam_mask_patch, Axis3, PerPlane, SamAcceptMode,
     SamAcceptRequest, SamMaskMode, SamMaskPatch, SamMaskPatchHeader, SamMaskSessionCreate,
     SamMaskSessionRef, SamMaskShape, SamMaskStroke, SamMaskTileDescriptor, SamMaskTilePlanes,
     SamPreviewRequest, SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection,
@@ -15,7 +15,6 @@ use crate::api::{
 };
 use crate::dataset_workspace::DatasetAuthority;
 use leptos::prelude::*;
-use wasm_bindgen::prelude::*;
 
 impl Session {
     pub(super) fn edit_sam_prompts(self, edit: super::SamPromptEdit) {
@@ -1078,7 +1077,7 @@ impl Session {
             } {
                 Ok(descriptor) => {
                     if !self.accepts_workspace_metadata(&request_identity)
-                        || descriptor.dataset_id != request_identity.workspace.dataset_id.0
+                        || descriptor.dataset_id != request_identity.workspace.dataset_id.as_str()
                         || descriptor.publication != request_identity.workspace.publication
                     {
                         return;

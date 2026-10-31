@@ -1,8 +1,6 @@
 use super::http_client::get_route;
 use super::{api, spawn_local, update_workspace_url, PlateDisplayKey, Session, WorkspacePage};
-use crate::api::route_target;
 use leptos::prelude::*;
-use wasm_bindgen::prelude::*;
 
 impl Session {
     pub(super) fn show_plates(self) {

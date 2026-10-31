@@ -1,8 +1,6 @@
 use super::{DatasetResource, DatasetResourceKey, HashMap};
 use crate::api::DatasetImageDescriptor;
 use crate::dataset_workspace::DatasetAuthority;
-use leptos::prelude::*;
-use wasm_bindgen::prelude::*;
 
 pub(super) struct DatasetResourcePool {
     pub(super) resources: HashMap<DatasetResourceKey, DatasetResource>,
@@ -25,10 +23,14 @@ impl DatasetResourcePool {
         &mut self,
         authority: DatasetAuthority,
         descriptor: DatasetImageDescriptor,
-    ) -> DatasetResourceKey {
+    ) -> Option<DatasetResourceKey> {
+        if authority.source_revision != descriptor.source_revision
+            || authority.dataset_id.as_str() != descriptor.dataset_id
+        {
+            return None;
+        }
         let key = DatasetResourceKey {
             authority: authority.clone(),
-            source_revision: descriptor.source_revision.clone(),
         };
         self.current_by_authority.insert(authority, key.clone());
         self.resources
@@ -42,16 +44,6 @@ impl DatasetResourcePool {
             self.current_by_authority
                 .retain(|_, current| current != &evict);
         }
-        key
-    }
-
-    pub(super) fn descriptor(
-        &mut self,
-        authority: &DatasetAuthority,
-    ) -> Option<DatasetImageDescriptor> {
-        let key = self.current_by_authority.get(authority)?.clone();
-        self.policy.touch(&key);
-        let resource = self.resources.get(&key)?;
-        Some(resource.descriptor.clone())
+        Some(key)
     }
 }

@@ -10,12 +10,10 @@ use super::{
 };
 use crate::api;
 use crate::api::{
-    route_target, segment_map_url, LabelInspection, LabelPaintConflictPolicy, LabelPaintRequest,
-    LabelPaintTarget, LabelSummary, SegmentDetachRequest, SegmentMergeRequest, SegmentSplitRequest,
-    SegmentUndoRequest,
+    LabelInspection, LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintTarget, LabelSummary,
+    SegmentDetachRequest, SegmentMergeRequest, SegmentSplitRequest, SegmentUndoRequest,
 };
 use leptos::prelude::*;
-use wasm_bindgen::prelude::*;
 
 fn typed_display_entity(
     summary: &LabelSummary,
@@ -95,7 +93,7 @@ pub enum SeedSide {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProofreadState {
     /// The label layer being inspected or edited; `None` picks a visible layer, then the first.
-    pub layer: Option<String>,
+    pub target_layer: Option<LayerId>,
     pub tool: Option<ProofTool>,
     pub merge_first: Option<u64>,
     /// The segment the split seeds lie in (set by the first seed).
@@ -104,8 +102,9 @@ pub struct ProofreadState {
     pub seeds_a: Vec<[u32; 3]>,
     pub seeds_b: Vec<[u32; 3]>,
     pub side: SeedSide,
-    pub selected: Option<u64>,
-    pub selected_fragments: Option<usize>,
+    /// Async fragment metadata is qualified by the FeatureStore selection it describes. It is
+    /// never an independent selection authority.
+    pub fragment_count: Option<(LayerId, u64, usize)>,
     /// The last result or error, shown in the ribbon.
     pub message: Option<String>,
     pub busy: bool,
@@ -119,15 +118,14 @@ pub struct ProofreadState {
 impl Default for ProofreadState {
     fn default() -> Self {
         Self {
-            layer: None,
+            target_layer: None,
             tool: None,
             merge_first: None,
             split_segment: None,
             seeds_a: Vec::new(),
             seeds_b: Vec::new(),
             side: SeedSide::A,
-            selected: None,
-            selected_fragments: None,
+            fragment_count: None,
             message: None,
             busy: false,
             paint_diameter: 24.0,
@@ -154,15 +152,18 @@ fn conflict_message(action: &str, message: &str) -> String {
 }
 
 impl Session {
+    pub(super) fn proof_selected_id(self) -> Option<u64> {
+        self.proof_layer()?.selected.map(|selection| selection.id)
+    }
     /// The label layer the Proofread tab acts on.
     pub(super) fn proof_layer(self) -> Option<LabelUiState> {
         let wanted = self
             .measurement_store()
             .proofread()
-            .with_untracked(|state| state.layer.clone());
+            .with_untracked(|state| state.target_layer.clone());
         Self::pick_proof_layer(
             &self.feature_store().label_layers().get_untracked(),
-            wanted.as_deref(),
+            wanted.as_ref().map(LayerId::as_str),
         )
     }
 
@@ -175,16 +176,6 @@ impl Session {
             .or_else(|| layers.iter().find(|layer| layer.visible))
             .or_else(|| layers.first())
             .cloned()
-    }
-
-    /// Whether "show fragments" applies to tiles of label `name`.
-    pub(super) fn shows_fragments(self, name: &str) -> bool {
-        self.feature_store().label_layers().with(|layers| {
-            layers
-                .iter()
-                .find(|layer| layer.summary.name == name)
-                .is_some_and(|layer| layer.show_fragments)
-        })
     }
 
     pub(super) fn set_proof_tool(self, tool: Option<ProofTool>) {
@@ -226,14 +217,6 @@ impl Session {
             .unwrap_or(0)
     }
 
-    fn proof_url(self, name: &str, suffix: &str) -> Option<String> {
-        let dataset = self.dataset.get_untracked()?;
-        Some(format!(
-            "{}{suffix}",
-            segment_map_url(&self.origin.get_untracked(), &dataset, name)
-        ))
-    }
-
     /// Select mask `id`; mapped layers also fetch the segment's fragment count.
     pub(super) fn select_proof_segment(self, name: String, id: u64) {
         let has_map = self
@@ -249,7 +232,7 @@ impl Session {
         self.measurement_store()
             .apply(super::MeasurementCommand::Proofread(
                 super::ProofreadTransition::TargetSelected {
-                    layer: name.clone(),
+                    layer: LayerId::new(name.clone()),
                     id: (id != 0).then_some(id),
                     has_map,
                 },
@@ -350,7 +333,7 @@ impl Session {
                     self.measurement_store()
                         .apply(super::MeasurementCommand::Proofread(
                             super::ProofreadTransition::FragmentCountResolved {
-                                layer: name,
+                                layer: layer_id,
                                 id: info.segment,
                                 count: info.fragment_count,
                             },
@@ -381,7 +364,7 @@ impl Session {
         self.measurement_store()
             .apply(super::MeasurementCommand::Proofread(
                 super::ProofreadTransition::TargetSelected {
-                    layer: name.to_owned(),
+                    layer: LayerId::new(name),
                     id,
                     has_map,
                 },
@@ -505,8 +488,7 @@ impl Session {
         self.measurement_store()
             .apply(super::MeasurementCommand::Proofread(
                 super::ProofreadTransition::LayerSelected {
-                    layer: name.clone(),
-                    id: None,
+                    layer: LayerId::new(name.clone()),
                 },
             ));
         self.set_proof_tool(Some(ProofTool::Split));
@@ -571,11 +553,7 @@ impl Session {
 
     /// Merge segment `id` into the selected segment.
     pub(super) fn merge_with_selected(self, name: String, id: u64) {
-        match self
-            .measurement_store()
-            .proofread()
-            .with_untracked(|state| state.selected)
-        {
+        match self.proof_selected_id() {
             Some(selected) if selected != id => self.proof_merge(name, selected, id),
             Some(_) => self.proof_message("That is the selected segment"),
             None => self.proof_message("Select a segment first"),
@@ -722,16 +700,11 @@ impl Session {
             return;
         };
         let name = layer.summary.name.clone();
-        let (locked, selected, conflict) =
-            self.measurement_store()
-                .proofread()
-                .with_untracked(|state| {
-                    (
-                        state.paint_lock_target,
-                        state.selected,
-                        state.paint_conflict,
-                    )
-                });
+        let (locked, conflict) = self
+            .measurement_store()
+            .proofread()
+            .with_untracked(|state| (state.paint_lock_target, state.paint_conflict));
+        let selected = self.proof_selected_id();
         let target = if locked {
             let Some(id) = selected else {
                 self.proof_message("Select a label before locking the paint target");
@@ -893,10 +866,7 @@ impl Session {
                     }
                     let op = format!("{:?}", response.edit.segments);
                     self.proof_message(format!("{action} done (segments {op})"));
-                    let selected = self
-                        .measurement_store()
-                        .proofread()
-                        .with_untracked(|state| state.selected);
+                    let selected = self.proof_selected_id();
                     if let Some(selected) = selected {
                         self.select_proof_segment(name, selected);
                     }
@@ -1023,10 +993,10 @@ pub fn ProofreadTab() -> impl IntoView {
     let state = session.measurement_store().proofread();
     let layers = move || session.feature_store().label_layers().get();
     let current = move || {
-        let wanted = state.with(|s| s.layer.clone());
+        let wanted = state.with(|s| s.target_layer.clone());
         Session::pick_proof_layer(
             &session.feature_store().label_layers().get(),
-            wanted.as_deref(),
+            wanted.as_ref().map(LayerId::as_str),
         )
     };
     // A normal image click can select a visible label before the Mask layer chooser has
@@ -1050,16 +1020,15 @@ pub fn ProofreadTab() -> impl IntoView {
                 || layer.segment_map.as_ref().is_some_and(|map| map.present)
         })
     };
-    // `ProofreadState::selected` predates per-layer inspection state. Treat it as the fallback
-    // for the active layer so old selection routes and the newer 2D outline/3D path cannot
-    // disagree about whether a mask is selected.
+    // FeatureStore is the sole label-selection authority. The proofreading workflow merely picks
+    // which selected layer its edit commands target.
     let active_selection = move || {
         if let Some(layer) = selected_layer() {
             let id = layer.selected.as_ref().map(|selected| selected.id)?;
             return Some((layer, id));
         }
         let layer = current()?;
-        let id = state.with(|state| state.selected)?;
+        let id = layer.selected.as_ref().map(|selection| selection.id)?;
         Some((layer, id))
     };
     let tool_button = move |tool: ProofTool| {
@@ -1081,12 +1050,8 @@ pub fn ProofreadTab() -> impl IntoView {
             <RibbonGroupView label="Layer">
                 <select aria-label="Label layer" on:change=move |ev| {
                     let name = event_target_value(&ev);
-                    let selected = session.feature_store().label_layers().with_untracked(|layers| {
-                        layers.iter().find(|layer| layer.summary.name == name)
-                            .and_then(|layer| layer.selected.as_ref().map(|selected| selected.id))
-                    });
                     session.measurement_store().apply(super::MeasurementCommand::Proofread(
-                        super::ProofreadTransition::LayerSelected { layer: name.clone(), id: selected },
+                        super::ProofreadTransition::LayerSelected { layer: LayerId::new(name.clone()) },
                     ));
                     session.dispatch_feature(FeatureCommand::SetVisible { layer: LayerId::new(name), value: true });
                 }>
@@ -1184,9 +1149,10 @@ pub fn ProofreadTab() -> impl IntoView {
                         .and_then(|layer| layer.segment_map.as_ref())
                         .map(|map| map.revision);
                     let selected = selection.as_ref().map(|(_, id)| *id);
-                    let fragments = state.with(|state| {
-                        (state.selected == selected).then_some(state.selected_fragments).flatten()
-                    });
+                    let fragments = selected.and_then(|id| state.with(|state| {
+                        state.fragment_count.as_ref().and_then(|(layer,counted_id,count)|
+                            (status_layer.as_ref().is_some_and(|current| current.id()==layer) && *counted_id==id).then_some(*count))
+                    }));
                     if revision.is_none() {
                         return selected.map_or_else(
                             || "no selection".into(),

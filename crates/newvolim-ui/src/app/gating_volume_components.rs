@@ -65,7 +65,7 @@ pub(super) fn ui_point_in_polygon(point: [f64; 2], vertices: &[[f64; 2]]) -> boo
 }
 
 fn current_polygon_vertices(editor: &GateEditorState) -> Vec<[f64; 2]> {
-    let Some(y) = editor.y.as_deref() else {
+    let Some(y) = editor.plot.y() else {
         return Vec::new();
     };
     editor
@@ -73,7 +73,9 @@ fn current_polygon_vertices(editor: &GateEditorState) -> Vec<[f64; 2]> {
         .all
         .iter()
         .find_map(|clause| match clause {
-            GateClause::Polygon { polygon } if polygon.x == editor.x && polygon.y.as_str() == y => {
+            GateClause::Polygon { polygon }
+                if polygon.x == editor.plot.x() && polygon.y.as_str() == y =>
+            {
                 Some(polygon.vertices.clone())
             }
             _ => None,
@@ -283,6 +285,10 @@ pub(super) fn GatePanel() -> impl IntoView {
                 let display_mode = session.measurement_store().object_layers().get().into_iter().find(|layer| layer.summary.name == editor.object_name)
                     .map(|layer|match layer.display_mode { ObjectDisplayMode::All=>"All", ObjectDisplayMode::Toggled=>"Toggled", ObjectDisplayMode::Gated=>"Gated" }).unwrap_or("All");
                 let response = editor.response.clone();
+                let plot_kind=editor.plot.kind();
+                let plot_x=editor.plot.x().to_owned();
+                let plot_y=editor.plot.y().map(str::to_owned);
+                let plot_color=editor.plot.color().map(str::to_owned);
                 let replace_label = response.as_ref().map(|response|format!("Set toggled = gate ({})",response.matching)).unwrap_or_else(||"Set toggled = gate".into());
                 let clauses = editor.gate.all.iter().enumerate().map(|(index,clause)|{
                     let description=match clause { GateClause::Range{range}=>format!("{}: {} to {}",range.column,range.min,range.max), GateClause::Polygon{polygon}=>format!("{} × {}: {}-vertex polygon",polygon.x,polygon.y,polygon.vertices.len()), GateClause::Frame{frame}=>format!("timepoint {} only",frame.t), GateClause::Track{track}=>format!("track {} of {}: {} to {}",track.stat.as_str(),if matches!(track.stat,TrackStat::Length){"detections"}else{track.column.as_str()},track.min,track.max) };
@@ -290,8 +296,8 @@ pub(super) fn GatePanel() -> impl IntoView {
                 }).collect_view();
                 let x_range = response.as_ref().map(|response| response.x_range).unwrap_or([0.0, 1.0]);
                 let y_range = response.as_ref().and_then(|response| response.y_range).unwrap_or([0.0, 1.0]);
-                let current_range = editor.gate.all.iter().find_map(|clause| match clause { GateClause::Range { range } if range.column == editor.x => Some([range.min, range.max]), _ => None }).unwrap_or(x_range);
-                let plot = if editor.kind == GatePlotKind::Histogram {
+                let current_range = editor.gate.all.iter().find_map(|clause| match clause { GateClause::Range { range } if range.column == plot_x => Some([range.min, range.max]), _ => None }).unwrap_or(x_range);
+                let plot = if plot_kind == GatePlotKind::Histogram {
                     let max_count = response.as_ref().and_then(|response| response.histogram.iter().map(|bin| bin.count).max()).unwrap_or(1).max(1) as f64;
                     let bars = response.as_ref().map(|response| response.histogram.iter().enumerate().map(|(index, bin)| {
                         let count = bin.count as f64;
@@ -321,7 +327,7 @@ pub(super) fn GatePanel() -> impl IntoView {
                         <line x1=range_x(current_range[0]) x2=range_x(current_range[0]) y1="0" y2="300" class="gate-range-handle"/>
                         <line x1=range_x(current_range[1]) x2=range_x(current_range[1]) y1="0" y2="300" class="gate-range-handle"/>
                         </svg>
-                        <div class="gate-axis" aria-label=format!("{} axis from {} to {}", editor.x, x_range[0], x_range[1])>
+                        <div class="gate-axis" aria-label=format!("{} axis from {} to {}", plot_x, x_range[0], x_range[1])>
                             {axis_ticks}
                         </div>
                         <div class="gate-range-inputs"><input type="number" step="any" prop:value=current_range[0].to_string() on:change=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.set_range_gate(0,value,true)}/><span>"to"</span><input type="number" step="any" prop:value=current_range[1].to_string() on:change=move|ev|if let Ok(value)=event_target_value(&ev).parse(){session.set_range_gate(1,value,true)}/></div>
@@ -370,7 +376,7 @@ pub(super) fn GatePanel() -> impl IntoView {
                 };
                 view! { <div class="gate-editor">
                     <header><div><h3>{format!("Gate · {}",editor.object_name)}</h3>{response.as_ref().map(|response|view!{<span>{format!("{} of {} gated · {} missing · Show {display_mode}",response.matching,response.total,response.missing)}</span>})}</div><button title="Close gate editor" on:click=move|_|session.close_gate_editor()>"×"</button></header>
-                    <div class="gate-controls"><label>"Objects"<select on:change=move|ev|session.open_gate_editor(event_target_value(&ev))>{gateable.iter().map(|name|view!{<option value=name.clone() prop:selected=*name==editor.object_name>{name.clone()}</option>}).collect_view()}</select></label><label>"Plot"<select on:change=move|ev|session.set_gate_kind(if event_target_value(&ev)=="scatter"{GatePlotKind::Scatter}else{GatePlotKind::Histogram})><option value="histogram" prop:selected=editor.kind==GatePlotKind::Histogram>"1D histogram"</option><option value="scatter" prop:selected=editor.kind==GatePlotKind::Scatter>"2D scatter"</option></select></label><label>"X"<select on:change=move|ev|session.set_gate_axis(0,event_target_value(&ev))>{columns.iter().map(|column|view!{<option value=column.clone() prop:selected=*column==editor.x>{column.clone()}</option>}).collect_view()}</select></label><Show when=move||editor.kind==GatePlotKind::Scatter><label>"Y"<select on:change=move|ev|session.set_gate_axis(1,event_target_value(&ev))>{columns.iter().map(|column|view!{<option value=column.clone() prop:selected=editor.y.as_ref()==Some(column)>{column.clone()}</option>}).collect_view()}</select></label><label>"Color"<select on:change=move|ev|session.set_gate_color(event_target_value(&ev))><option value="" prop:selected=editor.color.is_none()>"fixed"</option>{columns.iter().map(|column|view!{<option value=column.clone() prop:selected=editor.color.as_ref()==Some(column)>{column.clone()}</option>}).collect_view()}</select></label><label>"LUT"<select disabled=editor.color.is_none() on:change=move|ev|session.set_gate_lut(MeasurementLut::from_id(&event_target_value(&ev)))><option value="viridis" prop:selected=editor.lut==MeasurementLut::Viridis>"Viridis · CVD"</option><option value="cividis" prop:selected=editor.lut==MeasurementLut::Cividis>"Cividis · CVD"</option><option value="magma" prop:selected=editor.lut==MeasurementLut::Magma>"Magma"</option><option value="blue-orange" prop:selected=editor.lut==MeasurementLut::BlueOrange>"Blue–orange · CVD"</option><option value="grayscale" prop:selected=editor.lut==MeasurementLut::Grayscale>"Black–white"</option></select></label></Show></div>
+                    <div class="gate-controls"><label>"Objects"<select on:change=move|ev|session.open_gate_editor(event_target_value(&ev))>{gateable.iter().map(|name|view!{<option value=name.clone() prop:selected=*name==editor.object_name>{name.clone()}</option>}).collect_view()}</select></label><label>"Plot"<select on:change=move|ev|session.set_gate_kind(if event_target_value(&ev)=="scatter"{GatePlotKind::Scatter}else{GatePlotKind::Histogram})><option value="histogram" prop:selected=plot_kind==GatePlotKind::Histogram>"1D histogram"</option><option value="scatter" prop:selected=plot_kind==GatePlotKind::Scatter>"2D scatter"</option></select></label><label>"X"<select on:change=move|ev|session.set_gate_axis(0,event_target_value(&ev))>{columns.iter().map(|column|view!{<option value=column.clone() prop:selected=*column==plot_x>{column.clone()}</option>}).collect_view()}</select></label><Show when=move||plot_kind==GatePlotKind::Scatter><label>"Y"<select on:change=move|ev|session.set_gate_axis(1,event_target_value(&ev))>{columns.iter().map(|column|view!{<option value=column.clone() prop:selected=plot_y.as_ref()==Some(column)>{column.clone()}</option>}).collect_view()}</select></label><label>"Color"<select on:change=move|ev|session.set_gate_color(event_target_value(&ev))><option value="" prop:selected=plot_color.is_none()>"fixed"</option>{columns.iter().map(|column|view!{<option value=column.clone() prop:selected=plot_color.as_ref()==Some(column)>{column.clone()}</option>}).collect_view()}</select></label><label>"LUT"<select disabled=plot_color.is_none() on:change=move|ev|session.set_gate_lut(MeasurementLut::from_id(&event_target_value(&ev)))><option value="viridis" prop:selected=editor.lut==MeasurementLut::Viridis>"Viridis · CVD"</option><option value="cividis" prop:selected=editor.lut==MeasurementLut::Cividis>"Cividis · CVD"</option><option value="magma" prop:selected=editor.lut==MeasurementLut::Magma>"Magma"</option><option value="blue-orange" prop:selected=editor.lut==MeasurementLut::BlueOrange>"Blue–orange · CVD"</option><option value="grayscale" prop:selected=editor.lut==MeasurementLut::Grayscale>"Black–white"</option></select></label></Show></div>
                     <div class="gate-mode-hint">"Drawing replaces the current gate. Hold Shift while starting to add a clause; all clauses must match."</div>
                     <div class="gate-clauses">{clauses}</div>
                     <GateScopeControls object_name=editor.object_name.clone()/>

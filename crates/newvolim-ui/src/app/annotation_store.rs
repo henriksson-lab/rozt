@@ -7,7 +7,6 @@ use super::{
 use crate::api::{AnnotationLayer, RoiTableSummary};
 use crate::dataset_workspace::{DomainCommandIdentity, WorkspaceDomain};
 use leptos::prelude::*;
-use wasm_bindgen::prelude::*;
 
 #[derive(Clone)]
 pub(super) enum AnnotationCommand {
@@ -39,9 +38,7 @@ pub(super) enum AnnotationCommand {
     LayersLoaded(Vec<AnnotationLayer>),
     InstanceSelected(String),
     EditorSelected(usize),
-    EditorTargetsRestored([annotation_editors::EditorTarget; 2]),
     VisibilityRestored(HashMap<String, bool>),
-    PeersLoaded(Vec<instance_annotations::AnnotationDatasetSource>),
     LoadingChanged(bool),
     LoadingProgressChanged(Option<usize>),
     RoiTablesLoaded(Vec<RoiTableSummary>),
@@ -49,7 +46,6 @@ pub(super) enum AnnotationCommand {
     LandmarkNameChanged(String),
     LandmarkTypeChanged(String),
     LandmarkPickStateChanged(bool),
-    EditorMemoriesRestored([annotation_editors::EditorMemory; 2]),
     LandmarkPickAdvanced(u64),
     CreationStateChanged(bool),
     QueueRestored(Vec<Annotation>),
@@ -351,9 +347,7 @@ impl AnnotationDomainStore {
             AnnotationCommand::LayersLoaded(v) => self.write_layers.set(v),
             AnnotationCommand::InstanceSelected(v) => self.write_instance.set(v),
             AnnotationCommand::EditorSelected(v) => self.write_editor_active.set(v),
-            AnnotationCommand::EditorTargetsRestored(v) => self.write_editor_targets.set(v),
             AnnotationCommand::VisibilityRestored(v) => self.write_visibility.set(v),
-            AnnotationCommand::PeersLoaded(v) => self.write_peers.set(v),
             AnnotationCommand::LoadingChanged(v) => self.write_loading.set(v),
             AnnotationCommand::LoadingProgressChanged(v) => self.write_loading_count.set(v),
             AnnotationCommand::RoiTablesLoaded(v) => self.write_roi_tables.set(v),
@@ -363,7 +357,6 @@ impl AnnotationDomainStore {
             AnnotationCommand::LandmarkPickStateChanged(v) => {
                 self.write_landmark_pick_inflight.set(v)
             }
-            AnnotationCommand::EditorMemoriesRestored(v) => self.editor_memories.set_value(v),
             AnnotationCommand::LandmarkPickAdvanced(v) => {
                 self.landmark_pick_generation.set_value(v)
             }
@@ -669,12 +662,6 @@ impl AnnotationDomainStore {
     pub fn change_editor_target(self, index: usize, target: annotation_editors::EditorTarget) {
         self.dispatch(AnnotationCommand::EditorTargetChanged { index, target });
     }
-    pub fn restore_editor_targets(self, value: [annotation_editors::EditorTarget; 2]) {
-        self.dispatch(AnnotationCommand::EditorTargetsRestored(value));
-    }
-    pub fn restore_editor_memories(self, value: [annotation_editors::EditorMemory; 2]) {
-        self.dispatch(AnnotationCommand::EditorMemoriesRestored(value));
-    }
     pub fn bump_landmark_pick_generation(self) -> u64 {
         let next = self.landmark_pick_generation.get_value().wrapping_add(1);
         self.dispatch(AnnotationCommand::LandmarkPickAdvanced(next));
@@ -691,9 +678,6 @@ impl AnnotationDomainStore {
     }
     pub fn change_visibility_entry(self, key: String, visible: bool) {
         self.dispatch(AnnotationCommand::VisibilityEntryChanged { key, visible });
-    }
-    pub fn load_peer_sources(self, value: Vec<instance_annotations::AnnotationDatasetSource>) {
-        self.dispatch(AnnotationCommand::PeersLoaded(value));
     }
     pub fn upsert_peer_source(self, source: instance_annotations::AnnotationDatasetSource) {
         self.dispatch(AnnotationCommand::PeerSourceUpserted(source));
@@ -730,9 +714,6 @@ impl AnnotationDomainStore {
     }
     pub fn landmark_pick_generation(self) -> u64 {
         self.landmark_pick_generation.get_value()
-    }
-    pub fn restore_landmark_pick_generation(self, value: u64) {
-        self.dispatch(AnnotationCommand::LandmarkPickAdvanced(value));
     }
     pub fn create_inflight(self) -> bool {
         self.create_inflight.get_value()

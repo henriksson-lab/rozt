@@ -1,28 +1,28 @@
-use super::http_client::{get_route, get_route_bytes, post_route, put_route};
+use super::http_client::{delete_route, get_route, get_route_bytes, post_route, put_route};
 use super::measurement_store::ObjectMarkerCacheKey;
 use super::render_identity::{
     VolumeChannelProfileKey, VolumeLayerProfileId, VolumePresentationKey, VolumeProfileKey,
     VolumeRenderingMode,
 };
 use super::{
-    api, camera, dispatch_on_gpu, effective_placement, fetch_chunks, install_shader,
+    api, dispatch_on_gpu, effective_placement, fetch_chunks, install_shader,
     interaction_settle_delay_ms, is_unrenderable_message, js_error, physical_size,
     projected_annotations_from_words, read_view_position_text, scaled_preview_size,
     scene_webgpu_present, selected_object_id, should_present_server_volume_frame, spawn_local,
     unrenderable_text, write_browser_clipboard, write_legacy_browser_clipboard, Arc,
     BinaryVolumeFrame, CachedVolumeFrame, Camera, ClipboardViewPosition, DatasetCommand, HashMap,
     HashSet, ObjectDisplayMode, PaneContent, PaneId, PaneLayout, PanePreset, Plane, Rc, RefCell,
-    Renderer, RequestToken, ResourceLifecycle, Session, Socket, ViewMode, VolumeFramePresentation,
-    VolumeInteractionProfile, VolumeInteractionTelemetry, VolumeRequestStart, CHUNK_CACHE_WORDS,
-    INTERACTION_SCALE_RANGE, INTERACTION_TARGET_MS, MIN_VOLUME_ZOOM,
+    Renderer, RequestToken, SceneMutation, SceneMutationTicket, Session, Socket, ViewMode,
+    VolumeFramePresentation, VolumeInteractionProfile, VolumeInteractionTelemetry,
+    VolumeRequestStart, CHUNK_CACHE_WORDS, INTERACTION_SCALE_RANGE, INTERACTION_TARGET_MS,
+    MIN_VOLUME_ZOOM,
 };
 use crate::api::{
-    decode_websocket_binary, decode_websocket_text, encode_websocket_binary, frames_socket_url,
-    normalized_focus_xyz, route_target, ChannelEdit, DatasetId, GateClause, GateDefinition,
+    frames_socket_url, normalized_focus_xyz, ChannelEdit, GateClause, GateDefinition,
     ImageChannelDisplayState, ImageInstanceDisplayState, ImageInstanceDisplayStateRequest,
-    LayerChannelSummary, MovieLayerState, MovieProjection, ObjectOverlayRequest, RangeGate,
-    RouteTarget, SamMaskCandidate, SamPreviewResponse, SceneSettings, SelectedLabel3dRequest,
-    SelectedLabel3dSelection, SocketReply, TileDisplayRecipe,
+    LayerChannelSummary, LayerVisibility, MovieLayerState, ObjectOverlayRequest, RangeGate,
+    SamMaskCandidate, SamPreviewResponse, SceneSettings, SelectedLabel3dRequest, SocketReply,
+    TileDisplayRecipe,
 };
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
@@ -437,7 +437,8 @@ impl Session {
             .into_iter()
             .filter(|channel| channel.enabled && channel.volume_enabled)
             .map(|channel| VolumeChannelProfileKey {
-                dataset_id: DatasetId(channel.dataset_id),
+                dataset_id: newvolim_protocol::CanonicalDatasetId::new(channel.dataset_id)
+                    .expect("scientific scene channels carry canonical dataset IDs"),
                 layer: VolumeLayerProfileId(channel.layer_key),
                 source_index: channel.source_index_fallback,
                 rendering_mode: VolumeRenderingMode::from_wire(&channel.rendering_mode),
@@ -1905,79 +1906,209 @@ impl Session {
         self.relayout();
     }
 
-    pub(super) fn post_channel(self, edit: ChannelEdit) {
+    pub(super) fn queue_scene_mutation(self, mutation: SceneMutation) {
+        let Some(ticket) = self.render_store().enqueue_scene_mutation(mutation) else {
+            self.update_busy();
+            return;
+        };
+        self.execute_scene_mutation(ticket);
+    }
+
+    fn execute_scene_mutation(self, ticket: SceneMutationTicket) {
         let Some(identity) = self.workspace_request_identity() else {
             return;
         };
-        self.render_store()
-            .apply(super::RenderCommand::ChannelWriteStarted);
         self.update_busy();
         spawn_local(async move {
-            let result = async {
-                let target = api::route_target::<
-                    newvolim_api_contracts::endpoints::LegacyDisplayChannelEdit,
-                >(
-                    &identity.origin,
-                    &newvolim_api_contracts::endpoints::DatasetPath {
-                        dataset: identity.route_name.clone(),
-                    },
-                    &newvolim_protocol::NoParameters {},
-                )?;
-                post_route(&target, &edit).await
-            }
-            .await;
-            match result {
-                Ok(layers) => {
-                    // Keep the page's own newer edits over the server's echo.
-                    if self.accepts_workspace_request(&identity)
-                        && self.render_store().channel_dirty().is_none()
-                    {
-                        self.workspace_store().image_layers_loaded(layers);
-                    }
-                    if self.accepts_workspace_request(&identity) {
-                        self.error.set(None);
-                    }
-                }
-                Err(message) if self.accepts_workspace_request(&identity) => {
-                    self.fail(message.to_string());
-                    self.refresh_layers();
-                }
-                Err(_) => {}
-            }
+            let result = self
+                .send_scene_mutation(&identity.origin, &identity.route_name, &ticket.mutation)
+                .await;
             if !self.accepts_workspace_request(&identity) {
                 return;
             }
-            self.render_store()
-                .apply(super::RenderCommand::ChannelWriteFinished);
-            self.update_busy();
-            if let Some(next) = self.render_store().channel_dirty() {
-                self.render_store()
-                    .apply(super::RenderCommand::ChannelQueueDrained);
-                self.post_channel(next);
-            } else {
-                if self.accepts_workspace_request(&identity)
-                    && self.render_store().channel_tile_dirty()
-                {
-                    self.render_store()
-                        .apply(super::RenderCommand::ChannelTilesSynchronized);
-                    self.dataset_runtime()
-                        .apply(super::DatasetRuntimeCommand::TilesInvalidated);
-                    self.queue_sam_work_area_save();
+            let Some(completion) = self.render_store().complete_scene_mutation(ticket.revision)
+            else {
+                return;
+            };
+            match result {
+                Ok(layers) => {
+                    if let SceneMutation::Placement {
+                        remember_previous: Some((key, placement)),
+                        ..
+                    } = &ticket.mutation
+                    {
+                        self.placement_store()
+                            .apply(super::PlacementCommand::RememberPlacement {
+                                key: key.clone(),
+                                placement: *placement,
+                            });
+                    }
+                    if completion.publish_response {
+                        self.image_layers_changed(layers, ticket.mutation.success_status());
+                    }
+                    self.error.set(None);
                 }
-                if self.accepts_workspace_request(&identity) {
-                    self.request_volume();
+                Err(message) => {
+                    self.fail(message);
+                    // The server may have applied the failed-to-decode response. Recover after
+                    // all already-ordered later edits have drained rather than racing them.
+                    if completion.next.is_none() {
+                        self.refresh_layers();
+                    }
                 }
             }
+            self.update_busy();
+            if let Some(next) = completion.next {
+                self.execute_scene_mutation(next);
+                return;
+            }
+            if self.render_store().channel_tile_dirty() {
+                self.render_store()
+                    .apply(super::RenderCommand::ChannelTilesSynchronized);
+                self.dataset_runtime()
+                    .apply(super::DatasetRuntimeCommand::TilesInvalidated);
+                self.queue_sam_work_area_save();
+            }
+            self.request_volume();
         });
+    }
+
+    async fn send_scene_mutation(
+        self,
+        origin: &str,
+        dataset: &str,
+        mutation: &SceneMutation,
+    ) -> Result<Vec<LayerChannelSummary>, String> {
+        let empty = newvolim_protocol::NoParameters {};
+        let dataset_path = newvolim_api_contracts::endpoints::DatasetPath {
+            dataset: dataset.to_owned(),
+        };
+        match mutation {
+            SceneMutation::Channel(edit) => {
+                let target = api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyDisplayChannelEdit,
+                >(origin, &dataset_path, &empty)?;
+                post_route(&target, edit)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+            SceneMutation::Visibility { layer, visible } => {
+                let target = api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyDisplayLayerVisibility,
+                >(
+                    origin,
+                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                        dataset: dataset.to_owned(),
+                        layer: *layer,
+                    },
+                    &empty,
+                )?;
+                put_route(&target, &LayerVisibility { visible: *visible })
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+            SceneMutation::Add(request) | SceneMutation::AddCompanion { request, .. } => {
+                let target = api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyDisplayLayerAdd,
+                >(origin, &dataset_path, &empty)?;
+                let mut layers = post_route(&target, request)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if matches!(
+                    mutation,
+                    SceneMutation::AddCompanion {
+                        default_enabled: false,
+                        ..
+                    }
+                ) {
+                    let channels = layers
+                        .iter()
+                        .filter(|layer| layer.dataset_id == request.dataset_id)
+                        .flat_map(|layer| {
+                            layer
+                                .channels
+                                .iter()
+                                .map(move |channel| (layer.layer_id, channel.clone()))
+                        })
+                        .collect::<Vec<_>>();
+                    for (layer_id, channel) in channels {
+                        let mut state = channel.to_input();
+                        state.enabled = false;
+                        let edit = ChannelEdit {
+                            layer_id,
+                            channel: channel.source_index,
+                            state,
+                        };
+                        let target = api::route_target::<
+                            newvolim_api_contracts::endpoints::LegacyDisplayChannelEdit,
+                        >(origin, &dataset_path, &empty)?;
+                        layers = post_route(&target, &edit)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                    }
+                }
+                Ok(layers)
+            }
+            SceneMutation::Remove { layer } => {
+                let target = api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyDisplayLayerRemove,
+                >(
+                    origin,
+                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                        dataset: dataset.to_owned(),
+                        layer: *layer,
+                    },
+                    &empty,
+                )?;
+                delete_route(&target)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+            SceneMutation::Order { layer, edit } => {
+                let target = api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyDisplayLayerOrder,
+                >(
+                    origin,
+                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                        dataset: dataset.to_owned(),
+                        layer: *layer,
+                    },
+                    &empty,
+                )?;
+                put_route(&target, edit)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+            SceneMutation::Placement { layer, edit, .. } => {
+                let target = api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyDisplayLayerPlacement,
+                >(
+                    origin,
+                    &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                        dataset: dataset.to_owned(),
+                        layer: *layer,
+                    },
+                    &empty,
+                )?;
+                put_route(&target, edit)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+            SceneMutation::CompleteState(request) => {
+                let target = api::route_target::<
+                    newvolim_api_contracts::endpoints::LegacyDisplayLayersState,
+                >(origin, &dataset_path, &empty)?;
+                put_route(&target, request)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+        }
     }
 
     /// Commit a complete image recipe after restoring a bookmark/shared view. Sending one
     /// identity-keyed transaction avoids transient fifth-channel failures and prevents the
     /// browser's cards from getting ahead of the session used by tiles and server frames.
     pub(super) fn sync_image_display_state(self) {
-        let Some(identity) = self.workspace_request_identity() else {
-            return;
-        };
         let request = ImageInstanceDisplayStateRequest {
             instances: self
                 .workspace_store()
@@ -2008,38 +2139,7 @@ impl Session {
                 .collect(),
         };
         self.status.set("Applying image display state…".into());
-        spawn_local(async move {
-            let result = async {
-                let target = api::route_target::<
-                    newvolim_api_contracts::endpoints::LegacyDisplayLayersState,
-                >(
-                    &identity.origin,
-                    &newvolim_api_contracts::endpoints::DatasetPath {
-                        dataset: identity.route_name.clone(),
-                    },
-                    &newvolim_protocol::NoParameters {},
-                )?;
-                put_route(&target, &request).await
-            }
-            .await;
-            match result {
-                Ok(layers) if self.accepts_workspace_request(&identity) => {
-                    self.workspace_store().image_layers_loaded(layers);
-                    self.error.set(None);
-                    self.status.set("Image display state applied".into());
-                    self.dataset_runtime()
-                        .apply(super::DatasetRuntimeCommand::TilesInvalidated);
-                    self.request_volume();
-                }
-                Ok(_) => {}
-                Err(message) => {
-                    if self.accepts_workspace_request(&identity) {
-                        self.fail(message.to_string());
-                        self.refresh_layers();
-                    }
-                }
-            }
-        });
+        self.queue_scene_mutation(SceneMutation::CompleteState(request));
     }
 
     pub(super) fn image_layers_changed(self, layers: Vec<LayerChannelSummary>, status: &str) {

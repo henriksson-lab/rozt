@@ -1,11 +1,8 @@
 //! Same-field image groups are presented as ordinary channels with independent source bindings.
-use super::http_client::{get_route, post_route};
-use super::{api, spawn_local, ChannelRow, HashSet, LayerCard, Session};
-use crate::api::{
-    route_target, ChannelEdit, GroupImage, ImageInstanceAddRequest, LayerChannelSummary,
-};
+use super::http_client::get_route;
+use super::{api, spawn_local, ChannelRow, HashSet, LayerCard, SceneMutation, Session};
+use crate::api::{GroupImage, ImageInstanceAddRequest, LayerChannelSummary};
 use leptos::prelude::*;
-use wasm_bindgen::prelude::*;
 
 #[component]
 pub(super) fn ImageGroupControls() -> impl IntoView {
@@ -54,7 +51,6 @@ pub(super) fn ImageGroupControls() -> impl IntoView {
     // older one-layer descriptor overwrite their channel controls.
     Effect::new(move |_| {
         let dataset = session.dataset.get();
-        let origin = session.origin.get();
         let layers = session.workspace_store().layers.get();
         let peers = images.get();
         let Some(dataset) = dataset else { return };
@@ -78,89 +74,16 @@ pub(super) fn ImageGroupControls() -> impl IntoView {
         }
         attempted.update_value(|seen| seen.extend(missing.iter().map(|p| p.dataset_id.clone())));
         loading.set_value(true);
-        let ticket = generation.get_value();
-        spawn_local(async move {
-            for peer in missing {
-                if generation.get_value() != ticket {
-                    return;
-                }
-                let request = ImageInstanceAddRequest {
+        for peer in missing {
+            session.queue_scene_mutation(SceneMutation::AddCompanion {
+                request: ImageInstanceAddRequest {
                     dataset_id: peer.dataset_id.clone(),
                     instance_id: format!("channels-{}", peer.dataset_id),
-                };
-                let result = async {
-                    let target = api::route_target::<
-                        newvolim_api_contracts::endpoints::LegacyDisplayLayerAdd,
-                    >(
-                        &origin,
-                        &newvolim_api_contracts::endpoints::DatasetPath {
-                            dataset: dataset.clone(),
-                        },
-                        &newvolim_protocol::NoParameters {},
-                    )?;
-                    post_route(&target, &request).await
-                }
-                .await;
-                match result {
-                    Ok(mut next) => {
-                        if generation.get_value() != ticket {
-                            return;
-                        }
-                        // Phase and auxiliary Seed remain available as ordinary unchecked channels.
-                        if !peer.default_enabled {
-                            let channels: Vec<_> = next
-                                .iter()
-                                .filter(|l| l.dataset_id == peer.dataset_id)
-                                .flat_map(|l| {
-                                    l.channels.iter().map(move |c| (l.layer_id, c.clone()))
-                                })
-                                .collect();
-                            for (layer_id, channel) in channels {
-                                let mut state = channel.to_input();
-                                state.enabled = false;
-                                let request = ChannelEdit {
-                                    layer_id,
-                                    channel: channel.source_index,
-                                    state,
-                                };
-                                let result = async {
-                                    let target = api::route_target::<
-                                        newvolim_api_contracts::endpoints::LegacyDisplayChannelEdit,
-                                    >(
-                                        &origin,
-                                        &newvolim_api_contracts::endpoints::DatasetPath {
-                                            dataset: dataset.clone(),
-                                        },
-                                        &newvolim_protocol::NoParameters {},
-                                    )?;
-                                    post_route(&target, &request).await
-                                }
-                                .await;
-                                match result {
-                                    Ok(updated) => next = updated,
-                                    Err(message) => {
-                                        error.set(Some(message.to_string()));
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if generation.get_value() != ticket {
-                            return;
-                        }
-                        session.image_layers_changed(next, "Channels loaded");
-                    }
-                    Err(message) => {
-                        if generation.get_value() == ticket {
-                            error.set(Some(message.to_string()));
-                        }
-                    }
-                }
-            }
-            if generation.get_value() == ticket {
-                loading.set_value(false);
-            }
-        });
+                },
+                default_enabled: peer.default_enabled,
+            });
+        }
+        loading.set_value(false);
     });
     let already_loaded = move || {
         session
@@ -171,15 +94,18 @@ pub(super) fn ImageGroupControls() -> impl IntoView {
             .any(|l| l.dataset_id == choice.get())
     };
     view! {
-        {move || {
+        <For each=move || {
             let companions=images.get().into_iter().filter(|p| p.same_field).map(|p| p.dataset_id).collect();
             let groups=crate::channel_groups::display_groups(session.workspace_store().layers.get(),&companions);
             let count=groups.len();
             groups.into_iter().enumerate().map(|(index,mut group)| {
-                if group.len()>1 { view! { <ChannelGroupCard layers=group/> }.into_any() }
-                else { let layer=group.remove(0); view! { <LayerCard layer=layer can_move_up={index>0} can_move_down={index+1<count}/> }.into_any() }
-            }).collect_view()
-        }}
+                let key=group.iter().map(|layer|layer.instance_id.as_str()).collect::<Vec<_>>().join("\u{1f}");
+                (key,group,index,count)
+            }).collect::<Vec<_>>()
+        } key=|(key,_,_,_)|key.clone() children=move |(_,mut group,index,count)| {
+            if group.len()>1 { view! { <ChannelGroupCard layers=group/> }.into_any() }
+            else { let layer=group.remove(0); view! { <LayerCard layer=layer can_move_up={index>0} can_move_down={index+1<count}/> }.into_any() }
+        }/>
         <Show when=move || error.get().is_some()>
             <p class="hint">{move || error.get().unwrap_or_default()}</p>
         </Show>

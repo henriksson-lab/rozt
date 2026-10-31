@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use crate::api::DatasetListEntry;
+use crate::{api::DatasetListEntry, catalog::CatalogDatasetKey};
 
 /// The Jobs page still has a compact UI key for each form. Keep this translation in one place so
 /// catalog handoff, URL restoration, and the toolbar cannot drift apart.
@@ -33,13 +33,16 @@ pub fn catalog_job_definition(definition_id: &str) -> bool {
 
 pub fn selected_image_dataset_ids(
     entries: &[DatasetListEntry],
-    selected: &HashSet<String>,
+    selected: &HashSet<CatalogDatasetKey>,
 ) -> Vec<String> {
-    image_dataset_choices(entries)
+    let mut datasets = entries
         .into_iter()
-        .filter(|choice| selected.contains(&choice.dataset_id))
-        .map(|choice| choice.dataset_id)
-        .collect()
+        .filter(|entry| entry.overlay_of.is_none())
+        .filter(|entry| selected.contains(&CatalogDatasetKey::from_entry(entry)))
+        .map(|entry| entry.name.clone())
+        .collect::<Vec<_>>();
+    datasets.sort();
+    datasets
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -93,7 +96,7 @@ mod tests {
         overlay_of: Option<&str>,
     ) -> DatasetListEntry {
         DatasetListEntry {
-            dataset_id: newvolim_protocol::DatasetId(name.into()),
+            dataset_id: newvolim_protocol::CanonicalDatasetId::new(format!("ds_{name}")).unwrap(),
             name: name.into(),
             source_id: source.into(),
             path: path.iter().map(|part| (*part).into()).collect(),
@@ -131,10 +134,7 @@ mod tests {
             entry("a-overlay", "teresa", &["a-overlay"], Some("a")),
             entry("a", "teresa", &["a"], None),
         ];
-        let selected = ["z", "a-overlay", "a"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+        let selected = entries.iter().map(CatalogDatasetKey::from_entry).collect();
         assert_eq!(selected_image_dataset_ids(&entries, &selected), ["a", "z"]);
     }
 

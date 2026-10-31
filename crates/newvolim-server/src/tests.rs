@@ -6,6 +6,13 @@ use axum::{
 };
 use tower::ServiceExt;
 
+fn test_view_session(id: u128) -> newvolim_protocol::ViewSessionId {
+    newvolim_protocol::ViewSessionId::from_server_token(format!(
+        "00000000-0000-0000-0000-{id:012x}"
+    ))
+    .unwrap()
+}
+
 fn test_catalog(
     datasets: HashMap<String, PathBuf>,
     overlays: HashMap<String, PathBuf>,
@@ -222,16 +229,20 @@ fn request_scoped_recipes_and_captured_poses_are_independent() {
     write_placement_test_store(&root, 1, 1, [1., 2., 3.]);
     let store = SessionStore::default();
     let revision = store.revision_for("A", &root).unwrap();
-    let open = |scope: &str| {
-        REQUEST_VIEW_SCOPE.sync_scope(Some(scope.to_owned()), || {
+    let open = |scope: u128| {
+        let scope = newvolim_protocol::ViewSessionId::from_server_token(format!(
+            "00000000-0000-0000-0000-{scope:012x}"
+        ))
+        .unwrap();
+        REQUEST_VIEW_SCOPE.sync_scope(Some(scope), || {
             store
                 .add_layer("A", &root, "B", &root, &revision, "moving")
                 .unwrap();
             store.clone()
         })
     };
-    let first = open("tab-one");
-    let second = open("tab-two");
+    let first = open(1);
+    let second = open(2);
     let before = first.session_for("A", &root).unwrap();
     let pose = newvolim_protocol::RigidPlacement::new([0.5, 0.5, 0.5, 0.5], [7., 8., 9.]).unwrap();
     first
@@ -272,15 +283,15 @@ fn dataset_revision_cache_is_shared_by_view_scopes() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().join("image.zarr");
     std::fs::create_dir(&root).unwrap();
-    let dataset = dataset_identity::stable_dataset_id(&root).unwrap().0;
+    let dataset = dataset_identity::stable_dataset_id(&root).unwrap();
     let store = SessionStore::default();
     store
         .revisions
         .lock()
         .unwrap()
-        .insert(dataset.clone(), "known-content".into());
-    let revision = REQUEST_VIEW_SCOPE.sync_scope(Some("tab-one".into()), || {
-        store.revision_for(&dataset, &root)
+        .insert(dataset.as_str().to_owned(), "known-content".into());
+    let revision = REQUEST_VIEW_SCOPE.sync_scope(Some(test_view_session(1)), || {
+        store.revision_for(dataset.as_str(), &root)
     });
     assert_eq!(revision.unwrap(), "known-content");
     assert_eq!(store.revisions.lock().unwrap().len(), 1);
@@ -294,15 +305,51 @@ fn scoped_sessions_are_evicted_by_dataset_identity_even_when_root_is_replaced() 
     write_placement_test_store(&old, 1, 1, [1.; 3]);
     write_placement_test_store(&replacement, 1, 1, [1.; 3]);
     let store = SessionStore::default();
-    REQUEST_VIEW_SCOPE.sync_scope(Some("tab".into()), || {
+    REQUEST_VIEW_SCOPE.sync_scope(Some(test_view_session(1)), || {
         store.session_for("image", &old).unwrap();
     });
     let dataset = dataset_identity::stable_dataset_id(&old).unwrap();
-    let session_key = format!("tab\0{dataset}");
+    let session_key = format!("{}\0{dataset}", test_view_session(1).as_str());
     assert!(store.sessions.lock().unwrap().contains_key(&session_key));
     let (removed, _) = store.evict_dataset(dataset.as_str(), &replacement).unwrap();
     assert_eq!(removed, 1);
     assert!(!store.sessions.lock().unwrap().contains_key(&session_key));
+}
+
+#[test]
+fn publication_gate_serializes_session_installation_with_versioned_eviction() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("image.zarr");
+    write_placement_test_store(&root, 1, 1, [1.; 3]);
+    let store = SessionStore::default();
+    REQUEST_VIEW_SCOPE.sync_scope(Some(test_view_session(1)), || {
+        store.session_for("image", &root).unwrap();
+    });
+    let dataset = dataset_identity::stable_dataset_id(&root).unwrap();
+    let before = store.dataset_versions.version(dataset.as_str()).unwrap();
+    let gate = store.publication_gate(dataset.as_str()).unwrap();
+    let held = gate.lock().unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let worker_store = store.clone();
+    let worker_root = root.clone();
+    let worker_dataset = dataset.clone();
+    let worker = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        worker_store
+            .evict_dataset(worker_dataset.as_str(), &worker_root)
+            .unwrap()
+    });
+    started_rx.recv().unwrap();
+    assert_eq!(
+        store.dataset_versions.version(dataset.as_str()).unwrap(),
+        before,
+        "publication cannot advance while an insertion claim owns the gate"
+    );
+    drop(held);
+    let (removed, after) = worker.join().unwrap();
+    assert_eq!(removed, 1);
+    assert!(after.0 > before.0);
+    assert!(store.sessions.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -311,14 +358,14 @@ fn session_reuse_proves_the_current_publication_revision() {
     let root = temp.path().join("image.zarr");
     write_placement_test_store(&root, 1, 1, [1.; 3]);
     let store = SessionStore::default();
-    let first = REQUEST_VIEW_SCOPE.sync_scope(Some("tab".into()), || {
+    let first = REQUEST_VIEW_SCOPE.sync_scope(Some(test_view_session(1)), || {
         store.session_for("image", &root).unwrap()
     });
     let first_revision = first.layer_channels()[0].source_revision.clone();
     let dataset = dataset_identity::stable_dataset_id(&root).unwrap();
     store.dataset_versions.bump(dataset.as_str()).unwrap();
-    store.revisions.lock().unwrap().remove("image");
-    let second = REQUEST_VIEW_SCOPE.sync_scope(Some("tab".into()), || {
+    store.revisions.lock().unwrap().remove(dataset.as_str());
+    let second = REQUEST_VIEW_SCOPE.sync_scope(Some(test_view_session(1)), || {
         store.session_for("image", &root).unwrap()
     });
     assert_ne!(second.layer_channels()[0].source_revision, first_revision);
@@ -409,7 +456,7 @@ async fn atomic_comparison_restore_preserves_pose_when_a_source_revision_is_reje
     .await
     .err()
     .unwrap();
-    assert_eq!(rejected.0, StatusCode::CONFLICT);
+    assert_eq!(rejected.status, StatusCode::CONFLICT);
     assert_eq!(
         serde_json::to_value(
             state
@@ -1896,13 +1943,15 @@ fn frame_dataset_resolution_never_accepts_a_client_path() {
         PathBuf::from("/private/cells3d.ome.zarr")
     );
     assert_eq!(
-        resolve_frame_dataset(&datasets, "missing").unwrap_err().0,
+        resolve_frame_dataset(&datasets, "missing")
+            .unwrap_err()
+            .status,
         StatusCode::NOT_FOUND
     );
     assert_eq!(
         resolve_frame_dataset(&datasets, "../cells3d")
             .unwrap_err()
-            .0,
+            .status,
         StatusCode::BAD_REQUEST
     );
 }
@@ -1939,7 +1988,7 @@ fn canonical_dataset_list_never_serializes_the_legacy_name_array() {
 #[test]
 fn catalog_entries_round_trip_when_empty_overlay_lists_are_omitted() {
     let entry = DatasetListEntry {
-        dataset_id: newvolim_protocol::DatasetId("image".into()),
+        dataset_id: newvolim_protocol::CanonicalDatasetId::new("ds_image".into()).unwrap(),
         name: "image".into(),
         source_id: "source".into(),
         path: vec!["image.ome.zarr".into()],
