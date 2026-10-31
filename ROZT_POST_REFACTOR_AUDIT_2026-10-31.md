@@ -6,6 +6,32 @@ found after the first implementation pass. The earlier status appendix overstate
 workspace isolation, atomic catalogue publication, endpoint enforcement, job-definition
 unification, and render-planner ownership.
 
+## Implementation checkpoint (2026-10-31)
+
+The structural pass and the first correctness-by-design batch are now landed in commits
+`23cf10b`, `f56a2d7`, and `5517884`:
+
+- all non-generated production Rust sources are below the 5,000-line ceiling, enforced by
+  `scripts/check_module_sizes.sh` and `scripts/verify_local.sh`;
+- the six former oversized files were split into domain/owner modules, with representative
+  extracted modules independently import-minimized by `rust-refactor`;
+- P0.1 is closed: polling, review mutations, and proofreading commits carry a server-qualified
+  `WorkspaceRequestIdentity`; stale lower revisions and late dataset-A responses cannot update
+  dataset B;
+- the immediate authority portion of P0.3 is closed: A -> B -> A connect attempts, render decodes,
+  queued channel/settings writes, job sockets/projections, tab snapshots, and decoded caches are
+  generation-gated or synchronously reset when server authority changes. The larger per-tab owner
+  replacement in P0.4 remains open;
+- P0.8 is closed: source-plan caching uses a typed key containing server/source identity, levels,
+  visible layer order, and canonical placement while deliberately excluding client-only LUT
+  presentation state;
+- Palace pending-frame admission now belongs to `PendingJobs`; route code consumes the queue
+  policy rather than owning its constants and a test-only free-function wrapper.
+
+P0.2, P0.4-P0.7, and P0.9 remain open architectural work. The P1 findings remain a prioritized
+backlog rather than implied completion. Native server/test compilation, UI native compilation,
+WASM UI compilation, the production-size guard, and diff checks pass at this checkpoint.
+
 Three parallel audits covered UI ownership, server/API/jobs/catalogue, and rendering/data paths. A
 fourth examined `/home/mahogny/github/claude/rust_refactor` as the mechanical extraction tool.
 Findings below require a semantic bypass, duplicate authority, or representable invalid state; file
