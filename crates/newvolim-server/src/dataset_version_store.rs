@@ -45,6 +45,72 @@ struct Inner {
     persisted: PersistedVersions,
 }
 
+impl Inner {
+    fn lock_disk(&self) -> Result<Option<File>, String> {
+        let Some(file) = self.file.as_deref() else {
+            return Ok(None);
+        };
+        let parent = file
+            .parent()
+            .ok_or_else(|| format!("{} has no parent directory", file.display()))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("create {}: {error}", parent.display()))?;
+        let lock_path = parent.join("dataset-versions.lock");
+        let lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|error| format!("open {}: {error}", lock_path.display()))?;
+        lock.lock_exclusive()
+            .map_err(|error| format!("lock {}: {error}", lock_path.display()))?;
+        Ok(Some(lock))
+    }
+
+    fn refresh_from_disk(&mut self) -> Result<(), String> {
+        if let Some(file) = self.file.as_deref().filter(|path| path.is_file()) {
+            self.persisted = decode(file)?;
+        }
+        Ok(())
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let Some(file) = self.file.as_deref() else {
+            return Ok(());
+        };
+        let parent = file
+            .parent()
+            .ok_or_else(|| format!("{} has no parent directory", file.display()))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("create {}: {error}", parent.display()))?;
+        static TEMPORARY_ID: AtomicU64 = AtomicU64::new(0);
+        let temporary = parent.join(format!(
+            ".dataset-versions.{}.{}.tmp",
+            std::process::id(),
+            TEMPORARY_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let bytes =
+            serde_json::to_vec_pretty(&self.persisted).map_err(|error| error.to_string())?;
+        let mut output = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)
+            .map_err(|error| format!("create {}: {error}", temporary.display()))?;
+        output
+            .write_all(&bytes)
+            .map_err(|error| format!("write {}: {error}", temporary.display()))?;
+        output
+            .sync_all()
+            .map_err(|error| format!("sync {}: {error}", temporary.display()))?;
+        drop(output);
+        std::fs::rename(&temporary, file)
+            .map_err(|error| format!("publish {}: {error}", file.display()))?;
+        File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| format!("sync {}: {error}", parent.display()))
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DatasetVersionStore {
     inner: Arc<Mutex<Inner>>,
@@ -87,8 +153,8 @@ impl DatasetVersionStore {
             .inner
             .lock()
             .map_err(|_| "dataset version store lock was poisoned".to_owned())?;
-        let _disk_lock = lock_disk(&inner)?;
-        refresh_from_disk(&mut inner)?;
+        let _disk_lock = inner.lock_disk()?;
+        inner.refresh_from_disk()?;
         let previous = inner.persisted.clone();
         let mut changed = false;
         let mut resolved = BTreeMap::new();
@@ -105,7 +171,7 @@ impl DatasetVersionStore {
             resolved.insert(dataset.to_owned(), version);
         }
         if changed {
-            if let Err(error) = save(&inner) {
+            if let Err(error) = inner.save() {
                 inner.persisted = previous;
                 return Err(error);
             }
@@ -122,8 +188,8 @@ impl DatasetVersionStore {
             .inner
             .lock()
             .map_err(|_| "dataset version store lock was poisoned".to_owned())?;
-        let _disk_lock = lock_disk(&inner)?;
-        refresh_from_disk(&mut inner)?;
+        let _disk_lock = inner.lock_disk()?;
+        inner.refresh_from_disk()?;
         if !force_new {
             if let Some(version) = inner.persisted.versions.get(dataset).copied() {
                 return Ok(version);
@@ -133,7 +199,7 @@ impl DatasetVersionStore {
         let version = DatasetVersion(inner.persisted.next_version.max(1));
         inner.persisted.next_version = version.0.saturating_add(1);
         inner.persisted.versions.insert(dataset.to_owned(), version);
-        if let Err(error) = save(&inner) {
+        if let Err(error) = inner.save() {
             inner.persisted = previous;
             return Err(error);
         }
@@ -153,69 +219,6 @@ fn decode(path: &Path) -> Result<PersistedVersions, String> {
         ));
     }
     Ok(value)
-}
-
-fn lock_disk(inner: &Inner) -> Result<Option<File>, String> {
-    let Some(file) = inner.file.as_deref() else {
-        return Ok(None);
-    };
-    let parent = file
-        .parent()
-        .ok_or_else(|| format!("{} has no parent directory", file.display()))?;
-    std::fs::create_dir_all(parent)
-        .map_err(|error| format!("create {}: {error}", parent.display()))?;
-    let lock_path = parent.join("dataset-versions.lock");
-    let lock = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|error| format!("open {}: {error}", lock_path.display()))?;
-    lock.lock_exclusive()
-        .map_err(|error| format!("lock {}: {error}", lock_path.display()))?;
-    Ok(Some(lock))
-}
-
-fn refresh_from_disk(inner: &mut Inner) -> Result<(), String> {
-    if let Some(file) = inner.file.as_deref().filter(|path| path.is_file()) {
-        inner.persisted = decode(file)?;
-    }
-    Ok(())
-}
-
-fn save(inner: &Inner) -> Result<(), String> {
-    let Some(file) = inner.file.as_deref() else {
-        return Ok(());
-    };
-    let parent = file
-        .parent()
-        .ok_or_else(|| format!("{} has no parent directory", file.display()))?;
-    std::fs::create_dir_all(parent)
-        .map_err(|error| format!("create {}: {error}", parent.display()))?;
-    static TEMPORARY_ID: AtomicU64 = AtomicU64::new(0);
-    let temporary = parent.join(format!(
-        ".dataset-versions.{}.{}.tmp",
-        std::process::id(),
-        TEMPORARY_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    let bytes = serde_json::to_vec_pretty(&inner.persisted).map_err(|error| error.to_string())?;
-    let mut output = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temporary)
-        .map_err(|error| format!("create {}: {error}", temporary.display()))?;
-    output
-        .write_all(&bytes)
-        .map_err(|error| format!("write {}: {error}", temporary.display()))?;
-    output
-        .sync_all()
-        .map_err(|error| format!("sync {}: {error}", temporary.display()))?;
-    drop(output);
-    std::fs::rename(&temporary, file)
-        .map_err(|error| format!("publish {}: {error}", file.display()))?;
-    File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| format!("sync {}: {error}", parent.display()))
 }
 
 #[cfg(test)]
