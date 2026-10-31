@@ -501,29 +501,14 @@ pub(super) async fn build_raw_plane_tiles(
             ) as u32
         })
         .collect::<Vec<_>>();
-    let source_selection = visible
-        .iter()
-        .map(|layer| {
-            (
-                layer.layer_id,
-                &layer.dataset_id,
-                &layer.source_revision,
-                layer
-                    .channels
-                    .iter()
-                    .map(|channel| channel.source_index)
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect::<Vec<_>>();
-    let plan_key = serde_json::to_string(&(
+    let plan_key = SourcePlanKey::new(
+        &state.origin,
         &dataset,
         &state.source_revision,
         state.timepoint,
-        &levels,
-        source_selection,
-    ))
-    .map_err(|error| error.to_string())?;
+        levels.clone(),
+        &layers,
+    );
     // End the RefCell borrow before a cache miss awaits the network. The three plane effects
     // start together; retaining the match scrutinee's temporary borrow across this `await` makes
     // the other panes panic even though JavaScript executes them on one thread.

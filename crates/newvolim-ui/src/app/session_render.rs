@@ -103,6 +103,9 @@ impl Session {
                 Err(message) if self.accepts_workspace_request(&identity) => self.fail(message),
                 Err(_) => {}
             }
+            if !self.accepts_workspace_request(&identity) {
+                return;
+            }
             self.render.settings_inflight.set_value(false);
             self.update_busy();
             if let Some(next) = self.render.settings_dirty.get_value() {
@@ -1704,6 +1707,9 @@ impl Session {
                     self.refresh_layers();
                 }
                 Err(_) => {}
+            }
+            if !self.accepts_workspace_request(&identity) {
+                return;
             }
             self.render.channel_inflight.set_value(false);
             self.update_busy();

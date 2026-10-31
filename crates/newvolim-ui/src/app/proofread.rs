@@ -501,6 +501,9 @@ impl Session {
     }
 
     pub(super) fn proof_merge(self, name: String, a: u64, b: u64) {
+        let Some(identity) = self.workspace_request_identity() else {
+            return;
+        };
         let Some(url) = self.proof_url(&name, "/merge") else {
             return;
         };
@@ -514,7 +517,7 @@ impl Session {
             .update(|state| state.busy = true);
         spawn_local(async move {
             match post_json::<serde_json::Value, _>(&url, &request).await {
-                Ok(response) => {
+                Ok(response) if self.accepts_workspace_request(&identity) => {
                     let survivor = response
                         .pointer("/edit/segments/0")
                         .and_then(|v| v.as_u64())
@@ -524,12 +527,18 @@ impl Session {
                         .cloned()
                         .and_then(|v| serde_json::from_value::<SegmentMapStatus>(v).ok())
                     {
-                        self.set_segment_map_status(&name, status);
+                        if !self.commit_segment_map_status(&identity, &name, status) {
+                            return;
+                        }
                     }
                     self.proof_message(format!("Merged {a} and {b} into {survivor}"));
                     self.select_proof_segment(name, survivor);
                 }
-                Err(message) => self.proof_failed(&name, &format!("Merge {a} + {b}"), message),
+                Ok(_) => {}
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.proof_failed(&name, &format!("Merge {a} + {b}"), message);
+                }
+                Err(_) => {}
             }
         });
     }
@@ -548,6 +557,9 @@ impl Session {
     }
 
     pub(super) fn apply_split(self) {
+        let Some(identity) = self.workspace_request_identity() else {
+            return;
+        };
         let Some(layer) = self.proof_layer() else {
             return;
         };
@@ -585,8 +597,10 @@ impl Session {
         });
         spawn_local(async move {
             match post_json::<SegmentSplitResponse, _>(&url, &request).await {
-                Ok(response) => {
-                    self.set_segment_map_status(&name, response.status.clone());
+                Ok(response) if self.accepts_workspace_request(&identity) => {
+                    if !self.commit_segment_map_status(&identity, &name, response.status.clone()) {
+                        return;
+                    }
                     self.measurements.proofread.update(|state| {
                         state.split_segment = None;
                         state.seeds_a.clear();
@@ -603,12 +617,19 @@ impl Session {
                     ));
                     self.select_proof_segment(name, response.segment_a);
                 }
-                Err(message) => self.proof_failed(&name, "Split", message),
+                Ok(_) => {}
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.proof_failed(&name, "Split", message);
+                }
+                Err(_) => {}
             }
         });
     }
 
     pub(super) fn proof_detach(self, name: String, [x, y, z]: [u32; 3]) {
+        let Some(identity) = self.workspace_request_identity() else {
+            return;
+        };
         let Some(url) = self.proof_url(&name, "/detach") else {
             return;
         };
@@ -623,7 +644,7 @@ impl Session {
             .update(|state| state.busy = true);
         spawn_local(async move {
             match post_json::<serde_json::Value, _>(&url, &request).await {
-                Ok(response) => {
+                Ok(response) if self.accepts_workspace_request(&identity) => {
                     let new_id = response
                         .pointer("/edit/segments/0")
                         .and_then(|v| v.as_u64())
@@ -633,12 +654,18 @@ impl Session {
                         .cloned()
                         .and_then(|v| serde_json::from_value::<SegmentMapStatus>(v).ok())
                     {
-                        self.set_segment_map_status(&name, status);
+                        if !self.commit_segment_map_status(&identity, &name, status) {
+                            return;
+                        }
                     }
                     self.proof_message(format!("Detached the fragment into segment {new_id}"));
                     self.select_proof_segment(name, new_id);
                 }
-                Err(message) => self.proof_failed(&name, "Detach", message),
+                Ok(_) => {}
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.proof_failed(&name, "Detach", message);
+                }
+                Err(_) => {}
             }
         });
     }
@@ -652,6 +679,9 @@ impl Session {
         diameter_level_zero: f64,
         sample_xyz: [u32; 3],
     ) {
+        let Some(identity) = self.workspace_request_identity() else {
+            return;
+        };
         let Some(layer) = self.proof_layer() else {
             self.proof_message("Choose a label layer first");
             return;
@@ -690,9 +720,7 @@ impl Session {
             points,
             conflict_policy: conflict,
         };
-        let Some(dataset) = self.dataset.get_untracked() else {
-            return;
-        };
+        let dataset = identity.route_name.clone();
         let url = label_paint_url(&self.origin.get_untracked(), &dataset, &name);
         self.measurements.proofread.update(|state| {
             state.busy = true;
@@ -700,16 +728,23 @@ impl Session {
         });
         spawn_local(async move {
             match post_json::<LabelPaintResponse, _>(&url, &request).await {
-                Ok(response) => {
+                Ok(response) if self.accepts_workspace_request(&identity) => {
+                    let mut accepted_revision = false;
                     self.features.label_layers.update(|layers| {
                         if let Some(status) = layers
                             .iter_mut()
                             .find(|layer| layer.summary.name == name)
                             .and_then(|layer| layer.segment_map.as_mut())
                         {
-                            status.revision = response.revision;
+                            if status.revision <= response.revision {
+                                status.revision = response.revision;
+                                accepted_revision = true;
+                            }
                         }
                     });
+                    if !accepted_revision {
+                        return;
+                    }
                     self.proof_message(format!(
                         "Painted {} fragment(s) as {}",
                         response.changed,
@@ -729,14 +764,19 @@ impl Session {
                         request.timepoint,
                     );
                     if let Ok(value) = get_json::<LabelInspection>(&inspect_url).await {
-                        self.select_proof_segment(name.clone(), value.id);
-                        self.features.label_layers.update(|layers| {
-                            if let Some(layer) =
-                                layers.iter_mut().find(|layer| layer.summary.name == name)
-                            {
-                                layer.select_inspection(value, false);
-                            }
-                        });
+                        if self.accepts_workspace_request(&identity) {
+                            self.select_proof_segment(name.clone(), value.id);
+                            self.features.label_layers.update(|layers| {
+                                if let Some(layer) =
+                                    layers.iter_mut().find(|layer| layer.summary.name == name)
+                                {
+                                    layer.select_inspection(value, false);
+                                }
+                            });
+                        }
+                    }
+                    if !self.accepts_workspace_request(&identity) {
+                        return;
                     }
                     self.refresh_segment_maps(false);
                     self.tile_generation
@@ -747,13 +787,20 @@ impl Session {
                     self.request_orthogonal();
                     self.request_volume();
                 }
-                Err(message) => self.proof_failed(&name, "Paint", message),
+                Ok(_) => {}
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.proof_failed(&name, "Paint", message);
+                }
+                Err(_) => {}
             }
         });
     }
 
     /// Undo (`redo == false`) or redo the proofread layer's latest map edit.
     pub(super) fn proof_history(self, redo: bool) {
+        let Some(identity) = self.workspace_request_identity() else {
+            return;
+        };
         let Some(layer) = self.proof_layer() else {
             return;
         };
@@ -771,13 +818,15 @@ impl Session {
             .update(|state| state.busy = true);
         spawn_local(async move {
             match post_json::<serde_json::Value, _>(&url, &request).await {
-                Ok(response) => {
+                Ok(response) if self.accepts_workspace_request(&identity) => {
                     if let Some(status) = response
                         .get("status")
                         .cloned()
                         .and_then(|v| serde_json::from_value::<SegmentMapStatus>(v).ok())
                     {
-                        self.set_segment_map_status(&name, status);
+                        if !self.commit_segment_map_status(&identity, &name, status) {
+                            return;
+                        }
                     }
                     let op = response
                         .pointer("/edit/segments")
@@ -792,7 +841,11 @@ impl Session {
                         self.select_proof_segment(name, selected);
                     }
                 }
-                Err(message) => self.proof_failed(&name, action, message),
+                Ok(_) => {}
+                Err(message) if self.accepts_workspace_request(&identity) => {
+                    self.proof_failed(&name, action, message);
+                }
+                Err(_) => {}
             }
         });
     }

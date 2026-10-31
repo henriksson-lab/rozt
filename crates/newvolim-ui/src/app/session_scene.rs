@@ -879,6 +879,7 @@ impl Session {
     pub(super) fn workspace_request_identity(self) -> Option<WorkspaceRequestIdentity> {
         let route_name = self.dataset.get_untracked()?;
         Some(WorkspaceRequestIdentity {
+            origin: self.origin.get_untracked(),
             token: self.tab_restore_token(&route_name)?,
             route_name,
             workspace: self.workspace.identity.get_untracked()?,
@@ -886,7 +887,8 @@ impl Session {
     }
 
     pub(super) fn accepts_workspace_request(self, identity: &WorkspaceRequestIdentity) -> bool {
-        self.dataset.get_untracked().as_deref() == Some(identity.route_name.as_str())
+        self.origin.get_untracked() == identity.origin
+            && self.dataset.get_untracked().as_deref() == Some(identity.route_name.as_str())
             && self.tab_restore_token(&identity.route_name) == Some(identity.token)
             && self.workspace.identity.get_untracked().as_ref() == Some(&identity.workspace)
     }
@@ -895,7 +897,8 @@ impl Session {
         let Some(active) = self.workspace.identity.get_untracked() else {
             return false;
         };
-        self.dataset.get_untracked().as_deref() == Some(identity.route_name.as_str())
+        self.origin.get_untracked() == identity.origin
+            && self.dataset.get_untracked().as_deref() == Some(identity.route_name.as_str())
             && self.tab_restore_token(&identity.route_name) == Some(identity.token)
             && active.token == identity.workspace.token
             && active.dataset_id == identity.workspace.dataset_id

@@ -57,6 +57,13 @@ impl<C, S> Default for TabWorkspaceStore<C, S> {
 }
 
 impl<C, S: Clone> TabWorkspaceStore<C, S> {
+    /// Drop every cached workspace when its server authority changes.
+    pub fn clear(&mut self) {
+        self.cached.clear();
+        self.next_token = self.next_token.wrapping_add(1);
+        self.phase = RestorePhase::Idle;
+    }
+
     pub fn cache(&mut self, dataset: String, workspace: C) {
         self.cached.insert(dataset, workspace);
     }
@@ -262,5 +269,16 @@ mod tests {
             tabs.take_metadata_ready(),
             Some((token, "cells".into(), "cached"))
         );
+    }
+
+    #[test]
+    fn authority_change_drops_cached_tabs_and_invalidates_restore_tokens() {
+        let mut tabs = TabWorkspaceStore::<u32, &'static str>::default();
+        tabs.cache("cells".into(), 7);
+        let old = tabs.begin_open("cells".into(), Some("old server"));
+        tabs.clear();
+        assert_eq!(tabs.take_cached("cells"), None);
+        assert!(!tabs.metadata_ready(old, "cells", MetadataPart::Image));
+        assert!(matches!(tabs.phase(), RestorePhase::Idle));
     }
 }

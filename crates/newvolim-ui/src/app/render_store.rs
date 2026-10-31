@@ -100,6 +100,47 @@ impl RenderStore {
             ortho_panes: PerPlane::from_fn(|_| NodeRef::new()),
         }
     }
+
+    /// Rebind all decoded/rendered resources to a new server authority.
+    ///
+    /// Cache keys intentionally remain compact dataset-local identities. Replacing the complete
+    /// cache bundle here makes it impossible to reuse data from a previous origin accidentally.
+    pub fn reset_authority(self) {
+        self.socket_generation
+            .update_value(|generation| *generation = generation.wrapping_add(1));
+        if let Some(socket) = self.socket.get_value() {
+            let _ = socket.borrow().ws.close();
+        }
+        self.socket.set_value(None);
+        self.volume_lifecycle.update_value(ResourceLifecycle::reset);
+        self.volume_decode_generation
+            .update_value(|generation| *generation = generation.wrapping_add(1));
+        self.volume_preview_generation
+            .update_value(|generation| *generation = generation.wrapping_add(1));
+        self.browser_request.set_value(None);
+        self.volume_dirty.set_value(false);
+        self.ortho_dirty.set_value(false);
+        self.browser_dirty.set_value(false);
+        self.volume_wire_scene.set_value(None);
+        self.volume_presented_key.set(None);
+        self.volume_cached_frame.set_value(None);
+        self.volume_request_start.set_value(None);
+        self.volume_preview.set_value(false);
+        self.volume_interactive_raf_pending.set_value(false);
+        self.channel_inflight.set_value(false);
+        self.channel_dirty.set_value(None);
+        self.channel_tile_dirty.set_value(false);
+        self.settings_inflight.set_value(false);
+        self.settings_dirty.set_value(None);
+        self.chunk_cache
+            .set_value(Some(newvolim_residency::ChunkCache::new(CHUNK_CACHE_WORDS)));
+        self.raw_chunk_cache
+            .set_value(RawChunkCache::new(RAW_CHUNK_CACHE_BYTES));
+        self.label_tile_cache
+            .set_value(Rc::new(RefCell::new(RawLabelTileCache::default())));
+        self.source_plan_cache
+            .set_value(Rc::new(RefCell::new(RawSourcePlanCache::default())));
+    }
 }
 
 pub(super) struct PaneRenderSession<I: Send + Sync + 'static> {

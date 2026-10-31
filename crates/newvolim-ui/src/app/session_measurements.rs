@@ -214,10 +214,11 @@ impl Session {
     }
 
     pub(super) fn refresh_object_reviews(self) {
-        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
-        else {
+        let Some(identity) = self.workspace_request_identity() else {
             return;
         };
+        let dataset = identity.route_name.clone();
+        let origin = identity.origin.clone();
         for name in self
             .measurements
             .object_layers
@@ -226,9 +227,10 @@ impl Session {
             .map(|layer| layer.summary.name)
         {
             let url = object_review_url(&origin, &dataset, &name);
+            let identity = identity.clone();
             spawn_local(async move {
                 match get_json::<ReviewSummary>(&url).await {
-                    Ok(review) => {
+                    Ok(review) if self.accepts_workspace_request(&identity) => {
                         let changed = self
                             .measurements
                             .object_layers
@@ -239,7 +241,7 @@ impl Session {
                                 layer
                                     .review
                                     .as_ref()
-                                    .is_none_or(|old| old.revision != review.revision)
+                                    .is_none_or(|old| old.revision < review.revision)
                             });
                         if !changed {
                             return;
@@ -255,17 +257,22 @@ impl Session {
                         self.tile_generation
                             .update(|value| *value = value.wrapping_add(1));
                     }
-                    Err(message) => self.fail(format!("object review: {message}")),
+                    Ok(_) => {}
+                    Err(message) if self.accepts_workspace_request(&identity) => {
+                        self.fail(format!("object review: {message}"));
+                    }
+                    Err(_) => {}
                 }
             });
         }
     }
 
     pub(super) fn refresh_label_reviews(self) {
-        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
-        else {
+        let Some(identity) = self.workspace_request_identity() else {
             return;
         };
+        let dataset = identity.route_name.clone();
+        let origin = identity.origin.clone();
         let labels = self
             .features
             .segmentations
@@ -276,8 +283,12 @@ impl Session {
             .collect::<Vec<_>>();
         for name in labels {
             let url = label_review_url(&origin, &dataset, &name);
+            let identity = identity.clone();
             spawn_local(async move {
                 if let Ok(review) = get_json::<ReviewSummary>(&url).await {
+                    if !self.accepts_workspace_request(&identity) {
+                        return;
+                    }
                     let changed = self
                         .features
                         .label_layers
@@ -288,7 +299,7 @@ impl Session {
                             layer
                                 .review
                                 .as_ref()
-                                .is_none_or(|old| old.revision != review.revision)
+                                .is_none_or(|old| old.revision < review.revision)
                         });
                     if !changed {
                         return;
@@ -311,10 +322,11 @@ impl Session {
     /// have a map, for the periodic multi-client refresh). The revision is part of the tile URL,
     /// so a changed map redraws its tiles.
     pub(super) fn refresh_segment_maps(self, visible_only: bool) {
-        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
-        else {
+        let Some(identity) = self.workspace_request_identity() else {
             return;
         };
+        let dataset = identity.route_name.clone();
+        let origin = identity.origin.clone();
         let names = self
             .features
             .label_layers
@@ -325,24 +337,48 @@ impl Session {
             .collect::<Vec<_>>();
         for name in names {
             let url = segment_map_url(&origin, &dataset, &name);
+            let identity = identity.clone();
             spawn_local(async move {
                 if let Ok(status) = get_json::<SegmentMapStatus>(&url).await {
-                    self.set_segment_map_status(&name, status);
+                    if self.accepts_workspace_request(&identity) {
+                        self.commit_segment_map_status(&identity, &name, status);
+                    }
                 }
             });
         }
     }
 
-    pub(super) fn set_segment_map_status(self, name: &str, status: SegmentMapStatus) {
-        let changed = self
+    /// Commit a response only into the workspace which issued its request.
+    ///
+    /// Keeping the authority check at the write boundary makes it impossible for an async caller
+    /// to accidentally apply a same-named label response after the active dataset has changed.
+    pub(super) fn commit_segment_map_status(
+        self,
+        identity: &WorkspaceRequestIdentity,
+        name: &str,
+        status: SegmentMapStatus,
+    ) -> bool {
+        if !self.accepts_workspace_request(identity) {
+            return false;
+        }
+        let Some(current) = self
             .features
             .label_layers
             .get_untracked()
             .iter()
             .find(|layer| layer.summary.name == name)
-            .is_some_and(|layer| layer.segment_map.as_ref() != Some(&status));
-        if !changed {
-            return;
+            .map(|layer| layer.segment_map.clone())
+        else {
+            return false;
+        };
+        if current
+            .as_ref()
+            .is_some_and(|old| old.revision > status.revision)
+        {
+            return false;
+        }
+        if current.as_ref() == Some(&status) {
+            return true;
         }
         self.features.label_layers.update(|layers| {
             if let Some(layer) = layers.iter_mut().find(|layer| layer.summary.name == name) {
@@ -373,6 +409,7 @@ impl Session {
         });
         self.tile_generation
             .update(|value| *value = value.wrapping_add(1));
+        true
     }
 
     /// The label's segment map revision to put in tile URLs.
@@ -408,9 +445,10 @@ impl Session {
 
     /// Merge segments `a` and `b` of label `name` at the revision this client last saw.
     pub(super) fn merge_segments(self, name: String, a: u64, b: u64) {
-        let Some(dataset) = self.dataset.get_untracked() else {
+        let Some(identity) = self.workspace_request_identity() else {
             return;
         };
+        let dataset = identity.route_name.clone();
         let expected_revision = self
             .features
             .label_layers
@@ -430,19 +468,22 @@ impl Session {
                 b,
             };
             match post_json::<SegmentMapEditResponse, _>(&url, &request).await {
-                Ok(response) => self.set_segment_map_status(&name, response.status),
-                Err(message) => {
+                Ok(response) => {
+                    self.commit_segment_map_status(&identity, &name, response.status);
+                }
+                Err(message) if self.accepts_workspace_request(&identity) => {
                     self.fail(format!("merge {a} + {b}: {message}"));
                     self.refresh_segment_maps(false);
                 }
+                Err(_) => {}
             }
         });
     }
 
     /// Undo the latest live edit of label `name`'s segment map.
     pub(super) fn undo_segment_map(self, name: String) {
-        let (Some(dataset), Some(expected_revision)) = (
-            self.dataset.get_untracked(),
+        let (Some(identity), Some(expected_revision)) = (
+            self.workspace_request_identity(),
             self.features
                 .label_layers
                 .get_untracked()
@@ -452,6 +493,7 @@ impl Session {
         ) else {
             return;
         };
+        let dataset = identity.route_name.clone();
         let url = format!(
             "{}/undo",
             segment_map_url(&self.origin.get_untracked(), &dataset, &name)
@@ -463,11 +505,14 @@ impl Session {
             )
             .await
             {
-                Ok(response) => self.set_segment_map_status(&name, response.status),
-                Err(message) => {
+                Ok(response) => {
+                    self.commit_segment_map_status(&identity, &name, response.status);
+                }
+                Err(message) if self.accepts_workspace_request(&identity) => {
                     self.fail(format!("undo merge: {message}"));
                     self.refresh_segment_maps(false);
                 }
+                Err(_) => {}
             }
         });
     }
@@ -478,9 +523,10 @@ impl Session {
         ids: Vec<u64>,
         operation: ReviewOperation,
     ) {
-        let Some(dataset) = self.dataset.get_untracked() else {
+        let Some(identity) = self.workspace_request_identity() else {
             return;
         };
+        let dataset = identity.route_name.clone();
         let Some(layer) = self
             .features
             .label_layers
@@ -532,7 +578,7 @@ impl Session {
             )
             .await
             {
-                Ok(updated) => {
+                Ok(updated) if self.accepts_workspace_request(&identity) => {
                     self.features.label_layers.update(|layers| {
                         if let Some(layer) =
                             layers.iter_mut().find(|layer| layer.summary.name == name)
@@ -543,10 +589,12 @@ impl Session {
                     self.tile_generation
                         .update(|value| *value = value.wrapping_add(1));
                 }
-                Err(message) => {
+                Ok(_) => {}
+                Err(message) if self.accepts_workspace_request(&identity) => {
                     self.fail(message);
                     self.refresh_label_reviews();
                 }
+                Err(_) => {}
             }
         });
     }
@@ -557,9 +605,10 @@ impl Session {
         ids: Vec<u64>,
         operation: ReviewOperation,
     ) {
-        let Some(dataset) = self.dataset.get_untracked() else {
+        let Some(identity) = self.workspace_request_identity() else {
             return;
         };
+        let dataset = identity.route_name.clone();
         let Some(layer) = self
             .measurements
             .object_layers
@@ -602,7 +651,7 @@ impl Session {
             )
             .await
             {
-                Ok(updated) => {
+                Ok(updated) if self.accepts_workspace_request(&identity) => {
                     self.measurements.object_layers.update(|layers| {
                         if let Some(layer) =
                             layers.iter_mut().find(|layer| layer.summary.name == name)
@@ -623,11 +672,13 @@ impl Session {
                         self.measurements.review_undo_toast.set(None);
                     }
                 }
-                Err(message) => {
+                Ok(_) => {}
+                Err(message) if self.accepts_workspace_request(&identity) => {
                     self.fail(message);
                     self.refresh_object_reviews();
                     self.reload_object_layer(name);
                 }
+                Err(_) => {}
             }
         });
     }
@@ -874,12 +925,13 @@ impl Session {
     }
 
     pub(super) fn apply_gate_to_review(self, operation: GateReviewOperation) {
-        let (Some(dataset), Some(editor)) = (
-            self.dataset.get_untracked(),
+        let (Some(identity), Some(editor)) = (
+            self.workspace_request_identity(),
             self.measurements.gate_editor.get_untracked(),
         ) else {
             return;
         };
+        let dataset = identity.route_name.clone();
         let Some(review) = self
             .measurements
             .object_layers
@@ -902,11 +954,13 @@ impl Session {
             )
             .await
             {
-                Ok(evaluated) => evaluated,
-                Err(message) => {
+                Ok(evaluated) if self.accepts_workspace_request(&identity) => evaluated,
+                Ok(_) => return,
+                Err(message) if self.accepts_workspace_request(&identity) => {
                     self.fail(message);
                     return;
                 }
+                Err(_) => return,
             };
             if evaluated.review_revision != review.revision {
                 self.fail("Review state changed while evaluating the gate; try again.");
@@ -936,7 +990,7 @@ impl Session {
             )
             .await
             {
-                Ok(updated) => {
+                Ok(updated) if self.accepts_workspace_request(&identity) => {
                     self.measurements.object_layers.update(|layers| {
                         if let Some(layer) =
                             layers.iter_mut().find(|layer| layer.summary.name == name)
@@ -947,11 +1001,13 @@ impl Session {
                     self.reload_object_layer(name.clone());
                     self.request_gate_plot();
                 }
-                Err(message) => {
+                Ok(_) => {}
+                Err(message) if self.accepts_workspace_request(&identity) => {
                     self.fail(message);
                     self.refresh_object_reviews();
                     self.reload_object_layer(name);
                 }
+                Err(_) => {}
             }
         });
     }

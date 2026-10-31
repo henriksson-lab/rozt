@@ -83,6 +83,36 @@ impl JobStore {
         true
     }
 
+    /// Invalidate every network owner tied to the previous connection. On an authority change,
+    /// also drop server-owned projections so coincident job/model IDs cannot leak across servers.
+    pub(super) fn reset_authority(self, clear_projection: bool) {
+        self.socket_generation
+            .update_value(|generation| *generation = generation.wrapping_add(1));
+        if let Some(socket) = self.socket.get_value() {
+            let _ = socket.borrow().ws.close();
+        }
+        self.socket.set_value(None);
+        self.refresh_inflight.set_value(false);
+        self.pending_submission.set(None);
+        self.invalidate_selected_request();
+        if !clear_projection {
+            return;
+        }
+        self.projection.set_value(JobProjection::default());
+        self.jobs.set(Vec::new());
+        self.definitions.set(Vec::new());
+        self.output_roots.set(Vec::new());
+        self.new_kind.set(String::new());
+        self.selected.set(None);
+        self.selected_events.set(Vec::new());
+        self.selected_stdout.set(String::new());
+        self.selected_stderr.set(String::new());
+        self.diagnostics_loaded_for.set_value(None);
+        self.label_preview.set(None);
+        self.pyramid.set(None);
+        self.outputs_seen.set_value(HashSet::new());
+    }
+
     pub(super) fn finish_refresh(self) {
         self.refresh_inflight.set_value(false);
     }

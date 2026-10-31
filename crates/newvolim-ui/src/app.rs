@@ -167,8 +167,70 @@ const CHUNKS_PER_REQUEST: usize = 256;
 const PLANE_FETCH_SETTLE_MS: u32 = 12;
 const LABEL_TILE_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct SourcePlanLayerKey {
+    layer_id: u64,
+    instance_id: String,
+    dataset_id: String,
+    source_revision: String,
+    rotation_xyzw: [u64; 4],
+    translation_xyz: [u64; 3],
+    /// Display-neutral source manifests contain all channels. Presentation settings deliberately
+    /// do not participate in this key so WebGL-only LUT changes remain network-free.
+    channels: Vec<usize>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct SourcePlanKey {
+    origin: String,
+    dataset: String,
+    source_revision: String,
+    timepoint: u32,
+    levels: Vec<u32>,
+    layers: Vec<SourcePlanLayerKey>,
+}
+
+impl SourcePlanKey {
+    fn new(
+        origin: &str,
+        dataset: &str,
+        source_revision: &str,
+        timepoint: u32,
+        levels: Vec<u32>,
+        layers: &[LayerChannelSummary],
+    ) -> Self {
+        Self {
+            origin: origin.to_owned(),
+            dataset: dataset.to_owned(),
+            source_revision: source_revision.to_owned(),
+            timepoint,
+            levels,
+            layers: layers
+                .iter()
+                .filter(|layer| layer.visible)
+                .map(|layer| {
+                    let placement = layer.canonical_placement();
+                    SourcePlanLayerKey {
+                        layer_id: layer.layer_id,
+                        instance_id: layer.instance_id.clone(),
+                        dataset_id: layer.dataset_id.clone(),
+                        source_revision: layer.source_revision.clone(),
+                        rotation_xyzw: placement.rotation_xyzw.map(f64::to_bits),
+                        translation_xyz: placement.translation_xyz.map(f64::to_bits),
+                        channels: layer
+                            .channels
+                            .iter()
+                            .map(|channel| channel.source_index)
+                            .collect(),
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
 struct RawSourcePlanCache {
-    resources: ResourceCache<String, Arc<newvolim_residency::SourcePlan>>,
+    resources: ResourceCache<SourcePlanKey, Arc<newvolim_residency::SourcePlan>>,
 }
 
 impl Default for RawSourcePlanCache {
@@ -180,13 +242,13 @@ impl Default for RawSourcePlanCache {
 }
 
 impl RawSourcePlanCache {
-    fn get(&mut self, key: &str) -> Option<Arc<newvolim_residency::SourcePlan>> {
-        self.resources.get_cloned(&key.to_owned())
+    fn get(&mut self, key: &SourcePlanKey) -> Option<Arc<newvolim_residency::SourcePlan>> {
+        self.resources.get_cloned(key)
     }
 
     fn insert(
         &mut self,
-        key: String,
+        key: SourcePlanKey,
         plan: newvolim_residency::SourcePlan,
     ) -> Arc<newvolim_residency::SourcePlan> {
         let plan = Arc::new(plan);
@@ -1180,6 +1242,7 @@ struct DatasetWorkspaceCache {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct WorkspaceRequestIdentity {
+    origin: String,
     token: WorkspaceToken,
     route_name: String,
     workspace: DatasetWorkspaceIdentity,
@@ -1275,6 +1338,8 @@ pub struct Session {
     route: RouteStore,
     pub auth_session: RwSignal<Option<AuthSession>>,
     pub auth_checked: RwSignal<bool>,
+    /// Identifies the currently authoritative connect attempt, including A -> B -> A races.
+    connection_generation: StoredValue<u64>,
     job_store: JobStore,
     /// A dataset may publish a bookmark named `Default view` as its canonical multi-image
     /// presentation. Apply it only on a genuinely fresh open; cached tabs and explicit shared
@@ -1349,6 +1414,11 @@ mod session_analysis;
 mod session_lifecycle;
 
 impl Session {
+    fn accepts_connection(self, generation: u64, origin: &str) -> bool {
+        self.connection_generation.get_value() == generation
+            && self.origin.get_untracked() == origin
+    }
+
     /// Resolve the API origin from the entry box (or the page's own origin) and list datasets.
     pub fn connect(self) {
         let location = window().location();
@@ -1358,17 +1428,42 @@ impl Session {
             Ok(origin) => origin,
             Err(message) => return self.fail(message),
         };
+        let previous_origin = self.origin.get_untracked();
+        let authority_changed = !previous_origin.is_empty() && previous_origin != origin;
+        if authority_changed {
+            if !self.close_inner(false) {
+                return;
+            }
+            self.tab_workspaces.update_value(TabWorkspaceStore::clear);
+            self.image_resources
+                .set_value(DatasetResourcePool::default());
+            self.pending_image_view.set_value(None);
+            self.open_datasets.set(Vec::new());
+            self.render.reset_authority();
+            self.auth_session.set(None);
+            self.segmentation.models.set(Vec::new());
+            self.segmentation.model_revision_id.set(None);
+        }
+        self.job_store.reset_authority(authority_changed);
+        let connection_generation = self
+            .connection_generation
+            .get_value()
+            .wrapping_add(1)
+            .max(1);
+        self.connection_generation.set_value(connection_generation);
         self.origin.set(origin.clone());
         self.error.set(None);
         self.auth_checked.set(false);
         self.status.set(format!("Connecting to {origin}…"));
         spawn_local(async move {
             let auth = match get_json::<AuthSession>(&auth_session_url(&origin)).await {
-                Ok(auth) => auth,
-                Err(message) => {
+                Ok(auth) if self.accepts_connection(connection_generation, &origin) => auth,
+                Ok(_) => return,
+                Err(message) if self.accepts_connection(connection_generation, &origin) => {
                     self.auth_checked.set(true);
                     return self.fail(message);
                 }
+                Err(_) => return,
             };
             self.auth_session.set(Some(auth.clone()));
             self.auth_checked.set(true);
@@ -1378,7 +1473,7 @@ impl Session {
             }
             self.open_jobs_socket();
             match get_json::<Vec<SegmentationModelRevision>>(&models_url(&origin)).await {
-                Ok(models) => {
+                Ok(models) if self.accepts_connection(connection_generation, &origin) => {
                     let selected = self.segmentation.model_revision_id.get_untracked();
                     if !selected
                         .as_ref()
@@ -1397,16 +1492,18 @@ impl Session {
                     }
                     self.segmentation.models.set(models);
                 }
-                Err(message) => {
+                Ok(_) => return,
+                Err(message) if self.accepts_connection(connection_generation, &origin) => {
                     self.segmentation.models.set(Vec::new());
                     self.segmentation.model_revision_id.set(None);
                     self.fail(message);
                     return;
                 }
+                Err(_) => return,
             }
             self.status.set(format!("Listing datasets at {origin}…"));
             match get_json::<DatasetList>(&datasets_url(&origin)).await {
-                Ok(list) => {
+                Ok(list) if self.accepts_connection(connection_generation, &origin) => {
                     self.status
                         .set(format!("{} datasets at {origin}", list.entries.len()));
                     let wanted_route =
@@ -1417,7 +1514,11 @@ impl Session {
                         self.status.set("Opening shared view…".into());
                         match get_json::<SharedView>(&shared_view_url(&origin, &token)).await {
                             Ok(shared)
-                                if self.datasets.get_untracked().contains(&shared.dataset_id) =>
+                                if self.accepts_connection(connection_generation, &origin)
+                                    && self
+                                        .datasets
+                                        .get_untracked()
+                                        .contains(&shared.dataset_id) =>
                             {
                                 let dataset = shared.dataset_id.clone();
                                 self.presentation
@@ -1425,9 +1526,18 @@ impl Session {
                                     .set_value(Some(shared));
                                 self.open(dataset);
                             }
-                            Ok(_) => self
-                                .fail("The shared view's dataset is not configured on this server"),
-                            Err(message) => self.fail(message),
+                            Ok(_) if self.accepts_connection(connection_generation, &origin) => {
+                                self.fail(
+                                    "The shared view's dataset is not configured on this server",
+                                )
+                            }
+                            Ok(_) => return,
+                            Err(message)
+                                if self.accepts_connection(connection_generation, &origin) =>
+                            {
+                                self.fail(message)
+                            }
+                            Err(_) => return,
                         }
                     } else {
                         let valid_route = if wanted_route.page == WorkspacePage::Dataset
@@ -1443,7 +1553,11 @@ impl Session {
                         self.restore_workspace_route(valid_route);
                     }
                 }
-                Err(message) => self.fail(message),
+                Ok(_) => {}
+                Err(message) if self.accepts_connection(connection_generation, &origin) => {
+                    self.fail(message)
+                }
+                Err(_) => {}
             }
         });
     }
@@ -3695,6 +3809,20 @@ mod analysis_display_tests {
         assert_eq!(windows[&(0, 1)], [12.0, 90.0]);
         assert_eq!(merged[0].channels[2].color_srgb, [255, 0, 0]);
         assert_eq!(windows[&(0, 2)], [2.0, 8.0]);
+    }
+
+    #[test]
+    fn source_plan_identity_includes_server_and_canonical_placement() {
+        let base = layer(vec![channel(0, Some("DAPI"), [0, 0, 255], [0.0, 255.0])]);
+        let first = SourcePlanKey::new("https://one", "image", "r1", 0, vec![0], &[base.clone()]);
+        let different_server =
+            SourcePlanKey::new("https://two", "image", "r1", 0, vec![0], &[base.clone()]);
+        let mut moved = base;
+        moved.transform.translation[0] = 12.5;
+        let different_placement =
+            SourcePlanKey::new("https://one", "image", "r1", 0, vec![0], &[moved]);
+        assert_ne!(first, different_server);
+        assert_ne!(first, different_placement);
     }
 }
 

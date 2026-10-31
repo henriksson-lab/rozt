@@ -169,11 +169,6 @@ use tower_http::{
 /// Bounds a single unauthenticated loopback frame request before it reaches the renderer.
 const MAX_FRAME_PIXELS: u64 = 16 * 1024 * 1024;
 
-/// There is still only one non-cancellable Palace render at a time, but one noisy WebSocket
-/// client must not evict another client's newest pending view. Bound the number of independently
-/// retained sessions so this protection cannot become an unbounded queue.
-const MAX_PENDING_SESSIONS: usize = 8;
-const PENDING_SESSION_LIMIT_MESSAGE: &str = "render session queue is full; retry the newest view";
 static MOVIE_THUMBNAIL_RENDER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static SCIENTIFIC_SESSION_STORE: OnceLock<SessionStore> = OnceLock::new();
 
@@ -3449,8 +3444,6 @@ impl NgffNodeClassifier {
 
 mod render_routes;
 #[cfg(test)]
-use render_routes::admit_pending;
-#[cfg(test)]
 use render_routes::close_render_session;
 #[cfg(test)]
 use render_routes::dataset_xyz_extent;
@@ -3467,9 +3460,6 @@ use render_routes::session_object_markers;
 #[cfg(test)]
 use render_routes::validate_frame_extent;
 use render_routes::validate_render_extent;
-use render_routes::SESSION_CLOSED_MESSAGE;
-#[cfg(test)]
-use render_routes::SUPERSEDED_MESSAGE;
 
 struct SocketRenderCompletion {
     generation: u64,
@@ -3610,6 +3600,10 @@ pub(crate) fn prepare_frozen_scientific_scene(
 
 mod pending_jobs;
 use pending_jobs::PendingJobs;
+#[cfg(test)]
+use pending_jobs::{
+    MAX_PENDING_SESSIONS, PENDING_SESSION_LIMIT_MESSAGE, SESSION_CLOSED_MESSAGE, SUPERSEDED_MESSAGE,
+};
 
 #[cfg(test)]
 mod tests;

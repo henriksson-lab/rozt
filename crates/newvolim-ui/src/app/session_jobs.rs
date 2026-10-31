@@ -7,6 +7,7 @@ impl Session {
             return;
         }
         let origin = self.origin.get_untracked();
+        let connection_generation = self.connection_generation.get_value();
         spawn_local(async move {
             let definitions =
                 get_json::<Vec<JobDefinitionSummary>>(&job_definitions_url(&origin)).await;
@@ -17,6 +18,9 @@ impl Session {
             // Fetch volatile summaries last. Definitions, the catalog and models can take much
             // longer, and an early job snapshot must not overwrite newer websocket state.
             let projection = get_json::<JobProjectionEvent>(&job_projection_url(&origin)).await;
+            if !self.accepts_connection(connection_generation, &origin) {
+                return;
+            }
             match (projection, definitions, output_roots, datasets, models) {
                 (Ok(projection), Ok(definitions), Ok(output_roots), Ok(datasets), Ok(models)) => {
                     let jobs = self
@@ -67,7 +71,11 @@ impl Session {
                                 )
                                 .await
                                 {
-                                    self.job_store.label_preview.set(Some(preview));
+                                    if self.accepts_connection(connection_generation, &origin) {
+                                        self.job_store.label_preview.set(Some(preview));
+                                    } else {
+                                        return;
+                                    }
                                 }
                             }
                             self.tile_generation
@@ -198,7 +206,9 @@ impl Session {
         if let Some(socket) = self.job_store.socket.get_value() {
             let _ = socket.borrow().ws.close();
         }
-        let url = jobs_socket_url(&self.origin.get_untracked());
+        let origin = self.origin.get_untracked();
+        let connection_generation = self.connection_generation.get_value();
+        let url = jobs_socket_url(&origin);
         let Ok(ws) = web_sys::WebSocket::new(&url) else {
             return;
         };
@@ -212,7 +222,13 @@ impl Session {
         let on_open = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {});
         ws.set_onopen(Some(on_open.as_ref().unchecked_ref()));
         closures.push(on_open);
+        let message_origin = origin.clone();
         let on_message = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
+            if self.job_store.socket_generation.get_value() != generation
+                || !self.accepts_connection(connection_generation, &message_origin)
+            {
+                return;
+            }
             let Ok(event) = event.dyn_into::<web_sys::MessageEvent>() else {
                 return;
             };
@@ -231,9 +247,11 @@ impl Session {
                 return;
             }
             self.job_store.socket.set_value(None);
+            let origin = origin.clone();
             spawn_local(async move {
                 gloo_timers::future::TimeoutFuture::new(1_500).await;
                 if self.job_store.socket_generation.get_value() == generation
+                    && self.accepts_connection(connection_generation, &origin)
                     && self
                         .auth_session
                         .get_untracked()

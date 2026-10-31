@@ -148,6 +148,7 @@ impl Session {
             )),
             auth_session: RwSignal::new(None),
             auth_checked: RwSignal::new(false),
+            connection_generation: StoredValue::new(0),
             job_store: JobStore::new(),
             image_resources: StoredValue::new(DatasetResourcePool::default()),
             next_pane_id: StoredValue::new(128),
@@ -557,6 +558,7 @@ impl Session {
             .propagation_generation
             .update_value(|value| *value = value.wrapping_add(1));
         self.measurements.line_profile.set(None);
+        self.measurements.proofread.set(ProofreadState::default());
         self.measurements.gate_editor.set(None);
         self.measurements.gate_polygon_draft.set(Vec::new());
         self.measurements.object_context_menu.set(None);

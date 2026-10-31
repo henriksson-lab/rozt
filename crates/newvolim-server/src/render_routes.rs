@@ -1,5 +1,6 @@
 // Extracted mechanically by rust-refactor; replace this compatibility import with explicit dependencies.
 use super::*;
+use crate::pending_jobs::{PENDING_SESSION_LIMIT_MESSAGE, SUPERSEDED_MESSAGE};
 
 pub(super) async fn render_frame(
     State(state): State<AppState>,
@@ -837,10 +838,6 @@ async fn send_socket_error(
         .await
 }
 
-pub(super) const SUPERSEDED_MESSAGE: &str = "superseded by a newer frame request";
-
-pub(super) const SESSION_CLOSED_MESSAGE: &str = "frame session closed";
-
 /// Owns the Palace admission boundary. Exactly one job may be in its serialized GPU stage, while
 /// one preceding job may finish CPU overlays/encoding concurrently. Pending work remains
 /// latest-only per session and interactive presentation outranks background refinement.
@@ -906,7 +903,7 @@ pub(super) async fn render_dispatcher(
                         palace_native.clone(),
                     );
                     } else {
-                        admit_pending(&mut pending, job);
+                        pending.admit(job);
                     }
                 }
                 Some(RenderDispatchCommand::Close(session_id)) => {
@@ -1252,37 +1249,6 @@ pub(super) fn dataset_xyz_extent(root: &Path) -> Result<[u32; 3], String> {
             .ok_or_else(|| format!("{name} axis does not have a nonzero u32 extent"))?;
     }
     Ok(xyz)
-}
-
-/// Admit a frame as the one newest pending request for its session. Existing sessions retain
-/// their FIFO turn; a new session is rejected once the fixed cross-client queue is full.
-pub(super) fn admit_pending(pending: &mut PendingJobs, job: FrameJob) {
-    let session_id = job.session_id;
-    if let Some(existing) = pending.by_session.get(&session_id) {
-        if job.request_generation < existing.request_generation {
-            let _ = job.response.send(Err(SUPERSEDED_MESSAGE.to_owned()));
-            return;
-        }
-        // Background convergence may never displace an already queued presentation. Conversely,
-        // any fresh camera presentation replaces refinement immediately.
-        if job.render_work == VolumeRenderWork::Refine
-            && existing.render_work != VolumeRenderWork::Refine
-        {
-            let _ = job.response.send(Err(SUPERSEDED_MESSAGE.to_owned()));
-            return;
-        }
-    }
-    if let Some(replaced) = pending.by_session.remove(&session_id) {
-        pending.by_session.insert(session_id, job);
-        let _ = replaced.response.send(Err(SUPERSEDED_MESSAGE.to_owned()));
-    } else if pending.by_session.len() < MAX_PENDING_SESSIONS {
-        pending.by_session.insert(session_id, job);
-        pending.order.push_back(session_id);
-    } else {
-        let _ = job
-            .response
-            .send(Err(PENDING_SESSION_LIMIT_MESSAGE.to_owned()));
-    }
 }
 
 pub(super) fn validate_frame_extent(width: u32, height: u32) -> Result<(), String> {

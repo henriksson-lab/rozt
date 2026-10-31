@@ -1964,10 +1964,10 @@ async fn newest_pending_request_replaces_only_its_own_session() {
     let (same_session_sender, _same_session_receiver) = oneshot::channel();
     let (other_session_sender, mut other_session_receiver) = oneshot::channel();
     let mut pending = PendingJobs::default();
-    admit_pending(&mut pending, test_job(3, first_sender));
-    admit_pending(&mut pending, test_job(4, other_session_sender));
+    pending.admit(test_job(3, first_sender));
+    pending.admit(test_job(4, other_session_sender));
 
-    admit_pending(&mut pending, test_job(3, same_session_sender));
+    pending.admit(test_job(3, same_session_sender));
 
     assert!(matches!(
         first_receiver.await.unwrap(),
@@ -1985,12 +1985,12 @@ async fn pending_admission_uses_camera_generation_not_task_arrival_order() {
     let (new_sender, _new_receiver) = oneshot::channel();
     let mut newer = test_job(7, new_sender);
     newer.request_generation = 20;
-    admit_pending(&mut pending, newer);
+    pending.admit(newer);
 
     let (old_sender, old_receiver) = oneshot::channel();
     let mut older = test_job(7, old_sender);
     older.request_generation = 2;
-    admit_pending(&mut pending, older);
+    pending.admit(older);
 
     assert!(matches!(
         old_receiver.await.unwrap(),
@@ -2007,7 +2007,7 @@ async fn pending_admission_uses_camera_generation_not_task_arrival_order() {
 async fn closing_render_session_prunes_pending_work_explicitly() {
     let (sender, receiver) = oneshot::channel();
     let mut pending = PendingJobs::default();
-    admit_pending(&mut pending, test_job(42, sender));
+    pending.admit(test_job(42, sender));
     let mut latest = HashMap::from([(SessionId(42), 17), (SessionId(7), 3)]);
     close_render_session(&mut latest, &mut pending, SessionId(42));
     assert_eq!(latest, HashMap::from([(SessionId(7), 3)]));
@@ -2023,32 +2023,31 @@ async fn closing_render_session_prunes_pending_work_explicitly() {
 async fn pending_interaction_outranks_settled_work_and_refinement_cannot_replace_it() {
     let mut pending = PendingJobs::default();
     let (settled_sender, _settled_receiver) = oneshot::channel();
-    admit_pending(&mut pending, test_job(1, settled_sender));
+    pending.admit(test_job(1, settled_sender));
 
     let (rejected_refine_sender, rejected_refine_receiver) = oneshot::channel();
-    admit_pending(
-        &mut pending,
-        test_job_with_work(1, VolumeRenderWork::Refine, rejected_refine_sender),
-    );
+    pending.admit(test_job_with_work(
+        1,
+        VolumeRenderWork::Refine,
+        rejected_refine_sender,
+    ));
     assert!(matches!(
         rejected_refine_receiver.await.unwrap(),
         Err(message) if message == SUPERSEDED_MESSAGE
     ));
 
     let (refine_sender, _refine_receiver) = oneshot::channel();
-    admit_pending(
-        &mut pending,
-        test_job_with_work(2, VolumeRenderWork::Refine, refine_sender),
-    );
+    pending.admit(test_job_with_work(
+        2,
+        VolumeRenderWork::Refine,
+        refine_sender,
+    ));
     let (interactive_sender, _interactive_receiver) = oneshot::channel();
-    admit_pending(
-        &mut pending,
-        test_job_with_work(
-            3,
-            VolumeRenderWork::Present(VolumeRenderIntent::Interactive),
-            interactive_sender,
-        ),
-    );
+    pending.admit(test_job_with_work(
+        3,
+        VolumeRenderWork::Present(VolumeRenderIntent::Interactive),
+        interactive_sender,
+    ));
 
     assert_eq!(pending.take_next().unwrap().session_id, SessionId(3));
     assert_eq!(pending.take_next().unwrap().session_id, SessionId(1));
@@ -2060,10 +2059,10 @@ async fn pending_session_bound_rejects_a_new_session_without_evicting_another() 
     let mut pending = PendingJobs::default();
     for session_id in 0..MAX_PENDING_SESSIONS as u64 {
         let (sender, _receiver) = oneshot::channel();
-        admit_pending(&mut pending, test_job(session_id, sender));
+        pending.admit(test_job(session_id, sender));
     }
     let (sender, receiver) = oneshot::channel();
-    admit_pending(&mut pending, test_job(99, sender));
+    pending.admit(test_job(99, sender));
 
     assert!(matches!(
         receiver.await.unwrap(),
