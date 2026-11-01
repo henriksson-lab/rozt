@@ -202,14 +202,29 @@ pub(super) async fn get_collection_object_crop(
 ) -> Result<BinaryRouteResponse<endpoints::LegacyCollectionsObjectCrop>, CanonicalApiError> {
     let id = path.id;
     let collection_id = newvolim_protocol::CollectionId(id);
+    let catalog = state.collection_catalog()?;
+    let manifest = catalog
+        .manifest(&collection_id)
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?
+        .ok_or((StatusCode::NOT_FOUND, "collection not found".into()))?;
+    let authority = manifest
+        .sources
+        .iter()
+        .find(|source| {
+            source.dataset_id.0 == query.dataset_id
+                && source.table_id.0 == query.table_id
+                && source.identity_domain.0 == query.identity_domain
+                && source.revision == query.source_revision
+        })
+        .and_then(|source| source.authority.clone());
     let object = newvolim_protocol::ObjectRef {
+        authority,
         dataset_id: newvolim_protocol::DatasetId(query.dataset_id),
         table_id: newvolim_protocol::ObjectTableId(query.table_id),
         identity_domain: newvolim_protocol::IdentityDomain(query.identity_domain),
         object_id: query.object_id,
         timepoint: query.timepoint,
     };
-    let catalog = state.collection_catalog()?;
     let located = catalog
         .locate(&collection_id, &object)
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?
@@ -220,10 +235,6 @@ pub(super) async fn get_collection_object_crop(
             "the collection changed after this crop was requested; select the object again".into(),
         )));
     }
-    let manifest = catalog
-        .manifest(&collection_id)
-        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?
-        .ok_or((StatusCode::NOT_FOUND, "collection not found".into()))?;
     if manifest.provenance.created_at_ms != query.collection_created_at_ms {
         return Err(CanonicalApiError::from((
             StatusCode::CONFLICT,

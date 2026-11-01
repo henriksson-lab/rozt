@@ -170,6 +170,220 @@ impl RetainedDirectory {
         }
     }
 
+    /// Read a direct regular-file child through this directory capability. Symlinks are rejected.
+    #[cfg(unix)]
+    pub(crate) fn read_child(&self, name: &std::ffi::OsStr) -> Result<Vec<u8>, String> {
+        let name = Self::child_name(name)?;
+        let fd = unsafe {
+            libc::openat(
+                self.file.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "open capability child: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes)
+            .map_err(|error| format!("read capability child: {error}"))?;
+        Ok(bytes)
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn read_child(&self, _name: &std::ffi::OsStr) -> Result<Vec<u8>, String> {
+        Err("secure fd-relative reads are unsupported on this platform".into())
+    }
+
+    #[cfg(unix)]
+    fn identity(&self) -> Result<(u64, u64), String> {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe { libc::fstat(self.file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+            return Err(format!(
+                "inspect directory capability: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let stat = unsafe { stat.assume_init() };
+        Ok((stat.st_dev, stat.st_ino))
+    }
+
+    #[cfg(unix)]
+    fn child_identity(&self, name: &std::ffi::OsStr) -> Result<(u64, u64), String> {
+        let name = Self::child_name(name)?;
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe {
+            libc::fstatat(
+                self.file.as_raw_fd(),
+                name.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(format!(
+                "inspect capability child: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let stat = unsafe { stat.assume_init() };
+        Ok((stat.st_dev, stat.st_ino))
+    }
+
+    /// Move a directory child to an unpredictable sibling name, then prove that the moved entry
+    /// is the same inode as the retained descriptor. Callers verify ownership before this step;
+    /// after it, deletion no longer depends on a user-controlled pathname.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn quarantine_child_directory(
+        &self,
+        name: &std::ffi::OsStr,
+    ) -> Result<(std::ffi::OsString, Self), String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_QUARANTINE: AtomicU64 = AtomicU64::new(1);
+        let child = self.descendant(Path::new(name), false)?;
+        let quarantine = std::ffi::OsString::from(format!(
+            ".rozt-delete-{}-{}",
+            std::process::id(),
+            NEXT_QUARANTINE.fetch_add(1, Ordering::Relaxed)
+        ));
+        self.rename_child_to(name, self, &quarantine)?;
+        if self.child_identity(&quarantine)? != child.identity()? {
+            let _ = self.rename_child_to(&quarantine, self, name);
+            return Err("cleanup target changed while it was being claimed".into());
+        }
+        Ok((quarantine, child))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn quarantine_child_directory(
+        &self,
+        _name: &std::ffi::OsStr,
+    ) -> Result<(std::ffi::OsString, Self), String> {
+        Err("secure fd-relative quarantine is unsupported on this platform".into())
+    }
+
+    /// Recursively unlink entries relative to retained descriptors. Directory children are
+    /// opened with `O_NOFOLLOW` and identity-checked before their final `unlinkat`, so a symlink or
+    /// rename swap cannot redirect cleanup outside the claimed tree.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn remove_contents(&self) -> Result<(), String> {
+        let mut names = std::fs::read_dir(self.anchored_path())
+            .map_err(|error| format!("enumerate claimed cleanup tree: {error}"))?
+            .map(|entry| {
+                entry
+                    .map(|entry| entry.file_name())
+                    .map_err(|error| error.to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        names.sort();
+        for name in names {
+            let child_name = Self::child_name(&name)?;
+            let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+            if unsafe {
+                libc::fstatat(
+                    self.file.as_raw_fd(),
+                    child_name.as_ptr(),
+                    stat.as_mut_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound {
+                    continue;
+                }
+                return Err(format!(
+                    "inspect claimed cleanup child: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let stat = unsafe { stat.assume_init() };
+            if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
+                let child = self.descendant(Path::new(&name), false)?;
+                child.remove_contents()?;
+                if self.child_identity(&name)? != child.identity()? {
+                    return Err("cleanup child changed before directory removal".into());
+                }
+                if unsafe {
+                    libc::unlinkat(
+                        self.file.as_raw_fd(),
+                        child_name.as_ptr(),
+                        libc::AT_REMOVEDIR,
+                    )
+                } != 0
+                {
+                    return Err(format!(
+                        "remove claimed cleanup directory: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+            } else if unsafe { libc::unlinkat(self.file.as_raw_fd(), child_name.as_ptr(), 0) } != 0
+            {
+                return Err(format!(
+                    "remove claimed cleanup file: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn remove_contents(&self) -> Result<(), String> {
+        Err("secure fd-relative recursive cleanup is unsupported on this platform".into())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn remove_empty_child_if_same(
+        &self,
+        name: &std::ffi::OsStr,
+        child: &Self,
+    ) -> Result<(), String> {
+        if self.child_identity(name)? != child.identity()? {
+            return Err("claimed cleanup directory identity changed".into());
+        }
+        let name = Self::child_name(name)?;
+        if unsafe { libc::unlinkat(self.file.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } == 0
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "remove claimed cleanup root: {}",
+                std::io::Error::last_os_error()
+            ))
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn remove_empty_child_if_same(
+        &self,
+        _name: &std::ffi::OsStr,
+        _child: &Self,
+    ) -> Result<(), String> {
+        Err("secure fd-relative directory removal is unsupported on this platform".into())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn remove_child_file(&self, name: &std::ffi::OsStr) -> Result<(), String> {
+        let name = Self::child_name(name)?;
+        if unsafe { libc::unlinkat(self.file.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "remove capability child file: {}",
+                std::io::Error::last_os_error()
+            ))
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn remove_child_file(&self, _name: &std::ffi::OsStr) -> Result<(), String> {
+        Err("secure fd-relative file removal is unsupported on this platform".into())
+    }
+
     /// An anchored pathname for APIs which cannot consume directory descriptors directly. Linux
     /// resolves `/proc/self/fd/N` to the retained directory object, not its replaceable old path.
     #[cfg(target_os = "linux")]
@@ -286,5 +500,30 @@ mod tests {
             )
             .is_err());
         assert!(inside.child_exists(std::ffi::OsStr::new("source")).unwrap());
+    }
+
+    #[test]
+    fn quarantined_recursive_removal_stays_inside_retained_tree() {
+        let temporary = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("keep"), b"outside").unwrap();
+        let owned = temporary.path().join("owned");
+        std::fs::create_dir_all(owned.join("nested")).unwrap();
+        std::fs::write(owned.join("nested/data"), b"owned").unwrap();
+        std::os::unix::fs::symlink(outside.path(), owned.join("outside-link")).unwrap();
+
+        let root = RetainedDirectory::open(temporary.path()).unwrap();
+        let (quarantine, child) = root
+            .quarantine_child_directory(std::ffi::OsStr::new("owned"))
+            .unwrap();
+        child.remove_contents().unwrap();
+        root.remove_empty_child_if_same(&quarantine, &child)
+            .unwrap();
+
+        assert!(!temporary.path().join("owned").exists());
+        assert_eq!(
+            std::fs::read(outside.path().join("keep")).unwrap(),
+            b"outside"
+        );
     }
 }

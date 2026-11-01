@@ -150,6 +150,17 @@ pub struct DatasetRecord {
     pub legacy_names: Vec<String>,
 }
 
+impl DatasetRecord {
+    /// Exact immutable pixel-source revision used by descriptors and chunk identities.
+    pub fn source_revision(&self) -> String {
+        format!(
+            "dataset-v{};{}",
+            self.publication_version.get(),
+            self.fingerprint
+        )
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DatasetList {

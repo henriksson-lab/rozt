@@ -1,6 +1,6 @@
 use super::MAX_SOCKET_REQUEST_BYTES;
 use super::{
-    canonical_internal, endpoints, header, job_store, object_table_revision,
+    bounded_storage, canonical_internal, endpoints, header, job_store, object_table_revision,
     protocol_metadata_document, resolved_image_group, scoped_blocking, AnnotationLayer, AppState,
     AxumPath, BTreeMap, BinaryRouteResponse, Body, Bytes, CanonicalApiError, CompatibilityIssue,
     CompatibleJobDefinition, CompatibleJobDefinitions, CompatibleJobDefinitionsRequest,
@@ -727,9 +727,11 @@ pub(super) async fn create_job_launch_draft(
         },
     )
     .await?;
-    state
-        .jobs
-        .create_launch_draft(&identity.0, request, compatibility)
+    let jobs = state.jobs.clone();
+    let owner = identity.0;
+    bounded_storage(move || jobs.create_launch_draft(&owner, request, compatibility))
+        .await
+        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
         .map(|draft| (StatusCode::CREATED, Json(draft)))
         .map_err(|message| CanonicalApiError::from((StatusCode::BAD_REQUEST, message)))
 }
@@ -800,9 +802,11 @@ pub(super) async fn patch_job_launch_draft(
         },
     )
     .await?;
-    state
-        .jobs
-        .patch_launch_draft(&identity.0, &id, patch, compatibility)
+    let jobs = state.jobs.clone();
+    let owner = identity.0;
+    bounded_storage(move || jobs.patch_launch_draft(&owner, &id, patch, compatibility))
+        .await
+        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
         .map(Json)
         .map_err(|message| CanonicalApiError::from((StatusCode::CONFLICT, message)))
 }
@@ -813,9 +817,11 @@ pub(super) async fn delete_job_launch_draft(
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<StatusCode, CanonicalApiError> {
     let id = path.id;
-    state
-        .jobs
-        .delete_launch_draft(&identity.0, &id)
+    let jobs = state.jobs.clone();
+    let owner = identity.0;
+    bounded_storage(move || jobs.delete_launch_draft(&owner, &id))
+        .await
+        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
         .map(|()| StatusCode::NO_CONTENT)
         .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
 }
@@ -934,6 +940,15 @@ fn batch_requests(
         )));
     }
     let (_, _, mode) = job_contracts(&definition.id)?;
+    if mode == JobBatchMode::MapEach && datasets.len() > JobStore::MAX_BATCH_JOBS {
+        return Err(CanonicalApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "a batch may create at most {} jobs",
+                JobStore::MAX_BATCH_JOBS
+            ),
+        ));
+    }
     let output_placement = submission.output.clone();
     let requests = match mode {
         JobBatchMode::MapEach => datasets
@@ -1016,7 +1031,45 @@ fn batch_requests(
 pub(super) async fn submit_job_batch(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
-    Json(mut submission): Json<JobBatchSubmission>,
+    Json(submission): Json<JobBatchSubmission>,
+) -> Result<(StatusCode, Json<JobBatchSubmissionResult>), CanonicalApiError> {
+    // The coordinator owns every admission capability and journal transition. Disconnecting or
+    // timing out the HTTP request drops only this JoinHandle; Tokio continues the owned task to a
+    // durable commit or rollback boundary.
+    let recovery = state.jobs.clone();
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+    // The supervisor is independently owned too: dropping the HTTP future drops only the result
+    // receiver. It still observes coordinator panic and reconciles its durable journal live.
+    tokio::spawn(async move {
+        let result = match tokio::spawn(coordinate_job_batch(state, identity, submission)).await {
+            Ok(result) => result,
+            Err(error) => {
+                let recovery_error =
+                    bounded_storage(move || recovery.recover_incomplete_batch_admissions())
+                        .await
+                        .err()
+                        .map(|message| format!("; live reconciliation also failed: {message}"))
+                        .unwrap_or_default();
+                Err(CanonicalApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("batch admission coordinator stopped: {error}{recovery_error}"),
+                ))
+            }
+        };
+        let _ = result_tx.send(result);
+    });
+    result_rx.await.map_err(|_| {
+        CanonicalApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "batch admission supervisor stopped".to_owned(),
+        )
+    })?
+}
+
+async fn coordinate_job_batch(
+    state: AppState,
+    identity: Identity,
+    mut submission: JobBatchSubmission,
 ) -> Result<(StatusCode, Json<JobBatchSubmissionResult>), CanonicalApiError> {
     pin_current_dataset_versions(&state, &mut submission.inputs)?;
     if submission.launch_draft_id.is_some() != submission.launch_draft_revision.is_some() {
@@ -1074,6 +1127,27 @@ pub(super) async fn submit_job_batch(
             )
         })
         .collect::<Vec<_>>();
+    let planned_child_ids = planned_children
+        .iter()
+        .map(|child| child.0.clone())
+        .collect::<Vec<_>>();
+    state
+        .jobs
+        .claim_batch_capacity(&identity.0, &planned_child_ids)
+        .map_err(|message| CanonicalApiError::new(StatusCode::TOO_MANY_REQUESTS, message))?;
+    struct CapacityRelease {
+        jobs: JobStore,
+        ids: Vec<String>,
+    }
+    impl Drop for CapacityRelease {
+        fn drop(&mut self) {
+            self.jobs.release_batch_capacity(&self.ids);
+        }
+    }
+    let _capacity_release = CapacityRelease {
+        jobs: state.jobs.clone(),
+        ids: planned_child_ids.clone(),
+    };
     let planned_output_reservations = planned_children
         .iter()
         .zip(&requests)
@@ -1085,24 +1159,28 @@ pub(super) async fn submit_job_batch(
             ))
         })
         .collect::<Result<Vec<_>, CanonicalApiError>>()?;
-    state
-        .jobs
-        .reserve_batch_outputs(&planned_output_reservations)
-        .map_err(|message| CanonicalApiError::new(StatusCode::CONFLICT, message))?;
-    let planned_child_ids = planned_children
-        .iter()
-        .map(|child| child.0.clone())
-        .collect::<Vec<_>>();
-    let admission = match state.jobs.begin_batch_admission(
-        &identity.0,
-        &submission.definition_id.0,
-        submission.definition_version.0,
-        mode,
-        planned_children.clone(),
-    ) {
+    // The Preparing journal must precede every durable reservation so live/startup recovery knows
+    // the complete owner set for any side effect the coordinator can leave behind.
+    let admission_jobs = state.jobs.clone();
+    let admission_owner = identity.0.clone();
+    let admission_definition = submission.definition_id.0.clone();
+    let admission_version = submission.definition_version.0;
+    let admission_children = planned_children.clone();
+    let admission = match bounded_storage(move || {
+        admission_jobs.begin_batch_admission(
+            &admission_owner,
+            &admission_definition,
+            admission_version,
+            mode,
+            admission_children,
+        )
+    })
+    .await
+    .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
+    {
         Ok(admission) => admission,
         Err(message) => {
-            state
+            let _ = state
                 .jobs
                 .release_batch_output_reservations(&planned_child_ids);
             return Err(CanonicalApiError::new(
@@ -1111,6 +1189,25 @@ pub(super) async fn submit_job_batch(
             ));
         }
     };
+    let reservation_jobs = state.jobs.clone();
+    let reservation_result = match bounded_storage(move || {
+        reservation_jobs.reserve_batch_outputs(&planned_output_reservations)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(message) => {
+            let _ = state.jobs.discard_batch(&identity.0, &admission.batch_id.0);
+            return Err(CanonicalApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                message,
+            ));
+        }
+    };
+    if let Err(message) = reservation_result {
+        let _ = state.jobs.discard_batch(&identity.0, &admission.batch_id.0);
+        return Err(CanonicalApiError::new(StatusCode::CONFLICT, message));
+    }
     let mut children = Vec::with_capacity(requests.len());
     for (request, (reserved_job_id, _)) in requests.into_iter().zip(&planned_children) {
         let input = request.input_dataset.clone();
@@ -1131,7 +1228,7 @@ pub(super) async fn submit_job_batch(
                         .map(|(id, _): &(String, Option<String>)| id.clone())
                         .collect::<Vec<_>>(),
                 );
-                state
+                let _ = state
                     .jobs
                     .release_batch_output_reservations(&planned_child_ids);
                 let _ = state.jobs.discard_batch(&identity.0, &admission.batch_id.0);
@@ -1151,14 +1248,19 @@ pub(super) async fn submit_job_batch(
             .map(|child| &child.0)
             .collect::<Vec<_>>()
     );
-    let result = match state
-        .jobs
-        .commit_batch_admission(&identity.0, &admission.batch_id.0)
+    let commit_jobs = state.jobs.clone();
+    let commit_owner = identity.0.clone();
+    let commit_batch = admission.batch_id.0.clone();
+    let result = match bounded_storage(move || {
+        commit_jobs.commit_batch_admission(&commit_owner, &commit_batch)
+    })
+    .await
+    .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
     {
         Ok(result) => result,
         Err(message) => {
             state.jobs.discard_deferred(&child_ids);
-            state
+            let _ = state
                 .jobs
                 .release_batch_output_reservations(&planned_child_ids);
             let _ = state.jobs.discard_batch(&identity.0, &admission.batch_id.0);
@@ -1171,22 +1273,25 @@ pub(super) async fn submit_job_batch(
     if let (Some(id), Some(revision)) =
         (submission.launch_draft_id, submission.launch_draft_revision)
     {
-        if let Err(message) = state.jobs.mark_launch_draft_submitted(
-            &identity.0,
-            &id.0,
-            revision,
-            result.batch_id.clone(),
-        ) {
-            state.jobs.discard_deferred(&child_ids);
-            let _ = state.jobs.discard_batch(&identity.0, &result.batch_id.0);
-            return Err(CanonicalApiError::new(StatusCode::CONFLICT, message));
+        let draft_jobs = state.jobs.clone();
+        let draft_owner = identity.0.clone();
+        let draft_id = id.0.clone();
+        let draft_batch = result.batch_id.clone();
+        let linked = bounded_storage(move || {
+            draft_jobs.mark_launch_draft_submitted(&draft_owner, &draft_id, revision, draft_batch)
+        })
+        .await;
+        if let Err(message) = linked.and_then(|result| result) {
+            // Admission is already durably committed. Never expose a pre-commit error that invites
+            // duplicate submission; the batch remains authoritative and recovery will dispatch it.
+            eprintln!(
+                "launch draft {} could not be linked to committed batch {}: {message}",
+                id.0, result.batch_id.0
+            );
         }
     }
-    for id in &child_ids {
-        state.jobs.launch_deferred(id).map_err(|message| {
-            CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
-        })?;
-    }
+    let dispatcher = state.jobs.clone();
+    tokio::task::spawn_blocking(move || dispatcher.dispatch_committed_batch(&child_ids));
     Ok((StatusCode::ACCEPTED, Json(result)))
 }
 
@@ -1218,22 +1323,24 @@ pub(super) async fn cancel_job_batch(
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<Json<JobBatchSummary>, CanonicalApiError> {
     let id = path.id;
-    let batch = state
-        .jobs
-        .batch(&identity.0, &id)
-        .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))?;
-    for child in batch.jobs {
-        if state
-            .jobs
-            .detail(&child.job_id.0)
-            .is_ok_and(|detail| !detail.summary.state.terminal())
-        {
-            state
-                .jobs
-                .cancel(&child.job_id.0)
-                .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+    let jobs = state.jobs.clone();
+    let owner = identity.0.clone();
+    let batch_id = id.clone();
+    bounded_storage(move || -> Result<(), String> {
+        let batch = jobs.batch(&owner, &batch_id)?;
+        for child in batch.jobs {
+            if jobs
+                .detail(&child.job_id.0)
+                .is_ok_and(|detail| !detail.summary.state.terminal())
+            {
+                jobs.cancel(&child.job_id.0)?;
+            }
         }
-    }
+        Ok(())
+    })
+    .await
+    .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     summarize_batch(&state, &identity.0, &id)
         .map(Json)
         .map_err(CanonicalApiError::from)
@@ -1250,9 +1357,11 @@ pub(super) async fn create_upload(
     Extension(identity): Extension<Identity>,
     Json(request): Json<UploadCreateRequest>,
 ) -> Result<(StatusCode, Json<UploadSessionSummary>), CanonicalApiError> {
-    state
-        .uploads
-        .create(&identity.0, request)
+    let uploads = state.uploads.clone();
+    let owner = identity.0;
+    bounded_storage(move || uploads.create(&owner, request))
+        .await
+        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
         .map(|upload| (StatusCode::CREATED, Json(upload)))
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
@@ -1263,9 +1372,11 @@ pub(super) async fn get_upload(
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::UploadPath>,
 ) -> Result<Json<UploadSessionSummary>, CanonicalApiError> {
     let id = path.id;
-    state
-        .uploads
-        .status(&id, &identity.0)
+    let uploads = state.uploads.clone();
+    let owner = identity.0;
+    bounded_storage(move || uploads.status(&id, &owner))
+        .await
+        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
         .map(Json)
         .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
 }
@@ -1278,9 +1389,11 @@ pub(super) async fn append_upload(
     bytes: Bytes,
 ) -> Result<Json<UploadSessionSummary>, CanonicalApiError> {
     let newvolim_api_contracts::endpoints::UploadChunkPath { id, index } = path;
-    state
-        .uploads
-        .append(&id, &identity.0, index, query.offset, &bytes)
+    let uploads = state.uploads.clone();
+    let owner = identity.0;
+    bounded_storage(move || uploads.append(&id, &owner, index, query.offset, &bytes))
+        .await
+        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
         .map(Json)
         .map_err(|message| CanonicalApiError::new(StatusCode::CONFLICT, message))
 }
@@ -1291,9 +1404,11 @@ pub(super) async fn complete_upload(
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::UploadPath>,
 ) -> Result<Json<UploadSessionSummary>, CanonicalApiError> {
     let id = path.id;
-    state
-        .uploads
-        .complete(&id, &identity.0)
+    let uploads = state.uploads.clone();
+    let owner = identity.0;
+    bounded_storage(move || uploads.complete(&id, &owner))
+        .await
+        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
         .map(Json)
         .map_err(|message| CanonicalApiError::new(StatusCode::CONFLICT, message))
 }
@@ -1304,9 +1419,11 @@ pub(super) async fn delete_upload(
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::UploadPath>,
 ) -> Result<StatusCode, CanonicalApiError> {
     let id = path.id;
-    state
-        .uploads
-        .remove(&id, &identity.0)
+    let uploads = state.uploads.clone();
+    let owner = identity.0;
+    bounded_storage(move || uploads.remove(&id, &owner))
+        .await
+        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
         .map(|()| StatusCode::NO_CONTENT)
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
@@ -1598,6 +1715,30 @@ async fn resolve_submission(
                     CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
                 })?,
             );
+            let (canonical_id, _, canonical_root) =
+                state.resolve_canonical_dataset_record(&source.dataset_id.0)?;
+            let record = state
+                .dataset_list()?
+                .records
+                .into_iter()
+                .find(|record| record.id == canonical_id)
+                .ok_or_else(|| {
+                    CanonicalApiError::new(
+                        StatusCode::CONFLICT,
+                        "collection source disappeared while its authority was pinned".into(),
+                    )
+                })?;
+            source.resolved_authority = Some(newvolim_protocol::CollectionDatasetAuthority {
+                source_id: record.source_id,
+                dataset_id: record.id,
+                publication: record.publication_version,
+                source_revision: state
+                    .sessions
+                    .revision_for(canonical_id.as_str(), &canonical_root)
+                    .map_err(|message| {
+                        CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+                    })?,
+            });
             let image_root = state.resolve_dataset(&source.dataset_id.0)?;
             let image_group = resolved_image_group(&image_root)
                 .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
@@ -2021,47 +2162,54 @@ async fn submit_job_impl(
         &resolved.digest,
     );
     let actor = identity.0;
-    let job = if deferred {
-        match reserved_job_id {
-            Some(id) => state.jobs.submit_deferred_for_batch(
+    let jobs = state.jobs.clone();
+    let persisted_actor = actor.clone();
+    let job = bounded_storage(move || {
+        if deferred {
+            match reserved_job_id {
+                Some(id) => jobs.submit_deferred_for_batch(
+                    resolved.request,
+                    resolved.input_root,
+                    resolved.feature_root,
+                    resolved.additional_input_roots,
+                    resolved.additional_inputs,
+                    resolved.movie_annotations,
+                    persisted_actor.clone(),
+                    None,
+                    id,
+                ),
+                None => jobs.submit_deferred(
+                    resolved.request,
+                    resolved.input_root,
+                    resolved.feature_root,
+                    resolved.additional_input_roots,
+                    resolved.additional_inputs,
+                    resolved.movie_annotations,
+                    persisted_actor.clone(),
+                    None,
+                ),
+            }
+        } else {
+            jobs.submit(
                 resolved.request,
                 resolved.input_root,
                 resolved.feature_root,
                 resolved.additional_input_roots,
                 resolved.additional_inputs,
                 resolved.movie_annotations,
-                actor.clone(),
+                persisted_actor,
                 None,
-                id,
-            ),
-            None => state.jobs.submit_deferred(
-                resolved.request,
-                resolved.input_root,
-                resolved.feature_root,
-                resolved.additional_input_roots,
-                resolved.additional_inputs,
-                resolved.movie_annotations,
-                actor.clone(),
-                None,
-            ),
+            )
         }
-    } else {
-        state.jobs.submit(
-            resolved.request,
-            resolved.input_root,
-            resolved.feature_root,
-            resolved.additional_input_roots,
-            resolved.additional_inputs,
-            resolved.movie_annotations,
-            actor.clone(),
-            None,
-        )
-    }
+    })
+    .await
+    .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
     .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    state
-        .auth
-        .audit(&actor, "job.submit", &job.id)
-        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    // The job is durably committed at this point. Audit failure must not make a client retry an
+    // already accepted operation under false pre-commit semantics.
+    if let Err(message) = state.auth.audit(&actor, "job.submit", &job.id) {
+        eprintln!("job submit audit failed after commit: {message}");
+    }
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
@@ -2175,20 +2323,45 @@ pub(super) async fn job_artifact(
     BinaryRouteResponse::<endpoints::LegacyJobsArtifact>::from_response(response)
 }
 
+async fn persisted_job_mutation<R, F>(
+    state: &AppState,
+    identity: Identity,
+    subject: String,
+    action: &'static str,
+    mutation: F,
+) -> Result<R, CanonicalApiError>
+where
+    R: Send + 'static,
+    F: FnOnce() -> Result<R, String> + Send + 'static,
+{
+    let auth = state.auth.clone();
+    let actor = identity.0;
+    bounded_storage(move || {
+        let result = mutation();
+        if result.is_ok() {
+            if let Err(message) = auth.audit(&actor, action, &subject) {
+                eprintln!("{action} audit failed after commit: {message}");
+            }
+        }
+        result
+    })
+    .await
+    .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
+}
+
 pub(super) async fn cancel_job(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<Json<JobSummary>, CanonicalApiError> {
     let id = path.id;
-    let summary = state
-        .jobs
-        .cancel(&id)
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    state
-        .auth
-        .audit(&identity.0, "job.cancel", &id)
-        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let jobs = state.jobs.clone();
+    let mutation_id = id.clone();
+    let summary = persisted_job_mutation(&state, identity, id, "job.cancel", move || {
+        jobs.cancel(&mutation_id)
+    })
+    .await?;
     Ok(Json(summary))
 }
 
@@ -2198,14 +2371,12 @@ pub(super) async fn pause_job(
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<Json<JobSummary>, CanonicalApiError> {
     let id = path.id;
-    let summary = state
-        .jobs
-        .pause(&id)
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    state
-        .auth
-        .audit(&identity.0, "job.pause", &id)
-        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let jobs = state.jobs.clone();
+    let mutation_id = id.clone();
+    let summary = persisted_job_mutation(&state, identity, id, "job.pause", move || {
+        jobs.pause(&mutation_id)
+    })
+    .await?;
     Ok(Json(summary))
 }
 
@@ -2215,14 +2386,12 @@ pub(super) async fn resume_job(
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<Json<JobSummary>, CanonicalApiError> {
     let id = path.id;
-    let summary = state
-        .jobs
-        .resume(&id)
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    state
-        .auth
-        .audit(&identity.0, "job.resume", &id)
-        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let jobs = state.jobs.clone();
+    let mutation_id = id.clone();
+    let summary = persisted_job_mutation(&state, identity, id, "job.resume", move || {
+        jobs.resume(&mutation_id)
+    })
+    .await?;
     Ok(Json(summary))
 }
 
@@ -2232,14 +2401,12 @@ pub(super) async fn approve_job_review(
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<Json<JobSummary>, CanonicalApiError> {
     let id = path.id;
-    let summary = state
-        .jobs
-        .approve_review(&id)
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    state
-        .auth
-        .audit(&identity.0, "job.review_approve", &id)
-        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let jobs = state.jobs.clone();
+    let mutation_id = id.clone();
+    let summary = persisted_job_mutation(&state, identity, id, "job.review_approve", move || {
+        jobs.approve_review(&mutation_id)
+    })
+    .await?;
     Ok(Json(summary))
 }
 
@@ -2249,14 +2416,12 @@ pub(super) async fn reject_job_review(
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<Json<JobSummary>, CanonicalApiError> {
     let id = path.id;
-    let summary = state
-        .jobs
-        .reject_review(&id)
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    state
-        .auth
-        .audit(&identity.0, "job.review_reject", &id)
-        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let jobs = state.jobs.clone();
+    let mutation_id = id.clone();
+    let summary = persisted_job_mutation(&state, identity, id, "job.review_reject", move || {
+        jobs.reject_review(&mutation_id)
+    })
+    .await?;
     Ok(Json(summary))
 }
 
@@ -2398,14 +2563,12 @@ pub(super) async fn retry_job_cleanup(
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<Json<JobSummary>, CanonicalApiError> {
     let id = path.id;
-    let summary = state
-        .jobs
-        .retry_cleanup(&id)
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    state
-        .auth
-        .audit(&identity.0, "job.retry_cleanup", &id)
-        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let jobs = state.jobs.clone();
+    let mutation_id = id.clone();
+    let summary = persisted_job_mutation(&state, identity, id, "job.retry_cleanup", move || {
+        jobs.retry_cleanup(&mutation_id)
+    })
+    .await?;
     Ok(Json(summary))
 }
 
@@ -2425,23 +2588,27 @@ pub(super) async fn retry_job(
     let resolved = resolve_submission(state.clone(), &identity, request)
         .await
         .map_err(CanonicalApiError::from)?;
-    let job = state
-        .jobs
-        .submit(
+    let jobs = state.jobs.clone();
+    let submitter = identity.0.clone();
+    let retry_id = id.clone();
+    let job = bounded_storage(move || {
+        jobs.submit(
             resolved.request,
             resolved.input_root,
             resolved.feature_root,
             resolved.additional_input_roots,
             resolved.additional_inputs,
             resolved.movie_annotations,
-            identity.0.clone(),
-            Some(id),
+            submitter,
+            Some(retry_id),
         )
-        .map_err(|message| CanonicalApiError::from((StatusCode::BAD_REQUEST, message)))?;
-    state
-        .auth
-        .audit(&job.submitter, "job.retry", &job.id)
-        .map_err(canonical_internal)?;
+    })
+    .await
+    .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
+    .map_err(|message| CanonicalApiError::from((StatusCode::BAD_REQUEST, message)))?;
+    if let Err(message) = state.auth.audit(&job.submitter, "job.retry", &job.id) {
+        eprintln!("job retry audit failed after commit: {message}");
+    }
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
@@ -2451,25 +2618,33 @@ pub(super) async fn clear_job(
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<StatusCode, CanonicalApiError> {
     let id = path.id;
-    let detail = state
-        .jobs
-        .detail(&id)
+    let jobs = state.jobs.clone();
+    let auth = state.auth.clone();
+    let owner = identity.0;
+    let clear_id = id.clone();
+    let (clear_transaction, retired) =
+        bounded_storage(move || -> Result<(String, PathBuf), String> {
+            let detail = jobs.detail(&clear_id)?;
+            auth.record_job_tombstone(&detail, &owner)?;
+            match jobs.clear_completed(std::slice::from_ref(&detail)) {
+                Ok((transaction, _, mut retired)) => retired
+                    .pop()
+                    .map(|path| (transaction, path))
+                    .ok_or_else(|| "clear transaction did not retire its job".to_owned()),
+                Err(message) => {
+                    let _ = auth.remove_job_tombstones([clear_id.as_str()]);
+                    Err(message)
+                }
+            }
+        })
+        .await
+        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    state
-        .auth
-        .record_job_tombstone(&detail, &identity.0)
-        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
-    let retired = match state.jobs.clear(&id) {
-        Ok(retired) => retired,
-        Err(message) => {
-            let _ = state.auth.remove_job_tombstones([id.as_str()]);
-            return Err(CanonicalApiError::new(StatusCode::BAD_REQUEST, message));
-        }
-    };
+    let jobs = state.jobs.clone();
     tokio::task::spawn_blocking(move || {
-        if let Err(error) = std::fs::remove_dir_all(&retired) {
+        if let Err(error) = jobs.finish_clear(&clear_transaction, &[retired.clone()]) {
             eprintln!(
-                "warning: could not remove retired job directory {}: {error}",
+                "warning: could not finish retired job transaction for {}: {error}",
                 retired.display()
             );
         }
@@ -2481,35 +2656,31 @@ pub(super) async fn clear_completed_jobs(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
 ) -> Result<Json<Vec<String>>, CanonicalApiError> {
-    let planned = state
-        .jobs
-        .completed_details_for_clear()
-        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
-    state
-        .auth
-        .record_job_tombstones(&planned, &identity.0)
-        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
-    let (cleared, retired_directories) = match state.jobs.clear_completed(&planned) {
-        Ok(cleared) => cleared,
-        Err(message) => {
-            let _ = state
-                .auth
-                .remove_job_tombstones(planned.iter().map(|detail| detail.summary.id.as_str()));
-            return Err(CanonicalApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                message,
-            ));
+    let jobs = state.jobs.clone();
+    let auth = state.auth.clone();
+    let owner = identity.0;
+    let (clear_transaction, cleared, retired_directories) = bounded_storage(move || {
+        let planned = jobs.completed_details_for_clear()?;
+        auth.record_job_tombstones(&planned, &owner)?;
+        match jobs.clear_completed(&planned) {
+            Ok(cleared) => Ok(cleared),
+            Err(message) => {
+                let _ = auth
+                    .remove_job_tombstones(planned.iter().map(|detail| detail.summary.id.as_str()));
+                Err(message)
+            }
         }
-    };
+    })
+    .await
+    .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
+    .map_err(|message: String| {
+        CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+    })?;
     if !retired_directories.is_empty() {
+        let jobs = state.jobs.clone();
         tokio::task::spawn_blocking(move || {
-            for directory in retired_directories {
-                if let Err(error) = std::fs::remove_dir_all(&directory) {
-                    eprintln!(
-                        "warning: could not remove retired job directory {}: {error}",
-                        directory.display()
-                    );
-                }
+            if let Err(error) = jobs.finish_clear(&clear_transaction, &retired_directories) {
+                eprintln!("warning: could not finish retired job transaction: {error}");
             }
         });
     }

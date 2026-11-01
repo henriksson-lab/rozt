@@ -170,6 +170,33 @@ impl Session {
     }
 
     pub(super) fn apply_job_projection(self, event: JobProjectionEvent) {
+        let dataset_changes = event.dataset_changes.clone();
+        if let Some(identity) = self.workspace_store().identity.get_untracked() {
+            let mut object_reviews = false;
+            let mut label_reviews = false;
+            let mut segment_maps = false;
+            for change in dataset_changes
+                .into_iter()
+                .filter(|change| change.dataset_id == identity.dataset_id)
+            {
+                match change.kind {
+                    newvolim_protocol::DatasetChangeKind::ObjectReview => object_reviews = true,
+                    newvolim_protocol::DatasetChangeKind::LabelReview => label_reviews = true,
+                    newvolim_protocol::DatasetChangeKind::SegmentMap => segment_maps = true,
+                }
+            }
+            if object_reviews {
+                self.refresh_object_reviews();
+            }
+            if label_reviews {
+                self.refresh_label_reviews();
+            }
+            if segment_maps {
+                self.refresh_segment_maps(true);
+            }
+        }
+        // Dataset invalidations are idempotent audits, not job-list deltas. Process them even when
+        // a racing HTTP projection already advanced the job revision past this socket frame.
         let Some(jobs) = self.job_store.apply_projection(event) else {
             return;
         };
@@ -288,7 +315,18 @@ impl Session {
             _closures: Vec::new(),
         }));
         let mut closures = Vec::new();
-        let on_open = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {});
+        let open_origin = origin.clone();
+        let on_open = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
+            if self.accepts_connection(connection_generation, &open_origin)
+                && self.dataset.get_untracked().is_some()
+            {
+                // Reconnect auditing closes the only gap in the event stream. Ordinary live
+                // updates arrive as dataset-change projections and require no polling loop.
+                self.refresh_object_reviews();
+                self.refresh_label_reviews();
+                self.refresh_segment_maps(true);
+            }
+        });
         ws.set_onopen(Some(on_open.as_ref().unchecked_ref()));
         closures.push(on_open);
         let message_origin = origin.clone();

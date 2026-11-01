@@ -52,9 +52,51 @@ pub(super) async fn dataset_label_plane_ids(
             "plane must be xy, xz, or yz".to_owned(),
         )
     })?;
+    let authority = query
+        .content_authority
+        .as_ref()
+        .ok_or_else(|| {
+            CanonicalApiError::new(
+                StatusCode::BAD_REQUEST,
+                "raw label tiles require content authority".into(),
+            )
+        })?
+        .0
+        .clone();
+    let (route_id, _, image_root) = state.resolve_canonical_dataset_record(&dataset)?;
+    if route_id != authority.dataset_id || authority.label != label {
+        return Err(CanonicalApiError::new(
+            StatusCode::CONFLICT,
+            "label tile authority does not match the route".into(),
+        ));
+    }
+    let _dataset_read_lease = state
+        .jobs
+        .acquire_dataset_reads([newvolim_protocol::DatasetId(route_id.as_str().to_owned())])
+        .await
+        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?;
+    let actual_source = state
+        .sessions
+        .source_authority(route_id.as_str(), &image_root)
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+    if actual_source != (authority.publication, authority.source_revision.clone()) {
+        return Err(CanonicalApiError::new(
+            StatusCode::CONFLICT,
+            "label tile source publication changed".into(),
+        ));
+    }
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     let tile = scoped_blocking(move || {
+        let summary = features
+            .manifest(&root)?
+            .labels
+            .into_iter()
+            .find(|candidate| candidate.name == label)
+            .ok_or_else(|| format!("unknown label layer {label}"))?;
+        if summary.content_revision != authority.content_revision {
+            return Err("label content revision changed; refresh the layer".into());
+        }
         features.label_plane_id_tile_at(
             &root,
             &label,
@@ -538,25 +580,34 @@ pub(super) async fn mutate_dataset_label_review(
     AxumPath((dataset, label)): AxumPath<(String, String)>,
     Json(mutation): Json<newvolim_protocol::ReviewMutation>,
 ) -> Result<Json<feature_store::ReviewSummary>, CanonicalApiError> {
+    let (dataset_id, _, _) = state.resolve_canonical_dataset_record(&dataset)?;
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
-    scoped_blocking(move || features.mutate_label_review(&root, &label, mutation))
+    let changed_layer = label.clone();
+    let result = scoped_blocking(move || features.mutate_label_review(&root, &label, mutation))
         .await
         .map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "label review mutation task failed".into(),
             )
-        })?
-        .map(Json)
-        .map_err(|message| {
-            let status = if message.contains("revision conflict") {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            (status, message).into()
-        })
+        })?;
+    let summary = result.map_err(|message| -> CanonicalApiError {
+        let status = if message.contains("revision conflict") {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        (status, message).into()
+    })?;
+    state
+        .jobs
+        .publish_dataset_change(newvolim_protocol::DatasetChangeEvent {
+            dataset_id,
+            kind: newvolim_protocol::DatasetChangeKind::LabelReview,
+            layer: Some(changed_layer),
+        });
+    Ok(Json(summary))
 }
 
 /// `GET .../labels/{label}/segment-map`: the fragment -> segment map's revision and undo state.
@@ -588,6 +639,24 @@ fn segment_map_error(message: String) -> CanonicalApiError {
     (status, message).into()
 }
 
+fn publish_segment_edit<T>(
+    state: &AppState,
+    dataset: &str,
+    label: String,
+    result: Result<T, String>,
+) -> Result<Json<T>, CanonicalApiError> {
+    let value = result.map_err(segment_map_error)?;
+    let (dataset_id, _, _) = state.resolve_canonical_dataset_record(dataset)?;
+    state
+        .jobs
+        .publish_dataset_change(newvolim_protocol::DatasetChangeEvent {
+            dataset_id,
+            kind: newvolim_protocol::DatasetChangeKind::SegmentMap,
+            layer: Some(label),
+        });
+    Ok(Json(value))
+}
+
 /// `POST .../labels/{label}/segment-map/merge`: merge segments `a` and `b`.
 pub(super) async fn merge_dataset_segments(
     State(state): State<AppState>,
@@ -596,18 +665,19 @@ pub(super) async fn merge_dataset_segments(
     Json(request): Json<feature_store::SegmentMergeRequest>,
 ) -> Result<Json<feature_store::SegmentMapEditResponse>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
+    let event_dataset = dataset.clone();
+    let event_label = label.clone();
     let features = state.features.clone();
     let author = identity.map(|Extension(identity)| identity.0);
-    scoped_blocking(move || features.merge_segments(&root, &label, request, author))
+    let result = scoped_blocking(move || features.merge_segments(&root, &label, request, author))
         .await
         .map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "segment merge task failed".into(),
             )
-        })?
-        .map(Json)
-        .map_err(segment_map_error)
+        })?;
+    publish_segment_edit(&state, &event_dataset, event_label, result)
 }
 
 /// `POST .../labels/{label}/segment-map/undo`: undo the latest live map edit.
@@ -618,18 +688,19 @@ pub(super) async fn undo_dataset_segment_map(
     Json(request): Json<feature_store::SegmentUndoRequest>,
 ) -> Result<Json<feature_store::SegmentMapEditResponse>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
+    let event_dataset = dataset.clone();
+    let event_label = label.clone();
     let features = state.features.clone();
     let author = identity.map(|Extension(identity)| identity.0);
-    scoped_blocking(move || features.undo_segment_map(&root, &label, request, author))
+    let result = scoped_blocking(move || features.undo_segment_map(&root, &label, request, author))
         .await
         .map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "segment map undo task failed".into(),
             )
-        })?
-        .map(Json)
-        .map_err(segment_map_error)
+        })?;
+    publish_segment_edit(&state, &event_dataset, event_label, result)
 }
 
 /// `POST .../labels/{label}/segment-map/redo`: re-apply the latest undone map edit.
@@ -640,18 +711,19 @@ pub(super) async fn redo_dataset_segment_map(
     Json(request): Json<feature_store::SegmentUndoRequest>,
 ) -> Result<Json<feature_store::SegmentMapEditResponse>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
+    let event_dataset = dataset.clone();
+    let event_label = label.clone();
     let features = state.features.clone();
     let author = identity.map(|Extension(identity)| identity.0);
-    scoped_blocking(move || features.redo_segment_map(&root, &label, request, author))
+    let result = scoped_blocking(move || features.redo_segment_map(&root, &label, request, author))
         .await
         .map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "segment map redo task failed".into(),
             )
-        })?
-        .map(Json)
-        .map_err(segment_map_error)
+        })?;
+    publish_segment_edit(&state, &event_dataset, event_label, result)
 }
 
 /// `POST .../labels/{label}/segment-map/split`: split a segment between seed sets A and B
@@ -663,18 +735,19 @@ pub(super) async fn split_dataset_segment(
     Json(request): Json<feature_store::SegmentSplitRequest>,
 ) -> Result<Json<feature_store::SegmentSplitResponse>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
+    let event_dataset = dataset.clone();
+    let event_label = label.clone();
     let features = state.features.clone();
     let author = identity.map(|Extension(identity)| identity.0);
-    scoped_blocking(move || features.split_segment(&root, &label, request, author))
+    let result = scoped_blocking(move || features.split_segment(&root, &label, request, author))
         .await
         .map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "segment split task failed".into(),
             )
-        })?
-        .map(Json)
-        .map_err(segment_map_error)
+        })?;
+    publish_segment_edit(&state, &event_dataset, event_label, result)
 }
 
 /// `POST .../labels/{label}/segment-map/detach`: move one fragment into a new segment.
@@ -685,18 +758,19 @@ pub(super) async fn detach_dataset_fragment(
     Json(request): Json<feature_store::SegmentDetachRequest>,
 ) -> Result<Json<feature_store::SegmentMapEditResponse>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
+    let event_dataset = dataset.clone();
+    let event_label = label.clone();
     let features = state.features.clone();
     let author = identity.map(|Extension(identity)| identity.0);
-    scoped_blocking(move || features.detach_fragment(&root, &label, request, author))
+    let result = scoped_blocking(move || features.detach_fragment(&root, &label, request, author))
         .await
         .map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "fragment detach task failed".into(),
             )
-        })?
-        .map(Json)
-        .map_err(segment_map_error)
+        })?;
+    publish_segment_edit(&state, &event_dataset, event_label, result)
 }
 
 /// One pick-and-paint drag against a fragment/supervoxel label layer. The target identity is
@@ -708,18 +782,19 @@ pub(super) async fn paint_dataset_label(
     Json(request): Json<newvolim_protocol::LabelPaintRequest>,
 ) -> Result<Json<newvolim_protocol::LabelPaintResponse>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
+    let event_dataset = dataset.clone();
+    let event_label = label.clone();
     let features = state.features.clone();
     let author = identity.map(|Extension(identity)| identity.0);
-    scoped_blocking(move || features.paint_fragments(&root, &label, request, author))
+    let result = scoped_blocking(move || features.paint_fragments(&root, &label, request, author))
         .await
         .map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "label paint task failed".into(),
             )
-        })?
-        .map(Json)
-        .map_err(segment_map_error)
+        })?;
+    publish_segment_edit(&state, &event_dataset, event_label, result)
 }
 
 /// `GET .../labels/{label}/segment-map/segments/{segment}`: a segment's fragments.
@@ -750,28 +825,37 @@ pub(super) async fn mutate_dataset_object_review(
     AxumPath((dataset, objects)): AxumPath<(String, String)>,
     Json(mutation): Json<newvolim_protocol::ReviewMutation>,
 ) -> Result<Json<feature_store::ReviewSummary>, CanonicalApiError> {
+    let (dataset_id, _, _) = state.resolve_canonical_dataset_record(&dataset)?;
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
-    scoped_blocking(move || features.mutate_review(&root, &objects, mutation))
+    let changed_layer = objects.clone();
+    let result = scoped_blocking(move || features.mutate_review(&root, &objects, mutation))
         .await
         .map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "review mutation task failed".into(),
             )
-        })?
-        .map(Json)
-        .map_err(|message| {
-            let status = if message.contains("revision conflict")
-                || message.contains("stale")
-                || message.contains("expired")
-            {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            (status, message).into()
-        })
+        })?;
+    let summary = result.map_err(|message| -> CanonicalApiError {
+        let status = if message.contains("revision conflict")
+            || message.contains("stale")
+            || message.contains("expired")
+        {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        (status, message).into()
+    })?;
+    state
+        .jobs
+        .publish_dataset_change(newvolim_protocol::DatasetChangeEvent {
+            dataset_id,
+            kind: newvolim_protocol::DatasetChangeKind::ObjectReview,
+            layer: Some(changed_layer),
+        });
+    Ok(Json(summary))
 }
 
 pub(super) async fn dataset_object_gate_plot(
@@ -856,28 +940,38 @@ pub(super) async fn mutate_dataset_object_review_from_gate(
     >,
     Json(mutation): Json<feature_store::GateReviewMutation>,
 ) -> Result<Json<feature_store::ReviewSummary>, CanonicalApiError> {
+    let (dataset_id, _, _) = state.resolve_canonical_dataset_record(&dataset)?;
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
-    scoped_blocking(move || features.mutate_review_from_gate(&root, &objects, mutation))
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "gate review task failed".into(),
-            )
-        })?
-        .map(Json)
-        .map_err(|message| {
-            let status = if message.contains("revision conflict")
-                || message.contains("stale")
-                || message.contains("expired")
-            {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            CanonicalApiError::from((status, message))
-        })
+    let changed_layer = objects.clone();
+    let result =
+        scoped_blocking(move || features.mutate_review_from_gate(&root, &objects, mutation))
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "gate review task failed".into(),
+                )
+            })?;
+    let summary = result.map_err(|message| {
+        let status = if message.contains("revision conflict")
+            || message.contains("stale")
+            || message.contains("expired")
+        {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        CanonicalApiError::from((status, message))
+    })?;
+    state
+        .jobs
+        .publish_dataset_change(newvolim_protocol::DatasetChangeEvent {
+            dataset_id,
+            kind: newvolim_protocol::DatasetChangeKind::ObjectReview,
+            layer: Some(changed_layer),
+        });
+    Ok(Json(summary))
 }
 
 pub(super) async fn trash_dataset_segmentation(

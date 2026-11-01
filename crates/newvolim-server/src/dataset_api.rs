@@ -846,6 +846,29 @@ pub(super) async fn dataset_image_descriptor(
     AxumPath(dataset): AxumPath<String>,
 ) -> Result<Json<DatasetImageDescriptor>, CanonicalApiError> {
     let (dataset_id, _, root) = state.resolve_canonical_dataset_record(&dataset)?;
+    let source_id = if let Some((source_id, _)) = dataset.split_once("::") {
+        source_id.to_owned()
+    } else {
+        let snapshot = state.catalog_snapshot()?;
+        let mut sources = snapshot
+            .entries
+            .iter()
+            .filter(|entry| entry.dataset_id == dataset_id)
+            .map(|entry| entry.source_id.clone());
+        let source = sources.next().ok_or_else(|| {
+            CanonicalApiError::new(
+                StatusCode::NOT_FOUND,
+                "dataset has no catalogue source authority".into(),
+            )
+        })?;
+        if sources.any(|candidate| candidate != source) {
+            return Err(CanonicalApiError::new(
+                StatusCode::CONFLICT,
+                "dataset source is ambiguous; use a source-qualified route".into(),
+            ));
+        }
+        source
+    };
     let publication = state
         .sessions
         .dataset_versions
@@ -875,6 +898,7 @@ pub(super) async fn dataset_image_descriptor(
             .spatial_calibration()
             .map_err(|error| error.to_string())?;
         Ok(DatasetImageDescriptor {
+            source_id,
             dataset_id: dataset_id.as_str().to_owned(),
             publication,
             source_revision,
@@ -1448,6 +1472,30 @@ pub(super) async fn set_dataset_settings(
         .map_err(Into::into)
 }
 
+fn validate_plan_authorities(
+    session: &LocalSession,
+    expected: &[newvolim_protocol::LayerSourceAuthority],
+) -> Result<(), String> {
+    let actual = session
+        .layer_channels()
+        .into_iter()
+        .filter(|layer| layer.visible)
+        .map(|layer| {
+            Ok(newvolim_protocol::LayerSourceAuthority {
+                layer_id: layer.layer_id,
+                source: session
+                    .source_identity(newvolim_scene::LayerId(layer.layer_id), session.timepoint())
+                    .map_err(|error| error.to_string())?,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    if actual == expected {
+        Ok(())
+    } else {
+        Err("scene layer authority changed; refresh the dataset before planning".into())
+    }
+}
+
 /// Client residency, step one: the plan for a camera — layers, channels, tags, owners,
 /// transfers, step, the levels chosen (or those given as `levels=a,b`) — without pages or rays.
 pub(super) async fn browser_scene_plan(
@@ -1457,6 +1505,14 @@ pub(super) async fn browser_scene_plan(
 ) -> Result<Json<newvolim_residency::ScenePlan>, CanonicalApiError> {
     let (request, levels, excluded_channels, isosurfaces) = scene_plan_request(&query)?;
     let root = state.resolve_dataset(&dataset)?;
+    let expected_authorities = query.authorities.0.clone();
+    let _dataset_read_leases = state
+        .jobs
+        .acquire_dataset_reads(expected_authorities.iter().map(|authority| {
+            newvolim_protocol::DatasetId(authority.source.dataset_id.as_str().to_owned())
+        }))
+        .await
+        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?;
     let sessions = state.sessions.clone();
     scoped_blocking(move || {
         let mut session = sessions.session_for(&dataset, &root)?;
@@ -1468,6 +1524,7 @@ pub(super) async fn browser_scene_plan(
         apply_tile_recipe(&mut session, query.recipe.as_ref().map(|value| &value.0))?;
         exclude_volume_channels(&mut session, &excluded_channels)?;
         set_volume_isosurfaces(&mut session, &isosurfaces)?;
+        validate_plan_authorities(&session, &expected_authorities)?;
         demand_scene_plan_only(&session, request, levels.as_deref())
     })
     .await
@@ -1494,6 +1551,14 @@ pub(super) async fn browser_source_plan(
         )
     })?;
     let root = state.resolve_dataset(&dataset)?;
+    let expected_authorities = query.authorities.0.clone();
+    let _dataset_read_leases = state
+        .jobs
+        .acquire_dataset_reads(expected_authorities.iter().map(|authority| {
+            newvolim_protocol::DatasetId(authority.source.dataset_id.as_str().to_owned())
+        }))
+        .await
+        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?;
     let sessions = state.sessions.clone();
     scoped_blocking(move || {
         let mut session = sessions.session_for(&dataset, &root)?;
@@ -1505,6 +1570,7 @@ pub(super) async fn browser_source_plan(
         apply_tile_recipe(&mut session, query.recipe.as_ref().map(|value| &value.0))?;
         exclude_volume_channels(&mut session, &excluded_channels)?;
         set_volume_isosurfaces(&mut session, &isosurfaces)?;
+        validate_plan_authorities(&session, &expected_authorities)?;
         source_chunk_plan_only(&session, request, &levels)
     })
     .await
@@ -1527,8 +1593,16 @@ pub(super) async fn browser_scene_chunks(
     Json(body): Json<SceneChunksRequest>,
 ) -> Result<BinaryRouteResponse<endpoints::LegacyPortableChunks>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
+    let _dataset_read_leases = state
+        .jobs
+        .acquire_dataset_reads([
+            newvolim_protocol::DatasetId(dataset.clone()),
+            newvolim_protocol::DatasetId(body.source.dataset_id.as_str().to_owned()),
+        ])
+        .await
+        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?;
     let sessions = state.sessions.clone();
-    let chunks = scoped_blocking(move || {
+    let batch = scoped_blocking(move || {
         let mut session = sessions.session_for(&dataset, &root)?;
         source_chunk_service::read_words(&mut session, &body)
     })
@@ -1539,18 +1613,19 @@ pub(super) async fn browser_scene_chunks(
             "chunks task failed".to_owned(),
         )
     })?
-    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+    .map_err(source_chunk_api_error)?;
     let mut bytes = Vec::new();
-    for words in &chunks {
+    for words in &batch.value {
         bytes.extend_from_slice(&(words.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&words_le_bytes(words));
     }
-    BinaryRouteResponse::<endpoints::LegacyPortableChunks>::from_parts(
+    let body = batch.into_bytes(bytes).into_body();
+    BinaryRouteResponse::<endpoints::LegacyPortableChunks>::from_body_parts(
         [(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/octet-stream"),
         )],
-        bytes,
+        body,
     )
 }
 
@@ -1564,8 +1639,16 @@ pub(super) async fn browser_source_chunks(
 ) -> Result<BinaryRouteResponse<endpoints::LegacyPortableSourceChunks>, CanonicalApiError> {
     let started = Instant::now();
     let root = state.resolve_dataset(&dataset)?;
+    let _dataset_read_leases = state
+        .jobs
+        .acquire_dataset_reads([
+            newvolim_protocol::DatasetId(dataset.clone()),
+            newvolim_protocol::DatasetId(body.source.dataset_id.as_str().to_owned()),
+        ])
+        .await
+        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?;
     let sessions = state.sessions.clone();
-    let (scalar, chunks) = scoped_blocking(move || {
+    let batch = scoped_blocking(move || {
         let mut session = sessions.session_for(&dataset, &root)?;
         source_chunk_service::read_plane(&mut session, &body)
     })
@@ -1576,18 +1659,18 @@ pub(super) async fn browser_source_chunks(
             "source chunks task failed".to_owned(),
         )
     })?
-    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+    .map_err(source_chunk_api_error)?;
     let source_ms = started.elapsed().as_secs_f64() * 1_000.0;
 
     let encode_started = Instant::now();
-    let scalar = SourceChunkScalar::try_from(scalar as u8)
+    let scalar = SourceChunkScalar::try_from(batch.value.0 as u8)
         .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
-    let bytes = encode_source_chunks_binary(scalar, &chunks)
+    let bytes = encode_source_chunks_binary(scalar, &batch.value.1)
         .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     let encode_ms = encode_started.elapsed().as_secs_f64() * 1_000.0;
     let server_timing = HeaderValue::try_from(format!(
         "source;dur={source_ms:.3}, encode;dur={encode_ms:.3}, chunks;desc=\"{}\"",
-        chunks.len()
+        batch.value.1.len()
     ))
     .map_err(|_| {
         (
@@ -1595,7 +1678,8 @@ pub(super) async fn browser_source_chunks(
             "could not encode source timing header".to_owned(),
         )
     })?;
-    BinaryRouteResponse::<endpoints::LegacyPortableSourceChunks>::from_parts(
+    let body = batch.into_bytes(bytes).into_body();
+    BinaryRouteResponse::<endpoints::LegacyPortableSourceChunks>::from_body_parts(
         [
             (
                 header::CONTENT_TYPE,
@@ -1603,8 +1687,18 @@ pub(super) async fn browser_source_chunks(
             ),
             (HeaderName::from_static("server-timing"), server_timing),
         ],
-        bytes,
+        body,
     )
+}
+
+fn source_chunk_api_error(error: source_chunk_service::SourceChunkError) -> CanonicalApiError {
+    let status = match &error {
+        source_chunk_service::SourceChunkError::Invalid(_) => StatusCode::BAD_REQUEST,
+        source_chunk_service::SourceChunkError::Superseded => StatusCode::CONFLICT,
+        source_chunk_service::SourceChunkError::Overloaded(_) => StatusCode::TOO_MANY_REQUESTS,
+        source_chunk_service::SourceChunkError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    CanonicalApiError::new(status, error.message().to_owned())
 }
 
 pub(super) async fn retire_source_stream(
@@ -1613,8 +1707,12 @@ pub(super) async fn retire_source_stream(
     Query(query): Query<newvolim_protocol::RenderStreamRetireQuery>,
 ) -> Result<StatusCode, CanonicalApiError> {
     state.resolve_dataset(&dataset)?;
-    source_chunk_service::retire_stream(query.render_stream)
-        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    source_chunk_service::retire_stream(
+        query.render_client,
+        query.render_stream,
+        query.through_generation,
+    )
+    .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -274,6 +274,10 @@ pub(super) fn raw_plane_display_key(state: &RawPlaneState) -> PlaneDisplayKey {
                     .unwrap_or([channel.window_start, channel.window_end]);
                 PlaneChannelDisplayKey {
                     layer_id: layer.layer_id,
+                    instance_id: layer.instance_id.clone(),
+                    dataset_id: layer.dataset_id.clone(),
+                    publication: layer.publication,
+                    source_revision: layer.source_revision.clone(),
                     source_index: channel.source_index,
                     visible: layer.visible,
                     enabled: channel.enabled,
@@ -338,18 +342,19 @@ pub(super) fn RawPlaneCanvas(plane: Plane, cut: Signal<u32>, pane_id: PaneId) ->
         let current_hovered_labels = session.feature_store().hovered_labels().get();
         let _ = session.layout_tick.get();
         let batch_generation = session.dataset_runtime().tile_generation().get();
-        let render_stream = newvolim_protocol::RenderStreamId::workspace_pane(
-            session.workspace_store().identity.get()?.token,
-            pane_id.0,
-        );
+        let workspace_identity = session.workspace_store().identity.get()?;
+        let owner = session.tab_owners.with_value(|owners| owners.current());
+        let render_stream =
+            newvolim_protocol::RenderStreamId::workspace_pane(workspace_identity.token, pane_id.0);
         Some((
             RawPlaneState {
-                tab_id: session
-                    .tab_owners
-                    .with_value(|owners| owners.current().id.clone()),
+                tab_id: owner.id.clone(),
                 origin: session.origin.get(),
                 dataset,
+                canonical_dataset_id: owner.id.authority.dataset_id.clone(),
+                publication: workspace_identity.publication,
                 source_revision: session.workspace_store().source_revision.get(),
+                render_client: owner.render_client()?,
                 label_content_revision: session
                     .feature_store()
                     .label_content_revision()
@@ -582,6 +587,7 @@ pub(super) async fn build_raw_plane_tiles(
             ) as u32
         })
         .collect::<Vec<_>>();
+    let authorities = api::layer_source_authorities(&layers, state.timepoint)?;
     let plan_key = SourcePlanKey::new(
         &state.origin,
         &dataset,
@@ -606,6 +612,7 @@ pub(super) async fn build_raw_plane_tiles(
                         dataset: dataset.clone(),
                     },
                     &newvolim_protocol::ScenePlanQuery {
+                        authorities: newvolim_protocol::QueryValueV1(authorities.clone()),
                         recipe: Some(newvolim_protocol::QueryValueV1(recipe)),
                         width,
                         height,
@@ -623,6 +630,17 @@ pub(super) async fn build_raw_plane_tiles(
             let fetched: newvolim_residency::SourcePlan = get_route(&target)
                 .await
                 .map_err(|error| error.to_string())?;
+            let returned = fetched
+                .layers
+                .iter()
+                .map(|layer| newvolim_protocol::LayerSourceAuthority {
+                    layer_id: layer.layer_id,
+                    source: layer.source.clone(),
+                })
+                .collect::<Vec<_>>();
+            if returned != authorities {
+                return Err("source plan authority differs from the requested layer set".into());
+            }
             cancellation.check()?;
             let fetched = Arc::new(fetched);
             claim.complete(fetched.clone());
@@ -755,6 +773,7 @@ pub(super) async fn build_raw_plane_tiles(
             &cache,
             &needed[..count],
             state.batch_generation,
+            state.render_client,
             state.render_stream,
             cancellation,
         )
@@ -986,6 +1005,8 @@ async fn build_raw_label_tiles(
                     tile_v,
                     timepoint: state.timepoint,
                     source_revision: state.source_revision.clone(),
+                    publication: state.publication,
+                    content_revision: layer.summary.content_revision.clone(),
                     label_revision: state.label_content_revision,
                 };
                 let target = api::route_target::<
@@ -1002,6 +1023,15 @@ async fn build_raw_label_tiles(
                         tile_v,
                     },
                     &newvolim_protocol::LabelTileQuery {
+                        content_authority: Some(newvolim_protocol::QueryValueV1(
+                            newvolim_protocol::LabelContentAuthority {
+                                dataset_id: state.canonical_dataset_id.clone(),
+                                publication: state.publication,
+                                source_revision: state.source_revision.clone(),
+                                label: layer.summary.name.clone(),
+                                content_revision: layer.summary.content_revision.clone(),
+                            },
+                        )),
                         v: 0,
                         t: state.timepoint,
                         source_revision: Some(state.source_revision.clone()),
@@ -1105,15 +1135,9 @@ async fn build_raw_label_tiles(
             continue;
         };
         let layer = &state.labels[planned.layer];
-        let mut selected = layer.selected.iter().copied().collect::<Vec<_>>();
-        selected.sort_unstable();
-        let mut hovered = layer.hovered.iter().copied().collect::<Vec<_>>();
-        hovered.sort_unstable();
         let texture_key = RawTextureKey::Label {
             tile: planned.key.clone(),
-            selected,
-            hovered,
-            isolate: layer.isolate,
+            presentation_revision: state.label_presentation_revision,
         };
         let words = if plane_webgl_has_texture(canvas, &texture_key.webgl_key()) {
             None
@@ -1195,6 +1219,7 @@ async fn fetch_source_chunk_requests(
     cache: &RawChunkCache,
     missing: &[RawChunkRequest],
     batch_generation: u64,
+    render_client: newvolim_protocol::RenderClientId,
     render_stream: newvolim_protocol::RenderStreamId,
     cancellation: &CancellationToken,
 ) -> Result<(), String> {
@@ -1246,6 +1271,7 @@ async fn fetch_source_chunk_requests(
                 for batch in requests.chunks(CHUNKS_PER_REQUEST) {
                     cancellation.check()?;
                     let body = SourcePlaneChunksRequest {
+                        render_client,
                         batch_generation,
                         render_stream,
                         source: source.clone(),
@@ -1259,9 +1285,18 @@ async fn fetch_source_chunk_requests(
                             .map(|request| request.source.chunk_xyz)
                             .collect(),
                     };
-                    let bytes = post_route_bytes(&target, &body)
-                        .await
-                        .map_err(|error| error.to_string())?;
+                    let mut attempts = 0_u32;
+                    let bytes = loop {
+                        match post_route_bytes(&target, &body).await {
+                            Ok(bytes) => break bytes,
+                            Err(error) if error.status_code() == Some(429) && attempts < 3 => {
+                                attempts += 1;
+                                gloo_timers::future::TimeoutFuture::new(25 * attempts).await;
+                                cancellation.check()?;
+                            }
+                            Err(error) => return Err(error.to_string()),
+                        }
+                    };
                     cancellation.check()?;
                     let chunks = source_chunks_from_le_bytes(&bytes, batch.len())?;
                     for (request, values) in batch.iter().zip(chunks) {
@@ -1304,6 +1339,7 @@ pub(super) async fn fetch_chunk_requests(
     cache: &newvolim_residency::ChunkCache,
     missing: &[newvolim_residency::ChunkRequest],
     batch_generation: u64,
+    render_client: newvolim_protocol::RenderClientId,
     render_stream: newvolim_protocol::RenderStreamId,
 ) -> Result<(), String> {
     let mut owners = Vec::new();
@@ -1351,6 +1387,7 @@ pub(super) async fn fetch_chunk_requests(
                     };
                     let batch = std::mem::replace(&mut pending, rest);
                     let body = SceneChunksRequest {
+                        render_client,
                         batch_generation,
                         render_stream,
                         source: source.clone(),
@@ -1359,9 +1396,17 @@ pub(super) async fn fetch_chunk_requests(
                         source_index,
                         chunks: batch.iter().map(|(request, _)| request.chunk_xyz).collect(),
                     };
-                    let bytes = post_route_bytes(&target, &body)
-                        .await
-                        .map_err(|error| error.to_string())?;
+                    let mut attempts = 0_u32;
+                    let bytes = loop {
+                        match post_route_bytes(&target, &body).await {
+                            Ok(bytes) => break bytes,
+                            Err(error) if error.status_code() == Some(429) && attempts < 3 => {
+                                attempts += 1;
+                                gloo_timers::future::TimeoutFuture::new(25 * attempts).await;
+                            }
+                            Err(error) => return Err(error.to_string()),
+                        }
+                    };
                     let chunks = chunks_from_le_bytes(&bytes, batch.len())?;
                     for ((_, claim), words) in batch.into_iter().zip(chunks) {
                         claim.complete(words);

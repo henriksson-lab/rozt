@@ -10,6 +10,12 @@ use newvolim_protocol::{
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AnalysisConnectionAuthority {
+    pub origin: String,
+    pub generation: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RangePredicateKey {
     pub column: String,
     pub minimum_bits: u64,
@@ -29,11 +35,11 @@ impl From<&CollectionRangePredicate> for RangePredicateKey {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AnalysisQueryKey {
     Collection {
-        origin: String,
+        connection: AnalysisConnectionAuthority,
         collection: CollectionId,
     },
     Embedding {
-        origin: String,
+        connection: AnalysisConnectionAuthority,
         collection: CollectionId,
         embedding: newvolim_protocol::EmbeddingId,
         axes: Vec<String>,
@@ -42,7 +48,7 @@ pub enum AnalysisQueryKey {
         limit: u32,
     },
     Histogram {
-        origin: String,
+        connection: AnalysisConnectionAuthority,
         collection: CollectionId,
         column: String,
         bins: u16,
@@ -50,28 +56,31 @@ pub enum AnalysisQueryKey {
         group_by: Option<String>,
     },
     Metadata {
-        origin: String,
+        connection: AnalysisConnectionAuthority,
         collection: CollectionId,
     },
     ObjectLookup {
-        origin: String,
+        connection: AnalysisConnectionAuthority,
         collection: CollectionId,
         objects: Vec<ObjectRef>,
     },
 }
 
 impl AnalysisQueryKey {
-    pub fn collection(origin: String, collection: CollectionId) -> Self {
-        Self::Collection { origin, collection }
+    pub fn collection(connection: AnalysisConnectionAuthority, collection: CollectionId) -> Self {
+        Self::Collection {
+            connection,
+            collection,
+        }
     }
 
     pub fn embedding(
-        origin: String,
+        connection: AnalysisConnectionAuthority,
         collection: CollectionId,
         request: &CollectionEmbeddingQuery,
     ) -> Self {
         Self::Embedding {
-            origin,
+            connection,
             collection,
             embedding: request.embedding_id.clone(),
             axes: request.axes.clone(),
@@ -82,12 +91,12 @@ impl AnalysisQueryKey {
     }
 
     pub fn histogram(
-        origin: String,
+        connection: AnalysisConnectionAuthority,
         collection: CollectionId,
         request: &CollectionHistogramRequest,
     ) -> Self {
         Self::Histogram {
-            origin,
+            connection,
             collection,
             column: request.column.clone(),
             bins: request.bins,
@@ -96,17 +105,20 @@ impl AnalysisQueryKey {
         }
     }
 
-    pub fn metadata(origin: String, collection: CollectionId) -> Self {
-        Self::Metadata { origin, collection }
+    pub fn metadata(connection: AnalysisConnectionAuthority, collection: CollectionId) -> Self {
+        Self::Metadata {
+            connection,
+            collection,
+        }
     }
 
     pub fn object_lookup(
-        origin: String,
+        connection: AnalysisConnectionAuthority,
         collection: CollectionId,
         request: &ObservationLookupRequest,
     ) -> Self {
         Self::ObjectLookup {
-            origin,
+            connection,
             collection,
             objects: request.objects.clone(),
         }
@@ -154,6 +166,12 @@ impl AnalysisStore {
 
     pub fn fail(&mut self, token: RequestToken, key: &AnalysisQueryKey, error: String) -> bool {
         self.resources[key.slot()].fail(token, key, error)
+    }
+
+    pub fn retire_all(&mut self) {
+        for resource in &mut self.resources {
+            resource.reset();
+        }
     }
 }
 
@@ -241,7 +259,10 @@ mod tests {
 
     fn embedding(axis: &str) -> AnalysisQueryKey {
         AnalysisQueryKey::embedding(
-            "server".into(),
+            AnalysisConnectionAuthority {
+                origin: "server".into(),
+                generation: 1,
+            },
             CollectionId("cells".into()),
             &CollectionEmbeddingQuery {
                 embedding_id: newvolim_protocol::EmbeddingId("umap".into()),

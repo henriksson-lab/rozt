@@ -142,7 +142,7 @@ impl SessionStore {
 
     pub(super) fn source_authority(
         &self,
-        dataset: &str,
+        _dataset: &str,
         root: &Path,
     ) -> Result<(newvolim_protocol::PinnedDatasetVersion, String), String> {
         let stable_dataset = dataset_identity::stable_dataset_id(root)?;
@@ -155,7 +155,7 @@ impl SessionStore {
             .version(stable_dataset.as_str())?
             .try_into()
             .map_err(|message: &'static str| message.to_owned())?;
-        let revision = self.revision_for(dataset, root)?;
+        let revision = self.revision_for_locked(&stable_dataset, root)?;
         Ok((publication, revision))
     }
 
@@ -178,13 +178,13 @@ impl SessionStore {
     /// its default image layer prepared exactly as the desktop's open command does. The
     /// snapshot is a clone; it shares the store's WGPU device and carries the channel state as
     /// of now, so a render never holds the store's lock.
-    pub(super) fn session_for(&self, dataset: &str, root: &Path) -> Result<LocalSession, String> {
+    pub(super) fn session_for(&self, _dataset: &str, root: &Path) -> Result<LocalSession, String> {
         let stable_dataset = dataset_identity::stable_dataset_id(root)?;
         let publication_gate = self.publication_gate(stable_dataset.as_str())?;
         let _publication = publication_gate
             .lock()
             .map_err(|_| "dataset publication gate was poisoned".to_owned())?;
-        let source_revision = self.revision_for(dataset, root)?;
+        let source_revision = self.revision_for_locked(&stable_dataset, root)?;
         let publication = self
             .dataset_versions
             .version(stable_dataset.as_str())?
@@ -264,6 +264,21 @@ impl SessionStore {
     /// dataset; explicit dataset eviction invalidates both the session and this revision.
     pub(super) fn revision_for(&self, _dataset: &str, root: &Path) -> Result<String, String> {
         let stable_dataset = dataset_identity::stable_dataset_id(root)?;
+        let publication_gate = self.publication_gate(stable_dataset.as_str())?;
+        let _publication = publication_gate
+            .lock()
+            .map_err(|_| "dataset publication gate was poisoned".to_owned())?;
+        self.revision_for_locked(&stable_dataset, root)
+    }
+
+    /// Compute/cache a revision while the caller owns this dataset's publication gate. Keeping
+    /// this helper private makes it impossible for a cache insertion to race behind eviction and
+    /// reintroduce pre-publication metadata.
+    fn revision_for_locked(
+        &self,
+        stable_dataset: &newvolim_protocol::CanonicalDatasetId,
+        root: &Path,
+    ) -> Result<String, String> {
         {
             let revisions = self
                 .revisions

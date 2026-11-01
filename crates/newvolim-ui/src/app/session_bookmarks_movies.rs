@@ -943,21 +943,22 @@ impl Session {
     }
 
     pub(super) fn preview_movie(self) {
+        let Some(identity) = self.workspace_request_identity() else {
+            return;
+        };
+        let presentation = self.presentation_store();
         let Some(project) = self.presentation_store().movie().get_untracked() else {
             return;
         };
-        let generation = self
-            .presentation_store()
-            .preview_generation()
-            .wrapping_add(1);
-        self.presentation_store()
-            .apply(super::PresentationCommand::PreviewInvalidated);
-        self.presentation_store()
-            .apply(super::PresentationCommand::MoviePlaybackChanged(true));
+        let generation = presentation.preview_generation().wrapping_add(1);
+        presentation.apply(super::PresentationCommand::PreviewInvalidated);
+        presentation.apply(super::PresentationCommand::MoviePlaybackChanged(true));
         let start = js_sys::Date::now();
         spawn_local(async move {
             loop {
-                if self.presentation_store().preview_generation() != generation {
+                if presentation.preview_generation() != generation
+                    || !self.accepts_workspace_request(&identity)
+                {
                     break;
                 }
                 let seconds = (js_sys::Date::now() - start) / 1000.0;
@@ -968,9 +969,8 @@ impl Session {
                 self.seek_movie(seconds);
                 gloo_timers::future::TimeoutFuture::new(33).await;
             }
-            if self.presentation_store().preview_generation() == generation {
-                self.presentation_store()
-                    .apply(super::PresentationCommand::MoviePlaybackChanged(false));
+            if presentation.preview_generation() == generation {
+                presentation.apply(super::PresentationCommand::MoviePlaybackChanged(false));
             }
         });
     }

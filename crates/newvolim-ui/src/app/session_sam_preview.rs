@@ -3,8 +3,8 @@ use super::http_client::{
 };
 use super::{
     api, assign_distinct_colors, rasterize_sam_mask_tiles, sam_prompts_can_preview, spawn_local,
-    AnnotationCommand, DatasetCommand, DatasetTabId, FeatureCommand, HashMap, HashSet, PanePreset,
-    Plane, SegmentationDomainStore, Session, WorkspaceRequestIdentity,
+    AnnotationCommand, DatasetCommand, FeatureCommand, HashMap, HashSet, PanePreset, Plane,
+    SegmentationDomainStore, Session, WorkspaceRequestIdentity,
 };
 use crate::api::{
     decode_sam_preview_binary, encode_sam_mask_patch, Axis3, PerPlane, SamAcceptMode,
@@ -13,7 +13,6 @@ use crate::api::{
     SamPreviewRequest, SamPromptSet, SamPropagationCommitRequest, SamPropagationCorrection,
     SamPropagationRequest, SamWorkAreaChannel, SamWorkAreaImageRecipe, SAM_MASK_TILE_SIDE,
 };
-use crate::dataset_workspace::DatasetAuthority;
 use leptos::prelude::*;
 
 impl Session {
@@ -1076,29 +1075,16 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(descriptor) => {
-                    if !self.accepts_workspace_metadata(&request_identity)
-                        || descriptor.dataset_id != request_identity.workspace.dataset_id.as_str()
-                        || descriptor.publication != request_identity.workspace.publication
-                    {
+                    if !self.accepts_workspace_metadata(&request_identity) {
                         return;
                     }
-                    if descriptor.source_revision != request_identity.workspace.source_revision {
-                        let authority = DatasetAuthority {
-                            origin: request_identity.origin.clone(),
-                            dataset_id: request_identity.workspace.dataset_id.clone(),
-                            publication: request_identity.workspace.publication,
-                            source_revision: descriptor.source_revision.clone(),
-                        };
-                        self.tab_owners.update_value(|owners| {
-                            owners.close(&request_identity.tab_id.authority.tab_key());
-                            let tab_generation = owners.next_generation(&authority);
-                            owners.activate(DatasetTabId {
-                                authority,
-                                tab_generation,
-                            });
-                        });
-                        self.refresh_layers();
-                        self.refresh_features();
+                    if !request_identity
+                        .tab_id
+                        .authority
+                        .matches_descriptor(&descriptor)
+                    {
+                        self.fail("The dataset publication changed while it was opening; refresh the dataset catalogue");
+                        self.rescan_datasets(false);
                         return;
                     }
                     let layers = descriptor.layers.clone();
@@ -1144,7 +1130,11 @@ impl Session {
                                 ),
                             );
                         }
+                        let layout_identity = request_identity.clone();
                         request_animation_frame(move || {
+                            if !self.accepts_workspace_request(&layout_identity) {
+                                return;
+                            }
                             self.layout_tick.update(|tick| *tick = tick.wrapping_add(1));
                             self.dataset_runtime()
                                 .apply(super::DatasetRuntimeCommand::LayoutReadinessChanged(true));
@@ -1171,7 +1161,7 @@ impl Session {
                         .map(|channel| channel.color_srgb)
                         .collect::<Vec<_>>();
                     self.workspace_store().image_layers_loaded(layers);
-                    self.apply_pending_image_view(&dataset);
+                    self.apply_pending_image_view();
 
                     // Feature and channel metadata are fetched concurrently. If features won the
                     // race, repeat their automatic assignment now that channel colours are known.

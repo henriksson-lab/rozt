@@ -190,7 +190,10 @@ mod tests {
         #[serde(untagged)]
         enum Message {
             Pose(RigidPlacement),
-            Other { message: String },
+            Other {
+                #[serde(rename = "message")]
+                _message: String,
+            },
         }
         let json = serde_json::to_string(&pose).unwrap();
         let Message::Pose(buffered) = serde_json::from_str::<Message>(&json).unwrap() else {

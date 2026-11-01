@@ -10,9 +10,32 @@ use leptos::prelude::*;
 pub(super) struct AnalysisImageRequestKey {
     pub(super) origin: String,
     pub(super) connection_generation: u64,
-    pub(super) dataset: String,
-    pub(super) publication: Option<u64>,
-    pub(super) source_revision: Option<String>,
+    pub(super) source_id: String,
+    pub(super) dataset_id: String,
+    pub(super) publication: u64,
+    pub(super) source_revision: String,
+}
+
+impl AnalysisImageRequestKey {
+    pub(super) fn route_token(&self) -> String {
+        format!("{}::{}", self.source_id, self.dataset_id)
+    }
+
+    pub(super) fn dataset_authority(
+        &self,
+    ) -> Result<crate::dataset_workspace::DatasetAuthority, String> {
+        let dataset_id = newvolim_protocol::CanonicalDatasetId::new(self.dataset_id.clone())?;
+        let publication = std::num::NonZeroU64::new(self.publication)
+            .map(newvolim_protocol::PinnedDatasetVersion::new)
+            .ok_or_else(|| "analysis image publication must be nonzero".to_owned())?;
+        Ok(crate::dataset_workspace::DatasetAuthority {
+            origin: self.origin.clone(),
+            source_id: self.source_id.clone(),
+            dataset_id,
+            publication,
+            source_revision: self.source_revision.clone(),
+        })
+    }
 }
 
 pub(super) enum AnalysisCommand {
@@ -210,5 +233,9 @@ impl AnalysisDomainStore {
     ) -> Option<DatasetImageDescriptor> {
         self.image_descriptors
             .with_value(|cache| cache.get(key).cloned())
+    }
+
+    pub(super) fn retire_requests(self) {
+        self.requests.update_value(AnalysisStore::retire_all);
     }
 }

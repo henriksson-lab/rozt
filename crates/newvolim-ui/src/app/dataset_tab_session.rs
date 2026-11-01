@@ -11,11 +11,18 @@ use super::{
     MeasurementDomainStore, PlacementDomainStore, PresentationDomainStore, RenderStore,
     SegmentationDomainStore, WorkspaceDomain,
 };
+use crate::catalog::CatalogDatasetKey;
 use crate::dataset_workspace::DatasetAuthority;
 use crate::lifecycle::CancellationSource;
 use leptos::prelude::*;
-use newvolim_protocol::{CanonicalDatasetId, PinnedDatasetVersion};
+use newvolim_protocol::{CanonicalDatasetId, PinnedDatasetVersion, TimeSelectionPolicy};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DatasetAuthorityState {
+    Current,
+    PublicationConflict,
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct DatasetRuntimeStore {
@@ -24,6 +31,7 @@ pub(super) struct DatasetRuntimeStore {
     navigation_seeded: StoredValue<bool>,
     volume_unrenderable: RwSignal<Option<String>>,
     depth_scale: RwSignal<f32>,
+    time_selection_policy: RwSignal<TimeSelectionPolicy>,
 }
 
 #[derive(Clone, Debug)]
@@ -34,6 +42,7 @@ pub(super) enum DatasetRuntimeCommand {
     NavigationSeedCleared,
     VolumeAvailabilityChanged(Option<String>),
     DepthScaleChanged(f32),
+    TimeSelectionPolicyChanged(TimeSelectionPolicy),
 }
 
 impl DatasetRuntimeStore {
@@ -52,6 +61,9 @@ impl DatasetRuntimeStore {
     pub(super) fn depth_scale(self) -> ReadSignal<f32> {
         self.depth_scale.read_only()
     }
+    pub(super) fn time_selection_policy(self) -> ReadSignal<TimeSelectionPolicy> {
+        self.time_selection_policy.read_only()
+    }
     pub(super) fn apply(self, c: DatasetRuntimeCommand) {
         match c {
             DatasetRuntimeCommand::TilesInvalidated => {
@@ -62,6 +74,9 @@ impl DatasetRuntimeStore {
             DatasetRuntimeCommand::NavigationSeedCleared => self.navigation_seeded.set_value(false),
             DatasetRuntimeCommand::VolumeAvailabilityChanged(v) => self.volume_unrenderable.set(v),
             DatasetRuntimeCommand::DepthScaleChanged(v) => self.depth_scale.set(v),
+            DatasetRuntimeCommand::TimeSelectionPolicyChanged(v) => {
+                self.time_selection_policy.set(v)
+            }
         }
     }
     fn new() -> Self {
@@ -71,12 +86,14 @@ impl DatasetRuntimeStore {
             navigation_seeded: StoredValue::new(false),
             volume_unrenderable: RwSignal::new(None),
             depth_scale: RwSignal::new(1.0),
+            time_selection_policy: RwSignal::new(TimeSelectionPolicy::Nearest),
         }
     }
 }
 
 pub(super) struct DatasetTabRegistry {
     owners: HashMap<DatasetTabKey, Rc<DatasetTabOwner>>,
+    catalog_index: HashMap<(String, String, CanonicalDatasetId), DatasetTabKey>,
     /// Monotonic activation generation retained after an owner is closed. A reopened authority
     /// can therefore never accept completion work from its previous owner.
     generations: HashMap<DatasetTabKey, u64>,
@@ -89,11 +106,13 @@ impl Default for DatasetTabRegistry {
         let one = std::num::NonZeroU64::new(1).expect("one is nonzero");
         Self {
             owners: HashMap::new(),
+            catalog_index: HashMap::new(),
             generations: HashMap::new(),
             active: None,
             staging: Rc::new(DatasetTabOwner::staging(DatasetTabId {
                 authority: DatasetAuthority {
                     origin: String::new(),
+                    source_id: String::new(),
                     dataset_id: CanonicalDatasetId::new("ds_staging".into())
                         .expect("internal staging identity is valid"),
                     publication: PinnedDatasetVersion::new(one),
@@ -106,7 +125,50 @@ impl Default for DatasetTabRegistry {
 }
 
 impl DatasetTabRegistry {
-    pub fn next_generation(&mut self, authority: &DatasetAuthority) -> std::num::NonZeroU64 {
+    pub fn owner_for_catalog(
+        &self,
+        origin: &str,
+        key: &CatalogDatasetKey,
+    ) -> Option<Rc<DatasetTabOwner>> {
+        self.catalog_index
+            .get(&(
+                origin.to_owned(),
+                key.source_id.clone(),
+                key.dataset_id.clone(),
+            ))
+            .and_then(|tab| self.owners.get(tab))
+            .cloned()
+    }
+
+    pub fn close_catalog(&mut self, origin: &str, key: &CatalogDatasetKey) {
+        let tab_key = self
+            .owner_for_catalog(origin, key)
+            .map(|owner| owner.id.authority.tab_key());
+        if let Some(tab_key) = tab_key {
+            self.close(&tab_key);
+        }
+    }
+
+    pub fn catalog_owners(&self, origin: &str) -> Vec<(CatalogDatasetKey, Rc<DatasetTabOwner>)> {
+        self.catalog_index
+            .iter()
+            .filter_map(|((owner_origin, source_id, dataset_id), tab)| {
+                if owner_origin != origin {
+                    return None;
+                }
+                self.owners.get(tab).cloned().map(|owner| {
+                    (
+                        CatalogDatasetKey {
+                            source_id: source_id.clone(),
+                            dataset_id: dataset_id.clone(),
+                        },
+                        owner,
+                    )
+                })
+            })
+            .collect()
+    }
+    fn next_generation(&mut self, authority: &DatasetAuthority) -> std::num::NonZeroU64 {
         let key = authority.tab_key();
         if let Some(owner) = self
             .owners
@@ -128,8 +190,14 @@ impl DatasetTabRegistry {
         std::num::NonZeroU64::new((*next).max(1)).expect("tab generations are nonzero")
     }
 
-    pub fn activate(&mut self, id: DatasetTabId) -> Rc<DatasetTabOwner> {
+    fn activate(&mut self, id: DatasetTabId) -> Rc<DatasetTabOwner> {
         let key = id.authority.tab_key();
+        let catalog_key = id.authority.catalog_key();
+        if let Some(stale) = self.catalog_index.get(&catalog_key).cloned() {
+            if stale != key {
+                self.close(&stale);
+            }
+        }
         if self
             .owners
             .get(&key)
@@ -163,8 +231,39 @@ impl DatasetTabRegistry {
                 Rc::new(owner)
             })
             .clone();
-        self.active = Some(key);
+        owner.authorize_current_publication();
+        self.active = Some(key.clone());
+        self.catalog_index.insert(catalog_key, key);
         owner
+    }
+
+    /// The sole owner-installation boundary. It allocates a generation and updates the catalogue
+    /// index atomically, so callers cannot create two owners for one catalogue dataset.
+    pub fn activate_authority(&mut self, authority: DatasetAuthority) -> Rc<DatasetTabOwner> {
+        let tab_generation = self.next_generation(&authority);
+        self.activate(DatasetTabId {
+            authority,
+            tab_generation,
+        })
+    }
+
+    /// Restore an owner only when the catalogue proves the complete authority it was created for.
+    /// Recovery always allocates a fresh request scope; cancelled tokens are never made live again.
+    pub fn recover_exact_authority(&mut self, authority: &DatasetAuthority) -> bool {
+        let Some(owner) = self.owners.get(&authority.tab_key()) else {
+            return false;
+        };
+        if owner.id.authority != *authority || owner.authority_current() {
+            return false;
+        }
+        owner.authorize_current_publication();
+        true
+    }
+
+    pub fn any_dirty_annotations(&self) -> bool {
+        self.owners
+            .values()
+            .any(|owner| owner.has_dirty_annotations())
     }
 
     pub fn active(&self) -> Option<Rc<DatasetTabOwner>> {
@@ -183,6 +282,7 @@ impl DatasetTabRegistry {
             self.active = None;
         }
         if let Some(owner) = self.owners.remove(key) {
+            self.catalog_index.remove(&owner.id.authority.catalog_key());
             owner.cancel();
         }
     }
@@ -196,6 +296,7 @@ impl DatasetTabRegistry {
 
     pub fn clear(&mut self) {
         self.active = None;
+        self.catalog_index.clear();
         for (_, owner) in self.owners.drain() {
             owner.cancel();
         }
@@ -204,6 +305,7 @@ impl DatasetTabRegistry {
 
 pub(super) struct DatasetTabOwner {
     pub id: DatasetTabId,
+    render_client: Option<newvolim_protocol::RenderClientId>,
     pub workspace: DatasetWorkspace,
     pub annotations: AnnotationDomainStore,
     pub segmentation: SegmentationDomainStore,
@@ -215,19 +317,33 @@ pub(super) struct DatasetTabOwner {
     pub runtime: DatasetRuntimeStore,
     image_resources: StoredValue<DatasetResourcePool>,
     request_scope: RefCell<CancellationSource>,
+    authority_state: StoredValue<DatasetAuthorityState>,
 }
 
 impl DatasetTabOwner {
+    pub fn render_client(&self) -> Option<newvolim_protocol::RenderClientId> {
+        self.render_client
+    }
+
+    pub fn has_dirty_annotations(&self) -> bool {
+        self.annotations
+            .layers
+            .get_untracked()
+            .iter()
+            .any(|layer| layer.dirty)
+    }
     fn staging(id: DatasetTabId) -> Self {
         let workspace = DatasetWorkspace::new();
         let workspace_identity = workspace.activate(
             id.authority.origin.clone(),
+            id.authority.source_id.clone(),
             id.authority.dataset_id.clone(),
             id.authority.publication,
             id.authority.source_revision.clone(),
         );
         Self {
             id,
+            render_client: crate::api::render_client(),
             workspace,
             annotations: AnnotationDomainStore::new(DomainCommandIdentity {
                 workspace: workspace_identity,
@@ -242,6 +358,7 @@ impl DatasetTabOwner {
             runtime: DatasetRuntimeStore::new(),
             image_resources: StoredValue::new(DatasetResourcePool::default()),
             request_scope: RefCell::new(CancellationSource::new()),
+            authority_state: StoredValue::new(DatasetAuthorityState::Current),
         }
     }
 
@@ -251,6 +368,28 @@ impl DatasetTabOwner {
 
     pub fn request_token(&self) -> CancellationToken {
         self.request_scope.borrow().token()
+    }
+
+    pub fn authority_current(&self) -> bool {
+        self.authority_state.get_value() == DatasetAuthorityState::Current
+    }
+
+    /// Keep cached/dirty state inspectable after a publication conflict, but revoke every path
+    /// which could address the replacement publication through the old route token.
+    pub fn block_for_publication_conflict(&self) {
+        self.authority_state
+            .set_value(DatasetAuthorityState::PublicationConflict);
+        self.request_scope.borrow().cancel();
+        self.render.cancel_async_presentations();
+        self.retire_workspace_streams(None);
+    }
+
+    fn authorize_current_publication(&self) {
+        if !self.authority_current() {
+            *self.request_scope.borrow_mut() = CancellationSource::new();
+            self.authority_state
+                .set_value(DatasetAuthorityState::Current);
+        }
     }
 
     pub(super) fn cache_image_descriptor(
@@ -263,24 +402,40 @@ impl DatasetTabOwner {
     }
 
     pub fn accepts(&self, id: &DatasetTabId, token: &CancellationToken) -> bool {
-        &self.id == id && !token.cancelled()
+        self.authority_current() && &self.id == id && !token.cancelled()
     }
 
-    pub fn cancel(&self) {
-        self.request_scope.borrow().cancel();
-        if let Some(workspace) = self.workspace.identity.get_untracked() {
+    fn retire_workspace_streams(&self, through_generation: Option<u64>) {
+        if let (Some(workspace), Some(render_client)) =
+            (self.workspace.identity.get_untracked(), self.render_client)
+        {
             let origin = self.id.authority.origin.clone();
             let dataset = self.id.authority.dataset_id.as_str().to_owned();
             let stream = newvolim_protocol::RenderStreamId::workspace_volume(workspace.token);
             spawn_local(async move {
-                let _ = retire_source_stream(&origin, &dataset, stream).await;
+                let _ = retire_source_stream(
+                    &origin,
+                    &dataset,
+                    render_client,
+                    stream,
+                    through_generation,
+                )
+                .await;
             });
         }
+    }
+
+    pub fn cancel(&self) {
+        self.request_scope.borrow().cancel();
+        self.retire_workspace_streams(None);
         self.workspace.deactivate();
     }
 
     pub fn suspend(&self) {
         self.request_scope.borrow().cancel();
+        let generation = self.runtime.tile_generation().get_untracked();
+        self.retire_workspace_streams(Some(generation));
+        self.runtime.apply(DatasetRuntimeCommand::TilesInvalidated);
         *self.request_scope.borrow_mut() = CancellationSource::new();
     }
 }

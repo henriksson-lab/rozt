@@ -323,6 +323,16 @@ impl NativeChunkScalar {
     }
 }
 
+/// Exact pre-IO charge for a set of source chunks. `decoded_bytes` covers the regions admitted to
+/// the shared decoded cache; `response_bytes` is the widest supported browser representation
+/// (one u32 per spatial scalar). Routes may send a narrower plane/native representation, but
+/// admission deliberately uses the conservative bound.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChunkTransportBudget {
+    pub decoded_bytes: usize,
+    pub response_bytes: usize,
+}
+
 impl ChunkFetcher for LocalArrayFetcher {
     fn fetch(&self, region: &Region) -> blockflow::Result<Vec<u8>> {
         let start = region

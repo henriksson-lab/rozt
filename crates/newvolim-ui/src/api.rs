@@ -770,6 +770,8 @@ thread_local! {
     static VIEW_SESSION: std::cell::RefCell<String> = const {
         std::cell::RefCell::new(String::new())
     };
+    static RENDER_CLIENT: std::cell::Cell<Option<newvolim_protocol::RenderClientId>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Server-issued scope unique to this page connection. Source identity is independent of it.
@@ -783,8 +785,24 @@ pub fn install_view_scope(scope: &newvolim_protocol::ViewSessionId) {
     VIEW_SESSION.with(|token| *token.borrow_mut() = scope.as_str().to_owned());
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn install_render_client(client: newvolim_protocol::RenderClientId) {
+    RENDER_CLIENT.with(|slot| slot.set(Some(client)));
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn render_client() -> Option<newvolim_protocol::RenderClientId> {
+    RENDER_CLIENT.with(std::cell::Cell::get)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn install_view_scope(_scope: &newvolim_protocol::ViewSessionId) {}
+#[cfg(not(target_arch = "wasm32"))]
+pub fn install_render_client(_client: newvolim_protocol::RenderClientId) {}
+#[cfg(not(target_arch = "wasm32"))]
+pub fn render_client() -> Option<newvolim_protocol::RenderClientId> {
+    None
+}
 pub fn scoped_url(url: String) -> String {
     #[cfg(target_arch = "wasm32")]
     {
@@ -1711,6 +1729,30 @@ pub fn scene_chunks_url(origin: &str, dataset: &str) -> String {
     dataset_route_path::<endpoints::LegacyPortableChunks>(origin, dataset)
 }
 
+pub fn layer_source_authorities(
+    layers: &[LayerChannelSummary],
+    timepoint: u32,
+) -> Result<Vec<newvolim_protocol::LayerSourceAuthority>, String> {
+    layers
+        .iter()
+        .filter(|layer| layer.visible)
+        .map(|layer| {
+            Ok(newvolim_protocol::LayerSourceAuthority {
+                layer_id: layer.layer_id,
+                source: newvolim_protocol::SourceIdentity {
+                    dataset_id: newvolim_protocol::CanonicalDatasetId::new(
+                        layer.dataset_id.clone(),
+                    )?,
+                    publication: layer.publication,
+                    source_revision: layer.source_revision.clone(),
+                    layer_instance: layer.instance_id.clone(),
+                    timepoint,
+                },
+            })
+        })
+        .collect()
+}
+
 pub fn source_chunks_url(origin: &str, dataset: &str) -> String {
     dataset_route_path::<endpoints::LegacyPortableSourceChunks>(origin, dataset)
 }
@@ -1718,11 +1760,16 @@ pub fn source_chunks_url(origin: &str, dataset: &str) -> String {
 pub fn retire_source_stream_url(
     origin: &str,
     dataset: &str,
+    render_client: newvolim_protocol::RenderClientId,
     render_stream: newvolim_protocol::RenderStreamId,
+    through_generation: Option<u64>,
 ) -> String {
-    let query =
-        serde_urlencoded::to_string(newvolim_protocol::RenderStreamRetireQuery { render_stream })
-            .expect("stream retirement query serializes");
+    let query = serde_urlencoded::to_string(newvolim_protocol::RenderStreamRetireQuery {
+        render_client,
+        render_stream,
+        through_generation,
+    })
+    .expect("stream retirement query serializes");
     format!(
         "{}?{query}",
         dataset_route_path::<endpoints::LegacyPortableSourceStreamRetire>(origin, dataset)
@@ -1843,8 +1890,10 @@ mod tests {
     #[test]
     fn frame_request_uses_the_servers_camel_case_keys() {
         let volume = serde_json::to_value(FrameRequest {
+            render_client: newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN),
             focus_xyz: None,
             dataset: "demo".into(),
+            render_stream: newvolim_protocol::RenderStreamId::VOLUME,
             width: 256,
             height: 192,
             orbit_x: 30,
@@ -1871,15 +1920,17 @@ mod tests {
         .unwrap();
         assert_eq!(
             volume,
-            serde_json::json!({"dataset":"demo","width":256,"height":192,"orbitX":30,"orbitY":-20,"zoom":1.5,"requestId":7,"view":"volume","renderIntent":"interactive","sliceAxis":2})
+            serde_json::json!({"renderClient":1,"dataset":"demo","width":256,"height":192,"orbitX":30,"orbitY":-20,"zoom":1.5,"requestId":7,"view":"volume","renderIntent":"interactive","sliceAxis":2})
         );
         assert_eq!(
             serde_json::to_value(newvolim_protocol::VolumeRenderIntent::Final).unwrap(),
             serde_json::json!("final")
         );
         let orthogonal = serde_json::to_value(FrameRequest {
+            render_client: newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN),
             focus_xyz: None,
             dataset: "demo".into(),
+            render_stream: newvolim_protocol::RenderStreamId::VOLUME,
             width: 64,
             height: 48,
             orbit_x: 0,
@@ -1918,8 +1969,10 @@ mod tests {
         let mut volume_with_rotation = volume.clone();
         volume_with_rotation["orientation"] = serde_json::json!([0.0, 0.0, 0.0, 1.0]);
         let request = FrameRequest {
+            render_client: newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN),
             focus_xyz: None,
             dataset: "demo".into(),
+            render_stream: newvolim_protocol::RenderStreamId::VOLUME,
             width: 256,
             height: 192,
             orbit_x: 0,
@@ -1948,6 +2001,7 @@ mod tests {
             volume_with_rotation["orientation"]
         );
         let focused = FrameRequest {
+            render_client: newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN),
             focus_xyz: Some([0.25, 0.5, 0.75]),
             ..request
         };
@@ -2225,6 +2279,7 @@ mod tests {
         assert_eq!(adaptive_plane_tile_edge([4.25, 3.0]), 128);
         assert_eq!(adaptive_plane_tile_edge([20.0, 10.0]), 64);
         let body = serde_json::to_value(SceneChunksRequest {
+            render_client: newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN),
             batch_generation: 9,
             render_stream: newvolim_protocol::RenderStreamId::VOLUME,
             source: newvolim_protocol::SourceIdentity {
@@ -2245,7 +2300,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             body,
-            serde_json::json!({"batchGeneration":9,"renderStream":0,"source":{"datasetId":"image","publication":1,"sourceRevision":"rev-1","layerInstance":"primary","timepoint":0},"layerId":1,"level":2,"sourceIndex":0,"chunks":[[0,0,5]]})
+            serde_json::json!({"renderClient":1,"batchGeneration":9,"renderStream":0,"source":{"datasetId":"image","publication":1,"sourceRevision":"rev-1","layerInstance":"primary","timepoint":0},"layerId":1,"level":2,"sourceIndex":0,"chunks":[[0,0,5]]})
         );
         let mut bytes = Vec::new();
         for words in [[2_u32, 7, 9].as_slice(), [1, 4].as_slice()] {

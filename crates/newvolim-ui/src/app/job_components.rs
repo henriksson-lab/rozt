@@ -923,6 +923,7 @@ pub(super) fn JobsPage() -> impl IntoView {
                                         radius_column: (!source.radius_column.trim().is_empty()).then(|| source.radius_column.trim().to_owned()),
                                         fallback_radius: 4.0,
                                         locator_space: LocatorCoordinateSpace::Voxel, resolved_revision: None,
+                                        resolved_authority: None,
                                         resolved_image_metadata_revision: None,
                                         resolved_image_metadata: Default::default(),
                                     }).collect();

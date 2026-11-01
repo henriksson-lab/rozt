@@ -763,6 +763,27 @@ pub struct JobProjectionEvent {
     pub revision: u64,
     pub upserts: Vec<JobSummary>,
     pub removals: Vec<JobId>,
+    /// Dataset-local state changed outside the job list. Carrying it on the already persistent
+    /// projection stream gives every connected viewer live invalidation without per-tab polling.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dataset_changes: Vec<DatasetChangeEvent>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DatasetChangeEvent {
+    pub dataset_id: CanonicalDatasetId,
+    pub kind: DatasetChangeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DatasetChangeKind {
+    ObjectReview,
+    LabelReview,
+    SegmentMap,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1052,6 +1073,7 @@ pub struct AuthSession {
     #[serde(default)]
     pub no_accounts: bool,
     pub view_session: ViewSessionId,
+    pub render_client: RenderClientId,
 }
 
 /// What an operation in the server's access policy does. Every API route is one listed
@@ -1669,6 +1691,27 @@ pub struct SourceIdentity {
     pub timepoint: u32,
 }
 
+/// One layer and the exact immutable source publication the client planned to render.
+/// Keeping the layer ID beside the source identity makes ordered multi-image scenes auditable
+/// without relying on a mutable session's current layer ordering.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LayerSourceAuthority {
+    pub layer_id: u64,
+    pub source: SourceIdentity,
+}
+
+/// Immutable authority for dataset-local feature content such as a raw label pyramid.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LabelContentAuthority {
+    pub dataset_id: CanonicalDatasetId,
+    pub publication: PinnedDatasetVersion,
+    pub source_revision: String,
+    pub label: String,
+    pub content_revision: String,
+}
+
 impl SourceIdentity {
     /// Unambiguous local cache/debug key. The HTTP wire remains the typed object above.
     pub fn cache_key(&self) -> String {
@@ -1989,7 +2032,7 @@ impl OrthogonalPlane {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct RenderStreamId(pub u64);
 
@@ -1997,28 +2040,68 @@ impl RenderStreamId {
     /// The single volume pane owned by one server-qualified dataset workspace.
     pub const VOLUME: Self = Self(0);
 
+    pub const fn is_default(value: &Self) -> bool {
+        value.0 == 0
+    }
+
     /// Stable identity for one pane within a workspace.
     pub const fn pane(pane: u8) -> Self {
         Self(pane as u64 + 1)
     }
 
     pub const fn workspace_pane(workspace_token: u64, pane: u8) -> Self {
-        Self((workspace_token << 8) | pane as u64 + 1)
+        Self((workspace_token << 9) | pane as u64 + 1)
     }
 
     pub const fn workspace_volume(workspace_token: u64) -> Self {
-        Self((workspace_token << 8) | 0xff)
+        Self((workspace_token << 9) | 0x1ff)
     }
 
     pub const fn analysis_pane(pane: u8) -> Self {
         Self((1_u64 << 63) | pane as u64 + 1)
+    }
+
+    /// `workspace_volume` is also the typed retirement marker for the complete workspace stream
+    /// namespace. Individual pane IDs never need to be enumerated by lifecycle code.
+    pub const fn workspace_retirement_token(self) -> Option<u64> {
+        if self.0 & (1_u64 << 63) == 0 && self.0 & 0x1ff == 0x1ff {
+            Some(self.0 >> 9)
+        } else {
+            None
+        }
+    }
+
+    pub const fn belongs_to_workspace(self, workspace_token: u64) -> bool {
+        self.0 & (1_u64 << 63) == 0 && self.0 >> 9 == workspace_token
+    }
+}
+
+/// Server-issued identity for one browser document. A view-session cookie is intentionally shared
+/// by tabs, so it cannot by itself own scheduler streams.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct RenderClientId(std::num::NonZeroU64);
+
+impl RenderClientId {
+    pub const fn new(value: std::num::NonZeroU64) -> Self {
+        Self(value)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0.get()
     }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RenderStreamRetireQuery {
+    pub render_client: RenderClientId,
     pub render_stream: RenderStreamId,
+    /// Retire scheduler history no newer than this activation generation. Omission is reserved
+    /// for final pane destruction where the stream ID will not be reused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through_generation: Option<u64>,
 }
 
 /// One immutable source-plane request shared by browser and server. Unknown fields are rejected:
@@ -2029,6 +2112,7 @@ pub struct SourcePlaneChunksRequest {
     /// Monotonic generation within this browser view's plane stream. The server may stop a
     /// waiting older batch before decode when a newer generation has already arrived.
     pub batch_generation: u64,
+    pub render_client: RenderClientId,
     /// Pane/controller whose generations may supersede one another.
     pub render_stream: RenderStreamId,
     pub layer_id: u64,
@@ -2048,6 +2132,7 @@ pub struct SourcePlaneChunksRequest {
 pub struct SceneChunksRequest {
     /// Monotonic generation within this browser view's volume stream.
     pub batch_generation: u64,
+    pub render_client: RenderClientId,
     /// Volume controller whose generations may supersede one another.
     pub render_stream: RenderStreamId,
     pub layer_id: u64,
@@ -3027,6 +3112,10 @@ pub struct LabelTileQuery {
     /// Feature/edit generation for the same cache-key purpose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_revision: Option<u64>,
+    /// Exact label publication expected by raw-ID tile consumers. Legacy styled preview routes do
+    /// not require it; the raw scientific-content route does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_authority: Option<QueryValueV1<LabelContentAuthority>>,
     #[serde(default)]
     pub outline: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3295,6 +3384,7 @@ mod tests {
             revision: 12,
             upserts: Vec::new(),
             removals: vec![JobId("removed-job".into())],
+            dataset_changes: Vec::new(),
         })
         .unwrap();
         assert_eq!(value["revision"], 12);
@@ -3473,6 +3563,7 @@ mod tests {
     #[test]
     fn label_cache_fields_are_declared_contract_members() {
         let query = LabelTileQuery {
+            content_authority: None,
             v: 9,
             source_revision: Some("source-r3".into()),
             label_revision: Some(11),
@@ -3829,6 +3920,7 @@ mod tests {
     #[test]
     fn source_plane_chunks_share_a_strict_request_and_binary_contract() {
         let request = SourcePlaneChunksRequest {
+            render_client: RenderClientId::new(std::num::NonZeroU64::MIN),
             batch_generation: 3,
             render_stream: RenderStreamId::pane(2),
             layer_id: 7,

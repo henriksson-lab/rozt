@@ -37,6 +37,10 @@ mod tests {
             layer_id: id,
             instance_id: format!("instance-{id}"),
             dataset_id: name.into(),
+            publication: newvolim_protocol::PinnedDatasetVersion::try_from(
+                newvolim_protocol::DatasetVersion(1),
+            )
+            .unwrap(),
             source_revision: String::new(),
             source_path: String::new(),
             name: name.into(),

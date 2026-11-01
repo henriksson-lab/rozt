@@ -62,6 +62,7 @@ mod tests {
             revision,
             upserts: vec![summary],
             removals: Vec::new(),
+            dataset_changes: Vec::new(),
         }
     }
 

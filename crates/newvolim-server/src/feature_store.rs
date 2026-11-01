@@ -2876,10 +2876,7 @@ fn read_csv_bytes_with_identity(
         .and_then(|wanted| headers.iter().position(|header| header == wanted))
         .or_else(|| find(&["label_id", "instance_id", "object_id", "detection_id", "id"]));
     if let (Some(identity), None) = (identity, identity_index) {
-        return Err(format!(
-            "declared identity column {} is missing",
-            identity
-        ));
+        return Err(format!("declared identity column {} is missing", identity));
     }
     if (xi.is_none() || yi.is_none())
         && (xmin.is_none() || xmax.is_none() || ymin.is_none() || ymax.is_none())

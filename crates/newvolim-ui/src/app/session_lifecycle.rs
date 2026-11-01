@@ -2,14 +2,11 @@ use super::http_client::{delete_route, post_route};
 use super::{
     api, dataset_tab_session, save_catalog_expanded_paths, save_open_datasets, saved_open_datasets,
     spawn_local, update_workspace_url, AnalysisDomainStore, AnnotationTool, CatalogStore,
-    CatalogViewCommand, CatalogViewStore, DatasetCommand, DatasetResourceKey, DatasetTabId,
-    HashSet, JobStore, PaneId, PanePreset, PendingImageView, Plane, PlateDomainStore,
-    ResourcePhase, RouteStore, Session, ViewMode, VoxelFocus, WorkspacePage, WorkspaceRoute,
+    CatalogViewCommand, CatalogViewStore, DatasetCommand, DatasetResourceKey, HashSet, JobStore,
+    PaneId, PanePreset, PendingImageView, Plane, PlateDomainStore, ResourcePhase, RouteStore,
+    Session, ViewMode, VoxelFocus, WorkspacePage, WorkspaceRoute,
 };
-use crate::api::{
-    DatasetImageDescriptor, DatasetList, LoginRequest, SegmentationPromptCapability,
-    TimeSelectionPolicy,
-};
+use crate::api::{DatasetImageDescriptor, DatasetList, LoginRequest, SegmentationPromptCapability};
 use crate::dataset_workspace::DatasetAuthority;
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
@@ -28,7 +25,7 @@ impl Session {
         let authority = self
             .tab_owners
             .with_value(|owners| owners.current().id.authority.clone());
-        if authority.dataset_id.as_str() != descriptor.dataset_id {
+        if !authority.matches_descriptor(&descriptor) {
             return None;
         }
         self.tab_owners
@@ -36,16 +33,47 @@ impl Session {
     }
 
     pub(super) fn open_from_image_view(self, view: PendingImageView) {
-        let dataset = view.dataset.clone();
-        self.pending_image_view.set_value(Some(view));
+        let available = self.catalog.with_untracked(|catalog| {
+            catalog.record(&view.dataset).is_some_and(|record| {
+                DatasetAuthority::from_record(view.authority.origin.clone(), record)
+                    == view.authority
+            })
+        });
+        if !available {
+            self.pending_image_view.set_value(None);
+            self.fail("The analysis image publication changed; select the object again");
+            return;
+        }
+        let dataset = view.dataset.route_token();
+        self.pending_image_view.set_value(Some(view.clone()));
         self.open(dataset);
+        let activated = self.tab_owners.with_value(|owners| {
+            owners
+                .active()
+                .is_some_and(|owner| owner.id.authority == view.authority)
+        });
+        if !activated {
+            self.pending_image_view.set_value(None);
+            return;
+        }
+        if self.workspace_store().voxel_shape.get_untracked().is_some() {
+            self.apply_pending_image_view();
+        }
     }
 
-    pub(super) fn apply_pending_image_view(self, dataset: &str) {
+    pub(super) fn apply_pending_image_view(self) {
         let Some(view) = self.pending_image_view.get_value() else {
             return;
         };
-        if view.dataset != dataset {
+        if self.dataset_key.get_untracked().as_ref() != Some(&view.dataset) {
+            return;
+        }
+        if !self.tab_owners.with_value(|owners| {
+            owners
+                .active()
+                .is_some_and(|owner| owner.id.authority == view.authority)
+        }) {
+            self.pending_image_view.set_value(None);
             return;
         }
         self.pending_image_view.set_value(None);
@@ -179,7 +207,6 @@ impl Session {
             notice: RwSignal::new(None),
             panel_open: RwSignal::new(true),
             busy: RwSignal::new(false),
-            time_selection_policy: RwSignal::new(TimeSelectionPolicy::Nearest),
         }
     }
 
@@ -304,6 +331,11 @@ impl Session {
     }
 
     pub(super) fn logout(self) {
+        if !self.confirm_discard_all_dirty(
+            "Unsaved annotations exist in one or more dataset tabs. Sign out and discard them?",
+        ) {
+            return;
+        }
         let (origin, connection, request_generation) = self.begin_auth_request();
         spawn_local(async move {
             let target = api::route_target::<newvolim_api_contracts::endpoints::AuthLogout>(
@@ -316,6 +348,10 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(auth) if self.accepts_auth_request(&origin, connection, request_generation) => {
+                    self.close_inner(true);
+                    self.tab_owners.update_value(|owners| owners.clear());
+                    self.open_datasets.set(Vec::new());
+                    save_open_datasets(&[]);
                     self.auth_session.set(Some(auth));
                     self.dataset_locators.set(Vec::new());
                     self.analysis
@@ -354,46 +390,112 @@ impl Session {
             .iter()
             .map(crate::catalog::CatalogDatasetKey::from_entry)
             .collect::<HashSet<_>>();
-        self.open_datasets
-            .update(|open| open.retain(|key| available.contains(key)));
-        save_open_datasets(&self.open_datasets.get_untracked());
+        let origin = self.origin.get_untracked();
+        let active_catalog_key = self.dataset_key.get_untracked();
+        let owners = self
+            .tab_owners
+            .with_value(|owners| owners.catalog_owners(&origin));
+        let mut retain_unavailable = HashSet::new();
+        let mut active_recovered = false;
+        for (key, owner) in owners {
+            let replacement = self.catalog.with_untracked(|catalog| {
+                catalog
+                    .record(&key)
+                    .map(|record| DatasetAuthority::from_record(origin.clone(), record))
+            });
+            if let Some(authority) = replacement
+                .as_ref()
+                .filter(|authority| owner.id.authority == **authority)
+            {
+                let mut recovered = false;
+                self.tab_owners.update_value(|owners| {
+                    recovered = owners.recover_exact_authority(authority);
+                });
+                active_recovered |= recovered && active_catalog_key.as_ref() == Some(&key);
+                continue;
+            }
+            if active_catalog_key.as_ref() == Some(&key) && replacement.is_some() {
+                // The active transition below tears down transport and performs a complete
+                // bootstrap. Never partially replace it in this owner reconciliation loop.
+                continue;
+            }
+            if owner.has_dirty_annotations()
+                && !window()
+                    .confirm_with_message(
+                        if replacement.is_some() {
+                            "This dataset was republished. Discard its unsaved annotations and replace the cached tab?"
+                        } else {
+                            "This dataset disappeared from the catalogue. Discard its unsaved annotations and close the tab?"
+                        },
+                    )
+                    .unwrap_or(false)
+            {
+                retain_unavailable.insert(key);
+            } else {
+                self.tab_owners
+                    .update_value(|owners| owners.close_catalog(&origin, &key));
+            }
+        }
+        self.open_datasets.update(|open| {
+            open.retain(|key| available.contains(key) || retain_unavailable.contains(key))
+        });
         self.dataset_locators.set(dataset_names);
         self.catalog_view
             .apply(CatalogViewCommand::ExpandedPathsReconciled(
                 self.catalog.get_untracked().available_folder_paths(),
             ));
+        let mut active_removed = false;
+        let mut active_replaced = false;
         if let Some(active_key) = self.dataset_key.get_untracked() {
             let replacement = self
                 .catalog
                 .with_untracked(|catalog| catalog.record(&active_key).cloned());
-            let current = self.workspace_store().identity.get_untracked();
-            if let Some(authority) = replacement.and_then(|record| {
-                let authority = DatasetAuthority {
-                    origin: self.origin.get_untracked(),
-                    dataset_id: record.id.clone(),
-                    publication: record.publication_version,
-                    source_revision: record.fingerprint.clone(),
-                };
-                let unchanged = current.as_ref().is_some_and(|identity| {
-                    identity.origin == authority.origin
-                        && identity.dataset_id == authority.dataset_id
-                        && identity.publication == authority.publication
-                        && identity.source_revision == authority.source_revision
-                });
+            let route_name = self
+                .catalog
+                .with_untracked(|catalog| catalog.route_name(&active_key));
+            if let Some(route_name) = route_name {
+                self.dataset.set(Some(route_name));
+            }
+            let current_owner = self
+                .tab_owners
+                .with_value(|owners| owners.owner_for_catalog(&origin, &active_key));
+            if let Some(authority) = replacement.as_ref().and_then(|record| {
+                let authority = DatasetAuthority::from_record(origin.clone(), record);
+                let unchanged = current_owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.id.authority == authority);
                 (!unchanged).then_some(authority)
             }) {
-                self.tab_owners.update_value(|owners| {
-                    if let Some(old) = owners.active() {
-                        owners.close(&old.id.authority.tab_key());
-                    }
-                    let tab_generation = owners.next_generation(&authority);
-                    owners.activate(DatasetTabId {
-                        authority,
-                        tab_generation,
-                    });
-                });
-                self.refresh_layers();
-                self.refresh_features();
+                if self.activate_dataset_authority(authority) {
+                    active_replaced = true;
+                }
+            } else if replacement.is_none() && !retain_unavailable.contains(&active_key) {
+                active_removed = true;
+                self.dataset.set(None);
+                self.dataset_key.set(None);
+            }
+        }
+        save_open_datasets(&self.open_datasets.get_untracked());
+        if active_replaced {
+            let route_name = self.dataset.get_untracked().unwrap_or_default();
+            self.bootstrap_active_dataset(route_name, false);
+        } else if active_recovered {
+            let route_name = self.dataset.get_untracked().unwrap_or_default();
+            self.bootstrap_active_dataset(route_name, true);
+        } else if active_removed {
+            if let Some(next) = self
+                .open_datasets
+                .get_untracked()
+                .iter()
+                .rev()
+                .find(|key| available.contains(*key))
+                .cloned()
+            {
+                self.open(next.route_token());
+            } else {
+                self.route
+                    .apply(super::RouteCommand::PageOpened(WorkspacePage::Datasets));
+                update_workspace_url(WorkspacePage::Datasets, None, None);
             }
         }
         save_catalog_expanded_paths(&self.catalog_view.expanded_paths.get_untracked());

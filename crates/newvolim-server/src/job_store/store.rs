@@ -7,26 +7,26 @@ use super::{
     compiled_in_server_artifact, create_durable_reservation, decode_legacy_result,
     definition_descriptor, durable_reservation_path, executable_artifact, json,
     lost_summary_from_manifest, mark_summary_lost, marker_owned_by_job, memory_permits, now_ms,
-    payload_schema, persist_summary, prepare_bead_overlay, publish_sam_review,
-    publish_separate_output, quarantine_corrupt_record, read_backend_handle, read_json,
-    read_log_slice, rebase_sam_review, recover_projection_transition,
-    recovery_manifest_from_summary, release_upload_lease, remove_file_durable, remove_owned_tree,
-    stable_output_dataset_name, sync_directory, validate_output_paths, validate_store_id,
-    verify_attempt_owner, viewer_links, write_json_atomic, Arc, AtomicBool, AtomicU64,
-    BackendCancellationIntent, BackendHandle, BackendLaunch, BackendState, BatchAdmissionState,
-    BatchBackend, BuiltinJobDefinition, ConversionJobProgress, ConvertOmeZarrJobPayload,
-    CreateJobLaunchDraftRequest, DatasetChangeHook, DatasetId, DatasetLeaseManager,
-    DatasetPublication, DatasetVersion, DatasetVersionValidator, DurableClearIntent,
-    DurableOutputReservation, FailureCleanupIntent, File, HashMap, HashSet,
-    InspectDatasetJobPayload, JobArtifact, JobAvailability, JobBatchChild, JobBatchId,
-    JobBatchMode, JobBatchState, JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus,
-    JobCompatibilityResult, JobDefinitionDescriptor, JobDefinitionId, JobDefinitionSummary,
-    JobDefinitionVersion, JobDetail, JobEvent, JobEventPage, JobExecutionClass, JobId,
-    JobImplementationPolicy, JobLaunchDraft, JobLaunchDraftId, JobLifecycleState, JobLogSlice,
-    JobManifest, JobMonitor, JobOutputConflictPolicy, JobOutputRoot, JobOutputRootSummary,
-    JobOutputTarget, JobPhaseProgress, JobPreviewPolicy, JobProgress, JobProgressTile,
-    JobProjectionEvent, JobResourcePolicy, JobResources, JobRetryPolicy, JobRunProgress,
-    JobStateMachine, JobSubmission, JobSummary, JobTileState, LocalProcessBackend, ModelJobConfig,
+    payload_schema, prepare_bead_overlay, publish_sam_review, publish_separate_output,
+    quarantine_corrupt_record, read_backend_handle, read_json, read_log_slice, rebase_sam_review,
+    recover_projection_transition, recovery_manifest_from_summary, release_upload_lease,
+    remove_file_durable, remove_owned_tree, stable_output_dataset_name, sync_directory,
+    validate_output_paths, validate_store_id, verify_attempt_owner, viewer_links,
+    write_json_atomic, Arc, AtomicBool, AtomicU64, BackendCancellationIntent, BackendHandle,
+    BackendLaunch, BackendState, BatchAdmissionState, BatchBackend, BuiltinJobDefinition,
+    ConversionJobProgress, ConvertOmeZarrJobPayload, CreateJobLaunchDraftRequest,
+    DatasetChangeHook, DatasetId, DatasetLeaseManager, DatasetPublication, DatasetVersion,
+    DatasetVersionValidator, DurableClearIntent, DurableClearPhase, DurableOutputReservation,
+    FailureCleanupIntent, File, HashMap, HashSet, InspectDatasetJobPayload, JobArtifact,
+    JobAvailability, JobBatchChild, JobBatchId, JobBatchMode, JobBatchState,
+    JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus, JobCompatibilityResult,
+    JobDefinitionDescriptor, JobDefinitionId, JobDefinitionSummary, JobDefinitionVersion,
+    JobDetail, JobEvent, JobEventPage, JobExecutionClass, JobId, JobImplementationPolicy,
+    JobLaunchDraft, JobLaunchDraftId, JobLifecycleState, JobLogSlice, JobManifest, JobMonitor,
+    JobOutputConflictPolicy, JobOutputRoot, JobOutputRootSummary, JobOutputTarget,
+    JobPhaseProgress, JobPreviewPolicy, JobProgress, JobProgressTile, JobProjectionEvent,
+    JobResourcePolicy, JobResources, JobRetryPolicy, JobRunProgress, JobStateMachine,
+    JobSubmission, JobSummary, JobTileState, LocalProcessBackend, ModelJobConfig,
     MovieRenderJobPayload, Mutex, OnceLock, OpenOptions, Ordering, OsString,
     OutputReservationGuard, OwnedArtifact, OwnedArtifactInventory, OwnedSemaphorePermit,
     PatchJobLaunchDraftRequest, Path, PathBuf, PersistedJobBatch, PersistedLaunchDraft,
@@ -40,11 +40,36 @@ use fs2::FileExt;
 use newvolim_protocol::DatasetAccess;
 use std::{fs, path::Component};
 
+fn canonical_reservation_record(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let bytes = name.as_bytes();
+    bytes.len() == 69 && bytes.ends_with(b".json") && bytes[..64].iter().all(u8::is_ascii_hexdigit)
+}
+
+fn quarantine_output_reservation(root: &Path, path: &Path) -> Result<(), String> {
+    let quarantine = root.join("quarantine");
+    fs::create_dir_all(&quarantine)
+        .map_err(|error| format!("create output reservation quarantine: {error}"))?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("record.json");
+    let target = quarantine.join(format!("{name}.corrupt.{}", now_ms()));
+    fs::rename(path, &target)
+        .map_err(|error| format!("quarantine output reservation {}: {error}", path.display()))?;
+    sync_directory(root)?;
+    sync_directory(&quarantine)?;
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct JobStore {
     pub(super) root: Arc<PathBuf>,
     pub(super) jobs: Arc<Mutex<HashMap<String, StoredJob>>>,
     pub(super) launch_state_lock: Arc<Mutex<()>>,
+    pub(super) admission_lock: Arc<Mutex<()>>,
     pub(super) profile: JobResources,
     pub(super) backend: Arc<dyn BatchBackend>,
     pub(super) local_backend: Arc<dyn BatchBackend>,
@@ -78,9 +103,24 @@ pub struct JobStore {
     pub(super) dataset_leases: DatasetLeaseManager,
     pub(super) output_reservations: Arc<Mutex<HashMap<PathBuf, String>>>,
     pub(super) output_reservation_root: Arc<PathBuf>,
+    batch_capacity_claims: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl JobStore {
+    const MAX_ACTIVE_JOBS_PER_SUBMITTER: usize = 64;
+    const MAX_ACTIVE_JOBS_GLOBAL: usize = 1024;
+
+    /// Viewer/source reads participate in the same dataset lease graph as batch jobs. The owned
+    /// guards are intentionally transferable into render jobs and HTTP bodies so publication
+    /// cannot mutate an input while an admitted reader still consumes it.
+    pub(crate) async fn acquire_dataset_reads(
+        &self,
+        datasets: impl IntoIterator<Item = DatasetId>,
+    ) -> Result<Vec<super::DatasetLeaseGuard>, String> {
+        self.dataset_leases.acquire_reads(datasets).await
+    }
+    pub const MAX_BATCH_JOBS: usize = 64;
+
     /// Hold this guard across every launch-draft or batch read/modify/write transaction. The
     /// in-process mutex provides cheap thread exclusion; the file lock extends the same critical
     /// section to other ROZT processes sharing this job-state root.
@@ -238,12 +278,26 @@ impl JobStore {
         let output_reservation_root = root.join("output-reservations");
         fs::create_dir_all(&output_reservation_root)
             .map_err(|error| format!("create output reservation directory: {error}"))?;
-        let projection_revision =
-            read_json::<u64>(&root.join("projection-revision.json")).unwrap_or_default();
+        let revision_path = root.join("projection-revision.json");
+        let projection_revision = if revision_path.exists() {
+            read_json::<u64>(&revision_path).map_err(|error| {
+                format!(
+                    "job projection revision is corrupt; refusing a non-monotonic restart: {error}"
+                )
+            })?
+        } else {
+            // A wall-clock seed is monotonic across ordinary state-directory recreation and is
+            // deliberately much larger than the old counter sequence. Persist it before serving
+            // any projection so a crash cannot make the next process start at zero.
+            let revision = now_ms().max(1);
+            write_json_atomic(&revision_path, &revision)?;
+            revision
+        };
         let store = Self {
             root: Arc::new(root),
             jobs: Arc::new(Mutex::new(HashMap::new())),
             launch_state_lock: Arc::new(Mutex::new(())),
+            admission_lock: Arc::new(Mutex::new(())),
             profile: JobResources {
                 profile_id: "local-default".into(),
                 backend: backend_id,
@@ -284,6 +338,7 @@ impl JobStore {
             dataset_leases: Default::default(),
             output_reservations: Default::default(),
             output_reservation_root: Arc::new(output_reservation_root),
+            batch_capacity_claims: Default::default(),
         };
         // Definition artifacts are immutable for the life of the server. Hash
         // configured executables once at startup, never once per menu item or
@@ -692,6 +747,7 @@ impl JobStore {
             revision: self.notification_revision(),
             upserts,
             removals: Vec::new(),
+            dataset_changes: Vec::new(),
         })
     }
 
@@ -737,6 +793,24 @@ impl JobStore {
             revision,
             upserts,
             removals,
+            dataset_changes: Vec::new(),
+        });
+    }
+
+    pub fn publish_dataset_change(&self, change: newvolim_protocol::DatasetChangeEvent) {
+        let Ok(_notification_guard) = self.notification_lock.lock() else {
+            return;
+        };
+        let revision = self.notification_revision.fetch_add(1, Ordering::AcqRel) + 1;
+        if write_json_atomic(&self.root.join("projection-revision.json"), &revision).is_err() {
+            self.notification_revision.fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
+        let _ = self.projection_events.send(JobProjectionEvent {
+            revision,
+            upserts: Vec::new(),
+            removals: Vec::new(),
+            dataset_changes: vec![change],
         });
     }
 
@@ -890,14 +964,24 @@ impl JobStore {
         let mut store = self.lock()?;
         let mut jobs = Vec::with_capacity(store.len());
         for job in store.values_mut() {
+            let mut summary = job.summary.clone();
             if let Ok(mut monitor) = job.monitor.lock() {
                 let _ = monitor.poll();
-                job.summary.last_heartbeat_at_ms = monitor.last_heartbeat_at_ms;
+                summary.last_heartbeat_at_ms = monitor.last_heartbeat_at_ms;
             }
-            jobs.push(self.projected_summary(job.summary.clone()));
+            jobs.push(self.projected_summary(summary));
         }
         jobs.sort_by_key(|job| std::cmp::Reverse(job.submitted_at_ms));
         Ok(jobs)
+    }
+
+    pub fn active_job_ids(&self) -> Result<HashSet<String>, String> {
+        Ok(self
+            .lock()?
+            .iter()
+            .filter(|(_, job)| !job.summary.state.terminal())
+            .map(|(id, _)| id.clone())
+            .collect())
     }
 
     pub fn detail(&self, id: &str) -> Result<JobDetail, String> {
@@ -1171,6 +1255,22 @@ impl JobStore {
         launch: bool,
         reserved_job_id: Option<String>,
     ) -> Result<JobSummary, String> {
+        let _admission = self
+            .admission_lock
+            .lock()
+            .map_err(|_| "job admission lock was poisoned".to_owned())?;
+        if let Some(id) = reserved_job_id.as_deref() {
+            let claimed = self
+                .batch_capacity_claims
+                .lock()
+                .map_err(|_| "batch capacity claim lock was poisoned".to_owned())?
+                .remove(id);
+            if claimed.as_deref() != Some(submitter.as_str()) {
+                return Err("batch child has no matching capacity claim".into());
+            }
+        } else {
+            self.admit_job_capacity(&submitter)?;
+        }
         let descriptor = definition_descriptor(&request.definition_id)?;
         let payload = DEFINITION_REGISTRY.validate_payload(
             &request.definition_id,
@@ -1343,20 +1443,143 @@ impl JobStore {
         Ok(summary)
     }
 
+    /// Bound the number of accepted/running tasks before any output reservation, upload lease or
+    /// task is created. This turns task count into an admitted resource rather than relying on the
+    /// executor to absorb an unbounded queue of semaphore waiters.
+    fn admit_job_capacity(&self, submitter: &str) -> Result<(), String> {
+        let jobs = self.lock()?;
+        let active = jobs
+            .values()
+            .filter(|job| !job.summary.state.terminal())
+            .collect::<Vec<_>>();
+        let claims = self
+            .batch_capacity_claims
+            .lock()
+            .map_err(|_| "batch capacity claim lock was poisoned".to_owned())?;
+        if active.len().saturating_add(claims.len()) >= Self::MAX_ACTIVE_JOBS_GLOBAL {
+            return Err("server active-job capacity is full".into());
+        }
+        if active
+            .iter()
+            .filter(|job| job.summary.submitter == submitter)
+            .count()
+            .saturating_add(
+                claims
+                    .values()
+                    .filter(|owner| owner.as_str() == submitter)
+                    .count(),
+            )
+            >= Self::MAX_ACTIVE_JOBS_PER_SUBMITTER
+        {
+            return Err("active-job limit reached for this user".into());
+        }
+        Ok(())
+    }
+
+    /// Reserve every active-job slot before a batch allocates output records or job directories.
+    pub fn claim_batch_capacity(&self, submitter: &str, ids: &[String]) -> Result<(), String> {
+        if ids.is_empty() || ids.len() > Self::MAX_BATCH_JOBS {
+            return Err(format!(
+                "a batch must contain 1 to {} jobs",
+                Self::MAX_BATCH_JOBS
+            ));
+        }
+        let _admission = self
+            .admission_lock
+            .lock()
+            .map_err(|_| "job admission lock was poisoned".to_owned())?;
+        let jobs = self.lock()?;
+        let active_global = jobs
+            .values()
+            .filter(|job| !job.summary.state.terminal())
+            .count();
+        let active_owner = jobs
+            .values()
+            .filter(|job| !job.summary.state.terminal() && job.summary.submitter == submitter)
+            .count();
+        let mut claims = self
+            .batch_capacity_claims
+            .lock()
+            .map_err(|_| "batch capacity claim lock was poisoned".to_owned())?;
+        let claimed_owner = claims
+            .values()
+            .filter(|owner| owner.as_str() == submitter)
+            .count();
+        if active_global
+            .saturating_add(claims.len())
+            .saturating_add(ids.len())
+            > Self::MAX_ACTIVE_JOBS_GLOBAL
+            || active_owner
+                .saturating_add(claimed_owner)
+                .saturating_add(ids.len())
+                > Self::MAX_ACTIVE_JOBS_PER_SUBMITTER
+        {
+            return Err("batch exceeds remaining active-job capacity".into());
+        }
+        if ids.iter().any(|id| claims.contains_key(id)) {
+            return Err("batch capacity claim already exists".into());
+        }
+        claims.extend(ids.iter().cloned().map(|id| (id, submitter.to_owned())));
+        Ok(())
+    }
+
+    pub fn release_batch_capacity(&self, ids: &[String]) {
+        if let Ok(mut claims) = self.batch_capacity_claims.lock() {
+            for id in ids {
+                claims.remove(id);
+            }
+        }
+    }
+
     pub fn launch_deferred(&self, id: &str) -> Result<(), String> {
         let input = read_json::<ResolvedJobInput>(&self.root.join(id).join("launch/input.json"))?;
-        let state = self
-            .lock()?
-            .get(id)
-            .map(|job| job.summary.state)
-            .ok_or("job disappeared")?;
-        if state != JobLifecycleState::Accepted {
-            return Err("only an accepted job can be launched".into());
+        // Claim launch durably before creating a task. Repeated launch requests observe Starting
+        // and are idempotent; no second runner can later clean artifacts owned by the first.
+        let claimed = self.commit_summary_change(
+            id,
+            Some("starting"),
+            Some("Claimed for launch"),
+            None,
+            |job, next| match next.state {
+                JobLifecycleState::Starting => Ok(false),
+                JobLifecycleState::Accepted => {
+                    if job.cancel.load(Ordering::Acquire) {
+                        return Err("cancelled".into());
+                    }
+                    next.state = JobStateMachine::apply(next.state, JobEvent::Start)
+                        .map_err(str::to_owned)?;
+                    next.started_at_ms = Some(now_ms());
+                    next.progress = JobProgress {
+                        phase: "starting".into(),
+                        completed: 0,
+                        total: 1,
+                        message: "Claimed for launch".into(),
+                    };
+                    Ok(true)
+                }
+                _ => Err("only an accepted job can be launched".into()),
+            },
+        )?;
+        if !claimed {
+            return Ok(());
         }
         let store = self.clone();
         let id = id.to_owned();
         tokio::spawn(async move { store.run_job(id, input).await });
         Ok(())
+    }
+
+    /// Reconcile every child after the batch commit point. Launch failure belongs to the durable
+    /// child state; it must never be reflected to the caller as if batch admission had rolled back.
+    pub fn dispatch_committed_batch(&self, ids: &[String]) {
+        for id in ids {
+            if let Err(message) = self.launch_deferred(id) {
+                let _ = self.complete_failed_attempt(
+                    id,
+                    format!("committed batch child could not be launched: {message}"),
+                );
+            }
+        }
     }
 
     pub fn discard_deferred(&self, ids: &[String]) {
@@ -1375,7 +1598,7 @@ impl JobStore {
                     }
                     let _ = fs::remove_dir_all(self.root.join(id));
                     removed = true;
-                    self.release_output_reservation(id);
+                    let _ = self.release_output_reservation(id);
                 }
             }
         }
@@ -1563,80 +1786,169 @@ impl JobStore {
         Ok(())
     }
 
-    pub fn release_batch_output_reservations(&self, ids: &[String]) {
-        if let Ok(mut reservations) = self.output_reservations.lock() {
-            let released = reservations
-                .iter()
-                .filter(|(_, owner)| ids.contains(owner))
-                .map(|(path, _)| path.clone())
-                .collect::<Vec<_>>();
-            reservations.retain(|_, owner| !ids.contains(owner));
-            for path in released {
-                let _ = fs::remove_file(durable_reservation_path(
-                    &self.output_reservation_root,
-                    &path,
-                ));
-            }
-        }
+    pub fn release_batch_output_reservations(&self, ids: &[String]) -> Result<(), String> {
+        let owners = ids.iter().map(String::as_str).collect::<HashSet<_>>();
+        self.release_output_reservations_matching(|owner| owners.contains(owner))
     }
 
-    pub(super) fn release_output_reservation(&self, id: &str) {
-        if let Ok(mut reservations) = self.output_reservations.lock() {
-            let released = reservations
-                .iter()
-                .filter(|(_, owner)| owner.as_str() == id)
-                .map(|(path, _)| path.clone())
-                .collect::<Vec<_>>();
-            reservations.retain(|_, owner| owner != id);
-            for path in released {
-                let _ = fs::remove_file(durable_reservation_path(
-                    &self.output_reservation_root,
-                    &path,
-                ));
+    pub(super) fn release_output_reservation(&self, id: &str) -> Result<(), String> {
+        self.release_output_reservations_matching(|owner| owner == id)
+    }
+
+    fn release_output_reservations_matching(
+        &self,
+        matches: impl Fn(&str) -> bool,
+    ) -> Result<(), String> {
+        let mut reservations = self
+            .output_reservations
+            .lock()
+            .map_err(|_| "output reservation lock was poisoned".to_owned())?;
+        let mut released = reservations
+            .iter()
+            .filter(|(_, owner)| matches(owner))
+            .map(|(path, _)| path.clone())
+            .collect::<Vec<_>>();
+        // Recovery can run before the in-memory reservation index is reconstructed. Treat the
+        // durable records as authoritative and fold matching owners into the same release.
+        if let Ok(entries) = fs::read_dir(self.output_reservation_root.as_ref()) {
+            for entry in entries
+                .flatten()
+                .filter(|entry| canonical_reservation_record(&entry.path()))
+            {
+                if let Ok(record) = read_json::<DurableOutputReservation>(&entry.path()) {
+                    if matches(&record.job_id) && !released.contains(&record.destination) {
+                        released.push(record.destination);
+                    }
+                }
             }
         }
+        for destination in &released {
+            let durable = durable_reservation_path(&self.output_reservation_root, destination);
+            match remove_file_durable(&durable) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!(
+                        "durably release output reservation {}: {error}",
+                        destination.display()
+                    ));
+                }
+            }
+        }
+        for destination in released {
+            reservations.remove(&destination);
+        }
+        Ok(())
+    }
+
+    /// Reap only reservations whose durable owner is no longer active and whose admission grace
+    /// has elapsed. Corrupt records are quarantined visibly instead of being treated as live or
+    /// silently ignored. This operation is idempotent and safe to run periodically.
+    pub fn reap_stale_output_reservations(&self) -> Result<usize, String> {
+        let active_ids = self
+            .lock()?
+            .iter()
+            .filter(|(_, job)| !job.summary.state.terminal())
+            .map(|(id, _)| id.clone())
+            .collect::<HashSet<_>>();
+        let entries = fs::read_dir(self.output_reservation_root.as_ref())
+            .map_err(|error| format!("read output reservations: {error}"))?;
+        let mut removed = 0;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("read output reservation entry: {error}"))?;
+            let path = entry.path();
+            if !entry
+                .file_type()
+                .map_err(|error| format!("inspect output reservation: {error}"))?
+                .is_file()
+            {
+                continue;
+            }
+            if !canonical_reservation_record(&path) {
+                continue;
+            }
+            let reservation = match read_json::<DurableOutputReservation>(&path) {
+                Ok(reservation) => reservation,
+                Err(error) => {
+                    quarantine_output_reservation(&self.output_reservation_root, &path)?;
+                    eprintln!(
+                        "quarantined corrupt output reservation {}: {error}",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
+            if active_ids.contains(&reservation.job_id)
+                || now_ms().saturating_sub(reservation.created_at_ms)
+                    < OUTPUT_RESERVATION_ORPHAN_GRACE_MS
+            {
+                continue;
+            }
+            remove_file_durable(&path)
+                .map_err(|error| format!("remove stale output reservation: {error}"))?;
+            if let Ok(mut in_memory) = self.output_reservations.lock() {
+                if in_memory.get(&reservation.destination) == Some(&reservation.job_id) {
+                    in_memory.remove(&reservation.destination);
+                }
+            }
+            removed += 1;
+        }
+        Ok(removed)
+    }
+
+    fn start_output_reservation_reaper(&self) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let store = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                if let Err(error) = store.reap_stale_output_reservations() {
+                    eprintln!("output reservation maintenance failed: {error}");
+                }
+            }
+        });
     }
 
     pub fn cancel(&self, id: &str) -> Result<JobSummary, String> {
-        let (summary, prepared_review) = {
-            let mut jobs = self.lock()?;
-            let job = jobs
-                .get_mut(id)
-                .ok_or_else(|| "job does not exist".to_owned())?;
-            if matches!(
-                job.summary.state,
-                JobLifecycleState::Cancelling | JobLifecycleState::Cleaning
-            ) {
-                return Ok(job.summary.clone());
-            }
-            if job.summary.state == JobLifecycleState::Cancelled {
-                return Ok(job.summary.clone());
-            }
-            if job.summary.state == JobLifecycleState::CleanupFailed {
-                return Err("cleanup failed; use Retry cleanup".into());
-            }
-            if job.summary.state.terminal() {
-                return Err(format!(
-                    "job is already {}; cancellation cannot replace its terminal outcome",
-                    lifecycle_state_name(job.summary.state)
-                ));
-            }
-            let prepared_review = job.summary.state == JobLifecycleState::AwaitingReview;
-            job.cancel.store(true, Ordering::Release);
-            job.summary.state =
-                JobStateMachine::apply(job.summary.state, JobEvent::CancelRequested)
+        let (summary, prepared_review) = self.commit_summary_change(
+            id,
+            Some("cancelling"),
+            Some("Cancellation requested"),
+            None,
+            |_, next| {
+                if matches!(
+                    next.state,
+                    JobLifecycleState::Cancelling | JobLifecycleState::Cleaning
+                ) {
+                    return Ok((next.clone(), false));
+                }
+                if next.state == JobLifecycleState::Cancelled {
+                    return Ok((next.clone(), false));
+                }
+                if next.state == JobLifecycleState::CleanupFailed {
+                    return Err("cleanup failed; use Retry cleanup".into());
+                }
+                if next.state.terminal() {
+                    return Err(format!(
+                        "job is already {}; cancellation cannot replace its terminal outcome",
+                        lifecycle_state_name(next.state)
+                    ));
+                }
+                let prepared_review = next.state == JobLifecycleState::AwaitingReview;
+                next.state = JobStateMachine::apply(next.state, JobEvent::CancelRequested)
                     .map_err(str::to_owned)?;
-            job.summary.progress.phase = "cancelling".into();
-            job.summary.progress.message = "Cancellation requested".into();
-            commit_projection_transition(
-                &self.root,
-                &job.summary,
-                Some("cancelling"),
-                Some("Cancellation requested"),
-                None,
-            )?;
-            (job.summary.clone(), prepared_review)
-        };
+                next.progress.phase = "cancelling".into();
+                next.progress.message = "Cancellation requested".into();
+                Ok((next.clone(), prepared_review))
+            },
+        )?;
+        if let Some(job) = self.lock()?.get(id) {
+            job.cancel.store(true, Ordering::Release);
+        }
         if !prepared_review {
             let handle_path = self.root.join(id).join("launch/backend.json");
             if let Ok(handle) = read_backend_handle(&handle_path) {
@@ -1667,7 +1979,6 @@ impl JobStore {
                 });
             }
         }
-        self.notify();
         if prepared_review {
             self.complete_cancellation(id)?;
             self.lock()?
@@ -1694,30 +2005,24 @@ impl JobStore {
         }
         let handle = read_backend_handle(&self.root.join(id).join("launch/backend.json"))?;
         self.backend_for_handle(&handle)?.pause(&handle)?;
-        let summary = {
-            let mut jobs = self.lock()?;
-            let job = jobs
-                .get_mut(id)
-                .ok_or_else(|| "job does not exist".to_owned())?;
-            if job.summary.state != JobLifecycleState::Running {
-                let _ = self.backend_for_handle(&handle)?.resume(&handle);
-                return Err("job state changed while it was being paused".into());
-            }
-            job.summary.state = JobStateMachine::apply(job.summary.state, JobEvent::Pause)
-                .map_err(str::to_owned)?;
-            job.summary.progress.phase = "paused".into();
-            job.summary.progress.message =
-                "Execution paused; reserved memory and devices are retained".into();
-            commit_projection_transition(
-                &self.root,
-                &job.summary,
-                Some("paused"),
-                Some("Execution paused"),
-                None,
-            )?;
-            job.summary.clone()
-        };
-        self.notify();
+        let summary = self.commit_summary_change(
+            id,
+            Some("paused"),
+            Some("Execution paused"),
+            None,
+            |_, next| {
+                if next.state != JobLifecycleState::Running {
+                    let _ = self.backend_for_handle(&handle)?.resume(&handle);
+                    return Err("job state changed while it was being paused".into());
+                }
+                next.state =
+                    JobStateMachine::apply(next.state, JobEvent::Pause).map_err(str::to_owned)?;
+                next.progress.phase = "paused".into();
+                next.progress.message =
+                    "Execution paused; reserved memory and devices are retained".into();
+                Ok(next.clone())
+            },
+        )?;
         Ok(summary)
     }
 
@@ -1734,13 +2039,13 @@ impl JobStore {
         let handle = read_backend_handle(&self.root.join(id).join("launch/backend.json"))?;
         let backend = self.backend_for_handle(&handle)?;
         backend.resume(&handle)?;
-        let summary = {
-            let mut jobs = self.lock()?;
-            let job = jobs
-                .get_mut(id)
-                .ok_or_else(|| "job does not exist".to_owned())?;
-            if job.summary.state != JobLifecycleState::Paused {
-                drop(jobs);
+        let summary = self.commit_summary_change(
+            id,
+            Some("running"),
+            Some("Execution resumed"),
+            None,
+            |_, next| {
+            if next.state != JobLifecycleState::Paused {
                 backend.pause(&handle).map_err(|compensation| {
                     format!(
                         "job state changed while it was being resumed; failed to restore the backend pause: {compensation}"
@@ -1748,20 +2053,12 @@ impl JobStore {
                 })?;
                 return Err("job state changed while it was being resumed".into());
             }
-            job.summary.state = JobStateMachine::apply(job.summary.state, JobEvent::Resume)
+            next.state = JobStateMachine::apply(next.state, JobEvent::Resume)
                 .map_err(str::to_owned)?;
-            job.summary.progress.phase = "running".into();
-            job.summary.progress.message = "Execution resumed".into();
-            commit_projection_transition(
-                &self.root,
-                &job.summary,
-                Some("running"),
-                Some("Execution resumed"),
-                None,
-            )?;
-            job.summary.clone()
-        };
-        self.notify();
+            next.progress.phase = "running".into();
+            next.progress.message = "Execution resumed".into();
+            Ok(next.clone())
+        })?;
         Ok(summary)
     }
 
@@ -1827,16 +2124,16 @@ impl JobStore {
             .as_ref()
             .map(|output| self.persist_publication_intent(id, output))
             .transpose()?;
+        let mut next = job.summary.clone();
         if awaiting_publication {
-            job.summary.state =
-                JobStateMachine::apply(job.summary.state, JobEvent::PublicationStarted)
-                    .map_err(str::to_owned)?;
-        } else {
-            job.summary.state = JobStateMachine::apply(job.summary.state, JobEvent::Succeeded)
+            next.state = JobStateMachine::apply(next.state, JobEvent::PublicationStarted)
                 .map_err(str::to_owned)?;
+        } else {
+            next.state =
+                JobStateMachine::apply(next.state, JobEvent::Succeeded).map_err(str::to_owned)?;
         }
-        job.summary.finished_at_ms = (!awaiting_publication).then(now_ms);
-        job.summary.progress = JobProgress {
+        next.finished_at_ms = (!awaiting_publication).then(now_ms);
+        next.progress = JobProgress {
             phase: if awaiting_publication {
                 "publishing"
             } else {
@@ -1863,12 +2160,13 @@ impl JobStore {
         };
         commit_projection_transition(
             &self.root,
-            &job.summary,
+            &next,
             Some(lifecycle_phase),
             Some(lifecycle_message),
             None,
         )?;
-        let summary = job.summary.clone();
+        job.summary = next.clone();
+        let summary = next;
         drop(jobs);
         if let Some(publication) = publication {
             self.notify_publication(publication);
@@ -2027,7 +2325,7 @@ impl JobStore {
             Ok(()) => {
                 let _ = fs::remove_file(failure_marker);
                 self.finish_failed(id, failure.message)?;
-                self.release_output_reservation(id);
+                self.release_output_reservation(id)?;
             }
             Err(error) => self.finish_cleanup_failed(id, &error)?,
         }
@@ -2134,9 +2432,9 @@ impl JobStore {
     pub fn clear_completed(
         &self,
         expected: &[JobDetail],
-    ) -> Result<(Vec<JobDetail>, Vec<PathBuf>), String> {
+    ) -> Result<(String, Vec<JobDetail>, Vec<PathBuf>), String> {
         if expected.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((String::new(), Vec::new(), Vec::new()));
         }
         {
             let jobs = self.lock()?;
@@ -2168,17 +2466,20 @@ impl JobStore {
             .map_err(|error| format!("create clear-intent directory: {error}"))?;
         let clear_id = Uuid::new_v4().to_string();
         let clear_intent_path = clear_intents.join(format!("{clear_id}.json"));
-        write_json_atomic(
-            &clear_intent_path,
-            &DurableClearIntent {
-                id: clear_id,
-                job_ids: expected
-                    .iter()
-                    .map(|detail| detail.summary.id.clone())
-                    .collect(),
-                created_at_ms: now_ms(),
-            },
-        )?;
+        let mut clear_intent = DurableClearIntent {
+            id: clear_id,
+            job_ids: expected
+                .iter()
+                .map(|detail| detail.summary.id.clone())
+                .collect(),
+            created_at_ms: now_ms(),
+            phase: DurableClearPhase::Prepared,
+        };
+        write_json_atomic(&clear_intent_path, &clear_intent)?;
+        // The route records every audit tombstone before entering this authority. Persist that
+        // cross-store commit point before any directory becomes invisible.
+        clear_intent.phase = DurableClearPhase::Tombstoned;
+        write_json_atomic(&clear_intent_path, &clear_intent)?;
 
         let mut cleared = Vec::with_capacity(expected.len());
         let mut retired = Vec::with_capacity(expected.len());
@@ -2196,6 +2497,10 @@ impl JobStore {
             retired.push((directory, retired_directory));
             cleared.push(detail.clone());
         }
+        sync_directory(&retired_root)?;
+        sync_directory(&self.root)?;
+        clear_intent.phase = DurableClearPhase::Retired;
+        write_json_atomic(&clear_intent_path, &clear_intent)?;
 
         {
             let mut jobs = match self.lock() {
@@ -2213,16 +2518,40 @@ impl JobStore {
             }
         }
         self.notify();
-        if let Err(error) = remove_file_durable(&clear_intent_path) {
-            eprintln!(
-                "warning: durable clear intent {} will be reconciled after restart: {error}",
-                clear_intent_path.display()
-            );
-        }
         Ok((
+            clear_intent.id,
             cleared,
             retired.into_iter().map(|(_, staged)| staged).collect(),
         ))
+    }
+
+    /// Complete the asynchronous purge half of a clear transaction. Retired directories are
+    /// already invisible; failures deliberately leave the Retired intent for live/restart
+    /// reconciliation instead of turning an acknowledged clear back into a visible job.
+    pub fn finish_clear(&self, clear_id: &str, retired: &[PathBuf]) -> Result<(), String> {
+        validate_store_id(clear_id)?;
+        let intent_path = self
+            .root
+            .join("clear-intents")
+            .join(format!("{clear_id}.json"));
+        let mut intent: DurableClearIntent = read_json(&intent_path)?;
+        if intent.id != clear_id || intent.phase != DurableClearPhase::Retired {
+            return Err("clear intent is not ready for purge".into());
+        }
+        for path in retired {
+            if path.parent() != Some(self.root.join(".cleared").as_path()) {
+                return Err("retired job path escapes the clear directory".into());
+            }
+            if path.exists() {
+                fs::remove_dir_all(path)
+                    .map_err(|error| format!("purge retired job {}: {error}", path.display()))?;
+            }
+        }
+        sync_directory(&self.root.join(".cleared"))?;
+        intent.phase = DurableClearPhase::Purged;
+        write_json_atomic(&intent_path, &intent)?;
+        remove_file_durable(&intent_path)
+            .map_err(|error| format!("remove completed clear intent: {error}"))
     }
 
     pub(super) async fn run_job(&self, id: String, input: ResolvedJobInput) {
@@ -2399,14 +2728,7 @@ impl JobStore {
         input_root: &Path,
     ) -> Result<(), String> {
         self.check_cancelled(id)?;
-        self.update(
-            id,
-            JobEvent::Start,
-            "admission",
-            0,
-            1,
-            "Waiting for an embedded execution slot",
-        )?;
+        self.claim_execution_start(id, "Waiting for an embedded execution slot")?;
         let _permit = self
             .local_slots
             .clone()
@@ -2484,14 +2806,7 @@ impl JobStore {
         input: &ResolvedJobInput,
     ) -> Result<(), String> {
         self.check_cancelled(id)?;
-        self.update(
-            id,
-            JobEvent::Start,
-            "admission",
-            0,
-            1,
-            "Waiting for a movie rendering slot",
-        )?;
+        self.claim_execution_start(id, "Waiting for a movie rendering slot")?;
         let _permit = self
             .local_slots
             .clone()
@@ -2573,14 +2888,7 @@ impl JobStore {
         input: &ResolvedJobInput,
     ) -> Result<(), String> {
         self.check_cancelled(id)?;
-        self.update(
-            id,
-            JobEvent::Start,
-            "admission",
-            0,
-            1,
-            "Waiting for a conversion slot",
-        )?;
+        self.claim_execution_start(id, "Waiting for a conversion slot")?;
         let _slot = self
             .local_slots
             .clone()
@@ -2697,14 +3005,7 @@ impl JobStore {
         input: &ResolvedJobInput,
     ) -> Result<(), String> {
         self.check_cancelled(id)?;
-        self.update(
-            id,
-            JobEvent::Start,
-            "admission",
-            0,
-            1,
-            "Waiting for a batch submission slot",
-        )?;
+        self.claim_execution_start(id, "Waiting for a batch submission slot")?;
         let manifest = self
             .lock()?
             .get(id)
@@ -3027,10 +3328,11 @@ impl JobStore {
             return Err("cancelled".into());
         }
         if review_required {
-            job.summary.state = JobStateMachine::apply(job.summary.state, JobEvent::ReviewReady)
-                .map_err(str::to_owned)?;
-            job.summary.finished_at_ms = None;
-            job.summary.progress = JobProgress {
+            let mut next = job.summary.clone();
+            next.state =
+                JobStateMachine::apply(next.state, JobEvent::ReviewReady).map_err(str::to_owned)?;
+            next.finished_at_ms = None;
+            next.progress = JobProgress {
                 phase: "review".into(),
                 completed: 1,
                 total: 1,
@@ -3038,11 +3340,12 @@ impl JobStore {
             };
             commit_projection_transition(
                 &self.root,
-                &job.summary,
+                &next,
                 Some("review"),
                 Some("Result is ready for review before publication"),
                 None,
             )?;
+            job.summary = next;
             drop(jobs);
             self.notify();
             return Ok(());
@@ -3071,16 +3374,16 @@ impl JobStore {
             .as_ref()
             .map(|output| self.persist_publication_intent(id, output))
             .transpose()?;
+        let mut next = job.summary.clone();
         if awaiting_publication {
-            job.summary.state =
-                JobStateMachine::apply(job.summary.state, JobEvent::PublicationStarted)
-                    .map_err(str::to_owned)?;
-        } else {
-            job.summary.state = JobStateMachine::apply(job.summary.state, JobEvent::Succeeded)
+            next.state = JobStateMachine::apply(next.state, JobEvent::PublicationStarted)
                 .map_err(str::to_owned)?;
+        } else {
+            next.state =
+                JobStateMachine::apply(next.state, JobEvent::Succeeded).map_err(str::to_owned)?;
         }
-        job.summary.finished_at_ms = (!awaiting_publication).then(now_ms);
-        job.summary.progress = JobProgress {
+        next.finished_at_ms = (!awaiting_publication).then(now_ms);
+        next.progress = JobProgress {
             phase: if awaiting_publication {
                 "publishing"
             } else {
@@ -3107,7 +3410,7 @@ impl JobStore {
         };
         if let Err(error) = commit_projection_transition(
             &self.root,
-            &job.summary,
+            &next,
             Some(phase),
             Some(transition_message),
             None,
@@ -3117,6 +3420,7 @@ impl JobStore {
             }
             return Err(error);
         }
+        job.summary = next;
         drop(jobs);
         if let Some(publication) = publication {
             self.notify_publication(publication);
@@ -3127,7 +3431,7 @@ impl JobStore {
 
     pub(super) fn finish_cancelled(&self, id: &str) -> Result<(), String> {
         self.update(id, JobEvent::Cancelled, "cancelled", 0, 1, "Cancelled")?;
-        self.release_output_reservation(id);
+        self.release_output_reservation(id)?;
         if let Ok(input) =
             read_json::<ResolvedJobInput>(&self.root.join(id).join("launch/input.json"))
         {
@@ -3157,10 +3461,7 @@ impl JobStore {
             .ok_or_else(|| "job does not exist".to_owned())?
             .summary
             .state;
-        if matches!(
-            state,
-            JobLifecycleState::Cancelled | JobLifecycleState::CleanupFailed
-        ) {
+        if state == JobLifecycleState::Cancelled {
             return Ok(());
         }
         if state != JobLifecycleState::Cleaning {
@@ -3216,28 +3517,19 @@ impl JobStore {
             &directory.join("stderr.log"),
             &format!("cleanup failed: {message}\n"),
         )?;
-        let mut jobs = self.lock()?;
-        let job = jobs.get_mut(id).ok_or("job disappeared")?;
-        job.summary.state = JobStateMachine::apply(job.summary.state, JobEvent::CleanupFailed)
-            .map_err(str::to_owned)?;
-        job.summary.finished_at_ms = None;
-        job.summary.error = Some(message.into());
-        job.summary.progress = JobProgress {
-            phase: "cleanupFailed".into(),
-            completed: 0,
-            total: 1,
-            message: message.into(),
-        };
-        commit_projection_transition(
-            &self.root,
-            &job.summary,
-            Some("cleanupFailed"),
-            Some(message),
-            None,
-        )?;
-        drop(jobs);
-        self.notify();
-        Ok(())
+        self.commit_summary_change(id, Some("cleanupFailed"), Some(message), None, |_, next| {
+            next.state = JobStateMachine::apply(next.state, JobEvent::CleanupFailed)
+                .map_err(str::to_owned)?;
+            next.finished_at_ms = None;
+            next.error = Some(message.into());
+            next.progress = JobProgress {
+                phase: "cleanupFailed".into(),
+                completed: 0,
+                total: 1,
+                message: message.into(),
+            };
+            Ok(())
+        })
     }
 
     pub(super) fn cleanup_cancelled_outputs(&self, id: &str) -> Result<(), String> {
@@ -3414,7 +3706,7 @@ impl JobStore {
             Ok(()) => {
                 let _ = fs::remove_file(marker);
                 self.finish_failed(id, message)?;
-                self.release_output_reservation(id);
+                self.release_output_reservation(id)?;
             }
             Err(cleanup) => {
                 self.finish_cleanup_failed(
@@ -3432,27 +3724,62 @@ impl JobStore {
         }
         let directory = self.root.join(id);
         append_text(&directory.join("stderr.log"), &(message.clone() + "\n"))?;
-        let mut jobs = self.lock()?;
-        let job = jobs.get_mut(id).ok_or("job disappeared")?;
-        job.summary.state =
-            JobStateMachine::apply(job.summary.state, JobEvent::Failed).map_err(str::to_owned)?;
-        job.summary.finished_at_ms = Some(now_ms());
-        job.summary.error = Some(message.clone());
-        job.summary.progress.phase = "failed".into();
-        job.summary.progress.message = message.clone();
-        commit_projection_transition(
-            &self.root,
-            &job.summary,
-            Some("failed"),
-            Some(&message),
-            None,
-        )?;
-        drop(jobs);
-        self.notify();
+        self.commit_summary_change(id, Some("failed"), Some(&message), None, |_, next| {
+            next.state =
+                JobStateMachine::apply(next.state, JobEvent::Failed).map_err(str::to_owned)?;
+            next.finished_at_ms = Some(now_ms());
+            next.error = Some(message.clone());
+            next.progress.phase = "failed".into();
+            next.progress.message = message.clone();
+            Ok(())
+        })?;
         if let Ok(input) = read_json::<ResolvedJobInput>(&directory.join("launch/input.json")) {
             release_upload_lease(&input.input_root, id);
         }
         Ok(())
+    }
+
+    /// Claim the single Accepted -> Starting transition, or continue an already claimed deferred
+    /// launch. This is the only entry to execution, so task creation and backend submission cannot
+    /// race through independent check-then-act paths.
+    fn claim_execution_start(&self, id: &str, message: &str) -> Result<(), String> {
+        let state = self
+            .lock()?
+            .get(id)
+            .map(|job| job.summary.state)
+            .ok_or("job disappeared")?;
+        match state {
+            JobLifecycleState::Accepted => {
+                self.update(id, JobEvent::Start, "admission", 0, 1, message)
+            }
+            JobLifecycleState::Starting => self.update_progress(id, "admission", 0, 1, message),
+            _ => Err(format!("job cannot enter execution from {state:?}")),
+        }
+    }
+
+    /// The sole in-memory projection mutation boundary. The next projection is constructed on a
+    /// clone and committed while the per-store state lock serializes transitions; memory becomes
+    /// visible only after the durable projection and lifecycle event are complete.
+    fn commit_summary_change<R>(
+        &self,
+        id: &str,
+        phase: Option<&str>,
+        message: Option<&str>,
+        actor: Option<&str>,
+        mutate: impl FnOnce(&StoredJob, &mut JobSummary) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let mut jobs = self.lock()?;
+        let job = jobs.get_mut(id).ok_or("job disappeared")?;
+        let mut next = job.summary.clone();
+        let result = mutate(job, &mut next)?;
+        if next == job.summary {
+            return Ok(result);
+        }
+        commit_projection_transition(&self.root, &next, phase, message, actor)?;
+        job.summary = next;
+        drop(jobs);
+        self.notify();
+        Ok(result)
     }
 
     pub(super) fn update(
@@ -3464,46 +3791,41 @@ impl JobStore {
         total: u64,
         message: &str,
     ) -> Result<(), String> {
-        let mut jobs = self.lock()?;
-        let job = jobs.get_mut(id).ok_or("job disappeared")?;
-        if matches!(event, JobEvent::Start | JobEvent::ExecutionStarted)
-            && job.cancel.load(Ordering::Acquire)
-        {
-            return Err("cancelled".into());
-        }
-        let state = JobStateMachine::apply(job.summary.state, event).map_err(|message| {
-            format!(
-                "{message}: {:?} cannot apply {:?}",
-                job.summary.state, event
-            )
-        })?;
-        job.summary.state = state;
-        if matches!(
-            state,
-            JobLifecycleState::Starting | JobLifecycleState::Running
-        ) && job.summary.started_at_ms.is_none()
-        {
-            job.summary.started_at_ms = Some(now_ms());
-        }
-        if state.terminal() {
-            job.summary.finished_at_ms = Some(now_ms());
-        }
-        if !matches!(
-            state,
-            JobLifecycleState::Failed | JobLifecycleState::Lost | JobLifecycleState::CleanupFailed
-        ) {
-            job.summary.error = None;
-        }
-        job.summary.progress = JobProgress {
-            phase: phase.into(),
-            completed,
-            total,
-            message: message.into(),
-        };
-        commit_projection_transition(&self.root, &job.summary, Some(phase), Some(message), None)?;
-        drop(jobs);
-        self.notify();
-        Ok(())
+        self.commit_summary_change(id, Some(phase), Some(message), None, |job, next| {
+            if matches!(event, JobEvent::Start | JobEvent::ExecutionStarted)
+                && job.cancel.load(Ordering::Acquire)
+            {
+                return Err("cancelled".into());
+            }
+            let state = JobStateMachine::apply(next.state, event)
+                .map_err(|error| format!("{error}: {:?} cannot apply {:?}", next.state, event))?;
+            next.state = state;
+            if matches!(
+                state,
+                JobLifecycleState::Starting | JobLifecycleState::Running
+            ) && next.started_at_ms.is_none()
+            {
+                next.started_at_ms = Some(now_ms());
+            }
+            if state.terminal() {
+                next.finished_at_ms = Some(now_ms());
+            }
+            if !matches!(
+                state,
+                JobLifecycleState::Failed
+                    | JobLifecycleState::Lost
+                    | JobLifecycleState::CleanupFailed
+            ) {
+                next.error = None;
+            }
+            next.progress = JobProgress {
+                phase: phase.into(),
+                completed,
+                total,
+                message: message.into(),
+            };
+            Ok(())
+        })
     }
 
     /// Persist frequently changing progress without turning each sample into a lifecycle event.
@@ -3516,21 +3838,18 @@ impl JobStore {
         total: u64,
         message: &str,
     ) -> Result<(), String> {
-        let mut jobs = self.lock()?;
-        let job = jobs.get_mut(id).ok_or("job disappeared")?;
-        if job.cancel.load(Ordering::Acquire) {
-            return Err("cancelled".into());
-        }
-        job.summary.progress = JobProgress {
-            phase: phase.into(),
-            completed,
-            total,
-            message: message.into(),
-        };
-        persist_summary(&self.root, &job.summary)?;
-        drop(jobs);
-        self.notify();
-        Ok(())
+        self.commit_summary_change(id, None, None, None, |job, next| {
+            if job.cancel.load(Ordering::Acquire) {
+                return Err("cancelled".into());
+            }
+            next.progress = JobProgress {
+                phase: phase.into(),
+                completed,
+                total,
+                message: message.into(),
+            };
+            Ok(())
+        })
     }
 
     /// Load durable jobs and only then restart/reconcile work. Callers must install dataset-change
@@ -3548,6 +3867,7 @@ impl JobStore {
             .map_err(|_| "job dataset-change hooks were already installed".to_owned())?;
         self.recover_incomplete_batch_admissions()?;
         self.recover_clear_intents()?;
+        self.reap_retired_jobs()?;
         let entries = fs::read_dir(self.root.as_ref())
             .map_err(|error| format!("read job root {}: {error}", self.root.display()))?;
         let mut jobs = self.lock()?;
@@ -3565,6 +3885,7 @@ impl JobStore {
                             "clear-intents"
                                 | "launch-batches"
                                 | "launch-drafts"
+                                | "model-registry"
                                 | "output-reservations"
                         )
                 })
@@ -3872,17 +4193,40 @@ impl JobStore {
                 .map(|(id, _)| id.clone())
                 .collect::<HashSet<_>>();
             if let Ok(entries) = fs::read_dir(self.output_reservation_root.as_ref()) {
-                for entry in entries.flatten().filter(|entry| entry.path().is_file()) {
+                for entry in entries {
+                    let entry =
+                        entry.map_err(|error| format!("read output reservation entry: {error}"))?;
+                    if !entry
+                        .file_type()
+                        .map_err(|error| format!("inspect output reservation: {error}"))?
+                        .is_file()
+                    {
+                        continue;
+                    }
+                    if !canonical_reservation_record(&entry.path()) {
+                        continue;
+                    }
                     // Reservation creation intentionally precedes durable job creation. Another
                     // process recovering during that admission window must not steal the output.
                     // Orphans from a crashed submitter are reclaimed only after a bounded grace.
-                    let stale = read_json::<DurableOutputReservation>(&entry.path())
-                        .map(|reservation| {
+                    let stale = match read_json::<DurableOutputReservation>(&entry.path()) {
+                        Ok(reservation) => {
                             !active_ids.contains(&reservation.job_id)
                                 && now_ms().saturating_sub(reservation.created_at_ms)
                                     >= OUTPUT_RESERVATION_ORPHAN_GRACE_MS
-                        })
-                        .unwrap_or(false);
+                        }
+                        Err(error) => {
+                            quarantine_output_reservation(
+                                &self.output_reservation_root,
+                                &entry.path(),
+                            )?;
+                            eprintln!(
+                                "quarantined corrupt output reservation {}: {error}",
+                                entry.path().display()
+                            );
+                            continue;
+                        }
+                    };
                     if stale {
                         fs::remove_file(entry.path())
                             .map_err(|error| format!("remove stale output reservation: {error}"))?;
@@ -3934,11 +4278,12 @@ impl JobStore {
                 );
             }
         }
+        self.start_output_reservation_reaper();
         self.notify();
         Ok(())
     }
 
-    fn recover_clear_intents(&self) -> Result<(), String> {
+    pub(super) fn recover_clear_intents(&self) -> Result<(), String> {
         let intents = self.root.join("clear-intents");
         let Ok(entries) = fs::read_dir(&intents) else {
             return Ok(());
@@ -3946,11 +4291,39 @@ impl JobStore {
         let retired = self.root.join(".cleared");
         fs::create_dir_all(&retired)
             .map_err(|error| format!("create recovered clear directory: {error}"))?;
-        for entry in entries.flatten().filter(|entry| entry.path().is_file()) {
+        for entry in entries.flatten().filter(|entry| {
+            entry.path().is_file()
+                && entry.path().extension().and_then(|value| value.to_str()) == Some("json")
+        }) {
             let path = entry.path();
-            let intent: DurableClearIntent = read_json(&path)?;
-            for id in intent.job_ids {
-                validate_store_id(&id)?;
+            let mut intent: DurableClearIntent = match read_json(&path) {
+                Ok(intent) => intent,
+                Err(error) => {
+                    quarantine_corrupt_record(&path)?;
+                    eprintln!(
+                        "quarantined corrupt clear intent {}: {error}",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
+            let file_identity_matches =
+                path.file_stem().and_then(|name| name.to_str()) == Some(intent.id.as_str());
+            if !file_identity_matches
+                || validate_store_id(&intent.id).is_err()
+                || intent
+                    .job_ids
+                    .iter()
+                    .any(|id| validate_store_id(id).is_err())
+            {
+                quarantine_corrupt_record(&path)?;
+                eprintln!(
+                    "quarantined clear intent with invalid identity {}",
+                    path.display()
+                );
+                continue;
+            }
+            for id in &intent.job_ids {
                 let source = self.root.join(&id);
                 let destination = retired.join(&id);
                 if source.is_dir() && !destination.exists() {
@@ -3958,13 +4331,54 @@ impl JobStore {
                         .map_err(|error| format!("resume retirement of job {id}: {error}"))?;
                 }
             }
+            sync_directory(&retired)?;
+            sync_directory(&self.root)?;
+            intent.phase = DurableClearPhase::Retired;
+            write_json_atomic(&path, &intent)?;
+            let paths = intent
+                .job_ids
+                .iter()
+                .map(|id| retired.join(id))
+                .collect::<Vec<_>>();
+            for retired_path in &paths {
+                if retired_path.is_dir() {
+                    fs::remove_dir_all(retired_path).map_err(|error| {
+                        format!(
+                            "complete recovered purge {}: {error}",
+                            retired_path.display()
+                        )
+                    })?;
+                }
+            }
+            sync_directory(&retired)?;
+            intent.phase = DurableClearPhase::Purged;
+            write_json_atomic(&path, &intent)?;
             remove_file_durable(&path)
                 .map_err(|error| format!("complete recovered clear intent: {error}"))?;
         }
         Ok(())
     }
 
-    pub(super) fn recover_incomplete_batch_admissions(&self) -> Result<(), String> {
+    fn reap_retired_jobs(&self) -> Result<(), String> {
+        let retired = self.root.join(".cleared");
+        let Ok(entries) = fs::read_dir(&retired) else {
+            return Ok(());
+        };
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("read retired job: {error}"))?;
+            if entry
+                .file_type()
+                .map_err(|error| format!("inspect retired job: {error}"))?
+                .is_dir()
+            {
+                fs::remove_dir_all(entry.path())
+                    .map_err(|error| format!("purge retired job: {error}"))?;
+            }
+        }
+        sync_directory(&retired)
+    }
+
+    pub(crate) fn recover_incomplete_batch_admissions(&self) -> Result<(), String> {
         let directory = self.root.join("launch-batches");
         let Ok(entries) = fs::read_dir(&directory) else {
             return Ok(());
@@ -3977,6 +4391,12 @@ impl JobStore {
             if persisted.admission == BatchAdmissionState::Committed {
                 continue;
             }
+            let child_ids = persisted
+                .result
+                .jobs
+                .iter()
+                .map(|child| child.job_id.0.clone())
+                .collect::<Vec<_>>();
             for child in &persisted.result.jobs {
                 let child_directory = self.root.join(&child.job_id.0);
                 if child_directory.is_dir() {
@@ -3988,6 +4408,7 @@ impl JobStore {
                     })?;
                 }
             }
+            self.release_batch_output_reservations(&child_ids)?;
             remove_file_durable(&path)
                 .map_err(|error| format!("remove incomplete batch {}: {error}", path.display()))?;
         }
@@ -4113,8 +4534,10 @@ impl JobStore {
 
     pub(super) fn finish_lost(&self, id: &str, message: &str) -> Result<(), String> {
         let mut jobs = self.lock()?;
-        let summary = &mut jobs.get_mut(id).ok_or("job disappeared")?.summary;
-        mark_summary_lost(&self.root, summary, message)?;
+        let job = jobs.get_mut(id).ok_or("job disappeared")?;
+        let mut next = job.summary.clone();
+        mark_summary_lost(&self.root, &mut next, message)?;
+        job.summary = next;
         drop(jobs);
         self.notify();
         Ok(())

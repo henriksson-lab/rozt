@@ -541,25 +541,22 @@ pub(super) fn walk_catalog_subtree(
             }
             NgffNodeKind::Container => {}
         }
-        let mut children = std::fs::read_dir(&directory)?
-            .filter_map(Result::ok)
-            .filter_map(|entry| {
-                entry
-                    .file_type()
-                    .ok()
-                    .filter(|kind| kind.is_dir() && !kind.is_symlink())
-                    .and_then(|_| {
-                        let name = entry.file_name();
-                        let name = name.to_str()?;
-                        let hidden = name.starts_with('.');
-                        let reserved = matches!(name, "labels" | "tables" | "annotations");
-                        let bulky =
-                            matches!(name, "target" | "node_modules") || name.ends_with(".n5");
-                        (!hidden && !bulky && (!classification.ome_container || !reserved))
-                            .then(|| entry.path())
-                    })
-            })
-            .collect::<Vec<_>>();
+        let mut children = Vec::new();
+        for entry in std::fs::read_dir(&directory)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if !kind.is_dir() || kind.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.as_encoded_bytes();
+            let hidden = name.first() == Some(&b'.');
+            let reserved = matches!(name, b"labels" | b"tables" | b"annotations");
+            let bulky = matches!(name, b"target" | b"node_modules") || name.ends_with(b".n5");
+            if !hidden && !bulky && (!classification.ome_container || !reserved) {
+                children.push(entry.path());
+            }
+        }
         children.sort_unstable();
         pending.extend(children.into_iter().rev());
     }
@@ -604,22 +601,20 @@ pub(super) fn discover_catalog_source(
             .push(root.join("collection.json"));
         return Ok(result);
     }
-    let mut children = std::fs::read_dir(root)?
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            entry
-                .file_type()
-                .ok()
-                .filter(|kind| kind.is_dir() && !kind.is_symlink())
-                .map(|_| entry.path())
-        })
-        .filter(|path| {
-            !path
+    let mut children = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir()
+            && !kind.is_symlink()
+            && !entry
                 .file_name()
-                .and_then(|name| name.to_str())
+                .to_str()
                 .is_some_and(|name| name.starts_with('.'))
-        })
-        .collect::<Vec<_>>();
+        {
+            children.push(entry.path());
+        }
+    }
     children.sort_unstable();
     for child in children {
         let signature = catalog_index::PathSignature::read(&child)?;
@@ -657,27 +652,25 @@ fn discover_datasets(root: &Path) -> Result<Vec<PathBuf>, Box<dyn std::error::Er
             NgffNodeKind::Overlay { .. } | NgffNodeKind::Array => continue,
             NgffNodeKind::Container => {}
         }
-        let mut children = std::fs::read_dir(&directory)?
-            .filter_map(Result::ok)
-            .filter_map(|entry| {
-                entry
-                    .file_type()
-                    .ok()
-                    .filter(|kind| kind.is_dir() && !kind.is_symlink())
-                    .and_then(|_| {
-                        let hidden = entry
-                            .file_name()
-                            .to_str()
-                            .is_some_and(|name| name.starts_with('.'));
-                        let reserved = matches!(
-                            entry.file_name().to_str(),
-                            Some("labels" | "tables" | "annotations")
-                        );
-                        (!hidden && (!classification.ome_container || !reserved))
-                            .then(|| entry.path())
-                    })
-            })
-            .collect::<Vec<_>>();
+        let mut children = Vec::new();
+        for entry in std::fs::read_dir(&directory)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if !kind.is_dir() || kind.is_symlink() {
+                continue;
+            }
+            let hidden = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with('.'));
+            let reserved = matches!(
+                entry.file_name().to_str(),
+                Some("labels" | "tables" | "annotations")
+            );
+            if !hidden && (!classification.ome_container || !reserved) {
+                children.push(entry.path());
+            }
+        }
         children.sort_unstable();
         pending.extend(children.into_iter().rev());
     }

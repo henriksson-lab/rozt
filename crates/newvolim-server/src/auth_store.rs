@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::Path,
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 const COOKIE_NAME: &str = "rozt_session";
+const VIEW_COOKIE_NAME: &str = "rozt_view";
 /// The passwordless guest account. Its stored password hash is empty, which no password
 /// verifies, so the only way in is [`AuthStore::login_guest`] while the account is enabled.
 pub const GUEST_USERNAME: &str = "guest";
@@ -29,11 +30,55 @@ pub struct AuthStore {
     secure_cookie: bool,
     session_lifetime_ms: u64,
     view_sessions: Arc<Mutex<HashMap<String, u64>>>,
+    view_issue_times: Arc<Mutex<BoundedRateRegistry>>,
+    login_attempts: Arc<Mutex<BoundedRateRegistry>>,
+}
+
+#[derive(Debug)]
+struct BoundedRateRegistry {
+    entries: HashMap<String, VecDeque<u64>>,
+    maximum_keys: usize,
+}
+
+impl BoundedRateRegistry {
+    fn new(maximum_keys: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            maximum_keys,
+        }
+    }
+
+    fn admit(&mut self, key: &str, now: u64, window_ms: u64, maximum: usize) -> Result<(), String> {
+        self.entries.retain(|_, samples| {
+            while samples
+                .front()
+                .is_some_and(|at| now.saturating_sub(*at) >= window_ms)
+            {
+                samples.pop_front();
+            }
+            !samples.is_empty()
+        });
+        if !self.entries.contains_key(key) && self.entries.len() >= self.maximum_keys {
+            return Err("admission registry is temporarily full".into());
+        }
+        let samples = self.entries.entry(key.to_owned()).or_default();
+        if samples.len() >= maximum {
+            return Err("request rate limit exceeded".into());
+        }
+        samples.push_back(now);
+        Ok(())
+    }
 }
 
 /// The authenticated actor of a request, as the access gate resolved it.
 #[derive(Clone, Debug)]
 pub struct Identity(pub String);
+
+/// A one-way capability proving that cheap login admission happened before password hashing.
+pub struct LoginAdmission {
+    attempt_key: String,
+    username: String,
+}
 
 /// One account as `users list` shows it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -54,28 +99,45 @@ pub struct Principal {
 
 impl AuthStore {
     const MAX_VIEW_SESSIONS: usize = 16_384;
+    const MAX_VIEW_ISSUES_PER_MINUTE: usize = 128;
+    const MAX_LOGIN_ATTEMPTS_PER_MINUTE: usize = 8;
+    const MAX_LOGIN_ATTEMPTS_PER_SOURCE_MINUTE: usize = 32;
+    const MAX_RATE_KEYS: usize = 16_384;
+    const MAX_SESSIONS_GLOBAL: u64 = 65_536;
+    const MAX_SESSIONS_PER_USER: u64 = 64;
+    const MAX_AUDIT_EVENTS: u64 = 100_000;
 
-    fn issue_view_session(&self) -> Result<ViewSessionId, String> {
+    fn issue_view_session(&self, authority: &str) -> Result<ViewSessionId, String> {
         let now = now_ms();
+        {
+            let mut issued = self
+                .view_issue_times
+                .lock()
+                .map_err(|_| "view-session admission lock was poisoned".to_owned())?;
+            issued
+                .admit(authority, now, 60_000, Self::MAX_VIEW_ISSUES_PER_MINUTE)
+                .map_err(|_| "view-session issuance is temporarily rate limited".to_owned())?;
+        }
         let expires = now.saturating_add(self.session_lifetime_ms.max(60 * 60 * 1000));
         let mut sessions = self
             .view_sessions
             .lock()
             .map_err(|_| "view-session registry lock was poisoned".to_owned())?;
         sessions.retain(|_, expiry| *expiry > now);
-        while sessions.len() >= Self::MAX_VIEW_SESSIONS {
-            let Some(oldest) = sessions
-                .iter()
-                .min_by_key(|(_, expiry)| **expiry)
-                .map(|(id, _)| id.clone())
-            else {
-                break;
-            };
-            sessions.remove(&oldest);
+        if sessions.len() >= Self::MAX_VIEW_SESSIONS {
+            return Err("view-session capacity is temporarily exhausted".into());
         }
         let token = Uuid::new_v4().to_string();
         sessions.insert(token.clone(), expires);
         ViewSessionId::from_server_token(token).map_err(str::to_owned)
+    }
+
+    fn issue_render_client() -> newvolim_protocol::RenderClientId {
+        let value = Uuid::new_v4().as_u128();
+        let folded = (value as u64) ^ ((value >> 64) as u64);
+        newvolim_protocol::RenderClientId::new(
+            std::num::NonZeroU64::new(folded).unwrap_or(std::num::NonZeroU64::MIN),
+        )
     }
 
     pub fn validate_view_session(&self, id: &str) -> Result<ViewSessionId, String> {
@@ -154,6 +216,8 @@ impl AuthStore {
             secure_cookie,
             session_lifetime_ms: session_lifetime_hours.saturating_mul(60 * 60 * 1000),
             view_sessions: Default::default(),
+            view_issue_times: Arc::new(Mutex::new(BoundedRateRegistry::new(Self::MAX_RATE_KEYS))),
+            login_attempts: Arc::new(Mutex::new(BoundedRateRegistry::new(Self::MAX_RATE_KEYS))),
         };
         // Accounts come only from the database, created with the `users` commands: an empty
         // database creates none, so nobody can sign in until an administrator adds one.
@@ -165,12 +229,31 @@ impl AuthStore {
     }
 
     pub fn audit(&self, actor: &str, action: &str, subject: &str) -> Result<(), String> {
-        self.connection()?
+        let mut connection = self.connection()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| format!("begin audit transaction: {error}"))?;
+        transaction
             .execute(
                 "INSERT INTO audit_events(at_ms,actor,action,subject) VALUES (?1,?2,?3,?4)",
                 params![now_ms(), actor, action, subject],
             )
             .map_err(|error| format!("record audit event: {error}"))?;
+        Self::prune_audit_events(&transaction)?;
+        transaction
+            .commit()
+            .map_err(|error| format!("commit audit event: {error}"))
+    }
+
+    fn prune_audit_events(connection: &Connection) -> Result<(), String> {
+        connection
+            .execute(
+                "DELETE FROM audit_events WHERE rowid IN (
+                    SELECT rowid FROM audit_events ORDER BY rowid DESC LIMIT -1 OFFSET ?1
+                 )",
+                params![Self::MAX_AUDIT_EVENTS],
+            )
+            .map_err(|error| format!("prune audit events: {error}"))?;
         Ok(())
     }
 
@@ -229,6 +312,7 @@ impl AuthStore {
                     .map_err(|error| format!("record job clear audit: {error}"))?;
             }
         }
+        Self::prune_audit_events(&transaction)?;
         transaction
             .commit()
             .map_err(|error| format!("commit job tombstones: {error}"))
@@ -303,9 +387,12 @@ impl AuthStore {
     /// sessions.
     pub fn set_guest(&self, enabled: bool, writable: bool) -> Result<(), String> {
         let now = now_ms();
-        let connection = self.connection()?;
+        let mut connection = self.connection()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| format!("begin guest-account transaction: {error}"))?;
         if enabled {
-            connection
+            transaction
                 .execute(
                     "INSERT INTO users(username,password_hash,enabled,readonly,created_at_ms,updated_at_ms)
                      VALUES (?1,'',1,?2,?3,?3)
@@ -316,19 +403,22 @@ impl AuthStore {
                 )
                 .map_err(|error| format!("enable guest: {error}"))?;
         } else {
-            connection
+            transaction
                 .execute(
                     "UPDATE users SET enabled=0,updated_at_ms=?2 WHERE username=?1",
                     params![GUEST_USERNAME, now],
                 )
                 .map_err(|error| format!("disable guest: {error}"))?;
         }
-        connection
+        transaction
             .execute(
                 "DELETE FROM sessions WHERE username=?1",
                 params![GUEST_USERNAME],
             )
             .map_err(|error| format!("revoke guest sessions: {error}"))?;
+        transaction
+            .commit()
+            .map_err(|error| format!("commit guest account and revocation: {error}"))?;
         drop(connection);
         self.audit(
             "admin",
@@ -360,8 +450,11 @@ impl AuthStore {
         let username = normalize_username(username)?;
         validate_password(password)?;
         let hash = password_hash(password)?;
-        let connection = self.connection()?;
-        let changed = connection
+        let mut connection = self.connection()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| format!("begin password transaction: {error}"))?;
+        let changed = transaction
             .execute(
                 "UPDATE users SET password_hash=?2,updated_at_ms=?3 WHERE username=?1",
                 params![username, hash, now_ms()],
@@ -370,16 +463,21 @@ impl AuthStore {
         if changed == 0 {
             return Err("user does not exist".into());
         }
-        connection
+        transaction
             .execute("DELETE FROM sessions WHERE username=?1", params![username])
             .map_err(|error| format!("revoke sessions: {error}"))?;
-        Ok(())
+        transaction
+            .commit()
+            .map_err(|error| format!("commit password and revocation: {error}"))
     }
 
     pub fn disable_user(&self, username: &str) -> Result<(), String> {
         let username = normalize_username(username)?;
-        let connection = self.connection()?;
-        let changed = connection
+        let mut connection = self.connection()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| format!("begin disable-user transaction: {error}"))?;
+        let changed = transaction
             .execute(
                 "UPDATE users SET enabled=0,updated_at_ms=?2 WHERE username=?1",
                 params![username, now_ms()],
@@ -388,10 +486,12 @@ impl AuthStore {
         if changed == 0 {
             return Err("user does not exist".into());
         }
-        connection
+        transaction
             .execute("DELETE FROM sessions WHERE username=?1", params![username])
             .map_err(|error| format!("revoke sessions: {error}"))?;
-        Ok(())
+        transaction
+            .commit()
+            .map_err(|error| format!("commit disable and revocation: {error}"))
     }
 
     pub fn users(&self) -> Result<Vec<UserRecord>, String> {
@@ -415,17 +515,55 @@ impl AuthStore {
             .map_err(|error| error.to_string())
     }
 
+    #[cfg(test)]
     pub fn login(
         &self,
         username: &str,
         password: &str,
     ) -> Result<(AuthSession, Vec<String>), String> {
+        self.login_at_source("local", username, password)
+    }
+
+    #[cfg(test)]
+    pub fn login_at_source(
+        &self,
+        source: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<(AuthSession, Vec<String>), String> {
+        let admission = self.admit_login(source, username)?;
+        self.login_admitted(admission, password)
+    }
+
+    /// Perform cheap, bounded admission before a caller occupies a password-hash worker.
+    pub fn admit_login(&self, source: &str, username: &str) -> Result<LoginAdmission, String> {
         let username = normalize_username(username)?;
+        self.admit_login_attempt_with_limit(
+            &format!("source:{source}"),
+            Self::MAX_LOGIN_ATTEMPTS_PER_SOURCE_MINUTE,
+        )?;
+        let attempt_key = format!("{source}\0{username}");
+        self.admit_login_attempt(&attempt_key)?;
+        Ok(LoginAdmission {
+            attempt_key,
+            username,
+        })
+    }
+
+    pub fn login_admitted(
+        &self,
+        admission: LoginAdmission,
+        password: &str,
+    ) -> Result<(AuthSession, Vec<String>), String> {
+        let LoginAdmission {
+            attempt_key,
+            username,
+        } = admission;
         let connection = self.connection()?;
         let stored: Option<(String, bool)> = connection
             .query_row(
                 "SELECT password_hash,enabled FROM users WHERE username=?1",
-                params![username],
+                params![&username],
                 |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
             )
             .optional()
@@ -433,44 +571,101 @@ impl AuthStore {
         let Some((hash, true)) = stored else {
             return Err("invalid username or password".into());
         };
+        // Password hashing is deliberately outside the single SQLite mutex; the async handler
+        // also executes this method in the bounded blocking pool.
+        drop(connection);
         // The passwordless guest has an empty hash: no password opens it.
         let parsed =
             PasswordHash::new(&hash).map_err(|_| "invalid username or password".to_owned())?;
         Argon2::default()
             .verify_password(password.as_bytes(), &parsed)
             .map_err(|_| "invalid username or password".to_owned())?;
-        drop(connection);
-        self.start_session(&username, "login")
+        self.start_session(&username, "login", &attempt_key, &hash)
     }
 
     /// Sign in as the passwordless guest, when it is enabled.
-    pub fn login_guest(&self) -> Result<(AuthSession, Vec<String>), String> {
+    pub fn login_guest_at_source(
+        &self,
+        source: &str,
+    ) -> Result<(AuthSession, Vec<String>), String> {
         if !self.guest_available()? {
             return Err("guest access is not enabled on this server".into());
         }
-        self.start_session(GUEST_USERNAME, "guest_login")
+        let admission = self.admit_login(source, GUEST_USERNAME)?;
+        self.start_session(GUEST_USERNAME, "guest_login", &admission.attempt_key, "")
+    }
+
+    #[cfg(test)]
+    pub fn login_guest(&self) -> Result<(AuthSession, Vec<String>), String> {
+        self.login_guest_at_source("local")
     }
 
     fn start_session(
         &self,
         username: &str,
         action: &str,
+        view_authority: &str,
+        verified_password_hash: &str,
     ) -> Result<(AuthSession, Vec<String>), String> {
-        let connection = self.connection()?;
-        let readonly = connection
-            .query_row(
-                "SELECT readonly FROM users WHERE username=?1",
-                params![username],
-                |row| row.get::<_, i64>(0),
-            )
-            .map_err(|error| format!("read user: {error}"))?
-            != 0;
+        let guest_available = self.guest_available()?;
+        let no_accounts = self.no_accounts()?;
+        // Reserve the bounded in-memory half first. Any later persistence error explicitly
+        // returns it, so callers never receive a half-created identity.
+        let view_session = self.issue_view_session(view_authority)?;
+        let rollback_view = || {
+            if let Ok(mut sessions) = self.view_sessions.lock() {
+                sessions.remove(view_session.as_str());
+            }
+        };
+        let mut connection = match self.connection() {
+            Ok(connection) => connection,
+            Err(error) => {
+                rollback_view();
+                return Err(error);
+            }
+        };
         let token = format!("{}{}", Uuid::new_v4(), Uuid::new_v4());
         let csrf = format!("{}{}", Uuid::new_v4(), Uuid::new_v4());
         let session_token_hash = token_hash(&token);
         let now = now_ms();
-        connection
-            .execute(
+        let transaction = connection.transaction().map_err(|error| {
+            rollback_view();
+            format!("begin login transaction: {error}")
+        })?;
+        let persisted = (|| -> Result<bool, String> {
+            // Bind issuance to the exact credential revision that was verified outside the
+            // SQLite mutex. Password changes, guest-mode changes, and disable operations cannot
+            // race revocation and then mint a fresh session from stale evidence.
+            let readonly = transaction
+                .query_row(
+                    "SELECT readonly FROM users
+                     WHERE username=?1 AND enabled=1 AND password_hash=?2",
+                    params![username, verified_password_hash],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(|error| format!("revalidate verified credential: {error}"))?
+                .ok_or_else(|| "credentials changed before session issuance".to_owned())?
+                != 0;
+            transaction
+                .execute("DELETE FROM sessions WHERE expires_at_ms<=?1", params![now])
+                .map_err(|error| format!("prune sessions: {error}"))?;
+            let global = transaction
+                .query_row("SELECT COUNT(*) FROM sessions", [], |row| {
+                    row.get::<_, u64>(0)
+                })
+                .map_err(|error| format!("count sessions: {error}"))?;
+            let per_user = transaction
+                .query_row(
+                    "SELECT COUNT(*) FROM sessions WHERE username=?1",
+                    params![username],
+                    |row| row.get::<_, u64>(0),
+                )
+                .map_err(|error| format!("count user sessions: {error}"))?;
+            if global >= Self::MAX_SESSIONS_GLOBAL || per_user >= Self::MAX_SESSIONS_PER_USER {
+                return Err("session capacity is temporarily exhausted".into());
+            }
+            transaction.execute(
                 "INSERT INTO sessions(token_hash,username,expires_at_ms,created_at_ms,csrf_hash)
                  VALUES (?1,?2,?3,?4,?5)",
                 params![
@@ -480,14 +675,26 @@ impl AuthStore {
                     now,
                     token_hash(&csrf),
                 ],
-            )
-            .map_err(|error| format!("create session: {error}"))?;
-        connection
-            .execute(
-                "INSERT INTO audit_events(at_ms,actor,action,subject) VALUES (?1,?2,?3,?2)",
-                params![now, username, action],
-            )
-            .map_err(|error| format!("audit login: {error}"))?;
+            ).map_err(|error| format!("create session: {error}"))?;
+            transaction
+                .execute(
+                    "INSERT INTO audit_events(at_ms,actor,action,subject) VALUES (?1,?2,?3,?2)",
+                    params![now, username, action],
+                )
+                .map_err(|error| format!("audit login: {error}"))?;
+            Self::prune_audit_events(&transaction)?;
+            transaction
+                .commit()
+                .map_err(|error| format!("commit login: {error}"))?;
+            Ok(readonly)
+        })();
+        let readonly = match persisted {
+            Ok(readonly) => readonly,
+            Err(error) => {
+                rollback_view();
+                return Err(error);
+            }
+        };
         let secure = if self.secure_cookie { "; Secure" } else { "" };
         let max_age = self.session_lifetime_ms / 1000;
         let session_cookie = format!(
@@ -496,17 +703,19 @@ impl AuthStore {
         let csrf_cookie =
             format!("{CSRF_COOKIE_NAME}={csrf}; Path=/; SameSite=Lax; Max-Age={max_age}{secure}");
         drop(connection);
+        let view_cookie = self.view_cookie(&view_session);
         Ok((
             AuthSession {
                 required: self.required,
                 authenticated: true,
                 username: Some(username.to_owned()),
                 readonly,
-                guest_available: self.guest_available()?,
-                no_accounts: self.no_accounts()?,
-                view_session: self.issue_view_session()?,
+                guest_available,
+                no_accounts,
+                view_session,
+                render_client: Self::issue_render_client(),
             },
-            vec![session_cookie, csrf_cookie],
+            vec![session_cookie, csrf_cookie, view_cookie],
         ))
     }
 
@@ -519,24 +728,102 @@ impl AuthStore {
                 )
                 .map_err(|error| format!("revoke session: {error}"))?;
         }
+        if let Some(token) = named_cookie(headers, VIEW_COOKIE_NAME) {
+            if let Ok(mut sessions) = self.view_sessions.lock() {
+                sessions.remove(token);
+            }
+        }
         let secure = if self.secure_cookie { "; Secure" } else { "" };
         Ok(vec![
             format!("{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}"),
             format!("{CSRF_COOKIE_NAME}=; Path=/; SameSite=Lax; Max-Age=0{secure}"),
+            format!("{VIEW_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}"),
         ])
     }
 
+    #[cfg(test)]
     pub fn session(&self, headers: &HeaderMap) -> Result<AuthSession, String> {
+        self.session_with_cookie(headers)
+            .map(|(session, _)| session)
+    }
+
+    /// Return one stable browser-bound view scope. A normal browser receives the cookie on its
+    /// first bootstrap and all later auth polling renews that exact scope instead of minting an
+    /// unbounded stream of tokens.
+    #[cfg(test)]
+    pub fn session_with_cookie(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<(AuthSession, Vec<String>), String> {
+        self.session_with_cookie_at_source(headers, "local")
+    }
+
+    pub fn session_with_cookie_at_source(
+        &self,
+        headers: &HeaderMap,
+        source: &str,
+    ) -> Result<(AuthSession, Vec<String>), String> {
         let principal = self.principal(headers)?;
-        Ok(AuthSession {
-            required: self.required,
-            authenticated: principal.is_some(),
-            readonly: principal.as_ref().is_some_and(|p| p.readonly),
-            username: principal.map(|p| p.username),
-            guest_available: self.guest_available()?,
-            no_accounts: self.no_accounts()?,
-            view_session: self.issue_view_session()?,
-        })
+        let authority = principal
+            .as_ref()
+            .map(|principal| format!("user:{}", principal.username))
+            .unwrap_or_else(|| format!("source:{source}"));
+        let (view_session, cookies) = match named_cookie(headers, VIEW_COOKIE_NAME) {
+            Some(token) => match self.validate_view_session(token) {
+                Ok(scope) => (scope, Vec::new()),
+                Err(_) => {
+                    let scope = self.issue_view_session(&authority)?;
+                    let cookie = self.view_cookie(&scope);
+                    (scope, vec![cookie])
+                }
+            },
+            None => {
+                let scope = self.issue_view_session(&authority)?;
+                let cookie = self.view_cookie(&scope);
+                (scope, vec![cookie])
+            }
+        };
+        Ok((
+            AuthSession {
+                required: self.required,
+                authenticated: principal.is_some(),
+                readonly: principal.as_ref().is_some_and(|p| p.readonly),
+                username: principal.map(|p| p.username),
+                guest_available: self.guest_available()?,
+                no_accounts: self.no_accounts()?,
+                view_session,
+                render_client: Self::issue_render_client(),
+            },
+            cookies,
+        ))
+    }
+
+    fn view_cookie(&self, session: &ViewSessionId) -> String {
+        let secure = if self.secure_cookie { "; Secure" } else { "" };
+        let max_age = self.session_lifetime_ms.max(60 * 60 * 1000) / 1000;
+        format!(
+            "{VIEW_COOKIE_NAME}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}",
+            session.as_str()
+        )
+    }
+
+    fn admit_login_attempt(&self, authority: &str) -> Result<(), String> {
+        self.admit_login_attempt_with_limit(authority, Self::MAX_LOGIN_ATTEMPTS_PER_MINUTE)
+    }
+
+    fn admit_login_attempt_with_limit(
+        &self,
+        authority: &str,
+        maximum: usize,
+    ) -> Result<(), String> {
+        let now = now_ms();
+        let mut attempts = self
+            .login_attempts
+            .lock()
+            .map_err(|_| "login admission lock was poisoned".to_owned())?;
+        attempts
+            .admit(authority, now, 60_000, maximum)
+            .map_err(|_| "too many login attempts; wait before retrying".into())
     }
 
     /// The session's account, or `None` without a valid session. With authentication off every
@@ -781,5 +1068,107 @@ mod tests {
             .validate_view_session("00000000-0000-0000-0000-000000000000")
             .is_err());
         assert!(store.validate_view_session("anonymous").is_err());
+    }
+
+    #[test]
+    fn browser_view_cookie_reuses_scope_and_logout_revokes_it() {
+        let (_root, store) = store(false);
+        let (first, cookies) = store
+            .session_with_cookie_at_source(&HeaderMap::new(), "127.0.0.1")
+            .unwrap();
+        assert_eq!(cookies.len(), 1);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            HeaderValue::from_str(cookies[0].split(';').next().unwrap()).unwrap(),
+        );
+        let (second, renewed) = store
+            .session_with_cookie_at_source(&headers, "127.0.0.1")
+            .unwrap();
+        assert_eq!(first.view_session, second.view_session);
+        assert!(renewed.is_empty());
+        store.logout(&headers).unwrap();
+        assert!(store
+            .validate_view_session(first.view_session.as_str())
+            .is_err());
+    }
+
+    #[test]
+    fn failed_view_allocation_does_not_persist_half_a_login() {
+        let (_root, store) = store(true);
+        store.set_guest(true, false).unwrap();
+        let now = now_ms();
+        let mut views = store.view_sessions.lock().unwrap();
+        for index in 0..AuthStore::MAX_VIEW_SESSIONS {
+            views.insert(format!("reserved-{index}"), now + 60_000);
+        }
+        drop(views);
+        assert!(store.login_guest_at_source("capacity-test").is_err());
+        let connection = store.connection().unwrap();
+        let sessions: u64 = connection
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        let audits: u64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM audit_events WHERE action='guest_login'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!((sessions, audits), (0, 0));
+    }
+
+    #[test]
+    fn stale_verified_credential_cannot_mint_a_session() {
+        let (_root, store) = store(true);
+        store.add_user("editor", "password1", false).unwrap();
+        let old_hash: String = store
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT password_hash FROM users WHERE username='editor'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        store.set_password("editor", "password2").unwrap();
+
+        let result = store.start_session("editor", "login", "test-source", &old_hash);
+        assert!(result.is_err());
+        let sessions: u64 = store
+            .connection()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sessions, 0);
+    }
+
+    #[test]
+    fn guest_change_rolls_back_when_session_revocation_fails() {
+        let (_root, store) = store(true);
+        store.set_guest(true, false).unwrap();
+        store.login_guest().unwrap();
+        store
+            .connection()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_guest_revoke
+                 BEFORE DELETE ON sessions WHEN OLD.username='guest'
+                 BEGIN SELECT RAISE(ABORT, 'injected revocation failure'); END;",
+            )
+            .unwrap();
+
+        assert!(store.set_guest(false, false).is_err());
+        assert!(store.guest_available().unwrap());
+        let sessions: u64 = store
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE username='guest'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(sessions, 1);
     }
 }

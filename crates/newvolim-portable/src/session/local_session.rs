@@ -668,6 +668,9 @@ impl LocalSession {
                     dataset_id: source
                         .map(|source| source.dataset_id.clone())
                         .unwrap_or_default(),
+                    publication: source
+                        .map(|source| source.publication)
+                        .unwrap_or_else(default_publication),
                     source_revision: source
                         .map(|source| source.source_revision.clone())
                         .unwrap_or_default(),
@@ -3175,6 +3178,95 @@ impl LocalSession {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok((scalar, chunks))
+    }
+
+    /// Plan and charge source chunks before any asset IO or decoding. This shares the same address
+    /// planner as `layer_chunk_native_cached`, so resource admission cannot underestimate edge
+    /// chunks, channel/time chunks, or non-spatial axes through a second coordinate model.
+    pub fn layer_chunk_transport_budget(
+        &self,
+        layer_id: LayerId,
+        level: u32,
+        channel: u32,
+        chunks_xyz: &[[u64; 3]],
+    ) -> Result<super::ChunkTransportBudget, SessionError> {
+        let limits = LayerRenderLimits::new(usize::MAX, usize::MAX);
+        let requests = self.local_layer_render_requests(limits)?;
+        let levels = requests
+            .iter()
+            .map(|request| u32::from(request.layer.layer_id == layer_id) * level)
+            .collect::<Vec<_>>();
+        let request = self
+            .local_layer_render_requests_at_levels(limits, &levels)?
+            .into_iter()
+            .find(|request| request.layer.layer_id == layer_id)
+            .ok_or_else(|| {
+                SessionError::LayerSource(format!("layer {} is not in the render plan", layer_id.0))
+            })?;
+        let scalar = native_chunk_scalar(&request.source.dtype)?;
+        let plan =
+            self.layer_chunk_plan_for_chunks_at_level(limits, layer_id, level, chunks_xyz, 4_096)?;
+        let mut decoded_bytes = 0_usize;
+        // Both binary chunk routes carry a fixed envelope plus a per-chunk length record. Charge
+        // a conservative common framing bound in addition to the widest scalar representation.
+        let mut response_bytes = 16_usize;
+        for coordinate in chunks_xyz {
+            let address = plan
+                .chunks
+                .iter()
+                .find(|address| {
+                    address.channel == channel && address.spatial_chunk_xyz == *coordinate
+                })
+                .ok_or_else(|| {
+                    SessionError::LayerSource(format!(
+                        "chunk {coordinate:?} of channel {channel} was not planned"
+                    ))
+                })?;
+            let decoded_scalars = address
+                .logical_extent
+                .iter()
+                .try_fold(1_usize, |count, value| {
+                    count.checked_mul(usize::try_from(*value).ok()?)
+                })
+                .ok_or_else(|| {
+                    SessionError::LayerSource("decoded source-chunk size overflow".into())
+                })?;
+            let spatial_scalars = (0..3)
+                .try_fold(1_usize, |count, axis| {
+                    count.checked_mul(
+                        usize::try_from(
+                            request
+                                .source
+                                .logical_extent_xyz(&address.logical_extent, axis),
+                        )
+                        .ok()?,
+                    )
+                })
+                .ok_or_else(|| {
+                    SessionError::LayerSource("source-chunk response size overflow".into())
+                })?;
+            decoded_bytes = decoded_bytes
+                .checked_add(decoded_scalars.checked_mul(scalar.bytes()).ok_or_else(|| {
+                    SessionError::LayerSource("decoded source-chunk byte size overflow".into())
+                })?)
+                .ok_or_else(|| {
+                    SessionError::LayerSource("decoded source request overflow".into())
+                })?;
+            response_bytes = response_bytes
+                .checked_add(
+                    spatial_scalars
+                        .checked_mul(4)
+                        .and_then(|bytes| bytes.checked_add(8))
+                        .ok_or_else(|| {
+                            SessionError::LayerSource("source response byte size overflow".into())
+                        })?,
+                )
+                .ok_or_else(|| SessionError::LayerSource("source response size overflow".into()))?;
+        }
+        Ok(super::ChunkTransportBudget {
+            decoded_bytes,
+            response_bytes,
+        })
     }
 
     /// The words of the named chunks (grid indices, X fastest) of one layer, level and source

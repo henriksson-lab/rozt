@@ -18,6 +18,63 @@ use crate::api::{
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
 
+fn analysis_image_request_key(
+    origin: String,
+    connection_generation: u64,
+    object: &ObjectRef,
+    catalog: &crate::catalog::CatalogStore,
+) -> Result<AnalysisImageRequestKey, String> {
+    let record = if let Some(authority) = &object.authority {
+        catalog.records.iter().find(|record| {
+            record.id == authority.dataset_id
+                && record.source_id == authority.source_id
+                && record.publication_version == authority.publication
+                && record.source_revision() == authority.source_revision
+        })
+    } else {
+        // Explicit decode adapter for collections created before source-qualified authority.
+        // A moved or duplicated locator is unsafe: never choose the first catalog match.
+        let mut candidates = catalog.records.iter().filter(|record| {
+            record.id.as_str() == object.dataset_id.0
+                || record
+                    .legacy_names
+                    .iter()
+                    .any(|name| name == &object.dataset_id.0)
+        });
+        let candidate = candidates.next();
+        if candidates.next().is_some() {
+            return Err(format!(
+                "Legacy collection dataset {:?} is ambiguous; rebuild the collection to pin its source",
+                object.dataset_id.0
+            ));
+        }
+        candidate
+    }
+    .ok_or_else(|| {
+        if object.authority.is_some() {
+            "The collection's pinned image publication is no longer available".to_owned()
+        } else {
+            format!(
+                "Legacy collection dataset {:?} does not resolve uniquely in this catalog",
+                object.dataset_id.0
+            )
+        }
+    })?;
+    let source_revision = object
+        .authority
+        .as_ref()
+        .map(|authority| authority.source_revision.clone())
+        .unwrap_or_else(|| record.source_revision());
+    Ok(AnalysisImageRequestKey {
+        origin,
+        connection_generation,
+        source_id: record.source_id.clone(),
+        dataset_id: record.id.as_str().to_owned(),
+        publication: record.publication_version.get(),
+        source_revision,
+    })
+}
+
 #[component]
 pub(super) fn AnalysisPage() -> impl IntoView {
     let session = expect_context::<Session>();
@@ -71,9 +128,7 @@ pub(super) fn AnalysisPage() -> impl IntoView {
                     <section class="analysis-workspace">
                         <header class="analysis-workspace-header">
                             <button class="plain-button" on:click=move |_| {
-                                session.analysis.apply(super::AnalysisCommand::DisplayCollection(None));
-                                session.analysis.apply(super::AnalysisCommand::DisplayEmbedding(None));
-                                session.analysis.apply(super::AnalysisCommand::FocusPrimaryObject(None));
+                                session.close_analysis_collection();
                             }>"All analyses"</button>
                             <div class="analysis-heading"><h2>{collection.display_name.clone()}</h2><span>{format!("{} observations · {} datasets", collection.observation_count, collection.sources.len())}</span></div>
                             <button class="plain-button" on:click=move |_| session.refresh_analysis_metadata()>"Refresh image metadata"</button>
@@ -1126,13 +1181,19 @@ pub(super) fn RawPlaneSurface(
     let pinned =
         StoredValue::new_local(Vec::<PinGuard<RawChunkKey, Arc<SourceChunkValues>>>::new());
     let last_presented = StoredValue::new_local(None::<PresentedRawPlane>);
-    let active_stream =
-        StoredValue::new_local(None::<(String, String, newvolim_protocol::RenderStreamId)>);
+    let active_stream = StoredValue::new_local(
+        None::<(
+            String,
+            String,
+            newvolim_protocol::RenderClientId,
+            newvolim_protocol::RenderStreamId,
+        )>,
+    );
     let error = RwSignal::new(None::<String>);
     on_cleanup(move || {
-        if let Some((origin, dataset, stream)) = active_stream.get_value() {
+        if let Some((origin, dataset, render_client, stream)) = active_stream.get_value() {
             spawn_local(async move {
-                let _ = retire_source_stream(&origin, &dataset, stream).await;
+                let _ = retire_source_stream(&origin, &dataset, render_client, stream, None).await;
             });
         }
         pane_session.cancel();
@@ -1140,10 +1201,11 @@ pub(super) fn RawPlaneSurface(
     });
     Effect::new(move |_| {
         let Some((state, wanted_cut)) = source.get() else {
-            if let Some((origin, dataset, stream)) = active_stream.get_value() {
+            if let Some((origin, dataset, render_client, stream)) = active_stream.get_value() {
                 active_stream.set_value(None);
                 spawn_local(async move {
-                    let _ = retire_source_stream(&origin, &dataset, stream).await;
+                    let _ =
+                        retire_source_stream(&origin, &dataset, render_client, stream, None).await;
                 });
             }
             return;
@@ -1151,12 +1213,13 @@ pub(super) fn RawPlaneSurface(
         let stream = (
             state.origin.clone(),
             state.dataset.clone(),
+            state.render_client,
             state.render_stream,
         );
         if active_stream.get_value().as_ref() != Some(&stream) {
-            if let Some((origin, dataset, old)) = active_stream.get_value() {
+            if let Some((origin, dataset, render_client, old)) = active_stream.get_value() {
                 spawn_local(async move {
-                    let _ = retire_source_stream(&origin, &dataset, old).await;
+                    let _ = retire_source_stream(&origin, &dataset, render_client, old, None).await;
                 });
             }
             active_stream.set_value(Some(stream));
@@ -1166,6 +1229,9 @@ pub(super) fn RawPlaneSurface(
         };
         let identity = RawPlaneIdentity {
             tab_id: state.tab_id.clone(),
+            origin: state.origin.clone(),
+            dataset: state.dataset.clone(),
+            publication: state.publication,
             source_revision: state.source_revision.clone(),
             plane,
             timepoint: state.timepoint,
@@ -1306,6 +1372,7 @@ fn AnalysisRawPlaneCanvas(controller: PlanePaneController) -> impl IntoView {
     let plane = controller.plane;
     let ImageViewState {
         descriptor,
+        dataset_route,
         layers,
         windows,
         focus,
@@ -1344,8 +1411,14 @@ fn AnalysisRawPlaneCanvas(controller: PlanePaneController) -> impl IntoView {
                     .tab_owners
                     .with_value(|owners| owners.current().id.clone()),
                 origin: session.origin.get_untracked(),
-                dataset: descriptor.dataset_id,
+                dataset: dataset_route.clone(),
+                canonical_dataset_id: newvolim_protocol::CanonicalDatasetId::new(
+                    descriptor.dataset_id.clone(),
+                )
+                .ok()?,
+                publication: descriptor.publication,
                 source_revision: descriptor.source_revision,
+                render_client: api::render_client()?,
                 label_content_revision: 0,
                 label_presentation_revision: 0,
                 shape_xyz: descriptor.voxel_shape_xyz,
@@ -1552,23 +1625,25 @@ fn source_object_pane() -> impl IntoView {
             requested_dataset.set_value(None);
             return;
         };
-        let dataset = point.object.dataset_id.0.clone();
         let origin = session.origin.get();
-        let record = session
-            .catalog
-            .get()
-            .records
-            .into_iter()
-            .find(|record| record.id.as_str() == dataset.as_str());
-        let request_key = AnalysisImageRequestKey {
-            origin: origin.clone(),
-            connection_generation: session.connection_generation.get_value(),
-            dataset: dataset.clone(),
-            publication: record
-                .as_ref()
-                .map(|record| record.publication_version.get()),
-            source_revision: record.map(|record| record.fingerprint),
+        let request_key = match analysis_image_request_key(
+            origin,
+            session.connection_generation.get_value(),
+            &point.object,
+            &session.catalog.get(),
+        ) {
+            Ok(key) => key,
+            Err(message) => {
+                feature_request.retire();
+                descriptor_request.retire();
+                requested_dataset.set_value(None);
+                descriptor.set(None);
+                labels_loading.set(false);
+                descriptor_error.set(Some(message));
+                return;
+            }
         };
+        let dataset_route = request_key.route_token();
         if requested_dataset.get_value().as_ref() != Some(&request_key) {
             feature_request.retire();
             descriptor_request.retire();
@@ -1582,7 +1657,7 @@ fn source_object_pane() -> impl IntoView {
                 api::route_target::<newvolim_api_contracts::endpoints::LegacyDatasetFeatures>(
                     &request_key.origin,
                     &newvolim_api_contracts::endpoints::DatasetPath {
-                        dataset: dataset.clone(),
+                        dataset: dataset_route.clone(),
                     },
                     &newvolim_protocol::NoParameters {},
                 );
@@ -1632,7 +1707,7 @@ fn source_object_pane() -> impl IntoView {
                 >(
                     &analysis_origin,
                     &newvolim_api_contracts::endpoints::DatasetPath {
-                        dataset: dataset.clone(),
+                        dataset: dataset_route.clone(),
                     },
                     &newvolim_protocol::NoParameters {},
                 );
@@ -1648,7 +1723,10 @@ fn source_object_pane() -> impl IntoView {
                         Err(error) => Err(error.into()),
                     } {
                         Ok(image) if descriptor_authority.finish(&descriptor_ticket) => {
-                            if image.dataset_id != dataset {
+                            let matches = descriptor_key
+                                .dataset_authority()
+                                .is_ok_and(|authority| authority.matches_descriptor(&image));
+                            if !matches {
                                 session
                                     .fail("Image descriptor authority did not match its request");
                                 return;
@@ -1693,7 +1771,20 @@ fn source_object_pane() -> impl IntoView {
                 let collection_id = collection.id.0.clone();
                 let collection_created_at_ms = collection.provenance.created_at_ms;
                 let dataset = point.object.dataset_id.0.clone();
-                let open_dataset = dataset.clone();
+                let open_dataset = point.object.authority.as_ref()
+                    .map(|authority| crate::catalog::CatalogDatasetKey {
+                        source_id: authority.source_id.clone(),
+                        dataset_id: authority.dataset_id.clone(),
+                    }).or_else(|| requested_dataset.get_value().and_then(|key| Some(crate::catalog::CatalogDatasetKey {
+                        source_id: key.source_id,
+                        dataset_id: newvolim_protocol::CanonicalDatasetId::new(key.dataset_id).ok()?,
+                    })));
+                let open_dataset_disabled = open_dataset.clone();
+                let open_dataset_click = open_dataset;
+                let open_authority = requested_dataset
+                    .get_value()
+                    .and_then(|key| key.dataset_authority().ok());
+                let open_authority_disabled = open_authority.clone();
                 let gallery_collection_id = StoredValue::new(collection_id);
                 let image_metadata = collection.sources.iter()
                     .find(|source| source.dataset_id == point.object.dataset_id)
@@ -1709,10 +1800,10 @@ fn source_object_pane() -> impl IntoView {
                 Some(view! {
                     <div class="source-object-heading">
                         <span><strong>{dataset}</strong>{format!(" · object {}", point.object.object_id)}</span>
-                        <button class="plain-button" disabled=move || descriptor.get().is_none() on:click=move |_| {
-                            if let Some(_image) = descriptor.get_untracked() {
+                        <button class="plain-button" disabled=move || descriptor.get().is_none() || open_dataset_disabled.is_none() || open_authority_disabled.is_none() on:click=move |_| {
+                            if let (Some(_image), Some(dataset), Some(authority)) = (descriptor.get_untracked(), open_dataset_click.clone(), open_authority.clone()) {
                                 session.open_from_image_view(PendingImageView {
-                                    dataset: open_dataset.clone(), focus: focus.get_untracked(), zoom: zoom.get_untracked(),
+                                    dataset, authority, focus: focus.get_untracked(), zoom: zoom.get_untracked(),
                                     cut: cut.get_untracked(), timepoint: timepoint.get_untracked(),
                                     layers: layers.get_untracked(), windows: windows.get_untracked(),
                                 });
@@ -1783,6 +1874,10 @@ fn source_object_pane() -> impl IntoView {
                                 plane: Plane::Xy,
                                 image: ImageViewState {
                                     descriptor,
+                                    dataset_route: requested_dataset
+                                        .get_value()
+                                        .map(|key| key.route_token())
+                                        .unwrap_or_default(),
                                     layers,
                                     windows,
                                     label_summaries,

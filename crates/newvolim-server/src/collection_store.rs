@@ -495,6 +495,7 @@ impl CollectionCatalog {
                     .collect::<Result<Vec<_>, _>>()?;
                 let locator = locator_fields(&fields)?;
                 let object = ObjectRef {
+                    authority: source.authority.clone(),
                     dataset_id: source.dataset_id.clone(),
                     table_id: source.table_id.clone(),
                     identity_domain: source.identity_domain.clone(),
@@ -843,6 +844,7 @@ impl CollectionQueryEngine for CollectionCatalog {
                 return Ok(());
             }
             let object = ObjectRef {
+                authority: source.authority.clone(),
                 dataset_id: source.dataset_id.clone(),
                 table_id: source.table_id.clone(),
                 identity_domain: source.identity_domain.clone(),
@@ -1193,6 +1195,7 @@ mod tests {
             display_name: "Cells".into(),
             observation_count: 2,
             sources: vec![CollectionSource {
+                authority: None,
                 dataset_id: DatasetId::from("image-a"),
                 table_id: ObjectTableId::from("cells"),
                 identity_domain: IdentityDomain::from("label-cells"),

@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{RigidPlacement, SceneSnapshot};
+use crate::{RigidPlacement, SceneSnapshot, TimeSelectionPolicy};
 
 pub const VIEWER_SNAPSHOT_VERSION: u32 = 2;
 
@@ -246,6 +246,9 @@ pub struct WorkspaceView {
     /// when this is false.
     #[serde(default = "default_true")]
     pub image_volume_visible: bool,
+    /// How sparse time series choose data for this dataset tab.
+    #[serde(default)]
+    pub time_selection_policy: TimeSelectionPolicy,
 }
 
 impl Default for WorkspaceView {
@@ -257,6 +260,7 @@ impl Default for WorkspaceView {
             grid_split_ratio: default_grid_split(),
             centered_2d_zoom: true,
             image_volume_visible: true,
+            time_selection_policy: TimeSelectionPolicy::default(),
         }
     }
 }

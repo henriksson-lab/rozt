@@ -139,13 +139,16 @@ impl DatasetWorkspace {
     pub fn activate(
         self,
         origin: String,
+        source_id: String,
         dataset_id: CanonicalDatasetId,
         publication: PinnedDatasetVersion,
         source_revision: String,
     ) -> DatasetWorkspaceIdentity {
         let identity = self
             .command_bus
-            .try_update_value(|bus| bus.activate(origin, dataset_id, publication, source_revision))
+            .try_update_value(|bus| {
+                bus.activate(origin, source_id, dataset_id, publication, source_revision)
+            })
             .expect("dataset command bus is live");
         self.write_source_revision
             .set(identity.source_revision.clone());

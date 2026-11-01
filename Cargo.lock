@@ -5470,6 +5470,7 @@ dependencies = [
  "clap",
  "csv",
  "fs2",
+ "futures-util",
  "img2omezarr",
  "libc",
  "ndarray 0.17.2",

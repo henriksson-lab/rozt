@@ -53,7 +53,9 @@ use crate::dataset_workspace::{
 };
 use crate::lifecycle::{CancellationToken, RequestToken, ResourcePhase};
 use crate::navigation::{VoxelFocus, VoxelIndex};
-use crate::request_store::{AnalysisQueryKey, AnalysisStore, PlateDisplayKey};
+use crate::request_store::{
+    AnalysisConnectionAuthority, AnalysisQueryKey, AnalysisStore, PlateDisplayKey,
+};
 use crate::resource_cache::{FetchClaim, PinGuard, ResourceCache};
 use crate::workspace_route::{WorkspacePage, WorkspaceRoute};
 
@@ -939,7 +941,8 @@ use render_identity::*;
 
 #[derive(Clone)]
 struct PendingImageView {
-    dataset: String,
+    dataset: crate::catalog::CatalogDatasetKey,
+    authority: crate::dataset_workspace::DatasetAuthority,
     focus: [f64; 3],
     zoom: f64,
     cut: u32,
@@ -1049,6 +1052,10 @@ struct PlaneDisplayKey {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct PlaneChannelDisplayKey {
     layer_id: u64,
+    instance_id: String,
+    dataset_id: String,
+    publication: newvolim_protocol::PinnedDatasetVersion,
+    source_revision: String,
     source_index: usize,
     visible: bool,
     enabled: bool,
@@ -1203,9 +1210,6 @@ pub struct Session {
     /// level), shown in the volume pane instead of a frame. No 3D request is sent while set.
     pub panel_open: RwSignal<bool>,
     pub busy: RwSignal<bool>,
-    /// Scene-wide see-through depth (the server's `depthScale`), shown at once and sent
-    /// latest-only.
-    pub time_selection_policy: RwSignal<TimeSelectionPolicy>,
 }
 
 mod session_render;
@@ -1283,6 +1287,13 @@ impl Session {
             && self.origin.get_untracked() == origin
     }
 
+    fn confirm_discard_all_dirty(self, message: &str) -> bool {
+        !self
+            .tab_owners
+            .with_value(|owners| owners.any_dirty_annotations())
+            || window().confirm_with_message(message).unwrap_or(false)
+    }
+
     /// Resolve the API origin from the entry box (or the page's own origin) and list datasets.
     pub fn connect(self) {
         let location = window().location();
@@ -1295,9 +1306,12 @@ impl Session {
         let previous_origin = self.origin.get_untracked();
         let authority_changed = !previous_origin.is_empty() && previous_origin != origin;
         if authority_changed {
-            if !self.close_inner(false) {
+            if !self.confirm_discard_all_dirty(
+                "Unsaved annotations exist in one or more dataset tabs. Disconnect and discard them?",
+            ) {
                 return;
             }
+            self.close_inner(true);
             self.tab_owners.update_value(|owners| owners.clear());
             self.pending_image_view.set_value(None);
             self.open_datasets.set(Vec::new());
@@ -1315,6 +1329,7 @@ impl Session {
             .wrapping_add(1)
             .max(1);
         self.connection_generation.set_value(connection_generation);
+        self.analysis.retire_requests();
         self.origin.set(origin.clone());
         self.error.set(None);
         self.auth_checked.set(false);
@@ -1338,6 +1353,7 @@ impl Session {
                 Err(_) => return,
             };
             api::install_view_scope(&auth.view_session);
+            api::install_render_client(auth.render_client);
             self.auth_session.set(Some(auth.clone()));
             self.auth_checked.set(true);
             if auth.required && !auth.authenticated {
@@ -1610,27 +1626,76 @@ impl Session {
         save_open_datasets(&self.open_datasets.get_untracked());
         self.route
             .apply(RouteCommand::PageOpened(WorkspacePage::Dataset));
+        let authority = crate::dataset_workspace::DatasetAuthority::from_record(
+            self.origin.get_untracked(),
+            &record,
+        );
+        if !self.activate_dataset_authority(authority) {
+            return;
+        }
         self.dataset.set(Some(route_name.clone()));
         self.dataset_key.set(Some(dataset_key));
-        let authority = crate::dataset_workspace::DatasetAuthority {
-            origin: self.origin.get_untracked(),
-            dataset_id: record.id.clone(),
-            publication: record.publication_version,
-            source_revision: record.fingerprint,
-        };
-        let mut next_generation = None;
-        self.tab_owners.update_value(|owners| {
-            next_generation = Some(owners.next_generation(&authority));
-        });
-        let tab_id = DatasetTabId {
-            authority,
-            tab_generation: next_generation.expect("tab owner registry is live"),
-        };
-        self.tab_owners.update_value(|owners| {
-            owners.activate(tab_id);
-        });
         let had_cached = self.workspace_store().voxel_shape.get_untracked().is_some();
         update_workspace_url(WorkspacePage::Dataset, Some(&route_token), None);
+        self.bootstrap_active_dataset(route_name, had_cached);
+    }
+
+    /// Install one catalogue authority after enforcing the dirty-owner and transport invariants.
+    /// All open/refresh paths go through this method; the registry's lower-level primitives are
+    /// private so a caller cannot leave a half-initialized owner behind.
+    fn activate_dataset_authority(
+        self,
+        authority: crate::dataset_workspace::DatasetAuthority,
+    ) -> bool {
+        let key = crate::catalog::CatalogDatasetKey {
+            source_id: authority.source_id.clone(),
+            dataset_id: authority.dataset_id.clone(),
+        };
+        let existing = self
+            .tab_owners
+            .with_value(|owners| owners.owner_for_catalog(&authority.origin, &key));
+        if existing.as_ref().is_some_and(|owner| {
+            owner.id.authority != authority && owner.has_dirty_annotations()
+        }) && !window()
+            .confirm_with_message(
+                "This dataset was republished. Discard its unsaved annotations and load the new publication?",
+            )
+            .unwrap_or(false)
+        {
+            if let Some(owner) = existing {
+                owner.block_for_publication_conflict();
+                if let Some(socket) = owner.render.socket() {
+                    let _ = socket.borrow().ws.close();
+                }
+                owner.render.apply(RenderCommand::SocketDetached);
+                owner.render.apply(RenderCommand::SocketSceneCleared);
+            }
+            self.status.set(
+                "Dataset was republished; cached state is read-only until you reload it".into(),
+            );
+            return false;
+        }
+        if existing
+            .as_ref()
+            .is_some_and(|owner| owner.id.authority != authority)
+        {
+            let render = existing.expect("checked above").render;
+            render.cancel_async_presentations();
+            if let Some(socket) = render.socket() {
+                let _ = socket.borrow().ws.close();
+            }
+            render.apply(RenderCommand::SocketDetached);
+            render.apply(RenderCommand::SocketSceneCleared);
+        }
+        self.tab_owners.update_value(|owners| {
+            owners.activate_authority(authority);
+        });
+        true
+    }
+
+    /// Complete bootstrap for a newly activated owner. Publication reconciliation and ordinary
+    /// tab opening deliberately share this exact sequence.
+    fn bootstrap_active_dataset(self, route_name: String, had_cached: bool) {
         // The first orthogonal response decides whether this dataset has a volume. Starting from
         // Grid makes a later 3D dataset predictable without speculatively rendering one now.
         if !had_cached {
@@ -1684,6 +1749,23 @@ impl Session {
         let active = self.dataset_key.get_untracked().as_ref() == Some(&key);
         if active && !self.close() {
             return;
+        }
+        if !active {
+            let origin = self.origin.get_untracked();
+            let dirty = self.tab_owners.with_value(|owners| {
+                owners
+                    .owner_for_catalog(&origin, &key)
+                    .is_some_and(|owner| owner.has_dirty_annotations())
+            });
+            if dirty
+                && !window()
+                    .confirm_with_message("Unsaved annotations will be lost. Close this dataset?")
+                    .unwrap_or(false)
+            {
+                return;
+            }
+            self.tab_owners
+                .update_value(|owners| owners.close_catalog(&origin, &key));
         }
         self.open_datasets
             .update(|datasets| datasets.retain(|dataset| dataset != &key));
@@ -1763,10 +1845,16 @@ impl Session {
     }
 
     pub fn set_time_selection_policy(self, policy: TimeSelectionPolicy) {
-        if policy == self.time_selection_policy.get_untracked() {
+        if policy
+            == self
+                .dataset_runtime()
+                .time_selection_policy()
+                .get_untracked()
+        {
             return;
         }
-        self.time_selection_policy.set(policy);
+        self.dataset_runtime()
+            .apply(DatasetRuntimeCommand::TimeSelectionPolicyChanged(policy));
         self.queue_settings();
     }
 
@@ -1848,6 +1936,13 @@ impl Session {
     }
 
     pub fn request_volume(self) {
+        if !self.tab_owners.with_value(|owners| {
+            owners
+                .active()
+                .is_some_and(|owner| owner.authority_current())
+        }) {
+            return;
+        }
         let Some(dataset) = self.dataset.get_untracked() else {
             return;
         };
@@ -2005,14 +2100,14 @@ impl Session {
             scene.camera.focus_xyz = [0.0; 3];
             scene.camera.zoom = 1.0;
         }
-        let authority = self
-            .tab_owners
-            .with_value(|owners| owners.current().id.authority.clone());
+        let sources = api::layer_source_authorities(
+            &self.workspace_store().layers.get_untracked(),
+            self.workspace_store().timepoint.get_untracked(),
+        )
+        .unwrap_or_default();
         let scene = VolumeScene {
             wire_version: newvolim_protocol::VOLUME_SCENE_VERSION,
-            dataset_id: authority.dataset_id,
-            publication: authority.publication,
-            source_revision: authority.source_revision,
+            sources,
             object_overlays: self.object_overlay_requests(),
             selected_label_overlays: self.selected_label_overlay_requests(),
             instance_overlays: self.instance_overlay_requests(),
@@ -2472,6 +2567,7 @@ async fn fetch_chunks(
     client: &mut newvolim_residency::ClientResidency,
     missing: &[newvolim_residency::ChunkRequest],
     batch_generation: u64,
+    render_client: newvolim_protocol::RenderClientId,
     render_stream: newvolim_protocol::RenderStreamId,
 ) -> Result<(), String> {
     fetch_chunk_requests(
@@ -2480,6 +2576,7 @@ async fn fetch_chunks(
         client.cache(),
         missing,
         batch_generation,
+        render_client,
         render_stream,
     )
     .await
@@ -2878,14 +2975,14 @@ pub fn App() -> impl IntoView {
             session.request_volume();
         }
     });
-    spawn_local(async move {
-        loop {
-            gloo_timers::future::TimeoutFuture::new(3_000).await;
-            if session.dataset.get_untracked().is_some() {
-                session.refresh_object_reviews();
-                session.refresh_label_reviews();
-                session.refresh_segment_maps(true);
-            }
+    // Review writes and job transitions refresh their affected stores directly. A focus audit is
+    // the bounded recovery path for changes made by another browser while this one was hidden;
+    // never keep every dataset tab alive with an unconditional polling loop.
+    window_event_listener(leptos::ev::focus, move |_| {
+        if session.dataset.get_untracked().is_some() {
+            session.refresh_object_reviews();
+            session.refresh_label_reviews();
+            session.refresh_segment_maps(true);
         }
     });
     window_event_listener(leptos::ev::resize, move |_| {
@@ -3077,11 +3174,8 @@ pub fn App() -> impl IntoView {
     });
     window_event_listener(leptos::ev::beforeunload, move |ev| {
         if session
-            .annotation_store()
-            .layers
-            .get_untracked()
-            .iter()
-            .any(|layer| layer.dirty)
+            .tab_owners
+            .with_value(|owners| owners.any_dirty_annotations())
         {
             ev.prevent_default();
             ev.set_return_value("Unsaved annotations");
@@ -3357,6 +3451,10 @@ mod analysis_display_tests {
             layer_id: 0,
             instance_id: "image-0".into(),
             dataset_id: "image".into(),
+            publication: newvolim_protocol::PinnedDatasetVersion::try_from(
+                newvolim_protocol::DatasetVersion(1),
+            )
+            .unwrap(),
             source_revision: "revision".into(),
             source_path: "/image".into(),
             name: "image".into(),
@@ -3410,6 +3508,7 @@ mod analysis_display_tests {
 #[derive(Clone)]
 struct ImageViewState {
     descriptor: DatasetImageDescriptor,
+    dataset_route: String,
     layers: RwSignal<Vec<LayerChannelSummary>>,
     windows: RwSignal<HashMap<(u64, usize), [f64; 2]>>,
     focus: RwSignal<[f64; 3]>,
@@ -4148,9 +4247,7 @@ enum RawTextureKey {
     },
     Label {
         tile: RawLabelTileKey,
-        selected: Vec<u64>,
-        hovered: Vec<u64>,
-        isolate: bool,
+        presentation_revision: u64,
     },
 }
 
@@ -4163,6 +4260,9 @@ impl RawTextureKey {
 #[derive(Clone, PartialEq, Eq)]
 struct RawPlaneIdentity {
     tab_id: DatasetTabId,
+    origin: String,
+    dataset: String,
+    publication: newvolim_protocol::PinnedDatasetVersion,
     source_revision: String,
     plane: Plane,
     timepoint: u32,
@@ -4181,7 +4281,10 @@ struct RawPlaneState {
     tab_id: DatasetTabId,
     origin: String,
     dataset: String,
+    canonical_dataset_id: newvolim_protocol::CanonicalDatasetId,
+    publication: newvolim_protocol::PinnedDatasetVersion,
     source_revision: String,
+    render_client: newvolim_protocol::RenderClientId,
     label_content_revision: u64,
     label_presentation_revision: u64,
     shape_xyz: [u32; 3],

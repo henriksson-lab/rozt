@@ -350,6 +350,16 @@ fn publication_gate_serializes_session_installation_with_versioned_eviction() {
     assert_eq!(removed, 1);
     assert!(after.0 > before.0);
     assert!(store.sessions.lock().unwrap().is_empty());
+    assert!(!store
+        .revisions
+        .lock()
+        .unwrap()
+        .contains_key(dataset.as_str()));
+    let republished = store.revision_for(dataset.as_str(), &root).unwrap();
+    assert!(
+        republished.starts_with(&format!("dataset-v{};", after.0)),
+        "a post-eviction lookup must compute under the new publication"
+    );
 }
 
 #[test]
@@ -523,6 +533,25 @@ fn test_job(session_id: u64, response: oneshot::Sender<RenderResult>) -> FrameJo
     )
 }
 
+#[test]
+fn socket_completion_policy_never_publishes_superseded_generations() {
+    assert!(render_routes::socket_completion_is_current(7, 7));
+    assert!(!render_routes::socket_completion_is_current(6, 7));
+    assert!(!render_routes::socket_completion_is_current(8, 7));
+}
+
+#[test]
+fn scheduler_session_authority_keeps_http_views_and_sockets_disjoint() {
+    assert_ne!(
+        SessionId::View(17, newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN), newvolim_protocol::RenderStreamId::pane(0)),
+        SessionId::Socket(17)
+    );
+    assert_ne!(
+        SessionId::View(17, newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN), newvolim_protocol::RenderStreamId::pane(0)),
+        SessionId::View(17, newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN), newvolim_protocol::RenderStreamId::pane(1))
+    );
+}
+
 fn test_job_with_work(
     session_id: u64,
     render_work: VolumeRenderWork,
@@ -533,8 +562,9 @@ fn test_job_with_work(
         request_generation: session_id,
         session_prepare_ms: 0.0,
         captured_session: None,
+        _dataset_read_leases: Vec::new(),
         prepared_scene: None,
-        session_id: SessionId(session_id),
+        session_id: SessionId::Socket(session_id),
         sessions: SessionStore::default(),
         annotations: AnnotationStore::default(),
         annotation_roots: HashMap::new(),
@@ -1156,12 +1186,12 @@ fn webview_dispatches_the_browser_scene_with_the_documented_bindings() {
     for route in ["/portable/plan?", "/portable/chunks"] {
         assert!(api.contains(route), "the page does not name {route}");
     }
-    let app = std::fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../newvolim-ui/src/app.rs"),
+    let renderer = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../newvolim-ui/src/app/session_render.rs"),
     )
     .unwrap();
-    assert!(app.contains("ray_words_for_plan(&plan)"));
-    assert!(!app.contains("scene_rays_url("));
+    assert!(renderer.contains("ray_words_for_plan(&plan)"));
+    assert!(!renderer.contains("scene_rays_url("));
     let mut last = 0;
     for (binding, resource) in [
         (0, "pageBuffers[0]"),
@@ -1753,8 +1783,10 @@ fn frame_controls_are_rejected_before_renderer_admission() {
 #[test]
 fn frame_crosshair_is_all_or_nothing_and_orthogonal_only() {
     let request = |view, x, y, z| FrameRequest {
+        render_client: newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN),
         focus_xyz: None,
         dataset: "cells3d".to_owned(),
+        render_stream: newvolim_protocol::RenderStreamId::VOLUME,
         width: 32,
         height: 24,
         orbit_x: 0,
@@ -1806,9 +1838,18 @@ async fn newest_pending_request_replaces_only_its_own_session() {
         Err(message) if message == SUPERSEDED_MESSAGE
     ));
     assert!(other_session_receiver.try_recv().is_err());
-    assert_eq!(pending.order, VecDeque::from([SessionId(3), SessionId(4)]));
-    assert_eq!(pending.take_next().unwrap().session_id, SessionId(3));
-    assert_eq!(pending.take_next().unwrap().session_id, SessionId(4));
+    assert_eq!(
+        pending.order,
+        VecDeque::from([SessionId::Socket(3), SessionId::Socket(4)])
+    );
+    assert_eq!(
+        pending.take_next().unwrap().session_id,
+        SessionId::Socket(3)
+    );
+    assert_eq!(
+        pending.take_next().unwrap().session_id,
+        SessionId::Socket(4)
+    );
 }
 
 #[tokio::test]
@@ -1840,9 +1881,9 @@ async fn closing_render_session_prunes_pending_work_explicitly() {
     let (sender, receiver) = oneshot::channel();
     let mut pending = PendingJobs::default();
     pending.admit(test_job(42, sender));
-    let mut latest = HashMap::from([(SessionId(42), 17), (SessionId(7), 3)]);
-    close_render_session(&mut latest, &mut pending, SessionId(42));
-    assert_eq!(latest, HashMap::from([(SessionId(7), 3)]));
+    let mut latest = HashMap::from([(SessionId::Socket(42), 17), (SessionId::Socket(7), 3)]);
+    close_render_session(&mut latest, &mut pending, SessionId::Socket(42));
+    assert_eq!(latest, HashMap::from([(SessionId::Socket(7), 3)]));
     assert!(pending.by_session.is_empty());
     assert!(pending.order.is_empty());
     assert!(matches!(
@@ -1881,9 +1922,18 @@ async fn pending_interaction_outranks_settled_work_and_refinement_cannot_replace
         interactive_sender,
     ));
 
-    assert_eq!(pending.take_next().unwrap().session_id, SessionId(3));
-    assert_eq!(pending.take_next().unwrap().session_id, SessionId(1));
-    assert_eq!(pending.take_next().unwrap().session_id, SessionId(2));
+    assert_eq!(
+        pending.take_next().unwrap().session_id,
+        SessionId::Socket(3)
+    );
+    assert_eq!(
+        pending.take_next().unwrap().session_id,
+        SessionId::Socket(1)
+    );
+    assert_eq!(
+        pending.take_next().unwrap().session_id,
+        SessionId::Socket(2)
+    );
 }
 
 #[tokio::test]
@@ -1901,7 +1951,7 @@ async fn pending_session_bound_rejects_a_new_session_without_evicting_another() 
         Err(message) if message == PENDING_SESSION_LIMIT_MESSAGE
     ));
     assert_eq!(pending.by_session.len(), MAX_PENDING_SESSIONS);
-    assert!(!pending.by_session.contains_key(&SessionId(99)));
+    assert!(!pending.by_session.contains_key(&SessionId::Socket(99)));
 }
 
 #[test]
@@ -3260,7 +3310,7 @@ async fn annotation_routes_edit_geojson_and_project_into_the_3d_camera() {
 }
 
 /// A socket frame request carries the ray-distance PFM only when it asks (`depth: true`);
-/// the page never asks, which saves 888 KB of base64 per pane-sized frame.
+/// the page never asks, which avoids a second binary attachment per pane-sized frame.
 #[test]
 fn socket_frame_requests_ask_for_depth_explicitly() {
     let plain = serde_json::from_str::<SocketRequest>(
@@ -3279,10 +3329,11 @@ fn socket_frame_requests_ask_for_depth_explicitly() {
         panic!("a frame request")
     };
     assert!(with.depth);
-    // The socket branch drops the PFM unless asked: pinned by reading the branch itself.
-    let source = include_str!("main.rs");
-    let branch = &source[source.find("let wants_depth = request.depth;").unwrap()..];
-    assert!(branch[..600].contains("rendered.ray_distance_pfm = None;"));
+    // The shared binary socket packager drops the PFM unless asked. Keep the structural assertion
+    // near the wire contract so moving modules cannot silently turn it into a stale text fixture.
+    let source = include_str!("render_routes.rs");
+    let branch = &source[source.find("if !request.depth {").unwrap()..];
+    assert!(branch[..160].contains("rendered.ray_distance_pfm = None;"));
 }
 
 #[tokio::test]
@@ -3388,10 +3439,12 @@ async fn named_local_frame_route_renders_a_real_palace_png_without_a_tcp_listene
 
     let default_view = enqueue_render(
         &state,
-        SessionId(1),
+        SessionId::Socket(1),
         FrameRequest {
+            render_client: newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN),
             focus_xyz: None,
             dataset: "cells3d".to_owned(),
+            render_stream: newvolim_protocol::RenderStreamId::VOLUME,
             width: 32,
             height: 24,
             orbit_x: 0,
@@ -3431,10 +3484,12 @@ async fn named_local_frame_route_renders_a_real_palace_png_without_a_tcp_listene
 
     let orthogonal = enqueue_render(
         &state,
-        SessionId(2),
+        SessionId::Socket(2),
         FrameRequest {
+            render_client: newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN),
             focus_xyz: None,
             dataset: "cells3d".to_owned(),
+            render_stream: newvolim_protocol::RenderStreamId::VOLUME,
             width: 32,
             height: 24,
             orbit_x: 0,

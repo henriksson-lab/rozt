@@ -1,8 +1,9 @@
 use super::http_client::{get_route, post_route};
 use super::{
     analysis_workspace_cache_key, api, load_analysis_workspace_cache, spawn_local,
-    update_workspace_url, AnalysisQueryKey, AnalysisWorkspaceCache, Arc, FeatureCommand, HashSet,
-    RequestToken, Session, WorkspacePage, ANALYSIS_WORKSPACE_CACHE_VERSION,
+    update_workspace_url, AnalysisConnectionAuthority, AnalysisQueryKey, AnalysisWorkspaceCache,
+    Arc, FeatureCommand, HashSet, RequestToken, Session, WorkspacePage,
+    ANALYSIS_WORKSPACE_CACHE_VERSION,
 };
 use crate::api::{
     CollectionColumnRole, CollectionColumnType, CollectionEmbeddingQuery,
@@ -12,6 +13,12 @@ use crate::api::{
 use leptos::prelude::*;
 
 impl Session {
+    fn analysis_connection_authority(self) -> AnalysisConnectionAuthority {
+        AnalysisConnectionAuthority {
+            origin: self.origin.get_untracked(),
+            generation: self.connection_generation.get_value(),
+        }
+    }
     pub(super) fn show_analysis(self) {
         self.route
             .apply(super::RouteCommand::PageOpened(WorkspacePage::Analysis));
@@ -43,6 +50,20 @@ impl Session {
                 Ok(_) | Err(_) => {}
             }
         });
+    }
+
+    pub(super) fn close_analysis_collection(self) {
+        self.analysis.retire_requests();
+        self.analysis
+            .apply(super::AnalysisCommand::MarkEmbeddingLoading(false));
+        self.analysis
+            .apply(super::AnalysisCommand::DisplayCollection(None));
+        self.analysis
+            .apply(super::AnalysisCommand::DisplayEmbedding(None));
+        self.analysis
+            .apply(super::AnalysisCommand::FocusPrimaryObject(None));
+        self.analysis
+            .apply(super::AnalysisCommand::ResolveLocatedObject(None));
     }
 
     pub(super) fn begin_analysis_request(self, key: AnalysisQueryKey) -> RequestToken {
@@ -134,7 +155,10 @@ impl Session {
         self.analysis
             .apply(super::AnalysisCommand::MarkEmbeddingLoading(true));
         let origin = self.origin.get_untracked();
-        let request_key = AnalysisQueryKey::collection(origin.clone(), CollectionId(id.clone()));
+        let request_key = AnalysisQueryKey::collection(
+            self.analysis_connection_authority(),
+            CollectionId(id.clone()),
+        );
         let request_token = self.begin_analysis_request(request_key.clone());
         spawn_local(async move {
             let target = api::route_target::<newvolim_api_contracts::endpoints::LegacyCollectionsGet>(
@@ -198,7 +222,7 @@ impl Session {
                             axes,
                         };
                         let embedding_key = AnalysisQueryKey::embedding(
-                            origin.clone(),
+                            self.analysis_connection_authority(),
                             CollectionId(id.clone()),
                             &request,
                         );
@@ -289,8 +313,11 @@ impl Session {
             axes: self.analysis.embedding_axes.get_untracked(),
         };
         let origin = self.origin.get_untracked();
-        let request_key =
-            AnalysisQueryKey::embedding(origin.clone(), collection.id.clone(), &request);
+        let request_key = AnalysisQueryKey::embedding(
+            self.analysis_connection_authority(),
+            collection.id.clone(),
+            &request,
+        );
         let target = api::route_target::<
             newvolim_api_contracts::endpoints::LegacyCollectionsQueryEmbedding,
         >(
@@ -409,7 +436,8 @@ impl Session {
         };
         let origin = self.origin.get_untracked();
         let id = collection.id.0.clone();
-        let request_key = AnalysisQueryKey::metadata(origin.clone(), collection.id);
+        let request_key =
+            AnalysisQueryKey::metadata(self.analysis_connection_authority(), collection.id);
         let target = api::route_target::<
             newvolim_api_contracts::endpoints::LegacyCollectionsRefreshMetadata,
         >(
@@ -463,8 +491,11 @@ impl Session {
             group_by: None,
         };
         let origin = self.origin.get_untracked();
-        let request_key =
-            AnalysisQueryKey::histogram(origin.clone(), collection.id.clone(), &request);
+        let request_key = AnalysisQueryKey::histogram(
+            self.analysis_connection_authority(),
+            collection.id.clone(),
+            &request,
+        );
         let target = api::route_target::<
             newvolim_api_contracts::endpoints::LegacyCollectionsQueryHistogram,
         >(
@@ -543,8 +574,11 @@ impl Session {
             group_by: Some(group_by),
         };
         let origin = self.origin.get_untracked();
-        let request_key =
-            AnalysisQueryKey::histogram(origin.clone(), collection.id.clone(), &request);
+        let request_key = AnalysisQueryKey::histogram(
+            self.analysis_connection_authority(),
+            collection.id.clone(),
+            &request,
+        );
         let target = api::route_target::<
             newvolim_api_contracts::endpoints::LegacyCollectionsQueryHistogram,
         >(
@@ -693,8 +727,11 @@ impl Session {
         let request = ObservationLookupRequest {
             objects: vec![primary.object],
         };
-        let request_key =
-            AnalysisQueryKey::object_lookup(origin.clone(), collection.id.clone(), &request);
+        let request_key = AnalysisQueryKey::object_lookup(
+            self.analysis_connection_authority(),
+            collection.id.clone(),
+            &request,
+        );
         let target =
             api::route_target::<newvolim_api_contracts::endpoints::LegacyCollectionsLookupObjects>(
                 &origin,

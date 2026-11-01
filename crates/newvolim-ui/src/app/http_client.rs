@@ -37,6 +37,15 @@ impl<E> From<String> for RouteClientError<E> {
     }
 }
 
+impl<E> RouteClientError<E> {
+    pub(super) const fn status_code(&self) -> Option<u16> {
+        match self {
+            Self::Decode { status, .. } | Self::Status { status, .. } => Some(*status),
+            Self::Contract(_) | Self::Transport { .. } => None,
+        }
+    }
+}
+
 impl<E: std::fmt::Debug> std::fmt::Display for RouteClientError<E> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -524,7 +533,9 @@ where
 pub(super) async fn retire_source_stream(
     origin: &str,
     dataset: &str,
+    render_client: newvolim_protocol::RenderClientId,
     render_stream: newvolim_protocol::RenderStreamId,
+    through_generation: Option<u64>,
 ) -> Result<(), String> {
     let target =
         api::route_target::<newvolim_api_contracts::endpoints::LegacyPortableSourceStreamRetire>(
@@ -532,7 +543,11 @@ pub(super) async fn retire_source_stream(
             &newvolim_api_contracts::endpoints::DatasetPath {
                 dataset: dataset.into(),
             },
-            &newvolim_protocol::RenderStreamRetireQuery { render_stream },
+            &newvolim_protocol::RenderStreamRetireQuery {
+                render_client,
+                render_stream,
+                through_generation,
+            },
         )?;
     let _: newvolim_protocol::NoParameters = delete_route(&target)
         .await

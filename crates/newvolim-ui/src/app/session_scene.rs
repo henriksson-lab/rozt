@@ -671,6 +671,10 @@ impl Session {
                     .presentation_store()
                     .image_volume_visible()
                     .get_untracked(),
+                time_selection_policy: self
+                    .dataset_runtime()
+                    .time_selection_policy()
+                    .get_untracked(),
             },
             slice_channel_windows: {
                 let windows = self.workspace_store().slice_windows.get_untracked();
@@ -828,6 +832,10 @@ impl Session {
         self.presentation_store()
             .apply(super::PresentationCommand::ImageVolumeVisibilityChanged(
                 snapshot.workspace.image_volume_visible,
+            ));
+        self.dataset_runtime()
+            .apply(super::DatasetRuntimeCommand::TimeSelectionPolicyChanged(
+                snapshot.workspace.time_selection_policy,
             ));
         let saved_windows = snapshot.slice_channel_windows.clone();
         let mut restored_windows = Vec::new();
@@ -1010,6 +1018,9 @@ impl Session {
         let route_name = self.dataset.get_untracked()?;
         let (tab_id, owner_token) = self.tab_owners.with_value(|owners| {
             let owner = owners.active()?;
+            if !owner.authority_current() {
+                return None;
+            }
             Some((owner.id.clone(), owner.request_token()))
         })?;
         Some(WorkspaceRequestIdentity {

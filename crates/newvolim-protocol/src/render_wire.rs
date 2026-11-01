@@ -16,6 +16,10 @@ const SET_SCENE_HEADER_BYTES: usize = 8;
 const RENDER_VOLUME_HEADER_BYTES: usize = 72;
 const LABEL_TILE_HEADER_BYTES: usize = 24;
 pub const MAX_RENDER_WIRE_PAYLOAD: usize = 128 * 1024 * 1024;
+/// Shared hard limit for a decoded volume-frame backing store. Both producers and consumers use
+/// this value so an envelope cannot be accepted by the browser after the server would reject the
+/// same extent.
+pub const MAX_VOLUME_FRAME_PIXELS: u64 = 16 * 1024 * 1024;
 pub const VOLUME_SCENE_VERSION: u16 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -137,6 +141,15 @@ impl BinaryVolumeFrame {
         if self.width == 0 || self.height == 0 {
             return Err("binary frame dimensions must be nonzero".into());
         }
+        let pixels = u64::from(self.width)
+            .checked_mul(u64::from(self.height))
+            .ok_or("binary frame pixel count overflow")?;
+        if pixels > MAX_VOLUME_FRAME_PIXELS {
+            return Err(format!(
+                "binary frame is {pixels} pixels; limit is {MAX_VOLUME_FRAME_PIXELS}"
+            ));
+        }
+        validate_codec_dimensions(self.codec, &self.color, self.width, self.height)?;
         let depth_len = self.depth.as_ref().map_or(0, Vec::len);
         let payload_len = self
             .color
@@ -213,6 +226,11 @@ impl BinaryVolumeFrame {
             return Err(format!("unsupported binary render message kind {kind}"));
         }
         let flags = envelope.u8()?;
+        if flags & !1 != 0 {
+            return Err(format!(
+                "binary volume frame has unknown flag bits {flags:#04x}"
+            ));
+        }
         let header_len = envelope.u32()? as usize;
         let payload_len = envelope.u32()? as usize;
         if header_len != VOLUME_HEADER_BYTES {
@@ -244,6 +262,14 @@ impl BinaryVolumeFrame {
         if width == 0 || height == 0 {
             return Err("binary frame dimensions must be nonzero".into());
         }
+        let pixels = u64::from(width)
+            .checked_mul(u64::from(height))
+            .ok_or("binary frame pixel count overflow")?;
+        if pixels > MAX_VOLUME_FRAME_PIXELS {
+            return Err(format!(
+                "binary frame is {pixels} pixels; limit is {MAX_VOLUME_FRAME_PIXELS}"
+            ));
+        }
         let codec = match header.u8()? {
             1 => FrameCodec::Png,
             2 => FrameCodec::LosslessWebp,
@@ -262,7 +288,9 @@ impl BinaryVolumeFrame {
             3 => FrameRenderer::VulkanFallback,
             value => return Err(format!("unsupported binary frame renderer {value}")),
         };
-        let _reserved = header.u8()?;
+        if header.u8()? != 0 {
+            return Err("binary volume frame has nonzero reserved header byte".into());
+        }
         let color_len = header.u32()? as usize;
         let depth_len = header.u32()? as usize;
         if color_len.checked_add(depth_len) != Some(payload_len) {
@@ -305,13 +333,17 @@ impl BinaryVolumeFrame {
         };
         let portable_passes = header.u32()?;
         let refinement_passes = header.u16()?;
-        let _reserved = header.u16()?;
+        if header.u16()? != 0 {
+            return Err("binary volume frame has nonzero reserved trailer bytes".into());
+        }
         let objects_shown = optional_u64(header.u64()?);
         let objects_total = optional_u64(header.u64()?);
         if !header.remaining().is_empty() {
             return Err("binary volume header decoder did not consume the complete header".into());
         }
         let payload = &bytes[ENVELOPE_BYTES + header_len..];
+        let color = payload[..color_len].to_vec();
+        validate_codec_dimensions(codec, &color, width, height)?;
         Ok(Self {
             request_id,
             view_generation,
@@ -327,10 +359,93 @@ impl BinaryVolumeFrame {
             refinement_passes,
             objects_shown,
             objects_total,
-            color: payload[..color_len].to_vec(),
+            color,
             depth: (depth_len != 0).then(|| payload[color_len..].to_vec()),
         })
     }
+}
+
+fn validate_codec_dimensions(
+    codec: FrameCodec,
+    bytes: &[u8],
+    expected_width: u32,
+    expected_height: u32,
+) -> Result<(), String> {
+    let actual = match codec {
+        FrameCodec::Png => png_dimensions(bytes)?,
+        FrameCodec::LosslessWebp | FrameCodec::LossyWebp => webp_dimensions(bytes)?,
+    };
+    if actual != (expected_width, expected_height) {
+        return Err(format!(
+            "encoded frame is {}×{} but its envelope declares {expected_width}×{expected_height}",
+            actual.0, actual.1
+        ));
+    }
+    Ok(())
+}
+
+fn png_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    if bytes.len() < 24
+        || bytes[..8] != [137, 80, 78, 71, 13, 10, 26, 10]
+        || bytes[8..12] != 13_u32.to_be_bytes()
+        || bytes[12..16] != *b"IHDR"
+    {
+        return Err("binary frame does not contain a PNG IHDR".into());
+    }
+    let width = u32::from_be_bytes(bytes[16..20].try_into().expect("checked PNG width"));
+    let height = u32::from_be_bytes(bytes[20..24].try_into().expect("checked PNG height"));
+    Ok((width, height))
+}
+
+fn webp_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    if bytes.len() < 20 || bytes[..4] != *b"RIFF" || bytes[8..12] != *b"WEBP" {
+        return Err("binary frame does not contain a WebP RIFF envelope".into());
+    }
+    let declared = usize::try_from(u32::from_le_bytes(
+        bytes[4..8].try_into().expect("checked WebP length"),
+    ))
+    .map_err(|_| "WebP length does not fit this platform")?
+    .checked_add(8)
+    .ok_or("WebP length overflow")?;
+    if declared != bytes.len() {
+        return Err("WebP RIFF length disagrees with attachment length".into());
+    }
+    let mut offset = 12_usize;
+    while offset.checked_add(8).is_some_and(|end| end <= bytes.len()) {
+        let kind = &bytes[offset..offset + 4];
+        let length = usize::try_from(u32::from_le_bytes(
+            bytes[offset + 4..offset + 8]
+                .try_into()
+                .expect("checked WebP chunk length"),
+        ))
+        .map_err(|_| "WebP chunk length does not fit this platform")?;
+        let data_start = offset + 8;
+        let data_end = data_start
+            .checked_add(length)
+            .ok_or("WebP chunk length overflow")?;
+        if data_end > bytes.len() {
+            return Err("WebP chunk exceeds its RIFF envelope".into());
+        }
+        let data = &bytes[data_start..data_end];
+        if kind == b"VP8X" && data.len() >= 10 {
+            let width = 1 + u32::from_le_bytes([data[4], data[5], data[6], 0]);
+            let height = 1 + u32::from_le_bytes([data[7], data[8], data[9], 0]);
+            return Ok((width, height));
+        }
+        if kind == b"VP8L" && data.len() >= 5 && data[0] == 0x2f {
+            let packed = u32::from_le_bytes(data[1..5].try_into().expect("checked VP8L size"));
+            return Ok((1 + (packed & 0x3fff), 1 + ((packed >> 14) & 0x3fff)));
+        }
+        if kind == b"VP8 " && data.len() >= 10 && data[3..6] == [0x9d, 0x01, 0x2a] {
+            let width = u16::from_le_bytes([data[6], data[7]]) & 0x3fff;
+            let height = u16::from_le_bytes([data[8], data[9]]) & 0x3fff;
+            return Ok((u32::from(width), u32::from(height)));
+        }
+        offset = data_end
+            .checked_add(length & 1)
+            .ok_or("WebP chunk padding overflow")?;
+    }
+    Err("WebP frame has no supported dimension chunk".into())
 }
 
 /// Stable scene state installed once and referenced by high-frequency camera messages.
@@ -338,9 +453,8 @@ impl BinaryVolumeFrame {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VolumeScene {
     pub wire_version: u16,
-    pub dataset_id: crate::CanonicalDatasetId,
-    pub publication: crate::PinnedDatasetVersion,
-    pub source_revision: String,
+    /// Ordered complete authority for every visible image layer in this installed scene.
+    pub sources: Vec<crate::LayerSourceAuthority>,
     #[serde(default)]
     pub object_overlays: Vec<crate::ObjectOverlayRequest>,
     #[serde(default)]
@@ -551,9 +665,18 @@ impl BinaryRenderVolume {
             2 => crate::VolumeRenderIntent::Final,
             value => return Err(format!("invalid volume render intent {value}")),
         };
-        let depth = cursor.u8()? != 0;
-        let lossy_interactive = cursor.u8()? != 0;
-        cursor.take::<5>()?;
+        let strict_bool = |value, name| match value {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(format!(
+                "binary volume request has invalid {name} flag {value}"
+            )),
+        };
+        let depth = strict_bool(cursor.u8()?, "depth")?;
+        let lossy_interactive = strict_bool(cursor.u8()?, "lossy-interactive")?;
+        if cursor.take::<5>()? != [0; 5] {
+            return Err("binary volume request has nonzero reserved bytes".into());
+        }
         let value = Self {
             request_id,
             view_generation,
@@ -642,18 +765,51 @@ pub struct BinaryLabelTile {
 }
 
 impl BinaryLabelTile {
-    pub fn encode(&self) -> Result<Vec<u8>, String> {
-        let pixels = (self.texture_width as usize)
-            .checked_mul(self.texture_height as usize)
+    const MAX_PIXELS: usize = 1024 * 1024;
+
+    fn validate_dimensions(
+        texture_width: u32,
+        texture_height: u32,
+        interior_x: u32,
+        interior_y: u32,
+        interior_width: u32,
+        interior_height: u32,
+        ids: usize,
+    ) -> Result<usize, String> {
+        let pixels = (texture_width as usize)
+            .checked_mul(texture_height as usize)
             .ok_or("label tile pixel count overflow")?;
-        if pixels != self.ids.len()
-            || self.interior_x + self.interior_width > self.texture_width
-            || self.interior_y + self.interior_height > self.texture_height
-            || self.interior_width == 0
-            || self.interior_height == 0
+        if pixels > Self::MAX_PIXELS {
+            return Err(format!(
+                "label tile has {pixels} pixels; limit is {}",
+                Self::MAX_PIXELS
+            ));
+        }
+        if pixels != ids
+            || interior_x
+                .checked_add(interior_width)
+                .is_none_or(|v| v > texture_width)
+            || interior_y
+                .checked_add(interior_height)
+                .is_none_or(|v| v > texture_height)
+            || interior_width == 0
+            || interior_height == 0
         {
             return Err("label tile dimensions are inconsistent".into());
         }
+        Ok(pixels)
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        let pixels = Self::validate_dimensions(
+            self.texture_width,
+            self.texture_height,
+            self.interior_x,
+            self.interior_y,
+            self.interior_width,
+            self.interior_height,
+            self.ids.len(),
+        )?;
         let mut header = Vec::with_capacity(LABEL_TILE_HEADER_BYTES);
         for value in [
             self.texture_width,
@@ -684,21 +840,33 @@ impl BinaryLabelTile {
             return Err("invalid binary label tile envelope".into());
         }
         let mut header = Cursor::new(header);
-        let value = Self {
-            texture_width: header.u32()?,
-            texture_height: header.u32()?,
-            interior_x: header.u32()?,
-            interior_y: header.u32()?,
-            interior_width: header.u32()?,
-            interior_height: header.u32()?,
+        let texture_width = header.u32()?;
+        let texture_height = header.u32()?;
+        let interior_x = header.u32()?;
+        let interior_y = header.u32()?;
+        let interior_width = header.u32()?;
+        let interior_height = header.u32()?;
+        Self::validate_dimensions(
+            texture_width,
+            texture_height,
+            interior_x,
+            interior_y,
+            interior_width,
+            interior_height,
+            payload.len() / 8,
+        )?;
+        Ok(Self {
+            texture_width,
+            texture_height,
+            interior_x,
+            interior_y,
+            interior_width,
+            interior_height,
             ids: payload
                 .chunks_exact(8)
                 .map(|bytes| u64::from_le_bytes(bytes.try_into().expect("chunk length is eight")))
                 .collect(),
-        };
-        // Centralize dimension and payload validation in encode.
-        value.encode()?;
-        Ok(value)
+        })
     }
 }
 
@@ -793,6 +961,17 @@ impl<'a> Cursor<'a> {
 mod tests {
     use super::*;
 
+    fn webp_header(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::from(&b"RIFF"[..]);
+        bytes.extend_from_slice(&22_u32.to_le_bytes());
+        bytes.extend_from_slice(b"WEBPVP8X");
+        bytes.extend_from_slice(&10_u32.to_le_bytes());
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(&(width - 1).to_le_bytes()[..3]);
+        bytes.extend_from_slice(&(height - 1).to_le_bytes()[..3]);
+        bytes
+    }
+
     fn sample() -> BinaryVolumeFrame {
         BinaryVolumeFrame {
             request_id: 42,
@@ -818,7 +997,7 @@ mod tests {
             refinement_passes: 2,
             objects_shown: Some(11),
             objects_total: Some(15),
-            color: vec![1, 2, 3, 4],
+            color: webp_header(320, 200),
             depth: Some(vec![5, 6]),
         }
     }
@@ -828,7 +1007,10 @@ mod tests {
         let frame = sample();
         let encoded = frame.encode().unwrap();
         assert_eq!(&encoded[..8], b"ROZT\x04\x00\x01\x01");
-        assert_eq!(encoded.len(), ENVELOPE_BYTES + VOLUME_HEADER_BYTES + 6);
+        assert_eq!(
+            encoded.len(),
+            ENVELOPE_BYTES + VOLUME_HEADER_BYTES + frame.color.len() + 2
+        );
         assert_eq!(BinaryVolumeFrame::decode(&encoded).unwrap(), frame);
 
         let mut lossy = frame.clone();
@@ -846,6 +1028,57 @@ mod tests {
         let mut invalid = encoded;
         invalid[ENVELOPE_BYTES + 36..ENVELOPE_BYTES + 40].copy_from_slice(&99_u32.to_le_bytes());
         assert!(BinaryVolumeFrame::decode(&invalid).is_err());
+    }
+
+    #[test]
+    fn binary_volume_frame_rejects_untrusted_allocation_and_reserved_bits() {
+        let encoded = sample().encode().unwrap();
+
+        let mut unknown_flags = encoded.clone();
+        unknown_flags[7] |= 0x80;
+        assert!(BinaryVolumeFrame::decode(&unknown_flags)
+            .unwrap_err()
+            .contains("unknown flag"));
+
+        let mut oversized = encoded.clone();
+        oversized[ENVELOPE_BYTES + 24..ENVELOPE_BYTES + 28]
+            .copy_from_slice(&(MAX_VOLUME_FRAME_PIXELS as u32 + 1).to_le_bytes());
+        oversized[ENVELOPE_BYTES + 28..ENVELOPE_BYTES + 32].copy_from_slice(&1_u32.to_le_bytes());
+        assert!(BinaryVolumeFrame::decode(&oversized)
+            .unwrap_err()
+            .contains("pixel"));
+
+        let mut reserved_header = encoded.clone();
+        reserved_header[ENVELOPE_BYTES + 35] = 1;
+        assert!(BinaryVolumeFrame::decode(&reserved_header)
+            .unwrap_err()
+            .contains("reserved header"));
+
+        let mut reserved_trailer = encoded;
+        reserved_trailer[ENVELOPE_BYTES + 178] = 1;
+        assert!(BinaryVolumeFrame::decode(&reserved_trailer)
+            .unwrap_err()
+            .contains("reserved trailer"));
+
+        let mut producer_oversized = sample();
+        producer_oversized.width = MAX_VOLUME_FRAME_PIXELS as u32 + 1;
+        producer_oversized.height = 1;
+        producer_oversized.color = webp_header(producer_oversized.width, 1);
+        assert!(producer_oversized.encode().unwrap_err().contains("pixel"));
+
+        let mut codec_mismatch = sample();
+        codec_mismatch.width += 1;
+        assert!(codec_mismatch
+            .encode()
+            .unwrap_err()
+            .contains("envelope declares"));
+
+        let mut png = Vec::from(&[137, 80, 78, 71, 13, 10, 26, 10][..]);
+        png.extend_from_slice(&13_u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&4_u32.to_be_bytes());
+        png.extend_from_slice(&3_u32.to_be_bytes());
+        assert_eq!(png_dimensions(&png).unwrap(), (4, 3));
     }
 
     #[test]
@@ -867,15 +1100,34 @@ mod tests {
         assert_eq!(&encoded[..8], b"ROZT\x04\x00\x03\x01");
         assert_eq!(BinaryRenderVolume::decode(&encoded).unwrap(), request);
         assert!(BinaryRenderVolume::decode(&encoded[..encoded.len() - 1]).is_err());
+
+        let mut invalid_bool = encoded.clone();
+        invalid_bool[ENVELOPE_BYTES + 65] = 2;
+        assert!(BinaryRenderVolume::decode(&invalid_bool)
+            .unwrap_err()
+            .contains("depth flag"));
+        let mut invalid_reserved = encoded;
+        invalid_reserved[ENVELOPE_BYTES + 67] = 1;
+        assert!(BinaryRenderVolume::decode(&invalid_reserved)
+            .unwrap_err()
+            .contains("reserved"));
     }
 
     #[test]
     fn named_scene_payload_round_trips_omitted_optional_overlay_fields() {
         let scene = VolumeScene {
             wire_version: VOLUME_SCENE_VERSION,
-            dataset_id: crate::CanonicalDatasetId::new("ds_fixture".into()).unwrap(),
-            publication: crate::PinnedDatasetVersion::try_from(crate::DatasetVersion(7)).unwrap(),
-            source_revision: "fixture-revision".into(),
+            sources: vec![crate::LayerSourceAuthority {
+                layer_id: 0,
+                source: crate::SourceIdentity {
+                    dataset_id: crate::CanonicalDatasetId::new("ds_fixture".into()).unwrap(),
+                    publication: crate::PinnedDatasetVersion::try_from(crate::DatasetVersion(7))
+                        .unwrap(),
+                    source_revision: "fixture-revision".into(),
+                    layer_instance: "primary".into(),
+                    timepoint: 0,
+                },
+            }],
             object_overlays: vec![crate::ObjectOverlayRequest {
                 name: "cells".into(),
                 color: [12, 34, 56],
@@ -943,6 +1195,17 @@ mod tests {
         let mut truncated = encoded;
         truncated.pop();
         assert!(BinaryLabelTile::decode(&truncated).is_err());
+
+        let oversized = BinaryLabelTile {
+            texture_width: 1025,
+            texture_height: 1024,
+            interior_x: 0,
+            interior_y: 0,
+            interior_width: 1025,
+            interior_height: 1024,
+            ids: Vec::new(),
+        };
+        assert!(oversized.encode().unwrap_err().contains("limit"));
     }
 
     #[test]

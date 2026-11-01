@@ -1826,6 +1826,30 @@ fn acquire_upload_lease(input_root: &Path, job_id: &str) -> Result<UploadLeaseGu
         .map_err(|error| format!("open upload session lock: {error}"))?;
     lock.lock_exclusive()
         .map_err(|error| format!("lock upload session for job admission: {error}"))?;
+    // The lock file lives inside the directory that upload deletion atomically renames. A waiter
+    // may have opened the old inode before deletion acquired the lock, then wake after the whole
+    // session was retired. Revalidate the namespace while holding the lock before creating a
+    // lease, otherwise admission would recreate an empty session path after deletion committed.
+    let manifest_path = session.join("manifest.json");
+    let manifest = fs::symlink_metadata(session)
+        .ok()
+        .filter(|metadata| metadata.file_type().is_dir())
+        .and_then(|_| fs::read(&manifest_path).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    if manifest
+        .as_ref()
+        .and_then(|manifest| manifest.get("complete"))
+        .and_then(Value::as_bool)
+        != Some(true)
+        || manifest
+            .as_ref()
+            .and_then(|manifest| manifest.get("id"))
+            .and_then(Value::as_str)
+            != session.file_name().and_then(|name| name.to_str())
+        || !input_root.is_dir()
+    {
+        return Err("upload session was deleted or changed before job admission".into());
+    }
     let leases = session.join("leases");
     fs::create_dir_all(&leases).map_err(|error| format!("create upload leases: {error}"))?;
     let path = leases.join(format!("{job_id}.json"));
@@ -1844,7 +1868,12 @@ fn release_upload_lease(input_root: &Path, job_id: &str) {
     };
     let path = session.join("leases").join(format!("{job_id}.json"));
     if path.is_file() {
-        let _ = remove_file_durable(&path);
+        if let Err(error) = remove_file_durable(&path) {
+            eprintln!(
+                "could not release durable upload lease {}: {error}; startup reconciliation will retry",
+                path.display()
+            );
+        }
     }
 }
 
@@ -1926,12 +1955,38 @@ fn create_durable_reservation(
     }
 }
 
-enum DatasetLeaseGuard {
+pub(crate) enum DatasetLeaseGuard {
     Read { _guard: OwnedRwLockReadGuard<()> },
     Write { _guard: OwnedRwLockWriteGuard<()> },
 }
 
 impl DatasetLeaseManager {
+    async fn acquire_reads(
+        &self,
+        datasets: impl IntoIterator<Item = DatasetId>,
+    ) -> Result<Vec<DatasetLeaseGuard>, String> {
+        let mut datasets = datasets.into_iter().collect::<Vec<_>>();
+        datasets.sort();
+        datasets.dedup();
+        let locks = {
+            let mut known = self
+                .locks
+                .lock()
+                .map_err(|_| "dataset lease registry lock was poisoned".to_owned())?;
+            datasets
+                .into_iter()
+                .map(|id| known.entry(id).or_default().clone())
+                .collect::<Vec<_>>()
+        };
+        let mut guards = Vec::with_capacity(locks.len());
+        for lock in locks {
+            guards.push(DatasetLeaseGuard::Read {
+                _guard: lock.read_owned().await,
+            });
+        }
+        Ok(guards)
+    }
+
     async fn acquire(
         &self,
         inputs: &[PinnedDatasetInput],
@@ -1989,6 +2044,8 @@ pub struct DatasetPublication {
     pub job_id: String,
     pub dataset_name: String,
     pub root: PathBuf,
+    #[serde(default)]
+    pub conflict_policy: JobOutputConflictPolicy,
 }
 
 /// Durable acknowledgement that the catalogue has installed a publication.  This record is
@@ -2225,6 +2282,18 @@ struct DurableClearIntent {
     id: String,
     job_ids: Vec<String>,
     created_at_ms: u64,
+    #[serde(default)]
+    phase: DurableClearPhase,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum DurableClearPhase {
+    Prepared,
+    #[default]
+    Tombstoned,
+    Retired,
+    Purged,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -2481,13 +2550,18 @@ fn cleanup_model_training_attempt(
     {
         return Err("trained-model cleanup has an unsafe model ID".into());
     }
-    let staging = registry_root.join(".staging").join(job_id);
-    if staging.exists() {
-        fs::remove_dir_all(&staging)
-            .map_err(|error| format!("remove model staging {}: {error}", staging.display()))?;
+    let staging_root = registry_root.join(".staging");
+    if staging_root.is_dir() {
+        let staging = crate::filesystem_capability::RetainedDirectory::open(&staging_root)?;
+        if capability_child_owned_by_job(&staging, std::ffi::OsStr::new(job_id), job_id)? {
+            remove_owned_capability_child(&staging, std::ffi::OsStr::new(job_id), job_id)?;
+        }
     }
     let model_root = registry_root.join("models").join(model_id);
     if model_root.is_dir() {
+        let models =
+            crate::filesystem_capability::RetainedDirectory::open(&registry_root.join("models"))?;
+        let model = crate::filesystem_capability::RetainedDirectory::open(&model_root)?;
         for entry in fs::read_dir(&model_root).map_err(|error| error.to_string())? {
             let entry = entry.map_err(|error| error.to_string())?;
             if !entry
@@ -2497,32 +2571,14 @@ fn cleanup_model_training_attempt(
             {
                 continue;
             }
-            let marker = entry.path().join(".rozt-job-owner.json");
-            let owned = fs::read(&marker)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                .and_then(|value| {
-                    value
-                        .get("jobId")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-                .is_some_and(|owner| owner == job_id);
-            if owned {
-                fs::remove_dir_all(entry.path()).map_err(|error| {
-                    format!(
-                        "remove trained model revision {}: {error}",
-                        entry.path().display()
-                    )
-                })?;
-            }
+            remove_owned_capability_child(&model, &entry.file_name(), job_id)?;
         }
         if fs::read_dir(&model_root)
             .map_err(|error| error.to_string())?
             .next()
             .is_none()
         {
-            fs::remove_dir(&model_root).map_err(|error| error.to_string())?;
+            models.remove_empty_child_if_same(std::ffi::OsStr::new(model_id), &model)?;
         }
     }
     Ok(())
@@ -2730,6 +2786,55 @@ fn remove_owned_tree(root: &Path, job_id: &str) -> Result<(), String> {
     fs::remove_dir_all(root).map_err(|error| format!("remove {}: {error}", root.display()))
 }
 
+fn capability_child_owned_by_job(
+    parent: &crate::filesystem_capability::RetainedDirectory,
+    name: &std::ffi::OsStr,
+    job_id: &str,
+) -> Result<bool, String> {
+    if !parent.child_exists(name)? {
+        return Ok(false);
+    }
+    let child = parent.descendant(Path::new(name), false)?;
+    let marker_name = std::ffi::OsStr::new(OUTPUT_OWNER_FILE);
+    if !child.child_exists(marker_name)? {
+        return Ok(false);
+    }
+    let bytes = child.read_child(marker_name)?;
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("parse cleanup ownership marker: {error}"))?;
+    Ok(value.get("jobId").and_then(Value::as_str) == Some(job_id))
+}
+
+/// Claim and recursively delete a direct child using one retained parent/child authority. The
+/// ownership marker is read through the child descriptor, then the child is quarantined and
+/// inode-checked before any recursive unlink occurs.
+fn remove_owned_capability_child(
+    parent: &crate::filesystem_capability::RetainedDirectory,
+    name: &std::ffi::OsStr,
+    job_id: &str,
+) -> Result<bool, String> {
+    if !capability_child_owned_by_job(parent, name, job_id)? {
+        return Ok(false);
+    }
+    let (quarantine, child) = parent.quarantine_child_directory(name)?;
+    child.remove_contents()?;
+    parent.remove_empty_child_if_same(&quarantine, &child)?;
+    Ok(true)
+}
+
+fn remove_capability_child(
+    parent: &crate::filesystem_capability::RetainedDirectory,
+    name: &std::ffi::OsStr,
+) -> Result<bool, String> {
+    if !parent.child_exists(name)? {
+        return Ok(false);
+    }
+    let (quarantine, child) = parent.quarantine_child_directory(name)?;
+    child.remove_contents()?;
+    parent.remove_empty_child_if_same(&quarantine, &child)?;
+    Ok(true)
+}
+
 fn cleanup_separate_output(
     root: &JobOutputRoot,
     output: &ResolvedSeparateOutput,
@@ -2752,8 +2857,28 @@ fn cleanup_separate_output(
     let staging = capability_child_path(capability.as_ref(), &output.staging_root)?;
     let destination = capability_child_path(capability.as_ref(), &output.destination_root)?;
     let backup = capability_child_path(capability.as_ref(), &output.backup_root)?;
-    remove_owned_tree(&staging, job_id)?;
-    remove_owned_tree(&destination, job_id)?;
+    if let Some(capability) = capability.as_ref() {
+        remove_owned_capability_child(
+            capability,
+            output
+                .staging_root
+                .file_name()
+                .ok_or("separate output staging has no name")?,
+            job_id,
+        )?;
+        remove_owned_capability_child(
+            capability,
+            output
+                .destination_root
+                .file_name()
+                .ok_or("separate output destination has no name")?,
+            job_id,
+        )?;
+    } else {
+        // Explicitly permitted symlink deployments cannot provide descriptor confinement.
+        remove_owned_tree(&staging, job_id)?;
+        remove_owned_tree(&destination, job_id)?;
+    }
     if backup.exists() {
         if destination.exists() {
             return Err(
@@ -2886,54 +3011,45 @@ fn cleanup_sam_object_table_attempt(
     if !tables_root.is_dir() {
         return Ok(Vec::new());
     }
-    let owned = |directory: &Path| -> Result<bool, String> {
-        let marker = directory.join(".rozt-job-owner.json");
-        let bytes = match fs::read(&marker) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(format!("read {}: {error}", marker.display())),
-        };
-        let value: Value = serde_json::from_slice(&bytes)
-            .map_err(|error| format!("parse {}: {error}", marker.display()))?;
-        Ok(value.get("jobId").and_then(Value::as_str) == Some(job_id))
-    };
+    let tables = crate::filesystem_capability::RetainedDirectory::open(&tables_root)?;
     let mut removed = Vec::new();
     let staging_prefix = format!(".{result_name}.rozt-{job_id}");
     for entry in fs::read_dir(&tables_root)
         .map_err(|error| format!("read {}: {error}", tables_root.display()))?
     {
         let entry = entry.map_err(|error| error.to_string())?;
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy().into_owned();
         if name.starts_with(&staging_prefix)
             && name.ends_with(".partial")
-            && entry.path().is_dir()
-            && owned(&entry.path())?
+            && remove_owned_capability_child(&tables, &file_name, job_id)?
         {
-            fs::remove_dir_all(entry.path())
-                .map_err(|error| format!("remove object-table staging {name}: {error}"))?;
             removed.push(name);
         }
     }
     let destination = tables_root.join(result_name);
-    if destination.is_dir() && owned(&destination)? {
-        fs::remove_dir_all(&destination)
-            .map_err(|error| format!("remove object table {}: {error}", destination.display()))?;
+    if remove_owned_capability_child(&tables, std::ffi::OsStr::new(result_name), job_id)? {
         removed.push(result_name.into());
     }
     let backup = tables_root.join(format!(".{result_name}.rozt-{job_id}.backup"));
-    if backup.is_dir() {
-        if destination.exists() {
+    let backup_name = backup
+        .file_name()
+        .ok_or("object-table backup has no name")?;
+    if tables.child_exists(backup_name)? {
+        if tables.child_exists(std::ffi::OsStr::new(result_name))? {
             return Err(format!(
                 "cannot restore pre-existing object table because {} is occupied",
                 destination.display()
             ));
         }
-        fs::rename(&backup, &destination).map_err(|error| {
-            format!(
-                "restore pre-existing object table {}: {error}",
-                destination.display()
-            )
-        })?;
+        tables
+            .rename_child_to(backup_name, &tables, std::ffi::OsStr::new(result_name))
+            .map_err(|error| {
+                format!(
+                    "restore pre-existing object table {}: {error}",
+                    destination.display()
+                )
+            })?;
     }
     Ok(removed)
 }
@@ -2945,38 +3061,59 @@ fn cleanup_model_segmentation_attempt(
 ) -> Result<(), String> {
     let labels_root = input_root.join("labels");
     let tables_root = input_root.join("tables");
-    let lock = labels_root.join(format!(".{result_name}.rozt.lock"));
+    let lock_name = format!(".{result_name}.rozt.lock");
+    let lock = labels_root.join(&lock_name);
     let label = labels_root.join(result_name);
     let table = tables_root.join(result_name);
     let work = labels_root.join(format!(".{result_name}-blockflow-work"));
-    let marker_owned = |path: &Path| -> Result<bool, String> {
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(format!("read {}: {error}", path.display())),
-        };
+    let marker_owned = |bytes: Vec<u8>| -> Result<bool, String> {
         let value: Value = serde_json::from_slice(&bytes)
-            .map_err(|error| format!("parse {}: {error}", path.display()))?;
+            .map_err(|error| format!("parse model cleanup marker: {error}"))?;
         Ok(value.get("jobId").and_then(Value::as_str) == Some(job_id))
     };
-    let lock_owned = marker_owned(&lock)?;
-    let label_owned = marker_owned(&label.join(".rozt-job-owner.json"))?;
-    let table_owned = marker_owned(&table.join(".rozt-job-owner.json"))?;
+    let labels = crate::filesystem_capability::RetainedDirectory::open(&labels_root)?;
+    let tables = if tables_root.is_dir() {
+        Some(crate::filesystem_capability::RetainedDirectory::open(
+            &tables_root,
+        )?)
+    } else {
+        None
+    };
+    let lock_name = std::ffi::OsStr::new(&lock_name);
+    let lock_owned =
+        labels.child_exists(lock_name)? && marker_owned(labels.read_child(lock_name)?)?;
+    let label_owned =
+        capability_child_owned_by_job(&labels, std::ffi::OsStr::new(result_name), job_id)?;
+    let table_owned = tables
+        .as_ref()
+        .map(|tables| {
+            capability_child_owned_by_job(tables, std::ffi::OsStr::new(result_name), job_id)
+        })
+        .transpose()?
+        .unwrap_or(false);
     if !lock_owned && !label_owned && !table_owned {
         if label.exists() || table.exists() || work.exists() {
             return Err("model output exists without this attempt's ownership marker".into());
         }
         return Ok(());
     }
-    for path in [&work, &label, &table] {
-        if path.is_dir() {
-            fs::remove_dir_all(path).map_err(|error| {
-                format!("remove cancelled model output {}: {error}", path.display())
-            })?;
-        }
+    let work_name = work.file_name().ok_or("model work directory has no name")?;
+    if lock_owned {
+        remove_capability_child(&labels, work_name)?;
     }
-    if lock_owned && lock.is_file() {
-        fs::remove_file(&lock)
+    if label_owned {
+        remove_owned_capability_child(&labels, std::ffi::OsStr::new(result_name), job_id)?;
+    }
+    if table_owned {
+        remove_owned_capability_child(
+            tables.as_ref().ok_or("model table root disappeared")?,
+            std::ffi::OsStr::new(result_name),
+            job_id,
+        )?;
+    }
+    if lock_owned {
+        labels
+            .remove_child_file(lock_name)
             .map_err(|error| format!("remove model target lock {}: {error}", lock.display()))?;
     }
     if labels_root.is_dir() {
@@ -3703,6 +3840,108 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn stale_output_reservations_are_reaped_and_corruption_is_quarantined() {
+        let root = tempfile::tempdir().unwrap();
+        let store = bead_store(root.path(), false);
+        let destination = root.path().join("derived.ome.zarr");
+        let reservation_path =
+            durable_reservation_path(&store.output_reservation_root, &destination);
+        write_json_atomic(
+            &reservation_path,
+            &DurableOutputReservation {
+                job_id: "orphan".into(),
+                destination,
+                created_at_ms: 1,
+            },
+        )
+        .unwrap();
+        let corrupt = durable_reservation_path(
+            &store.output_reservation_root,
+            &root.path().join("corrupt-output.ome.zarr"),
+        );
+        fs::write(&corrupt, b"not json").unwrap();
+
+        assert_eq!(store.reap_stale_output_reservations().unwrap(), 1);
+        assert!(!reservation_path.exists());
+        assert!(!corrupt.exists());
+        assert!(
+            fs::read_dir(store.output_reservation_root.join("quarantine"))
+                .unwrap()
+                .any(|entry| entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".json.corrupt."))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn corrupt_clear_intent_is_quarantined_without_blocking_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let store = bead_store(root.path(), false);
+        let intents = store.root.join("clear-intents");
+        fs::create_dir_all(&intents).unwrap();
+        let corrupt = intents.join("broken.json");
+        fs::write(&corrupt, b"not-json").unwrap();
+
+        store.recover_clear_intents().unwrap();
+
+        assert!(!corrupt.exists());
+        let quarantined = fs::read_dir(&intents)
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .collect::<Vec<_>>();
+        assert_eq!(quarantined.len(), 1);
+        assert!(quarantined[0].starts_with("broken.json.corrupt."));
+        store.recover_clear_intents().unwrap();
+        let after_second_recovery = fs::read_dir(&intents)
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .collect::<Vec<_>>();
+        assert_eq!(after_second_recovery, quarantined);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn incomplete_batch_recovery_releases_its_durable_output_reservations() {
+        let root = tempfile::tempdir().unwrap();
+        let store = bead_store(root.path(), false);
+        let job_id = "planned-child".to_owned();
+        let destination = root.path().join("planned-output.ome.zarr");
+        let (reservation, _) =
+            create_durable_reservation(&store.output_reservation_root, &destination, &job_id)
+                .unwrap();
+        let batch_id = "planned-batch";
+        let directory = store.root.join("launch-batches");
+        fs::create_dir_all(&directory).unwrap();
+        write_json_atomic(
+            &directory.join(format!("{batch_id}.json")),
+            &PersistedJobBatch {
+                owner: "guest".into(),
+                definition_id: BuiltinJobDefinition::BeadLayerDistance.id().into(),
+                definition_version: 1,
+                admission: BatchAdmissionState::Preparing,
+                result: JobBatchSubmissionResult {
+                    batch_id: JobBatchId(batch_id.into()),
+                    mode: JobBatchMode::MapEach,
+                    jobs: vec![JobBatchChild {
+                        job_id: JobId(job_id),
+                        input_dataset_id: None,
+                    }],
+                },
+            },
+        )
+        .unwrap();
+
+        store.recover_incomplete_batch_admissions().unwrap();
+
+        assert!(!reservation.exists());
+        assert!(!directory.join(format!("{batch_id}.json")).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn bead_definition_requires_configuration_and_captures_cpu_profile_and_executable() {
         let root = tempfile::tempdir().unwrap();
         let disabled = bead_store(root.path(), false);
@@ -4027,6 +4266,7 @@ mod tests {
             job_id: id.into(),
             dataset_name: "result".into(),
             root: root.path().join("result.ome.zarr"),
+            conflict_policy: JobOutputConflictPolicy::Fail,
         };
         let path = root.path().join("publication.json");
         write_json_atomic(&path, &expected).unwrap();
@@ -4115,11 +4355,16 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = bead_store(root.path(), false);
         let job_id = "publication-gated-job";
+        let upload_root = root.path().join("upload").join("data");
+        fs::create_dir_all(&upload_root).unwrap();
+        store
+            .claim_batch_capacity("owner", &[job_id.to_owned()])
+            .unwrap();
         store
             .submit_deferred_for_batch(
                 conversion_request("published.ome.zarr"),
-                root.path().join("upload"),
-                root.path().join("upload"),
+                upload_root.clone(),
+                upload_root,
                 Vec::new(),
                 Vec::new(),
                 None,
@@ -4292,5 +4537,40 @@ mod tests {
                 if opaque.schema == "plugin.progress/v3"
                     && opaque.payload.get("score").and_then(Value::as_f64) == Some(0.8)
         ));
+    }
+
+    #[test]
+    fn upload_lease_waiter_cannot_recreate_a_retired_session() {
+        let root = tempfile::tempdir().unwrap();
+        let session = root.path().join("upload-1");
+        let data = session.join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(
+            session.join("manifest.json"),
+            br#"{"id":"upload-1","complete":true}"#,
+        )
+        .unwrap();
+        let lock_path = session.join("manifest.lock");
+        let deletion_lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        deletion_lock.lock_exclusive().unwrap();
+
+        let waiting_data = data.clone();
+        let waiter = std::thread::spawn(move || acquire_upload_lease(&waiting_data, "job-1"));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let retired = root.path().join("retired");
+        fs::rename(&session, &retired).unwrap();
+        FileExt::unlock(&deletion_lock).unwrap();
+
+        assert!(waiter.join().unwrap().is_err());
+        assert!(
+            !session.exists(),
+            "lease admission recreated the retired path"
+        );
     }
 }

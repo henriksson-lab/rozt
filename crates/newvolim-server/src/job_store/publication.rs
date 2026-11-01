@@ -27,32 +27,19 @@ impl JobStore {
             }
         }
         if !corrupt.is_empty() {
-            if let Ok(mut jobs) = self.lock() {
-                for (id, error) in corrupt {
-                    let message = format!("corrupt publication intent: {error}");
-                    let _ = append_text(
-                        &self.root.join(&id).join("stderr.log"),
-                        &(message.clone() + "\n"),
-                    );
-                    if let Some(job) = jobs.get_mut(&id) {
-                        if !job.summary.state.terminal() {
-                            job.summary.state = JobLifecycleState::Lost;
-                            job.summary.finished_at_ms = Some(now_ms());
-                            job.summary.error = Some(message.clone());
-                            job.summary.progress.phase = "corrupt".into();
-                            job.summary.progress.message = message.clone();
-                            let _ = commit_projection_transition(
-                                &self.root,
-                                &job.summary,
-                                Some("corrupt"),
-                                Some(&message),
-                                None,
-                            );
-                        }
-                    }
+            for (id, error) in corrupt {
+                let message = format!("corrupt publication intent: {error}");
+                let path = self.root.join(&id).join("publication.json");
+                if let Err(quarantine) = quarantine_corrupt_record(&path) {
+                    eprintln!("could not quarantine {path:?}: {quarantine}");
+                    continue;
+                }
+                // Corrupt publication is an ordinary failed attempt: the durable cleanup state
+                // machine owns output rollback and lease/reservation release.
+                if let Err(cleanup) = self.complete_failed_attempt(&id, message.clone()) {
+                    eprintln!("publication failure cleanup for job {id} failed: {cleanup}");
                 }
             }
-            self.notify();
         }
         publications
     }
@@ -101,7 +88,8 @@ impl JobStore {
                 .get_mut(publication_id)
                 .ok_or("publication job disappeared")?;
             if job.summary.state != JobLifecycleState::Succeeded {
-                job.summary.progress = JobProgress {
+                let mut next = job.summary.clone();
+                next.progress = JobProgress {
                     phase: "finalizingPublication".into(),
                     completed: 0,
                     total: 1,
@@ -109,11 +97,12 @@ impl JobStore {
                 };
                 commit_projection_transition(
                     &self.root,
-                    &job.summary,
+                    &next,
                     Some("finalizingPublication"),
                     Some("Finalizing acknowledged dataset publication"),
                     None,
                 )?;
+                job.summary = next;
             }
         }
         if let Some(output) = resolved.separate_output {
@@ -126,7 +115,7 @@ impl JobStore {
                 })?;
             }
         }
-        self.release_output_reservation(publication_id);
+        self.release_output_reservation(publication_id)?;
         release_upload_lease(&resolved.input_root, publication_id);
         let publication_path = directory.join("publication.json");
         if publication_path.is_file() {
@@ -142,10 +131,11 @@ impl JobStore {
             let job = jobs
                 .get_mut(publication_id)
                 .ok_or("publication job disappeared")?;
-            job.summary.state = JobStateMachine::apply(job.summary.state, JobEvent::Succeeded)
-                .map_err(str::to_owned)?;
-            job.summary.finished_at_ms = Some(now_ms());
-            job.summary.progress = JobProgress {
+            let mut next = job.summary.clone();
+            next.state =
+                JobStateMachine::apply(next.state, JobEvent::Succeeded).map_err(str::to_owned)?;
+            next.finished_at_ms = Some(now_ms());
+            next.progress = JobProgress {
                 phase: "complete".into(),
                 completed: 1,
                 total: 1,
@@ -153,11 +143,12 @@ impl JobStore {
             };
             commit_projection_transition(
                 &self.root,
-                &job.summary,
+                &next,
                 Some("complete"),
                 Some("Published output is visible in the catalog"),
                 None,
             )?;
+            job.summary = next;
         }
         if finalization_path.is_file() {
             remove_file_durable(&finalization_path)
@@ -177,6 +168,7 @@ impl JobStore {
             job_id: id.to_owned(),
             dataset_name: output.dataset_name.clone(),
             root: output.destination_root.clone(),
+            conflict_policy: output.conflict_policy,
         };
         write_json_atomic(&self.root.join(id).join("publication.json"), &publication)?;
         Ok(publication)

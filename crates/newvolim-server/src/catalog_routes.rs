@@ -10,6 +10,56 @@ use super::{
     PlateTrackingResult, PlateWell, Query, State, StatusCode,
 };
 
+fn invalidate_publication_authority(
+    state: &AppState,
+    datasets: &[(String, PathBuf)],
+    roots: &HashSet<PathBuf>,
+    invalidate_features: bool,
+) -> Result<Vec<(String, DatasetVersion)>, CanonicalApiError> {
+    let mut versions = Vec::with_capacity(datasets.len());
+    for (dataset, root) in datasets {
+        let (_, version) = state
+            .sessions
+            .evict_dataset(dataset, root)
+            .map_err(|message| {
+                CanonicalApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("session and prepared-scene invalidation failed: {message}"),
+                )
+            })?;
+        versions.push((dataset.clone(), version));
+    }
+    if invalidate_features {
+        state.features.invalidate_roots(roots).map_err(|message| {
+            CanonicalApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("feature cache invalidation failed: {message}"),
+            )
+        })?;
+    }
+    state
+        .annotations
+        .invalidate_roots(roots)
+        .map_err(|message| {
+            CanonicalApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("annotation cache invalidation failed: {message}"),
+            )
+        })?;
+    Ok(versions)
+}
+
+#[derive(Debug)]
+struct CatalogPublicationProof {
+    publication_id: String,
+    job_id: String,
+    dataset_name: String,
+    destination_root: PathBuf,
+    discovered_source: PathBuf,
+    source_revision: String,
+    conflict_policy: newvolim_protocol::JobOutputConflictPolicy,
+}
+
 /// Advance the generation of the immediate configured-root child containing a managed write.
 /// Incremental discovery signs exactly this node, so deep chunk/metadata changes cannot remain
 /// hidden behind an unchanged ancestor mtime.
@@ -50,19 +100,12 @@ pub(super) async fn invalidate_dataset(
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
 ) -> Result<Json<DatasetVersion>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
-    let (_, version) = state
-        .sessions
-        .evict_dataset(&dataset, &root)
-        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
-    let changed = HashSet::from([root]);
-    state
-        .features
-        .invalidate_roots(&changed)
-        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
-    state
-        .annotations
-        .invalidate_roots(&changed)
-        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let changed = HashSet::from([root.clone()]);
+    let authorities = [(dataset.clone(), root)];
+    let version = invalidate_publication_authority(&state, &authorities, &changed, true)?
+        .pop()
+        .expect("one invalidated dataset")
+        .1;
     Ok(Json(version))
 }
 
@@ -912,6 +955,7 @@ pub(super) async fn rescan_datasets_impl(
                 .cloned()
         };
         let mut changed_roots = HashSet::new();
+        let mut changed_datasets = Vec::new();
         for name in old_datasets
             .keys()
             .chain(datasets.keys())
@@ -929,12 +973,7 @@ pub(super) async fn rescan_datasets_impl(
                 changed_roots.extend(old);
                 changed_roots.extend(new);
                 if let Some(root) = old_datasets.get(name).or_else(|| datasets.get(name)) {
-                    scan_state
-                        .sessions
-                        .evict_dataset(name, root)
-                        .map_err(|message| {
-                            CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
-                        })?;
+                    changed_datasets.push((name.clone(), root.clone()));
                 }
             }
         }
@@ -952,6 +991,14 @@ pub(super) async fn rescan_datasets_impl(
                 CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
             })?;
         let dataset_count = datasets.len();
+        // Retire every authority derived from the previous catalog before the replacement
+        // snapshot becomes observable.
+        invalidate_publication_authority(
+            scan_state,
+            &changed_datasets,
+            &changed_roots,
+            invalidate_features,
+        )?;
         scan_state.install_catalog(LiveCatalogSnapshot {
             identity: CatalogIdentityIndex::default(),
             datasets,
@@ -962,26 +1009,6 @@ pub(super) async fn rescan_datasets_impl(
             collections,
             revision,
         })?;
-        if invalidate_features {
-            scan_state
-                .features
-                .invalidate_roots(&changed_roots)
-                .map_err(|message| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("feature cache invalidation failed: {message}"),
-                    )
-                })?;
-        }
-        scan_state
-            .annotations
-            .invalidate_roots(&changed_roots)
-            .map_err(|message| {
-                CanonicalApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("annotation cache invalidation failed: {message}"),
-                )
-            })?;
         let now = unix_now_ms();
         let mut completed = scan_state.catalog_scan.status();
         completed.catalog_revision = revision;
@@ -1031,10 +1058,7 @@ pub(super) fn dataset_publication_changed(
     new_fingerprints: &HashMap<String, String>,
 ) -> bool {
     old_datasets.get(name) != new_datasets.get(name)
-        || old_fingerprints
-            .get(name)
-            .zip(new_fingerprints.get(name))
-            .is_some_and(|(old, new)| old != new)
+        || old_fingerprints.get(name) != new_fingerprints.get(name)
 }
 
 pub(super) async fn publish_catalog_path(
@@ -1105,7 +1129,77 @@ pub(super) async fn publish_catalog_path(
         let discovered = walk_catalog_subtree(&root, &source).map_err(|error| {
             CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
         })?;
+        let declared = discovered
+            .datasets
+            .iter()
+            .filter(|path| *path == &root)
+            .map(|path| path.clone())
+            .chain(
+                discovered
+                    .overlays
+                    .iter()
+                    .filter(|overlay| overlay.root == root)
+                    .map(|overlay| overlay.source.clone()),
+            )
+            .collect::<Vec<_>>();
+        if declared.len() != 1 {
+            return Err(CanonicalApiError::new(
+                StatusCode::CONFLICT,
+                format!(
+                    "published output must declare exactly one image or overlay at its destination; found {}",
+                    declared.len()
+                ),
+            ));
+        }
+        let discovered_source = task_state
+            .registry_config
+            .policy
+            .authorize(&declared[0])
+            .map_err(|error| CanonicalApiError::new(StatusCode::BAD_REQUEST, error.to_string()))?;
+        let source_revision = zarr_metadata_revision(&discovered_source).map_err(|message| {
+            CanonicalApiError::new(
+                StatusCode::CONFLICT,
+                format!("published image has no stable scientific revision: {message}"),
+            )
+        })?;
         let current_catalog = task_state.catalog_snapshot()?;
+        if let Some(existing) = current_catalog
+            .overlays
+            .get(&publication.dataset_name)
+            .or_else(|| current_catalog.datasets.get(&publication.dataset_name))
+        {
+            if existing != &root {
+                return Err(CanonicalApiError::new(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "catalog identity {} already belongs to {}",
+                        publication.dataset_name,
+                        existing.display()
+                    ),
+                ));
+            }
+        }
+        let proof = CatalogPublicationProof {
+            publication_id: publication.publication_id.clone(),
+            job_id: publication.job_id.clone(),
+            dataset_name: publication.dataset_name.clone(),
+            destination_root: root.clone(),
+            discovered_source,
+            source_revision,
+            conflict_policy: publication.conflict_policy,
+        };
+        if proof.publication_id != proof.job_id
+            || proof.dataset_name != publication.dataset_name
+            || proof.destination_root != root
+            || proof.discovered_source != declared[0]
+            || proof.source_revision.is_empty()
+        {
+            return Err(CanonicalApiError::new(
+                StatusCode::CONFLICT,
+                "catalog publication proof is internally inconsistent".into(),
+            ));
+        }
+        let _conflict_policy = proof.conflict_policy;
         let mut datasets = current_catalog.datasets.clone();
         let mut overlays = current_catalog.overlays.clone();
         let mut fingerprints = current_catalog.fingerprints.clone();
@@ -1140,12 +1234,6 @@ pub(super) async fn publish_catalog_path(
         // Publication is the atomic content boundary. Invalidate old readers and persist a new
         // generation before the catalog exposes the replacement path.
         for (name, path) in &published_identities {
-            task_state
-                .sessions
-                .evict_dataset(name, path)
-                .map_err(|message| {
-                    CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
-                })?;
             if let Ok(fingerprint) = zarr_metadata_revision(path) {
                 fingerprints.insert(name.clone(), fingerprint);
             }
@@ -1224,6 +1312,13 @@ pub(super) async fn publish_catalog_path(
             .map_err(|message| {
                 CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
             })?;
+        let published_authorities = published_identities.into_iter().collect::<Vec<_>>();
+        invalidate_publication_authority(
+            &task_state,
+            &published_authorities,
+            &HashSet::from([root.clone()]),
+            true,
+        )?;
         let dataset_count = datasets.len();
         task_state.install_catalog(LiveCatalogSnapshot {
             identity: CatalogIdentityIndex::default(),
@@ -1235,12 +1330,6 @@ pub(super) async fn publish_catalog_path(
             collections,
             revision,
         })?;
-        task_state
-            .features
-            .invalidate_roots(&HashSet::from([root]))
-            .map_err(|message| {
-                CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
-            })?;
         let now = unix_now_ms();
         let mut completed = task_state.catalog_scan.status();
         completed.catalog_revision = revision;

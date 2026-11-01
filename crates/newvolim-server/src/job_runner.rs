@@ -752,6 +752,12 @@ fn run_build_collection(
             .checked_add(usize::try_from(rows).map_err(|_| "row offset overflow")?)
             .ok_or("row offset overflow")?;
         source_manifests.push(CollectionSource {
+            authority: Some(
+                source
+                    .resolved_authority
+                    .clone()
+                    .ok_or("collection source authority was not resolved")?,
+            ),
             dataset_id: source.dataset_id.clone(),
             table_id: source.table_id.clone(),
             identity_domain: source.identity_domain.clone(),

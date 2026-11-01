@@ -24,9 +24,7 @@ impl DatasetResourcePool {
         authority: DatasetAuthority,
         descriptor: DatasetImageDescriptor,
     ) -> Option<DatasetResourceKey> {
-        if authority.source_revision != descriptor.source_revision
-            || authority.dataset_id.as_str() != descriptor.dataset_id
-        {
+        if !authority.matches_descriptor(&descriptor) {
             return None;
         }
         let key = DatasetResourceKey {

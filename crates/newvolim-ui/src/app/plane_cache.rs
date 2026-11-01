@@ -8,6 +8,7 @@ pub(super) struct SourcePlanLayerKey {
     pub(super) layer_id: u64,
     pub(super) instance_id: String,
     pub(super) dataset_id: String,
+    pub(super) publication: newvolim_protocol::PinnedDatasetVersion,
     pub(super) source_revision: String,
     pub(super) rotation_xyzw: [u64; 4],
     pub(super) translation_xyz: [u64; 3],
@@ -50,6 +51,7 @@ impl SourcePlanKey {
                         layer_id: layer.layer_id,
                         instance_id: layer.instance_id.clone(),
                         dataset_id: layer.dataset_id.clone(),
+                        publication: layer.publication,
                         source_revision: layer.source_revision.clone(),
                         rotation_xyzw: placement.rotation_xyzw.map(f64::to_bits),
                         translation_xyz: placement.translation_xyz.map(f64::to_bits),
@@ -110,6 +112,8 @@ pub(super) struct RawLabelTileKey {
     pub(super) tile_v: u32,
     pub(super) timepoint: u32,
     pub(super) source_revision: String,
+    pub(super) publication: newvolim_protocol::PinnedDatasetVersion,
+    pub(super) content_revision: String,
     pub(super) label_revision: u64,
 }
 

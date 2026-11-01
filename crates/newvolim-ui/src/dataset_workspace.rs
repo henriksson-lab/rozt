@@ -6,14 +6,56 @@ use newvolim_protocol::{
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU64,
+    sync::atomic::{AtomicU64, Ordering},
 };
+
+static NEXT_WORKSPACE_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn next_workspace_token() -> u64 {
+    NEXT_WORKSPACE_TOKEN.fetch_add(1, Ordering::Relaxed).max(1)
+}
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct DatasetAuthority {
     pub origin: String,
+    pub source_id: String,
     pub dataset_id: CanonicalDatasetId,
     pub publication: PinnedDatasetVersion,
     pub source_revision: String,
+}
+
+impl DatasetAuthority {
+    /// Construct the one browser authority represented by a catalogue record.
+    pub fn from_record(origin: String, record: &newvolim_protocol::DatasetRecord) -> Self {
+        Self {
+            origin,
+            source_id: record.source_id.clone(),
+            dataset_id: record.id.clone(),
+            publication: record.publication_version,
+            source_revision: record.source_revision(),
+        }
+    }
+
+    pub fn catalog_key(&self) -> (String, String, CanonicalDatasetId) {
+        (
+            self.origin.clone(),
+            self.source_id.clone(),
+            self.dataset_id.clone(),
+        )
+    }
+
+    /// The descriptor is a response-side proof for the immutable publication requested by this
+    /// owner. Keep this comparison in one place so caches cannot accidentally validate only the
+    /// human-facing dataset name.
+    pub fn matches_descriptor(
+        &self,
+        descriptor: &newvolim_protocol::DatasetImageDescriptor,
+    ) -> bool {
+        self.dataset_id.as_str() == descriptor.dataset_id
+            && self.source_id == descriptor.source_id
+            && self.publication == descriptor.publication
+            && self.source_revision == descriptor.source_revision
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -26,6 +68,7 @@ pub struct DatasetTabId {
 pub struct DatasetWorkspaceIdentity {
     pub token: u64,
     pub origin: String,
+    pub source_id: String,
     pub dataset_id: CanonicalDatasetId,
     pub publication: PinnedDatasetVersion,
     pub source_revision: String,
@@ -36,6 +79,7 @@ pub struct DatasetWorkspaceIdentity {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct DatasetTabKey {
     pub origin: String,
+    pub source_id: String,
     pub dataset_id: CanonicalDatasetId,
     pub publication: PinnedDatasetVersion,
 }
@@ -44,6 +88,7 @@ impl DatasetWorkspaceIdentity {
     pub fn tab_key(&self) -> DatasetTabKey {
         DatasetTabKey {
             origin: self.origin.clone(),
+            source_id: self.source_id.clone(),
             dataset_id: self.dataset_id.clone(),
             publication: self.publication,
         }
@@ -54,6 +99,7 @@ impl DatasetAuthority {
     pub fn tab_key(&self) -> DatasetTabKey {
         DatasetTabKey {
             origin: self.origin.clone(),
+            source_id: self.source_id.clone(),
             dataset_id: self.dataset_id.clone(),
             publication: self.publication,
         }
@@ -107,7 +153,6 @@ pub struct DomainCommandIdentity {
 
 #[derive(Default)]
 pub struct DatasetCommandBus {
-    next_token: u64,
     active: Option<DatasetWorkspaceIdentity>,
 }
 
@@ -115,14 +160,15 @@ impl DatasetCommandBus {
     pub fn activate(
         &mut self,
         origin: String,
+        source_id: String,
         dataset_id: CanonicalDatasetId,
         publication: PinnedDatasetVersion,
         source_revision: String,
     ) -> DatasetWorkspaceIdentity {
-        self.next_token = self.next_token.wrapping_add(1).max(1);
         let identity = DatasetWorkspaceIdentity {
-            token: self.next_token,
+            token: next_workspace_token(),
             origin,
+            source_id,
             dataset_id,
             publication,
             source_revision,
@@ -136,7 +182,6 @@ impl DatasetCommandBus {
     }
 
     pub fn deactivate(&mut self) {
-        self.next_token = self.next_token.wrapping_add(1).max(1);
         self.active = None;
     }
 
@@ -167,6 +212,7 @@ mod tests {
     fn activate(bus: &mut DatasetCommandBus, id: &str, version: u64) -> DatasetWorkspaceIdentity {
         bus.activate(
             "http://server-a".into(),
+            "datasets".into(),
             CanonicalDatasetId::new(format!("ds_{id}")).unwrap(),
             publication(version),
             format!("revision-{version}"),
@@ -219,5 +265,44 @@ mod tests {
         assert_eq!(replacement.dataset_id, stale.workspace.dataset_id);
         assert_ne!(replacement.publication, stale.workspace.publication);
         assert!(!bus.accepts(&stale));
+    }
+
+    #[test]
+    fn independent_workspace_owners_receive_distinct_stream_namespaces() {
+        let mut first_bus = DatasetCommandBus::default();
+        let mut second_bus = DatasetCommandBus::default();
+        let first = activate(&mut first_bus, "cells", 1);
+        let second = activate(&mut second_bus, "cells", 1);
+        assert_ne!(first.token, second.token);
+    }
+
+    #[test]
+    fn descriptor_proves_the_complete_dataset_authority() {
+        let authority = DatasetAuthority {
+            origin: "http://server-a".into(),
+            source_id: "source-a".into(),
+            dataset_id: CanonicalDatasetId::new("ds_cells".into()).unwrap(),
+            publication: publication(7),
+            source_revision: "revision-7".into(),
+        };
+        let descriptor = newvolim_protocol::DatasetImageDescriptor {
+            source_id: "source-a".into(),
+            dataset_id: "ds_cells".into(),
+            publication: publication(7),
+            source_revision: "revision-7".into(),
+            voxel_shape_xyz: [1; 3],
+            pyramid_shapes_xyz: vec![[1; 3]],
+            voxel_spacing_xyz: [1.0; 3],
+            spatial_units_xyz: [None, None, None],
+            timepoint_count: 1,
+            layers: Vec::new(),
+        };
+        assert!(authority.matches_descriptor(&descriptor));
+        let mut wrong_source = descriptor.clone();
+        wrong_source.source_id = "source-b".into();
+        assert!(!authority.matches_descriptor(&wrong_source));
+        let mut wrong_publication = descriptor;
+        wrong_publication.publication = publication(8);
+        assert!(!authority.matches_descriptor(&wrong_publication));
     }
 }

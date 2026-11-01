@@ -5,17 +5,16 @@ use super::{
 use super::{
     current_view_scope, endpoints, header, is_unrenderable, mpsc, oneshot,
     palace_native_scalar_request, render_volume_frame, scoped_blocking, AppState, Arc,
-    BinaryRouteResponse, BinaryVolumeFrame,
-    CameraControls, CanonicalApiError, Duration, FeatureStore, FrameCacheTelemetry, FrameJob,
-    FrameProgress, FrameRenderer, FrameRequest, FrameSize, FrameSocketControlReply, FrameTimings,
-    HashMap, HashSet, HeaderValue, InstalledVolumeScene, Instant, Json, LocalSession, MarkerSet,
-    ObjectOverlayRequest, Ordering, PalaceNativeConfig, PalaceNativeService, Path,
-    PendingJobs, PersistentRefineResult, PreparedSceneBuilder, PreparedScientificScene,
-    RefinementTelemetry, RenderCompletion, RenderDispatchCommand, RenderOutput, RenderStageRelease,
-    RenderView, RenderedFrame, RenderedRefinement, Response,
-    SelectedLabel3dRequest, SessionId, SocketRenderCompletion, State, StatusCode, VolumeImageCodec,
-    VolumeRenderIntent, VolumeRenderWork, WebSocket, WebSocketUpgrade, MAX_FRAME_PIXELS,
-    PALACE_REFINEMENT_BUDGET,
+    BinaryRouteResponse, BinaryVolumeFrame, CameraControls, CanonicalApiError, Duration,
+    FeatureStore, FrameCacheTelemetry, FrameJob, FrameProgress, FrameRenderer, FrameRequest,
+    FrameSize, FrameSocketControlReply, FrameTimings, HashMap, HashSet, HeaderValue,
+    InstalledVolumeScene, Instant, Json, LocalSession, MarkerSet, ObjectOverlayRequest, Ordering,
+    PalaceNativeConfig, PalaceNativeService, Path, PendingJobs, PersistentRefineResult,
+    PreparedSceneBuilder, PreparedScientificScene, RefinementTelemetry, RenderCompletion,
+    RenderDispatchCommand, RenderOutput, RenderStageRelease, RenderView, RenderedFrame,
+    RenderedRefinement, Response, SelectedLabel3dRequest, SessionId, SocketRenderCompletion, State,
+    StatusCode, VolumeImageCodec, VolumeRenderIntent, VolumeRenderWork, WebSocket,
+    WebSocketUpgrade, MAX_FRAME_PIXELS, PALACE_REFINEMENT_BUDGET,
 };
 #[cfg(test)]
 use super::{
@@ -37,9 +36,21 @@ pub(super) async fn render_frame(
             "HTTP /v1/frame returns one volume image; use WebSocket for orthogonal frames".into(),
         )));
     }
-    // Stateless HTTP callers share the anonymous session. WebSocket connections receive a
-    // unique server-assigned session below, which prevents cross-connection supersession.
-    let rendered = enqueue_render(&state, SessionId(0), request).await?;
+    let scope = current_view_scope().ok_or_else(|| {
+        CanonicalApiError::from((
+            StatusCode::BAD_REQUEST,
+            "volume frames require a server-issued view session".to_owned(),
+        ))
+    })?;
+    let session_id = uuid::Uuid::parse_str(scope.as_str())
+        .map(|id| SessionId::View(id.as_u128(), request.render_client, request.render_stream))
+        .map_err(|_| {
+            CanonicalApiError::from((
+                StatusCode::BAD_REQUEST,
+                "view-session identity is not a canonical UUID".to_owned(),
+            ))
+        })?;
+    let rendered = enqueue_render(&state, session_id, request).await?;
     let RenderOutput::Volume(rendered) = rendered else {
         unreachable!("volume HTTP request cannot produce slices")
     };
@@ -108,6 +119,7 @@ pub(super) async fn enqueue_render(
         request,
         VolumeRenderWork::Present(intent),
         None,
+        None,
     )
     .await
 }
@@ -117,7 +129,8 @@ async fn enqueue_render_work(
     session_id: SessionId,
     request: FrameRequest,
     render_work: VolumeRenderWork,
-    prepared_scene: Option<Arc<std::sync::OnceLock<Result<PreparedScientificScene, String>>>>,
+    prepared_scene: Option<Arc<std::sync::OnceLock<PreparedScientificScene>>>,
+    expected_sources: Option<&[newvolim_protocol::LayerSourceAuthority]>,
 ) -> Result<RenderOutput, CanonicalApiError> {
     let session_started = Instant::now();
     validate_render_extent(request.width, request.height, request.view)
@@ -172,12 +185,78 @@ async fn enqueue_render_work(
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let root = state.resolve_dataset(&request.dataset)?;
     let feature_root = state.resolve_features(&request.dataset)?;
-    let captured_session = Some(
+    let mut dataset_read_leases = state
+        .jobs
+        .acquire_dataset_reads([newvolim_protocol::DatasetId(request.dataset.clone())])
+        .await
+        .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?;
+    let captured = state
+        .sessions
+        .session_for(&request.dataset, &root)
+        .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
+    let layer_sources = captured.layer_channels();
+    let additional = layer_sources
+        .iter()
+        .map(|layer| newvolim_protocol::DatasetId(layer.dataset_id.clone()))
+        .filter(|dataset| dataset.0 != request.dataset)
+        .collect::<Vec<_>>();
+    dataset_read_leases.extend(
         state
-            .sessions
-            .session_for(&request.dataset, &root)
-            .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?,
+            .jobs
+            .acquire_dataset_reads(additional)
+            .await
+            .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?,
     );
+    // The preliminary session snapshot tells us which secondary datasets need leases. A writer
+    // may have completed while those leases were being acquired, so validate every captured layer
+    // under the complete lease set before admitting any source IO.
+    for layer in &layer_sources {
+        let canonical = newvolim_protocol::CanonicalDatasetId::new(layer.dataset_id.clone())
+            .map_err(|message| CanonicalApiError::new(StatusCode::CONFLICT, message.to_owned()))?;
+        let (dataset, _, layer_root) = state.resolve_canonical_dataset_record(&canonical)?;
+        let (publication, revision) = state
+            .sessions
+            .source_authority(dataset.as_str(), &layer_root)
+            .map_err(|message| {
+                CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+            })?;
+        if publication != layer.publication || revision != layer.source_revision {
+            return Err(CanonicalApiError::new(
+                StatusCode::CONFLICT,
+                format!(
+                    "image layer {} changed before render admission",
+                    layer.instance_id
+                ),
+            ));
+        }
+    }
+    if let Some(expected) = expected_sources {
+        let actual = layer_sources
+            .iter()
+            .filter(|layer| layer.visible)
+            .map(|layer| {
+                captured
+                    .source_identity(
+                        newvolim_scene::LayerId(layer.layer_id),
+                        captured.timepoint(),
+                    )
+                    .map(|source| newvolim_protocol::LayerSourceAuthority {
+                        layer_id: layer.layer_id,
+                        source,
+                    })
+                    .map_err(|error| {
+                        CanonicalApiError::new(StatusCode::CONFLICT, error.to_string())
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if actual != expected {
+            return Err(CanonicalApiError::from((
+                StatusCode::CONFLICT,
+                "volume scene layer publications changed before render admission".to_owned(),
+            )));
+        }
+    }
+    let captured_session = Some(captured);
     let session_prepare_ms = session_started.elapsed().as_secs_f64() * 1_000.0;
     let (response, response_receiver) = oneshot::channel();
     state
@@ -187,6 +266,7 @@ async fn enqueue_render_work(
             request_generation: request.request_id,
             session_prepare_ms,
             captured_session,
+            _dataset_read_leases: dataset_read_leases,
             prepared_scene,
             session_id,
             sessions: state.sessions.clone(),
@@ -286,7 +366,7 @@ pub(super) async fn frame_socket(
     upgrade: WebSocketUpgrade,
     State(state): State<AppState>,
 ) -> Response {
-    let session_id = SessionId(state.next_session_id.fetch_add(1, Ordering::Relaxed));
+    let session_id = SessionId::Socket(state.next_session_id.fetch_add(1, Ordering::Relaxed));
     let Some(scope) = current_view_scope() else {
         return (
             StatusCode::BAD_REQUEST,
@@ -310,7 +390,8 @@ fn spawn_socket_render(
     refinement_passes: u16,
     refinement: RefinementTelemetry,
     work: VolumeRenderWork,
-    prepared_scene: Arc<std::sync::OnceLock<Result<PreparedScientificScene, String>>>,
+    prepared_scene: Arc<std::sync::OnceLock<PreparedScientificScene>>,
+    source_authorities: Vec<newvolim_protocol::LayerSourceAuthority>,
     delay: Option<Duration>,
     completed: mpsc::UnboundedSender<SocketRenderCompletion>,
 ) -> tokio::task::JoinHandle<()> {
@@ -324,6 +405,7 @@ fn spawn_socket_render(
             request.clone(),
             work,
             Some(prepared_scene.clone()),
+            Some(&source_authorities),
         )
         .await;
         let _ = completed.send(SocketRenderCompletion {
@@ -334,6 +416,7 @@ fn spawn_socket_render(
             refinement,
             work,
             prepared_scene,
+            source_authorities,
             result,
         });
     })
@@ -437,6 +520,42 @@ async fn send_socket_volume(
     crate::websocket_contract::send_ws_binary::<endpoints::FrameSocket>(socket, &frame).await
 }
 
+/// Revalidate a scene against the gated publication authority used by session/cache installation.
+/// Installation is not a permanent lease: managed jobs may publish while a socket remains open.
+fn volume_scene_authority_matches(
+    state: &AppState,
+    scene: &newvolim_protocol::VolumeScene,
+) -> Result<bool, CanonicalApiError> {
+    if scene.sources.is_empty() {
+        return Ok(false);
+    }
+    for authority in &scene.sources {
+        let (dataset_id, _, root) =
+            state.resolve_canonical_dataset_record(&authority.source.dataset_id)?;
+        let (publication, source_revision) = state
+            .sessions
+            .source_authority(dataset_id.as_str(), &root)
+            .map_err(|error| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+        if dataset_id != authority.source.dataset_id
+            || publication != authority.source.publication
+            || source_revision != authority.source.source_revision
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Socket presentation is latest-only. Keeping this decision as one predicate prevents a future
+/// transport optimization from publishing a stale result while the browser applies a different
+/// request-history policy.
+pub(super) const fn socket_completion_is_current(
+    completed_generation: u64,
+    current_generation: u64,
+) -> bool {
+    completed_generation == current_generation
+}
+
 /// Receive camera changes while Palace is refining. One settled request may produce a first
 /// `refining` image and one `final` image; intermediate passes stay on the GPU. A newer request
 /// aborts this socket's waiter immediately, enters the global newest-per-session queue, and the
@@ -447,7 +566,6 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
     const MAX_RETAINED_VOLUME_SCENES: usize = 8;
     let (completed_tx, mut completed_rx) = mpsc::unbounded_channel();
     let mut generation = 0_u64;
-    let mut last_presented_generation = 0_u64;
     let mut active: Option<tokio::task::JoinHandle<()>> = None;
     // Scene revisions are immutable for this socket. Camera messages refer to them by number and
     // therefore never repeat dataset/layer/overlay state on pointer motion.
@@ -465,29 +583,19 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                 Ok(crate::websocket_contract::InboundWebSocket::Binary(
                     newvolim_protocol::FrameSocketBinaryCommand::SetVolumeScene(message),
                 )) => {
-                    let authority = state
-                        .resolve_canonical_dataset_record(&message.scene.dataset_id)
-                        .and_then(|(dataset_id, _, root)| {
-                            state
-                                .sessions
-                                .source_authority(dataset_id.as_str(), &root)
-                                .map_err(|error| {
-                                    crate::CanonicalApiError::new(
-                                        StatusCode::INTERNAL_SERVER_ERROR,
-                                        error,
-                                    )
-                                })
-                                .map(|(publication, source_revision)| {
-                                    (dataset_id, publication, source_revision)
-                                })
-                        });
-                    let authority_matches = authority.is_ok_and(
-                        |(dataset_id, publication, source_revision)| {
-                            dataset_id == message.scene.dataset_id
-                                && publication == message.scene.publication
-                                && source_revision == message.scene.source_revision
-                        },
-                    );
+                    let authority_matches = match volume_scene_authority_matches(&state, &message.scene) {
+                        Ok(matches) => matches,
+                        Err(error) => {
+                            let (status, message) = error.into_parts();
+                            if send_socket_error(&mut socket, None, status, &message)
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
                     if !authority_matches {
                         if send_socket_error(
                             &mut socket,
@@ -555,8 +663,49 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                         }
                         continue;
                     };
+                    let authority_matches = match volume_scene_authority_matches(&state, &installed.scene) {
+                        Ok(matches) => matches,
+                        Err(error) => {
+                            let (status, message) = error.into_parts();
+                            if send_socket_error(
+                                &mut socket,
+                                Some(camera.request_id),
+                                status,
+                                &message,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    if !authority_matches {
+                        volume_scenes.remove(&camera.scene_revision);
+                        if send_socket_error(
+                            &mut socket,
+                            Some(camera.request_id),
+                            StatusCode::CONFLICT,
+                            "volume scene dataset publication changed; reinstall the scene",
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    let source_authorities = installed.scene.sources.clone();
+                    let Some(primary_source) = source_authorities.first() else {
+                        continue;
+                    };
                     let request = FrameRequest {
-                        dataset: installed.scene.dataset_id.as_str().to_owned(),
+                        dataset: primary_source.source.dataset_id.as_str().to_owned(),
+                        render_client: newvolim_protocol::RenderClientId::new(
+                            std::num::NonZeroU64::MIN,
+                        ),
+                        render_stream: newvolim_protocol::RenderStreamId::VOLUME,
                         width: camera.width,
                         height: camera.height,
                         orbit_x: 0,
@@ -597,6 +746,7 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                         RefinementTelemetry::default(),
                         work,
                         installed.prepared,
+                        source_authorities,
                         None,
                         completed_tx.clone(),
                     ));
@@ -705,31 +855,93 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
             }
         }
         Some(completion) = completed_rx.recv() => {
-            if completion.generation != generation {
-                // A moving camera can submit faster than one Palace pass. The global queue still
-                // keeps only the newest pending pose, but an already-running interactive pass is
-                // useful: publish it as the next monotonic animation frame instead of throwing it
-                // away and starving presentation until pointer input slows down.
-                if completion.generation > last_presented_generation
-                    && matches!(completion.work, VolumeRenderWork::Present(VolumeRenderIntent::Interactive))
-                {
-                    if let Ok(RenderOutput::Volume(rendered)) = completion.result {
-                        if send_socket_volume(
-                            &mut socket,
-                            &completion.request,
-                            rendered,
-                            "preview",
-                            completion.refinement,
-                        ).await.is_err() {
-                            break;
-                        }
-                        last_presented_generation = completion.generation;
-                    }
-                }
+            if !socket_completion_is_current(completion.generation, generation) {
+                // A completion owns the request identity captured when it was admitted. Once a
+                // newer generation exists it is never published under the socket's current
+                // presentation history: the queued newest request is the sole authority. This
+                // makes server completion and browser acceptance the same latest-wins rule.
                 continue;
             }
             active = None;
             let request_id = completion.request.request_id;
+            // Rendering held a job-system dataset read lease through source IO and encoding.
+            // Reacquire it for the authority check + socket write so a publication in the small
+            // handoff gap can only make this completion conflict, never become visible as current.
+            let presentation_sources = completion.source_authorities.clone();
+            let _presentation_lease = match state
+                .jobs
+                .acquire_dataset_reads(presentation_sources.iter().map(|source| {
+                    newvolim_protocol::DatasetId(source.source.dataset_id.as_str().to_owned())
+                }))
+                .await
+            {
+                Ok(lease) => lease,
+                Err(message) => {
+                    if send_socket_error(
+                        &mut socket,
+                        Some(request_id),
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        &message,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            let current_authority = presentation_sources.iter().try_fold(
+                true,
+                |all_match, expected| {
+                    state
+                        .resolve_canonical_dataset_record(&expected.source.dataset_id)
+                        .and_then(|(dataset, _, root)| {
+                            state
+                                .sessions
+                                .source_authority(dataset.as_str(), &root)
+                                .map(|(publication, source_revision)| {
+                                    all_match
+                                        && dataset == expected.source.dataset_id
+                                        && publication == expected.source.publication
+                                        && source_revision == expected.source.source_revision
+                                })
+                                .map_err(|message| {
+                                    CanonicalApiError::new(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        message,
+                                    )
+                                })
+                        })
+                },
+            );
+            match current_authority {
+                Ok(true) => {}
+                Ok(false) => {
+                    if send_socket_error(
+                        &mut socket,
+                        Some(request_id),
+                        StatusCode::CONFLICT,
+                        "volume source publication changed before presentation",
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    let (status, message) = error.into_parts();
+                    if send_socket_error(&mut socket, Some(request_id), status, &message)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            }
             match completion.result {
                 Ok(RenderOutput::Volume(rendered)) => {
                     let final_frame = rendered.progress == "final";
@@ -751,7 +963,6 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                         {
                             break;
                         }
-                        last_presented_generation = completion.generation;
                     } else {
                         let checkpoint = completion.preview_sent
                             && matches!(
@@ -781,6 +992,7 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                             completion.refinement,
                             VolumeRenderWork::Refine,
                             completion.prepared_scene,
+                            completion.source_authorities,
                             Some(PALACE_REFINEMENT_IDLE),
                             completed_tx.clone(),
                         ));
@@ -825,6 +1037,7 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                             refinement,
                             work,
                             completion.prepared_scene,
+                            completion.source_authorities,
                             None,
                             completed_tx.clone(),
                         ));
@@ -850,6 +1063,7 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                             completion.refinement,
                             VolumeRenderWork::Present(VolumeRenderIntent::Settled),
                             completion.prepared_scene,
+                            completion.source_authorities,
                             None,
                             completed_tx.clone(),
                         ));
@@ -1078,7 +1292,6 @@ fn start_render(
                     .prepared_scene
                     .as_ref()
                     .and_then(|cell| cell.get())
-                    .and_then(|prepared| prepared.as_ref().ok())
                     .map(|prepared| prepared.session.clone())
                     .unwrap_or_else(|| job.captured_session.clone());
                 {
@@ -1108,7 +1321,17 @@ fn start_render(
             RenderView::Volume => {
                 let prepare_started = Instant::now();
                 let prepared = if let Some(cell) = &job.prepared_scene {
-                    cell.get_or_init(|| prepare_volume_scene(&job)).clone()
+                    if let Some(prepared) = cell.get() {
+                        Ok(prepared.clone())
+                    } else {
+                        match prepare_volume_scene(&job) {
+                            Ok(prepared) => {
+                                let _ = cell.set(prepared.clone());
+                                Ok(prepared)
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
                 } else {
                     prepare_volume_scene(&job)
                 };

@@ -122,6 +122,9 @@ fn default_scene_zoom() -> f32 {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ScenePlanQuery {
+    /// Ordered immutable authorities for every visible image layer. The server rejects a plan
+    /// rather than silently substituting a newer publication.
+    pub authorities: crate::QueryValueV1<Vec<crate::LayerSourceAuthority>>,
     #[serde(default)]
     pub recipe: Option<crate::QueryValueV1<TileDisplayRecipe>>,
     pub width: u32,
@@ -291,6 +294,7 @@ pub struct LayerChannelSummary {
     pub layer_id: u64,
     pub instance_id: String,
     pub dataset_id: String,
+    pub publication: crate::PinnedDatasetVersion,
     pub source_revision: String,
     pub source_path: String,
     pub name: String,
@@ -317,6 +321,7 @@ impl LayerChannelSummary {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DatasetImageDescriptor {
+    pub source_id: String,
     pub dataset_id: String,
     pub publication: crate::PinnedDatasetVersion,
     pub source_revision: String,
@@ -532,7 +537,7 @@ pub struct FeatureSeries {
     pub lines: Vec<TrackSeries>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TimeSelectionPolicy {
     #[default]
@@ -580,6 +585,14 @@ fn is_false(value: &bool) -> bool {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FrameRequest {
     pub dataset: String,
+    /// Server-issued browser-document authority. Unlike the view cookie this is not shared by
+    /// separate tabs, so HTTP render streams cannot supersede one another accidentally.
+    pub render_client: crate::RenderClientId,
+    /// Stable pane authority within the server-issued view session. HTTP requests use this as
+    /// part of scheduler ownership; WebSocket sessions already provide an isolated transport
+    /// authority but carry the field for one shared request contract.
+    #[serde(default, skip_serializing_if = "crate::RenderStreamId::is_default")]
+    pub render_stream: crate::RenderStreamId,
     pub width: u32,
     pub height: u32,
     #[serde(default)]
@@ -1288,7 +1301,9 @@ mod tests {
     #[test]
     fn frame_gate_and_segment_contracts_are_strict_and_round_trip() {
         let frame = FrameRequest {
+            render_client: crate::RenderClientId::new(std::num::NonZeroU64::MIN),
             dataset: "cells / one".into(),
+            render_stream: crate::RenderStreamId::VOLUME,
             width: 320,
             height: 200,
             orbit_x: 4,

@@ -149,8 +149,16 @@ pub(super) fn commit_projection_transition(
         append_jsonl(&lifecycle_path, &pending.event)?;
     }
     persist_summary(root, summary)?;
-    remove_file_durable(&pending_path)
-        .map_err(|error| format!("finish job projection commit: {error}"))
+    // The summary and lifecycle event are durable at this point. Failure to remove the recovery
+    // marker is a post-commit maintenance condition, never a reason for a caller to apply a
+    // second (usually failure) transition to an already committed projection.
+    if let Err(error) = remove_file_durable(&pending_path) {
+        eprintln!(
+            "job projection committed but its recovery marker remains at {}: {error}",
+            pending_path.display()
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn recover_projection_transition(directory: &Path, root: &Path) -> Result<(), String> {

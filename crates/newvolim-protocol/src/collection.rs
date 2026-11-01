@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use crate::ImageMetadataProperty;
+use crate::{ImageMetadataProperty, PinnedDatasetVersion};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -94,6 +94,20 @@ impl AsRef<str> for CanonicalDatasetId {
 /// A user-facing catalog name or other resolver input. It is never cache/publication identity.
 pub type DatasetLocatorId = DatasetId;
 
+/// Catalog-qualified identity of the image which owns a collection observation.
+///
+/// `DatasetId` remains in collection files only as a human-readable legacy locator. New writers
+/// must populate this authority at admission so image lookup and caches never depend on a name
+/// which can be duplicated or moved between catalog sources.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CollectionDatasetAuthority {
+    pub source_id: String,
+    pub dataset_id: CanonicalDatasetId,
+    pub publication: PinnedDatasetVersion,
+    pub source_revision: String,
+}
+
 impl DatasetId {
     pub fn as_str(&self) -> &str {
         &self.0
@@ -115,6 +129,10 @@ impl AsRef<str> for DatasetId {
 #[derive(Clone, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ObjectRef {
+    /// Present for every newly written collection. `None` is accepted only while reading an old
+    /// manifest and must be resolved uniquely against the live catalog before image access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<CollectionDatasetAuthority>,
     pub dataset_id: DatasetId,
     pub table_id: ObjectTableId,
     pub identity_domain: IdentityDomain,
@@ -202,6 +220,9 @@ pub struct CollectionColumn {
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CollectionSource {
+    /// Immutable image authority captured when the collection job was admitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<CollectionDatasetAuthority>,
     pub dataset_id: DatasetId,
     pub table_id: ObjectTableId,
     pub identity_domain: IdentityDomain,
@@ -615,6 +636,10 @@ pub struct CollectionJobSource {
     /// Server-hydrated source revision. Clients cannot use it to select a filesystem resource.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_revision: Option<String>,
+    /// Server-hydrated immutable image authority. Browser payloads cannot select it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub resolved_authority: Option<CollectionDatasetAuthority>,
     /// Server-hydrated image metadata snapshot. Clients cannot select its contents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]

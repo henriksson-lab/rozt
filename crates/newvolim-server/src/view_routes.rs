@@ -912,7 +912,7 @@ pub(super) async fn auth_guest_login(
 ) -> Result<(HeaderMap, Json<AuthSession>), CanonicalApiError> {
     let (session, cookies) = state
         .auth
-        .login_guest()
+        .login_guest_at_source("guest-endpoint")
         .map_err(|message| CanonicalApiError::new(StatusCode::UNAUTHORIZED, message))?;
     session_response(session, cookies).map_err(Into::into)
 }
@@ -938,28 +938,58 @@ fn session_response(
 
 pub(super) async fn auth_session(
     State(state): State<AppState>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
-) -> Result<Json<AuthSession>, CanonicalApiError> {
-    state
+) -> Result<(HeaderMap, Json<AuthSession>), CanonicalApiError> {
+    let (session, cookies) = state
         .auth
-        .session(&headers)
-        .map(Json)
-        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))
+        .session_with_cookie_at_source(&headers, &peer.ip().to_string())
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    session_response(session, cookies).map_err(Into::into)
 }
 
 pub(super) async fn auth_login(
     State(state): State<AppState>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     Json(request): Json<LoginRequest>,
 ) -> Result<(HeaderMap, Json<AuthSession>), CanonicalApiError> {
-    let (session, cookies) = state
-        .auth
-        .login(&request.username, &request.password)
-        .map_err(|message| CanonicalApiError::new(StatusCode::UNAUTHORIZED, message))?;
+    let auth = state.auth.clone();
+    let username = request.username;
+    let password = request.password;
+    let source = peer.ip().to_string();
+    let admission = auth
+        .admit_login(&source, &username)
+        .map_err(|message| CanonicalApiError::new(StatusCode::TOO_MANY_REQUESTS, message))?;
+    static LOGIN_WORKERS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    let permit = LOGIN_WORKERS
+        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)))
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            CanonicalApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "login worker queue is full".to_owned(),
+            )
+        })?;
+    let (session, cookies) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        auth.login_admitted(admission, &password)
+    })
+    .await
+    .map_err(|_| {
+        CanonicalApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "login worker stopped".to_owned(),
+        )
+    })?
+    .map_err(|message| CanonicalApiError::new(StatusCode::UNAUTHORIZED, message))?;
     session_response(session, cookies).map_err(Into::into)
 }
 
 pub(super) async fn auth_logout(
     State(state): State<AppState>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
 ) -> Result<(HeaderMap, Json<AuthSession>), CanonicalApiError> {
     let cookies = state
@@ -978,26 +1008,23 @@ pub(super) async fn auth_logout(
             })?,
         );
     }
-    Ok((
-        response_headers,
-        Json(AuthSession {
-            required: state.auth.required(),
-            authenticated: !state.auth.required(),
-            username: (!state.auth.required()).then(|| "anonymous".into()),
-            readonly: false,
-            guest_available: state.auth.guest_available().map_err(|message| {
-                CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+    // A logged-out browser still needs a render scope. Issue it through the one API that returns
+    // the capability and its cookie together; allocating a scope and discarding the cookie leaks
+    // bounded capacity and gives the client an unusable identity.
+    let (session, replacement) = state
+        .auth
+        .session_with_cookie_at_source(&HeaderMap::new(), &peer.ip().to_string())
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    for cookie in replacement {
+        response_headers.append(
+            header::SET_COOKIE,
+            HeaderValue::from_str(&cookie).map_err(|error| {
+                CanonicalApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("invalid replacement view cookie: {error}"),
+                )
             })?,
-            no_accounts: state.auth.no_accounts().map_err(|message| {
-                CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
-            })?,
-            view_session: state
-                .auth
-                .session(&HeaderMap::new())
-                .map_err(|message| {
-                    CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
-                })?
-                .view_session,
-        }),
-    ))
+        );
+    }
+    Ok((response_headers, Json(session)))
 }

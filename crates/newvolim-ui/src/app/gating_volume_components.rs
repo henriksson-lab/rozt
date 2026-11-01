@@ -992,7 +992,7 @@ pub(super) fn AxisSliders() -> impl IntoView {
                     <select
                         aria-label="Layer time selection"
                         title="How each image layer chooses an acquired stack at the scene time"
-                        prop:value=move || match session.time_selection_policy.get() {
+                        prop:value=move || match session.dataset_runtime().time_selection_policy().get() {
                             TimeSelectionPolicy::Nearest => "nearest",
                             TimeSelectionPolicy::HoldPrevious => "holdPrevious",
                             TimeSelectionPolicy::ExactOrHide => "exactOrHide",

@@ -72,7 +72,7 @@ use axum::{
     body::Body,
     extract::{
         ws::{WebSocket, WebSocketUpgrade},
-        DefaultBodyLimit, Extension, MatchedPath, Path as AxumPath, Query, State,
+        ConnectInfo, DefaultBodyLimit, Extension, MatchedPath, Path as AxumPath, Query, State,
     },
     handler::{Handler, HandlerService},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode},
@@ -191,7 +191,14 @@ where
         headers: [(HeaderName, HeaderValue); N],
         bytes: Vec<u8>,
     ) -> Result<Self, CanonicalApiError> {
-        let mut response = Response::new(Body::from(bytes));
+        Self::from_body_parts(headers, Body::from(bytes))
+    }
+
+    fn from_body_parts<const N: usize>(
+        headers: [(HeaderName, HeaderValue); N],
+        body: Body,
+    ) -> Result<Self, CanonicalApiError> {
+        let mut response = Response::new(body);
         for (name, value) in headers {
             response.headers_mut().insert(name, value);
         }
@@ -463,6 +470,27 @@ where
 {
 }
 
+impl<R, S, F, Fut, Out, M>
+    TypedContractHandler<R, S, (M, State<S>, ConnectInfo<std::net::SocketAddr>, HeaderMap)> for F
+where
+    R: newvolim_api_contracts::RouteContract<
+        Path = newvolim_protocol::NoParameters,
+        Query = newvolim_protocol::NoParameters,
+        Body = (),
+    >,
+    S: Clone + Send + Sync + 'static,
+    F: FnOnce(State<S>, ConnectInfo<std::net::SocketAddr>, HeaderMap) -> Fut
+        + Clone
+        + Send
+        + Sync
+        + 'static
+        + Handler<(M, State<S>, ConnectInfo<std::net::SocketAddr>, HeaderMap), S>,
+    Fut: Future<Output = Out> + Send + 'static,
+    Out: ContractOutput<R> + IntoResponse,
+    M: 'static,
+{
+}
+
 impl<R, S, F, Fut, Out, M> TypedContractHandler<R, S, (M, State<S>, Extension<Identity>)> for F
 where
     R: newvolim_api_contracts::RouteContract<
@@ -666,6 +694,43 @@ where
 }
 
 impl<R, S, F, Fut, Out, M>
+    TypedContractHandler<
+        R,
+        S,
+        (
+            M,
+            State<S>,
+            ConnectInfo<std::net::SocketAddr>,
+            Json<R::Body>,
+        ),
+    > for F
+where
+    R: newvolim_api_contracts::RouteContract<
+        Path = newvolim_protocol::NoParameters,
+        Query = newvolim_protocol::NoParameters,
+    >,
+    S: Clone + Send + Sync + 'static,
+    F: FnOnce(State<S>, ConnectInfo<std::net::SocketAddr>, Json<R::Body>) -> Fut
+        + Clone
+        + Send
+        + Sync
+        + 'static
+        + Handler<
+            (
+                M,
+                State<S>,
+                ConnectInfo<std::net::SocketAddr>,
+                Json<R::Body>,
+            ),
+            S,
+        >,
+    Fut: Future<Output = Out> + Send + 'static,
+    Out: ContractOutput<R> + IntoResponse,
+    M: 'static,
+{
+}
+
+impl<R, S, F, Fut, Out, M>
     TypedContractHandler<R, S, (M, State<S>, AxumPath<R::HandlerPath>, Json<R::Body>)> for F
 where
     R: newvolim_api_contracts::RouteContract<Query = newvolim_protocol::NoParameters>,
@@ -726,16 +791,17 @@ use newvolim_api_contracts::endpoints::{
     InstanceAnnotationQuery, InstanceAnnotationSources,
 };
 use newvolim_io::LocalSourcePolicy;
+#[cfg(test)]
+use newvolim_portable::routes::portable_orthogonal_slice_pngs_for_view;
 use newvolim_portable::{
     render_budget::is_unrenderable,
     routes::{
         composite_scene_overlays, demand_scene_plan_only, empty_scene_frame,
         execute_portable_render_plan, palace_annotation_primitives, planned_scene_route_frame,
         portable_plane_crop_rgba, portable_plane_line_profile, portable_plane_tile_png,
-        portable_pyramid_shapes_xyz,
-        portable_xy_crop_rgba, portable_xy_tile_png, rgba_over_black_rgb, scene_render_plan,
-        source_chunk_plan_only, ChannelStateInput, ChannelStateInputExt, NativePortableDrawRequest,
-        RouteRenderer,
+        portable_pyramid_shapes_xyz, portable_xy_crop_rgba, portable_xy_tile_png,
+        rgba_over_black_rgb, scene_render_plan, source_chunk_plan_only, ChannelStateInput,
+        ChannelStateInputExt, NativePortableDrawRequest, RouteRenderer,
     },
     session::{DatasetPixels, LayerChannelSummary, LocalSession, PortableRendererContext},
 };
@@ -778,15 +844,13 @@ use newvolim_protocol::{
 use newvolim_residency::points::MarkerSet;
 use newvolim_scene::{qupath::Annotation as QuPathAnnotation, qupath_geojson, LayerId};
 #[cfg(test)]
-use newvolim_portable::routes::portable_orthogonal_slice_pngs_for_view;
-use palace_frame::{
-    render_local_zarr_with_camera_attachments, CameraControls,
-    FrameSize, NativeMaskVolume, NativeProjectedMarker, PersistentFrameRenderer,
-    PersistentRefineResult, PersistentRenderResult, ProgressiveFramePolicy, ScalarPlacement,
-    ScalarRenderMode, ScalarTransfer, ScalarVolumeSelection, ScalarVolumeSource,
-};
-#[cfg(test)]
 use palace_frame::render_local_zarr_orthogonal_at_png;
+use palace_frame::{
+    render_local_zarr_with_camera_attachments, CameraControls, FrameSize, NativeMaskVolume,
+    NativeProjectedMarker, PersistentFrameRenderer, PersistentRefineResult, PersistentRenderResult,
+    ProgressiveFramePolicy, ScalarPlacement, ScalarRenderMode, ScalarTransfer,
+    ScalarVolumeSelection, ScalarVolumeSource,
+};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use tokio::sync::{mpsc, oneshot};
@@ -799,7 +863,7 @@ use tower_http::{
 };
 
 /// Bounds a single unauthenticated loopback frame request before it reaches the renderer.
-const MAX_FRAME_PIXELS: u64 = 16 * 1024 * 1024;
+const MAX_FRAME_PIXELS: u64 = newvolim_protocol::MAX_VOLUME_FRAME_PIXELS;
 
 static MOVIE_THUMBNAIL_RENDER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static SCIENTIFIC_SESSION_STORE: OnceLock<SessionStore> = OnceLock::new();
@@ -1329,11 +1393,21 @@ impl AppState {
     ) -> Result<(newvolim_protocol::CanonicalDatasetId, String, PathBuf), CanonicalApiError> {
         let locator = locator.as_ref();
         let snapshot = self.catalog_snapshot()?;
-        let id = snapshot
-            .identity
-            .legacy_routes
-            .get(locator)
-            .cloned()
+        let qualified = locator
+            .split_once("::")
+            .and_then(|(source_id, dataset_id)| {
+                let id = newvolim_protocol::CanonicalDatasetId::new(dataset_id.to_owned()).ok()?;
+                snapshot
+                    .entries
+                    .iter()
+                    .any(|entry| {
+                        entry.source_id == source_id
+                            && snapshot.identity.legacy_routes.get(&entry.name) == Some(&id)
+                    })
+                    .then_some(id)
+            });
+        let id = qualified
+            .or_else(|| snapshot.identity.legacy_routes.get(locator).cloned())
             .or_else(|| {
                 newvolim_protocol::CanonicalDatasetId::new(locator.to_owned())
                     .ok()
@@ -1479,7 +1553,16 @@ impl AppState {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct SessionId(u64);
+/// Scheduler ownership identity. The variant is part of equality, so a socket counter can never
+/// alias a server-issued view UUID even if their numeric representations happen to match.
+enum SessionId {
+    Socket(u64),
+    View(
+        u128,
+        newvolim_protocol::RenderClientId,
+        newvolim_protocol::RenderStreamId,
+    ),
+}
 
 mod session_store;
 use session_store::SessionStore;
@@ -1519,6 +1602,28 @@ where
     let scope = current_view_scope();
     tokio::task::spawn_blocking(move || REQUEST_VIEW_SCOPE.sync_scope(scope, work))
 }
+
+/// Admit synchronous durability work before it reaches Tokio's blocking pool. `spawn_blocking`
+/// alone has an unbounded queue, so public upload/job requests must use this bounded front door.
+async fn bounded_storage<F, R>(work: F) -> Result<R, String>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    static STORAGE_SLOTS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    let permit = STORAGE_SLOTS
+        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(8)))
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| "storage operation capacity is full; retry shortly".to_owned())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|_| "storage operation worker stopped".to_owned())
+}
 async fn isolate_view_recipe(
     State(auth): State<AuthStore>,
     request: Request<Body>,
@@ -1555,10 +1660,13 @@ struct FrameJob {
     request_generation: u64,
     session_prepare_ms: f64,
     captured_session: Option<LocalSession>,
+    /// Owned read authority shared with batch writers; lives until the renderer has completed and
+    /// packaged this frame, even if the initiating socket task is cancelled.
+    _dataset_read_leases: Vec<job_store::DatasetLeaseGuard>,
     /// Socket scene state is prepared once per immutable scene revision. Camera-only requests
     /// share this cell, so annotation binding, marker extraction and instance placement never
     /// run in the high-frequency camera path.
-    prepared_scene: Option<Arc<std::sync::OnceLock<Result<PreparedScientificScene, String>>>>,
+    prepared_scene: Option<Arc<std::sync::OnceLock<PreparedScientificScene>>>,
     session_id: SessionId,
     sessions: SessionStore,
     annotations: AnnotationStore,
@@ -1598,7 +1706,9 @@ pub(crate) struct PreparedScientificScene {
 #[derive(Clone)]
 struct InstalledVolumeScene {
     scene: newvolim_protocol::VolumeScene,
-    prepared: Arc<std::sync::OnceLock<Result<PreparedScientificScene, String>>>,
+    /// Only successful preparation is memoized. Transient IO/GPU failures leave this cell empty
+    /// so the next camera request can recover without reinstalling an otherwise valid scene.
+    prepared: Arc<std::sync::OnceLock<PreparedScientificScene>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2794,6 +2904,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     state
         .jobs
         .recover(input_version_validator, vec![dataset_change_hook])?;
+    state
+        .uploads
+        .reconcile_leases(&state.jobs.active_job_ids()?)?;
     let app = app_router(state.clone(), args.cors_origin, args.page_dir);
     // Open the socket before scheduling the expensive recursive metadata scan. This makes the
     // page and health endpoints reachable while the initial registry is populated in the
@@ -2884,7 +2997,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -3813,7 +3930,8 @@ struct SocketRenderCompletion {
     refinement_passes: u16,
     refinement: RefinementTelemetry,
     work: VolumeRenderWork,
-    prepared_scene: Arc<std::sync::OnceLock<Result<PreparedScientificScene, String>>>,
+    prepared_scene: Arc<std::sync::OnceLock<PreparedScientificScene>>,
+    source_authorities: Vec<newvolim_protocol::LayerSourceAuthority>,
     result: Result<RenderOutput, CanonicalApiError>,
 }
 
