@@ -3,8 +3,8 @@ use super::http_client::{get_route, post_route};
 use super::{
     api, apply_saved_pane, effective_placement, instance_overlays, load_gate, save_gate,
     save_pane_preset, spawn_local, Camera, DatasetCommand, FeatureCommand, GateEditorState,
-    HashMap, HashSet, MeasurementLut, ObjectDisplayMode, Renderer, Session,
-    WorkspaceRequestIdentity,
+    HashMap, HashSet, MeasurementLut, ObjectDisplayMode, RawChunkCache, RawLabelTileCache,
+    RawSourcePlanCache, Renderer, Session, WorkspaceRequestIdentity,
 };
 use crate::api::{
     AnalysisView, GateClause, LabelInspection, MovieCamera, MovieChannelState, MovieLabelState,
@@ -12,6 +12,7 @@ use crate::api::{
     PerPlane, SavedChannelWindow, SavedGatePlot, SavedImageInstance, SceneSnapshot, ViewerSnapshot,
     WorkspaceView, VIEWER_SNAPSHOT_VERSION,
 };
+use crate::lifecycle::RequestToken;
 use leptos::prelude::*;
 
 fn movie_label_mode(value: Label3dMode) -> MovieSelectedLabel3dMode {
@@ -44,6 +45,67 @@ fn label_mode_from_movie(value: MovieSelectedLabel3dMode) -> Label3dMode {
 }
 
 impl Session {
+    pub(super) fn dataset_caches(
+        self,
+        authority: &crate::dataset_workspace::DatasetAuthority,
+    ) -> Option<(RawChunkCache, RawLabelTileCache, RawSourcePlanCache)> {
+        self.dataset_resources
+            .try_update_value(|pool| pool.caches(authority))
+            .flatten()
+    }
+    pub(super) fn dataset_caches_or_create(
+        self,
+        authority: crate::dataset_workspace::DatasetAuthority,
+    ) -> (RawChunkCache, RawLabelTileCache, RawSourcePlanCache) {
+        self.dataset_resources
+            .try_update_value(|pool| pool.caches_or_create(authority))
+            .expect("dataset resource pool is live")
+    }
+    pub(super) fn bind_dataset_resource(
+        self,
+        authority: crate::dataset_workspace::DatasetAuthority,
+        descriptor: crate::api::DatasetImageDescriptor,
+    ) {
+        self.dataset_resources.update_value(|pool| {
+            let _ = pool.bind(authority, descriptor);
+        });
+    }
+    pub(super) fn fail_workspace_request(
+        self,
+        identity: &WorkspaceRequestIdentity,
+        message: impl ToString,
+    ) {
+        if self.accepts_workspace_request(identity) {
+            self.fail(message.to_string());
+        }
+    }
+    pub(super) fn annotation_write_lock(
+        self,
+        layer: u64,
+    ) -> Option<std::rc::Rc<futures::lock::Mutex<()>>> {
+        self.tab_owners.with_value(|owners| {
+            owners
+                .active()
+                .map(|owner| owner.annotation_write_lock(layer))
+        })
+    }
+    pub(super) fn begin_workspace_resource(self, kind: &'static str) -> Option<RequestToken> {
+        self.tab_owners
+            .with_value(|owners| owners.active().map(|o| o.begin_resource_request(kind)))
+    }
+    pub(super) fn accepts_workspace_resource(
+        self,
+        identity: &WorkspaceRequestIdentity,
+        kind: &'static str,
+        token: RequestToken,
+    ) -> bool {
+        self.accepts_workspace_request(identity)
+            && self.tab_owners.with_value(|owners| {
+                owners
+                    .active()
+                    .is_some_and(|o| o.accepts_resource_request(kind, token))
+            })
+    }
     pub(super) fn refresh_annotation_snapshots(self, dataset: String) {
         let Some(identity) = self.workspace_request_identity() else {
             return;
@@ -1024,6 +1086,7 @@ impl Session {
             Some((owner.id.clone(), owner.request_token()))
         })?;
         Some(WorkspaceRequestIdentity {
+            connection_generation: self.connection_generation.get_value(),
             origin: self.origin.get_untracked(),
             route_name,
             workspace: self.workspace_store().identity.get_untracked()?,
@@ -1033,7 +1096,10 @@ impl Session {
     }
 
     pub(super) fn accepts_workspace_request(self, identity: &WorkspaceRequestIdentity) -> bool {
-        self.origin.get_untracked() == identity.origin
+        connection_epoch_matches(
+            self.connection_generation.get_value(),
+            identity.connection_generation,
+        ) && self.origin.get_untracked() == identity.origin
             && self.dataset.get_untracked().as_deref() == Some(identity.route_name.as_str())
             && self.workspace_store().identity.get_untracked().as_ref() == Some(&identity.workspace)
             && self.tab_owners.with_value(|owners| {
@@ -1047,7 +1113,10 @@ impl Session {
         let Some(active) = self.workspace_store().identity.get_untracked() else {
             return false;
         };
-        self.origin.get_untracked() == identity.origin
+        connection_epoch_matches(
+            self.connection_generation.get_value(),
+            identity.connection_generation,
+        ) && self.origin.get_untracked() == identity.origin
             && self.dataset.get_untracked().as_deref() == Some(identity.route_name.as_str())
             && active.token == identity.workspace.token
             && active.dataset_id == identity.workspace.dataset_id
@@ -1057,5 +1126,19 @@ impl Session {
                     .active()
                     .is_some_and(|owner| owner.accepts(&identity.tab_id, &identity.owner_token))
             })
+    }
+}
+
+fn connection_epoch_matches(current: u64, captured: u64) -> bool {
+    current == captured
+}
+
+#[cfg(test)]
+mod request_authority_tests {
+    use super::connection_epoch_matches;
+    #[test]
+    fn reconnect_rejects_prior_epoch_even_for_same_origin() {
+        assert!(connection_epoch_matches(9, 9));
+        assert!(!connection_epoch_matches(10, 9));
     }
 }

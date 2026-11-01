@@ -8,15 +8,15 @@ use super::{
     AnnotationSceneQuery, AnnotationStore, AnnotationVisibility, AppState, Arc, AxumPath, BTreeMap,
     BinaryRouteResponse, BulkImageMetadataPatchRequest, BulkImageMetadataPatchResponse,
     CameraControls, CanonicalApiError, ChannelEdit, DatasetCatalogMetadata, DatasetImageDescriptor,
-    DatasetListEntry, FeatureStore, FrameSize, HashMap, HashSet, HeaderName, HeaderValue,
-    ImageInstanceAddRequest, ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit,
+    DatasetListEntry, FeatureStore, FrameSize, HashMap, HashSet, HeaderMap, HeaderName,
+    HeaderValue, ImageInstanceAddRequest, ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit,
     ImageInstanceTransformEdit, ImageMetadataKeySummary, ImageMetadataPatchOperation,
     ImageMetadataPatchResult, ImageMetadataPatchStatus, InstanceAnnotationQuery,
     InstanceAnnotationSources, Instant, Json, LayerChannelSummary, LayerId, LayerVisibility,
     LocalSession, MarkerSet, Mutex, NativePortableDrawRequest, Ordering, Path, PathBuf,
     QuPathAnnotation, Query, RenderView, RoiSaveReport, RoiTableSummary, SceneChunksRequest,
-    ScenePlanQuery, SceneSettings, SessionStore, SourceChunkScalar, SourcePlaneChunksRequest,
-    State, StatusCode,
+    ScenePlanParameters, ScenePlanRequest, SceneSettings, SessionStore, SourceChunkScalar,
+    SourcePlaneChunksRequest, State, StatusCode,
 };
 use crate::catalog_routes::persist_catalog_generation;
 
@@ -1501,11 +1501,15 @@ fn validate_plan_authorities(
 pub(super) async fn browser_scene_plan(
     State(state): State<AppState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
-    Query(query): Query<ScenePlanQuery>,
-) -> Result<Json<newvolim_residency::ScenePlan>, CanonicalApiError> {
+    Json(body): Json<ScenePlanRequest>,
+) -> Result<(HeaderMap, Json<newvolim_residency::ScenePlan>), CanonicalApiError> {
+    body.validate_hash()
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+    let request_hash = body.request_hash;
+    let query = body.parameters;
     let (request, levels, excluded_channels, isosurfaces) = scene_plan_request(&query)?;
     let root = state.resolve_dataset(&dataset)?;
-    let expected_authorities = query.authorities.0.clone();
+    let expected_authorities = query.authorities.clone();
     let _dataset_read_leases = state
         .jobs
         .acquire_dataset_reads(expected_authorities.iter().map(|authority| {
@@ -1521,7 +1525,7 @@ pub(super) async fn browser_scene_plan(
                 .set_timepoint(timepoint)
                 .map_err(|error| error.to_string())?;
         }
-        apply_tile_recipe(&mut session, query.recipe.as_ref().map(|value| &value.0))?;
+        apply_tile_recipe(&mut session, query.recipe.as_ref())?;
         exclude_volume_channels(&mut session, &excluded_channels)?;
         set_volume_isosurfaces(&mut session, &isosurfaces)?;
         validate_plan_authorities(&session, &expected_authorities)?;
@@ -1535,14 +1539,18 @@ pub(super) async fn browser_scene_plan(
         )
     })?
     .map_err(|message| CanonicalApiError::new(scene_error_status(&message), message))
-    .map(Json)
+    .and_then(|plan| Ok((scene_plan_etag(&request_hash)?, Json(plan))))
 }
 
 pub(super) async fn browser_source_plan(
     State(state): State<AppState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
-    Query(query): Query<ScenePlanQuery>,
-) -> Result<Json<newvolim_residency::SourcePlan>, CanonicalApiError> {
+    Json(body): Json<ScenePlanRequest>,
+) -> Result<(HeaderMap, Json<newvolim_residency::SourcePlan>), CanonicalApiError> {
+    body.validate_hash()
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+    let request_hash = body.request_hash;
+    let query = body.parameters;
     let (request, levels, excluded_channels, isosurfaces) = scene_plan_request(&query)?;
     let levels = levels.ok_or_else(|| {
         (
@@ -1551,7 +1559,7 @@ pub(super) async fn browser_source_plan(
         )
     })?;
     let root = state.resolve_dataset(&dataset)?;
-    let expected_authorities = query.authorities.0.clone();
+    let expected_authorities = query.authorities.clone();
     let _dataset_read_leases = state
         .jobs
         .acquire_dataset_reads(expected_authorities.iter().map(|authority| {
@@ -1567,7 +1575,7 @@ pub(super) async fn browser_source_plan(
                 .set_timepoint(timepoint)
                 .map_err(|error| error.to_string())?;
         }
-        apply_tile_recipe(&mut session, query.recipe.as_ref().map(|value| &value.0))?;
+        apply_tile_recipe(&mut session, query.recipe.as_ref())?;
         exclude_volume_channels(&mut session, &excluded_channels)?;
         set_volume_isosurfaces(&mut session, &isosurfaces)?;
         validate_plan_authorities(&session, &expected_authorities)?;
@@ -1581,7 +1589,15 @@ pub(super) async fn browser_source_plan(
         )
     })?
     .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
-    .map(Json)
+    .and_then(|plan| Ok((scene_plan_etag(&request_hash)?, Json(plan))))
+}
+
+fn scene_plan_etag(request_hash: &str) -> Result<HeaderMap, CanonicalApiError> {
+    let mut headers = HeaderMap::new();
+    let value = HeaderValue::from_str(&format!("\"{request_hash}\""))
+        .map_err(|error| CanonicalApiError::new(StatusCode::BAD_REQUEST, error.to_string()))?;
+    headers.insert(header::ETAG, value);
+    Ok(headers)
 }
 
 /// Client residency, step three: the words of the chunks the shader missed. The body names one
@@ -1726,7 +1742,7 @@ fn scene_error_status(message: &str) -> StatusCode {
 }
 
 fn scene_plan_request(
-    query: &ScenePlanQuery,
+    query: &ScenePlanParameters,
 ) -> Result<
     (
         NativePortableDrawRequest,
@@ -1738,17 +1754,13 @@ fn scene_plan_request(
 > {
     validate_render_extent(query.width, query.height, RenderView::Volume)
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
-    let levels = query.levels.as_ref().map(|value| value.0.clone());
+    let levels = query.levels.clone();
     let excluded_channels = query
         .excluded_channels
         .as_ref()
-        .map(|value| value.0.clone())
+        .cloned()
         .unwrap_or_default();
-    let isosurfaces = query
-        .isosurfaces
-        .as_ref()
-        .map(|value| value.0.clone())
-        .unwrap_or_default();
+    let isosurfaces = query.isosurfaces.as_ref().cloned().unwrap_or_default();
     if excluded_channels.len() > 1_024 {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1776,8 +1788,8 @@ fn scene_plan_request(
             orbit_x: query.orbit_x,
             orbit_y: query.orbit_y,
             zoom: query.zoom,
-            orientation: query.orientation.as_ref().map(|value| value.0),
-            focus_xyz: query.focus_xyz.as_ref().map(|value| value.0),
+            orientation: query.orientation,
+            focus_xyz: query.focus_xyz,
         },
         levels,
         excluded_channels,

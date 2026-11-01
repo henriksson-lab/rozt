@@ -280,8 +280,14 @@ pub struct ImageInstanceOverlays {
     pub instance_id: String,
     pub source_revision: String,
     pub placement: RigidPlacement,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::render_wire::deserialize_scene_overlays"
+    )]
     pub objects: Vec<crate::ObjectOverlayRequest>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::render_wire::deserialize_scene_overlays"
+    )]
     pub labels: Vec<crate::SelectedLabel3dRequest>,
 }

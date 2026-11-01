@@ -3232,6 +3232,7 @@ pub struct SelectedLabel3dRequest {
     /// highlighted subset as a second request for the same layer.
     #[serde(default)]
     pub all: bool,
+    #[serde(deserialize_with = "crate::render_wire::deserialize_scene_selections")]
     pub selections: Vec<SelectedLabel3dSelection>,
     /// Identity domain whose label colour should be used when `color` is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3294,7 +3295,11 @@ pub struct TrailOverlay {
     /// Most tracks drawn; above it a deterministic hash of the track ID picks a subset.
     pub max_tracks: u32,
     /// Only these tracks (over the whole window), instead of every track present at `t`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::render_wire::deserialize_optional_scene_selections"
+    )]
     pub only: Option<Vec<u64>>,
     /// Every track in view at any time in the window, instead of those present at `t`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

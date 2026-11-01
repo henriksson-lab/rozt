@@ -931,7 +931,10 @@ struct DatasetResourceKey {
 
 #[derive(Clone)]
 struct DatasetResource {
-    descriptor: DatasetImageDescriptor,
+    descriptor: Option<DatasetImageDescriptor>,
+    raw_chunks: RawChunkCache,
+    label_tiles: RawLabelTileCache,
+    source_plans: RawSourcePlanCache,
 }
 
 mod dataset_resource_pool;
@@ -1087,6 +1090,7 @@ enum VolumeFramePresentation {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct WorkspaceRequestIdentity {
+    connection_generation: u64,
     origin: String,
     route_name: String,
     workspace: DatasetWorkspaceIdentity,
@@ -1179,6 +1183,7 @@ pub struct Session {
     /// Live per-tab owners. The legacy snapshot store remains only while domain call sites are
     /// migrated; new request scopes are always attached to these owners.
     tab_owners: StoredValue<dataset_tab_session::DatasetTabRegistry, LocalStorage>,
+    dataset_resources: StoredValue<DatasetResourcePool, LocalStorage>,
     route: RouteStore,
     pub auth_session: RwSignal<Option<AuthSession>>,
     pub auth_checked: RwSignal<bool>,
@@ -1329,6 +1334,11 @@ impl Session {
             .wrapping_add(1)
             .max(1);
         self.connection_generation.set_value(connection_generation);
+        // A reconnect is a new authority epoch even when its URL is unchanged.  Retire the old
+        // render client and revoke every dataset request before installing credentials for the
+        // replacement connection.
+        self.tab_owners
+            .with_value(|owners| owners.rotate_connection_epoch());
         self.analysis.retire_requests();
         self.origin.set(origin.clone());
         self.error.set(None);
@@ -1354,6 +1364,8 @@ impl Session {
             };
             api::install_view_scope(&auth.view_session);
             api::install_render_client(auth.render_client);
+            self.tab_owners
+                .with_value(|owners| owners.install_render_client(auth.render_client));
             self.auth_session.set(Some(auth.clone()));
             self.auth_checked.set(true);
             if auth.required && !auth.authenticated {

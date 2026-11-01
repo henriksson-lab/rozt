@@ -79,7 +79,10 @@ pub(super) enum AnnotationCommand {
         layer: u64,
         annotation: u64,
     },
-    LayerSaved(u64),
+    LayerSaved {
+        layer: u64,
+        generation: u64,
+    },
     EditorTargetChanged {
         index: usize,
         target: annotation_editors::EditorTarget,
@@ -199,6 +202,7 @@ pub(super) struct AnnotationDomainStore {
     queued: StoredValue<Vec<Annotation>>,
     undo: StoredValue<Vec<(u64, Vec<Annotation>)>>,
     styles: StoredValue<HashMap<u64, AnnotationViewStyle>>,
+    layer_edit_generations: StoredValue<HashMap<u64, u64>>,
 }
 
 impl AnnotationDomainStore {
@@ -308,6 +312,7 @@ impl AnnotationDomainStore {
             queued: StoredValue::new(Vec::new()),
             undo: StoredValue::new(Vec::new()),
             styles: StoredValue::new(HashMap::new()),
+            layer_edit_generations: StoredValue::new(HashMap::new()),
         }
     }
 
@@ -436,9 +441,14 @@ impl AnnotationDomainStore {
                     }
                 })
             }
-            AnnotationCommand::LayerSaved(id) => self.write_layers.update(|layers| {
-                if let Some(layer) = layers.iter_mut().find(|layer| layer.id == id) {
-                    layer.dirty = false;
+            AnnotationCommand::LayerSaved {
+                layer: id,
+                generation,
+            } => self.write_layers.update(|layers| {
+                if revision_can_clear(self.layer_edit_generation(id), generation) {
+                    if let Some(layer) = layers.iter_mut().find(|layer| layer.id == id) {
+                        layer.dirty = false;
+                    }
                 }
             }),
             AnnotationCommand::EditorTargetChanged { index, target } => {
@@ -642,16 +652,29 @@ impl AnnotationDomainStore {
         self.dispatch(AnnotationCommand::LayerVisibilityChanged { layer, visible });
     }
     pub fn add_annotation(self, layer: u64, annotation: Annotation) {
+        self.bump_layer_edit_generation(layer);
         self.dispatch(AnnotationCommand::AnnotationAdded { layer, annotation });
     }
     pub fn commit_annotation_edit(self, layer: u64, annotation: Annotation) {
+        self.bump_layer_edit_generation(layer);
         self.dispatch(AnnotationCommand::AnnotationReplaced { layer, annotation });
     }
     pub fn remove_annotation(self, layer: u64, annotation: u64) {
+        self.bump_layer_edit_generation(layer);
         self.dispatch(AnnotationCommand::AnnotationRemoved { layer, annotation });
     }
-    pub fn mark_layer_saved(self, layer: u64) {
-        self.dispatch(AnnotationCommand::LayerSaved(layer));
+    fn bump_layer_edit_generation(self, layer: u64) {
+        self.layer_edit_generations.update_value(|generations| {
+            let value = generations.entry(layer).or_default();
+            *value = value.wrapping_add(1).max(1);
+        });
+    }
+    pub fn layer_edit_generation(self, layer: u64) -> u64 {
+        self.layer_edit_generations
+            .with_value(|g| g.get(&layer).copied().unwrap_or(0))
+    }
+    pub fn mark_layer_saved(self, layer: u64, generation: u64) {
+        self.dispatch(AnnotationCommand::LayerSaved { layer, generation });
     }
     pub fn select_instance(self, value: String) {
         self.dispatch(AnnotationCommand::InstanceSelected(value));
@@ -762,5 +785,19 @@ impl AnnotationDomainStore {
     }
     pub fn remove_style(self, layer: u64) {
         self.dispatch(AnnotationCommand::StyleRemoved(layer));
+    }
+}
+
+fn revision_can_clear(current: u64, saved: u64) -> bool {
+    current == saved
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::revision_can_clear;
+    #[test]
+    fn save_cannot_clear_an_edit_made_after_its_snapshot() {
+        assert!(revision_can_clear(4, 4));
+        assert!(!revision_can_clear(5, 4));
     }
 }

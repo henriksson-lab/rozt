@@ -51,6 +51,13 @@ impl PendingJobs {
         }
     }
 
+    pub(super) fn cancel(&mut self, session_id: SessionId) {
+        self.order.retain(|queued| *queued != session_id);
+        if let Some(job) = self.by_session.remove(&session_id) {
+            let _ = job.response.send(Err(SUPERSEDED_MESSAGE.to_owned()));
+        }
+    }
+
     pub(super) fn take_next(&mut self) -> Option<FrameJob> {
         let position = self
             .order

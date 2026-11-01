@@ -1057,6 +1057,7 @@ mod tests {
         let ui = Path::new(env!("CARGO_MANIFEST_DIR")).join("../newvolim-ui");
         let app = std::fs::read_to_string(ui.join("src/app.rs")).unwrap();
         let api = std::fs::read_to_string(ui.join("src/api.rs")).unwrap();
+        let rendering = std::fs::read_to_string(ui.join("src/app/session_render.rs")).unwrap();
         let shell = std::fs::read_to_string(ui.join("index.html")).unwrap();
         let webgpu = std::fs::read_to_string(ui.join("scene-webgpu.js")).unwrap();
         for (name, source) in [
@@ -1072,7 +1073,8 @@ mod tests {
         }
         assert!(api.contains("/v1/frames") && api.contains("/channels") && api.contains("/layers"));
         assert!(
-            api.contains("/portable/plan?") && api.contains("/portable/chunks"),
+            rendering.contains("LegacyPortablePlan")
+                && rendering.contains("post_route(&plan_target"),
             "the page runs client-side residency against the server's routes"
         );
         assert!(

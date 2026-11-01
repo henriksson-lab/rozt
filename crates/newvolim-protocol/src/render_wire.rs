@@ -3,6 +3,10 @@
 //! The envelope and headers are encoded field-by-field. They therefore do not depend on Rust
 //! layout, target alignment, Serde field names, or native/WASM pointer width.
 
+use std::marker::PhantomData;
+
+use serde::de::{SeqAccess, Visitor};
+
 const MAGIC: [u8; 4] = *b"ROZT";
 pub const RENDER_WIRE_VERSION: u16 = 4;
 const KIND_VOLUME_FRAME: u8 = 1;
@@ -21,6 +25,145 @@ pub const MAX_RENDER_WIRE_PAYLOAD: usize = 128 * 1024 * 1024;
 /// same extent.
 pub const MAX_VOLUME_FRAME_PIXELS: u64 = 16 * 1024 * 1024;
 pub const VOLUME_SCENE_VERSION: u16 = 1;
+pub const MAX_VOLUME_SCENE_SOURCES: usize = 64;
+pub const MAX_VOLUME_SCENE_OVERLAYS: usize = 256;
+pub const MAX_VOLUME_SCENE_INSTANCES: usize = 64;
+pub const MAX_VOLUME_SCENE_SELECTIONS: usize = 100_000;
+pub const MAX_VOLUME_SCENE_GATE_CLAUSES: usize = 64;
+pub const MAX_VOLUME_SCENE_GATE_VERTICES: usize = 4_096;
+
+pub(crate) fn deserialize_scene_sources<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    deserialize_bounded_vec::<D, T, MAX_VOLUME_SCENE_SOURCES>(deserializer, "scene sources")
+}
+
+pub(crate) fn deserialize_scene_overlays<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    deserialize_bounded_vec::<D, T, MAX_VOLUME_SCENE_OVERLAYS>(deserializer, "scene overlays")
+}
+
+pub(crate) fn deserialize_scene_instances<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    deserialize_bounded_vec::<D, T, MAX_VOLUME_SCENE_INSTANCES>(deserializer, "scene instances")
+}
+
+pub(crate) fn deserialize_scene_selections<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    deserialize_bounded_vec::<D, T, MAX_VOLUME_SCENE_SELECTIONS>(deserializer, "scene selections")
+}
+
+pub(crate) fn deserialize_optional_scene_selections<'de, D, T>(
+    deserializer: D,
+) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    struct OptionalBoundedVisitor<T>(PhantomData<T>);
+
+    impl<'de, T> Visitor<'de> for OptionalBoundedVisitor<T>
+    where
+        T: serde::Deserialize<'de>,
+    {
+        type Value = Option<Vec<T>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "an optional bounded scene selection")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserialize_scene_selections(deserializer).map(Some)
+        }
+    }
+
+    deserializer.deserialize_option(OptionalBoundedVisitor(PhantomData))
+}
+
+pub(crate) fn deserialize_gate_clauses<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    deserialize_bounded_vec::<D, T, MAX_VOLUME_SCENE_GATE_CLAUSES>(deserializer, "gate clauses")
+}
+
+pub(crate) fn deserialize_gate_vertices<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    deserialize_bounded_vec::<D, T, MAX_VOLUME_SCENE_GATE_VERTICES>(deserializer, "gate vertices")
+}
+
+fn deserialize_bounded_vec<'de, D, T, const LIMIT: usize>(
+    deserializer: D,
+    name: &'static str,
+) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    struct BoundedVisitor<T, const LIMIT: usize> {
+        name: &'static str,
+        item: PhantomData<T>,
+    }
+
+    impl<'de, T, const LIMIT: usize> Visitor<'de> for BoundedVisitor<T, LIMIT>
+    where
+        T: serde::Deserialize<'de>,
+    {
+        type Value = Vec<T>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "at most {LIMIT} {}", self.name)
+        }
+
+        fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut values = Vec::with_capacity(sequence.size_hint().unwrap_or(0).min(LIMIT));
+            while let Some(value) = sequence.next_element()? {
+                if values.len() == LIMIT {
+                    return Err(serde::de::Error::custom(format!(
+                        "{} exceeds limit {LIMIT}",
+                        self.name
+                    )));
+                }
+                values.push(value);
+            }
+            Ok(values)
+        }
+    }
+
+    deserializer.deserialize_seq(BoundedVisitor::<T, LIMIT> {
+        name,
+        item: PhantomData,
+    })
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -454,15 +597,146 @@ fn webp_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
 pub struct VolumeScene {
     pub wire_version: u16,
     /// Ordered complete authority for every visible image layer in this installed scene.
+    #[serde(deserialize_with = "deserialize_scene_sources")]
     pub sources: Vec<crate::LayerSourceAuthority>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_scene_overlays")]
     pub object_overlays: Vec<crate::ObjectOverlayRequest>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_scene_overlays")]
     pub selected_label_overlays: Vec<crate::SelectedLabel3dRequest>,
     #[serde(default)]
     pub movie_scene: Option<crate::SceneSnapshot>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_scene_instances")]
     pub instance_overlays: Vec<crate::ImageInstanceOverlays>,
+}
+
+impl VolumeScene {
+    /// Bound every attacker-controlled collection that can fan out into scene preparation. The
+    /// WebSocket byte ceiling protects allocation before decode; these semantic ceilings protect
+    /// small but pathologically nested MessagePack values after decode.
+    pub fn validate_bounds(&self) -> Result<(), String> {
+        bounded(
+            "volume scene sources",
+            self.sources.len(),
+            MAX_VOLUME_SCENE_SOURCES,
+        )?;
+        bounded(
+            "volume scene object overlays",
+            self.object_overlays.len(),
+            MAX_VOLUME_SCENE_OVERLAYS,
+        )?;
+        bounded(
+            "volume scene label overlays",
+            self.selected_label_overlays.len(),
+            MAX_VOLUME_SCENE_OVERLAYS,
+        )?;
+        bounded(
+            "volume scene image instances",
+            self.instance_overlays.len(),
+            MAX_VOLUME_SCENE_INSTANCES,
+        )?;
+        validate_object_overlays(&self.object_overlays)?;
+        validate_label_overlays(&self.selected_label_overlays)?;
+        for instance in &self.instance_overlays {
+            bounded(
+                "image instance object overlays",
+                instance.objects.len(),
+                MAX_VOLUME_SCENE_OVERLAYS,
+            )?;
+            bounded(
+                "image instance label overlays",
+                instance.labels.len(),
+                MAX_VOLUME_SCENE_OVERLAYS,
+            )?;
+            validate_object_overlays(&instance.objects)?;
+            validate_label_overlays(&instance.labels)?;
+        }
+        if let Some(movie) = &self.movie_scene {
+            bounded(
+                "movie channels",
+                movie.channels.len(),
+                MAX_VOLUME_SCENE_OVERLAYS,
+            )?;
+            bounded(
+                "movie layers",
+                movie.layers.len(),
+                MAX_VOLUME_SCENE_OVERLAYS,
+            )?;
+            bounded(
+                "movie label styles",
+                movie.label_styles.len(),
+                MAX_VOLUME_SCENE_OVERLAYS,
+            )?;
+            bounded(
+                "movie object overlays",
+                movie.object_overlays.len(),
+                MAX_VOLUME_SCENE_OVERLAYS,
+            )?;
+            for label in &movie.label_styles {
+                bounded(
+                    "movie selected label ids",
+                    label.selected_ids.len(),
+                    MAX_VOLUME_SCENE_SELECTIONS,
+                )?;
+            }
+            validate_object_overlays(&movie.object_overlays)?;
+        }
+        Ok(())
+    }
+}
+
+fn bounded(name: &str, actual: usize, limit: usize) -> Result<(), String> {
+    if actual <= limit {
+        Ok(())
+    } else {
+        Err(format!("{name} has {actual} entries; limit is {limit}"))
+    }
+}
+
+fn validate_label_overlays(overlays: &[crate::SelectedLabel3dRequest]) -> Result<(), String> {
+    for overlay in overlays {
+        bounded(
+            "selected label identities",
+            overlay.selections.len(),
+            MAX_VOLUME_SCENE_SELECTIONS,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_object_overlays(overlays: &[crate::ObjectOverlayRequest]) -> Result<(), String> {
+    for overlay in overlays {
+        if let Some(gate) = &overlay.gate {
+            validate_gate(gate)?;
+        }
+        if let Some(trails) = &overlay.trails {
+            if let Some(only) = &trails.only {
+                bounded(
+                    "selected trail ids",
+                    only.len(),
+                    MAX_VOLUME_SCENE_SELECTIONS,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_gate(gate: &crate::GateDefinition) -> Result<(), String> {
+    bounded(
+        "gate clauses",
+        gate.all.len(),
+        MAX_VOLUME_SCENE_GATE_CLAUSES,
+    )?;
+    for clause in &gate.all {
+        if let crate::GateClause::Polygon { polygon } = clause {
+            bounded(
+                "gate polygon vertices",
+                polygon.vertices.len(),
+                MAX_VOLUME_SCENE_GATE_VERTICES,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -513,6 +787,7 @@ impl BinarySetVolumeScene {
                 self.scene.wire_version
             ));
         }
+        self.scene.validate_bounds()?;
         // Named MessagePack is intentional. Scene DTOs are shared with the low-frequency JSON
         // APIs and use `skip_serializing_if` for optional fields; a positional codec would shift
         // subsequent values whenever one is omitted. Named maps retain a compact binary payload
@@ -544,6 +819,7 @@ impl BinarySetVolumeScene {
                 scene.wire_version
             ));
         }
+        scene.validate_bounds()?;
         Ok(Self {
             scene_revision,
             scene,
@@ -1176,6 +1452,25 @@ mod tests {
             BinaryRetireVolumeScene::decode(&retire.encode().unwrap()).unwrap(),
             retire
         );
+
+        let source = message.scene.sources[0].clone();
+        let mut oversized = message.clone();
+        oversized.scene.sources = vec![source; MAX_VOLUME_SCENE_SOURCES + 1];
+        assert!(oversized
+            .encode()
+            .unwrap_err()
+            .contains("volume scene sources"));
+        let payload = rmp_serde::to_vec_named(&oversized.scene).unwrap();
+        let oversized_wire = encode_message(
+            KIND_SET_VOLUME_SCENE,
+            0,
+            &oversized.scene_revision.to_le_bytes(),
+            &payload,
+        )
+        .unwrap();
+        assert!(BinarySetVolumeScene::decode(&oversized_wire)
+            .unwrap_err()
+            .contains("scene sources exceeds limit"));
     }
 
     #[test]

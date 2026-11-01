@@ -2,9 +2,9 @@ use super::http_client::{delete_route, post_route};
 use super::{
     api, dataset_tab_session, save_catalog_expanded_paths, save_open_datasets, saved_open_datasets,
     spawn_local, update_workspace_url, AnalysisDomainStore, AnnotationTool, CatalogStore,
-    CatalogViewCommand, CatalogViewStore, DatasetCommand, DatasetResourceKey, HashSet, JobStore,
-    PaneId, PanePreset, PendingImageView, Plane, PlateDomainStore, ResourcePhase, RouteStore,
-    Session, ViewMode, VoxelFocus, WorkspacePage, WorkspaceRoute,
+    CatalogViewCommand, CatalogViewStore, DatasetCommand, DatasetResourceKey, DatasetResourcePool,
+    HashSet, JobStore, PaneId, PanePreset, PendingImageView, Plane, PlateDomainStore,
+    ResourcePhase, RouteStore, Session, ViewMode, VoxelFocus, WorkspacePage, WorkspaceRoute,
 };
 use crate::api::{DatasetImageDescriptor, DatasetList, LoginRequest, SegmentationPromptCapability};
 use crate::dataset_workspace::DatasetAuthority;
@@ -28,8 +28,9 @@ impl Session {
         if !authority.matches_descriptor(&descriptor) {
             return None;
         }
-        self.tab_owners
-            .with_value(|owners| owners.current().cache_image_descriptor(descriptor))
+        self.dataset_resources
+            .try_update_value(|pool| pool.bind(authority, descriptor))
+            .flatten()
     }
 
     pub(super) fn open_from_image_view(self, view: PendingImageView) {
@@ -189,6 +190,7 @@ impl Session {
             dataset_key: RwSignal::new(None),
             open_datasets: RwSignal::new(saved_open_datasets()),
             tab_owners: StoredValue::new_local(dataset_tab_session::DatasetTabRegistry::default()),
+            dataset_resources: StoredValue::new_local(DatasetResourcePool::default()),
             route: RouteStore::new(WorkspaceRoute::parse(
                 &window().location().search().unwrap_or_default(),
             )),

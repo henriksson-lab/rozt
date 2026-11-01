@@ -8,6 +8,31 @@ use super::{
 use sha2::Digest;
 use std::io::BufReader;
 
+/// Reversible, byte-stable identity text for filesystem names.  Display strings may be lossy,
+/// but catalog keys must never alias two distinct non-UTF8 paths or silently omit one.
+pub(super) fn os_catalog_identity(value: &std::ffi::OsStr) -> String {
+    let mut encoded = String::new();
+    for byte in value.as_encoded_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.') {
+            encoded.push(*byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+pub(super) fn path_catalog_identity(path: &Path) -> String {
+    path.components()
+        .filter_map(|component| match component {
+            Component::Normal(value) => Some(os_catalog_identity(value)),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 pub(super) fn parse_dataset_registry(
     entries: Vec<String>,
     directories: Vec<PathBuf>,
@@ -66,11 +91,11 @@ pub(super) fn parse_dataset_registry(
                 continue;
             }
             let relative = path.strip_prefix(&output_root.path).unwrap_or(&path);
-            let relative_name = relative.to_string_lossy();
+            let relative_name = path_catalog_identity(relative);
             let source = relative_name
                 .strip_suffix(".ome.zarr")
                 .or_else(|| relative_name.strip_suffix(".zarr"))
-                .unwrap_or(&relative_name);
+                .unwrap_or(relative_name.as_str());
             let name = stable_dataset_name(&format!("{}/{source}", output_root.id));
             if let Some(previous) = datasets.insert(name.clone(), path.clone()) {
                 return Err(format!(
@@ -100,11 +125,11 @@ pub(super) fn unified_dataset_name(
         .find(|output| output.path == root && !config.directories.contains(&output.path))
     {
         let relative = path.strip_prefix(root).unwrap_or(path);
-        let relative = relative.to_string_lossy();
+        let relative = path_catalog_identity(relative);
         let relative = relative
             .strip_suffix(".ome.zarr")
             .or_else(|| relative.strip_suffix(".zarr"))
-            .unwrap_or(&relative);
+            .unwrap_or(relative.as_str());
         stable_dataset_name(&format!("{}/{relative}", output.id))
     } else {
         discovered_dataset_name(root, path)
@@ -120,6 +145,7 @@ pub(super) fn build_incremental_registry(
         HashMap<String, PathBuf>,
         PlateCatalog,
         Vec<PathBuf>,
+        Vec<String>,
     ),
     Box<dyn std::error::Error>,
 > {
@@ -139,11 +165,18 @@ pub(super) fn build_incremental_registry(
     let mut manifests = Vec::new();
     let mut discovered_image_paths = HashSet::new();
     let mut source_results = Vec::new();
+    let mut partial_errors = Vec::new();
     for source in &config.sources {
         if source.root.is_none() {
             continue;
         }
-        let discovered = discover_catalog_source(source, &config.catalog_index, full_audit)?;
+        let discovered = match discover_catalog_source(source, &config.catalog_index, full_audit) {
+            Ok(discovered) => discovered,
+            Err(error) => {
+                partial_errors.push(format!("{}: {error}", source.display_name));
+                continue;
+            }
+        };
         discovered_image_paths.extend(discovered.datasets.iter().cloned());
         source_results.push((source, discovered));
     }
@@ -226,10 +259,10 @@ pub(super) fn build_incremental_registry(
             root: Some(root.clone()),
             writable: false,
         };
-        manifests.extend(
-            discover_catalog_source(&source, &config.catalog_index, full_audit)?
-                .collection_manifests,
-        );
+        match discover_catalog_source(&source, &config.catalog_index, full_audit) {
+            Ok(discovered) => manifests.extend(discovered.collection_manifests),
+            Err(error) => partial_errors.push(format!("analysis root {}: {error}", root.display())),
+        }
     }
     plates.sort_by(|left, right| left.summary.path.cmp(&right.summary.path));
     plates.dedup_by(|left, right| left.directory == right.directory);
@@ -243,6 +276,7 @@ pub(super) fn build_incremental_registry(
         overlays,
         PlateCatalog { records: plates },
         manifests,
+        partial_errors,
     ))
 }
 
@@ -265,7 +299,7 @@ pub(super) fn unique_catalog_source_id(
         return base;
     }
     let mut digest = Sha256::new();
-    digest.update(root.to_string_lossy().as_bytes());
+    digest.update(root.as_os_str().as_encoded_bytes());
     let digest = format!("{:x}", digest.finalize());
     format!("{base}-{}", &digest[..8])
 }
@@ -310,12 +344,12 @@ pub(super) fn parse_catalog_sources(
         }
         let leaf = root
             .file_name()
-            .and_then(|part| part.to_str())
+            .map(os_catalog_identity)
             .filter(|part| !part.is_empty())
-            .unwrap_or("datasets");
-        let id = unique_catalog_source_id(leaf, &sources, &root);
+            .unwrap_or_else(|| "datasets".into());
+        let id = unique_catalog_source_id(&leaf, &sources, &root);
         sources.push(CatalogSourceConfig {
-            display_name: catalog_source_display_name(leaf),
+            display_name: catalog_source_display_name(&leaf),
             id,
             root: Some(root),
             writable: true,
@@ -453,7 +487,7 @@ fn plate_record_from_metadata(
         .unwrap_or(directory)
         .components()
         .filter_map(|component| match component {
-            Component::Normal(value) => value.to_str().map(str::to_owned),
+            Component::Normal(value) => Some(os_catalog_identity(value)),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -471,7 +505,7 @@ fn plate_record_from_metadata(
             .map_or(0, Vec::len)
     };
     let mut digest = Sha256::new();
-    digest.update(directory.to_string_lossy().as_bytes());
+    digest.update(directory.as_os_str().as_encoded_bytes());
     let digest = format!("{:x}", digest.finalize());
     PlateRecord {
         summary: PlateListEntry {
@@ -691,15 +725,15 @@ fn discovered_dataset_name(scan_root: &Path, image_root: &Path) -> String {
     let source = if relative.as_os_str().is_empty() {
         logical
             .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("dataset")
+            .map(os_catalog_identity)
+            .unwrap_or_else(|| "dataset".into())
     } else {
-        relative.to_str().unwrap_or("dataset")
+        path_catalog_identity(relative)
     };
     let source = source
         .strip_suffix(".ome.zarr")
         .or_else(|| source.strip_suffix(".zarr"))
-        .unwrap_or(source);
+        .unwrap_or(source.as_str());
     stable_dataset_name(source)
 }
 

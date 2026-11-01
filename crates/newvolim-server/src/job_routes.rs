@@ -2623,32 +2623,30 @@ pub(super) async fn clear_job(
     let owner = identity.0;
     let clear_id = id.clone();
     let (clear_transaction, retired) =
-        bounded_storage(move || -> Result<(String, PathBuf), String> {
+        bounded_storage(move || -> Result<(String, Vec<PathBuf>), String> {
             let detail = jobs.detail(&clear_id)?;
-            auth.record_job_tombstone(&detail, &owner)?;
-            match jobs.clear_completed(std::slice::from_ref(&detail)) {
+            let transaction = jobs.prepare_clear(std::slice::from_ref(&detail))?;
+            if let Err(error) = auth.record_job_tombstone(&transaction, &detail, &owner) {
+                let _ = jobs.abort_prepared_clear(&transaction);
+                return Err(error);
+            }
+            match jobs.commit_prepared_clear(&transaction, std::slice::from_ref(&detail)) {
                 Ok((transaction, _, mut retired)) => retired
                     .pop()
-                    .map(|path| (transaction, path))
+                    .map(|path| (transaction, vec![path]))
                     .ok_or_else(|| "clear transaction did not retire its job".to_owned()),
+                // The shared clear ID now durably owns both halves.  Never compensate by
+                // deleting committed audit history; recovery resumes this retirement.
                 Err(message) => {
-                    let _ = auth.remove_job_tombstones([clear_id.as_str()]);
-                    Err(message)
+                    eprintln!("clear {transaction} is committed and pending retirement: {message}");
+                    Ok((transaction, Vec::new()))
                 }
             }
         })
         .await
         .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    let jobs = state.jobs.clone();
-    tokio::task::spawn_blocking(move || {
-        if let Err(error) = jobs.finish_clear(&clear_transaction, &[retired.clone()]) {
-            eprintln!(
-                "warning: could not finish retired job transaction for {}: {error}",
-                retired.display()
-            );
-        }
-    });
+    spawn_clear_completion(state.jobs.clone(), clear_transaction, retired);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2661,13 +2659,19 @@ pub(super) async fn clear_completed_jobs(
     let owner = identity.0;
     let (clear_transaction, cleared, retired_directories) = bounded_storage(move || {
         let planned = jobs.completed_details_for_clear()?;
-        auth.record_job_tombstones(&planned, &owner)?;
-        match jobs.clear_completed(&planned) {
-            Ok(cleared) => Ok(cleared),
+        let transaction = jobs.prepare_clear(&planned)?;
+        if transaction.is_empty() {
+            return Ok((String::new(), Vec::new(), Vec::new()));
+        }
+        if let Err(error) = auth.record_job_tombstones(&transaction, &planned, &owner) {
+            let _ = jobs.abort_prepared_clear(&transaction);
+            return Err(error);
+        }
+        match jobs.commit_prepared_clear(&transaction, &planned) {
+            Ok(committed) => Ok(committed),
             Err(message) => {
-                let _ = auth
-                    .remove_job_tombstones(planned.iter().map(|detail| detail.summary.id.as_str()));
-                Err(message)
+                eprintln!("clear {transaction} is committed and pending retirement: {message}");
+                Ok((transaction, planned, Vec::new()))
             }
         }
     })
@@ -2676,13 +2680,8 @@ pub(super) async fn clear_completed_jobs(
     .map_err(|message: String| {
         CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
     })?;
-    if !retired_directories.is_empty() {
-        let jobs = state.jobs.clone();
-        tokio::task::spawn_blocking(move || {
-            if let Err(error) = jobs.finish_clear(&clear_transaction, &retired_directories) {
-                eprintln!("warning: could not finish retired job transaction: {error}");
-            }
-        });
+    if !clear_transaction.is_empty() {
+        spawn_clear_completion(state.jobs.clone(), clear_transaction, retired_directories);
     }
     Ok(Json(
         cleared
@@ -2690,4 +2689,44 @@ pub(super) async fn clear_completed_jobs(
             .map(|detail| detail.summary.id)
             .collect(),
     ))
+}
+
+/// Own an acknowledged clear until retirement and purge finish.  Empty `retired` means the
+/// tombstone transaction committed but the first filesystem attempt failed; the durable shared
+/// clear ID is resumed rather than exposed as a retryable request failure.
+fn spawn_clear_completion(jobs: JobStore, clear_id: String, mut retired: Vec<PathBuf>) {
+    tokio::spawn(async move {
+        let mut attempts = 0_u32;
+        loop {
+            let worker = jobs.clone();
+            let transaction = clear_id.clone();
+            let known_retired = retired.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let paths = if known_retired.is_empty() {
+                    let (_, _, paths) = worker.resume_prepared_clear(&transaction)?;
+                    paths
+                } else {
+                    known_retired
+                };
+                worker.finish_clear(&transaction, &paths)?;
+                Ok::<_, String>(paths)
+            })
+            .await;
+            match result {
+                Ok(Ok(_)) => return,
+                Ok(Err(error)) => {
+                    attempts = attempts.saturating_add(1);
+                    eprintln!("clear {clear_id} completion attempt {attempts} failed: {error}");
+                    retired.clear();
+                }
+                Err(error) => {
+                    attempts = attempts.saturating_add(1);
+                    eprintln!("clear {clear_id} completion task {attempts} failed: {error}");
+                    retired.clear();
+                }
+            }
+            let delay_ms = 250_u64.saturating_mul(1_u64 << attempts.min(5)).min(5_000);
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
+    });
 }

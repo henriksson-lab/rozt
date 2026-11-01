@@ -834,8 +834,8 @@ use newvolim_protocol::{
     SamMaskShape, SamMaskStroke, SamPreviewRequest, SamPreviewResponse, SamPromptSet,
     SamPropagationCommitRequest, SamPropagationCorrection, SamPropagationRequest,
     SamPropagationStatus, SamRleMask, SamWorkArea, SamWorkAreaCreate, SamWorkAreaImageRecipe,
-    SamWorkAreaPublishedResult, SamWorkAreaUpdate, SceneChunksRequest, ScenePlanQuery,
-    SceneSettings, SegmentationDimensionality, SegmentationModelRevision,
+    SamWorkAreaPublishedResult, SamWorkAreaUpdate, SceneChunksRequest, ScenePlanParameters,
+    ScenePlanRequest, SceneSettings, SegmentationDimensionality, SegmentationModelRevision,
     SegmentationPromptCapability, SegmentationTaskKind, SelectedLabel3dRequest, SourceChunkScalar,
     SourcePlaneChunksRequest, TileDisplayRecipe, TrainSamDecoderJobPayload, UploadCreateRequest,
     UploadSessionSummary, VolumeRenderIntent, MAX_SAM_MASK_PATCH_BYTES,
@@ -1694,6 +1694,9 @@ struct FrameJob {
 
 enum RenderDispatchCommand {
     Render(FrameJob),
+    /// Drop a superseded job before it acquires the serialized GPU stage. Active Palace work is
+    /// intentionally allowed to finish, but its abandoned response can never be presented.
+    CancelPending(SessionId),
     Close(SessionId),
 }
 
@@ -2877,6 +2880,15 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         movies,
         views,
     };
+    for root in state
+        .registry_config
+        .sources
+        .iter()
+        .filter(|source| source.writable)
+        .filter_map(|source| source.root.as_deref())
+    {
+        catalog_routes::recover_catalog_moves(root)?;
+    }
     let evicting_sessions = state.sessions.clone();
     let invalidating_features = state.features.clone();
     let invalidating_annotations = state.annotations.clone();
@@ -2904,6 +2916,17 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     state
         .jobs
         .recover(input_version_validator, vec![dataset_change_hook])?;
+    // Reconcile the only cross-store operation by its shared durable identity.  Prepared
+    // intents without matching SQLite tombstones never gained clear authority and are aborted;
+    // matching pairs are resumed idempotently before the API is served.
+    for (clear_id, job_ids) in state.jobs.prepared_clear_intents()? {
+        if state.auth.clear_tombstones_match(&clear_id, &job_ids)? {
+            let (transaction, _cleared, retired) = state.jobs.resume_prepared_clear(&clear_id)?;
+            state.jobs.finish_clear(&transaction, &retired)?;
+        } else {
+            state.jobs.abort_prepared_clear(&clear_id)?;
+        }
+    }
     state
         .uploads
         .reconcile_leases(&state.jobs.active_job_ids()?)?;
@@ -2932,6 +2955,18 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .await
         {
             mark_catalog_scan_failed(&registry_state, error.into_message());
+        } else {
+            for root in registry_state
+                .registry_config
+                .sources
+                .iter()
+                .filter(|source| source.writable)
+                .filter_map(|source| source.root.as_deref())
+            {
+                if let Err(error) = catalog_routes::retire_reconciled_catalog_moves(root) {
+                    eprintln!("catalog move journal reconciliation failed: {error}");
+                }
+            }
         }
         let mut retry_publications = tokio::time::interval(Duration::from_secs(5));
         let mut verified_audits = tokio::time::interval(Duration::from_secs(60 * 60));

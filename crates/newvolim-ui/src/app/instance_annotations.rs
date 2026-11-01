@@ -39,6 +39,9 @@ impl Session {
         let Some(request_identity) = self.workspace_request_identity() else {
             return;
         };
+        let Some(resource_token) = self.begin_workspace_resource("peer-annotations") else {
+            return;
+        };
         let annotations = self.annotation_store();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
@@ -53,11 +56,23 @@ impl Session {
                 Ok(target) => get_route(&target).await,
                 Err(error) => Err(error.into()),
             } {
-                Ok(sources) if self.accepts_workspace_request(&request_identity) => {
+                Ok(sources)
+                    if self.accepts_workspace_resource(
+                        &request_identity,
+                        "peer-annotations",
+                        resource_token,
+                    ) =>
+                {
                     annotations.refresh_peer_sources(sources.sources)
                 }
                 Ok(_) => {}
-                Err(e) if self.accepts_workspace_request(&request_identity) => {
+                Err(e)
+                    if self.accepts_workspace_resource(
+                        &request_identity,
+                        "peer-annotations",
+                        resource_token,
+                    ) =>
+                {
                     self.fail(e.to_string())
                 }
                 Err(_) => {}

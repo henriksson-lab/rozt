@@ -101,14 +101,26 @@ pub enum MovieEasing {
 pub struct SceneSnapshot {
     pub camera: MovieCamera,
     pub timepoint: u32,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::render_wire::deserialize_scene_overlays"
+    )]
     pub channels: Vec<MovieChannelState>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::render_wire::deserialize_scene_overlays"
+    )]
     pub layers: Vec<MovieLayerState>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::render_wire::deserialize_scene_overlays"
+    )]
     pub label_styles: Vec<MovieLabelState>,
     /// Fully resolved marker, filter, gate and tracking requests for object table overlays.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::render_wire::deserialize_scene_overlays"
+    )]
     pub object_overlays: Vec<crate::ObjectOverlayRequest>,
     #[serde(default)]
     pub slices_xyz: [f64; 3],
@@ -129,7 +141,10 @@ pub struct MovieLabelState {
     pub show_fragments: bool,
     pub isolate: bool,
     pub toggled_only: bool,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::render_wire::deserialize_scene_selections"
+    )]
     pub selected_ids: Vec<u64>,
     #[serde(default)]
     pub selected_3d_mode: MovieSelectedLabel3dMode,

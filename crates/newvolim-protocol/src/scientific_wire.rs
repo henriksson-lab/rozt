@@ -121,12 +121,12 @@ fn default_scene_zoom() -> f32 {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ScenePlanQuery {
+pub struct ScenePlanParameters {
     /// Ordered immutable authorities for every visible image layer. The server rejects a plan
     /// rather than silently substituting a newer publication.
-    pub authorities: crate::QueryValueV1<Vec<crate::LayerSourceAuthority>>,
+    pub authorities: Vec<crate::LayerSourceAuthority>,
     #[serde(default)]
-    pub recipe: Option<crate::QueryValueV1<TileDisplayRecipe>>,
+    pub recipe: Option<TileDisplayRecipe>,
     pub width: u32,
     pub height: u32,
     #[serde(default)]
@@ -138,15 +138,58 @@ pub struct ScenePlanQuery {
     #[serde(default = "default_scene_zoom")]
     pub zoom: f32,
     #[serde(default)]
-    pub orientation: Option<crate::QueryValueV1<[f32; 4]>>,
+    pub orientation: Option<[f32; 4]>,
     #[serde(default)]
-    pub focus_xyz: Option<crate::QueryValueV1<[f32; 3]>>,
+    pub focus_xyz: Option<[f32; 3]>,
     #[serde(default)]
-    pub levels: Option<crate::QueryValueV1<Vec<u32>>>,
+    pub levels: Option<Vec<u32>>,
     #[serde(default)]
-    pub excluded_channels: Option<crate::QueryValueV1<Vec<(u64, usize)>>>,
+    pub excluded_channels: Option<Vec<(u64, usize)>>,
     #[serde(default)]
-    pub isosurfaces: Option<crate::QueryValueV1<Vec<(u64, usize, f32)>>>,
+    pub isosurfaces: Option<Vec<(u64, usize, f32)>>,
+}
+
+/// Typed body for both portable planning endpoints. `request_hash` is derived solely from the
+/// canonical JSON representation of `parameters`; it is therefore a stable cache/ETag identity
+/// shared by native server and WASM clients without putting a complete scene into a URL.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScenePlanRequest {
+    pub request_hash: String,
+    pub parameters: ScenePlanParameters,
+}
+
+impl ScenePlanRequest {
+    pub fn new(parameters: ScenePlanParameters) -> Result<Self, String> {
+        let request_hash = Self::hash_parameters(&parameters)?;
+        Ok(Self {
+            request_hash,
+            parameters,
+        })
+    }
+
+    pub fn validate_hash(&self) -> Result<(), String> {
+        let expected = Self::hash_parameters(&self.parameters)?;
+        if self.request_hash == expected {
+            Ok(())
+        } else {
+            Err("scene plan request hash does not match its typed parameters".to_owned())
+        }
+    }
+
+    fn hash_parameters(parameters: &ScenePlanParameters) -> Result<String, String> {
+        use sha2::{Digest, Sha256};
+        let encoded = serde_json::to_vec(parameters)
+            .map_err(|error| format!("could not encode scene plan identity: {error}"))?;
+        let digest = Sha256::digest(encoded);
+        let mut hash = String::with_capacity(7 + digest.len() * 2);
+        hash.push_str("sha256:");
+        for byte in digest {
+            use std::fmt::Write as _;
+            write!(&mut hash, "{byte:02x}").expect("writing to a String cannot fail");
+        }
+        Ok(hash)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -690,7 +733,10 @@ impl std::str::FromStr for TrackStat {
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GateDefinition {
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::render_wire::deserialize_gate_clauses"
+    )]
     pub all: Vec<GateClause>,
 }
 
@@ -732,6 +778,7 @@ pub struct RangeGate {
 pub struct PolygonGate {
     pub x: String,
     pub y: String,
+    #[serde(deserialize_with = "crate::render_wire::deserialize_gate_vertices")]
     pub vertices: Vec<[f64; 2]>,
 }
 
@@ -1408,5 +1455,35 @@ mod tests {
 
         let defaults = serde_urlencoded::from_str::<TrackingOverviewQuery>("").unwrap();
         assert_eq!(defaults, TrackingOverviewQuery::default());
+    }
+
+    #[test]
+    fn scene_plan_body_has_stable_content_identity_and_detects_mutation() {
+        let parameters = ScenePlanParameters {
+            authorities: Vec::new(),
+            recipe: None,
+            width: 640,
+            height: 480,
+            timepoint: Some(3),
+            orbit_x: 0,
+            orbit_y: 0,
+            zoom: 1.25,
+            orientation: Some([0.0, 0.0, 0.0, 1.0]),
+            focus_xyz: Some([0.25, 0.5, 0.75]),
+            levels: Some(vec![2, 1]),
+            excluded_channels: Some(vec![(7, 2)]),
+            isosurfaces: None,
+        };
+        let request = ScenePlanRequest::new(parameters.clone()).unwrap();
+        assert!(request.request_hash.starts_with("sha256:"));
+        assert_eq!(
+            ScenePlanRequest::new(parameters).unwrap().request_hash,
+            request.request_hash
+        );
+        request.validate_hash().unwrap();
+
+        let mut changed = request;
+        changed.parameters.width += 1;
+        assert!(changed.validate_hash().is_err());
     }
 }

@@ -422,6 +422,28 @@ fn spawn_socket_render(
     })
 }
 
+/// Replace one socket waiter as a single operation. Aborting a Tokio handle alone detaches work
+/// already admitted to the dispatcher; cancelling its pending job first also releases captured
+/// dataset leases and scene state before the next camera request is spawned.
+async fn replace_socket_render(
+    active: &mut Option<tokio::task::JoinHandle<()>>,
+    queue: &mpsc::Sender<RenderDispatchCommand>,
+    session_id: SessionId,
+    spawn: impl FnOnce() -> tokio::task::JoinHandle<()>,
+) {
+    if let Some(previous) = active.take() {
+        previous.abort();
+        // Await cancellation so the old waiter cannot enqueue after CancelPending. The dispatcher
+        // command then either drops its already-queued FrameJob (and leases) or is a no-op because
+        // the bounded Palace pass had already started.
+        let _ = previous.await;
+        let _ = queue
+            .send(RenderDispatchCommand::CancelPending(session_id))
+            .await;
+    }
+    *active = Some(spawn());
+}
+
 async fn send_socket_volume(
     socket: &mut WebSocket,
     request: &FrameRequest,
@@ -736,7 +758,7 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                     } else {
                         VolumeRenderWork::Present(request.render_intent)
                     };
-                    active = Some(spawn_socket_render(
+                    replace_socket_render(&mut active, &state.render_queue, session_id, || spawn_socket_render(
                         state.clone(),
                         session_id,
                         generation,
@@ -749,7 +771,7 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                         source_authorities,
                         None,
                         completed_tx.clone(),
-                    ));
+                    )).await;
                     continue;
                 }
                 Ok(crate::websocket_contract::InboundWebSocket::Closed) => break,
@@ -982,7 +1004,7 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                         {
                             break;
                         }
-                        active = Some(spawn_socket_render(
+                        replace_socket_render(&mut active, &state.render_queue, session_id, || spawn_socket_render(
                             state.clone(),
                             session_id,
                             generation,
@@ -995,7 +1017,7 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                             completion.source_authorities,
                             Some(PALACE_REFINEMENT_IDLE),
                             completed_tx.clone(),
-                        ));
+                        )).await;
                     }
                 }
                 Ok(RenderOutput::Refinement(refined)) => {
@@ -1027,7 +1049,7 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                         } else {
                             VolumeRenderWork::Refine
                         };
-                        active = Some(spawn_socket_render(
+                        replace_socket_render(&mut active, &state.render_queue, session_id, || spawn_socket_render(
                             state.clone(),
                             session_id,
                             generation,
@@ -1040,7 +1062,7 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                             completion.source_authorities,
                             None,
                             completed_tx.clone(),
-                        ));
+                        )).await;
                     }
                 }
                 #[cfg(test)]
@@ -1053,7 +1075,7 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                         && completion.refinement_passes == 0
                         && completion.request.render_intent == VolumeRenderIntent::Final
                     {
-                        active = Some(spawn_socket_render(
+                        replace_socket_render(&mut active, &state.render_queue, session_id, || spawn_socket_render(
                             state.clone(),
                             session_id,
                             generation,
@@ -1066,7 +1088,7 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                             completion.source_authorities,
                             None,
                             completed_tx.clone(),
-                        ));
+                        )).await;
                         continue;
                     }
                     if send_socket_error(&mut socket, Some(request_id), status, &message)
@@ -1180,6 +1202,9 @@ pub(super) async fn render_dispatcher(
                     } else {
                         pending.admit(job);
                     }
+                }
+                Some(RenderDispatchCommand::CancelPending(session_id)) => {
+                    pending.cancel(session_id);
                 }
                 Some(RenderDispatchCommand::Close(session_id)) => {
                     close_render_session(&mut latest_request, &mut pending, session_id);

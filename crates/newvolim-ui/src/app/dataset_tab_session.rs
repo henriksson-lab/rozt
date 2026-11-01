@@ -6,14 +6,14 @@
 
 use super::http_client::retire_source_stream;
 use super::{
-    spawn_local, AnnotationDomainStore, CancellationToken, DatasetResourcePool, DatasetTabId,
-    DatasetTabKey, DatasetWorkspace, DomainCommandIdentity, FeatureDomainStore,
-    MeasurementDomainStore, PlacementDomainStore, PresentationDomainStore, RenderStore,
-    SegmentationDomainStore, WorkspaceDomain,
+    spawn_local, AnnotationDomainStore, CancellationToken, DatasetTabId, DatasetTabKey,
+    DatasetWorkspace, DomainCommandIdentity, FeatureDomainStore, MeasurementDomainStore,
+    PlacementDomainStore, PresentationDomainStore, RenderStore, SegmentationDomainStore,
+    WorkspaceDomain,
 };
 use crate::catalog::CatalogDatasetKey;
 use crate::dataset_workspace::DatasetAuthority;
-use crate::lifecycle::CancellationSource;
+use crate::lifecycle::{CancellationSource, RequestToken, ResourceLifecycle};
 use leptos::prelude::*;
 use newvolim_protocol::{CanonicalDatasetId, PinnedDatasetVersion, TimeSelectionPolicy};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
@@ -22,6 +22,19 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 enum DatasetAuthorityState {
     Current,
     PublicationConflict,
+}
+
+#[derive(Default)]
+struct AnnotationMutationLanes(RefCell<HashMap<u64, Rc<futures::lock::Mutex<()>>>>);
+
+impl AnnotationMutationLanes {
+    fn lane(&self, layer: u64) -> Rc<futures::lock::Mutex<()>> {
+        self.0
+            .borrow_mut()
+            .entry(layer)
+            .or_insert_with(|| Rc::new(futures::lock::Mutex::new(())))
+            .clone()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -125,6 +138,19 @@ impl Default for DatasetTabRegistry {
 }
 
 impl DatasetTabRegistry {
+    pub fn rotate_connection_epoch(&self) {
+        self.staging.rotate_connection_epoch();
+        for owner in self.owners.values() {
+            owner.rotate_connection_epoch();
+        }
+    }
+
+    pub fn install_render_client(&self, client: newvolim_protocol::RenderClientId) {
+        self.staging.install_render_client(client);
+        for owner in self.owners.values() {
+            owner.install_render_client(client);
+        }
+    }
     pub fn owner_for_catalog(
         &self,
         origin: &str,
@@ -305,7 +331,7 @@ impl DatasetTabRegistry {
 
 pub(super) struct DatasetTabOwner {
     pub id: DatasetTabId,
-    render_client: Option<newvolim_protocol::RenderClientId>,
+    render_client: StoredValue<Option<newvolim_protocol::RenderClientId>>,
     pub workspace: DatasetWorkspace,
     pub annotations: AnnotationDomainStore,
     pub segmentation: SegmentationDomainStore,
@@ -315,14 +341,15 @@ pub(super) struct DatasetTabOwner {
     pub presentation: PresentationDomainStore,
     pub render: RenderStore,
     pub runtime: DatasetRuntimeStore,
-    image_resources: StoredValue<DatasetResourcePool>,
     request_scope: RefCell<CancellationSource>,
     authority_state: StoredValue<DatasetAuthorityState>,
+    resource_requests: RefCell<HashMap<&'static str, ResourceLifecycle<()>>>,
+    annotation_writes: AnnotationMutationLanes,
 }
 
 impl DatasetTabOwner {
     pub fn render_client(&self) -> Option<newvolim_protocol::RenderClientId> {
-        self.render_client
+        self.render_client.get_value()
     }
 
     pub fn has_dirty_annotations(&self) -> bool {
@@ -343,7 +370,7 @@ impl DatasetTabOwner {
         );
         Self {
             id,
-            render_client: crate::api::render_client(),
+            render_client: StoredValue::new(crate::api::render_client()),
             workspace,
             annotations: AnnotationDomainStore::new(DomainCommandIdentity {
                 workspace: workspace_identity,
@@ -356,9 +383,10 @@ impl DatasetTabOwner {
             presentation: PresentationDomainStore::new(),
             render: RenderStore::new(),
             runtime: DatasetRuntimeStore::new(),
-            image_resources: StoredValue::new(DatasetResourcePool::default()),
             request_scope: RefCell::new(CancellationSource::new()),
             authority_state: StoredValue::new(DatasetAuthorityState::Current),
+            resource_requests: RefCell::new(HashMap::new()),
+            annotation_writes: AnnotationMutationLanes::default(),
         }
     }
 
@@ -368,6 +396,36 @@ impl DatasetTabOwner {
 
     pub fn request_token(&self) -> CancellationToken {
         self.request_scope.borrow().token()
+    }
+    pub fn begin_resource_request(&self, kind: &'static str) -> RequestToken {
+        let mut requests = self.resource_requests.borrow_mut();
+        requests
+            .entry(kind)
+            .or_default()
+            .request((), "dataset-metadata")
+    }
+    pub fn accepts_resource_request(&self, kind: &'static str, token: RequestToken) -> bool {
+        self.authority_current()
+            && self
+                .resource_requests
+                .borrow()
+                .get(kind)
+                .is_some_and(|lifecycle| lifecycle.accepts(token, &()))
+    }
+    pub fn annotation_write_lock(&self, layer: u64) -> Rc<futures::lock::Mutex<()>> {
+        self.annotation_writes.lane(layer)
+    }
+
+    fn rotate_connection_epoch(&self) {
+        self.request_scope.borrow().cancel();
+        self.render.cancel_async_presentations();
+        self.retire_workspace_streams(None);
+        *self.request_scope.borrow_mut() = CancellationSource::new();
+        self.render_client.set_value(None);
+    }
+
+    fn install_render_client(&self, client: newvolim_protocol::RenderClientId) {
+        self.render_client.set_value(Some(client));
     }
 
     pub fn authority_current(&self) -> bool {
@@ -392,23 +450,15 @@ impl DatasetTabOwner {
         }
     }
 
-    pub(super) fn cache_image_descriptor(
-        &self,
-        descriptor: crate::api::DatasetImageDescriptor,
-    ) -> Option<super::DatasetResourceKey> {
-        self.image_resources
-            .try_update_value(|pool| pool.bind(self.id.authority.clone(), descriptor))
-            .flatten()
-    }
-
     pub fn accepts(&self, id: &DatasetTabId, token: &CancellationToken) -> bool {
         self.authority_current() && &self.id == id && !token.cancelled()
     }
 
     fn retire_workspace_streams(&self, through_generation: Option<u64>) {
-        if let (Some(workspace), Some(render_client)) =
-            (self.workspace.identity.get_untracked(), self.render_client)
-        {
+        if let (Some(workspace), Some(render_client)) = (
+            self.workspace.identity.get_untracked(),
+            self.render_client.get_value(),
+        ) {
             let origin = self.id.authority.origin.clone();
             let dataset = self.id.authority.dataset_id.as_str().to_owned();
             let stream = newvolim_protocol::RenderStreamId::workspace_volume(workspace.token);
@@ -437,6 +487,18 @@ impl DatasetTabOwner {
         self.retire_workspace_streams(Some(generation));
         self.runtime.apply(DatasetRuntimeCommand::TilesInvalidated);
         *self.request_scope.borrow_mut() = CancellationSource::new();
+    }
+}
+
+#[cfg(test)]
+mod mutation_lane_tests {
+    use super::AnnotationMutationLanes;
+    use std::rc::Rc;
+    #[test]
+    fn writes_to_one_layer_share_exactly_one_ordering_lane() {
+        let lanes = AnnotationMutationLanes::default();
+        assert!(Rc::ptr_eq(&lanes.lane(7), &lanes.lane(7)));
+        assert!(!Rc::ptr_eq(&lanes.lane(7), &lanes.lane(8)));
     }
 }
 

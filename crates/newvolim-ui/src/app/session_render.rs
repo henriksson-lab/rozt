@@ -42,30 +42,36 @@ fn scene_plan_target(
     recipe: &TileDisplayRecipe,
     authorities: &[newvolim_protocol::LayerSourceAuthority],
     timepoint: u32,
-) -> Result<api::RouteTarget<newvolim_api_contracts::endpoints::LegacyPortablePlan>, String> {
-    api::route_target::<newvolim_api_contracts::endpoints::LegacyPortablePlan>(
+) -> Result<
+    (
+        api::RouteTarget<newvolim_api_contracts::endpoints::LegacyPortablePlan>,
+        newvolim_protocol::ScenePlanRequest,
+    ),
+    String,
+> {
+    let target = api::route_target::<newvolim_api_contracts::endpoints::LegacyPortablePlan>(
         origin,
         &newvolim_api_contracts::endpoints::DatasetPath {
             dataset: dataset.to_owned(),
         },
-        &newvolim_protocol::ScenePlanQuery {
-            authorities: newvolim_protocol::QueryValueV1(authorities.to_vec()),
-            recipe: Some(newvolim_protocol::QueryValueV1(recipe.clone())),
-            width,
-            height,
-            timepoint: Some(timepoint),
-            orbit_x: 0,
-            orbit_y: 0,
-            zoom,
-            orientation: Some(newvolim_protocol::QueryValueV1(orientation)),
-            focus_xyz: focus_xyz.map(newvolim_protocol::QueryValueV1),
-            levels: levels.map(|values| newvolim_protocol::QueryValueV1(values.to_vec())),
-            excluded_channels: (!excluded_channels.is_empty())
-                .then(|| newvolim_protocol::QueryValueV1(excluded_channels.to_vec())),
-            isosurfaces: (!isosurfaces.is_empty())
-                .then(|| newvolim_protocol::QueryValueV1(isosurfaces.to_vec())),
-        },
-    )
+        &newvolim_protocol::NoParameters {},
+    )?;
+    let body = newvolim_protocol::ScenePlanRequest::new(newvolim_protocol::ScenePlanParameters {
+        authorities: authorities.to_vec(),
+        recipe: Some(recipe.clone()),
+        width,
+        height,
+        timepoint: Some(timepoint),
+        orbit_x: 0,
+        orbit_y: 0,
+        zoom,
+        orientation: Some(orientation),
+        focus_xyz,
+        levels: levels.map(<[u32]>::to_vec),
+        excluded_channels: (!excluded_channels.is_empty()).then(|| excluded_channels.to_vec()),
+        isosurfaces: (!isosurfaces.is_empty()).then(|| isosurfaces.to_vec()),
+    })?;
+    Ok((target, body))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -811,7 +817,7 @@ impl Session {
             .into_iter()
             .map(|((layer, channel), value)| (layer, channel, value))
             .collect::<Vec<_>>();
-        let plan_target = scene_plan_target(
+        let (plan_target, plan_body) = scene_plan_target(
             origin,
             dataset,
             width,
@@ -826,7 +832,7 @@ impl Session {
             &authorities,
             timepoint,
         )?;
-        let plan: ScenePlan = get_route(&plan_target)
+        let plan: ScenePlan = post_route(&plan_target, &plan_body)
             .await
             .map_err(|error| error.to_string())?;
         if !self.accepts_workspace_request(&identity) {
@@ -986,7 +992,7 @@ impl Session {
                                     plan.levels
                                 )
                             })?;
-                    let target = scene_plan_target(
+                    let (target, body) = scene_plan_target(
                         origin,
                         dataset,
                         width,
@@ -1001,7 +1007,7 @@ impl Session {
                         &authorities,
                         timepoint,
                     )?;
-                    let plan: ScenePlan = get_route(&target)
+                    let plan: ScenePlan = post_route(&target, &body)
                         .await
                         .map_err(|error| error.to_string())?;
                     if !self.accepts_workspace_request(&identity) {

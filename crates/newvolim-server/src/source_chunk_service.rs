@@ -838,12 +838,10 @@ mod tests {
         )
         .unwrap();
         crate::REQUEST_VIEW_SCOPE.sync_scope(Some(scope), || {
-            let first = newvolim_protocol::RenderClientId::new(
-                std::num::NonZeroU64::new(1).unwrap(),
-            );
-            let second = newvolim_protocol::RenderClientId::new(
-                std::num::NonZeroU64::new(2).unwrap(),
-            );
+            let first =
+                newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::new(1).unwrap());
+            let second =
+                newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::new(2).unwrap());
             let stream = RenderStreamId::pane(0);
             let first_lease = scheduler.begin(&selector, first, stream, 1).unwrap();
             let second_lease = scheduler.begin(&selector, second, stream, 1).unwrap();

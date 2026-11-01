@@ -106,6 +106,13 @@ pub struct JobStore {
     batch_capacity_claims: Arc<Mutex<HashMap<String, String>>>,
 }
 
+#[derive(Clone)]
+enum TerminalProjection {
+    Succeeded,
+    Cancelled,
+    Lost(String),
+}
+
 impl JobStore {
     const MAX_ACTIVE_JOBS_PER_SUBMITTER: usize = 64;
     const MAX_ACTIVE_JOBS_GLOBAL: usize = 1024;
@@ -2429,12 +2436,12 @@ impl JobStore {
         Ok(details)
     }
 
-    pub fn clear_completed(
-        &self,
-        expected: &[JobDetail],
-    ) -> Result<(String, Vec<JobDetail>, Vec<PathBuf>), String> {
+    /// Persist the cross-store clear authority before the audit database is changed. The caller
+    /// may now commit tombstones bearing this ID, after which `commit_prepared_clear` makes the
+    /// jobs invisible. Recovery compares both durable stores by the same ID.
+    pub fn prepare_clear(&self, expected: &[JobDetail]) -> Result<String, String> {
         if expected.is_empty() {
-            return Ok((String::new(), Vec::new(), Vec::new()));
+            return Ok(String::new());
         }
         {
             let jobs = self.lock()?;
@@ -2451,22 +2458,12 @@ impl JobStore {
             }
         }
 
-        let retired_root = self.root.join(".cleared");
-        fs::create_dir_all(&retired_root)
-            .map_err(|error| format!("create retired job directory: {error}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&retired_root, fs::Permissions::from_mode(0o700))
-                .map_err(|error| format!("secure retired job directory: {error}"))?;
-        }
-
         let clear_intents = self.root.join("clear-intents");
         fs::create_dir_all(&clear_intents)
             .map_err(|error| format!("create clear-intent directory: {error}"))?;
         let clear_id = Uuid::new_v4().to_string();
         let clear_intent_path = clear_intents.join(format!("{clear_id}.json"));
-        let mut clear_intent = DurableClearIntent {
+        let clear_intent = DurableClearIntent {
             id: clear_id,
             job_ids: expected
                 .iter()
@@ -2476,10 +2473,91 @@ impl JobStore {
             phase: DurableClearPhase::Prepared,
         };
         write_json_atomic(&clear_intent_path, &clear_intent)?;
-        // The route records every audit tombstone before entering this authority. Persist that
-        // cross-store commit point before any directory becomes invisible.
+        Ok(clear_intent.id)
+    }
+
+    pub fn abort_prepared_clear(&self, clear_id: &str) -> Result<(), String> {
+        validate_store_id(clear_id)?;
+        let path = self
+            .root
+            .join("clear-intents")
+            .join(format!("{clear_id}.json"));
+        let intent: DurableClearIntent = read_json(&path)?;
+        if intent.phase != DurableClearPhase::Prepared {
+            return Err("cannot abort a clear after tombstones committed".into());
+        }
+        remove_file_durable(&path).map_err(|error| format!("remove aborted clear intent: {error}"))
+    }
+
+    pub fn commit_prepared_clear(
+        &self,
+        clear_id: &str,
+        expected: &[JobDetail],
+    ) -> Result<(String, Vec<JobDetail>, Vec<PathBuf>), String> {
+        if expected.is_empty() || clear_id.is_empty() {
+            return Ok((String::new(), Vec::new(), Vec::new()));
+        }
+        validate_store_id(clear_id)?;
+        let clear_intent_path = self
+            .root
+            .join("clear-intents")
+            .join(format!("{clear_id}.json"));
+        let mut clear_intent: DurableClearIntent = read_json(&clear_intent_path)?;
+        let expected_ids = expected
+            .iter()
+            .map(|detail| detail.summary.id.clone())
+            .collect::<Vec<_>>();
+        if clear_intent.id != clear_id || clear_intent.job_ids != expected_ids {
+            return Err("prepared clear does not match the requested jobs".into());
+        }
+        {
+            let jobs = self.lock()?;
+            for detail in expected {
+                let current = jobs
+                    .get(&detail.summary.id)
+                    .ok_or_else(|| format!("job {} disappeared before clear", detail.summary.id))?;
+                if !current.summary.state.terminal() || current.summary != detail.summary {
+                    return Err(format!(
+                        "job {} changed before its durable clear committed",
+                        detail.summary.id
+                    ));
+                }
+            }
+        }
+        if !matches!(
+            clear_intent.phase,
+            DurableClearPhase::Prepared | DurableClearPhase::Tombstoned
+        ) {
+            return Err("clear intent is already past tombstone admission".into());
+        }
         clear_intent.phase = DurableClearPhase::Tombstoned;
         write_json_atomic(&clear_intent_path, &clear_intent)?;
+
+        // Keep the authoritative live projection locked across retirement. Once Retired is
+        // durable there must be no fallible lock acquisition that could tempt a filesystem
+        // rollback into disagreement with the journal.
+        let mut jobs = self.lock()?;
+        for detail in expected {
+            let current = jobs.get(&detail.summary.id).ok_or_else(|| {
+                format!("job {} disappeared before retirement", detail.summary.id)
+            })?;
+            if !current.summary.state.terminal() || current.summary != detail.summary {
+                return Err(format!(
+                    "job {} changed before retirement",
+                    detail.summary.id
+                ));
+            }
+        }
+
+        let retired_root = self.root.join(".cleared");
+        fs::create_dir_all(&retired_root)
+            .map_err(|error| format!("create retired job directory: {error}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&retired_root, fs::Permissions::from_mode(0o700))
+                .map_err(|error| format!("secure retired job directory: {error}"))?;
+        }
 
         let mut cleared = Vec::with_capacity(expected.len());
         let mut retired = Vec::with_capacity(expected.len());
@@ -2491,7 +2569,9 @@ impl JobStore {
                 for (original, staged) in retired.iter().rev() {
                     let _ = fs::rename(staged, original);
                 }
-                let _ = remove_file_durable(&clear_intent_path);
+                // Tombstones already committed in the audit store.  Keep the Tombstoned
+                // coordinator record so this exact operation, rather than an inverse guess,
+                // is resumed live or after restart.
                 return Err(format!("retire job {id}: {error}"));
             }
             retired.push((directory, retired_directory));
@@ -2502,27 +2582,82 @@ impl JobStore {
         clear_intent.phase = DurableClearPhase::Retired;
         write_json_atomic(&clear_intent_path, &clear_intent)?;
 
-        {
-            let mut jobs = match self.lock() {
-                Ok(jobs) => jobs,
-                Err(error) => {
-                    for (original, staged) in retired.iter().rev() {
-                        let _ = fs::rename(staged, original);
-                    }
-                    let _ = remove_file_durable(&clear_intent_path);
-                    return Err(error);
-                }
-            };
-            for detail in &cleared {
-                jobs.remove(&detail.summary.id);
-            }
+        for detail in &cleared {
+            jobs.remove(&detail.summary.id);
         }
+        drop(jobs);
         self.notify();
         Ok((
             clear_intent.id,
             cleared,
             retired.into_iter().map(|(_, staged)| staged).collect(),
         ))
+    }
+
+    pub fn prepared_clear_intents(&self) -> Result<Vec<(String, Vec<String>)>, String> {
+        let directory = self.root.join("clear-intents");
+        let Ok(entries) = fs::read_dir(directory) else {
+            return Ok(Vec::new());
+        };
+        let mut prepared = Vec::new();
+        for entry in entries.flatten().filter(|entry| {
+            entry.path().extension().and_then(|value| value.to_str()) == Some("json")
+        }) {
+            let intent: DurableClearIntent = read_json(&entry.path())?;
+            if intent.phase == DurableClearPhase::Prepared {
+                prepared.push((intent.id, intent.job_ids));
+            }
+        }
+        Ok(prepared)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_prepared_clear_fixture(
+        &self,
+        clear_id: &str,
+        job_ids: Vec<String>,
+    ) -> Result<(), String> {
+        validate_store_id(clear_id)?;
+        let path = self
+            .root
+            .join("clear-intents")
+            .join(format!("{clear_id}.json"));
+        write_json_atomic(
+            &path,
+            &DurableClearIntent {
+                id: clear_id.into(),
+                job_ids,
+                created_at_ms: now_ms(),
+                phase: DurableClearPhase::Prepared,
+            },
+        )
+    }
+
+    pub fn resume_prepared_clear(
+        &self,
+        clear_id: &str,
+    ) -> Result<(String, Vec<JobDetail>, Vec<PathBuf>), String> {
+        let intent_path = self
+            .root
+            .join("clear-intents")
+            .join(format!("{clear_id}.json"));
+        let intent: DurableClearIntent = read_json(&intent_path)?;
+        if intent.phase == DurableClearPhase::Retired {
+            return Ok((
+                intent.id,
+                Vec::new(),
+                intent
+                    .job_ids
+                    .iter()
+                    .map(|id| self.root.join(".cleared").join(id))
+                    .collect(),
+            ));
+        }
+        let mut expected = Vec::with_capacity(intent.job_ids.len());
+        for id in &intent.job_ids {
+            expected.push(self.detail(id)?);
+        }
+        self.commit_prepared_clear(clear_id, &expected)
     }
 
     /// Complete the asynchronous purge half of a clear transaction. Retired directories are
@@ -4283,7 +4418,7 @@ impl JobStore {
         Ok(())
     }
 
-    pub(super) fn recover_clear_intents(&self) -> Result<(), String> {
+    pub(crate) fn recover_clear_intents(&self) -> Result<(), String> {
         let intents = self.root.join("clear-intents");
         let Ok(entries) = fs::read_dir(&intents) else {
             return Ok(());
@@ -4321,6 +4456,12 @@ impl JobStore {
                     "quarantined clear intent with invalid identity {}",
                     path.display()
                 );
+                continue;
+            }
+            // Prepared means the audit transaction has not been proven.  It must remain
+            // visible until the cross-store coordinator either finds matching tombstones or
+            // aborts it; retiring here would recreate the original split-brain bug.
+            if intent.phase == DurableClearPhase::Prepared {
                 continue;
             }
             for id in &intent.job_ids {
@@ -4451,7 +4592,7 @@ impl JobStore {
                 })
             })
             .unwrap_or(false);
-        let result = if !cancelling
+        let projection = if !cancelling
             && terminal
                 .as_ref()
                 .ok()
@@ -4459,20 +4600,15 @@ impl JobStore {
                 .and_then(Value::as_str)
                 .is_some_and(|outcome| outcome == "succeeded" || outcome == "review")
         {
-            self.finish_succeeded_from_result(&id)
+            TerminalProjection::Succeeded
+        } else if cancelling {
+            TerminalProjection::Cancelled
         } else {
-            if cancelling {
-                self.complete_cancellation(&id)
-            } else {
-                self.finish_lost(
-                    &id,
-                    "Reattached local process ended without terminal evidence",
-                )
-            }
+            TerminalProjection::Lost(
+                "Reattached local process ended without terminal evidence".into(),
+            )
         };
-        if let Err(error) = result {
-            let _ = append_text(&self.root.join(&id).join("stderr.log"), &(error + "\n"));
-        }
+        self.retry_terminal_projection(&id, projection).await;
     }
 
     /// Drive a durable cancellation intent until the backend has actually exited.  Retrying is
@@ -4501,7 +4637,8 @@ impl JobStore {
             }
             match backend.poll(&handle) {
                 Ok(BackendState::Exited) => {
-                    let _ = self.complete_cancellation(&id);
+                    self.retry_terminal_projection(&id, TerminalProjection::Cancelled)
+                        .await;
                     return;
                 }
                 Ok(BackendState::Running) => {
@@ -4529,6 +4666,42 @@ impl JobStore {
             let shift = intent.attempts.min(4);
             let delay_ms = 250_u64.saturating_mul(1_u64 << shift).min(5_000);
             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
+    }
+
+    /// Terminal evidence is durable, therefore projection into the in-memory summary must be
+    /// retried live until it succeeds or another actor has already made the job terminal.  A
+    /// transient filesystem/lock failure can no longer strand a completed backend indefinitely.
+    async fn retry_terminal_projection(&self, id: &str, projection: TerminalProjection) {
+        let mut attempts = 0_u32;
+        loop {
+            let already_terminal = self
+                .lock()
+                .ok()
+                .and_then(|jobs| jobs.get(id).map(|job| job.summary.state.terminal()))
+                .unwrap_or(true);
+            if already_terminal {
+                return;
+            }
+            let result = match &projection {
+                TerminalProjection::Succeeded => self.finish_succeeded_from_result(id),
+                TerminalProjection::Cancelled => self.complete_cancellation(id),
+                TerminalProjection::Lost(message) => self.finish_lost(id, message),
+            };
+            match result {
+                Ok(()) => return,
+                Err(error) => {
+                    attempts = attempts.saturating_add(1);
+                    let _ = append_text(
+                        &self.root.join(id).join("stderr.log"),
+                        &format!(
+                            "terminal projection attempt {attempts} failed; retrying: {error}\n"
+                        ),
+                    );
+                    let delay_ms = 100_u64.saturating_mul(1_u64 << attempts.min(6)).min(5_000);
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+            }
         }
     }
 

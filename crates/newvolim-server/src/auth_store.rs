@@ -70,6 +70,75 @@ impl BoundedRateRegistry {
     }
 }
 
+fn table_columns(connection: &Connection, table: &str) -> Result<Vec<String>, String> {
+    if !matches!(table, "users" | "sessions" | "job_tombstones") {
+        return Err(format!("refusing to inspect unknown auth table {table}"));
+    }
+    let mut statement = connection
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|error| format!("inspect {table} schema: {error}"))?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|error| format!("query {table} schema: {error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("read {table} schema: {error}"))?;
+    Ok(columns)
+}
+
+/// Apply old-database upgrades only after proving which columns are absent, then verify the final
+/// schema before startup continues. This distinguishes an expected upgrade from corruption or an
+/// I/O failure instead of treating every ALTER error as "already applied".
+fn migrate_auth_schema(connection: &mut Connection) -> Result<(), String> {
+    let transaction = connection
+        .transaction()
+        .map_err(|error| format!("begin auth schema migration: {error}"))?;
+    for (table, column, declaration) in [
+        ("sessions", "csrf_hash", "csrf_hash TEXT"),
+        ("users", "readonly", "readonly INTEGER NOT NULL DEFAULT 0"),
+        (
+            "job_tombstones",
+            "clear_id",
+            "clear_id TEXT NOT NULL DEFAULT ''",
+        ),
+    ] {
+        if !table_columns(&transaction, table)?
+            .iter()
+            .any(|present| present == column)
+        {
+            transaction
+                .execute(&format!("ALTER TABLE {table} ADD COLUMN {declaration}"), [])
+                .map_err(|error| format!("migrate {table}.{column}: {error}"))?;
+        }
+    }
+    for (table, required) in [
+        (
+            "users",
+            &["username", "password_hash", "enabled", "readonly"][..],
+        ),
+        (
+            "sessions",
+            &["token_hash", "username", "expires_at_ms", "csrf_hash"][..],
+        ),
+        (
+            "job_tombstones",
+            &["job_id", "clear_id", "definition_id", "actor"][..],
+        ),
+    ] {
+        let columns = table_columns(&transaction, table)?;
+        if let Some(missing) = required
+            .iter()
+            .find(|name| !columns.iter().any(|c| c == **name))
+        {
+            return Err(format!(
+                "auth schema verification failed: {table}.{missing} is missing"
+            ));
+        }
+    }
+    transaction
+        .commit()
+        .map_err(|error| format!("commit auth schema migration: {error}"))
+}
+
 /// The authenticated actor of a request, as the access gate resolved it.
 #[derive(Clone, Debug)]
 pub struct Identity(pub String);
@@ -165,7 +234,7 @@ impl AuthStore {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("create auth directory {}: {error}", parent.display()))?;
         }
-        let connection = Connection::open(path)
+        let mut connection = Connection::open(path)
             .map_err(|error| format!("open auth database {}: {error}", path.display()))?;
         connection
             .execute_batch(
@@ -193,6 +262,7 @@ impl AuthStore {
                  );
                  CREATE TABLE IF NOT EXISTS job_tombstones (
                    job_id TEXT PRIMARY KEY,
+                   clear_id TEXT NOT NULL DEFAULT '',
                    definition_id TEXT NOT NULL,
                    submitter TEXT NOT NULL,
                    actor TEXT NOT NULL,
@@ -204,12 +274,7 @@ impl AuthStore {
                  );",
             )
             .map_err(|error| format!("initialize auth database: {error}"))?;
-        // Databases created before CSRF enforcement or read-only accounts remain usable.
-        let _ = connection.execute("ALTER TABLE sessions ADD COLUMN csrf_hash TEXT", []);
-        let _ = connection.execute(
-            "ALTER TABLE users ADD COLUMN readonly INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
+        migrate_auth_schema(&mut connection)?;
         let store = Self {
             connection: Arc::new(Mutex::new(connection)),
             required,
@@ -257,12 +322,22 @@ impl AuthStore {
         Ok(())
     }
 
-    pub fn record_job_tombstone(&self, detail: &JobDetail, actor: &str) -> Result<(), String> {
-        self.record_job_tombstones(std::slice::from_ref(detail), actor)
+    pub fn record_job_tombstone(
+        &self,
+        clear_id: &str,
+        detail: &JobDetail,
+        actor: &str,
+    ) -> Result<(), String> {
+        self.record_job_tombstones(clear_id, std::slice::from_ref(detail), actor)
     }
 
     /// Record a bulk clear with one SQLite commit instead of two commits per job.
-    pub fn record_job_tombstones(&self, details: &[JobDetail], actor: &str) -> Result<(), String> {
+    pub fn record_job_tombstones(
+        &self,
+        clear_id: &str,
+        details: &[JobDetail],
+        actor: &str,
+    ) -> Result<(), String> {
         if details.is_empty() {
             return Ok(());
         }
@@ -274,11 +349,11 @@ impl AuthStore {
             let mut tombstone = transaction
                 .prepare(
                     "INSERT INTO job_tombstones(
-                        job_id,definition_id,submitter,actor,submitted_at_ms,finished_at_ms,
+                        job_id,clear_id,definition_id,submitter,actor,submitted_at_ms,finished_at_ms,
                         outcome,output_json,cleared_at_ms
-                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
                      ON CONFLICT(job_id) DO UPDATE SET
-                        actor=excluded.actor,outcome=excluded.outcome,output_json=excluded.output_json,
+                        clear_id=excluded.clear_id,actor=excluded.actor,outcome=excluded.outcome,output_json=excluded.output_json,
                         cleared_at_ms=excluded.cleared_at_ms",
                 )
                 .map_err(|error| format!("prepare job tombstones: {error}"))?;
@@ -297,6 +372,7 @@ impl AuthStore {
                 tombstone
                     .execute(params![
                         detail.summary.id,
+                        clear_id,
                         detail.summary.definition_id,
                         detail.summary.submitter,
                         actor,
@@ -318,28 +394,21 @@ impl AuthStore {
             .map_err(|error| format!("commit job tombstones: {error}"))
     }
 
-    pub fn remove_job_tombstones<'a>(
-        &self,
-        ids: impl IntoIterator<Item = &'a str>,
-    ) -> Result<(), String> {
-        let mut connection = self.connection()?;
-        let transaction = connection
-            .transaction()
-            .map_err(|error| format!("begin tombstone rollback: {error}"))?;
-        for id in ids {
-            transaction
-                .execute("DELETE FROM job_tombstones WHERE job_id = ?1", params![id])
-                .map_err(|error| format!("roll back job tombstone {id}: {error}"))?;
-            transaction
-                .execute(
-                    "DELETE FROM audit_events WHERE action = 'job.clear' AND subject = ?1",
-                    params![id],
-                )
-                .map_err(|error| format!("roll back job clear audit {id}: {error}"))?;
-        }
-        transaction
-            .commit()
-            .map_err(|error| format!("commit tombstone rollback: {error}"))
+    pub fn clear_tombstones_match(&self, clear_id: &str, ids: &[String]) -> Result<bool, String> {
+        let connection = self.connection()?;
+        let mut statement = connection
+            .prepare("SELECT job_id FROM job_tombstones WHERE clear_id = ?1 ORDER BY job_id")
+            .map_err(|error| format!("prepare clear tombstone lookup: {error}"))?;
+        let rows = statement
+            .query_map(params![clear_id], |row| row.get::<_, String>(0))
+            .map_err(|error| format!("query clear tombstones: {error}"))?;
+        let mut actual = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("read clear tombstones: {error}"))?;
+        let mut expected = ids.to_vec();
+        actual.sort();
+        expected.sort();
+        Ok(actual == expected)
     }
 
     pub fn add_user(&self, username: &str, password: &str, readonly: bool) -> Result<(), String> {
@@ -764,6 +833,11 @@ impl AuthStore {
         source: &str,
     ) -> Result<(AuthSession, Vec<String>), String> {
         let principal = self.principal(headers)?;
+        // Complete every fallible database read before minting a browser capability. Otherwise a
+        // transient SQLite failure could return no Set-Cookie while retaining an unreachable view
+        // scope in memory until expiry.
+        let guest_available = self.guest_available()?;
+        let no_accounts = self.no_accounts()?;
         let authority = principal
             .as_ref()
             .map(|principal| format!("user:{}", principal.username))
@@ -789,8 +863,8 @@ impl AuthStore {
                 authenticated: principal.is_some(),
                 readonly: principal.as_ref().is_some_and(|p| p.readonly),
                 username: principal.map(|p| p.username),
-                guest_available: self.guest_available()?,
-                no_accounts: self.no_accounts()?,
+                guest_available,
+                no_accounts,
                 view_session,
                 render_client: Self::issue_render_client(),
             },
@@ -969,6 +1043,58 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = AuthStore::open(&root.path().join("auth.sqlite3"), required, false, 1).unwrap();
         (root, store)
+    }
+
+    #[test]
+    fn legacy_auth_schema_is_transactionally_migrated_and_verified() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("legacy.sqlite3");
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE users(
+                    username TEXT PRIMARY KEY,password_hash TEXT NOT NULL,enabled INTEGER NOT NULL,
+                    created_at_ms INTEGER NOT NULL,updated_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE sessions(
+                    token_hash TEXT PRIMARY KEY,username TEXT NOT NULL,expires_at_ms INTEGER NOT NULL,
+                    created_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE job_tombstones(
+                    job_id TEXT PRIMARY KEY,definition_id TEXT NOT NULL,submitter TEXT NOT NULL,
+                    actor TEXT NOT NULL,submitted_at_ms INTEGER NOT NULL,finished_at_ms INTEGER,
+                    outcome TEXT NOT NULL,output_json TEXT NOT NULL,cleared_at_ms INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+        drop(connection);
+
+        let store = AuthStore::open(&path, false, false, 1).unwrap();
+        let connection = store.connection().unwrap();
+        assert!(table_columns(&connection, "users")
+            .unwrap()
+            .contains(&"readonly".into()));
+        assert!(table_columns(&connection, "sessions")
+            .unwrap()
+            .contains(&"csrf_hash".into()));
+        assert!(table_columns(&connection, "job_tombstones")
+            .unwrap()
+            .contains(&"clear_id".into()));
+    }
+
+    #[test]
+    fn anonymous_bootstrap_failure_does_not_issue_an_unreachable_view() {
+        let (_root, store) = store(true);
+        store
+            .connection()
+            .unwrap()
+            .execute("DROP TABLE users", [])
+            .unwrap();
+        let before = store.view_sessions.lock().unwrap().len();
+        assert!(store
+            .session_with_cookie_at_source(&HeaderMap::new(), "test-source")
+            .is_err());
+        assert_eq!(store.view_sessions.lock().unwrap().len(), before);
     }
 
     /// Request headers carrying a login's cookies, as a browser would send them back.

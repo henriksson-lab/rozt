@@ -28,6 +28,9 @@ impl Session {
         let Some(request_identity) = self.workspace_request_identity() else {
             return;
         };
+        let Some(resource_token) = self.begin_workspace_resource("features") else {
+            return;
+        };
         let target =
             match api::features_target(&request_identity.origin, &request_identity.route_name) {
                 Ok(target) => target,
@@ -39,7 +42,13 @@ impl Session {
         spawn_local(async move {
             match get_route(&target).await {
                 Ok(manifest) => {
-                    if !self.accepts_workspace_metadata(&request_identity) {
+                    if !self.accepts_workspace_metadata(&request_identity)
+                        || !self.accepts_workspace_resource(
+                            &request_identity,
+                            "features",
+                            resource_token,
+                        )
+                    {
                         return;
                     }
                     self.feature_store().dispatch_domain(
@@ -232,7 +241,13 @@ impl Session {
                     self.refresh_segment_maps(false);
                     self.refresh_segmentation_trash();
                     request_animation_frame(move || {
-                        if self.accepts_workspace_metadata(&request_identity) {
+                        if self.accepts_workspace_metadata(&request_identity)
+                            && self.accepts_workspace_resource(
+                                &request_identity,
+                                "features",
+                                resource_token,
+                            )
+                        {
                             self.measurement_store()
                                 .apply(super::MeasurementCommand::FeatureLoadFinished);
                             self.update_busy();
@@ -241,7 +256,13 @@ impl Session {
                     });
                 }
                 Err(message) => {
-                    if self.accepts_workspace_metadata(&request_identity) {
+                    if self.accepts_workspace_metadata(&request_identity)
+                        && self.accepts_workspace_resource(
+                            &request_identity,
+                            "features",
+                            resource_token,
+                        )
+                    {
                         self.measurement_store()
                             .apply(super::MeasurementCommand::FeatureLoadFinished);
                         self.update_busy();

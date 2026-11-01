@@ -10,9 +10,9 @@ use super::{
     scene_mutation::{
         SceneMutation, SceneMutationCompletion, SceneMutationCoordinator, SceneMutationTicket,
     },
-    CachedVolumeFrame, RawChunkCache, RawLabelTileCache, RawSourcePlanCache, Socket,
-    VolumeInteractionProfile, VolumeInteractionTelemetry, VolumePresentationKey, VolumeProfileKey,
-    VolumeRequestStart, CHUNK_CACHE_WORDS, INTERACTION_SCALE_RANGE, RAW_CHUNK_CACHE_BYTES,
+    CachedVolumeFrame, Socket, VolumeInteractionProfile, VolumeInteractionTelemetry,
+    VolumePresentationKey, VolumeProfileKey, VolumeRequestStart, CHUNK_CACHE_WORDS,
+    INTERACTION_SCALE_RANGE,
 };
 
 #[derive(Clone, Copy)]
@@ -46,9 +46,6 @@ pub(super) struct RenderStore {
     settings_inflight: StoredValue<bool>,
     settings_dirty: StoredValue<Option<SceneSettings>>,
     chunk_cache: StoredValue<Option<newvolim_residency::ChunkCache>>,
-    raw_chunk_cache: StoredValue<RawChunkCache, LocalStorage>,
-    label_tile_cache: StoredValue<RawLabelTileCache, LocalStorage>,
-    source_plan_cache: StoredValue<RawSourcePlanCache, LocalStorage>,
     volume_canvas: NodeRef<leptos::html::Canvas>,
     volume_server_canvas: NodeRef<leptos::html::Canvas>,
     volume_pane: NodeRef<leptos::html::Div>,
@@ -361,15 +358,6 @@ impl RenderStore {
     pub(super) fn volume_request_start(self) -> Option<VolumeRequestStart> {
         self.volume_request_start.get_value()
     }
-    pub(super) fn raw_chunk_cache(self) -> RawChunkCache {
-        self.raw_chunk_cache.get_value()
-    }
-    pub(super) fn label_tile_cache(self) -> RawLabelTileCache {
-        self.label_tile_cache.get_value()
-    }
-    pub(super) fn source_plan_cache(self) -> RawSourcePlanCache {
-        self.source_plan_cache.get_value()
-    }
     pub(super) fn volume_canvas(self) -> NodeRef<leptos::html::Canvas> {
         self.volume_canvas
     }
@@ -415,9 +403,6 @@ impl RenderStore {
             chunk_cache: StoredValue::new(Some(newvolim_residency::ChunkCache::new(
                 CHUNK_CACHE_WORDS,
             ))),
-            raw_chunk_cache: StoredValue::new_local(RawChunkCache::new(RAW_CHUNK_CACHE_BYTES)),
-            label_tile_cache: StoredValue::new_local(RawLabelTileCache::default()),
-            source_plan_cache: StoredValue::new_local(RawSourcePlanCache::default()),
             volume_canvas: NodeRef::new(),
             volume_server_canvas: NodeRef::new(),
             volume_pane: NodeRef::new(),
@@ -458,12 +443,6 @@ impl RenderStore {
         self.settings_dirty.set_value(None);
         self.chunk_cache
             .set_value(Some(newvolim_residency::ChunkCache::new(CHUNK_CACHE_WORDS)));
-        self.raw_chunk_cache
-            .set_value(RawChunkCache::new(RAW_CHUNK_CACHE_BYTES));
-        self.label_tile_cache
-            .set_value(RawLabelTileCache::default());
-        self.source_plan_cache
-            .set_value(RawSourcePlanCache::default());
     }
 }
 

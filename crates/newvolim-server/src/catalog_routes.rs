@@ -58,6 +58,38 @@ struct CatalogPublicationProof {
     discovered_source: PathBuf,
     source_revision: String,
     conflict_policy: newvolim_protocol::JobOutputConflictPolicy,
+    /// Every identity introduced by this publication, proven before catalog mutation.
+    identities: BTreeMap<String, PathBuf>,
+    overlay_identities: BTreeMap<String, PathBuf>,
+}
+
+pub(super) fn validate_publication_identities(
+    current_datasets: &HashMap<String, PathBuf>,
+    current_overlays: &HashMap<String, PathBuf>,
+    proposed_datasets: &BTreeMap<String, PathBuf>,
+    proposed_overlays: &BTreeMap<String, PathBuf>,
+) -> Result<(), String> {
+    for (name, proposed) in proposed_datasets {
+        if let Some(existing) = current_datasets.get(name) {
+            if existing != proposed {
+                return Err(format!(
+                    "catalog identity {name} already belongs to {}",
+                    existing.display()
+                ));
+            }
+        }
+        match (current_overlays.get(name), proposed_overlays.get(name)) {
+            (Some(existing), Some(proposed)) if existing == proposed => {}
+            (Some(existing), _) => {
+                return Err(format!(
+                    "catalog overlay identity {name} already belongs to {}",
+                    existing.display()
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Advance the generation of the immediate configured-root child containing a managed write.
@@ -197,7 +229,7 @@ pub(super) fn catalog_directory(
 fn is_zarr_container(path: &Path) -> bool {
     let named_zarr = path
         .file_name()
-        .and_then(|name| name.to_str())
+        .map(crate::catalog_discovery::os_catalog_identity)
         .is_some_and(|name| name.to_ascii_lowercase().ends_with(".zarr"));
     named_zarr
         || path.join("zarr.json").is_file()
@@ -254,7 +286,10 @@ fn catalog_directory_branch(
             continue;
         }
         let path = child.path();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        let Some(name) = path
+            .file_name()
+            .map(crate::catalog_discovery::os_catalog_identity)
+        else {
             continue;
         };
         if name.starts_with('.') {
@@ -275,7 +310,9 @@ fn catalog_directory_branch(
         directories.push(
             relative
                 .components()
-                .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                .map(|component| {
+                    crate::catalog_discovery::os_catalog_identity(component.as_os_str())
+                })
                 .collect(),
         );
         if directories.len() >= 100_000 {
@@ -432,6 +469,268 @@ fn move_catalog_paths_beneath(root: &Path, pairs: &[(PathBuf, PathBuf)]) -> Resu
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+enum CatalogMovePhase {
+    Prepared,
+    DiskCommitted,
+    Reconciled,
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub(super) struct CatalogMoveJournal {
+    id: String,
+    phase: CatalogMovePhase,
+    pairs: Vec<(Vec<Vec<u8>>, Vec<Vec<u8>>)>,
+}
+
+fn encoded_relative_path(root: &Path, path: &Path) -> Result<Vec<Vec<u8>>, String> {
+    path.strip_prefix(root)
+        .map_err(|_| format!("catalog path escapes retained root: {}", path.display()))?
+        .components()
+        .map(|component| match component {
+            Component::Normal(value) => Ok(value.as_encoded_bytes().to_vec()),
+            _ => Err("catalog move contains a non-normal path component".into()),
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn decoded_relative_path(root: &Path, path: &[Vec<u8>]) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    path.iter().fold(root.to_owned(), |parent, component| {
+        parent.join(std::ffi::OsString::from_vec(component.clone()))
+    })
+}
+
+fn sync_catalog_directory(path: &Path) -> Result<(), String> {
+    std::fs::File::open(path)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| format!("sync catalog directory {}: {error}", path.display()))
+}
+
+fn write_catalog_move_journal(path: &Path, journal: &CatalogMoveJournal) -> Result<(), String> {
+    let parent = path.parent().ok_or("catalog move journal has no parent")?;
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("create catalog move journal directory: {error}"))?;
+    let temporary = parent.join(format!(".{}.tmp", journal.id));
+    let bytes = serde_json::to_vec(journal)
+        .map_err(|error| format!("encode catalog move journal: {error}"))?;
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&temporary)
+            .map_err(|error| format!("create catalog move journal: {error}"))?;
+        file.write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|error| format!("persist catalog move journal: {error}"))?;
+    }
+    std::fs::rename(&temporary, path)
+        .map_err(|error| format!("commit catalog move journal: {error}"))?;
+    sync_catalog_directory(parent)
+}
+
+pub(super) fn prepare_catalog_move(
+    root: &Path,
+    pairs: &[(PathBuf, PathBuf)],
+) -> Result<(PathBuf, CatalogMoveJournal), String> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let journal_path = root.join(".rozt-catalog-moves").join(format!("{id}.json"));
+    let mut encoded = Vec::with_capacity(pairs.len());
+    for (source, target) in pairs {
+        encoded.push((
+            encoded_relative_path(root, source)?,
+            encoded_relative_path(root, target)?,
+        ));
+    }
+    let journal = CatalogMoveJournal {
+        id,
+        phase: CatalogMovePhase::Prepared,
+        pairs: encoded,
+    };
+    write_catalog_move_journal(&journal_path, &journal)?;
+    Ok((journal_path, journal))
+}
+
+fn commit_catalog_move(
+    root: &Path,
+    pairs: &[(PathBuf, PathBuf)],
+    journal_path: &Path,
+    journal: &mut CatalogMoveJournal,
+) -> Result<(), String> {
+    if let Err(error) = move_catalog_paths_beneath(root, pairs) {
+        let rollback_proven = pairs
+            .iter()
+            .all(|(source, target)| source.exists() && !target.exists());
+        if rollback_proven {
+            std::fs::remove_file(journal_path)
+                .map_err(|remove| format!("{error}; remove rolled-back journal: {remove}"))?;
+            if let Some(parent) = journal_path.parent() {
+                sync_catalog_directory(parent)?;
+            }
+        }
+        return Err(if rollback_proven {
+            error
+        } else {
+            format!(
+                "catalog move has an ambiguous durable Prepared journal and must not be retried: {error}"
+            )
+        });
+    }
+    let mut parents = HashSet::new();
+    for (source, target) in pairs {
+        if let Some(parent) = source.parent() {
+            parents.insert(parent.to_owned());
+        }
+        if let Some(parent) = target.parent() {
+            parents.insert(parent.to_owned());
+        }
+    }
+    for parent in parents {
+        sync_catalog_directory(&parent)?;
+    }
+    journal.phase = CatalogMovePhase::DiskCommitted;
+    write_catalog_move_journal(journal_path, journal)
+}
+
+pub(super) fn recover_catalog_moves(root: &Path) -> Result<(), String> {
+    let directory = root.join(".rozt-catalog-moves");
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return Ok(());
+    };
+    for entry in entries {
+        let path = entry
+            .map_err(|error| format!("read catalog move journal: {error}"))?
+            .path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+            continue;
+        }
+        let bytes = std::fs::read(&path)
+            .map_err(|error| format!("read catalog move journal {}: {error}", path.display()))?;
+        let mut journal: CatalogMoveJournal = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("decode catalog move journal {}: {error}", path.display()))?;
+        if journal.phase != CatalogMovePhase::Prepared {
+            continue;
+        }
+        #[cfg(unix)]
+        let pairs = journal
+            .pairs
+            .iter()
+            .map(|(source, target)| {
+                (
+                    decoded_relative_path(root, source),
+                    decoded_relative_path(root, target),
+                )
+            })
+            .collect::<Vec<_>>();
+        #[cfg(unix)]
+        for (source, target) in &pairs {
+            match (source.exists(), target.exists()) {
+                (true, false) => {
+                    move_catalog_paths_beneath(root, &[(source.to_owned(), target.to_owned())])?
+                }
+                (false, true) => {}
+                _ => {
+                    return Err(format!(
+                        "catalog move recovery is ambiguous for {} -> {}",
+                        source.display(),
+                        target.display()
+                    ));
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            let mut parents = HashSet::new();
+            for (source, target) in &pairs {
+                if let Some(parent) = source.parent() {
+                    parents.insert(parent.to_owned());
+                }
+                if let Some(parent) = target.parent() {
+                    parents.insert(parent.to_owned());
+                }
+            }
+            for parent in parents {
+                sync_catalog_directory(&parent)?;
+            }
+        }
+        journal.phase = CatalogMovePhase::DiskCommitted;
+        write_catalog_move_journal(&path, &journal)?;
+    }
+    Ok(())
+}
+
+pub(super) fn retire_reconciled_catalog_moves(root: &Path) -> Result<(), String> {
+    let directory = root.join(".rozt-catalog-moves");
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return Ok(());
+    };
+    for entry in entries {
+        let path = entry
+            .map_err(|error| format!("read reconciled catalog move journal: {error}"))?
+            .path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+            continue;
+        }
+        let journal: CatalogMoveJournal = serde_json::from_slice(
+            &std::fs::read(&path).map_err(|error| format!("read catalog move journal: {error}"))?,
+        )
+        .map_err(|error| format!("decode catalog move journal: {error}"))?;
+        if matches!(
+            journal.phase,
+            CatalogMovePhase::DiskCommitted | CatalogMovePhase::Reconciled
+        ) {
+            finish_catalog_move_journal(&path)?;
+        }
+    }
+    Ok(())
+}
+
+fn finish_catalog_move_journal(journal_path: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(journal_path)
+        .map_err(|error| format!("read committed catalog move journal: {error}"))?;
+    let mut journal: CatalogMoveJournal = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("decode committed catalog move journal: {error}"))?;
+    journal.phase = CatalogMovePhase::Reconciled;
+    write_catalog_move_journal(journal_path, &journal)?;
+    std::fs::remove_file(journal_path)
+        .map_err(|error| format!("remove reconciled catalog move journal: {error}"))?;
+    if let Some(parent) = journal_path.parent() {
+        sync_catalog_directory(parent)?;
+    }
+    Ok(())
+}
+
+fn spawn_catalog_move_reconciliation(state: AppState, journal_path: PathBuf) {
+    tokio::spawn(async move {
+        let mut attempts = 0_u32;
+        loop {
+            match rescan_datasets_impl(state.clone(), true, false, CatalogScanMode::Publication)
+                .await
+            {
+                Ok(_) => {
+                    let path = journal_path.clone();
+                    match scoped_blocking(move || finish_catalog_move_journal(&path)).await {
+                        Ok(Ok(())) => return,
+                        Ok(Err(error)) => eprintln!(
+                            "catalog move reconciled but journal retirement failed: {error}"
+                        ),
+                        Err(error) => {
+                            eprintln!("catalog move journal retirement task failed: {error}")
+                        }
+                    }
+                }
+                Err(error) => eprintln!(
+                    "catalog move reconciliation attempt {} failed: {}",
+                    attempts.saturating_add(1),
+                    error.into_message()
+                ),
+            }
+            attempts = attempts.saturating_add(1);
+            let delay_ms = 500_u64.saturating_mul(1_u64 << attempts.min(5)).min(10_000);
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
+    });
+}
+
 pub(super) async fn move_catalog_datasets(
     State(state): State<AppState>,
     Json(request): Json<CatalogMoveDatasetsRequest>,
@@ -550,11 +849,14 @@ pub(super) async fn move_catalog_datasets(
         pairs.push((source, target));
     }
     let mutation_gate = state.catalog_scan.gate.clone();
-    scoped_blocking(move || {
+    let move_root = root.clone();
+    let journal_path = scoped_blocking(move || {
         let _gate = mutation_gate
             .lock()
             .map_err(|_| "catalog mutation gate failed".to_owned())?;
-        move_catalog_paths_beneath(&root, &pairs)
+        let (path, mut journal) = prepare_catalog_move(&move_root, &pairs)?;
+        commit_catalog_move(&move_root, &pairs, &path, &mut journal)?;
+        Ok::<_, String>(path)
     })
     .await
     .map_err(|_| {
@@ -564,7 +866,24 @@ pub(super) async fn move_catalog_datasets(
         )
     })?
     .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
-    rescan_datasets_impl(state.clone(), true, false, CatalogScanMode::Publication).await?;
+    if let Err(error) =
+        rescan_datasets_impl(state.clone(), true, false, CatalogScanMode::Publication).await
+    {
+        spawn_catalog_move_reconciliation(state.clone(), journal_path.clone());
+        return Err(CanonicalApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "dataset move committed; catalog reconciliation is pending and the move must not be retried: {}",
+                error.into_message()
+            ),
+        ));
+    }
+    scoped_blocking(move || finish_catalog_move_journal(&journal_path))
+        .await
+        .map_err(|message| {
+            CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message.to_string())
+        })?
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     state.dataset_list().map(Json).map_err(Into::into)
 }
 
@@ -914,7 +1233,7 @@ pub(super) async fn rescan_datasets_impl(
         }
         let scan_state = &task_state;
         let config = &scan_state.registry_config;
-        let (datasets, overlays, plate_catalog, manifests) =
+        let (datasets, overlays, plate_catalog, manifests, partial_errors) =
             build_incremental_registry(config, full_audit).map_err(|error| {
                 CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
             })?;
@@ -1022,6 +1341,12 @@ pub(super) async fn rescan_datasets_impl(
         completed.datasets = dataset_count;
         completed.metadata_reused = metadata_reused;
         completed.metadata_loaded = metadata_loaded;
+        completed.error = (!partial_errors.is_empty()).then(|| {
+            format!(
+                "partial catalog scan; unavailable sources: {}",
+                partial_errors.join("; ")
+            )
+        });
         match mode {
             CatalogScanMode::FullAudit => {
                 completed.authoritative = true;
@@ -1163,56 +1488,23 @@ pub(super) async fn publish_catalog_path(
             )
         })?;
         let current_catalog = task_state.catalog_snapshot()?;
-        if let Some(existing) = current_catalog
-            .overlays
-            .get(&publication.dataset_name)
-            .or_else(|| current_catalog.datasets.get(&publication.dataset_name))
-        {
-            if existing != &root {
-                return Err(CanonicalApiError::new(
-                    StatusCode::CONFLICT,
-                    format!(
-                        "catalog identity {} already belongs to {}",
-                        publication.dataset_name,
-                        existing.display()
-                    ),
-                ));
-            }
-        }
-        let proof = CatalogPublicationProof {
-            publication_id: publication.publication_id.clone(),
-            job_id: publication.job_id.clone(),
-            dataset_name: publication.dataset_name.clone(),
-            destination_root: root.clone(),
-            discovered_source,
-            source_revision,
-            conflict_policy: publication.conflict_policy,
-        };
-        if proof.publication_id != proof.job_id
-            || proof.dataset_name != publication.dataset_name
-            || proof.destination_root != root
-            || proof.discovered_source != declared[0]
-            || proof.source_revision.is_empty()
-        {
-            return Err(CanonicalApiError::new(
-                StatusCode::CONFLICT,
-                "catalog publication proof is internally inconsistent".into(),
-            ));
-        }
-        let _conflict_policy = proof.conflict_policy;
-        let mut datasets = current_catalog.datasets.clone();
-        let mut overlays = current_catalog.overlays.clone();
-        let mut fingerprints = current_catalog.fingerprints.clone();
+        // Derive the complete identity set before touching a catalog generation. Nested images
+        // and overlays are just as authoritative as the requested top-level alias.
         let single_dataset = discovered.datasets.len() == 1;
-        let mut published_identities = BTreeMap::new();
+        let mut proposed_datasets = BTreeMap::<String, PathBuf>::new();
+        let mut proposed_overlays = BTreeMap::<String, PathBuf>::new();
         for path in &discovered.datasets {
             let name = if path == &root || single_dataset {
                 publication.dataset_name.clone()
             } else {
                 unified_dataset_name(&task_state.registry_config, &source, path)
             };
-            published_identities.insert(name.clone(), path.clone());
-            datasets.insert(name, path.clone());
+            if proposed_datasets.insert(name.clone(), path.clone()).is_some() {
+                return Err(CanonicalApiError::new(
+                    StatusCode::CONFLICT,
+                    format!("publication derives duplicate catalog identity {name}"),
+                ));
+            }
         }
         for overlay in &discovered.overlays {
             let name = if overlay.root == root {
@@ -1227,10 +1519,58 @@ pub(super) async fn publish_catalog_path(
                 .map_err(|error| {
                     CanonicalApiError::new(StatusCode::BAD_REQUEST, error.to_string())
                 })?;
-            published_identities.insert(name.clone(), image.clone());
-            datasets.insert(name.clone(), image);
-            overlays.insert(name, overlay.root.clone());
+            if proposed_datasets.insert(name.clone(), image).is_some()
+                || proposed_overlays
+                    .insert(name.clone(), overlay.root.clone())
+                    .is_some()
+            {
+                return Err(CanonicalApiError::new(
+                    StatusCode::CONFLICT,
+                    format!("publication derives duplicate catalog identity {name}"),
+                ));
+            }
         }
+        validate_publication_identities(
+            &current_catalog.datasets,
+            &current_catalog.overlays,
+            &proposed_datasets,
+            &proposed_overlays,
+        )
+        .map_err(|message| CanonicalApiError::new(StatusCode::CONFLICT, message))?;
+        let proof = CatalogPublicationProof {
+            publication_id: publication.publication_id.clone(),
+            job_id: publication.job_id.clone(),
+            dataset_name: publication.dataset_name.clone(),
+            destination_root: root.clone(),
+            discovered_source,
+            source_revision,
+            conflict_policy: publication.conflict_policy,
+            identities: proposed_datasets.clone(),
+            overlay_identities: proposed_overlays.clone(),
+        };
+        if proof.publication_id != proof.job_id
+            || proof.dataset_name != publication.dataset_name
+            || proof.destination_root != root
+            || proof.discovered_source != declared[0]
+            || proof.source_revision.is_empty()
+            || proof.identities.is_empty()
+            || proof
+                .overlay_identities
+                .keys()
+                .any(|name| !proof.identities.contains_key(name))
+        {
+            return Err(CanonicalApiError::new(
+                StatusCode::CONFLICT,
+                "catalog publication proof is internally inconsistent".into(),
+            ));
+        }
+        let _conflict_policy = proof.conflict_policy;
+        let mut datasets = current_catalog.datasets.clone();
+        let mut overlays = current_catalog.overlays.clone();
+        let mut fingerprints = current_catalog.fingerprints.clone();
+        let published_identities = proposed_datasets;
+        datasets.extend(published_identities.clone());
+        overlays.extend(proposed_overlays);
         // Publication is the atomic content boundary. Invalidate old readers and persist a new
         // generation before the catalog exposes the replacement path.
         for (name, path) in &published_identities {

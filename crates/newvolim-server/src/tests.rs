@@ -152,7 +152,9 @@ fn discover_test_registry(
         policy,
         ..Default::default()
     };
-    let (datasets, overlays, plates, _) = build_incremental_registry(&config, true).unwrap();
+    let (datasets, overlays, plates, _, partial_errors) =
+        build_incremental_registry(&config, true).unwrap();
+    assert!(partial_errors.is_empty());
     (datasets, overlays, plates)
 }
 
@@ -543,12 +545,24 @@ fn socket_completion_policy_never_publishes_superseded_generations() {
 #[test]
 fn scheduler_session_authority_keeps_http_views_and_sockets_disjoint() {
     assert_ne!(
-        SessionId::View(17, newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN), newvolim_protocol::RenderStreamId::pane(0)),
+        SessionId::View(
+            17,
+            newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN),
+            newvolim_protocol::RenderStreamId::pane(0)
+        ),
         SessionId::Socket(17)
     );
     assert_ne!(
-        SessionId::View(17, newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN), newvolim_protocol::RenderStreamId::pane(0)),
-        SessionId::View(17, newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN), newvolim_protocol::RenderStreamId::pane(1))
+        SessionId::View(
+            17,
+            newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN),
+            newvolim_protocol::RenderStreamId::pane(0)
+        ),
+        SessionId::View(
+            17,
+            newvolim_protocol::RenderClientId::new(std::num::NonZeroU64::MIN),
+            newvolim_protocol::RenderStreamId::pane(1)
+        )
     );
 }
 
@@ -1183,13 +1197,12 @@ fn webview_dispatches_the_browser_scene_with_the_documented_bindings() {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../newvolim-ui/src/api.rs"),
     )
     .unwrap();
-    for route in ["/portable/plan?", "/portable/chunks"] {
-        assert!(api.contains(route), "the page does not name {route}");
-    }
+    assert!(api.contains("/portable/chunks"));
     let renderer = std::fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../newvolim-ui/src/app/session_render.rs"),
     )
     .unwrap();
+    assert!(renderer.contains("ScenePlanRequest"));
     assert!(renderer.contains("ray_words_for_plan(&plan)"));
     assert!(!renderer.contains("scene_rays_url("));
     let mut last = 0;
@@ -1853,6 +1866,24 @@ async fn newest_pending_request_replaces_only_its_own_session() {
 }
 
 #[tokio::test]
+async fn cancelling_a_superseded_waiter_drops_only_its_pending_job() {
+    let (cancelled_sender, cancelled_receiver) = oneshot::channel();
+    let (other_sender, mut other_receiver) = oneshot::channel();
+    let mut pending = PendingJobs::default();
+    pending.admit(test_job(3, cancelled_sender));
+    pending.admit(test_job(4, other_sender));
+
+    pending.cancel(SessionId::Socket(3));
+
+    assert!(matches!(
+        cancelled_receiver.await.unwrap(),
+        Err(message) if message == SUPERSEDED_MESSAGE
+    ));
+    assert!(other_receiver.try_recv().is_err());
+    assert_eq!(pending.order, VecDeque::from([SessionId::Socket(4)]));
+}
+
+#[tokio::test]
 async fn pending_admission_uses_camera_generation_not_task_arrival_order() {
     let mut pending = PendingJobs::default();
     let (new_sender, _new_receiver) = oneshot::channel();
@@ -2121,6 +2152,111 @@ fn catalog_moves_never_replace_an_existing_destination() {
     assert!(destination.is_dir());
     assert!(validate_catalog_components(&["..".into()]).is_err());
     assert!(validate_catalog_components(&["a/b".into()]).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_catalog_names_have_distinct_stable_identities() {
+    use std::os::unix::ffi::OsStrExt;
+    let left = std::ffi::OsStr::from_bytes(b"sample-\xFE.ome.zarr");
+    let right = std::ffi::OsStr::from_bytes(b"sample-\xFF.ome.zarr");
+    let left = catalog_discovery::os_catalog_identity(left);
+    let right = catalog_discovery::os_catalog_identity(right);
+    assert_ne!(left, right);
+    assert_eq!(left, "sample-%FE.ome.zarr");
+    assert_eq!(right, "sample-%FF.ome.zarr");
+}
+
+#[test]
+fn failed_catalog_source_is_surfaced_as_a_partial_scan() {
+    let root = tempfile::tempdir().unwrap();
+    let fallback = root.path().join("fallback.ome.zarr");
+    std::fs::create_dir(&fallback).unwrap();
+    let policy = LocalSourcePolicy::new([root.path().to_owned()]).unwrap();
+    let config = RegistryConfig {
+        explicit: vec![format!("fallback={}", fallback.display())],
+        sources: vec![CatalogSourceConfig {
+            id: "offline".into(),
+            display_name: "Offline source".into(),
+            root: Some(root.path().join("missing")),
+            writable: false,
+        }],
+        policy,
+        ..Default::default()
+    };
+    let (datasets, _, _, _, partial_errors) =
+        build_incremental_registry(&config, true).unwrap();
+    assert!(datasets.contains_key("fallback"));
+    assert_eq!(partial_errors.len(), 1);
+    assert!(partial_errors[0].contains("Offline source"));
+}
+
+#[cfg(unix)]
+#[test]
+fn catalog_move_journal_recovers_a_prepared_partial_move() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source.ome.zarr");
+    let target = root.path().join("nested/source.ome.zarr");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let (journal_path, _journal) =
+        catalog_routes::prepare_catalog_move(root.path(), &[(source.clone(), target.clone())])
+            .unwrap();
+    catalog_routes::recover_catalog_moves(root.path()).unwrap();
+    assert!(!source.exists());
+    assert!(target.is_dir());
+    let journal: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(journal_path).unwrap()).unwrap();
+    assert_eq!(journal["phase"], "DiskCommitted");
+}
+
+#[test]
+fn publication_collision_proof_covers_nested_images_and_overlays() {
+    let current_datasets = HashMap::from([
+        ("top".into(), PathBuf::from("/catalog/top")),
+        ("nested".into(), PathBuf::from("/unrelated/nested")),
+    ]);
+    let current_overlays = HashMap::from([("overlay".into(), PathBuf::from("/unrelated/overlay"))]);
+    let proposed_datasets = BTreeMap::from([
+        ("top".into(), PathBuf::from("/catalog/top")),
+        ("nested".into(), PathBuf::from("/publication/nested")),
+        ("overlay".into(), PathBuf::from("/publication/image")),
+    ]);
+    let proposed_overlays =
+        BTreeMap::from([("overlay".into(), PathBuf::from("/publication/overlay"))]);
+    assert!(catalog_routes::validate_publication_identities(
+        &current_datasets,
+        &current_overlays,
+        &proposed_datasets,
+        &proposed_overlays,
+    )
+    .is_err());
+}
+
+#[test]
+fn prepared_clear_without_tombstone_authority_remains_visible_for_coordinator_abort() {
+    let (jobs, _auth) = test_services();
+    let clear_id = uuid::Uuid::new_v4().to_string();
+    jobs.install_prepared_clear_fixture(&clear_id, vec!["job-visible".into()])
+        .unwrap();
+    jobs.recover_clear_intents().unwrap();
+    assert_eq!(
+        jobs.prepared_clear_intents().unwrap(),
+        vec![(clear_id.clone(), vec!["job-visible".into()])]
+    );
+    jobs.abort_prepared_clear(&clear_id).unwrap();
+    assert!(jobs.prepared_clear_intents().unwrap().is_empty());
+}
+
+#[test]
+fn every_backend_exit_path_transfers_terminalization_to_the_live_retry_owner() {
+    let source = include_str!("job_store/store.rs");
+    let reconcile = &source[source.find("pub(super) async fn reconcile_backend").unwrap()..];
+    let supervise = &reconcile[reconcile.find("async fn supervise_cancellation").unwrap()..];
+    assert!(reconcile[..reconcile.find("async fn supervise_cancellation").unwrap()]
+        .contains("retry_terminal_projection(&id, projection).await"));
+    assert!(supervise[..supervise.find("pub(super) fn finish_lost").unwrap()]
+        .contains("retry_terminal_projection(&id, TerminalProjection::Cancelled)"));
 }
 
 #[test]
@@ -2905,7 +3041,7 @@ async fn settings_route_sets_the_depth_scale_the_plan_renders_with() {
     let (jobs, auth) = test_services();
     let state = AppState {
         catalog: test_catalog(
-            HashMap::from([("cells3d".to_owned(), root)]),
+            HashMap::from([("cells3d".to_owned(), root.clone())]),
             HashMap::new(),
         ),
         catalog_scan: CatalogScanCoordinator::default(),
@@ -2925,6 +3061,18 @@ async fn settings_route_sets_the_depth_scale_the_plan_renders_with() {
         movies: MovieStore::default(),
         views: ViewStore::default(),
     };
+    let session = state.sessions.session_for("cells3d", &root).unwrap();
+    let authorities = session
+        .layer_channels()
+        .into_iter()
+        .filter(|layer| layer.visible)
+        .map(|layer| newvolim_protocol::LayerSourceAuthority {
+            layer_id: layer.layer_id,
+            source: session
+                .source_identity(newvolim_scene::LayerId(layer.layer_id), session.timepoint())
+                .unwrap(),
+        })
+        .collect::<Vec<_>>();
     let app = app_router(state, vec![], None);
     let call = |app: Router, method: &str, uri: &str, body: Option<String>| {
         let mut request = Request::builder().method(method).uri(uri);
@@ -2943,6 +3091,27 @@ async fn settings_route_sets_the_depth_scale_the_plan_renders_with() {
             (status, String::from_utf8_lossy(&bytes).into_owned())
         }
     };
+    let plan_request_body = |orientation: Option<[f32; 4]>, focus_xyz: Option<[f32; 3]>| {
+        serde_json::to_string(
+            &newvolim_protocol::ScenePlanRequest::new(newvolim_protocol::ScenePlanParameters {
+                authorities: authorities.clone(),
+                recipe: None,
+                width: 32,
+                height: 24,
+                timepoint: None,
+                orbit_x: 0,
+                orbit_y: 0,
+                zoom: 1.0,
+                orientation,
+                focus_xyz,
+                levels: None,
+                excluded_channels: None,
+                isosurfaces: None,
+            })
+            .unwrap(),
+        )
+        .unwrap()
+    };
     let (status, body) = call(app.clone(), "GET", "/v1/datasets/cells3d/settings", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
@@ -2951,9 +3120,9 @@ async fn settings_route_sets_the_depth_scale_the_plan_renders_with() {
     );
     let (status, plan_body) = call(
         app.clone(),
-        "GET",
-        "/v1/datasets/cells3d/portable/plan?width=32&height=24",
-        None,
+        "POST",
+        "/v1/datasets/cells3d/portable/plan",
+        Some(plan_request_body(None, None)),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -2970,10 +3139,15 @@ async fn settings_route_sets_the_depth_scale_the_plan_renders_with() {
         "the plan should carry a fitted camera, not 768 pixel rays"
     );
     let (status, oriented_body) = call(
-            app.clone(), "GET",
-            "/v1/datasets/cells3d/portable/plan?width=32&height=24&orientation=0,-0.47942555,0,0.87758255",
+        app.clone(),
+        "POST",
+        "/v1/datasets/cells3d/portable/plan",
+        Some(plan_request_body(
+            Some([0.0, -0.47942555, 0.0, 0.87758255]),
             None,
-        ).await;
+        )),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{oriented_body}");
     let oriented: serde_json::Value = serde_json::from_str(&oriented_body).unwrap();
     assert_ne!(
@@ -2982,9 +3156,9 @@ async fn settings_route_sets_the_depth_scale_the_plan_renders_with() {
     );
     let (status, focused_body) = call(
         app.clone(),
-        "GET",
-        "/v1/datasets/cells3d/portable/plan?width=32&height=24&focusXyz=0.25,0.5,0.75",
-        None,
+        "POST",
+        "/v1/datasets/cells3d/portable/plan",
+        Some(plan_request_body(None, Some([0.25, 0.5, 0.75]))),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{focused_body}");
@@ -3022,9 +3196,9 @@ async fn settings_route_sets_the_depth_scale_the_plan_renders_with() {
     let plan_at_two_and_a_half: serde_json::Value = serde_json::from_str(
         &call(
             app.clone(),
-            "GET",
-            "/v1/datasets/cells3d/portable/plan?width=32&height=24",
-            None,
+            "POST",
+            "/v1/datasets/cells3d/portable/plan",
+            Some(plan_request_body(None, None)),
         )
         .await
         .1,
@@ -3047,9 +3221,9 @@ async fn settings_route_sets_the_depth_scale_the_plan_renders_with() {
     let plan_at_hundred: serde_json::Value = serde_json::from_str(
         &call(
             app.clone(),
-            "GET",
-            "/v1/datasets/cells3d/portable/plan?width=32&height=24",
-            None,
+            "POST",
+            "/v1/datasets/cells3d/portable/plan",
+            Some(plan_request_body(None, None)),
         )
         .await
         .1,

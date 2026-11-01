@@ -33,17 +33,7 @@ mod tests {
             field_count <= 50,
             "Session grew beyond its reviewed composition-root field budget: {field_count}"
         );
-        for owner in [
-            "workspace:",
-            "annotations:",
-            "render:",
-            "analysis:",
-            "segmentation:",
-            "measurements:",
-            "features:",
-            "placement:",
-            "presentation:",
-        ] {
+        for owner in ["analysis:", "tab_owners:", "dataset_resources:"] {
             assert!(declaration.contains(owner), "missing domain owner {owner}");
         }
 

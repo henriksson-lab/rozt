@@ -1572,98 +1572,6 @@ pub fn scale_bar_spec(
     Some((width, format!("{value} {unit}")))
 }
 
-/// The client residency routes: the plan (including the fitted camera) and chunk words.
-/// `levels` overrides the camera's level choice after a page-bound refusal.
-pub fn scene_plan_url(
-    origin: &str,
-    dataset: &str,
-    width: u32,
-    height: u32,
-    orbit_x: i32,
-    orbit_y: i32,
-    zoom: f32,
-    orientation: Option<[f32; 4]>,
-    focus_xyz: Option<[f32; 3]>,
-    excluded_channels: &[(u64, usize)],
-    isosurfaces: &[(u64, usize, f32)],
-    levels: Option<&[u32]>,
-) -> String {
-    let mut url = format!(
-        "{}?width={width}&height={height}&orbitX={orbit_x}&orbitY={orbit_y}&zoom={zoom}",
-        dataset_route_path::<endpoints::LegacyPortablePlan>(origin, dataset)
-    );
-    if let Some(levels) = levels {
-        url.push_str("&levels=");
-        url.push_str(
-            &levels
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-    }
-    if !excluded_channels.is_empty() {
-        url.push_str("&excludedChannels=");
-        url.push_str(
-            &excluded_channels
-                .iter()
-                .map(|(layer, channel)| format!("{layer}:{channel}"))
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-    }
-    if !isosurfaces.is_empty() {
-        url.push_str("&isosurfaces=");
-        url.push_str(
-            &isosurfaces
-                .iter()
-                .map(|(layer, channel, value)| format!("{layer}:{channel}:{value}"))
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-    }
-    if let Some(quaternion) = orientation {
-        url.push_str("&orientation=");
-        url.push_str(
-            &quaternion
-                .iter()
-                .map(f32::to_string)
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-    }
-    if let Some(focus) = focus_xyz {
-        url.push_str("&focusXyz=");
-        url.push_str(
-            &focus
-                .iter()
-                .map(f32::to_string)
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-    }
-    url
-}
-
-pub fn source_plan_url(
-    origin: &str,
-    dataset: &str,
-    width: u32,
-    height: u32,
-    levels: &[u32],
-    timepoint: u32,
-) -> String {
-    format!(
-        "{}?width={width}&height={height}&levels={}&timepoint={timepoint}",
-        dataset_route_path::<endpoints::LegacyPortableSourcePlan>(origin, dataset),
-        levels
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(",")
-    )
-}
-
 /// The 2D panes keep a continuous voxel-space focus; the 3D camera expects the same point as
 /// a fraction of the reference layer's physical extent.
 pub fn normalized_focus_xyz(focus: [f64; 3], shape: [u32; 3]) -> [f32; 3] {
@@ -1851,7 +1759,7 @@ mod tests {
     #[test]
     fn raw_plane_requests_only_enabled_channels_of_visible_layers() {
         let mut layers: Vec<LayerChannelSummary> = serde_json::from_str(
-            r#"[{"layerId":7,"instanceId":"primary","datasetId":"many","sourceRevision":"r1","sourcePath":"/many.zarr","name":"image","visible":true,"transform":{"scale":[1,1,1],"translation":[0,0,0]},"sourceTransform":{"scale":[1,1,1],"translation":[0,0,0]},"channels":[{"sourceIndex":0,"enabled":false,"colorSrgb":[255,0,0],"windowStart":0.0,"windowEnd":1.0,"opacity":1.0},{"sourceIndex":10,"enabled":true,"colorSrgb":[0,255,0],"windowStart":0.0,"windowEnd":1.0,"opacity":1.0}]}]"#,
+            r#"[{"layerId":7,"instanceId":"primary","datasetId":"many","publication":1,"sourceRevision":"r1","sourcePath":"/many.zarr","name":"image","visible":true,"transform":{"scale":[1,1,1],"translation":[0,0,0]},"sourceTransform":{"scale":[1,1,1],"translation":[0,0,0]},"channels":[{"sourceIndex":0,"enabled":false,"colorSrgb":[255,0,0],"windowStart":0.0,"windowEnd":1.0,"opacity":1.0},{"sourceIndex":10,"enabled":true,"colorSrgb":[0,255,0],"windowStart":0.0,"windowEnd":1.0,"opacity":1.0}]}]"#,
         )
         .unwrap();
         assert!(!raw_plane_channel_enabled(&layers, 7, 0));
@@ -2061,7 +1969,7 @@ mod tests {
             matches!(reply, SocketReply::Error { status: 422, ref code, .. } if code.as_deref() == Some("unrenderable"))
         );
         let reply: SocketReply = serde_json::from_str(
-            r#"{"type":"channels","requestId":6,"dataset":"demo","layers":[{"layerId":1,"instanceId":"peer","datasetId":"demo","sourceRevision":"rev1","sourcePath":"/fixture/demo.zarr","transform":{"scale":[1,1,1],"translation":[0,0,0]},"sourceTransform":{"scale":[1,1,1],"translation":[0,0,0]},"name":"image","visible":true,"channels":[{"sourceIndex":0,"enabled":true,"colorSrgb":[1,2,3],"windowStart":0.0,"windowEnd":1.0,"opacity":1.0}]}]}"#,
+            r#"{"type":"channels","requestId":6,"dataset":"demo","layers":[{"layerId":1,"instanceId":"peer","datasetId":"demo","publication":1,"sourceRevision":"rev1","sourcePath":"/fixture/demo.zarr","transform":{"scale":[1,1,1],"translation":[0,0,0]},"sourceTransform":{"scale":[1,1,1],"translation":[0,0,0]},"name":"image","visible":true,"channels":[{"sourceIndex":0,"enabled":true,"colorSrgb":[1,2,3],"windowStart":0.0,"windowEnd":1.0,"opacity":1.0}]}]}"#,
         )
         .unwrap();
         assert!(
@@ -2069,7 +1977,7 @@ mod tests {
         );
         // A layer's storage assessment, as the server serializes `StorageBudget`.
         let layer: LayerChannelSummary = serde_json::from_str(
-            r#"{"layerId":1,"instanceId":"peer","datasetId":"demo","sourceRevision":"rev1","sourcePath":"/fixture/demo.zarr","transform":{"scale":[1,1,1],"translation":[0,0,0]},"sourceTransform":{"scale":[1,1,1],"translation":[0,0,0]},"name":"image","visible":true,"channels":[],"storage":{"levels":1,"pyramid":false,"dtype":"uint16","dtypeBytes":2,"channels":1,"level0ShapeZyx":[1030,2387,1422],"level0ChunkZyx":[160,640,640],"level0ChunkBytes":131072000,"coarsestShapeZyx":[1030,2387,1422],"coarsestChunkZyx":[160,640,640],"coarsestChunkBytes":131072000,"coarsestLevelBytes":6992381320,"finest3dLevel":null,"overview3d":false,"fitView2dDecodeBytes":6291456000,"suggestedChunkZyx":[64,128,128],"threeDError":"Cannot render 3D: …","threeDWarning":null,"twoDError":null}}"#,
+            r#"{"layerId":1,"instanceId":"peer","datasetId":"demo","publication":1,"sourceRevision":"rev1","sourcePath":"/fixture/demo.zarr","transform":{"scale":[1,1,1],"translation":[0,0,0]},"sourceTransform":{"scale":[1,1,1],"translation":[0,0,0]},"name":"image","visible":true,"channels":[],"storage":{"levels":1,"pyramid":false,"dtype":"uint16","dtypeBytes":2,"channels":1,"level0ShapeZyx":[1030,2387,1422],"level0ChunkZyx":[160,640,640],"level0ChunkBytes":131072000,"coarsestShapeZyx":[1030,2387,1422],"coarsestChunkZyx":[160,640,640],"coarsestChunkBytes":131072000,"coarsestLevelBytes":6992381320,"finest3dLevel":null,"overview3d":false,"fitView2dDecodeBytes":6291456000,"suggestedChunkZyx":[64,128,128],"threeDError":"Cannot render 3D: …","threeDWarning":null,"twoDError":null}}"#,
         )
         .unwrap();
         let storage = layer.storage.unwrap();
@@ -2134,11 +2042,10 @@ mod tests {
             layer_visibility_url("http://h", "demo", 3),
             "http://h/v1/datasets/demo/layers/3/visibility"
         );
-        assert!(
-            object_markers_url("http://h", "demo", &[], &[], 1000, 2).starts_with(
-                "http://h/v1/datasets/demo/objects-3d?render=markers-v6&budget=1000&v=2&overlays="
-            )
-        );
+        let marker_url = object_markers_url("http://h", "demo", &[], &[], 1000, 2);
+        assert!(marker_url
+            .starts_with("http://h/v1/datasets/demo/objects-3d?render=markers-v6&overlays="));
+        assert!(marker_url.contains("&budget=1000&v=2"));
         assert_eq!(frames_socket_url("http://h:1"), "ws://h:1/v1/frames");
         assert_eq!(frames_socket_url("https://h"), "wss://h/v1/frames");
         assert_eq!(jobs_socket_url("https://h"), "wss://h/v2/jobs/projections");
@@ -2159,83 +2066,6 @@ mod tests {
 
     #[test]
     fn residency_routes_and_binary_replies_follow_the_server() {
-        assert_eq!(
-            scene_plan_url(
-                "http://h",
-                "d",
-                4,
-                3,
-                1,
-                -2,
-                1.5,
-                None,
-                None,
-                &[],
-                &[],
-                None
-            ),
-            "http://h/v1/datasets/d/portable/plan?width=4&height=3&orbitX=1&orbitY=-2&zoom=1.5"
-        );
-        assert!(scene_plan_url(
-            "http://h",
-            "d",
-            4,
-            3,
-            0,
-            0,
-            1.0,
-            None,
-            None,
-            &[],
-            &[],
-            Some(&[2, 1])
-        )
-        .ends_with("&levels=2,1"));
-        assert!(scene_plan_url(
-            "http://h",
-            "d",
-            4,
-            3,
-            0,
-            0,
-            1.0,
-            Some([0.0, 0.0, 0.0, 1.0]),
-            None,
-            &[],
-            &[],
-            None
-        )
-        .ends_with("&orientation=0,0,0,1"));
-        assert!(scene_plan_url(
-            "http://h",
-            "d",
-            4,
-            3,
-            0,
-            0,
-            1.0,
-            None,
-            Some([0.25, 0.5, 0.75]),
-            &[],
-            &[],
-            None
-        )
-        .ends_with("&focusXyz=0.25,0.5,0.75"));
-        assert!(scene_plan_url(
-            "http://h",
-            "d",
-            4,
-            3,
-            0,
-            0,
-            1.0,
-            None,
-            None,
-            &[(7, 2), (9, 0)],
-            &[],
-            None
-        )
-        .ends_with("&excludedChannels=7:2,9:0"));
         assert_eq!(
             normalized_focus_xyz([50.5, 25.5, 7.5], [100, 100, 30]),
             [0.505, 0.255, 0.25]
@@ -2271,7 +2101,7 @@ mod tests {
                 "rev 9",
                 &TileDisplayRecipe { layers: Vec::new() },
             ),
-            "http://h/v1/datasets/a%20b/tiles/xz/2/7/3/4?render=scalar-v2&t=0&edge=128&revision=rev+9&recipe=%7B%22layers%22%3A%5B%5D%7D"
+            "http://h/v1/datasets/a%20b/tiles/xz/2/7/3/4?edge=128&revision=rev+9&recipe=json-v1%3A%7B%22layers%22%3A%5B%5D%7D&t=0"
         );
         assert_eq!(adaptive_plane_tile_edge([0.5, 1.0]), 512);
         assert_eq!(adaptive_plane_tile_edge([1.1, 1.0]), 512);
@@ -2300,7 +2130,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             body,
-            serde_json::json!({"renderClient":1,"batchGeneration":9,"renderStream":0,"source":{"datasetId":"image","publication":1,"sourceRevision":"rev-1","layerInstance":"primary","timepoint":0},"layerId":1,"level":2,"sourceIndex":0,"chunks":[[0,0,5]]})
+            serde_json::json!({"renderClient":1,"batchGeneration":9,"renderStream":0,"source":{"datasetId":"ds_image","publication":1,"sourceRevision":"rev-1","layerInstance":"primary","timepoint":0},"layerId":1,"level":2,"sourceIndex":0,"chunks":[[0,0,5]]})
         );
         let mut bytes = Vec::new();
         for words in [[2_u32, 7, 9].as_slice(), [1, 4].as_slice()] {
@@ -2852,12 +2682,14 @@ mod listing_tests {
     #[test]
     fn dataset_entries_read_the_server_overlay_fields() {
         let entry: DatasetListEntry = serde_json::from_str(
-            r#"{"name":"o","path":["r","o"],"overlayOf":"img","overlays":[]}"#,
+            r#"{"datasetId":"ds_overlay","name":"o","path":["r","o"],"overlayOf":"img","overlays":[]}"#,
         )
         .unwrap();
         assert_eq!(entry.overlay_of.as_deref(), Some("img"));
-        let image: DatasetListEntry =
-            serde_json::from_str(r#"{"name":"img","path":["img"],"overlays":["o"]}"#).unwrap();
+        let image: DatasetListEntry = serde_json::from_str(
+            r#"{"datasetId":"ds_image","name":"img","path":["img"],"overlays":["o"]}"#,
+        )
+        .unwrap();
         assert_eq!(image.overlays, ["o"]);
     }
     #[test]

@@ -1382,8 +1382,21 @@ fn AnalysisRawPlaneCanvas(controller: PlanePaneController) -> impl IntoView {
         label_summaries,
         label_preferences,
     } = controller.image;
+    let authority = crate::dataset_workspace::DatasetAuthority {
+        origin: session.origin.get_untracked(),
+        source_id: descriptor.source_id.clone(),
+        dataset_id: newvolim_protocol::CanonicalDatasetId::new(descriptor.dataset_id.clone())
+            .expect("descriptor dataset id is canonical"),
+        publication: descriptor.publication,
+        source_revision: descriptor.source_revision.clone(),
+    };
+    session.bind_dataset_resource(authority.clone(), descriptor.clone());
+    let (cache, label_cache, source_plan_cache) =
+        session.dataset_caches(&authority).expect("bound resource");
+    let pane_owner = StoredValue::new_local(crate::lifecycle::CancellationSource::new());
+    on_cleanup(move || pane_owner.with_value(|owner| owner.cancel()));
+    let pane_generation = js_sys::Date::now() as u64;
     let descriptor = StoredValue::new(descriptor);
-    let cache = session.render_store().raw_chunk_cache();
     let source = Signal::derive_local(move || {
         let descriptor = descriptor.get_value();
         let preferences = label_preferences.get();
@@ -1407,9 +1420,11 @@ fn AnalysisRawPlaneCanvas(controller: PlanePaneController) -> impl IntoView {
         let _ = session.layout_tick.get();
         Some((
             RawPlaneState {
-                tab_id: session
-                    .tab_owners
-                    .with_value(|owners| owners.current().id.clone()),
+                tab_id: super::DatasetTabId {
+                    authority: authority.clone(),
+                    tab_generation: std::num::NonZeroU64::new(pane_generation.max(1))
+                        .expect("analysis pane generation is nonzero"),
+                },
                 origin: session.origin.get_untracked(),
                 dataset: dataset_route.clone(),
                 canonical_dataset_id: newvolim_protocol::CanonicalDatasetId::new(
@@ -1429,15 +1444,15 @@ fn AnalysisRawPlaneCanvas(controller: PlanePaneController) -> impl IntoView {
                 focus: focus.get(),
                 zoom: zoom.get(),
                 timepoint: timepoint.get(),
-                batch_generation: session.dataset_runtime().tile_generation().get(),
+                batch_generation: pane_generation,
                 render_stream: newvolim_protocol::RenderStreamId::analysis_pane(
                     controller.pane_id.0,
                 ),
-                owner_token: None,
+                owner_token: Some(pane_owner.with_value(|owner| owner.token())),
                 cache: cache.clone(),
                 labels,
-                label_cache: session.render_store().label_tile_cache(),
-                source_plan_cache: session.render_store().source_plan_cache(),
+                label_cache: label_cache.clone(),
+                source_plan_cache: source_plan_cache.clone(),
             },
             cut.get(),
         ))

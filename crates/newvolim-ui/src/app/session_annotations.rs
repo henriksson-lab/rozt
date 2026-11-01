@@ -23,6 +23,9 @@ impl Session {
         let Some(request_identity) = self.workspace_request_identity() else {
             return;
         };
+        let Some(resource_token) = self.begin_workspace_resource("annotations") else {
+            return;
+        };
         annotations.change_loading_state(true);
         annotations.change_loading_progress(None);
         self.update_busy();
@@ -41,8 +44,11 @@ impl Session {
                 Err(error) => Err(error.into()),
             } {
                 Ok(mut layers) => {
-                    if !self.accepts_workspace_request(&request_identity)
-                        || self.annotation_dataset_id().as_ref() != Some(&annotation_dataset)
+                    if !self.accepts_workspace_resource(
+                        &request_identity,
+                        "annotations",
+                        resource_token,
+                    ) || self.annotation_dataset_id().as_ref() != Some(&annotation_dataset)
                     {
                         return;
                     }
@@ -131,9 +137,12 @@ impl Session {
                     }
                     request_animation_frame(move || {
                         request_animation_frame(move || {
-                            if self.accepts_workspace_request(&request_identity)
-                                && self.annotation_dataset_id().as_ref()
-                                    == Some(&annotation_dataset)
+                            if self.accepts_workspace_resource(
+                                &request_identity,
+                                "annotations",
+                                resource_token,
+                            ) && self.annotation_dataset_id().as_ref()
+                                == Some(&annotation_dataset)
                             {
                                 annotations.change_loading_state(false);
                                 annotations.change_loading_progress(None);
@@ -143,8 +152,11 @@ impl Session {
                     });
                 }
                 Err(message) => {
-                    if self.accepts_workspace_request(&request_identity)
-                        && self.annotation_dataset_id().as_ref() == Some(&annotation_dataset)
+                    if self.accepts_workspace_resource(
+                        &request_identity,
+                        "annotations",
+                        resource_token,
+                    ) && self.annotation_dataset_id().as_ref() == Some(&annotation_dataset)
                     {
                         annotations.change_loading_state(false);
                         annotations.change_loading_progress(None);
@@ -368,7 +380,7 @@ impl Session {
                     self.error.set(None);
                     self.request_volume();
                 }
-                Err(message) => self.fail(message.to_string()),
+                Err(message) => self.fail_workspace_request(&request_identity, message),
             }
         });
     }
@@ -582,7 +594,7 @@ impl Session {
                     self.set_annotation_layer_for_store(annotations, &dataset, layer);
                     self.error.set(None);
                 }
-                Err(message) => self.fail(message.to_string()),
+                Err(message) => self.fail_workspace_request(&request_identity, message),
             }
         });
     }
@@ -673,7 +685,7 @@ impl Session {
                         .dispatch(AnnotationCommand::SelectTool(AnnotationTool::LandmarkPlace));
                     self.error.set(None);
                 }
-                Err(message) => self.fail(message.to_string()),
+                Err(message) => self.fail_workspace_request(&request_identity, message),
             }
         });
     }
@@ -1120,7 +1132,11 @@ impl Session {
             return;
         };
         self.remember_annotations();
+        let Some(write_lock) = self.annotation_write_lock(layer_id) else {
+            return;
+        };
         spawn_local(async move {
+            let _write = write_lock.lock().await;
             if !self.accepts_workspace_request(&request_identity) {
                 return;
             }
@@ -1183,7 +1199,11 @@ impl Session {
             return;
         };
         let annotations = self.annotation_store();
+        let Some(write_lock) = self.annotation_write_lock(layer) else {
+            return;
+        };
         spawn_local(async move {
+            let _write = write_lock.lock().await;
             let empty = newvolim_protocol::NoParameters {};
             let target =
                 api::route_target::<newvolim_api_contracts::endpoints::LegacyAnnotationsUpdate>(
@@ -1229,7 +1249,11 @@ impl Session {
             return;
         };
         let annotations = self.annotation_store();
+        let Some(write_lock) = self.annotation_write_lock(layer) else {
+            return;
+        };
         spawn_local(async move {
+            let _write = write_lock.lock().await;
             let empty = newvolim_protocol::NoParameters {};
             let target =
                 api::route_target::<newvolim_api_contracts::endpoints::LegacyAnnotationsDelete>(
@@ -1285,7 +1309,16 @@ impl Session {
             return;
         };
         let annotations = self.annotation_store();
+        let Some(write_lock) = self.annotation_write_lock(layer) else {
+            return;
+        };
         spawn_local(async move {
+            let _write = write_lock.lock().await;
+            if !self.accepts_workspace_request(&request_identity) {
+                return;
+            }
+            // Capture after prior queued mutations have committed.
+            let saved_generation = annotations.layer_edit_generation(layer);
             let empty = newvolim_protocol::NoParameters {};
             let route =
                 api::route_target::<newvolim_api_contracts::endpoints::LegacyAnnotationsSaveTo>(
@@ -1306,7 +1339,7 @@ impl Session {
                         return;
                     }
                     self.refresh_peer_annotations();
-                    annotations.mark_layer_saved(layer);
+                    annotations.mark_layer_saved(layer, saved_generation);
                     self.status.set(format!(
                         "Saved {} annotations as {} to {}{}",
                         report.rows,

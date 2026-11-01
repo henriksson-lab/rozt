@@ -1,4 +1,4 @@
-use super::http_client::{get_route, get_route_bytes, post_route_bytes};
+use super::http_client::{get_route_bytes, post_route, post_route_bytes};
 use super::{
     api, js_error, label_supports_plane, physical_size, plane_webgl_draw, plane_webgl_has_texture,
     Annotation, AnnotationDrag, AnnotationHandle, AnnotationTool, Arc, CancellationToken, Geometry,
@@ -332,7 +332,6 @@ pub(super) fn raw_plane_display_key(state: &RawPlaneState) -> PlaneDisplayKey {
 #[component]
 pub(super) fn RawPlaneCanvas(plane: Plane, cut: Signal<u32>, pane_id: PaneId) -> impl IntoView {
     let session = expect_context::<Session>();
-    let cache = session.render_store().raw_chunk_cache();
     let source = Signal::derive_local(move || {
         // This is the semantic render input. Presentation/fetch lifecycle is owned by the shared
         // RawPlaneSurface used by both the main and analysis viewers.
@@ -344,6 +343,8 @@ pub(super) fn RawPlaneCanvas(plane: Plane, cut: Signal<u32>, pane_id: PaneId) ->
         let batch_generation = session.dataset_runtime().tile_generation().get();
         let workspace_identity = session.workspace_store().identity.get()?;
         let owner = session.tab_owners.with_value(|owners| owners.current());
+        let (cache, label_cache, source_plan_cache) =
+            session.dataset_caches_or_create(owner.id.authority.clone());
         let render_stream =
             newvolim_protocol::RenderStreamId::workspace_pane(workspace_identity.token, pane_id.0);
         Some((
@@ -378,7 +379,7 @@ pub(super) fn RawPlaneCanvas(plane: Plane, cut: Signal<u32>, pane_id: PaneId) ->
                 owner_token: session
                     .tab_owners
                     .with_value(|owners| owners.active().map(|owner| owner.request_token())),
-                cache: cache.clone(),
+                cache,
                 labels: current_label_layers
                     .into_iter()
                     .filter(|layer| {
@@ -400,8 +401,8 @@ pub(super) fn RawPlaneCanvas(plane: Plane, cut: Signal<u32>, pane_id: PaneId) ->
                         color_domain: layer.color_domain.clone(),
                     })
                     .collect(),
-                label_cache: session.render_store().label_tile_cache(),
-                source_plan_cache: session.render_store().source_plan_cache(),
+                label_cache,
+                source_plan_cache,
             },
             cut.get(),
         ))
@@ -611,23 +612,25 @@ pub(super) async fn build_raw_plane_tiles(
                     &newvolim_api_contracts::endpoints::DatasetPath {
                         dataset: dataset.clone(),
                     },
-                    &newvolim_protocol::ScenePlanQuery {
-                        authorities: newvolim_protocol::QueryValueV1(authorities.clone()),
-                        recipe: Some(newvolim_protocol::QueryValueV1(recipe)),
-                        width,
-                        height,
-                        timepoint: Some(state.timepoint),
-                        orbit_x: 0,
-                        orbit_y: 0,
-                        zoom: 1.0,
-                        orientation: None,
-                        focus_xyz: None,
-                        levels: Some(newvolim_protocol::QueryValueV1(levels.clone())),
-                        excluded_channels: None,
-                        isosurfaces: None,
-                    },
+                    &newvolim_protocol::NoParameters {},
                 )?;
-            let fetched: newvolim_residency::SourcePlan = get_route(&target)
+            let body =
+                newvolim_protocol::ScenePlanRequest::new(newvolim_protocol::ScenePlanParameters {
+                    authorities: authorities.clone(),
+                    recipe: Some(recipe),
+                    width,
+                    height,
+                    timepoint: Some(state.timepoint),
+                    orbit_x: 0,
+                    orbit_y: 0,
+                    zoom: 1.0,
+                    orientation: None,
+                    focus_xyz: None,
+                    levels: Some(levels.clone()),
+                    excluded_channels: None,
+                    isosurfaces: None,
+                })?;
+            let fetched: newvolim_residency::SourcePlan = post_route(&target, &body)
                 .await
                 .map_err(|error| error.to_string())?;
             let returned = fetched

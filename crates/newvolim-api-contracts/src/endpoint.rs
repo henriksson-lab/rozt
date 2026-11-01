@@ -29,7 +29,7 @@ use newvolim_protocol::{
     ModelAliasRequest, ModelArchiveRequest, NoParameters, ObservationLookupRequest,
     OperationPolicy, PatchJobLaunchDraftRequest, PlateDetail, PlateListEntry,
     RenderStreamRetireQuery, ReplaceImageMetadataRequest, ResolvedTrackingObject, ReviewSummary,
-    RoiSaveReport, RoiTableSummary, SceneChunksRequest, ScenePlan, ScenePlanQuery, SceneSettings,
+    RoiSaveReport, RoiTableSummary, SceneChunksRequest, ScenePlan, ScenePlanRequest, SceneSettings,
     SegmentDetachRequest, SegmentInfo, SegmentMapEditResponse, SegmentMapStatus,
     SegmentMergeRequest, SegmentSplitRequest, SegmentSplitResponse, SegmentUndoRequest,
     SegmentationModelRevision, SourcePlan, SourcePlaneChunksRequest, TrackDetail, TrackSeries,
@@ -1543,7 +1543,7 @@ pub mod endpoints {
     declare_route!(LEGACY_MODELS_ALIAS_SET, LegacyModelsAliasSet, Post, "/v1/model-aliases",
         body = ModelAliasRequest, response = Vec<SegmentationModelRevision>, access = AccessClass::Write);
     declare_route!(LEGACY_MODELS_ARCHIVE_SET, LegacyModelsArchiveSet, Post,
-        "/v1/models/{model_id}/revisions/{revision_id}/archive",
+        "/v1/models/{modelId}/revisions/{revisionId}/archive",
         path_params = ModelRevisionPath, query = NoParameters, body = ModelArchiveRequest,
         response = Vec<SegmentationModelRevision>, access = AccessClass::Write);
     declare_route!(
@@ -1573,7 +1573,7 @@ pub mod endpoints {
         LEGACY_COLLECTIONS_EMBEDDING,
         LegacyCollectionsEmbedding,
         Get,
-        "/v1/collections/{id}/embeddings/{embedding_id}",
+        "/v1/collections/{id}/embeddings/{embeddingId}",
         path_params = CollectionEmbeddingPath,
         query = EmbeddingLimitQuery,
         body = (),
@@ -1823,7 +1823,7 @@ pub mod endpoints {
         access = AccessClass::Read
     );
     declare_transport_route!(LegacyModelsPreviewArtifact, Get,
-        "/v1/models/{model_id}/revisions/{revision_id}/artifacts/{role}",
+        "/v1/models/{modelId}/revisions/{revisionId}/artifacts/{role}",
         path_params = ModelArtifactPath, query = NoParameters, body = (), response = Vec<u8>,
         access = AccessClass::Read, request_content = WireContentType::Json,
         response_content = WireContentType::Binary("image/*"));
@@ -1842,22 +1842,22 @@ pub mod endpoints {
     declare_route!(
         LEGACY_PORTABLE_PLAN,
         LegacyPortablePlan,
-        Get,
+        Post,
         "/v1/datasets/{dataset}/portable/plan",
         path_params = DatasetPath,
-        query = ScenePlanQuery,
-        body = (),
+        query = NoParameters,
+        body = ScenePlanRequest,
         response = ScenePlan,
         access = AccessClass::Read
     );
     declare_route!(
         LEGACY_PORTABLE_SOURCE_PLAN,
         LegacyPortableSourcePlan,
-        Get,
+        Post,
         "/v1/datasets/{dataset}/portable/source-plan",
         path_params = DatasetPath,
-        query = ScenePlanQuery,
-        body = (),
+        query = NoParameters,
+        body = ScenePlanRequest,
         response = SourcePlan,
         access = AccessClass::Read
     );
@@ -1905,12 +1905,12 @@ pub mod endpoints {
         access = AccessClass::Read, request_content = WireContentType::Json,
         response_content = WireContentType::Binary("*/*"));
     declare_transport_route!(LegacyJobsPreviewTile, Get,
-        "/v1/jobs/{id}/preview/tiles/xy/{level}/{tile_x}/{tile_y}",
+        "/v1/jobs/{id}/preview/tiles/xy/{level}/{tileX}/{tileY}",
         path_params = JobPreviewTilePath, query = newvolim_protocol::LabelTileQuery, body = (),
         response = Vec<u8>, access = AccessClass::Read, request_content = WireContentType::Json,
         response_content = WireContentType::Binary("image/png"));
     declare_transport_route!(LegacyJobsPreviewPlaneTile, Get,
-        "/v1/jobs/{id}/preview/tiles/{plane}/{level}/{cut}/{tile_u}/{tile_v}",
+        "/v1/jobs/{id}/preview/tiles/{plane}/{level}/{cut}/{tileU}/{tileV}",
         path_params = JobPreviewPlaneTilePath, query = newvolim_protocol::LabelTileQuery, body = (),
         response = Vec<u8>, access = AccessClass::Read, request_content = WireContentType::Json,
         response_content = WireContentType::Binary("image/png"));
@@ -2427,7 +2427,7 @@ pub mod endpoints {
         access = AccessClass::Read, request_content = WireContentType::Json,
         response_content = WireContentType::Binary("application/*"));
     declare_compat_transport_route!(LegacyDatasetTile, Get,
-        "/v1/datasets/{dataset}/tiles/xy/{level}/{tile_x}/{tile_y}",
+        "/v1/datasets/{dataset}/tiles/xy/{level}/{tileX}/{tileY}",
         path_params = DatasetTilePath, handler_path = (String, u32, u32, u32),
         query = XyTileQuery, body = (), response = Vec<u8>, access = AccessClass::Read,
         request_content = WireContentType::Json,
@@ -2438,14 +2438,14 @@ pub mod endpoints {
         request_content = WireContentType::Json,
         response_content = WireContentType::Binary("image/png"));
     declare_compat_transport_route!(LegacyDatasetPlaneTile, Get,
-        "/v1/datasets/{dataset}/tiles/{plane}/{level}/{cut}/{tile_u}/{tile_v}",
+        "/v1/datasets/{dataset}/tiles/{plane}/{level}/{cut}/{tileU}/{tileV}",
         path_params = DatasetPlaneTilePath,
         handler_path = (String, String, u32, u32, u32, u32), query = XyTileQuery,
         body = (), response = Vec<u8>, access = AccessClass::Read,
         request_content = WireContentType::Json,
         response_content = WireContentType::Binary("image/png"));
     declare_compat_transport_route!(LegacyLabelsRawPlaneTile, Get,
-        "/v1/datasets/{dataset}/labels/{label}/raw/{plane}/{level}/{cut}/{tile_u}/{tile_v}",
+        "/v1/datasets/{dataset}/labels/{label}/raw/{plane}/{level}/{cut}/{tileU}/{tileV}",
         path_params = DatasetLabelTilePath,
         handler_path = (String, String, String, usize, u32, u32, u32),
         query = newvolim_protocol::LabelTileQuery, body = (), response = Vec<u8>,
