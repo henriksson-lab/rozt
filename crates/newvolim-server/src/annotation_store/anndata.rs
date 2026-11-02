@@ -9,7 +9,7 @@ use zarrs::{
     group::Group,
 };
 
-use super::RoiRow;
+use super::roi_model::RoiRow;
 
 pub(super) fn roi_rows_from_anndata(root: &Path, name: &str) -> Result<Vec<RoiRow>, String> {
     let store = Arc::new(FilesystemStore::new(root).map_err(|error| error.to_string())?);

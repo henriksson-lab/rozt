@@ -25,6 +25,9 @@ use serde::{Deserialize, Serialize};
 use crate::SessionStore;
 
 mod anndata;
+mod roi_model;
+
+use roi_model::RoiRow;
 
 pub(crate) const MAX_ANNOTATION_BYTES: usize = 128 * 1024 * 1024;
 
@@ -1053,8 +1056,6 @@ impl RoiScale {
         }))
     }
 }
-
-type RoiRow = HashMap<String, String>;
 
 fn roi_rows_from_csv(bytes: &[u8]) -> Result<Vec<RoiRow>, String> {
     let mut reader = csv::Reader::from_reader(bytes);

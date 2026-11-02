@@ -823,4 +823,13 @@ while IFS=: read -r source line content; do
 done < <(rg -n '^[[:space:]]*(pub\([^)]*\)[[:space:]]+)?fn[[:space:]]+(validated_image_placement|physical_length_scale)\b' \
     crates/newvolim-server/src -g '*.rs' || true)
 
+# Annotation codecs depend on the backend-neutral ROI row model, never on the parent store module.
+# This keeps adding an import backend from rebuilding a parent/child dependency cycle.
+if rg -n 'use[[:space:]]+super::RoiRow|^(pub\([^)]*\)[[:space:]]+)?type[[:space:]]+RoiRow\b' \
+    crates/newvolim-server/src/annotation_store/mod.rs \
+    crates/newvolim-server/src/annotation_store/anndata.rs >/dev/null; then
+    echo 'annotation codecs must import RoiRow from annotation_store::roi_model' >&2
+    status=1
+fi
+
 exit "$status"
