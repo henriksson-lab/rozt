@@ -101,7 +101,7 @@ use publication_coordinator::{
 };
 
 mod execution;
-use execution::{ExecutionJob, ExecutionPort, JobExecution};
+use execution::{ExecutionDefinitionAuthority, ExecutionJob, ExecutionPort, JobExecution};
 
 mod repository;
 mod repository_owner;
@@ -264,6 +264,10 @@ impl CoordinatorPort for JobStore {
 impl ExecutionPort for JobStore {
     fn root(&self) -> &Path {
         self.repository.root()
+    }
+
+    fn execution_definitions(&self) -> ExecutionDefinitionAuthority {
+        ExecutionDefinitionAuthority::new(self.definition_registry)
     }
 
     fn job(&self, id: &str) -> Result<ExecutionJob, String> {

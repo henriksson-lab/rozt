@@ -1113,6 +1113,14 @@ if rg -n '\bJobStore\b|impl[[:space:]]+Deref' \
     status=1
 fi
 
+# Definition lookup and external-runner selection enter execution through its injected authority.
+# Reaching into store composition would restore the final jobs module cycle.
+if rg -n '\b(DEFINITION_REGISTRY|definition_descriptor|external_execution_for)\b' \
+    crates/newvolim-server/src/jobs/store/store/execution.rs >/dev/null; then
+    echo 'job execution must use its injected definition authority, not store composition' >&2
+    status=1
+fi
+
 # The public job coordinator is a lifecycle/admission orchestration boundary. Its object-safe port
 # keeps background clear reconciliation and submission ordering independent of concrete storage.
 if rg -n '\bJobStore\b|impl[[:space:]]+Deref' \

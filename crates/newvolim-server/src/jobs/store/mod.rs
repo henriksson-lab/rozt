@@ -33,9 +33,6 @@ use crate::batch_backend::{
 };
 use crate::jobs::review::{SamJobReview, SAM_REVIEW_SCHEMA_VERSION};
 
-pub(crate) type ExternalExecution =
-    for<'a> fn(&crate::jobs::execution_contract::RunnerContext<'a>) -> Result<(), String>;
-
 mod artifact_identity;
 pub(crate) mod definition_model;
 pub(crate) mod definition_registry;
@@ -49,9 +46,9 @@ mod store_policy;
 mod upload_lease;
 use definition_model::{
     ArtifactCallback, ContractCallback, DefinitionRuntime, EmbeddedExecution, EnvironmentCallback,
-    JobDefinitionDescriptor, JobExecutionClass, LaunchValidationCallback, ModelArtifactCallback,
-    PayloadBindingHints, PayloadBindingsCallback, ResolvePayloadCallback, ResultDecoderCallback,
-    SubmissionPolicy, ValidationCallback,
+    ExternalExecution, JobDefinitionDescriptor, JobExecutionClass, LaunchValidationCallback,
+    ModelArtifactCallback, PayloadBindingHints, PayloadBindingsCallback, ResolvePayloadCallback,
+    ResultDecoderCallback, SubmissionPolicy, ValidationCallback,
 };
 use definition_registry::{DefinitionRegistry, RegisteredDefinition};
 use lifecycle::{
@@ -311,36 +308,18 @@ pub(crate) const fn external_execution<D: ServerJobDefinition>() -> Option<Exter
     }
 }
 
+/// Worker-binary compatibility boundary. Selection is owned by the installed definition registry;
+/// the store composition module exposes it only to the standalone runner entry point.
+pub(crate) fn external_execution_for(id: &str) -> Result<Option<ExternalExecution>, String> {
+    DEFINITION_REGISTRY.external_execution(id)
+}
+
 fn execute_definition<D: ServerJobDefinition>(
     context: &crate::jobs::execution_contract::RunnerContext<'_>,
 ) -> Result<(), String> {
     let payload: D::Payload = serde_json::from_value(context.manifest.payload.clone())
         .map_err(|error| format!("stored {} payload is invalid: {error}", D::KIND.id()))?;
     D::execute_external(context, payload)
-}
-
-macro_rules! select_external_execution {
-    ($( $(#[$attribute:meta])* $definition:ty),* $(,)?) => {
-        |requested_id: &str| {
-            let _ = requested_id;
-            #[allow(unused_mut)]
-            let mut execution = None;
-            $(
-                $(#[$attribute])*
-                if <$definition as TypedJobDefinition>::KIND.id() == requested_id {
-                    execution = external_execution::<$definition>();
-                }
-            )*
-            execution
-        }
-    };
-}
-
-pub(crate) fn external_execution_for(id: &str) -> Result<Option<ExternalExecution>, String> {
-    DEFINITION_REGISTRY.descriptor(id)?;
-    Ok(crate::jobs::definition_catalog::for_each_job_definition!(
-        select_external_execution
-    )(id))
 }
 
 fn typed_definition<D: TypedJobDefinition>(
@@ -373,6 +352,7 @@ const fn registered<D: ServerJobDefinition>() -> RegisteredDefinition {
         decode_result: D::DECODE_RESULT,
         environment: D::ENVIRONMENT,
         execute_embedded: D::EXECUTE_EMBEDDED,
+        execute_external: external_execution::<D>(),
         catalog_advertised: D::CATALOG_ADVERTISED,
         resolve_payload: D::RESOLVE_PAYLOAD,
         submission_policy: D::SUBMISSION_POLICY,
@@ -394,10 +374,6 @@ pub(crate) static DEFINITION_REGISTRY: DefinitionRegistry = DefinitionRegistry {
     entries: REGISTERED_DEFINITIONS,
 };
 
-fn definition_descriptor(id: &str) -> Result<JobDefinitionDescriptor, String> {
-    DEFINITION_REGISTRY.descriptor(id)
-}
-
 fn validate_definition_registry() -> Result<(), String> {
     DEFINITION_REGISTRY.validate()?;
     let mut installed = 0_usize;
@@ -405,10 +381,7 @@ fn validate_definition_registry() -> Result<(), String> {
         installed += 1;
         let id = descriptor.kind.id();
         let catalog = crate::jobs::definition_catalog::definition(id)?;
-        if catalog.version != descriptor.version
-            || external_execution_for(id)?.is_some()
-                != matches!(descriptor.execution, JobExecutionClass::Batch)
-        {
+        if catalog.version != descriptor.version {
             return Err(format!(
                 "worker/server dispatch mismatch for job plugin {id}@{}",
                 descriptor.version
