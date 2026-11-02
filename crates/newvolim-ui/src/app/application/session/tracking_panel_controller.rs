@@ -2,11 +2,10 @@
 
 use crate::api::{core::route_target, tracking};
 use crate::app::application::session::Session;
+use crate::app::core::browser_error::js_error;
 use crate::app::core::request_authority::RequestAuthority;
 use crate::app::services::feature_store::FeatureDomainCommand;
-use crate::app::services::http_client::{
-    get_route, get_route_abortable, js_error, patch_route, post_route,
-};
+use crate::app::services::http_client::{get_route, get_route_abortable, patch_route, post_route};
 use crate::tracking_lineage::LineageMutationSnapshot;
 use leptos::prelude::*;
 use leptos::task::spawn_local;

@@ -3,7 +3,7 @@ use crate::api::{
     ImageInstancePlacementEdit, LandmarkPosition, LayerChannelSummary, RigidPlacement,
 };
 use crate::app::application::session::Session;
-use crate::app::services::http_client::js_error;
+use crate::app::core::browser_error::js_error;
 use crate::scene_requests::SceneMutation;
 use leptos::prelude::*;
 use leptos::task::spawn_local;

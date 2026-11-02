@@ -3,14 +3,14 @@ use crate::api::{
     job_artifact_url, JobLifecycleState, JobOutputConflictPolicy, JobOutputTarget, JobSummary,
     ModelTrainingScope, OrthogonalPlane, SamWorkArea,
 };
+use crate::app::application::jobs::launch_coordinator::JobLaunchCoordinator;
+use crate::app::application::jobs::registration_coordinator::RegistrationChannelCoordinator;
+use crate::app::application::jobs::upload_coordinator::UploadSubmissionCoordinator;
 use crate::app::application::session::Session;
 use crate::app::core::job_support::{
     dataset_ids_from_inputs, format_job_timestamp, job_state_name,
 };
 use crate::app::features::jobs::form_state::{CollectionSourceDraft, JobFormDraftState};
-use crate::app::features::jobs::launch_coordinator::JobLaunchCoordinator;
-use crate::app::features::jobs::registration_coordinator::RegistrationChannelCoordinator;
-use crate::app::features::jobs::upload_coordinator::UploadSubmissionCoordinator;
 use crate::catalog_choices::{image_dataset_choices, job_kind_for_definition};
 use crate::ui_capabilities::JobFormCapability;
 use crate::ui_capabilities::{
@@ -267,7 +267,11 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
     let registration_channels = form.registration.channels;
     let registration_channel = form.registration.channel;
     let registration_level = form.registration.level;
-    let registration_discovery = RegistrationChannelCoordinator::new(form.registration);
+    let registration_discovery = RegistrationChannelCoordinator::new(
+        form.registration.channel_revision,
+        form.registration.channels,
+        form.registration.channel,
+    );
     let collection_id = form.collection.id;
     let collection_name = form.collection.name;
     let collection_sources = form.collection.sources;

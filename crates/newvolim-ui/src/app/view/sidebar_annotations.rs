@@ -9,6 +9,7 @@ use crate::api::{
     MovieOutputFormat, MovieTrack, ReviewOperation,
 };
 use crate::app::application::session::Session;
+use crate::app::core::browser_error::js_error;
 use crate::app::core::image_group::ImageGroupControls;
 use crate::app::core::job_support::{job_state_name, BUILD_PYRAMID_DEFINITION};
 use crate::app::features::annotations::instance_annotations::AnnotationSourceControl;
@@ -19,7 +20,6 @@ use crate::app::features::measurements::object_ui_state::selected_object_id;
 use crate::app::features::tracking::view::TrackingControls;
 use crate::app::services::annotation_store::AnnotationCommand;
 use crate::app::services::feature_store::{label3d_mode_control, FeatureCommand, LayerId};
-use crate::app::services::http_client::js_error;
 use crate::label_presentation::Label3dMode;
 use crate::label_presentation::MergePick;
 use crate::measurement_gate::ObjectDisplayMode;

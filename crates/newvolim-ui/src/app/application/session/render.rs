@@ -12,6 +12,7 @@ use crate::api::{
     SamMaskCandidate, SamPreviewResponse, SceneSettings, SelectedLabel3dRequest, SocketReply,
     TileDisplayRecipe,
 };
+use crate::app::core::browser_error::js_error;
 use crate::app::core::camera::Camera;
 use crate::app::core::render_identity::{
     VolumeChannelProfileKey, VolumeLayerProfileId, VolumePresentationKey, VolumeProfileKey,
@@ -33,7 +34,7 @@ use crate::app::services::browser_gpu::{
 };
 use crate::app::services::chunk_transport::fetch_chunks;
 use crate::app::services::http_client::{
-    delete_route, get_route, get_route_bytes, js_error, post_route, put_route,
+    delete_route, get_route, get_route_bytes, post_route, put_route,
 };
 use crate::app::services::measurement_store::ObjectMarkerCacheKey;
 use crate::app::services::render_store::{

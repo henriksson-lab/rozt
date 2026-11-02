@@ -1,6 +1,6 @@
 //! Thin browser adapter around the JavaScript WebGPU scene renderer.
 
-use crate::app::services::http_client::js_error;
+use crate::app::core::browser_error::js_error;
 use leptos::prelude::window;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;

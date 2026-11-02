@@ -5,12 +5,13 @@ use crate::api::{
     CreateJobLaunchDraftRequest, JobDefinitionContractSummary,
 };
 use crate::app::application::session::{Session, SessionUiCommand};
+use crate::app::core::browser_error::js_error;
 use crate::app::core::catalog_persistence::save_catalog_expanded_paths;
 use crate::app::core::job_support::job_dataset_inputs;
 use crate::app::core::request_authority::RequestAuthority;
 use crate::app::core::route_store::RouteCommand;
 use crate::app::services::catalog_view_store::CatalogViewCommand;
-use crate::app::services::http_client::{get_route_abortable, js_error, post_route};
+use crate::app::services::http_client::{get_route_abortable, post_route};
 use crate::catalog_choices::{catalog_job_definition, job_kind_for_definition};
 use crate::workspace_route::{open_jobs_launch_url, WorkspacePage};
 use leptos::prelude::*;

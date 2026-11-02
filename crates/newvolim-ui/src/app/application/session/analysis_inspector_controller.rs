@@ -4,11 +4,12 @@ use crate::api::{
     DatasetImageDescriptor, EmbeddingPoint, LabelSummary, LayerChannelSummary, ObjectRef,
 };
 use crate::app::application::session::Session;
+use crate::app::core::browser_error::js_error;
 use crate::app::core::request_authority::{RequestAuthority, RequestTicket};
 use crate::app::features::analysis::model::AnalysisLabelPreference;
 use crate::app::services::analysis_display_state::{default_windows, preserve_analysis_display};
 use crate::app::services::analysis_store::{AnalysisCommand, AnalysisImageRequestKey};
-use crate::app::services::http_client::{get_route_abortable, js_error};
+use crate::app::services::http_client::get_route_abortable;
 use crate::catalog::CatalogStore;
 use leptos::prelude::*;
 use leptos::task::spawn_local;

@@ -8,8 +8,9 @@ use crate::api::{
     ReplaceImageMetadataRequest,
 };
 use crate::app::application::session::Session;
+use crate::app::core::browser_error::js_error;
 use crate::app::core::request_authority::RequestAuthority;
-use crate::app::services::http_client::{get_route_abortable, js_error, patch_route, put_route};
+use crate::app::services::http_client::{get_route_abortable, patch_route, put_route};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 

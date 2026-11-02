@@ -1,24 +1,25 @@
 //! Chunked upload and conversion submission, independent of presentation state.
 
 use crate::api::{
-    self, JobDefinitionSummary, JobInputSelection, JobOutputTarget, RequestedJobResources,
+    JobDefinitionSummary, JobInputSelection, JobOutputTarget, RequestedJobResources,
     RequestedOutputPlacement, UploadCreateRequest, UploadFileSpec, UploadSessionSummary,
 };
-use crate::app::services::http_client::{js_error, post_route, put_route_binary};
+use crate::app::core::browser_error::js_error;
+use crate::app::services::http_client::{post_route, put_route_binary};
 use leptos::prelude::*;
 use newvolim_protocol::UploadInputRef;
 
 #[derive(Clone, Copy)]
-pub(super) struct UploadSubmissionCoordinator {
+pub(in crate::app) struct UploadSubmissionCoordinator {
     definitions: ReadSignal<Vec<JobDefinitionSummary>>,
 }
 
 impl UploadSubmissionCoordinator {
-    pub(super) fn new(definitions: ReadSignal<Vec<JobDefinitionSummary>>) -> Self {
+    pub(in crate::app) fn new(definitions: ReadSignal<Vec<JobDefinitionSummary>>) -> Self {
         Self { definitions }
     }
 
-    pub(super) async fn submit_conversion(
+    pub(in crate::app) async fn submit_conversion(
         self,
         origin: String,
         file: web_sys::File,

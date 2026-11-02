@@ -6,14 +6,14 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 #[derive(Clone, Copy)]
-pub(super) struct JobLaunchCoordinator {
-    pub(super) draft: RwSignal<Option<JobLaunchDraft>>,
-    pub(super) error: RwSignal<Option<String>>,
-    pub(super) loading: RwSignal<bool>,
+pub(in crate::app) struct JobLaunchCoordinator {
+    pub(in crate::app) draft: RwSignal<Option<JobLaunchDraft>>,
+    pub(in crate::app) error: RwSignal<Option<String>>,
+    pub(in crate::app) loading: RwSignal<bool>,
 }
 
 impl JobLaunchCoordinator {
-    pub(super) fn new() -> Self {
+    pub(in crate::app) fn new() -> Self {
         Self {
             draft: RwSignal::new(None),
             error: RwSignal::new(None),
@@ -21,11 +21,11 @@ impl JobLaunchCoordinator {
         }
     }
 
-    pub(super) fn fail(self, message: impl Into<String>) {
+    pub(in crate::app) fn fail(self, message: impl Into<String>) {
         self.error.set(Some(message.into()));
     }
 
-    pub(super) fn load(
+    pub(in crate::app) fn load(
         self,
         origin: String,
         launch_id: String,

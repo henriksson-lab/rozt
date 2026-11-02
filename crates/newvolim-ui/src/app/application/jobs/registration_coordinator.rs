@@ -1,25 +1,34 @@
 //! Common-channel discovery for registration drafts.
 
-use super::form_state::RegistrationJobDraft;
 use crate::app::services::http_client::get_route;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 #[derive(Clone, Copy)]
-pub(super) struct RegistrationChannelCoordinator {
-    draft: RegistrationJobDraft,
+pub(in crate::app) struct RegistrationChannelCoordinator {
+    channel_revision: RwSignal<u64>,
+    channels: RwSignal<Vec<String>>,
+    channel: RwSignal<String>,
 }
 
 impl RegistrationChannelCoordinator {
-    pub(super) fn new(draft: RegistrationJobDraft) -> Self {
-        Self { draft }
+    pub(in crate::app) fn new(
+        channel_revision: RwSignal<u64>,
+        channels: RwSignal<Vec<String>>,
+        channel: RwSignal<String>,
+    ) -> Self {
+        Self {
+            channel_revision,
+            channels,
+            channel,
+        }
     }
 
-    pub(super) fn refresh(self, origin: String, datasets: Vec<String>) {
-        let request_revision = self.draft.channel_revision.get_untracked().wrapping_add(1);
-        self.draft.channel_revision.set(request_revision);
-        self.draft.channels.set(Vec::new());
-        self.draft.channel.set(String::new());
+    pub(in crate::app) fn refresh(self, origin: String, datasets: Vec<String>) {
+        let request_revision = self.channel_revision.get_untracked().wrapping_add(1);
+        self.channel_revision.set(request_revision);
+        self.channels.set(Vec::new());
+        self.channel.set(String::new());
         if datasets.is_empty() || datasets.iter().any(String::is_empty) {
             return;
         }
@@ -56,14 +65,13 @@ impl RegistrationChannelCoordinator {
                         .collect(),
                 });
             }
-            if self.draft.channel_revision.get_untracked() != request_revision {
+            if self.channel_revision.get_untracked() != request_revision {
                 return;
             }
             let common = common.unwrap_or_default();
-            self.draft
-                .channel
+            self.channel
                 .set(common.first().cloned().unwrap_or_default());
-            self.draft.channels.set(common);
+            self.channels.set(common);
         });
     }
 }

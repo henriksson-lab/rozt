@@ -4,10 +4,11 @@
 //! transport, cancellation, stale-response admission, and volume refresh effects stay here.
 
 use crate::app::application::session::{Session, SessionUiCommand};
+use crate::app::core::browser_error::js_error;
 use crate::app::core::request_authority::RequestAuthority;
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
 use crate::app::services::http_client::{
-    delete_route_abortable, get_route_abortable, js_error, patch_route_abortable,
+    delete_route_abortable, get_route_abortable, patch_route_abortable,
 };
 use leptos::prelude::*;
 use leptos::task::spawn_local;
