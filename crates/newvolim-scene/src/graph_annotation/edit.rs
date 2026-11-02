@@ -1,6 +1,6 @@
 //! Validated edits of generic graph annotations.
 
-use newvolim_protocol::TraceGraphData;
+use newvolim_protocol::{TraceAlgorithmRecord, TraceGraphData};
 
 /// Return a validated copy with one edge path replaced.
 ///
@@ -42,11 +42,12 @@ pub fn replace_edge_path(
         .expect("validated edge identity remains present in clone");
     edge.points = points;
     edge.radii = None;
-    edge.attributes.insert(
-        "traceMethod".into(),
-        // Compatibility provenance value: persisted graphs may be compared by downstream tools.
-        "blockflow/vessel_trace; fixed shared endpoints; fitted radius unknown".into(),
-    );
+    edge.provenance.push(TraceAlgorithmRecord {
+        producer: "blockflow:vessel-trace".into(),
+        method: "fixed shared endpoints; fitted radius unknown".into(),
+        configuration: serde_json::Value::Null,
+        result: serde_json::json!({"radiusKnown": false}),
+    });
     updated.validate()?;
     Ok(updated)
 }

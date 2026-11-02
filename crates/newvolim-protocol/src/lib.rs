@@ -23,7 +23,9 @@ pub use annotations::landmarks::{
     LandmarkCoordinateSpace, LandmarkCoordinateSystem, LandmarkData, LandmarkPosition,
     LandmarkSurfacePickRequest, LandmarkSurfacePickResponse, LandmarkSurfaceTarget,
 };
-pub use annotations::trace_graph::{TraceGraphData, TraceGraphEdge, TraceGraphNode};
+pub use annotations::trace_graph::{
+    TraceAlgorithmRecord, TraceGraphData, TraceGraphEdge, TraceGraphNode,
+};
 pub use common::annotation::{
     AnnotationSaveReport, AnnotationSaveTarget, AnnotationSceneQuery, RoiSaveReport,
     RoiTableSummary,

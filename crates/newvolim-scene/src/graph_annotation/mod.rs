@@ -5,6 +5,11 @@
 
 mod edit;
 mod projection;
+mod properties;
 
 pub use edit::replace_edge_path;
 pub use projection::physical_geometry;
+pub use properties::{
+    apply_property_patch, graph_algorithm_provenance, graph_property_assignments,
+    TraceGraphPropertySet, TraceGraphPropertySubject,
+};

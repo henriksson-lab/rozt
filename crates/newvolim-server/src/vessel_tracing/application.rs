@@ -6,8 +6,8 @@ use blockflow::ops::vessel_trace::{
 };
 use newvolim_io::{level_transform, read_array_info, read_array_region, read_dataset_metadata};
 use newvolim_protocol::{
-    Axis3, LandmarkCoordinateSpace, LandmarkCoordinateSystem, TraceGraphData, TraceGraphEdge,
-    TraceGraphNode,
+    Axis3, LandmarkCoordinateSpace, LandmarkCoordinateSystem, PropertyBagEntry, PropertyKey,
+    PropertyValue, TraceAlgorithmRecord, TraceGraphData, TraceGraphEdge, TraceGraphNode,
 };
 pub(super) type PreviewRequest = newvolim_api_contracts::endpoints::VesselTracingPreviewRequest;
 pub(super) fn run(
@@ -224,11 +224,21 @@ pub(super) fn run(
     }
     // Retain replay geometry/settings without recursively embedding the previous
     // JSON request string on every successive refit.
-    let mut replay = r.clone();
-    if let Some(g) = &mut replay.existing_graph {
-        g.attributes.remove("traceRequest");
+    // Keep replay parameters without recursively embedding a complete graph (and its prior
+    // provenance) into every refinement record. The graph itself is already the record owner.
+    let existing_graph_ref = r.existing_graph.as_ref().map(|graph| {
+        serde_json::json!({
+            "graphId": graph.graph_id,
+            "sourceRevision": graph.coordinate_system.source_revision,
+        })
+    });
+    let mut request_configuration = serde_json::to_value(&r).map_err(|e| e.to_string())?;
+    if let Some(configuration) = request_configuration.as_object_mut() {
+        configuration.remove("existingGraph");
+        if let Some(existing_graph_ref) = existing_graph_ref {
+            configuration.insert("existingGraphRef".into(), existing_graph_ref);
+        }
     }
-    let request_provenance = serde_json::to_string(&replay).map_err(|e| e.to_string())?;
     if !r.allowed_intensity_floor.is_finite()
         || r.wall_search_voxels == 0
         || r.wall_search_voxels > 64
@@ -311,26 +321,24 @@ pub(super) fn run(
             *path.last_mut().unwrap() = *original.last().unwrap();
             edge.points = path;
             edge.radii = None;
-            edge.attributes.insert(
-                "traceMethod".into(),
-                "required interior points; automatic branch assignment".into(),
-            );
+            edge.provenance.push(TraceAlgorithmRecord {
+                producer: "blockflow:vessel-trace".into(),
+                method: "required interior points; automatic branch assignment".into(),
+                configuration: serde_json::Value::Null,
+                result: serde_json::json!({"radiusKnown": false}),
+            });
             changed.push(edge.id.clone());
         }
-        g.attributes.insert(
-            "changedEdgeIds".into(),
-            serde_json::to_string(&changed).unwrap(),
-        );
-        g.attributes.insert(
-            "requiredPointMatches".into(),
-            serde_json::to_string(&matches).unwrap(),
-        );
-        g.attributes
-            .insert("traceRequest".into(), request_provenance);
-        g.attributes.insert(
-            "traceSearchTruncated".into(),
-            result.search_truncated.to_string(),
-        );
+        g.provenance.push(TraceAlgorithmRecord {
+            producer: "blockflow:vessel-trace".into(),
+            method: "refit selected graph branches around required points".into(),
+            configuration: request_configuration,
+            result: serde_json::json!({
+                "changedEdgeIds": changed,
+                "requiredPointMatches": matches,
+                "searchTruncated": result.search_truncated,
+            }),
+        });
         g.validate()?;
         return Ok(g);
     }
@@ -360,12 +368,20 @@ pub(super) fn run(
                     position: p,
                     radius: None,
                     node_type: Some("userEndpoint".into()),
-                    attributes: [(
-                        "terminationStatus".into(),
-                        "unknown; possible ROI/acquisition censoring".into(),
-                    )]
-                    .into(),
+                    attributes: Default::default(),
+                    properties: Default::default(),
+                    provenance: Vec::new(),
                 });
+                nodes[j]
+                    .properties
+                    .insert(
+                        PropertyKey::new("rozt:termination-status").unwrap(),
+                        PropertyBagEntry {
+                            value: PropertyValue::Category("unknown".into()),
+                            provenance: None,
+                        },
+                    )
+                    .map_err(str::to_owned)?;
                 j
             };
             ends.push(nodes[j].id.clone());
@@ -380,6 +396,8 @@ pub(super) fn run(
             points: pts,
             radii: None,
             attributes: Default::default(),
+            properties: Default::default(),
+            provenance: Vec::new(),
         });
     }
     for node in &mut nodes {
@@ -389,25 +407,56 @@ pub(super) fn run(
             .count();
         if degree > 2 {
             node.node_type = Some("junction".into());
-            node.attributes.remove("terminationStatus");
+            node.properties
+                .remove(&PropertyKey::new("rozt:termination-status").unwrap());
         }
     }
-    let g=TraceGraphData{graph_id:id,coordinate_system:LandmarkCoordinateSystem{id:format!("dataset:{dataset}:level-zero-voxel-centres"),dataset_id:dataset.into(),source_revision:r.source_revision,axes:vec![Axis3::X,Axis3::Y,Axis3::Z],units:vec![None;3],space:LandmarkCoordinateSpace::LevelZeroVoxelCenter},nodes,edges,directed:false,enabled:true,show_nodes:true,show_through_volume:true,radius_unit:None,description:Some("Preview: image-guided Blockflow lumen trace; user endpoints are not verified anatomical termini".into()),attributes:[("method".into(),"blockflow/vessel_trace: image-cost Dijkstra + observed-background medial clearance + bounded fixed-endpoint relaxation".into()),("roiOriginXYZ".into(),format!("{lo:?}")),("roiShapeXYZ".into(),format!("{shape:?}")),("sourceChannel".into(),r.channel.to_string()),("sourceTimepoint".into(),r.timepoint.to_string()),("darkLumen".into(),r.dark_lumen.to_string()),("backgroundThreshold".into(),r.background_threshold.to_string())].into()};
-    let mut g = g;
-    g.attributes
-        .insert("traceRequest".into(), request_provenance);
-    g.attributes.insert(
-        "calibre".into(),
-        "unknown; intensity-mask clearance is only a numerical proxy".into(),
-    );
-    g.attributes.insert(
-        "requiredPointMatches".into(),
-        serde_json::to_string(&matches).unwrap(),
-    );
-    g.attributes.insert(
-        "traceSearchTruncated".into(),
-        result.search_truncated.to_string(),
-    );
+    let mut g = TraceGraphData {
+        graph_id: id,
+        coordinate_system: LandmarkCoordinateSystem {
+            id: format!("dataset:{dataset}:level-zero-voxel-centres"),
+            dataset_id: dataset.into(),
+            source_revision: r.source_revision,
+            axes: vec![Axis3::X, Axis3::Y, Axis3::Z],
+            units: vec![None; 3],
+            space: LandmarkCoordinateSpace::LevelZeroVoxelCenter,
+        },
+        nodes,
+        edges,
+        directed: false,
+        enabled: true,
+        show_nodes: true,
+        show_through_volume: true,
+        radius_unit: None,
+        description: Some(
+            "Preview: image-guided Blockflow lumen trace; user endpoints are not verified anatomical termini"
+                .into(),
+        ),
+        attributes: Default::default(),
+        properties: Default::default(),
+        provenance: Vec::new(),
+    };
+    g.properties
+        .insert(
+            PropertyKey::new("rozt:calibre-status").unwrap(),
+            PropertyBagEntry {
+                value: PropertyValue::Category("unknown".into()),
+                provenance: None,
+            },
+        )
+        .map_err(str::to_owned)?;
+    g.provenance.push(TraceAlgorithmRecord {
+        producer: "blockflow:vessel-trace".into(),
+        method: "image-cost Dijkstra with observed-background medial clearance and bounded fixed-endpoint relaxation".into(),
+        configuration: request_configuration,
+        result: serde_json::json!({
+            "roiOriginXYZ": lo,
+            "roiShapeXYZ": shape,
+            "requiredPointMatches": matches,
+            "searchTruncated": result.search_truncated,
+            "calibreInterpretation": "intensity-mask clearance is a numerical proxy, not a physical calibre measurement",
+        }),
+    });
     g.validate()?;
     Ok(g)
 }
@@ -464,6 +513,11 @@ mod tests {
             .iter()
             .any(|p| p[1] > 13. && p[0] < 3.));
         assert_eq!(graph.nodes[0].radius, None);
+        assert!(graph.attributes.is_empty());
+        assert!(graph.provenance[0]
+            .configuration
+            .get("existingGraph")
+            .is_none());
         let encoded = serde_json::to_vec(&graph).unwrap();
         let decoded: TraceGraphData = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(graph, decoded);
@@ -471,8 +525,7 @@ mod tests {
         constrained.required_points = vec![[2., 10.25, 1.]];
         constrained.required_point_tolerance_voxels = 0.;
         let fitted = run(&root, "fixture", constrained.clone()).unwrap();
-        let hits: serde_json::Value =
-            serde_json::from_str(&fitted.attributes["requiredPointMatches"]).unwrap();
+        let hits = &fitted.provenance.last().unwrap().result["requiredPointMatches"];
         assert!(hits[0]["distance"].as_f64().unwrap() < 1e-8);
         constrained.existing_graph = Some(graph.clone());
         constrained.source_group.clear();
@@ -483,6 +536,12 @@ mod tests {
         assert_eq!(refitted.edges.len(), graph.edges.len());
         assert_eq!(refitted.edges[0].source, graph.edges[0].source);
         assert_eq!(refitted.edges[0].target, graph.edges[0].target);
+        let refinement = refitted.provenance.last().unwrap();
+        assert!(refinement.configuration.get("existingGraph").is_none());
+        assert_eq!(
+            refinement.configuration["existingGraphRef"]["graphId"],
+            graph.graph_id
+        );
         constrained
             .existing_graph
             .as_mut()

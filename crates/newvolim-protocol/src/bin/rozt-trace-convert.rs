@@ -46,6 +46,8 @@ fn parse(
         radius_unit: Some("millimeter".into()),
         description: None,
         attributes: BTreeMap::from([("inputFormat".into(), format.into())]),
+        properties: Default::default(),
+        provenance: Vec::new(),
     };
     if format == "native-mm" {
         let v: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
@@ -76,6 +78,8 @@ fn parse(
                 radius,
                 node_type: n["kind"].as_str().map(str::to_owned),
                 attributes: BTreeMap::new(),
+                properties: Default::default(),
+                provenance: Vec::new(),
             });
         }
         let positions: BTreeMap<_, _> =
@@ -123,6 +127,8 @@ fn parse(
                 points,
                 radii,
                 attributes: BTreeMap::new(),
+                properties: Default::default(),
+                provenance: Vec::new(),
             });
         }
         if let Some(flag) = v.get("input_GT_derived_oracle") {
@@ -173,6 +179,8 @@ fn parse(
                 radius: (r > 0.).then_some(r),
                 node_type: Some(format!("swc:{kind}")),
                 attributes: BTreeMap::new(),
+                properties: Default::default(),
+                provenance: Vec::new(),
             });
             parents.push((id, parent));
         }
@@ -185,6 +193,8 @@ fn parse(
                     points: vec![],
                     radii: None,
                     attributes: BTreeMap::new(),
+                    properties: Default::default(),
+                    provenance: Vec::new(),
                 });
             }
         }

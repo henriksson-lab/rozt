@@ -1,9 +1,41 @@
 //! Topology-preserving graph annotations shared by vessel, neuron, and other network tools.
 //! Positions are source level-zero XYZ voxel centres; radii have a separately named unit.
 use super::landmarks::{LandmarkCoordinateSpace, LandmarkCoordinateSystem};
-use crate::coordinates::axis::Axis3;
+use crate::{coordinates::axis::Axis3, properties::PropertyBag};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+const MAX_TRACE_ALGORITHM_PAYLOAD_BYTES: usize = 1024 * 1024;
+
+/// Immutable provenance emitted by a graph-producing or graph-refining algorithm.
+///
+/// Configuration and result stay structured JSON because producers have different scientific
+/// parameters, but they are deliberately separate from user-editable scalar properties.  This
+/// replaces the old convention of placing JSON strings such as `traceRequest` in `attributes`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TraceAlgorithmRecord {
+    pub producer: String,
+    pub method: String,
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub configuration: serde_json::Value,
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub result: serde_json::Value,
+}
+
+impl TraceAlgorithmRecord {
+    pub fn validate(&self) -> Result<(), String> {
+        if !valid_id(&self.producer) || self.method.trim().is_empty() || self.method.len() > 1024 {
+            return Err("trace algorithm provenance requires a bounded producer and method".into());
+        }
+        let bytes = serde_json::to_vec(&(&self.configuration, &self.result))
+            .map_err(|error| format!("trace algorithm provenance is not JSON: {error}"))?;
+        if bytes.len() > MAX_TRACE_ALGORITHM_PAYLOAD_BYTES {
+            return Err("trace algorithm provenance exceeds 1 MiB".into());
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -16,6 +48,11 @@ pub struct TraceGraphNode {
     pub node_type: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attributes: BTreeMap<String, String>,
+    /// Native authored properties. Legacy string attributes remain separate for lossless reads.
+    #[serde(default, skip_serializing_if = "PropertyBag::is_empty")]
+    pub properties: PropertyBag,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provenance: Vec<TraceAlgorithmRecord>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -32,6 +69,10 @@ pub struct TraceGraphEdge {
     pub radii: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attributes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "PropertyBag::is_empty")]
+    pub properties: PropertyBag,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provenance: Vec<TraceAlgorithmRecord>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -56,6 +97,10 @@ pub struct TraceGraphData {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attributes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "PropertyBag::is_empty")]
+    pub properties: PropertyBag,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provenance: Vec<TraceAlgorithmRecord>,
 }
 fn enabled() -> bool {
     true
@@ -98,6 +143,10 @@ impl TraceGraphData {
                 return Err("trace graph node IDs must be unique/nonempty, positions finite, and known radii positive and finite".into());
             }
             has_radius |= n.radius.is_some();
+            n.properties.validate().map_err(str::to_owned)?;
+            for provenance in &n.provenance {
+                provenance.validate()?;
+            }
         }
         let mut ids = BTreeSet::new();
         let mut samples = self.nodes.len();
@@ -136,6 +185,10 @@ impl TraceGraphData {
                     );
                 }
             }
+            e.properties.validate().map_err(str::to_owned)?;
+            for provenance in &e.provenance {
+                provenance.validate()?;
+            }
         }
         if samples > 2_000_000 {
             return Err("trace graph exceeds 2,000,000 path samples".into());
@@ -147,6 +200,10 @@ impl TraceGraphData {
                 .is_none_or(|s| s.trim().is_empty())
         {
             return Err("known trace radii require an explicit radiusUnit".into());
+        }
+        self.properties.validate().map_err(str::to_owned)?;
+        for provenance in &self.provenance {
+            provenance.validate()?;
         }
         Ok(())
     }
@@ -205,6 +262,8 @@ mod tests {
                     radius: None,
                     node_type: None,
                     attributes: BTreeMap::new(),
+                    properties: PropertyBag::default(),
+                    provenance: Vec::new(),
                 })
                 .collect(),
             edges: vec![TraceGraphEdge {
@@ -214,6 +273,8 @@ mod tests {
                 points: vec![],
                 radii: None,
                 attributes: BTreeMap::new(),
+                properties: PropertyBag::default(),
+                provenance: Vec::new(),
             }],
             directed: false,
             enabled: true,
@@ -222,6 +283,8 @@ mod tests {
             radius_unit: None,
             description: None,
             attributes: BTreeMap::new(),
+            properties: PropertyBag::default(),
+            provenance: Vec::new(),
         }
     }
     #[test]
@@ -236,6 +299,8 @@ mod tests {
             points: vec![],
             radii: Some(vec![2., 1.]),
             attributes: BTreeMap::new(),
+            properties: PropertyBag::default(),
+            provenance: Vec::new(),
         });
         g.edges.push(TraceGraphEdge {
             id: "loop".into(),
@@ -244,6 +309,8 @@ mod tests {
             points: vec![[0., 0., 0.], [2., 1., 0.], [0., 0., 0.]],
             radii: None,
             attributes: BTreeMap::new(),
+            properties: PropertyBag::default(),
+            provenance: Vec::new(),
         });
         g.validate().unwrap();
         assert_eq!(
