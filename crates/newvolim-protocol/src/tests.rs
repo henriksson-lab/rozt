@@ -587,6 +587,15 @@ fn annotation_types_require_user_names_and_stable_unique_ids() {
 
 #[test]
 fn orthogonal_plane_frames_round_trip_axis_permutations() {
+    // The crate-root names are deliberate compatibility exports of the canonical contracts,
+    // rather than parallel definitions that can drift in schema or behavior.
+    let canonical_axis: crate::coordinates::axis::Axis3 = Axis3::X;
+    let root_axis: Axis3 = canonical_axis;
+    assert_eq!(root_axis, Axis3::X);
+    let canonical_query = crate::common::problem::QueryValueV1(7_u8);
+    let root_query: QueryValueV1<u8> = canonical_query;
+    assert_eq!(root_query.0, 7);
+
     let typed = Xyz::new(13_u32, 9, 5);
     let xyz = typed.into_array();
     let zyx: Zyx<_> = typed.into();

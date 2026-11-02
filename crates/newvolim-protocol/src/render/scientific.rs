@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::common::problem::QueryValueV1;
 use crate::{
     LabelSummary, LineagePropertyValue, MeasurementSummary, ObjectSummary, SegmentationSummary,
     SourceIdentity,
@@ -1281,7 +1282,7 @@ pub struct TrackingBandQuery {
     pub y1: f64,
     pub z0: Option<f64>,
     pub z1: Option<f64>,
-    pub gate: Option<crate::QueryValueV1<GateDefinition>>,
+    pub gate: Option<QueryValueV1<GateDefinition>>,
     #[serde(default = "default_band_lines")]
     pub lines: usize,
 }

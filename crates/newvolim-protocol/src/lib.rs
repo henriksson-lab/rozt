@@ -34,67 +34,11 @@ pub mod label_map {
     };
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct NoParameters {}
-
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ApiProblem {
-    pub code: String,
-    pub message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub details: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub current_revision: Option<u64>,
-}
-
-impl ApiProblem {
-    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            code: code.into(),
-            message: message.into(),
-            details: None,
-            current_revision: None,
-        }
-    }
-}
-
-/// Explicit versioned scalar codec for typed values carried by legacy GET query strings.
-/// Body-based endpoints serialize `T` directly; this adapter prevents consumers from treating
-/// nested JSON as an unvalidated string contract.
-#[derive(Clone, Debug, PartialEq)]
-pub struct QueryValueV1<T>(pub T);
-
-impl<T: Serialize> QueryValueV1<T> {
-    pub fn encode(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string(&self.0).map(|json| format!("json-v1:{json}"))
-    }
-}
-
-impl<T: Serialize> Serialize for QueryValueV1<T> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.encode()
-            .map_err(serde::ser::Error::custom)?
-            .serialize(serializer)
-    }
-}
-
-impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for QueryValueV1<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let encoded = String::deserialize(deserializer)?;
-        let json = encoded
-            .strip_prefix("json-v1:")
-            .ok_or_else(|| serde::de::Error::custom("expected json-v1 query value"))?;
-        serde_json::from_str(json)
-            .map(Self)
-            .map_err(serde::de::Error::custom)
-    }
-}
-
 pub use common::annotation::*;
 pub use common::auth::*;
+pub use common::problem::{ApiProblem, NoParameters, QueryValueV1};
 pub use common::view::*;
+pub use coordinates::axis::{Axis3, Xyz, Zyx};
 pub use coordinates::placement::*;
 pub use jobs::definition::*;
 pub use jobs::launch::*;
@@ -130,24 +74,6 @@ pub enum VolumeRenderIntent {
     /// preview, then push only the full-resolution final frame.
     Final,
 }
-
-/// A canonical spatial axis. Array indices throughout ROZT remain XYZ ordered.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Axis3 {
-    X,
-    Y,
-    Z,
-}
-
-/// A three-vector whose storage order is explicitly X, Y, Z.
-///
-/// The transparent representation keeps existing JSON arrays wire-compatible while Rust code can
-/// no longer pass a ZYX vector to an XYZ boundary accidentally.
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(transparent)]
-pub struct Xyz<T>(pub [T; 3]);
 
 /// Immutable identity of source pixels. Every chunk request must carry this complete value;
 /// omitting a revision or timepoint would make its meaning depend on mutable session state.
@@ -193,102 +119,6 @@ impl SourceIdentity {
             self.layer_instance,
             self.timepoint
         )
-    }
-}
-
-/// A three-vector whose storage order is explicitly Z, Y, X, as used by array/storage APIs.
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(transparent)]
-pub struct Zyx<T>(pub [T; 3]);
-
-impl<T> Xyz<T> {
-    pub const fn new(x: T, y: T, z: T) -> Self {
-        Self([x, y, z])
-    }
-
-    pub fn from_fn(mut value: impl FnMut(Axis3) -> T) -> Self {
-        Self([value(Axis3::X), value(Axis3::Y), value(Axis3::Z)])
-    }
-
-    pub fn into_array(self) -> [T; 3] {
-        self.0
-    }
-}
-
-impl<T> Zyx<T> {
-    pub const fn new(z: T, y: T, x: T) -> Self {
-        Self([z, y, x])
-    }
-
-    pub fn into_array(self) -> [T; 3] {
-        self.0
-    }
-}
-
-impl<T> From<[T; 3]> for Xyz<T> {
-    fn from(value: [T; 3]) -> Self {
-        Self(value)
-    }
-}
-
-impl<T> From<Xyz<T>> for [T; 3] {
-    fn from(value: Xyz<T>) -> Self {
-        value.0
-    }
-}
-
-impl<T> From<[T; 3]> for Zyx<T> {
-    fn from(value: [T; 3]) -> Self {
-        Self(value)
-    }
-}
-
-impl<T> From<Zyx<T>> for [T; 3] {
-    fn from(value: Zyx<T>) -> Self {
-        value.0
-    }
-}
-
-impl<T> std::ops::Index<Axis3> for Xyz<T> {
-    type Output = T;
-
-    fn index(&self, axis: Axis3) -> &Self::Output {
-        &self.0[axis.index()]
-    }
-}
-
-impl<T> std::ops::IndexMut<Axis3> for Xyz<T> {
-    fn index_mut(&mut self, axis: Axis3) -> &mut Self::Output {
-        &mut self.0[axis.index()]
-    }
-}
-
-impl<T> std::ops::Index<Axis3> for Zyx<T> {
-    type Output = T;
-
-    fn index(&self, axis: Axis3) -> &Self::Output {
-        &self.0[2 - axis.index()]
-    }
-}
-
-impl<T> std::ops::IndexMut<Axis3> for Zyx<T> {
-    fn index_mut(&mut self, axis: Axis3) -> &mut Self::Output {
-        &mut self.0[2 - axis.index()]
-    }
-}
-
-impl<T> From<Xyz<T>> for Zyx<T> {
-    fn from(value: Xyz<T>) -> Self {
-        let [x, y, z] = value.0;
-        Self([z, y, x])
-    }
-}
-
-impl<T> From<Zyx<T>> for Xyz<T> {
-    fn from(value: Zyx<T>) -> Self {
-        let [z, y, x] = value.0;
-        Self([x, y, z])
     }
 }
 
@@ -412,16 +242,6 @@ pub struct LandmarkSurfacePickResponse {
     pub layer_id: u64,
     pub channel: usize,
     pub isosurface_value: f32,
-}
-
-impl Axis3 {
-    pub const fn index(self) -> usize {
-        match self {
-            Self::X => 0,
-            Self::Y => 1,
-            Self::Z => 2,
-        }
-    }
 }
 
 /// One of the three axis-aligned slice planes.

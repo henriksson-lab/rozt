@@ -1,5 +1,6 @@
 //! Shared response contracts for annotation persistence and ROI discovery.
 
+use super::problem::QueryValueV1;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -13,9 +14,9 @@ pub struct AnnotationSaveTarget {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AnnotationSceneQuery {
     #[serde(default)]
-    pub annotation_visibility: Option<crate::QueryValueV1<Vec<crate::MovieLayerState>>>,
+    pub annotation_visibility: Option<QueryValueV1<Vec<crate::MovieLayerState>>>,
     #[serde(default)]
-    pub recipe: Option<crate::QueryValueV1<crate::TileDisplayRecipe>>,
+    pub recipe: Option<QueryValueV1<crate::TileDisplayRecipe>>,
     pub width: u32,
     pub height: u32,
     #[serde(default)]
@@ -25,9 +26,9 @@ pub struct AnnotationSceneQuery {
     #[serde(default = "default_zoom")]
     pub zoom: f32,
     #[serde(default)]
-    pub orientation: Option<crate::QueryValueV1<[f32; 4]>>,
+    pub orientation: Option<QueryValueV1<[f32; 4]>>,
     #[serde(default)]
-    pub focus_xyz: Option<crate::QueryValueV1<[f32; 3]>>,
+    pub focus_xyz: Option<QueryValueV1<[f32; 3]>>,
 }
 
 const fn default_zoom() -> f32 {
