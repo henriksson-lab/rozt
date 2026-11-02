@@ -1,4 +1,4 @@
-use crate::app_state::FeatureRouteState;
+use crate::app_state::AppState;
 use crate::http::{error::CanonicalApiError, response::BinaryRouteResponse};
 use crate::server_services::scoped_blocking;
 use axum::response::IntoResponse;
@@ -11,7 +11,7 @@ use newvolim_api_contracts::endpoints;
 use newvolim_protocol as features;
 
 pub(crate) async fn dataset_object_gate_plot(
-    State(state): State<FeatureRouteState>,
+    State(state): State<AppState>,
     AxumPath(endpoints::DatasetObjectsPath { dataset, objects }): AxumPath<
         endpoints::DatasetObjectsPath,
     >,
@@ -32,7 +32,7 @@ pub(crate) async fn dataset_object_gate_plot(
 }
 
 pub(crate) async fn dataset_object_gate_evaluate(
-    State(state): State<FeatureRouteState>,
+    State(state): State<AppState>,
     AxumPath(endpoints::DatasetObjectsPath { dataset, objects }): AxumPath<
         endpoints::DatasetObjectsPath,
     >,
@@ -53,7 +53,7 @@ pub(crate) async fn dataset_object_gate_evaluate(
 }
 
 pub(crate) async fn dataset_object_export(
-    State(state): State<FeatureRouteState>,
+    State(state): State<AppState>,
     AxumPath(endpoints::DatasetObjectsPath { dataset, objects }): AxumPath<
         endpoints::DatasetObjectsPath,
     >,
@@ -87,7 +87,7 @@ pub(crate) async fn dataset_object_export(
 }
 
 pub(crate) async fn mutate_dataset_object_review_from_gate(
-    State(state): State<FeatureRouteState>,
+    State(state): State<AppState>,
     AxumPath(endpoints::DatasetObjectsPath { dataset, objects }): AxumPath<
         endpoints::DatasetObjectsPath,
     >,
@@ -131,7 +131,7 @@ pub(crate) async fn mutate_dataset_object_review_from_gate(
 }
 
 pub(crate) async fn trash_dataset_segmentation(
-    State(state): State<FeatureRouteState>,
+    State(state): State<AppState>,
     AxumPath((dataset, name)): AxumPath<(String, String)>,
 ) -> Result<Json<features::TrashEntry>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
@@ -149,7 +149,7 @@ pub(crate) async fn trash_dataset_segmentation(
 }
 
 pub(crate) async fn dataset_segmentation_trash(
-    State(state): State<FeatureRouteState>,
+    State(state): State<AppState>,
     AxumPath(dataset): AxumPath<String>,
 ) -> Result<Json<Vec<features::TrashEntry>>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
@@ -167,7 +167,7 @@ pub(crate) async fn dataset_segmentation_trash(
 }
 
 pub(crate) async fn restore_dataset_segmentation(
-    State(state): State<FeatureRouteState>,
+    State(state): State<AppState>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
 ) -> Result<Json<features::TrashEntry>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
@@ -185,7 +185,7 @@ pub(crate) async fn restore_dataset_segmentation(
 }
 
 pub(crate) async fn dataset_region_counts(
-    State(state): State<FeatureRouteState>,
+    State(state): State<AppState>,
     AxumPath(dataset): AxumPath<String>,
     Query(query): Query<endpoints::RegionQuery>,
 ) -> Result<Json<Vec<features::RegionCount>>, CanonicalApiError> {
