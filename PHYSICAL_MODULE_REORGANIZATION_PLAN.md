@@ -9,6 +9,11 @@ Progress checkpoints:
 - [x] Add and release-test workspace-wide, explainable `struct-impl-scatter-stats`.
 - [x] Add and release-test transactional `relocate-module-tree` with rollback.
 - [x] Harden relocation preflight against depth-sensitive `super::` paths and visibility.
+- [x] Add and release-test transactional `extract-field-group` ownership extraction.
+- [x] Add and release-test reviewed `move-methods-to-field-owner` migration with explicit parent
+      context support.
+- [x] Add and release-test semantic `remove-unused-parameters` caller cleanup.
+- [x] Add and release-test explainable field co-usage clustering for large-struct split discovery.
 - [x] Record the complete Session implementation ownership inventory.
 - [x] Replace the server crate-root `include!("main.rs")` with an ordinary `lib.rs`.
 - [x] Complete the first production semantic relocation (`sam_routes` to `sam/routes`).
@@ -326,6 +331,22 @@ Also add or retain reports for:
 - internal facade/re-export chains;
 - forbidden dependency directions.
 - workspace-wide type/impl scattering and canonical-owner violations.
+
+Add a `struct-field-cluster-stats` discovery report before field-owner extraction. It accepts
+explicit struct selections or scans every struct above a configurable member-count threshold. For
+each candidate it builds a semantic field-to-operation bipartite graph from inherent methods and
+typed free-function consumers, then derives a weighted field co-usage matrix. Broad constructors,
+formatters, serializers, and other operations touching most fields must be reported and
+down-weighted so they do not erase otherwise coherent ownership groups. Reads and writes, cfg
+coverage, unresolved references, trait/macro uses, and fields with no observed behavioral use are
+kept as explicit evidence.
+
+The report should deterministically propose several candidate partitions using connected
+components and a reviewed graph-cut/community heuristic, with cohesion, separation, balance,
+bridge-field, and uncertainty scores. Emit the raw operation/field incidence and correlation
+matrix in versioned JSON as well as an explainable text ranking. This command discovers likely
+boundaries only: it must never select or apply a field split. The human/LLM reviews a candidate and
+passes an explicit field list to `extract-field-group`.
 
 ### 3.1 Mechanically extracting field groups
 
