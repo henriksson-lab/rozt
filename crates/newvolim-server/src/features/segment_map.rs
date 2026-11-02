@@ -297,7 +297,7 @@ impl FeatureStore {
         let bounds = pixel_bounds(&pixels).ok_or("the brush lies outside the label")?;
         let width = bounds.max[0] - bounds.min[0];
         let height = bounds.max[1] - bounds.min[1];
-        let (stored, stored_width, _) = super::read_label_plane_region(
+        let (stored, stored_width, _) = super::discovery::read_label_plane_region(
             &label,
             0,
             request.plane,
@@ -446,7 +446,7 @@ impl FeatureStore {
         );
         let bounds = pixel_bounds(&pixels).ok_or("the brush lies outside the label")?;
         let size = [bounds.max[0] - bounds.min[0], bounds.max[1] - bounds.min[1]];
-        let (base, width, _) = super::read_label_plane_region(
+        let (base, width, _) = super::discovery::read_label_plane_region(
             label,
             0,
             request.plane,
@@ -797,7 +797,7 @@ impl FeatureStore {
         if x >= shape[0] || y >= shape[1] || z >= shape[2] {
             return Err(format!("voxel [{z}, {y}, {x}] lies outside the label"));
         }
-        let (values, _, _) = super::read_label_region(label, 0, x, y, 1, 1, z, t)?;
+        let (values, _, _) = super::discovery::read_label_region(label, 0, x, y, 1, 1, z, t)?;
         Ok(values[0])
     }
 

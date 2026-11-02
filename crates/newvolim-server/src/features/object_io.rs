@@ -1,7 +1,7 @@
+use super::discovery::{length_unit_meters, physical_column_unit};
 use super::{
-    length_unit_meters, measured_features, physical_column_unit, source_flag, AtlasEntry,
-    ColumnValues, MeasurementTable, NativeDType, NativeTableReader, ObjectGrid, ObjectTable,
-    OBJECT_CACHE_MAGIC,
+    measured_features, source_flag, AtlasEntry, ColumnValues, MeasurementTable, NativeDType,
+    NativeTableReader, ObjectGrid, ObjectTable, OBJECT_CACHE_MAGIC,
 };
 use ngff_label_map::{IdentityGraph, IdentityGraphMetadata};
 use std::{

@@ -1,3 +1,4 @@
+use super::discovery::{declares_overlay, overlay_source};
 use super::*;
 
 fn fixture() -> tempfile::TempDir {
