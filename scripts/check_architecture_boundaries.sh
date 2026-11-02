@@ -726,6 +726,14 @@ if rg -n '\b(get_route|post_route|put_route|patch_route|delete_route|route_targe
     status=1
 fi
 
+# Typed transport contracts support Axum substates; cohesive route families must not regain the
+# full server authority after being migrated.
+if rg -n 'State<AppState>' crates/newvolim-server/src/views/auth.rs \
+    crates/newvolim-server/src/views/models.rs >/dev/null; then
+    echo 'auth/model routes must use their narrow substates, not AppState' >&2
+    status=1
+fi
+
 # Shell presentation state has one reactive owner. Session and feature code receives read-only
 # projections and emits typed shell commands, so a new feature cannot bypass transition ownership
 # by retaining a raw writer for status/error/notice/busy/layout state.
