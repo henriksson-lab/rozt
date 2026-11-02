@@ -19,7 +19,7 @@ use crate::{
         },
     },
     config::{CatalogSourceConfig, RegistryConfig},
-    dataset::application::catalog_metadata,
+    dataset::metadata::catalog_metadata,
     dataset_identity, image_group,
     jobs::store::JobOutputRoot,
     plates::model::{PlateCatalog, PlateRecord},

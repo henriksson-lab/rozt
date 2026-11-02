@@ -40,14 +40,11 @@ fn application_services_do_not_accept_transport_extractors_or_transport_errors()
         );
     }
 
-    let catalog = include_str!("catalog/routes.rs");
+    let catalog = include_str!("catalog/application.rs");
     let catalog_service = catalog
         .split("impl CatalogService")
         .nth(1)
-        .and_then(|tail| {
-            tail.split("impl CatalogCommandPort for AxumCatalogCommandAdapter")
-                .next()
-        })
+        .and_then(|tail| tail.split('}').next())
         .expect("catalog service source");
     for forbidden in ["State<", "Json<", "CanonicalApiError", "StatusCode"] {
         assert!(
@@ -57,7 +54,7 @@ fn application_services_do_not_accept_transport_extractors_or_transport_errors()
     }
 
     let catalog_service_fields = catalog
-        .split("pub(super) struct CatalogService")
+        .split("pub(crate) struct CatalogService")
         .nth(1)
         .and_then(|tail| tail.split('}').next())
         .expect("catalog service fields");

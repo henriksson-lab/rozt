@@ -1,3 +1,4 @@
+pub(crate) mod application;
 pub(crate) mod coordinator;
 pub(crate) mod routes;
 

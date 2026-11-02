@@ -705,73 +705,39 @@ const MAX_ZARR_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 use http::error::{canonical_internal, CanonicalApiError};
 
 mod dataset;
-use dataset::application::add_annotation;
-use dataset::application::add_dataset_layer;
 #[cfg(test)]
-use dataset::application::annotation_dataset;
-use dataset::application::annotation_layer;
-use dataset::application::annotation_layers;
-use dataset::application::annotation_projection;
-use dataset::application::annotation_roi_tables;
-use dataset::application::apply_channel_edit;
-use dataset::application::apply_layer_visibility;
-use dataset::application::bind_instance_annotations;
-use dataset::application::browser_scene_chunks;
-use dataset::application::browser_scene_plan;
-use dataset::application::browser_source_chunks;
-use dataset::application::browser_source_plan;
-use dataset::application::clear_physical_objects;
-use dataset::application::create_annotation_layer;
-use dataset::application::dataset_channels;
-use dataset::application::dataset_image_descriptor;
-use dataset::application::dataset_image_group;
-use dataset::application::dataset_image_metadata;
-use dataset::application::dataset_instance_overlays;
-use dataset::application::dataset_object_markers;
-use dataset::application::dataset_settings;
-use dataset::application::delete_annotation;
-use dataset::application::delete_annotation_layer;
-use dataset::application::detach_annotation;
-use dataset::application::edit_physical_object;
-use dataset::application::export_annotation_geojson;
-use dataset::application::health;
-use dataset::application::import_annotation_geojson;
-use dataset::application::import_annotation_roi;
-use dataset::application::import_physical_objects;
-use dataset::application::instance_annotation_layers;
-use dataset::application::instance_annotation_owners;
-use dataset::application::landmark_surface_pick;
-use dataset::application::metadata_key_summaries;
-use dataset::application::move_dataset_layer;
+use dataset::annotations::annotation_dataset;
+use dataset::annotations::{
+    add_annotation, annotation_layer, annotation_layers, annotation_projection,
+    annotation_roi_tables, bind_instance_annotations, clear_physical_objects,
+    create_annotation_layer, delete_annotation, delete_annotation_layer, detach_annotation,
+    edit_physical_object, export_annotation_geojson, import_annotation_geojson,
+    import_annotation_roi, import_physical_objects, instance_annotation_layers,
+    instance_annotation_owners, landmark_surface_pick, physical_objects, remove_physical_object,
+    renest_annotation_layer, replace_annotation_state, save_annotation_layer, save_annotation_roi,
+    save_annotation_to, set_annotation_visibility, update_annotation,
+};
+use dataset::image_group::{
+    add_dataset_layer, apply_channel_edit, apply_layer_visibility, dataset_image_group,
+    dataset_instance_overlays, dataset_object_markers, move_dataset_layer,
+    placed_instance_overlays, remove_dataset_layer, restore_image_comparison, set_dataset_channel,
+    set_dataset_image_display_state, set_dataset_layer_placement, set_dataset_layer_transform,
+    set_dataset_layer_visibility, validated_image_placement,
+};
+use dataset::metadata::{
+    dataset_channels, dataset_image_descriptor, dataset_image_metadata, metadata_key_summaries,
+    patch_dataset_metadata, protocol_metadata_document, replace_dataset_image_metadata,
+    resolved_image_group,
+};
 #[cfg(test)]
-use dataset::application::parse_focus_query;
+use dataset::scene::parse_focus_query;
 #[cfg(test)]
-use dataset::application::parse_orientation_query;
-use dataset::application::patch_dataset_metadata;
-use dataset::application::physical_objects;
-use dataset::application::placed_instance_overlays;
-use dataset::application::protocol_metadata_document;
-use dataset::application::remove_dataset_layer;
-use dataset::application::remove_physical_object;
-use dataset::application::renest_annotation_layer;
-use dataset::application::replace_annotation_state;
-use dataset::application::replace_dataset_image_metadata;
-use dataset::application::resolved_image_group;
-use dataset::application::restore_image_comparison;
-use dataset::application::retire_source_stream;
-use dataset::application::save_annotation_layer;
-use dataset::application::save_annotation_roi;
-use dataset::application::save_annotation_to;
-use dataset::application::scene_settings;
-use dataset::application::set_annotation_visibility;
-use dataset::application::set_dataset_channel;
-use dataset::application::set_dataset_image_display_state;
-use dataset::application::set_dataset_layer_placement;
-use dataset::application::set_dataset_layer_transform;
-use dataset::application::set_dataset_layer_visibility;
-use dataset::application::set_dataset_settings;
-use dataset::application::update_annotation;
-use dataset::application::validated_image_placement;
+use dataset::scene::parse_orientation_query;
+use dataset::scene::{
+    browser_scene_chunks, browser_scene_plan, browser_source_chunks, browser_source_plan,
+    dataset_settings, retire_source_stream, scene_settings, set_dataset_settings,
+};
+use http::health::health;
 
 mod view_routes;
 use view_routes::auth_gate;
@@ -905,51 +871,31 @@ use collection_routes::query_collection_histogram;
 use collection_routes::refresh_collection_metadata;
 use collection_routes::rescan_collections;
 
-use dataset::routes::apply_tile_recipe;
-use dataset::routes::dataset_features;
-use dataset::routes::dataset_label_plane_ids;
-use dataset::routes::dataset_label_review;
-use dataset::routes::dataset_label_review_item;
-use dataset::routes::dataset_label_value;
-use dataset::routes::dataset_lineage_annotations;
-use dataset::routes::dataset_object_export;
-use dataset::routes::dataset_object_gate_evaluate;
-use dataset::routes::dataset_object_gate_plot;
-use dataset::routes::dataset_object_item;
-use dataset::routes::dataset_object_review;
-use dataset::routes::dataset_object_row;
-use dataset::routes::dataset_objects;
-use dataset::routes::dataset_plane_profile;
-use dataset::routes::dataset_region_counts;
-use dataset::routes::dataset_segment_info;
-use dataset::routes::dataset_segment_map;
-use dataset::routes::dataset_segmentation_trash;
-use dataset::routes::dataset_thumbnail;
-use dataset::routes::dataset_tracking_band;
-use dataset::routes::dataset_tracking_lineage;
-use dataset::routes::dataset_tracking_overview;
-use dataset::routes::dataset_tracking_resolve;
-use dataset::routes::dataset_tracking_series;
-use dataset::routes::dataset_tracking_series_batch;
-use dataset::routes::dataset_tracking_track;
-use dataset::routes::dataset_tracking_trails;
-use dataset::routes::detach_dataset_fragment;
-use dataset::routes::merge_dataset_segments;
-use dataset::routes::mutate_dataset_label_review;
-use dataset::routes::mutate_dataset_lineage_annotations;
-use dataset::routes::mutate_dataset_object_review;
-use dataset::routes::mutate_dataset_object_review_from_gate;
-use dataset::routes::mutate_dataset_tracking;
-use dataset::routes::paint_dataset_label;
+use dataset::gating::{
+    dataset_object_export, dataset_object_gate_evaluate, dataset_object_gate_plot,
+    dataset_region_counts, dataset_segmentation_trash, mutate_dataset_object_review_from_gate,
+    restore_dataset_segmentation, trash_dataset_segmentation,
+};
 #[cfg(test)]
-use dataset::routes::parse_profile_channels;
-use dataset::routes::read_zarr_asset;
-use dataset::routes::redo_dataset_segment_map;
-use dataset::routes::restore_dataset_segmentation;
-use dataset::routes::split_dataset_segment;
-use dataset::routes::trash_dataset_segmentation;
-use dataset::routes::undo_dataset_segment_map;
-use dataset::routes::XY_TILE_EDGE;
+use dataset::imaging::parse_profile_channels;
+use dataset::imaging::{
+    apply_tile_recipe, dataset_plane_profile, dataset_thumbnail, read_zarr_asset, XY_TILE_EDGE,
+};
+use dataset::labels::{
+    dataset_features, dataset_label_plane_ids, dataset_label_value, dataset_objects,
+};
+use dataset::proofreading::{
+    dataset_label_review, dataset_label_review_item, dataset_object_item, dataset_object_review,
+    dataset_object_row, dataset_segment_info, dataset_segment_map, detach_dataset_fragment,
+    merge_dataset_segments, mutate_dataset_label_review, mutate_dataset_object_review,
+    paint_dataset_label, redo_dataset_segment_map, split_dataset_segment, undo_dataset_segment_map,
+};
+use dataset::tracking::{
+    dataset_lineage_annotations, dataset_tracking_band, dataset_tracking_lineage,
+    dataset_tracking_overview, dataset_tracking_resolve, dataset_tracking_series,
+    dataset_tracking_series_batch, dataset_tracking_track, dataset_tracking_trails,
+    mutate_dataset_lineage_annotations, mutate_dataset_tracking,
+};
 
 type LabelValueQuery = endpoints::LabelValueQuery;
 type RegionQuery = endpoints::RegionQuery;

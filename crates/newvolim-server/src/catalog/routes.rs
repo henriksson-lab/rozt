@@ -1,3 +1,7 @@
+use crate::catalog::application::{
+    CatalogCommandError, CatalogCommandErrorKind, CatalogCommandFuture, CatalogCommandPort,
+    CatalogService,
+};
 use crate::catalog::identity_index::CatalogIdentityIndex;
 use crate::{
     build_incremental_registry, dataset_list_entries, endpoints, hydrate_dataset_metadata,
@@ -11,58 +15,8 @@ use crate::{
 };
 
 #[derive(Clone)]
-pub(crate) struct CatalogService {
-    commands: std::sync::Arc<dyn CatalogCommandPort>,
-}
-
-type CatalogCommandFuture<T> = std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<T, CatalogCommandError>> + Send + 'static>,
->;
-
-/// Application boundary for catalog mutations. Implementations may adapt storage and transport
-/// infrastructure, while callers and the service exchange only catalog commands and domain errors.
-trait CatalogCommandPort: Send + Sync {
-    fn create_directory(
-        &self,
-        request: CatalogCreateDirectoryRequest,
-    ) -> CatalogCommandFuture<CatalogDirectoryList>;
-    fn move_datasets(
-        &self,
-        request: CatalogMoveDatasetsRequest,
-    ) -> CatalogCommandFuture<DatasetList>;
-    fn rescan(
-        &self,
-        invalidate_features: bool,
-        full_audit: bool,
-        mode: CatalogScanMode,
-    ) -> CatalogCommandFuture<CatalogScanStatus>;
-    fn publish(&self, publication: DatasetPublication) -> CatalogCommandFuture<CatalogScanStatus>;
-}
-
-#[derive(Clone)]
 struct AxumCatalogCommandAdapter {
     state: AppState,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum CatalogCommandErrorKind {
-    Invalid,
-    NotFound,
-    Conflict,
-    Unavailable,
-    Internal,
-}
-
-#[derive(Debug)]
-pub(crate) struct CatalogCommandError {
-    kind: CatalogCommandErrorKind,
-    message: String,
-}
-
-impl CatalogCommandError {
-    pub(crate) fn into_message(self) -> String {
-        self.message
-    }
 }
 
 fn catalog_command_error_from_api(error: CanonicalApiError) -> CatalogCommandError {
@@ -74,56 +28,18 @@ fn catalog_command_error_from_api(error: CanonicalApiError) -> CatalogCommandErr
         StatusCode::SERVICE_UNAVAILABLE => CatalogCommandErrorKind::Unavailable,
         _ => CatalogCommandErrorKind::Internal,
     };
-    CatalogCommandError { kind, message }
+    CatalogCommandError::new(kind, message)
 }
 
 pub(crate) fn catalog_command_error_to_api(error: CatalogCommandError) -> CanonicalApiError {
-    let status = match error.kind {
+    let status = match error.kind() {
         CatalogCommandErrorKind::Invalid => StatusCode::BAD_REQUEST,
         CatalogCommandErrorKind::NotFound => StatusCode::NOT_FOUND,
         CatalogCommandErrorKind::Conflict => StatusCode::CONFLICT,
         CatalogCommandErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         CatalogCommandErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    CanonicalApiError::new(status, error.message)
-}
-
-impl CatalogService {
-    fn new(commands: std::sync::Arc<dyn CatalogCommandPort>) -> Self {
-        Self { commands }
-    }
-
-    async fn create_directory(
-        self,
-        request: CatalogCreateDirectoryRequest,
-    ) -> Result<CatalogDirectoryList, CatalogCommandError> {
-        self.commands.create_directory(request).await
-    }
-
-    async fn move_datasets(
-        self,
-        request: CatalogMoveDatasetsRequest,
-    ) -> Result<DatasetList, CatalogCommandError> {
-        self.commands.move_datasets(request).await
-    }
-
-    pub(crate) async fn rescan_now(
-        self,
-        invalidate_features: bool,
-        full_audit: bool,
-        mode: CatalogScanMode,
-    ) -> Result<CatalogScanStatus, CatalogCommandError> {
-        self.commands
-            .rescan(invalidate_features, full_audit, mode)
-            .await
-    }
-
-    pub(crate) async fn publish(
-        self,
-        publication: DatasetPublication,
-    ) -> Result<CatalogScanStatus, CatalogCommandError> {
-        self.commands.publish(publication).await
-    }
+    CanonicalApiError::new(status, error.into_message())
 }
 
 impl CatalogCommandPort for AxumCatalogCommandAdapter {
