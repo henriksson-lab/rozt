@@ -251,6 +251,11 @@ impl Session {
             workspace_requests,
             shell,
         );
+        let label_inspection = super::label_inspection_controller::LabelInspectionController::new(
+            resources,
+            workspace_requests,
+            shell,
+        );
         let annotation_mutations =
             super::annotation_mutation_controller::AnnotationMutationController::new(
                 dataset,
@@ -293,6 +298,7 @@ impl Session {
             gates,
             reviews,
             object_queries,
+            label_inspection,
             render_lifecycle,
             annotations,
             annotation_mutations,

@@ -13,6 +13,7 @@ mod gating;
 mod instance_annotations;
 pub(in crate::app) mod instance_overlays;
 mod jobs;
+mod label_inspection_controller;
 mod labels;
 mod layer_loader;
 mod lifecycle;
@@ -132,6 +133,7 @@ pub(in crate::app) struct Session {
     pub(in crate::app) gates: gating::GateController,
     reviews: review_controller::ReviewController,
     object_queries: object_query_controller::ObjectQueryController,
+    label_inspection: label_inspection_controller::LabelInspectionController,
     pub(in crate::app) render_lifecycle: render_lifecycle::RenderLifecycleController,
     pub(in crate::app) annotations: annotation_controller::AnnotationController,
     annotation_mutations: annotation_mutation_controller::AnnotationMutationController,

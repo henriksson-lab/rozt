@@ -5,13 +5,11 @@ use crate::api::{
     default_size_column, ExportPopulation, ExportRequest, GateDefinition, GateReviewOperation,
     LabelInspection, PaneTrails, PerPlane, ReviewOperation, SegmentMapStatus,
 };
-use crate::app::core::plane_support::label_supports_plane;
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
-use crate::app::features::labels::proofread::ProofContext;
 use crate::app::features::labels::ui_state::LabelUiState;
 use crate::app::features::measurements::gating_state::gateable_columns;
+use crate::app::features::measurements::object_ui_state::typed_object_record;
 use crate::app::features::measurements::object_ui_state::{selected_object_id, ObjectUiState};
-use crate::app::features::measurements::object_ui_state::{typed_object_record, ObjectContextMenu};
 use crate::app::features::measurements::ui_state::MeasurementUiState;
 use crate::app::services::feature_store::{FeatureCommand, FeatureDomainCommand, LayerId};
 use crate::app::services::http_client::{
@@ -966,114 +964,19 @@ impl Session {
         world_per_screen: f64,
         additive: bool,
     ) {
-        let [x, y, z] = xyz;
         let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
         let dataset = identity.route_name.clone();
         let origin = identity.origin.clone();
-        let features = self.resources.features();
-        if !additive {
-            self.resources
-                .features()
-                .dispatch_domain(FeatureDomainCommand::ClearAllLabelSelections);
-        }
-        for layer in self
-            .resources
-            .features()
-            .label_layers()
-            .get_untracked()
-            .into_iter()
-            .filter(|v| v.visible && label_supports_plane(v.summary.shape_xyz, plane))
-        {
-            let name = layer.summary.name.clone();
-            let target = match crate::api::annotations::label_value_target(
-                &origin,
-                &dataset,
-                &name,
-                x,
-                y,
-                z,
-                self.resources.workspace().timepoint.get_untracked(),
-            ) {
-                Ok(target) => target,
-                Err(message) => {
-                    self.fail(message.to_string());
-                    continue;
-                }
-            };
-            let request_identity = identity.clone();
-            spawn_local(async move {
-                let result = get_route(&target).await;
-                if !self.workspace_requests.accepts(&request_identity) {
-                    return;
-                }
-                match result {
-                    Ok(value) => {
-                        if self.proof_click(&name, &value, xyz, additive) {
-                            return;
-                        }
-                        self.select_track_from_label(&name, value.id);
-                        let selected_id = value.id;
-                        let is_active_proof_layer = self
-                            .proofread
-                            .layer()
-                            .is_some_and(|layer| layer.summary.name == name);
-                        let current = features
-                            .label_layers()
-                            .get_untracked()
-                            .into_iter()
-                            .find(|layer| layer.summary.name == name);
-                        let merge = current.as_ref().and_then(|layer| match layer.merge_pick {
-                            Some(MergePick::Second(first))
-                                if value.id != 0 && first != value.id =>
-                            {
-                                Some((first, value.id))
-                            }
-                            _ => None,
-                        });
-                        if value.id != 0 {
-                            if let Some(layer) = current.as_ref() {
-                                let next = match layer.merge_pick {
-                                    Some(MergePick::First) => Some(MergePick::Second(value.id)),
-                                    Some(MergePick::Second(first)) if first != value.id => None,
-                                    other => other,
-                                };
-                                self.dispatch_feature(FeatureCommand::SetMergePick {
-                                    layer: layer.id().clone(),
-                                    value: next,
-                                });
-                            }
-                        }
-                        self.dispatch_feature(FeatureCommand::SelectLabel {
-                            layer: LayerId::new(name.clone()),
-                            value,
-                            additive,
-                        });
-                        let selected_after = self
-                            .resources
-                            .features()
-                            .label_layers()
-                            .get_untracked()
-                            .into_iter()
-                            .find(|layer| layer.summary.name == name)
-                            .and_then(|layer| layer.selected.map(|value| value.id));
-                        if let Some((a, b)) = merge {
-                            self.merge_segments(name.clone(), a, b);
-                        }
-                        if is_active_proof_layer && merge.is_none() && additive {
-                            self.sync_proof_selection_target(&name, selected_after);
-                        } else if is_active_proof_layer && merge.is_none() {
-                            // Ordinary label inspection and the Edit mask Select tool must feed
-                            // the same selection state. This also fetches the fragment count and
-                            // refreshes an enabled 3D highlight.
-                            self.select_proof_segment(name.clone(), selected_id);
-                        }
-                    }
-                    Err(message) => self.fail(format!("label inspection: {message}")),
-                }
-            });
-        }
+        self.label_inspection.inspect(
+            xyz,
+            plane,
+            additive,
+            Callback::new(move |(name, value)| {
+                self.apply_label_inspection(name, value, xyz, additive)
+            }),
+        );
         let mut nearest = None::<(f64, String, usize)>;
         for layer in self
             .resources
@@ -1141,268 +1044,90 @@ impl Session {
         }
     }
 
-    pub(in crate::app) fn inspect_hovered_labels(self, plane: Plane, xyz: [u32; 3]) {
-        let [x, y, z] = xyz;
-        let Some(identity) = self.workspace_requests.identity() else {
+    fn apply_label_inspection(
+        self,
+        name: String,
+        value: LabelInspection,
+        xyz: [u32; 3],
+        additive: bool,
+    ) {
+        if self.proof_click(&name, &value, xyz, additive) {
             return;
-        };
-        let dataset = identity.route_name.clone();
-        let origin = identity.origin.clone();
-        let features = self.resources.features();
-        let names = self
+        }
+        self.select_track_from_label(&name, value.id);
+        let selected_id = value.id;
+        let is_active_proof_layer = self
+            .proofread
+            .layer()
+            .is_some_and(|layer| layer.summary.name == name);
+        let current = self
             .resources
             .features()
             .label_layers()
             .get_untracked()
             .into_iter()
-            .filter(|layer| layer.visible && label_supports_plane(layer.summary.shape_xyz, plane))
-            .map(|layer| layer.summary.name)
-            .collect::<Vec<_>>();
-        let generation = self
-            .resources
-            .features()
-            .label_hover_generation()
-            .wrapping_add(1);
-        self.resources
-            .features()
-            .dispatch_domain(FeatureDomainCommand::BeginLabelHover { generation });
-        spawn_local(async move {
-            gloo_timers::future::TimeoutFuture::new(60).await;
-            if !self.workspace_requests.accepts(&identity)
-                || features.label_hover_generation() != generation
-            {
-                return;
+            .find(|layer| layer.summary.name == name);
+        let merge = current.as_ref().and_then(|layer| match layer.merge_pick {
+            Some(MergePick::Second(first)) if value.id != 0 && first != value.id => {
+                Some((first, value.id))
             }
-            features.dispatch_domain(FeatureDomainCommand::SetLabelHoverPosition {
-                generation,
-                plane,
-                xyz,
-            });
-            for name in names {
-                let target = match crate::api::annotations::label_value_target(
-                    &origin,
-                    &dataset,
-                    &name,
-                    x,
-                    y,
-                    z,
-                    self.resources.workspace().timepoint.get_untracked(),
-                ) {
-                    Ok(target) => target,
-                    Err(message) => {
-                        self.fail(message.to_string());
-                        continue;
-                    }
-                };
-                let request_identity = identity.clone();
-                spawn_local(async move {
-                    let Ok(value) = get_route(&target).await else {
-                        if self.workspace_requests.accepts(&request_identity)
-                            && features.label_hover_generation() == generation
-                        {
-                            features.dispatch_domain(FeatureDomainCommand::RemoveHoveredLabel(
-                                name.clone(),
-                            ));
-                        }
-                        return;
-                    };
-                    if !self.workspace_requests.accepts(&request_identity)
-                        || features.label_hover_generation() != generation
-                    {
-                        return;
-                    }
-                    if value.id != 0 {
-                        features.dispatch_domain(FeatureDomainCommand::PutHoveredLabel {
-                            layer: name,
-                            value,
-                        });
-                    } else {
-                        features.dispatch_domain(FeatureDomainCommand::RemoveHoveredLabel(name));
-                    }
-                });
-            }
+            _ => None,
         });
-    }
-
-    pub(in crate::app) fn open_label_context(self, x: u32, y: u32, z: u32, client: [i32; 2]) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let dataset = identity.route_name.clone();
-        let origin = identity.origin.clone();
-        let store = self.resources.measurements();
-        let segmentations = self.resources.features().segmentations().get_untracked();
-        for label in self
+        if value.id != 0 {
+            if let Some(layer) = current.as_ref() {
+                let next = match layer.merge_pick {
+                    Some(MergePick::First) => Some(MergePick::Second(value.id)),
+                    Some(MergePick::Second(first)) if first != value.id => None,
+                    other => other,
+                };
+                self.dispatch_feature(FeatureCommand::SetMergePick {
+                    layer: layer.id().clone(),
+                    value: next,
+                });
+            }
+        }
+        self.dispatch_feature(FeatureCommand::SelectLabel {
+            layer: LayerId::new(name.clone()),
+            value,
+            additive,
+        });
+        let selected_after = self
             .resources
             .features()
             .label_layers()
             .get_untracked()
             .into_iter()
-            .filter(|layer| layer.visible)
-        {
-            let has_map = label.summary.has_segment_map
-                || label.segment_map.as_ref().is_some_and(|m| m.present);
-            let objects = match segmentations
-                .iter()
-                .find(|result| result.label.as_deref() == Some(&label.summary.name))
-            {
-                Some(result) => result.objects.clone(),
-                None if has_map => None,
-                None => continue,
-            };
-            let label_name = label.summary.name.clone();
-            let value_target = match crate::api::annotations::label_value_target(
-                &origin,
-                &dataset,
-                &label.summary.name,
-                x,
-                y,
-                z,
-                self.resources.workspace().timepoint.get_untracked(),
-            ) {
-                Ok(target) => target,
-                Err(message) => {
-                    self.fail(message.to_string());
-                    continue;
-                }
-            };
-            let item_origin = origin.clone();
-            let item_dataset = dataset.clone();
-            let request_identity = identity.clone();
-            spawn_local(async move {
-                let Ok(label) = get_route(&value_target).await else {
-                    return;
-                };
-                if !self.workspace_requests.accepts(&request_identity) || label.id == 0 {
-                    return;
-                }
-                let proof = has_map.then(|| ProofContext {
-                    layer: label_name.clone(),
-                    segment: label.id,
-                    xyz: [x, y, z],
-                });
-                let Some(objects) = objects else {
-                    let status_target = crate::api::core::route_target::<
-                        newvolim_api_contracts::endpoints::LabelsReviewItem,
-                    >(
-                        &item_origin,
-                        &newvolim_api_contracts::endpoints::DatasetLabelItemPath {
-                            dataset: item_dataset.clone(),
-                            label: label_name.clone(),
-                            id: label.id,
-                        },
-                        &newvolim_protocol::NoParameters {},
-                    );
-                    let toggled = match status_target {
-                        Ok(target) => get_route(&target).await.ok(),
-                        Err(_) => None,
-                    }
-                    .and_then(|value| value.get("toggled").and_then(|value| value.as_bool()))
-                    .unwrap_or(true);
-                    if !self.workspace_requests.accepts(&request_identity) {
-                        return;
-                    }
-                    store.apply(crate::app::services::measurement_store::MeasurementCommand::ObjectContextOpened(
-                        ObjectContextMenu {
-                            client,
-                            object_name: label_name,
-                            id: label.id,
-                            toggled,
-                            centroid: [x as f64, y as f64, z as f64],
-                            label_only: true,
-                            proof: proof.clone(),
-                        },
-                    ));
-                    return;
-                };
-                let target = match crate::api::annotations::object_item_target(
-                    &item_origin,
-                    &item_dataset,
-                    &objects,
-                    label.id,
-                ) {
-                    Ok(target) => target,
-                    Err(message) => {
-                        self.fail(message.to_string());
-                        return;
-                    }
-                };
-                match get_route(&target).await {
-                    Ok(item) if self.workspace_requests.accepts(&request_identity) => {
-                        let centroid = [
-                            item.get("x")
-                                .and_then(|value| value.as_f64())
-                                .unwrap_or(x as f64),
-                            item.get("y")
-                                .and_then(|value| value.as_f64())
-                                .unwrap_or(y as f64),
-                            item.get("z")
-                                .and_then(|value| value.as_f64())
-                                .unwrap_or(z as f64),
-                        ];
-                        let toggled = item
-                            .get("toggled")
-                            .and_then(|value| value.as_bool())
-                            .unwrap_or(true);
-                        store.apply(crate::app::services::measurement_store::MeasurementCommand::ObjectContextOpened(
-                            ObjectContextMenu {
-                                client,
-                                object_name: objects.clone(),
-                                id: label.id,
-                                toggled,
-                                centroid,
-                                label_only: false,
-                                proof: proof.clone(),
-                            },
-                        ));
-                        self.store_selected_object(&objects, item);
-                    }
-                    Ok(_) => {}
-                    Err(message) if self.workspace_requests.accepts(&request_identity) => {
-                        self.fail(format!("label object inspection: {message}"))
-                    }
-                    Err(_) => {}
-                }
-            });
+            .find(|layer| layer.summary.name == name)
+            .and_then(|layer| layer.selected.map(|value| value.id));
+        if let Some((a, b)) = merge {
+            self.merge_segments(name.clone(), a, b);
+        }
+        if is_active_proof_layer && merge.is_none() && additive {
+            self.sync_proof_selection_target(&name, selected_after);
+        } else if is_active_proof_layer && merge.is_none() {
+            self.select_proof_segment(name, selected_id);
         }
     }
 
+    pub(in crate::app) fn inspect_hovered_labels(self, plane: Plane, xyz: [u32; 3]) {
+        self.label_inspection.hover(plane, xyz);
+    }
+
+    pub(in crate::app) fn open_label_context(self, x: u32, y: u32, z: u32, client: [i32; 2]) {
+        self.label_inspection.open_context(
+            [x, y, z],
+            client,
+            Callback::new(move |(name, item): (String, serde_json::Value)| {
+                self.store_selected_object(&name, item)
+            }),
+        );
+    }
+
     pub(in crate::app) fn clear_hovered_labels(self) {
-        self.resources
-            .features()
-            .dispatch_domain(FeatureDomainCommand::ClearLabelHover);
+        self.label_inspection.clear_hover();
     }
 
     pub(in crate::app) fn count_regions(self, label: String, objects: String) {
-        let (Some(dataset), origin) = (self.dataset.get_untracked(), self.origin.get_untracked())
-        else {
-            return;
-        };
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let features = self.resources.features();
-        let target =
-            crate::api::core::route_target::<newvolim_api_contracts::endpoints::DatasetRegions>(
-                &origin,
-                &newvolim_api_contracts::endpoints::DatasetPath { dataset },
-                &newvolim_api_contracts::endpoints::RegionQuery { label, objects },
-            );
-        spawn_local(async move {
-            let result = match target {
-                Ok(target) => get_route(&target).await,
-                Err(error) => Err(error.into()),
-            };
-            match result {
-                Ok(rows) if self.workspace_requests.accepts(&identity) => {
-                    features.dispatch_domain(FeatureDomainCommand::LoadRegionCounts(rows));
-                }
-                Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(format!("region counts: {message}"))
-                }
-                Err(_) => {}
-            }
-        })
+        self.label_inspection.count_regions(label, objects);
     }
 }
