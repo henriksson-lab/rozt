@@ -68,13 +68,3 @@ pub(crate) fn blockflow_metadata_document(
     serde_json::from_value(serde_json::to_value(value).map_err(|error| error.to_string())?)
         .map_err(|error| error.to_string())
 }
-
-pub(crate) fn physical_length_scale(unit: &str) -> Option<f64> {
-    match unit.trim().to_ascii_lowercase().as_str() {
-        "meter" | "metre" | "m" => Some(1.),
-        "millimeter" | "millimetre" | "mm" => Some(1e-3),
-        "micrometer" | "micrometre" | "um" | "µm" => Some(1e-6),
-        "nanometer" | "nanometre" | "nm" => Some(1e-9),
-        _ => None,
-    }
-}

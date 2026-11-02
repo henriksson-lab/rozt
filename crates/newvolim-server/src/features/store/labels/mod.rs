@@ -1,6 +1,4 @@
 #[cfg(test)]
-use crate::features::logical_review_flags;
-#[cfg(test)]
 use crate::features::{discovery::measurement_color, LabelReviewFilter};
 
 use std::{collections::BTreeMap, path::Path, sync::Arc};
@@ -16,9 +14,11 @@ use newvolim_protocol::{LabelInspection, OrthogonalPlane};
 use ngff_label_map::RelationKind;
 use ngff_label_map::{DomainId, EntityKey, IdScope, IdentityResolver, ScopedId};
 
+use super::read_context::FeatureReadContext;
 #[cfg(test)]
 use crate::features::discovery::hashed_domain_color;
-use crate::features::store::FeatureStore;
+#[cfg(test)]
+use crate::features::operations::logical_review_flags;
 use crate::features::{
     discovery::{decode_ids, open_staged_label},
     model::LabelLayer,
@@ -33,17 +33,17 @@ pub(super) mod proofreading_context;
 pub(in crate::features) mod segment_map;
 pub(super) mod state;
 
-pub(crate) struct LabelFeatures<'a> {
-    store: &'a FeatureStore,
+pub(crate) struct LabelFeatures {
+    context: FeatureReadContext,
 }
 
-impl<'a> LabelFeatures<'a> {
-    pub(super) fn new(store: &'a FeatureStore) -> Self {
-        Self { store }
+impl LabelFeatures {
+    pub(super) fn new(context: FeatureReadContext) -> Self {
+        Self { context }
     }
 }
 
-impl LabelFeatures<'_> {
+impl LabelFeatures {
     #[cfg(test)]
     pub fn label_tile(
         &self,
@@ -189,7 +189,7 @@ impl LabelFeatures<'_> {
         t: u32,
         color_domain: Option<&DomainId>,
     ) -> Result<newvolim_protocol::BinaryLabelTile, String> {
-        let data = self.store.dataset(root)?;
+        let data = self.context.dataset(root)?;
         let label = data
             .labels
             .iter()
@@ -223,8 +223,8 @@ impl LabelFeatures<'_> {
             t,
         )?;
         if label.segment_map.is_none() && label.region_graph.is_none() {
-            self.store.labels.dense_edits.apply_plane(
-                self.store.state_dataset_dir(root),
+            self.context.labels.dense_edits.apply_plane(
+                self.context.state_dataset_dir(root),
                 label,
                 plane,
                 level,
@@ -236,7 +236,7 @@ impl LabelFeatures<'_> {
             )?;
         }
         let resolver = LabelIdentityResolver {
-            segment_maps: self.store.identity_segment_maps(),
+            segment_maps: self.context.identity_maps.clone(),
             root,
             data: &data,
             label,
@@ -286,14 +286,14 @@ impl LabelFeatures<'_> {
         review_filter: Option<(&str, bool, Option<&GateDefinition>, Option<&GateDefinition>)>,
         color_domain: Option<&DomainId>,
     ) -> Result<palace_png::RgbaFrame, String> {
-        let data = self.store.dataset(root)?;
+        let data = self.context.dataset(root)?;
         let label = data
             .labels
             .iter()
             .find(|item| item.name == name)
             .ok_or("unknown label layer")?;
         let identity_resolver = LabelIdentityResolver {
-            segment_maps: self.store.identity_segment_maps(),
+            segment_maps: self.context.identity_maps.clone(),
             root,
             data: &data,
             label,
@@ -351,8 +351,8 @@ impl LabelFeatures<'_> {
             t,
         )?;
         if label.segment_map.is_none() && label.region_graph.is_none() {
-            self.store.labels.dense_edits.apply_plane(
-                self.store.state_dataset_dir(root),
+            self.context.labels.dense_edits.apply_plane(
+                self.context.state_dataset_dir(root),
                 label,
                 plane,
                 level,
@@ -377,8 +377,8 @@ impl LabelFeatures<'_> {
                 == RelationKind::Partition
             && label.scoped_relations.is_empty();
         if is_legacy_partition {
-            self.store
-                .segment_maps()
+            self.context
+                .identity_maps
                 .with_segment_map(root, label, |map| {
                     ngff_label_map::remap_ids_in_place(&mut ids, &[map.map()])
                 })?;
@@ -425,19 +425,19 @@ impl LabelFeatures<'_> {
             .map(
                 |(name, toggled_only, gate, highlight_gate)| -> Result<_, String> {
                     if let Some(label_name) = name.strip_prefix("@label:") {
-                        let review = self.store.load_sparse_review(
+                        let review = self.context.load_sparse_review(
                             root,
-                            &FeatureStore::label_review_name(label_name),
+                            &FeatureReadContext::label_review_name(label_name),
                         )?;
                         return Ok(LabelReviewFilter::Labels(review, toggled_only));
                     }
-                    let table = FeatureStore::table(&data, name)?;
-                    let review = self.store.review(root, table)?;
+                    let table = FeatureReadContext::table(&data, name)?;
+                    let review = self.context.review(root, table)?;
                     let gate = gate
-                        .map(|gate| FeatureStore::gate_mask(table, gate))
+                        .map(|gate| FeatureReadContext::gate_mask(table, gate))
                         .transpose()?;
                     let highlight_gate = highlight_gate
-                        .map(|gate| FeatureStore::gate_mask(table, gate))
+                        .map(|gate| FeatureReadContext::gate_mask(table, gate))
                         .transpose()?;
                     Ok(LabelReviewFilter::Objects(
                         table,
@@ -672,7 +672,7 @@ impl LabelFeatures<'_> {
         z: u32,
         t: u32,
     ) -> Result<LabelInspection, String> {
-        let data = self.store.dataset(root)?;
+        let data = self.context.dataset(root)?;
         let label = data
             .labels
             .iter()
@@ -680,8 +680,8 @@ impl LabelFeatures<'_> {
             .ok_or("unknown label layer")?;
         let (values, _, _) = self.read_label_region(label, 0, x, y, 1, 1, z, t)?;
         let fragment = if label.segment_map.is_none() && label.region_graph.is_none() {
-            self.store.labels.dense_edits.value(
-                self.store.state_dataset_dir(root),
+            self.context.labels.dense_edits.value(
+                self.context.state_dataset_dir(root),
                 label,
                 t,
                 [x, y, z],
@@ -691,7 +691,7 @@ impl LabelFeatures<'_> {
             values[0]
         };
         let resolver = LabelIdentityResolver {
-            segment_maps: self.store.identity_segment_maps(),
+            segment_maps: self.context.identity_maps.clone(),
             root,
             data: &data,
             label,
@@ -719,8 +719,8 @@ impl LabelFeatures<'_> {
             .map_or(0, |entity| entity.id.local_id);
         let atlas = label.properties.get(&id).or_else(|| data.atlas.get(&id));
         let segment_map_revision =
-            self.store
-                .segment_maps()
+            self.context
+                .identity_maps
                 .with_segment_map(root, label, |map| map.revision())?;
         let mut related_entities = BTreeMap::new();
         if let Some(display) = display_entity.clone() {
@@ -762,7 +762,7 @@ impl LabelFeatures<'_> {
         let path = label.paths[level].clone();
         let key = (label.root.clone(), path.clone());
         if let Some(array) = self
-            .store
+            .context
             .labels
             .arrays
             .lock()
@@ -776,7 +776,7 @@ impl LabelFeatures<'_> {
             reader: LocalArrayReader::open(&label.root, &path)?,
         });
         let mut arrays = self
-            .store
+            .context
             .labels
             .arrays
             .lock()

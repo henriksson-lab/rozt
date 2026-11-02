@@ -1,11 +1,12 @@
 use super::{
-    dataset_identity, physical_object_store, validated_image_placement, Arc, ChannelStateInput,
+    dataset_identity, physical_object_store, Arc, ChannelStateInput,
     ChannelStateInputExt, DatasetPixels,
     DatasetVersion, DatasetVersionStore, HashMap, ImageInstanceDisplayStateRequest,
     LayerChannelSummary, LocalSession, Mutex, Path, PathBuf, PortableRendererContext,
     SceneSettings, VecDeque,
 };
 use crate::dataset_revision::zarr_metadata_revision;
+use crate::image_placement::validated_image_placement;
 use crate::render::context::current_view_scope;
 use crate::scene_projection::scene_settings;
 

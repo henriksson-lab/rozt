@@ -71,6 +71,9 @@ use labels::LabelFeatures;
 mod query_store;
 use query_store::ObjectQueryStore;
 
+mod read_context;
+use read_context::FeatureReadContext;
+
 mod review_gate_store;
 
 pub(super) use labels::segment_map;
@@ -80,6 +83,16 @@ use tracking::state::TrackingFeatureStore;
 use tracking::TrackingFeatures;
 
 impl FeatureStore {
+    fn read_context(&self) -> FeatureReadContext {
+        FeatureReadContext {
+            catalog: self.catalog.clone(),
+            labels: self.labels.clone(),
+            identity_maps: self.identity_segment_maps(),
+            queries: self.queries.clone(),
+            tracking: self.tracking.clone(),
+        }
+    }
+
     fn identity_segment_maps(&self) -> IdentitySegmentMaps {
         IdentitySegmentMaps::new(
             self.labels.segment_maps.clone(),
@@ -87,12 +100,12 @@ impl FeatureStore {
         )
     }
 
-    pub(crate) fn labels(&self) -> LabelFeatures<'_> {
-        LabelFeatures::new(self)
+    pub(crate) fn labels(&self) -> LabelFeatures {
+        LabelFeatures::new(self.read_context())
     }
 
-    pub(crate) fn tracking(&self) -> TrackingFeatures<'_> {
-        TrackingFeatures::new(self)
+    pub(crate) fn tracking(&self) -> TrackingFeatures {
+        TrackingFeatures::new(self.read_context())
     }
 
     pub(crate) fn segment_maps(&self) -> segment_map::SegmentMapFeatures {

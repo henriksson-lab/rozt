@@ -11,7 +11,7 @@ use newvolim_protocol::{
     LineagePropertyTarget, ObjectPoint, ObjectQueryResult, RegionCount,
 };
 
-use crate::features::store::FeatureStore;
+use super::{labels::LabelFeatures, read_context::FeatureReadContext};
 use crate::features::{
     model::{ColumnValues, DatasetFeatures, ObjectTable},
     operations::{decimation_key, decimation_threshold, logical_review_flags, splitmix64},
@@ -19,17 +19,17 @@ use crate::features::{
 
 pub(super) mod state;
 
-pub(crate) struct TrackingFeatures<'a> {
-    store: &'a FeatureStore,
+pub(crate) struct TrackingFeatures {
+    context: FeatureReadContext,
 }
 
-impl<'a> TrackingFeatures<'a> {
-    pub(super) fn new(store: &'a FeatureStore) -> Self {
-        Self { store }
+impl TrackingFeatures {
+    pub(super) fn new(context: FeatureReadContext) -> Self {
+        Self { context }
     }
 }
 
-impl TrackingFeatures<'_> {
+impl TrackingFeatures {
     #[cfg(test)]
     pub fn query_objects(
         &self,
@@ -54,15 +54,15 @@ impl TrackingFeatures<'_> {
         include_values: bool,
         time: Option<u32>,
     ) -> Result<ObjectQueryResult, String> {
-        let data = self.store.dataset(root)?;
+        let data = self.context.dataset(root)?;
         let table = data
             .objects
             .iter()
             .find(|item| item.name == name)
             .ok_or("unknown object table")?;
-        let review = self.store.review(root, table)?;
+        let review = self.context.review(root, table)?;
         let mut matches =
-            self.store
+            self.context
                 .matching_rows(root, table, bounds, toggled_only, gate, time)?;
         let total = matches.len();
         // Above `max`, show the same deterministic, unbiased subset the 3D view uses instead of
@@ -116,7 +116,7 @@ impl TrackingFeatures<'_> {
         ),
         String,
     > {
-        let data = self.store.dataset(root)?;
+        let data = self.context.dataset(root)?;
         let index = data
             .objects
             .iter()
@@ -193,7 +193,7 @@ impl TrackingFeatures<'_> {
             hash ^= u64::from(*byte);
             hash = hash.wrapping_mul(0x100000001b3);
         }
-        self.store
+        self.context
             .state_dataset_dir(root)
             .unwrap_or_else(|| root.join(".rozt-state"))
             .join("lineage-annotations")
@@ -207,7 +207,7 @@ impl TrackingFeatures<'_> {
     ) -> Result<LineageAnnotationSnapshot, String> {
         let key = (root.to_owned(), name.to_owned());
         let mut cache = self
-            .store
+            .context
             .tracking
             .lineage_annotations
             .lock()
@@ -294,7 +294,7 @@ impl TrackingFeatures<'_> {
         let (_, _, tracking) = self.tracked(root, name)?;
         let key = (root.to_owned(), name.to_owned());
         let mut cache = self
-            .store
+            .context
             .tracking
             .lineage_annotations
             .lock()
@@ -582,14 +582,14 @@ impl TrackingFeatures<'_> {
                 .collect(),
             // Every track with a detection in view anywhere in the window.
             None if any_time => self
-                .store
+                .context
                 .matching_rows(root, table, bounds, false, None, None)?
                 .into_iter()
                 .filter(|&row| (lo..=hi).contains(&set.time_of_row[row]))
                 .filter_map(|row| set.track_of(row))
                 .collect(),
             None => self
-                .store
+                .context
                 .matching_rows(root, table, bounds, false, None, Some(t))?
                 .into_iter()
                 .filter_map(|row| set.track_of(row))
@@ -710,11 +710,11 @@ impl TrackingFeatures<'_> {
     ) -> Result<Vec<newvolim_protocol::TrackSeries>, String> {
         let (data, index, set) = self.tracked(root, name)?;
         let table = &data.objects[index];
-        let values = FeatureStore::numeric_column(table, column)?;
+        let values = FeatureReadContext::numeric_column(table, column)?;
         let elapsed = set
             .elapsed_column
             .as_deref()
-            .and_then(|c| FeatureStore::numeric_column(table, c).ok());
+            .and_then(|c| FeatureReadContext::numeric_column(table, c).ok());
         tracks
             .iter()
             .map(|track| {
@@ -755,9 +755,9 @@ impl TrackingFeatures<'_> {
     ) -> Result<newvolim_protocol::BandResponse, String> {
         let (data, index, set) = self.tracked(root, name)?;
         let table = &data.objects[index];
-        let values = FeatureStore::numeric_column(table, column)?;
+        let values = FeatureReadContext::numeric_column(table, column)?;
         let tracks: BTreeSet<u64> = self
-            .store
+            .context
             .matching_rows(root, table, bounds, false, gate, Some(t))?
             .into_iter()
             .filter_map(|row| set.track_of(row))
@@ -804,7 +804,7 @@ impl TrackingFeatures<'_> {
         name: &str,
         row: usize,
     ) -> Result<serde_json::Value, String> {
-        let data = self.store.dataset(root)?;
+        let data = self.context.dataset(root)?;
         let table = data
             .objects
             .iter()
@@ -814,7 +814,7 @@ impl TrackingFeatures<'_> {
             .positions
             .get(row)
             .ok_or("object row is outside the table")?;
-        let review = self.store.review(root, table)?;
+        let review = self.context.review(root, table)?;
         let id = table.ids.as_ref().and_then(|ids| ids.get(row)).copied();
         let (toggled, deleted) = logical_review_flags(table, &review, row);
         let mut columns = serde_json::Map::new();
@@ -842,8 +842,8 @@ impl TrackingFeatures<'_> {
         name: &str,
         id: u64,
     ) -> Result<serde_json::Value, String> {
-        let data = self.store.dataset(root)?;
-        let table = FeatureStore::table(&data, name)?;
+        let data = self.context.dataset(root)?;
+        let table = FeatureReadContext::table(&data, name)?;
         let row = table
             .rows_by_id
             .get(&id)
@@ -858,7 +858,7 @@ impl TrackingFeatures<'_> {
         label_name: &str,
         object_name: &str,
     ) -> Result<Vec<RegionCount>, String> {
-        let data = self.store.dataset(root)?;
+        let data = self.context.dataset(root)?;
         let label = data
             .labels
             .iter()
@@ -893,9 +893,7 @@ impl TrackingFeatures<'_> {
                 let y0 = key.1 * EDGE;
                 let w = EDGE.min(shape[0] - x0);
                 let h = EDGE.min(shape[1] - y0);
-                let (ids, _, _) = self
-                    .store
-                    .labels()
+                let (ids, _, _) = LabelFeatures::new(self.context.clone())
                     .read_label_region(label, 0, x0, y0, w, h, z, 0)?;
                 entry.insert((ids, w));
             }

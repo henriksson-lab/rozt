@@ -1,6 +1,7 @@
 use super::discovery::{
     declares_overlay, hashed_domain_color, length_unit_meters, overlay_source, physical_column_unit,
 };
+use super::operations::splitmix64;
 use super::*;
 use super::{object_io::trail_event_color, store::FeatureStore};
 use newvolim_protocol::{
@@ -11,14 +12,15 @@ use newvolim_protocol::{
     TrackingEditRequest,
 };
 use ngff_label_map::{EntityKey, IdScope, IdentityGraph, RelationKind, ScopedId};
+use std::collections::BTreeSet;
 use std::fs;
 
 #[test]
 fn feature_store_keeps_typed_collaborators_and_exact_child_dependencies() {
     let store = include_str!("store.rs");
     for collaborator in [
-        "fn labels(&self) -> LabelFeatures<'_>",
-        "fn tracking(&self) -> TrackingFeatures<'_>",
+        "fn labels(&self) -> LabelFeatures",
+        "fn tracking(&self) -> TrackingFeatures",
         "fn segment_maps(&self) -> segment_map::SegmentMapFeatures<'_>",
     ] {
         assert!(store.contains(collaborator), "missing {collaborator}");
@@ -55,6 +57,9 @@ fn feature_models_and_operations_have_one_way_ownership() {
         .next()
         .expect("segment-map service source");
     let dense_edits = include_str!("dense_label_edits.rs");
+    let read_context = include_str!("store/read_context.rs");
+    let label_service = include_str!("store/labels/mod.rs");
+    let tracking_service = include_str!("store/tracking/mod.rs");
     let segmentation_summary = include_str!("segmentation_summary.rs");
     let root = include_str!("mod.rs");
     assert!(!model.contains("use super::*"));
@@ -76,6 +81,15 @@ fn feature_models_and_operations_have_one_way_ownership() {
     assert!(!segment_map_production.contains("FeatureStore"));
     assert!(!segment_map_production.contains("self.store"));
     assert!(!dense_edits.contains("FeatureStore"));
+    assert!(read_context.contains("catalog: FeatureCatalog"));
+    assert!(read_context.contains("labels: LabelFeatureStore"));
+    assert!(read_context.contains("queries: ObjectQueryStore"));
+    assert!(read_context.contains("tracking: TrackingFeatureStore"));
+    assert!(!read_context.contains("FeatureStore"));
+    assert!(!label_service.contains("FeatureStore"));
+    assert!(!tracking_service.contains("FeatureStore"));
+    assert!(!label_service.contains("self.store"));
+    assert!(!tracking_service.contains("self.store"));
     assert!(segmentation_summary.contains("use super::model::DatasetFeatures"));
     assert!(!segmentation_summary.contains("use super::*"));
     assert!(!root.contains("LabelIdentityResolver"));
