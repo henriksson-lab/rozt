@@ -5,12 +5,37 @@ use super::{
     broadcast, write_json_atomic, Arc, AtomicU64, HashMap, JobId, JobProjectionEvent, JobSummary,
     Mutex, Ordering, Path, PathBuf,
 };
-use crate::jobs::store::definition_descriptor;
+use crate::jobs::store::definition_registry::DefinitionRegistry;
 use crate::jobs::store::legacy_result::LegacyDefinitionAuthority;
+
+/// Definition capabilities used by durable repository projections and compatibility decoding.
+/// The repository receives this authority from composition instead of discovering the global
+/// registry through its parent module.
+#[derive(Clone, Copy)]
+pub(super) struct RepositoryDefinitionAuthority {
+    registry: &'static DefinitionRegistry,
+}
+
+impl RepositoryDefinitionAuthority {
+    pub(super) const fn new(registry: &'static DefinitionRegistry) -> Self {
+        Self { registry }
+    }
+
+    fn supports_pause(self, definition_id: &str) -> bool {
+        self.registry
+            .descriptor(definition_id)
+            .map(|descriptor| descriptor.supports_pause)
+            .unwrap_or(false)
+    }
+
+    fn legacy(self) -> LegacyDefinitionAuthority {
+        LegacyDefinitionAuthority::new(self.registry)
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct JobRepository {
-    legacy_definitions: LegacyDefinitionAuthority,
+    definitions: RepositoryDefinitionAuthority,
     root: Arc<PathBuf>,
     jobs: Arc<Mutex<HashMap<String, StoredJob>>>,
     launch_state_lock: Arc<Mutex<()>>,
@@ -22,13 +47,13 @@ pub(super) struct JobRepository {
 
 impl JobRepository {
     pub(super) fn new(
-        legacy_definitions: LegacyDefinitionAuthority,
+        definitions: RepositoryDefinitionAuthority,
         root: PathBuf,
         projection_revision: u64,
         projection_events: broadcast::Sender<JobProjectionEvent>,
     ) -> Self {
         Self {
-            legacy_definitions,
+            definitions,
             root: Arc::new(root),
             jobs: Default::default(),
             launch_state_lock: Default::default(),
@@ -48,7 +73,7 @@ impl JobRepository {
     }
 
     pub(super) fn legacy_definitions(&self) -> LegacyDefinitionAuthority {
-        self.legacy_definitions
+        self.definitions.legacy()
     }
 
     pub(super) fn lock(
@@ -60,9 +85,7 @@ impl JobRepository {
     }
 
     pub(super) fn projected_summary(&self, mut summary: JobSummary) -> JobSummary {
-        let supports_pause = definition_descriptor(&summary.definition_id)
-            .map(|descriptor| descriptor.supports_pause)
-            .unwrap_or(false);
+        let supports_pause = self.definitions.supports_pause(&summary.definition_id);
         summary.capabilities = summary.state.capabilities(supports_pause);
         summary
     }

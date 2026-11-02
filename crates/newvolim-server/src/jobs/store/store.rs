@@ -103,7 +103,7 @@ use execution::{ExecutionJob, ExecutionPort, JobExecution};
 
 mod repository;
 mod repository_owner;
-use repository_owner::JobRepository;
+use repository_owner::{JobRepository, RepositoryDefinitionAuthority};
 
 impl EmbeddedExecutionPort for JobStore {
     fn run_embedded_inspection<'a>(
@@ -1049,7 +1049,7 @@ impl JobStore {
         let store = Self {
             definition_registry,
             repository: JobRepository::new(
-                LegacyDefinitionAuthority::new(definition_registry),
+                RepositoryDefinitionAuthority::new(definition_registry),
                 root,
                 projection_revision,
                 projection_events,
