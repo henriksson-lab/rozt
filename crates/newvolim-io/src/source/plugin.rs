@@ -1,80 +1,35 @@
 use super::{
-    DatasetSource, DatasetSourcePlugin, DatasetSourceProviderId, LocalSourcePolicy,
-    RemoteStoreError, RemoteZarrStore, S3StoreError, S3ZarrStore, HTTPS_SOURCE_PLUGIN,
-    LOCAL_SOURCE_PLUGIN, MAX_ROOT_METADATA_BYTES, S3_SOURCE_PLUGIN,
+    DatasetSource, DatasetSourcePlugin, LocalSourcePolicy, RemoteStoreError, RemoteZarrStore,
+    S3StoreError, S3ZarrStore, HTTPS_SOURCE_PLUGIN, LOCAL_SOURCE_PLUGIN, S3_SOURCE_PLUGIN,
 };
 use crate::{
     array::{is_normal_asset_path, parse_v3_array_info, parse_v3_root_metadata},
-    ArrayInfo, DatasetMetadata,
+    ArrayInfo, DatasetAssetEntry, DatasetAssetStat, DatasetMetadata, DatasetMutationPort,
+    DatasetReadError, DatasetReadPort, MAX_ROOT_METADATA_BYTES,
 };
 use std::{
-    fmt, fs,
+    fs,
     io::{Read, Seek, SeekFrom},
     ops::Range,
     path::Path,
 };
 
-/// Provider-neutral information about one bounded dataset asset.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DatasetAssetStat {
-    pub byte_len: u64,
-    /// Provider revision (mtime/ETag/version) when available. Cache publication requires this or
-    /// a separately pinned immutable source revision.
-    pub revision: Option<String>,
-}
-
-/// One provider-neutral list result. Paths are always normal, root-relative Zarr paths.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DatasetAssetEntry {
-    pub path: String,
-    pub byte_len: u64,
-}
-
 /// Canonical read capability shared by every installed dataset transport.
 ///
 /// Every operation carries an allocation/cardinality bound. Implementations must return
 /// `Unsupported` rather than silently switching transports or broadening authority.
-pub trait DatasetReadSource {
+pub trait DatasetReadSource: DatasetReadPort {
     fn plugin(&self) -> &'static DatasetSourcePlugin;
 
     /// Canonical authority/root identity; credentials are deliberately excluded.
     fn authority(&self) -> String {
         self.plugin().id.as_str().to_owned()
     }
-
-    fn stat(&self, asset: &str) -> Result<DatasetAssetStat, DatasetReadError>;
-
-    fn read_range(
-        &self,
-        asset: &str,
-        range: Range<u64>,
-        max_bytes: u64,
-    ) -> Result<Vec<u8>, DatasetReadError>;
-
-    fn list(
-        &self,
-        prefix: &str,
-        max_entries: usize,
-    ) -> Result<Vec<DatasetAssetEntry>, DatasetReadError>;
-
-    fn read_bounded(&self, asset: &str, max_bytes: u64) -> Result<Vec<u8>, DatasetReadError> {
-        let stat = self.stat(asset)?;
-        if stat.byte_len > max_bytes {
-            return Err(DatasetReadError::TooLarge {
-                requested: stat.byte_len,
-                limit: max_bytes,
-            });
-        }
-        self.read_range(asset, 0..stat.byte_len, max_bytes)
-    }
 }
 
 /// Mutation is a distinct capability. Publication APIs accepting this trait cannot receive an
 /// HTTPS/S3 read source merely because it implements dataset reads.
-pub trait DatasetMutationSource: DatasetReadSource {
-    fn write_asset(&mut self, asset: &str, bytes: &[u8]) -> Result<(), DatasetMutationError>;
-    fn remove_asset(&mut self, asset: &str) -> Result<(), DatasetMutationError>;
-}
+pub trait DatasetMutationSource: DatasetReadSource + DatasetMutationPort {}
 
 #[derive(Clone, Debug)]
 pub struct LocalZarrStore {
@@ -126,7 +81,9 @@ impl DatasetReadSource for LocalZarrStore {
     fn authority(&self) -> String {
         self.root.display().to_string()
     }
+}
 
+impl DatasetReadPort for LocalZarrStore {
     fn stat(&self, asset: &str) -> Result<DatasetAssetStat, DatasetReadError> {
         let metadata = fs::metadata(local_path(&self.root, asset)?)
             .map_err(|error| DatasetReadError::Backend(error.to_string()))?;
@@ -168,81 +125,6 @@ impl DatasetReadSource for LocalZarrStore {
         list_local(&self.root, prefix, max_entries)
     }
 }
-
-#[derive(Debug)]
-pub enum DatasetReadError {
-    Backend(String),
-    InvalidAssetPath(String),
-    InvalidBound,
-    InvalidRange {
-        start: u64,
-        end: u64,
-    },
-    NotFound(String),
-    TooLarge {
-        requested: u64,
-        limit: u64,
-    },
-    Unsupported {
-        provider: DatasetSourceProviderId,
-        operation: &'static str,
-    },
-}
-
-impl DatasetReadError {
-    pub fn is_not_found(&self) -> bool {
-        matches!(self, Self::NotFound(_))
-    }
-}
-
-impl fmt::Display for DatasetReadError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Backend(message) => write!(formatter, "dataset backend failed: {message}"),
-            Self::InvalidAssetPath(path) => {
-                write!(formatter, "invalid dataset asset path {path:?}")
-            }
-            Self::InvalidBound => write!(formatter, "dataset operation bound must be non-zero"),
-            Self::InvalidRange { start, end } => {
-                write!(formatter, "invalid dataset byte range {start}..{end}")
-            }
-            Self::NotFound(path) => write!(formatter, "dataset asset was not found: {path}"),
-            Self::TooLarge { requested, limit } => write!(
-                formatter,
-                "dataset operation requires {requested} bytes, exceeding limit {limit}"
-            ),
-            Self::Unsupported {
-                provider,
-                operation,
-            } => write!(
-                formatter,
-                "dataset source {} does not support {operation}",
-                provider.as_str()
-            ),
-        }
-    }
-}
-
-impl std::error::Error for DatasetReadError {}
-
-#[derive(Debug)]
-pub enum DatasetMutationError {
-    InvalidAssetPath(String),
-    Backend(String),
-}
-
-impl fmt::Display for DatasetMutationError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidAssetPath(path) => {
-                write!(formatter, "invalid dataset asset path {path:?}")
-            }
-            Self::Backend(message) => write!(formatter, "dataset mutation failed: {message}"),
-        }
-    }
-}
-
-impl std::error::Error for DatasetMutationError {}
 
 fn checked_range(range: Range<u64>, max_bytes: u64) -> Result<usize, DatasetReadError> {
     if max_bytes == 0 {
@@ -319,7 +201,9 @@ impl DatasetReadSource for DatasetSource {
             Self::S3(store) => store.authority(),
         }
     }
+}
 
+impl DatasetReadPort for DatasetSource {
     fn stat(&self, asset: &str) -> Result<DatasetAssetStat, DatasetReadError> {
         match self {
             Self::Local(store) => store.stat(asset),
@@ -367,7 +251,9 @@ impl DatasetReadSource for RemoteZarrStore {
     fn authority(&self) -> String {
         self.authority()
     }
+}
 
+impl DatasetReadPort for RemoteZarrStore {
     fn stat(&self, asset: &str) -> Result<DatasetAssetStat, DatasetReadError> {
         self.stat_asset(asset).map_err(remote_error)
     }
@@ -403,7 +289,9 @@ impl DatasetReadSource for S3ZarrStore {
     fn authority(&self) -> String {
         self.authority()
     }
+}
 
+impl DatasetReadPort for S3ZarrStore {
     fn stat(&self, asset: &str) -> Result<DatasetAssetStat, DatasetReadError> {
         self.stat_asset(asset).map_err(s3_error)
     }

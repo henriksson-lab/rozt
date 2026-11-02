@@ -7,6 +7,9 @@
 mod metadata;
 pub use metadata::*;
 
+mod asset;
+pub use asset::*;
+
 mod source;
 pub use source::*;
 

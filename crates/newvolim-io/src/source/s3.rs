@@ -1,8 +1,8 @@
-use super::{
-    read_source_array_info, read_source_dataset_metadata, DatasetAssetEntry, DatasetAssetStat,
+use super::{read_source_array_info, read_source_dataset_metadata};
+use crate::{
+    array::is_normal_asset_path, ArrayInfo, DatasetAssetEntry, DatasetAssetStat, DatasetMetadata,
     DatasetReadError,
 };
-use crate::{array::is_normal_asset_path, ArrayInfo, DatasetMetadata};
 use opendal::{services, Operator};
 use std::fmt;
 

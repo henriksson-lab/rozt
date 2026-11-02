@@ -1,5 +1,5 @@
-use super::{DatasetAssetStat, RemoteMetadataError};
-use crate::{ArrayInfo, DatasetMetadata};
+use super::RemoteMetadataError;
+use crate::{ArrayInfo, DatasetAssetStat, DatasetMetadata};
 use std::fmt;
 use url::Url;
 

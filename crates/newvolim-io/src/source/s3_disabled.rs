@@ -1,5 +1,4 @@
-use super::{DatasetAssetEntry, DatasetAssetStat};
-use crate::{ArrayInfo, DatasetMetadata};
+use crate::{ArrayInfo, DatasetAssetEntry, DatasetAssetStat, DatasetMetadata};
 use std::fmt;
 
 #[derive(Clone, Debug, Default)]

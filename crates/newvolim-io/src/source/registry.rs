@@ -1,19 +1,5 @@
+use crate::DatasetSourceProviderId;
 use std::{collections::BTreeSet, fmt};
-
-/// Stable identity of an installed dataset transport. Persist this value rather than an enum
-/// discriminant so adding a provider cannot renumber existing sources.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct DatasetSourceProviderId(&'static str);
-
-impl DatasetSourceProviderId {
-    pub const fn new(value: &'static str) -> Self {
-        Self(value)
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        self.0
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SourceProviderVersion {

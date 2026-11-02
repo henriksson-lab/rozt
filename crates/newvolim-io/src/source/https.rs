@@ -1,10 +1,7 @@
-use super::{
-    read_source_array_info, read_source_dataset_metadata, DatasetAssetStat, DatasetReadError,
-    RemoteMetadataError, MAX_ROOT_METADATA_BYTES,
-};
+use super::{read_source_array_info, read_source_dataset_metadata, RemoteMetadataError};
 use crate::{
     array::{is_normal_asset_path, normalize_dataset_metadata, ZarrV3Root},
-    ArrayInfo, DatasetMetadata,
+    ArrayInfo, DatasetAssetStat, DatasetMetadata, DatasetReadError, MAX_ROOT_METADATA_BYTES,
 };
 use std::{fmt, io::Read, time::Duration};
 use url::Url;

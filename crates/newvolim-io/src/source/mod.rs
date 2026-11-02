@@ -1,19 +1,10 @@
 use crate::{
     array::{read_local_asset, LocalAssetError, ZarrV3RawArray},
-    ArrayInfo, DatasetMetadata, MetadataError,
+    ArrayInfo, DatasetMetadata, DatasetReadError, DatasetSourceProviderId, MetadataError,
+    MAX_REMOTE_ASSET_BYTES, MAX_ROOT_METADATA_BYTES,
 };
 use std::{fmt, path::Path};
 use url::Url;
-
-/// Largest accepted root metadata document. Metadata is untrusted input when a store is remote;
-/// this bound prevents a malformed `zarr.json` from becoming an unbounded allocation before the
-/// source permission layer has even opened an array.
-pub const MAX_ROOT_METADATA_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Default cap for one compressed remote Zarr asset. This is intentionally independent of the
-/// metadata cap: a valid chunk can be larger than metadata, but neither may allocate without a
-/// caller-visible budget.
-pub const MAX_REMOTE_ASSET_BYTES: u64 = 64 * 1024 * 1024;
 
 mod local;
 pub use local::*;
