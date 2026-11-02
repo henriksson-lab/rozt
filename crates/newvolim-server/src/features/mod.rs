@@ -20,7 +20,7 @@ mod review;
 mod table_metadata;
 mod trash;
 #[cfg(test)]
-use store::segment_map;
+use store::labels::segment_map;
 
 #[cfg(test)]
 pub(crate) use segment_map::fixture as segment_map_fixture;

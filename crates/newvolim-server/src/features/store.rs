@@ -18,27 +18,25 @@ impl Default for FeatureStore {
     }
 }
 
-mod catalog;
-pub(super) use catalog::FeatureCatalog;
+pub(super) mod catalog;
+use catalog::FeatureCatalog;
 
 mod cache;
 
-mod labels;
+pub(super) mod labels;
 use labels::identity_segment_maps::IdentitySegmentMaps;
 use labels::proofreading_context::ProofreadingContext;
+use labels::segment_map;
 use labels::state::LabelFeatureStore;
 use labels::LabelFeatures;
 
 mod manifest;
 use manifest::FeatureManifestReader;
 
-mod query_store;
-pub(super) use query_store::ObjectQueryStore;
+pub(super) mod query_store;
+use query_store::ObjectQueryStore;
 
-mod review_gate_store;
-pub(super) use review_gate_store::ReviewGateStore;
-
-pub(super) use labels::segment_map;
+pub(super) mod review_gate_store;
 
 mod tracking;
 use tracking::state::TrackingFeatureStore;

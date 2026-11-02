@@ -13,7 +13,7 @@ use std::{
     sync::Arc,
 };
 
-use super::store::{FeatureCatalog, ReviewGateStore};
+use super::store::{catalog::FeatureCatalog, review_gate_store::ReviewGateStore};
 use super::{
     model::{ColumnValues, DatasetFeatures, ObjectTable, ReviewDisk, ReviewFlags},
     operations::{

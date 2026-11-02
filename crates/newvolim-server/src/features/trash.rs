@@ -9,7 +9,7 @@ use std::{
 use super::{model::DatasetFeatures, segmentation_summary::segmentation_summaries};
 use super::{
     review::ReviewFeatures,
-    store::{FeatureCatalog, ObjectQueryStore},
+    store::{catalog::FeatureCatalog, query_store::ObjectQueryStore},
 };
 
 /// Owns recoverable segmentation deletion and the cache invalidation it requires.

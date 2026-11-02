@@ -18,7 +18,7 @@ use crate::app::view::ortho_tile_surface::OrthoTileSurface;
 use crate::app::view::overlay_components::{
     apply_sam_preview_corrections, draw_object_overlay, draw_sam_mask_preview, sam_mask_value_at,
 };
-use crate::app::view::raw_plane_components::{
+use crate::app::view::raw_plane_annotations::{
     annotation_z_fade, closest_annotation_edge, implicitly_inspects_lineage,
     is_rectangle_annotation, move_annotation_drag, selected_handle,
 };
