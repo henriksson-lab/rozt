@@ -1,9 +1,4 @@
 //! Measurement gating and volume views.
-use crate::plane_mapping::{depth_scale_from_slider, slider_from_depth_scale};
-use newvolim_protocol::{
-    GateClause, GatePlotKind, GatePlotResponse,
-    GateReviewOperation, ObjectPoint, TimeSelectionPolicy, TrackStat, TrackingSummary,
-};
 use crate::app::application::session::Session;
 use crate::app::features::measurements::object_ui_state::{selected_object_id, ObjectUiState};
 #[cfg(feature = "ui-pane-gating")]
@@ -18,10 +13,15 @@ use crate::app::view::workspace_components::{
 };
 use crate::cube::CubeView;
 use crate::measurement_gate::{GateEditorState, MeasurementLut, ObjectDisplayMode};
+use crate::plane_mapping::{depth_scale_from_slider, slider_from_depth_scale};
 use crate::tracking_state::is_identity_column;
 use crate::ui_capabilities::{PaneCapability as PanePreset, ToolCapability as AnnotationTool};
 use crate::workspace_presentation::Renderer;
 use leptos::prelude::*;
+use newvolim_protocol::{
+    GateClause, GatePlotKind, GatePlotResponse, GateReviewOperation, ObjectPoint,
+    TimeSelectionPolicy, TrackStat, TrackingSummary,
+};
 use wasm_bindgen::prelude::*;
 
 #[cfg(feature = "ui-pane-gating")]

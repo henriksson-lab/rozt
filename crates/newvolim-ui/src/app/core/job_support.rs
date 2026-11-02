@@ -1,7 +1,9 @@
 //! Headless job identity, lifecycle formatting, and diagnostics projection helpers.
 
-use newvolim_protocol::{DatasetId, DatasetInputRef, InputRole, JobInputSelection, JobLifecycleState};
 use leptos::prelude::document;
+use newvolim_protocol::{
+    DatasetId, DatasetInputRef, InputRole, JobInputSelection, JobLifecycleState,
+};
 use wasm_bindgen::JsValue;
 
 pub(in crate::app) const BUILD_PYRAMID_DEFINITION: &str = "dataset.build-pyramid";

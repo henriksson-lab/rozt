@@ -1,10 +1,5 @@
 //! Measurement, gating and object-review domain service.
 
-use newvolim_protocol::{
-    FrameGate, GateClause, GateDefinition, GatePlotKind, GatePlotResponse,
-    LabelPaintConflictPolicy, LineProfile as LineProfileResponse, ObjectOverlayRequest, PerPlane, PolygonGate,
-    RangeGate, SavedGateClause, SavedGateDefinition, SelectedLabel3dRequest, TrackGate, TrackStat,
-};
 use crate::app::features::labels::proofread::{ProofTool, ProofreadState, SeedSide};
 use crate::app::features::measurements::object_ui_state::{
     ObjectContextMenu, ObjectManifestSnapshot, ObjectPresentation, ObjectRuntime, ObjectUiState,
@@ -16,6 +11,12 @@ use crate::measurement_gate::{accepts_completion, apply_gate_command, GateComman
 use crate::measurement_gate::{GateEditorState, GatePlotSpec, MeasurementLut};
 use leptos::prelude::*;
 use newvolim_protocol::OrthogonalPlane as Plane;
+use newvolim_protocol::{
+    FrameGate, GateClause, GateDefinition, GatePlotKind, GatePlotResponse,
+    LabelPaintConflictPolicy, LineProfile as LineProfileResponse, ObjectOverlayRequest, PerPlane,
+    PolygonGate, RangeGate, SavedGateClause, SavedGateDefinition, SelectedLabel3dRequest,
+    TrackGate, TrackStat,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 

@@ -1,6 +1,5 @@
 //! Catalog and login views.
 use super::metadata_components::{metadata_property_text, BulkMetadataEditor, ImageMetadataEditor};
-use newvolim_protocol::{CatalogSourceKind, CreateJobLaunchDraftRequest, JobLaunchSource};
 use crate::app::application::session::catalog_controller::{
     CatalogRequestCommand, CatalogRequestController,
 };
@@ -16,6 +15,7 @@ use crate::catalog::{
 use crate::catalog_choices::selected_image_dataset_ids;
 use crate::lifecycle::is_unrenderable_message;
 use leptos::prelude::*;
+use newvolim_protocol::{CatalogSourceKind, CreateJobLaunchDraftRequest, JobLaunchSource};
 use std::collections::HashSet;
 
 /// The opened dataset's first view was refused for its storage (or its storage rules out every

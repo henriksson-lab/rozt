@@ -1,7 +1,4 @@
 //! Orthogonal pane views and input plumbing.
-use newvolim_protocol::{
-    AnnotationLayerKind, SamBoxPrompt, SamMaskMode, SamMaskShape, SamMaskStroke, SamPointPrompt,
-};
 use crate::app::application::session::Session;
 use crate::app::core::annotation_geometry::{annotation_geometry, annotation_svg_path};
 use crate::app::features::annotations::instance_annotations;
@@ -35,6 +32,9 @@ use crate::workspace_presentation::PaneId;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_protocol::OrthogonalPlane as Plane;
+use newvolim_protocol::{
+    AnnotationLayerKind, SamBoxPrompt, SamMaskMode, SamMaskShape, SamMaskStroke, SamPointPrompt,
+};
 use newvolim_scene::qupath;
 use newvolim_scene::qupath::{Annotation, Geometry, Plane as AnnotationPlane};
 use std::collections::HashSet;

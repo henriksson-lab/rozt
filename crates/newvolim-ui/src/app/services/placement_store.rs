@@ -1,6 +1,6 @@
 //! Multi-image placement and instance-overlay service ownership.
-use newvolim_protocol::{ImageInstanceOverlays, RigidPlacement};
 use leptos::prelude::*;
+use newvolim_protocol::{ImageInstanceOverlays, RigidPlacement};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 

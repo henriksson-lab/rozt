@@ -1,11 +1,6 @@
 //! Workspace composition views.
 
 use super::ortho_components::OrthoPaneLeaf;
-use crate::overlay_colors::color_hex;
-use crate::plane_mapping::normalize_profile_channels;
-use newvolim_protocol::{
-    LineProfile as LineProfileResponse, ProfileSample, ReviewOperation,
-};
 use crate::app::application::session::Session;
 #[cfg(feature = "ui-pane-gating")]
 use crate::app::features::measurements::gating_view::GatePanel;
@@ -22,10 +17,13 @@ use crate::app::services::segmentation_store::SegmentationCommand;
 use crate::app::view::sidebar_components::MoviePane;
 use crate::app::view::Ribbon;
 use crate::measurement_gate::MeasurementLut;
+use crate::overlay_colors::color_hex;
+use crate::plane_mapping::normalize_profile_channels;
 use crate::ui_capabilities::PaneCapability as PanePreset;
 use crate::ui_capabilities::{capability, PaneCapability, UiCapability};
 use crate::workspace_presentation::{PaneContent, PaneLayout, PaneSplitId, SplitAxis};
 use leptos::prelude::*;
+use newvolim_protocol::{LineProfile as LineProfileResponse, ProfileSample, ReviewOperation};
 use wasm_bindgen::prelude::*;
 
 fn unavailable_pane_view(id: &str, reason: &str) -> AnyView {

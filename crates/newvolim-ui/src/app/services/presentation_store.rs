@@ -1,15 +1,15 @@
 //! Bookmark, shared-view and movie presentation service ownership.
 
-use newvolim_protocol::{
-    Bookmark, BookmarkSummary, MovieProject, MovieProjectSummary, SceneSnapshot, SharedView,
-    SharedViewSummary,
-};
 use crate::app::core::camera::Camera;
 use crate::ui_capabilities::PaneCapability as PanePreset;
 use crate::ui_capabilities::{capability, UiCapability};
 use crate::workspace_presentation::{Renderer, ViewMode};
 use leptos::prelude::*;
 use newvolim_protocol::PersistedUiCapability;
+use newvolim_protocol::{
+    Bookmark, BookmarkSummary, MovieProject, MovieProjectSummary, SceneSnapshot, SharedView,
+    SharedViewSummary,
+};
 use std::collections::HashMap;
 
 fn saved_analysis_split_ratio() -> f64 {

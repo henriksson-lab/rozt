@@ -1,7 +1,5 @@
 //! GUI-independent plane resource identities, shared caches, and subscriber request lifecycles.
 
-#[cfg(target_arch = "wasm32")]
-use newvolim_protocol::{LayerChannelSummary, SourceChunkValues};
 use crate::dataset_workspace::DatasetAuthority;
 use crate::lifecycle::{CancellationSource, CancellationToken, RequestToken, ResourceLifecycle};
 #[cfg(target_arch = "wasm32")]
@@ -10,6 +8,8 @@ use crate::resource_cache::{FetchClaim, ResourceCache};
 #[cfg(target_arch = "wasm32")]
 use newvolim_protocol::OrthogonalPlane;
 use newvolim_protocol::{BinaryLabelTile, PinnedDatasetVersion};
+#[cfg(target_arch = "wasm32")]
+use newvolim_protocol::{LayerChannelSummary, SourceChunkValues};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;

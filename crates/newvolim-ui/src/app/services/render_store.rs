@@ -2,7 +2,6 @@
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-use newvolim_protocol::{PerPlane, SceneSettings};
 use crate::lifecycle::{CancellationToken, RequestToken, ResourceLifecycle};
 use crate::plane_loading::{
     PlaneLoadCommand, PlaneLoadCoordinator, PlaneLoadEffect, PlaneSubscriberId,
@@ -11,6 +10,7 @@ use crate::scene_requests::{
     SceneMutationCommand, SceneMutationCompletion, SceneMutationCoordinator, SceneMutationEffect,
 };
 use leptos::prelude::*;
+use newvolim_protocol::{PerPlane, SceneSettings};
 
 use crate::app::core::render_identity::{VolumePresentationKey, VolumeProfileKey};
 use crate::app::core::render_policy::INTERACTION_SCALE_RANGE;

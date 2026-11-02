@@ -1,8 +1,8 @@
 //! Browser-local catalog presentation persistence and stable dataset tab identity.
 
-use newvolim_protocol::{CatalogSource, DatasetListEntry};
 use crate::catalog::CatalogDatasetKey;
 use leptos::prelude::window;
+use newvolim_protocol::{CatalogSource, DatasetListEntry};
 use std::collections::{HashMap, HashSet};
 
 pub(in crate::app) fn saved_metadata_columns() -> HashSet<String> {

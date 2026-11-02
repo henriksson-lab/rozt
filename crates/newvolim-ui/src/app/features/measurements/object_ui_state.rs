@@ -1,8 +1,10 @@
 //! Measured-object view state.
-use newvolim_protocol::{Axis3, ObjectPoint, ObjectSummary, OrthogonalPlane, PerPlane, ReviewSummary};
 use crate::app::features::labels::proofread::ProofContext;
 use crate::app::services::feature_store::LayerId;
 use crate::measurement_gate::ObjectDisplayMode;
+use newvolim_protocol::{
+    Axis3, ObjectPoint, ObjectSummary, OrthogonalPlane, PerPlane, ReviewSummary,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::app) struct SelectedObjectRecord {

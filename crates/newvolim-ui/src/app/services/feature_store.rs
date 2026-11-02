@@ -1,10 +1,5 @@
 //! Dataset-derived feature domain service state.
 
-use newvolim_protocol::{
-    BandResponse, LabelInspection, LineageComponent, LineageResponse, ObjectPoint, OrthogonalPlane,
-    PerPlane, RegionCount, ReviewSummary, SegmentMapStatus, SegmentationSummary,
-    TrackDetail, TrackSeries, TrackingSummary, TrashEntry,
-};
 use crate::api::tracking::PaneTrails;
 use crate::app::features::labels::ui_state::{
     FeatureManifestSnapshot, LabelUiState, LayerPresentation, LayerRuntime,
@@ -17,6 +12,11 @@ use crate::tracking_state::{self, SeriesMode, TrackScope};
 use crate::tracking_state::{SeriesState, TrackSelection, TrailSettings};
 use leptos::prelude::*;
 use newvolim_protocol::TraceGraphData;
+use newvolim_protocol::{
+    BandResponse, LabelInspection, LineageComponent, LineageResponse, ObjectPoint, OrthogonalPlane,
+    PerPlane, RegionCount, ReviewSummary, SegmentMapStatus, SegmentationSummary, TrackDetail,
+    TrackSeries, TrackingSummary, TrashEntry,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 

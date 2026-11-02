@@ -1,12 +1,12 @@
 //! Rigid annotation/landmark scene placement.
-use newvolim_protocol::{
-    ImageInstancePlacementEdit, LandmarkPosition, LayerChannelSummary, RigidPlacement,
-};
 use crate::app::application::session::Session;
 use crate::app::core::browser_error::js_error;
 use crate::scene_requests::SceneMutation;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use newvolim_protocol::{
+    ImageInstancePlacementEdit, LandmarkPosition, LayerChannelSummary, RigidPlacement,
+};
 use wasm_bindgen::prelude::*;
 
 pub(in crate::app) fn effective_placement(layer: &LayerChannelSummary) -> RigidPlacement {

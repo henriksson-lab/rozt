@@ -1,15 +1,15 @@
 //! Interactive segmentation/model workspace service.
 
-use newvolim_protocol::{
-    AnnotationClassSchema, AnnotationSnapshotSummary, SamAcceptMode, SamMaskSessionState,
-    SamMaskStroke, SamMaskTilePlanes, SamPreviewResponse, SamPromptSet, SamPropagationDirection,
-    SamPropagationStatus, SamRleMask, SamWorkArea, SegmentationModelRevision,
-};
 use crate::segmentation_state::PromptEdit as SamPromptEdit;
 use crate::segmentation_state::{
     record_propagation_mask, upsert_work_area, CorrectionHistory, PromptCommand, PromptHistory,
 };
 use leptos::prelude::*;
+use newvolim_protocol::{
+    AnnotationClassSchema, AnnotationSnapshotSummary, SamAcceptMode, SamMaskSessionState,
+    SamMaskStroke, SamMaskTilePlanes, SamPreviewResponse, SamPromptSet, SamPropagationDirection,
+    SamPropagationStatus, SamRleMask, SamWorkArea, SegmentationModelRevision,
+};
 use std::collections::HashMap;
 
 fn default_sam_label_schema() -> AnnotationClassSchema {

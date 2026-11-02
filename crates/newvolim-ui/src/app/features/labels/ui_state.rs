@@ -1,7 +1,7 @@
 //! Label feature view state.
-use newvolim_protocol::{LabelInspection, LabelSummary, ReviewSummary, SegmentMapStatus};
 use crate::app::services::feature_store::LayerId;
 use crate::label_presentation::{Label3dMode, MergePick};
+use newvolim_protocol::{LabelInspection, LabelSummary, ReviewSummary, SegmentMapStatus};
 
 /// Read-only join returned to components. Ownership lives in three keyed stores; this value is a
 /// snapshot and deliberately has no `DerefMut` escape hatch.

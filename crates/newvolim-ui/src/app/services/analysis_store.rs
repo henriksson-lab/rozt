@@ -1,12 +1,12 @@
 //! Cross-dataset analysis workspace service owner.
-use newvolim_protocol::{
-    CollectionHistogram, CollectionManifest, CollectionRangePredicate, CollectionSummary,
-    DatasetImageDescriptor, EmbeddingPoint, EmbeddingSample, LocatedObject, ObjectRef,
-};
 use crate::app::features::analysis::model::AnalysisHistogramMode;
 use crate::lifecycle::RequestToken;
 use crate::request_store::{AnalysisQueryKey, AnalysisStore};
 use leptos::prelude::*;
+use newvolim_protocol::{
+    CollectionHistogram, CollectionManifest, CollectionRangePredicate, CollectionSummary,
+    DatasetImageDescriptor, EmbeddingPoint, EmbeddingSample, LocatedObject, ObjectRef,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 

@@ -1,10 +1,5 @@
 //! Canvas overlay views.
 use super::workspace_components::measurement_color;
-use crate::overlay_colors::hashed_color;
-use newvolim_protocol::{
-    SamMaskMode, SamMaskShape, SamMaskStroke, SamMaskTilePlanes, SamPromptSet,
-    SamRleMask, SAM_MASK_TILE_SIDE,
-};
 use crate::app::core::sam_mask_raster::rasterize_label_brush;
 use crate::app::features::measurements::gating_state::{
     object_point_matches_gate, point_in_polygon as ui_point_in_polygon,
@@ -14,8 +9,13 @@ use crate::app::features::measurements::object_ui_state::{
 };
 use crate::app::services::plane_viewport::PlaneViewport;
 use crate::measurement_gate::{GateEditorState, ObjectDisplayMode};
+use crate::overlay_colors::hashed_color;
 use crate::tracking_state::TrackOverlay;
 use leptos::prelude::*;
+use newvolim_protocol::{
+    SamMaskMode, SamMaskShape, SamMaskStroke, SamMaskTilePlanes, SamPromptSet, SamRleMask,
+    SAM_MASK_TILE_SIDE,
+};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use wasm_bindgen::prelude::*;

@@ -1,9 +1,9 @@
 //! Channel controls view.
-use crate::overlay_colors::{color_hex, parse_color_hex};
-use newvolim_protocol::{ChannelStateInput, ChannelSummary};
 use crate::app::application::session::Session;
 use crate::app::services::dataset_workspace::VolumeChannelMode;
+use crate::overlay_colors::{color_hex, parse_color_hex};
 use leptos::prelude::*;
+use newvolim_protocol::{ChannelStateInput, ChannelSummary};
 use wasm_bindgen::prelude::*;
 
 fn contrast_pointer_value(ev: &web_sys::PointerEvent, bound: f64) -> Option<f64> {

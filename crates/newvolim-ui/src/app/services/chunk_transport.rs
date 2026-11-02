@@ -1,10 +1,10 @@
 //! Shared browser transport for demand-driven volume chunks.
 
 use crate::api::render::chunks_from_le_bytes;
-use newvolim_protocol::SceneChunksRequest;
 use crate::app::services::http_client::post_route_bytes;
 use crate::plane_loading::PlaneRetryState;
 use futures::StreamExt;
+use newvolim_protocol::SceneChunksRequest;
 use std::collections::HashMap;
 
 pub(in crate::app) const CHUNKS_PER_REQUEST: usize = 256;

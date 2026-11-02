@@ -4,7 +4,6 @@ use super::catalog_components::{auth_blocked, dataset_refused, FrontPage, LoginP
 use super::input_policy::keyboard_event_edits_field;
 use super::sidebar_components::{BuildPyramidAction, Sidebar};
 use super::workspace_components::ViewerShell;
-use newvolim_protocol::JobLifecycleState;
 use crate::app::application::session::Session;
 use crate::app::core::catalog_persistence::dataset_tab_identity;
 use crate::app::core::route_store::RouteCommand;
@@ -23,6 +22,7 @@ use crate::ui_capabilities::{
 };
 use crate::workspace_route::{update_workspace_url, WorkspacePage, WorkspaceRoute};
 use leptos::prelude::*;
+use newvolim_protocol::JobLifecycleState;
 
 fn page_is_compiled(page: WorkspacePage) -> bool {
     capability(UiCapability::WorkspacePage(page)).compiled()

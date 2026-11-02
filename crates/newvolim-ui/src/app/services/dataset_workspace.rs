@@ -1,11 +1,11 @@
 //! Reactive service owner for the active dataset tab.
 
-use newvolim_protocol::LayerChannelSummary;
-use newvolim_protocol::PerPlane;
 use crate::dataset_workspace::{
     DatasetCommand, DatasetCommandBus, DatasetWorkspaceIdentity, WorkspaceCommand,
 };
 use leptos::prelude::*;
+use newvolim_protocol::LayerChannelSummary;
+use newvolim_protocol::PerPlane;
 use newvolim_protocol::{CanonicalDatasetId, PinnedDatasetVersion};
 use std::collections::{HashMap, HashSet};
 

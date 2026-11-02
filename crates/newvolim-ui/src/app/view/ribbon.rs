@@ -4,10 +4,6 @@
 
 use std::collections::HashSet;
 
-use newvolim_protocol::{
-    AnnotationLayerKind, OrthogonalPlane, SamAcceptMode, SamPropagationDirection,
-    SamPropagationState,
-};
 use crate::app::application::session::Session;
 use crate::app::core::sam_mask_raster::sam_prompts_can_preview;
 use crate::app::core::Camera;
@@ -24,6 +20,10 @@ use crate::ui_capabilities::{
 };
 use crate::workspace_presentation::{Renderer, ViewMode};
 use leptos::prelude::*;
+use newvolim_protocol::{
+    AnnotationLayerKind, OrthogonalPlane, SamAcceptMode, SamPropagationDirection,
+    SamPropagationState,
+};
 
 pub use crate::ui_capabilities::RibbonCapability as RibbonTab;
 

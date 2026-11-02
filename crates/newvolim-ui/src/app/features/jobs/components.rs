@@ -1,9 +1,5 @@
 //! Background-job views.
 use crate::api::job_artifact_url;
-use newvolim_protocol::{
-    JobLifecycleState, JobOutputConflictPolicy, JobOutputTarget, JobSummary,
-    ModelTrainingScope, OrthogonalPlane, SamWorkArea,
-};
 use crate::app::application::jobs::launch_coordinator::JobLaunchCoordinator;
 use crate::app::application::jobs::registration_coordinator::RegistrationChannelCoordinator;
 use crate::app::application::jobs::upload_coordinator::UploadSubmissionCoordinator;
@@ -22,6 +18,10 @@ use crate::workspace_presentation::ViewMode;
 use crate::workspace_route::{update_workspace_url, WorkspacePage, WorkspaceRoute};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use newvolim_protocol::{
+    JobLifecycleState, JobOutputConflictPolicy, JobOutputTarget, JobSummary, ModelTrainingScope,
+    OrthogonalPlane, SamWorkArea,
+};
 use std::collections::HashMap;
 use wasm_bindgen::prelude::*;
 

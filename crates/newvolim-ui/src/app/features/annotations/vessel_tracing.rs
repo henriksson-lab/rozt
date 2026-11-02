@@ -1,13 +1,13 @@
 //! Source-space tracing annotation workspace; previews never enter annotation layers.
 use super::instance_annotations;
-use newvolim_protocol::AnnotationLayerKind;
-use newvolim_protocol::OrthogonalPlane as Plane;
 use crate::app::application::session::Session;
 use crate::app::core::annotation_geometry::annotation_svg_path;
 use crate::app::services::feature_store::FeatureDomainCommand;
 use crate::app::view::ribbon::RibbonGroup;
 use crate::vessel_workspace::TraceWorkspace;
 use leptos::prelude::*;
+use newvolim_protocol::AnnotationLayerKind;
+use newvolim_protocol::OrthogonalPlane as Plane;
 use newvolim_protocol::{AnnotationSemantic, TraceGraphData};
 use newvolim_scene::qupath::Annotation;
 #[component]

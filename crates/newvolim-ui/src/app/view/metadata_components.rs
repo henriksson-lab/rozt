@@ -1,11 +1,11 @@
 //! Metadata editor views.
+use crate::app::application::session::metadata_controller::{MetadataCommand, MetadataController};
+use crate::app::application::session::Session;
+use leptos::prelude::*;
 use newvolim_protocol::{
     BulkImageMetadataPatchRequest, ImageMetadataDocument, ImageMetadataPatchOperation,
     ImageMetadataPatchStatus, ImageMetadataProperty, ReplaceImageMetadataRequest,
 };
-use crate::app::application::session::metadata_controller::{MetadataCommand, MetadataController};
-use crate::app::application::session::Session;
-use leptos::prelude::*;
 use std::collections::HashSet;
 
 #[derive(Clone)]

@@ -1,8 +1,8 @@
 //! Pending handoff from a reduced image view into the full dataset workspace.
 
-use newvolim_protocol::LayerChannelSummary;
 use crate::catalog::CatalogDatasetKey;
 use crate::dataset_workspace::DatasetAuthority;
+use newvolim_protocol::LayerChannelSummary;
 use std::collections::HashMap;
 
 #[derive(Clone)]

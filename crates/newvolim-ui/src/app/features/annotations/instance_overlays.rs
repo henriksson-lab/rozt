@@ -1,13 +1,13 @@
 //! Basic source-owned label/object inspection for a placed image; no resampled store.
 //! Annotation capability overlay.
 use super::placement::effective_placement;
-use newvolim_protocol::LayerChannelSummary;
-use newvolim_protocol::OrthogonalPlane as Plane;
 use crate::app::application::session::instance_overlays::{
     InstanceManifestCommand, InstanceManifestController,
 };
 use crate::app::application::session::Session;
 use leptos::prelude::*;
+use newvolim_protocol::LayerChannelSummary;
+use newvolim_protocol::OrthogonalPlane as Plane;
 use wasm_bindgen::prelude::*;
 #[component]
 pub(in crate::app) fn InstanceOverlaysControl(instance_id: String) -> impl IntoView {

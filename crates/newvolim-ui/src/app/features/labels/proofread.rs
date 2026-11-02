@@ -4,11 +4,6 @@
 //! menu's proofreading commands. Every edit is sent with the map revision this client last
 //! saw; a 409 (another edit got there first) refreshes the status and says so.
 
-use newvolim_protocol::OrthogonalPlane as Plane;
-use newvolim_protocol::{
-    LabelInspection, LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintTarget, LabelSummary,
-    SegmentDetachRequest, SegmentMergeRequest, SegmentSplitRequest, SegmentUndoRequest,
-};
 use crate::app::application::session::Session;
 use crate::app::features::labels::ui_state::LabelUiState;
 use crate::app::services::annotation_store::AnnotationCommand;
@@ -16,6 +11,11 @@ use crate::app::services::feature_store::FeatureCommand;
 use crate::app::services::feature_store::LayerId;
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
+use newvolim_protocol::OrthogonalPlane as Plane;
+use newvolim_protocol::{
+    LabelInspection, LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintTarget, LabelSummary,
+    SegmentDetachRequest, SegmentMergeRequest, SegmentSplitRequest, SegmentUndoRequest,
+};
 
 pub(in crate::app) fn typed_display_entity(
     summary: &LabelSummary,

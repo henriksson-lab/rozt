@@ -1,10 +1,10 @@
 //! Authority-keyed shared decoded resource service.
-use newvolim_protocol::DatasetImageDescriptor;
 use crate::dataset_workspace::DatasetAuthority;
 use crate::plane_loading::LABEL_TILE_CACHE_BYTES;
 use crate::plane_loading::{
     RawChunkCache, RawLabelTileCache, RawSourcePlanCache, SharedPlaneCaches,
 };
+use newvolim_protocol::DatasetImageDescriptor;
 use std::collections::HashMap;
 
 const RAW_CHUNK_CACHE_BYTES: usize = 256 * 1024 * 1024;

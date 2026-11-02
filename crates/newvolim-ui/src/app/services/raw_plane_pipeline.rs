@@ -1,12 +1,5 @@
 //! Shared raw-plane planning, cache, and transport pipeline.
-use newvolim_protocol::decode_source_chunks_binary as source_chunks_from_le_bytes;
-use newvolim_protocol::OrthogonalPlane as Plane;
 use crate::api::render::raw_plane_channel_enabled;
-use crate::plane_mapping::plane_tile_level;
-use newvolim_protocol::{
-    LabelSummary, LayerChannelSummary,
-    SourceChunkValues, SourcePlaneChunksRequest, TileDisplayRecipe,
-};
 use crate::app::core::plane_support::label_supports_plane;
 use crate::app::services::chunk_transport::CHUNKS_PER_REQUEST;
 use crate::app::services::http_client::{get_route_bytes, post_route, post_route_bytes};
@@ -17,8 +10,15 @@ use crate::plane_loading::{
     PlaneRetryState, RawChunkCache, RawChunkKey, RawChunkRequest, SourcePlanKey,
 };
 use crate::plane_loading::{RawLabelTileCache, RawLabelTileKey, RawSourcePlanCache};
+use crate::plane_mapping::plane_tile_level;
 use crate::plane_mapping::PlaneLayerMapping;
 use futures::StreamExt;
+use newvolim_protocol::decode_source_chunks_binary as source_chunks_from_le_bytes;
+use newvolim_protocol::OrthogonalPlane as Plane;
+use newvolim_protocol::{
+    LabelSummary, LayerChannelSummary, SourceChunkValues, SourcePlaneChunksRequest,
+    TileDisplayRecipe,
+};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;

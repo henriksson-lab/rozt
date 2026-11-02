@@ -1,13 +1,13 @@
 //! Native annotations remain attached to their source; display copies are view-local.
 //! Annotation capability operations and views.
 use super::placement::effective_placement;
-use newvolim_protocol::OrthogonalPlane as Plane;
-use newvolim_protocol::{LandmarkPosition, LayerChannelSummary};
 use crate::app::application::session::Session;
 use crate::app::core::annotation_geometry::annotation_svg_path;
 use crate::app::services::annotation_store::AnnotationCommand;
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
+use newvolim_protocol::OrthogonalPlane as Plane;
+use newvolim_protocol::{LandmarkPosition, LayerChannelSummary};
 use newvolim_scene::qupath::{Annotation, Geometry};
 use std::collections::HashMap;
 pub(in crate::app) type AnnotationDatasetSource =

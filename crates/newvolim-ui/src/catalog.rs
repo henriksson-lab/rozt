@@ -6,11 +6,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+use newvolim_protocol::{CanonicalDatasetId, DatasetRecord};
 use newvolim_protocol::{
     CatalogSource, CatalogSourceCapabilities, CatalogSourceKind, DatasetList, DatasetListEntry,
     ImageMetadataKeySummary, ImageMetadataProperty, PlateListEntry,
 };
-use newvolim_protocol::{CanonicalDatasetId, DatasetRecord};
 
 /// Stable identity issued by one catalog source. Display names and logical paths cannot be used
 /// as keys because both may change and different sources may expose the same name.

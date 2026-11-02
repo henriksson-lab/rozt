@@ -2,11 +2,11 @@
 //! retains its own source, layer, selection, styles and undo history.
 use super::instance_annotations;
 use crate::api::annotations::AnnotationLayer;
-use newvolim_protocol::AnnotationLayerKind;
 use crate::app::application::session::Session;
 use crate::app::services::annotation_store::{AnnotationCommand, AnnotationViewStyle};
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
+use newvolim_protocol::AnnotationLayerKind;
 use newvolim_scene::qupath::Annotation;
 use std::collections::HashMap;
 #[derive(Clone, Debug)]

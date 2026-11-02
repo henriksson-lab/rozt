@@ -4,12 +4,6 @@ use super::sidebar_feature_cards::CardMenu;
 use super::surface_controls::SurfaceControls;
 use crate::api::annotation_layer_url;
 use crate::api::movie_keyframe_thumbnail_url;
-use crate::overlay_colors::{color_hex, parse_color_hex};
-use newvolim_protocol::OrthogonalPlane as Plane;
-use newvolim_protocol::{
-    AnnotationLayerKind, ExportPopulation, LandmarkPosition, LayerChannelSummary, MovieEasing,
-    MovieOutputFormat, MovieTrack, ReviewOperation,
-};
 use crate::app::application::session::Session;
 use crate::app::core::browser_error::js_error;
 use crate::app::core::image_group::ImageGroupControls;
@@ -25,12 +19,18 @@ use crate::app::services::feature_store::{label3d_mode_control, FeatureCommand, 
 use crate::label_presentation::Label3dMode;
 use crate::label_presentation::MergePick;
 use crate::measurement_gate::ObjectDisplayMode;
+use crate::overlay_colors::{color_hex, parse_color_hex};
 use crate::tracking_state::is_identity_column;
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use crate::ui_capabilities::{compiled, OverlayCapability, UiCapability};
 use crate::workspace_route::{show_share_link, WorkspacePage};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use newvolim_protocol::OrthogonalPlane as Plane;
+use newvolim_protocol::{
+    AnnotationLayerKind, ExportPopulation, LandmarkPosition, LayerChannelSummary, MovieEasing,
+    MovieOutputFormat, MovieTrack, ReviewOperation,
+};
 use newvolim_scene::qupath;
 use newvolim_scene::qupath::ObjectType;
 use wasm_bindgen::prelude::*;

@@ -1,5 +1,7 @@
 //! Typed ownership for the cross-form job draft state.
 
+use crate::ui_capabilities::JobFormCapability;
+use leptos::prelude::*;
 use newvolim_protocol::{
     BuildCollectionJobPayload, CellposeJobPayload, CollectionEmbeddingComputation, CollectionId,
     CollectionJobEmbedding, CollectionJobSource, EmbeddingId, JobOutputConflictPolicy,
@@ -7,8 +9,6 @@ use newvolim_protocol::{
     RegisterMergeJobPayload, SamWholeImageJobPayload, StardistJobPayload,
     TrainSamDecoderJobPayload,
 };
-use crate::ui_capabilities::JobFormCapability;
-use leptos::prelude::*;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct CollectionSourceDraft {

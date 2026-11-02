@@ -1,7 +1,5 @@
 //! Shared raw-plane canvas adapter.
 
-use newvolim_protocol::OrthogonalPlane as Plane;
-use newvolim_protocol::SourceChunkValues;
 use crate::app::application::session::Session;
 use crate::app::core::plane_support::label_supports_plane;
 use crate::app::services::raw_plane_pipeline::{
@@ -9,6 +7,8 @@ use crate::app::services::raw_plane_pipeline::{
 };
 use crate::workspace_presentation::PaneId;
 use leptos::prelude::*;
+use newvolim_protocol::OrthogonalPlane as Plane;
+use newvolim_protocol::SourceChunkValues;
 use newvolim_scene::qupath::Annotation;
 use wasm_bindgen::prelude::*;
 
