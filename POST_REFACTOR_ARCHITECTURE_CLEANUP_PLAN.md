@@ -110,11 +110,11 @@ Authoritative design: `PALACE_RENDERING_OVERHAUL.md`.
       measurement/gating, tracking, vessel and proofreading owners with typed invalidations.
 - [x] Move image-group HTTP/request admission and orchestration out of `core` into a controller;
       keep only the Leptos presentation under the sidebar/view owner.
-- [ ] Extract a composable base orthogonal/analysis slice pane with shared viewport, gestures, raw
+- [x] Extract a composable base orthogonal/analysis slice pane with shared viewport, gestures, raw
       surface, scale bar and ordered overlay/tool adapters without losing shared caches.
 - [x] Make job forms registered adapters owning capability ID, definitions, initialization,
       validation and typed submission instead of branches in one component.
-- [ ] Further reduce `Session`/lifecycle catch-alls into connection/authentication, activation,
+- [x] Further reduce `Session`/lifecycle catch-alls into connection/authentication, activation,
       navigation and feature-effect coordinators while keeping Session as composition root.
 - [ ] Consolidate latest-request admission primitives where semantics match; keep richer resource
       lifecycle/render state machines separate.
