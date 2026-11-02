@@ -1,4 +1,7 @@
-//! Saved dataset views and their HTTP transport.
+//! User-facing saved views, movies, model administration, authentication, and snapshots.
 
-pub(crate) mod routes;
+pub(crate) mod annotation_snapshots;
+pub(crate) mod auth;
+pub(crate) mod models;
+pub(crate) mod saved_views;
 pub(crate) mod store;

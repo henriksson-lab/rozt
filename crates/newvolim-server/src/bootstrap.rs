@@ -132,15 +132,20 @@ use crate::{
     session_store::SessionStore,
     upload_store::{UploadStore, UPLOAD_CHUNK_SIZE},
     vessel_tracing,
-    views::routes::{
-        auth_gate, auth_guest_login, auth_login, auth_logout, auth_policy, auth_session,
-        create_annotation_snapshot, create_bookmark, create_movie, delete_bookmark, delete_movie,
-        get_annotation_snapshot, get_bookmark, get_model_preview_artifact, get_movie,
-        get_shared_view, list_annotation_snapshots, list_bookmarks, list_models, list_movies,
-        list_shared_views, movie_keyframe_thumbnail, revoke_shared_view, set_model_alias,
-        set_model_archived, share_bookmark, share_current_view, update_bookmark, update_movie,
-    },
     views::store::ViewStore,
+    views::{
+        annotation_snapshots::{
+            create_annotation_snapshot, get_annotation_snapshot, list_annotation_snapshots,
+        },
+        auth::{auth_gate, auth_guest_login, auth_login, auth_logout, auth_policy, auth_session},
+        models::{get_model_preview_artifact, list_models, set_model_alias, set_model_archived},
+        saved_views::{
+            create_bookmark, create_movie, delete_bookmark, delete_movie, get_bookmark, get_movie,
+            get_shared_view, list_bookmarks, list_movies, list_shared_views,
+            movie_keyframe_thumbnail, revoke_shared_view, share_bookmark, share_current_view,
+            update_bookmark, update_movie,
+        },
+    },
 };
 use axum::{
     extract::DefaultBodyLimit,
