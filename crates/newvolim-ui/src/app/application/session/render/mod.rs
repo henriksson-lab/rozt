@@ -1,14 +1,14 @@
 //! Render request and presentation orchestration for the active session.
 mod clipboard_controller;
+mod frame_socket_controller;
 mod scene_mutation_transport;
 mod scene_request;
 
 use clipboard_controller::{ClipboardWrite, ViewClipboardController};
+use frame_socket_controller::{FrameSocketController, FrameSocketPresentationPort};
 use scene_mutation_transport::SceneMutationTransport;
 use scene_request::SceneRequestBuilder;
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 use std::sync::Arc;
 
 use super::Session;
@@ -38,13 +38,11 @@ use crate::app::services::render_store::{
     VolumeFramePresentation, VolumeInteractionProfile, VolumeInteractionTelemetry,
     VolumeRequestStart, CHUNK_CACHE_WORDS,
 };
-use crate::app::services::socket::Socket;
 use crate::dataset_workspace::DatasetCommand;
 use crate::lifecycle::{is_unrenderable_message, RequestToken};
 use crate::measurement_gate::ObjectDisplayMode;
 use crate::plane_mapping::normalized_focus_xyz;
 use crate::scene_requests::{SceneMutation, SceneMutationTicket};
-use crate::transport::render::frames_socket_url;
 use crate::ui_capabilities::PaneCapability as PanePreset;
 use crate::workspace_presentation::{PaneContent, PaneId, PaneLayout, Renderer, ViewMode};
 use leptos::prelude::*;
@@ -236,131 +234,26 @@ impl Session {
         let Some(identity) = self.workspace_requests.identity() else {
             return;
         };
-        let render = self.resources.render();
-        let generation = render.transport().begin_session();
-        // The server's immutable scene map belongs to one WebSocket connection. Never carry the
-        // client's "installed" memo across a replacement socket, even when the dataset and scene
-        // happen to be byte-for-byte identical.
-        render.apply(crate::app::services::render_store::RenderCommand::SocketSceneCleared);
-        let url = frames_socket_url(&self.origin.get());
-        let ws = match web_sys::WebSocket::new(&url) {
-            Ok(ws) => ws,
-            Err(error) => return self.fail(format!("frame socket {url}: {error:?}")),
-        };
-        ws.set_binary_type(web_sys::BinaryType::Arraybuffer);
-        let socket = Rc::new(RefCell::new(Socket {
-            ws: ws.clone(),
-            open: false,
-            queued_binary: Vec::new(),
-            _closures: Vec::new(),
-        }));
-        let mut closures = Vec::new();
-
-        let on_open = {
-            let socket = socket.clone();
-            let identity = identity.clone();
-            Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
-                if render.transport().generation() != generation
-                    || !self.workspace_requests.accepts(&identity)
-                {
-                    return;
-                }
-                socket.borrow_mut().open = true;
-                let queued_binary = std::mem::take(&mut socket.borrow_mut().queued_binary);
-                for bytes in queued_binary {
-                    let _ = socket.borrow().ws.send_with_u8_array(&bytes);
-                }
-            })
-        };
-        ws.set_onopen(Some(on_open.as_ref().unchecked_ref()));
-        closures.push(on_open);
-
-        let message_identity = identity.clone();
-        let on_message = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
-            if render.transport().generation() != generation
-                || !self.workspace_requests.accepts(&message_identity)
-            {
-                return;
-            }
-            let Ok(event) = event.dyn_into::<web_sys::MessageEvent>() else {
-                return;
-            };
-            let data = event.data();
-            if let Some(text) = data.as_string() {
-                match crate::transport::core::decode_websocket_text::<
-                    newvolim_api_contracts::endpoints::FrameSocket,
-                >(&text)
-                {
-                    Ok(reply) => self.handle_reply(reply),
-                    Err(error) => self.fail(format!("frame socket sent invalid JSON: {error}")),
-                }
-            } else if let Ok(buffer) = data.dyn_into::<js_sys::ArrayBuffer>() {
-                let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
-                match crate::transport::core::decode_websocket_binary::<
-                    newvolim_api_contracts::endpoints::FrameSocket,
-                >(&bytes)
-                {
-                    Ok(frame) => self.handle_binary_volume_frame(frame),
-                    Err(error) => {
-                        self.fail(format!("frame socket sent invalid binary data: {error}"))
-                    }
-                }
-            }
-        });
-        ws.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
-        closures.push(on_message);
-
-        let close_identity = identity.clone();
-        let on_close = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
-            if render.transport().generation() != generation {
-                return;
-            }
-            render.apply(crate::app::services::render_store::RenderCommand::SocketDetached);
-            render.apply(crate::app::services::render_store::RenderCommand::SocketSceneCleared);
-            render.apply(crate::app::services::render_store::RenderCommand::LifecycleReset);
-            render.apply(crate::app::services::render_store::RenderCommand::BrowserRequestFinished);
-            render
-                .apply(crate::app::services::render_store::RenderCommand::RequestTrackingFinished);
-            render.apply(
-                crate::app::services::render_store::RenderCommand::PresentedRequestAdvanced(0),
-            );
-            if !self.workspace_requests.accepts(&close_identity) {
-                return;
-            }
-            self.update_busy();
-            if self.dataset.get_untracked().is_none() {
-                return;
-            }
-            self.shell.status("Frame socket closed; reconnecting…");
-            let reconnect_identity = close_identity.clone();
-            spawn_local(async move {
-                gloo_timers::future::TimeoutFuture::new(750).await;
-                if render.transport().generation() == generation
-                    && self.workspace_requests.accepts(&reconnect_identity)
-                {
-                    self.open_socket();
-                    self.request_volume();
-                }
-            });
-        });
-        ws.set_onclose(Some(on_close.as_ref().unchecked_ref()));
-        closures.push(on_close);
-
-        let error_identity = identity;
-        let on_error = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
-            if render.transport().generation() == generation
-                && self.workspace_requests.accepts(&error_identity)
-            {
-                self.shell.status("Frame socket error; reconnecting…");
-            }
-        });
-        ws.set_onerror(Some(on_error.as_ref().unchecked_ref()));
-        closures.push(on_error);
-
-        socket.borrow_mut()._closures = closures;
-        render.apply(crate::app::services::render_store::RenderCommand::SocketAttached(socket));
+        let port = FrameSocketPresentationPort::new(
+            move |reply| self.handle_reply(reply),
+            move |frame| self.handle_binary_volume_frame(frame),
+            move || {
+                self.open_socket();
+                self.request_volume();
+            },
+            move || self.update_busy(),
+        );
+        if let Err(message) = FrameSocketController::open(
+            &identity.origin,
+            identity,
+            self.workspace_requests,
+            self.resources.render(),
+            self.shell,
+            port,
+        ) {
+            self.fail(message);
+        }
     }
-
     /// Latency learned for one renderer/scene class must not make an unrelated class inherit its
     /// resolution. In particular, an isosurface and a translucent multi-channel volume have very
     /// different ray costs even when they share the same dataset and camera.
