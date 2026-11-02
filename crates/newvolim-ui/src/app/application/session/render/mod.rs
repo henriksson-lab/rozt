@@ -4,12 +4,14 @@ mod clipboard_controller;
 mod frame_socket_controller;
 mod scene_mutation_transport;
 mod scene_request;
+mod settings_controller;
 
 use binary_admission::BinaryFrameAdmission;
 use clipboard_controller::{ClipboardWrite, ViewClipboardController};
 use frame_socket_controller::{FrameSocketController, FrameSocketPresentationPort};
 use scene_mutation_transport::SceneMutationTransport;
 use scene_request::SceneRequestBuilder;
+use settings_controller::{SceneSettingsController, SceneSettingsPresentationPort};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -53,55 +55,14 @@ use newvolim_protocol::{BinaryVolumeFrame, OrthogonalPlane as Plane};
 use newvolim_protocol::{
     FrameSocketControlReply as SocketReply, GateClause, GateDefinition, ImageChannelDisplayState,
     ImageInstanceDisplayState, ImageInstanceDisplayStateRequest, ObjectOverlayRequest, RangeGate,
-    SamMaskCandidate, SamPreviewResponse, SceneSettings, SelectedLabel3dRequest, TileDisplayRecipe,
+    SamMaskCandidate, SamPreviewResponse, SelectedLabel3dRequest, TileDisplayRecipe,
 };
 use wasm_bindgen::prelude::*;
 
 impl Session {
     pub(in crate::app) fn refresh_settings(self) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let commands = self.resources.workspace().commands();
-        let runtime = self.resources.runtime();
-        spawn_local(async move {
-            let result = async {
-                let target = crate::transport::core::route_target::<
-                    newvolim_api_contracts::endpoints::GetSceneSettings,
-                >(
-                    &identity.origin,
-                    &newvolim_api_contracts::endpoints::DatasetPath {
-                        dataset: identity.route_name.clone(),
-                    },
-                    &newvolim_protocol::NoParameters {},
-                )?;
-                get_route(&target).await
-            }
-            .await;
-            match result {
-                Ok(settings) if self.workspace_requests.accepts(&identity) => {
-                    runtime.apply(crate::app::services::dataset_tab_session::DatasetRuntimeCommand::DepthScaleChanged(
-                        settings.depth_scale,
-                    ));
-                    commands
-                        .clone()
-                        .dispatch(DatasetCommand::TimepointSelected(settings.timepoint));
-                    commands.dispatch(DatasetCommand::TimeAxisLoaded(settings.timepoint_count));
-                    runtime.apply(
-                        crate::app::services::dataset_tab_session::DatasetRuntimeCommand::TimeSelectionPolicyChanged(
-                            settings.time_selection_policy,
-                        ),
-                    );
-                }
-                Ok(_) => {}
-                Err(message) if self.workspace_requests.accepts(&identity) => {
-                    self.fail(message.to_string())
-                }
-                Err(_) => {}
-            }
-        });
+        SceneSettingsController::refresh(self.workspace_requests, self.resources, self.shell);
     }
-
     /// Re-query every visible timed object layer for the current timepoint, in the XY, XZ and
     /// YZ panes, and the 3D markers.
     pub(in crate::app) fn reload_timed_objects(self) {
@@ -131,107 +92,21 @@ impl Session {
         }
     }
 
-    pub(in crate::app) fn current_settings(self) -> SceneSettings {
-        SceneSettings {
-            depth_scale: self.resources.runtime().depth_scale().get_untracked(),
-            timepoint: self.resources.workspace().timepoint.get_untracked(),
-            timepoint_count: self.resources.workspace().timepoint_count.get_untracked(),
-            time_selection_policy: self
-                .resources
-                .runtime()
-                .time_selection_policy()
-                .get_untracked(),
-        }
-    }
-
     pub(in crate::app) fn queue_settings(self) {
-        let settings = self.current_settings();
-        let render = self.resources.render();
-        if render.invalidation().settings_inflight() {
-            render
-                .apply(crate::app::services::render_store::RenderCommand::SettingsQueued(settings));
-            return;
-        }
-        self.post_settings(settings);
-    }
-
-    pub(in crate::app) fn post_settings(self, wanted: SceneSettings) {
-        let Some(identity) = self.workspace_requests.identity() else {
-            return;
-        };
-        let workspace = self.resources.workspace();
-        let runtime = self.resources.runtime();
-        let render = self.resources.render();
-        self.post_settings_for_owner(identity, workspace, runtime, render, wanted);
-    }
-
-    fn post_settings_for_owner(
-        self,
-        identity: crate::app::core::workspace_request::WorkspaceRequestIdentity,
-        workspace: crate::app::services::dataset_workspace::DatasetWorkspace,
-        runtime: crate::app::services::dataset_tab_session::DatasetRuntimeStore,
-        render: crate::app::services::render_store::RenderStore,
-        wanted: SceneSettings,
-    ) {
-        render.apply(crate::app::services::render_store::RenderCommand::SettingsWriteStarted);
-        self.update_busy();
-        spawn_local(async move {
-            let result = async {
-                let target = crate::transport::core::route_target::<
-                    newvolim_api_contracts::endpoints::SetSceneSettings,
-                >(
-                    &identity.origin,
-                    &newvolim_api_contracts::endpoints::DatasetPath {
-                        dataset: identity.route_name.clone(),
-                    },
-                    &newvolim_protocol::NoParameters {},
-                )?;
-                post_route(&target, &wanted).await
-            }
-            .await;
-            let active = self.workspace_requests.accepts(&identity);
-            match result {
-                Ok(settings) => {
-                    if render.invalidation().settings_dirty().is_none() {
-                        runtime.apply(crate::app::services::dataset_tab_session::DatasetRuntimeCommand::DepthScaleChanged(
-                            settings.depth_scale,
-                        ));
-                        workspace
-                            .commands()
-                            .clone()
-                            .dispatch(DatasetCommand::TimepointSelected(settings.timepoint));
-                        workspace
-                            .commands()
-                            .dispatch(DatasetCommand::TimeAxisLoaded(settings.timepoint_count));
-                        runtime.apply(
-                            crate::app::services::dataset_tab_session::DatasetRuntimeCommand::TimeSelectionPolicyChanged(
-                                settings.time_selection_policy,
-                            ),
-                        );
-                    }
-                    if active {
-                        self.shell.clear_error();
-                    }
-                }
-                Err(message) if active => self.fail(message.to_string()),
-                Err(_) => {}
-            }
-            // Terminal bookkeeping belongs to the owner which started the write. Tab switches
-            // may suppress presentation, but can never strand that owner's state machine.
-            render.apply(crate::app::services::render_store::RenderCommand::SettingsWriteFinished);
-            self.update_busy();
-            if let Some(next) = render.invalidation().settings_dirty() {
-                render
-                    .apply(crate::app::services::render_store::RenderCommand::SettingsQueueDrained);
-                self.post_settings_for_owner(identity, workspace, runtime, render, next);
-            } else if active {
-                render.apply(crate::app::services::render_store::RenderCommand::OrthoSynchronized);
+        let presentation = SceneSettingsPresentationPort::new(
+            move || self.update_busy(),
+            move || {
                 self.request_volume();
                 self.refresh_line_profile();
-            }
-        });
+            },
+        );
+        SceneSettingsController::queue(
+            self.workspace_requests,
+            self.resources,
+            self.shell,
+            presentation,
+        );
     }
-
     pub(in crate::app) fn open_socket(self) {
         let Some(identity) = self.workspace_requests.identity() else {
             return;
