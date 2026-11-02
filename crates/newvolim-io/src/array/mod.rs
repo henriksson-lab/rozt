@@ -1,11 +1,13 @@
 use crate::{ArrayInfo, DatasetMetadata, MAX_ROOT_METADATA_BYTES};
-use serde::Deserialize;
 use std::{
     fmt,
     fs::File,
     io::Read,
     path::{Path, PathBuf},
 };
+
+pub use raw_v3::{read_v3_raw_u16_volume, RawV3U16Volume, RawV3U16VolumeError};
+use schema::{ZarrV3Array, ZarrV3Root};
 
 /// Reads OME-NGFF group attributes from a local Zarr v3 root (`zarr.json`) or legacy Zarr v2
 /// root (`.zattrs`). Array chunk loading belongs to a store implementation; this function is
@@ -197,92 +199,6 @@ impl std::error::Error for LocalAssetError {
     }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct ZarrV3Root {
-    #[serde(default)]
-    pub(crate) attributes: ZarrV3RootAttributes,
-}
-
-/// NGFF 0.5 nests everything under `attributes.ome`; 0.4-style stores written as Zarr v3 put
-/// `multiscales`/`omero` directly in `attributes`. Both are accepted; `ome` wins when it
-/// declares multiscales.
-#[derive(Default, Deserialize)]
-pub(crate) struct ZarrV3RootAttributes {
-    #[serde(default)]
-    ome: Option<DatasetMetadata>,
-    #[serde(flatten)]
-    legacy: DatasetMetadata,
-}
-
-impl ZarrV3RootAttributes {
-    pub(crate) fn into_dataset_metadata(self) -> DatasetMetadata {
-        match self.ome {
-            Some(ome)
-                if !ome.multiscales.is_empty()
-                    || ome.scene.is_some()
-                    || ome.version.as_deref() == Some("0.6") =>
-            {
-                ome
-            }
-            _ => self.legacy,
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct ZarrV3Array {
-    shape: Vec<u64>,
-    data_type: String,
-    chunk_grid: ZarrV3ChunkGrid,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct ZarrV3RawArray {
-    pub(crate) shape: Vec<u64>,
-    pub(crate) data_type: String,
-    pub(crate) chunk_grid: ZarrV3RawChunkGrid,
-    pub(crate) chunk_key_encoding: Option<ZarrV3ChunkKeyEncoding>,
-    pub(crate) codecs: Vec<ZarrV3Codec>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct ZarrV3RawChunkGrid {
-    pub(crate) name: String,
-    pub(crate) configuration: ZarrV3ChunkGridConfiguration,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct ZarrV3ChunkKeyEncoding {
-    pub(crate) name: String,
-    pub(crate) configuration: ZarrV3ChunkKeyEncodingConfiguration,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct ZarrV3ChunkKeyEncodingConfiguration {
-    pub(crate) separator: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct ZarrV3Codec {
-    pub(crate) name: String,
-    pub(crate) configuration: ZarrV3CodecConfiguration,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct ZarrV3CodecConfiguration {
-    pub(crate) endian: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct ZarrV3ChunkGrid {
-    configuration: ZarrV3ChunkGridConfiguration,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct ZarrV3ChunkGridConfiguration {
-    pub(crate) chunk_shape: Vec<u64>,
-}
-
 /// Parsing is independent of the transport. Local files and a capability-scoped remote store
 /// therefore agree on the exact supported Zarr v3 metadata subset.
 pub(crate) fn parse_v3_root_metadata(bytes: &[u8]) -> Result<DatasetMetadata, serde_json::Error> {
@@ -371,3 +287,5 @@ impl std::error::Error for MetadataError {
         }
     }
 }
+mod raw_v3;
+mod schema;

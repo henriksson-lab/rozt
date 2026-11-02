@@ -1,5 +1,8 @@
 // rust-refactor: test-only
 use super::*;
+use crate::array::{parse_v3_array_info, parse_v3_root_metadata};
+#[cfg(feature = "source-http")]
+use crate::source::remote_root_url;
 use std::{fs, path::Path};
 
 #[test]

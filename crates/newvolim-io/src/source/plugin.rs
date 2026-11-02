@@ -1,6 +1,6 @@
 use super::{
-    DatasetSource, DatasetSourcePlugin, LocalSourcePolicy, RemoteStoreError, RemoteZarrStore,
-    S3StoreError, S3ZarrStore, HTTPS_SOURCE_PLUGIN, LOCAL_SOURCE_PLUGIN, S3_SOURCE_PLUGIN,
+    DatasetSourcePlugin, LocalSourcePolicy, RemoteStoreError, RemoteZarrStore, S3StoreError,
+    S3ZarrStore, HTTPS_SOURCE_PLUGIN, LOCAL_SOURCE_PLUGIN, S3_SOURCE_PLUGIN,
 };
 use crate::{
     array::{is_normal_asset_path, parse_v3_array_info, parse_v3_root_metadata},
@@ -126,7 +126,7 @@ impl DatasetReadPort for LocalZarrStore {
     }
 }
 
-fn checked_range(range: Range<u64>, max_bytes: u64) -> Result<usize, DatasetReadError> {
+pub(super) fn checked_range(range: Range<u64>, max_bytes: u64) -> Result<usize, DatasetReadError> {
     if max_bytes == 0 {
         return Err(DatasetReadError::InvalidBound);
     }
@@ -149,7 +149,7 @@ fn checked_range(range: Range<u64>, max_bytes: u64) -> Result<usize, DatasetRead
     })
 }
 
-fn validate_asset(asset: &str) -> Result<(), DatasetReadError> {
+pub(super) fn validate_asset(asset: &str) -> Result<(), DatasetReadError> {
     if is_normal_asset_path(asset) {
         Ok(())
     } else {
@@ -183,64 +183,6 @@ fn local_metadata_revision(metadata: &fs::Metadata) -> Option<String> {
             .ok()
             .map(|age| format!("mtime-ns:{};len:{}", age.as_nanos(), metadata.len()))
     })
-}
-
-impl DatasetReadSource for DatasetSource {
-    fn plugin(&self) -> &'static DatasetSourcePlugin {
-        match self {
-            Self::Local(_) => &LOCAL_SOURCE_PLUGIN,
-            Self::Https(_) => &HTTPS_SOURCE_PLUGIN,
-            Self::S3(_) => &S3_SOURCE_PLUGIN,
-        }
-    }
-
-    fn authority(&self) -> String {
-        match self {
-            Self::Local(store) => store.authority(),
-            Self::Https(store) => store.authority(),
-            Self::S3(store) => store.authority(),
-        }
-    }
-}
-
-impl DatasetReadPort for DatasetSource {
-    fn stat(&self, asset: &str) -> Result<DatasetAssetStat, DatasetReadError> {
-        match self {
-            Self::Local(store) => store.stat(asset),
-            Self::Https(store) => store.stat(asset),
-            Self::S3(store) => store.stat(asset),
-        }
-    }
-
-    fn read_range(
-        &self,
-        asset: &str,
-        range: Range<u64>,
-        max_bytes: u64,
-    ) -> Result<Vec<u8>, DatasetReadError> {
-        checked_range(range.clone(), max_bytes)?;
-        validate_asset(asset)?;
-        match self {
-            Self::Local(store) => store.read_range(asset, range, max_bytes),
-            Self::Https(store) => store.read_range(asset, range, max_bytes),
-            Self::S3(store) => store.read_range(asset, range, max_bytes),
-        }
-    }
-
-    fn list(
-        &self,
-        prefix: &str,
-        max_entries: usize,
-    ) -> Result<Vec<DatasetAssetEntry>, DatasetReadError> {
-        if max_entries == 0 {
-            return Err(DatasetReadError::InvalidBound);
-        }
-        match self {
-            Self::Local(store) => store.list(prefix, max_entries),
-            Self::Https(store) => store.list(prefix, max_entries),
-            Self::S3(store) => store.list(prefix, max_entries),
-        }
-    }
 }
 
 impl DatasetReadSource for RemoteZarrStore {

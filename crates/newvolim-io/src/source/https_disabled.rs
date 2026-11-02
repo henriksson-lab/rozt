@@ -1,4 +1,4 @@
-use super::RemoteMetadataError;
+use super::{RemoteFetchError, RemoteMetadataError, RemoteSourcePolicyError};
 use crate::{ArrayInfo, DatasetAssetStat, DatasetMetadata};
 use std::fmt;
 use url::Url;
@@ -15,37 +15,6 @@ impl RemoteSourcePolicy {
         Err(RemoteSourcePolicyError::Unavailable(candidate.to_owned()))
     }
 }
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum RemoteSourcePolicyError {
-    Unavailable(String),
-}
-
-impl fmt::Display for RemoteSourcePolicyError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unavailable(value) => write!(
-                formatter,
-                "HTTPS dataset sources are not compiled in: {value}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for RemoteSourcePolicyError {}
-
-#[derive(Debug)]
-pub enum RemoteFetchError {
-    Unavailable,
-}
-
-impl fmt::Display for RemoteFetchError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "HTTPS dataset sources are not compiled in")
-    }
-}
-
-impl std::error::Error for RemoteFetchError {}
 
 #[derive(Clone, Debug)]
 pub struct RemoteZarrStore;

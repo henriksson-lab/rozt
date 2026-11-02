@@ -1,6 +1,9 @@
-use super::{read_source_array_info, read_source_dataset_metadata, RemoteMetadataError};
+use super::{
+    read_source_array_info, read_source_dataset_metadata, RemoteFetchError, RemoteMetadataError,
+    RemoteSourcePolicyError,
+};
 use crate::{
-    array::{is_normal_asset_path, normalize_dataset_metadata, ZarrV3Root},
+    array::{is_normal_asset_path, parse_v3_root_metadata},
     ArrayInfo, DatasetAssetStat, DatasetMetadata, DatasetReadError, MAX_ROOT_METADATA_BYTES,
 };
 use std::{fmt, io::Read, time::Duration};
@@ -45,29 +48,6 @@ impl RemoteSourcePolicy {
         Ok(url)
     }
 }
-
-#[derive(Debug)]
-pub enum RemoteSourcePolicyError {
-    InvalidHost(String),
-    NotAllowed(Url),
-    UnsafeUrl(Url),
-    Url(url::ParseError),
-}
-
-impl fmt::Display for RemoteSourcePolicyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidHost(host) => write!(f, "invalid allowed remote host {host:?}"),
-            Self::NotAllowed(url) => write!(f, "remote source is not allow-listed: {url}"),
-            Self::UnsafeUrl(url) => {
-                write!(f, "remote source must be credential-free HTTPS: {url}")
-            }
-            Self::Url(error) => write!(f, "invalid remote source URL: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for RemoteSourcePolicyError {}
 
 /// Fetch a small remote metadata document. Redirects are intentionally handled here, rather
 /// than by reqwest, so every destination passes through [`RemoteSourcePolicy::authorize`].
@@ -146,41 +126,6 @@ pub fn fetch_remote_bytes(
     Err(RemoteFetchError::TooManyRedirects)
 }
 
-#[derive(Debug)]
-pub enum RemoteFetchError {
-    Http(reqwest::Error),
-    InvalidByteLimit,
-    Read(std::io::Error),
-    InvalidRedirectLocation,
-    MissingRedirectLocation,
-    Policy(RemoteSourcePolicyError),
-    NotFound,
-    TooLarge,
-    TooManyRedirects,
-    Url(url::ParseError),
-}
-
-impl fmt::Display for RemoteFetchError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Http(error) => write!(f, "remote asset request failed: {error}"),
-            Self::InvalidByteLimit => write!(f, "remote asset byte limit must be non-zero"),
-            Self::Read(error) => write!(f, "remote asset response read failed: {error}"),
-            Self::InvalidRedirectLocation => {
-                write!(f, "remote redirect has a non-UTF-8 location")
-            }
-            Self::MissingRedirectLocation => write!(f, "remote redirect lacks a location"),
-            Self::Policy(error) => write!(f, "remote redirect/source rejected: {error}"),
-            Self::NotFound => write!(f, "remote asset was not found"),
-            Self::TooLarge => write!(f, "remote asset exceeds the configured size limit"),
-            Self::TooManyRedirects => write!(f, "remote source exceeded redirect limit"),
-            Self::Url(error) => write!(f, "invalid remote redirect URL: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for RemoteFetchError {}
-
 /// Reads OME-NGFF group attributes from a remote Zarr root. The root URL must already be
 /// authorized by `policy`; individual metadata URLs and every redirect are authorized again by
 /// [`fetch_remote_metadata`]. A root without a trailing slash is treated as a directory, rather
@@ -192,13 +137,7 @@ pub fn read_remote_dataset_metadata(
     let root = remote_root_url(policy, root)?;
     let v3 = root.join("zarr.json").map_err(RemoteMetadataError::Url)?;
     match fetch_remote_metadata(policy, v3.as_str()) {
-        Ok(bytes) => {
-            let document: ZarrV3Root =
-                serde_json::from_slice(&bytes).map_err(RemoteMetadataError::Json)?;
-            Ok(normalize_dataset_metadata(
-                document.attributes.into_dataset_metadata(),
-            ))
-        }
+        Ok(bytes) => parse_v3_root_metadata(&bytes).map_err(RemoteMetadataError::Json),
         Err(RemoteFetchError::NotFound) => {
             let v2 = root.join(".zattrs").map_err(RemoteMetadataError::Url)?;
             let bytes =
@@ -384,7 +323,10 @@ impl RemoteZarrStore {
     /// Reads compact metadata for one normal relative array path. The path is derived through
     /// [`Self::asset_url`], so it cannot escape this store's authorized root.
     pub fn read_array_info(&self, relative_path: &str) -> Result<ArrayInfo, RemoteStoreError> {
-        read_source_array_info(self, relative_path).map_err(RemoteStoreError::Plugin)
+        read_source_array_info(self, relative_path).map_err(|error| match error {
+            DatasetReadError::InvalidAssetPath(path) => RemoteStoreError::InvalidAssetPath(path),
+            error => RemoteStoreError::Plugin(error),
+        })
     }
 }
 

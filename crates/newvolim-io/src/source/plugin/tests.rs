@@ -11,7 +11,9 @@ impl DatasetReadSource for ByteFixtureSource {
     fn plugin(&self) -> &'static DatasetSourcePlugin {
         self.plugin
     }
+}
 
+impl DatasetReadPort for ByteFixtureSource {
     fn stat(&self, asset: &str) -> Result<DatasetAssetStat, DatasetReadError> {
         self.assets
             .get(asset)

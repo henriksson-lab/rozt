@@ -26,12 +26,14 @@ ownership.
 
 - [x] Split SAM HTTP adapters from preview, propagation, acceptance/publication, geometry, and mask
       codec application logic. Domain errors must not depend on Axum status types.
-- [ ] Break the I/O array/source cycle. Introduce a low-level dataset-read port, move raw V3
+- [x] Break the I/O array/source cycle. Introduce a low-level dataset-read port, move raw V3
       decoding/layout to the array owner, separate source model/registry/provider adapters, and
       remove wildcard facades.
-      Progress: the provider-neutral bounded `DatasetReadPort`, asset records/errors, provider ID,
-      and allocation limits now live below both families; array decoding no longer depends on
-      source construction. Raw V3 decoding and facade cleanup remain.
+      The provider-neutral bounded `DatasetReadPort`, asset records/errors, provider ID, and
+      allocation limits live below both families. Raw V3 schema/decoding is owned by
+      `array/{schema,raw_v3}.rs` and consumes only that port. Source model, opening registry,
+      provider catalogue, and transport adapters are physically separate, wildcard facades are
+      gone, and the all-feature coupling report contains no `newvolim-io` SCC.
 - [x] Replace scattered `JobStore` implementations with repository, recovery, execution, cleanup,
       and publication collaborators. Keep one canonical composition implementation.
       `JobRepository` owns durable records, drafts, batches, query/log/artifact access, locking, and

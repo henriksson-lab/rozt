@@ -1,12 +1,17 @@
 // rust-refactor: test-only
 use super::*;
-use crate::DatasetReadSource;
 #[cfg(all(
     feature = "source-local",
     feature = "source-http",
     feature = "source-s3"
 ))]
 use crate::S3SourcePolicy;
+#[cfg(all(
+    feature = "source-local",
+    feature = "source-http",
+    feature = "source-s3"
+))]
+use crate::{DatasetReadPort, DatasetReadSource};
 use crate::{LocalSourcePolicy, RemoteSourcePolicy, SourceRegistry};
 
 #[test]
@@ -96,7 +101,7 @@ fn source_facade_dispatch_matches_every_advertised_provider() {
             .unwrap(),
     ];
     for source in sources {
-        let advertised = registry.providers.by_kind(source.provider_kind()).unwrap();
+        let advertised = registry.provider(source.provider_kind()).unwrap();
         assert_eq!(advertised.id, source.provider_id());
         assert!(!source.authority().is_empty());
     }
