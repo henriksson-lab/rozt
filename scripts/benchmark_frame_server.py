@@ -19,6 +19,8 @@ import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass
 
+import benchmark_provenance as provenance
+
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 SERVER_TIMING_METRIC = re.compile(
@@ -180,6 +182,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--require-route-prefix")
     parser.add_argument("--max-median-render-ms", type=float)
     parser.add_argument(
+        "--server-build-id",
+        help="exact deployed revision/build ID (or set ROZT_BUILD_ID)",
+    )
+    parser.add_argument(
+        "--server-binary",
+        help="exact deployed executable; its SHA-256 becomes the build identity",
+    )
+    parser.add_argument(
+        "--build-profile",
+        default="release",
+        help="server build profile recorded in provenance (default: release)",
+    )
+    parser.add_argument(
         "--summary-only",
         action="store_true",
         help="omit individual frame samples from the JSON report",
@@ -195,6 +210,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--max-settle-requests must be positive")
     if arguments.timeout_seconds <= 0:
         parser.error("--timeout-seconds must be positive")
+    if not arguments.build_profile.strip():
+        parser.error("--build-profile must not be empty")
     try:
         arguments.channel_window = [float(value) for value in arguments.channel_window.split(",")]
     except ValueError:
@@ -212,6 +229,32 @@ def parse_args() -> argparse.Namespace:
     ):
         parser.error("--view-scope must be 1-96 ASCII letters, digits, '_' or '-'")
     return arguments
+
+
+def benchmark_configuration(
+    arguments: argparse.Namespace, payload: dict[str, object]
+) -> dict[str, object]:
+    camera_trace = [
+        {
+            "orbitX": arguments.orbit_x + index * arguments.orbit_step_x,
+            "orbitY": arguments.orbit_y + index * arguments.orbit_step_y,
+            "zoom": arguments.zoom,
+        }
+        for index in range(arguments.requests)
+    ]
+    return {
+        "transport": "http-frame",
+        "endpoint": arguments.url,
+        "dataset": arguments.dataset,
+        "viewport": {"width": arguments.width, "height": arguments.height},
+        "cameraTrace": camera_trace,
+        "warmupRequests": arguments.warmup,
+        "settleFinal": arguments.settle_final,
+        "maxSettleRequests": arguments.max_settle_requests,
+        "timeoutSeconds": arguments.timeout_seconds,
+        "viewScoped": arguments.view_scope is not None,
+        "request": payload,
+    }
 
 
 def main() -> int:
@@ -309,6 +352,13 @@ def main() -> int:
     report = summary(samples)
     report["warmupRequests"] = warmup_requests
     report["settleRequests"] = settle_requests
+    report["provenance"] = provenance.benchmark_provenance(
+        configuration=benchmark_configuration(arguments, payload),
+        build_profile=arguments.build_profile,
+        server_build_id=arguments.server_build_id,
+        server_binary=arguments.server_binary,
+        harness_files=[__file__, provenance.__file__],
+    )
     if arguments.summary_only:
         report.pop("samples", None)
     print(json.dumps(report, indent=2, sort_keys=True))

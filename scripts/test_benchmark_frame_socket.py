@@ -5,14 +5,125 @@ from __future__ import annotations
 
 import pathlib
 import sys
+import tempfile
 import unittest
+from argparse import Namespace
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 import benchmark_frame_socket as benchmark
+import benchmark_frame_server as http_benchmark
+import benchmark_provenance as provenance
 
 
 class BenchmarkSummaryTests(unittest.TestCase):
+    def test_provenance_has_exact_binary_and_deterministic_configuration_id(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            binary = root / "newvolim-server"
+            binary.write_bytes(b"exact release binary")
+            harness = root / "benchmark.py"
+            harness.write_text("# fixture\n", encoding="utf-8")
+            first = provenance.benchmark_provenance(
+                configuration={"viewport": {"width": 10, "height": 20}, "trace": [2, 1]},
+                build_profile="release",
+                server_build_id=None,
+                server_binary=str(binary),
+                harness_files=[str(harness)],
+            )
+            second = provenance.benchmark_provenance(
+                configuration={"trace": [2, 1], "viewport": {"height": 20, "width": 10}},
+                build_profile="release",
+                server_build_id=None,
+                server_binary=str(binary),
+                harness_files=[str(harness)],
+            )
+
+        self.assertEqual(first["configurationId"], second["configurationId"])
+        self.assertTrue(first["durableComparison"])
+        self.assertEqual(first["serverBuild"]["profile"], "release")
+        self.assertRegex(first["serverBuild"]["binarySha256"], r"^sha256:[0-9a-f]{64}$")
+        self.assertEqual(first["missingForDurableComparison"], [])
+
+    def test_provenance_never_guesses_remote_server_revision(self) -> None:
+        with mock.patch.dict(__import__("os").environ, {}, clear=True):
+            result = provenance.benchmark_provenance(
+                configuration={"dataset": "fixture"},
+                build_profile="release",
+                server_build_id=None,
+                server_binary=None,
+                harness_files=[benchmark.__file__],
+            )
+
+        self.assertFalse(result["durableComparison"])
+        self.assertIsNone(result["serverBuild"]["id"])
+        self.assertEqual(
+            result["missingForDurableComparison"],
+            ["server build ID or executable SHA-256"],
+        )
+
+    def test_socket_configuration_records_exact_camera_trace_and_scene(self) -> None:
+        args = Namespace(
+            url="ws://host/v1/frames",
+            dataset="cells",
+            width=800,
+            height=600,
+            preview_scale=0.5,
+            preview_count=2,
+            preview_only=True,
+            burst_previews=True,
+            lossy_preview=True,
+            legacy_scene=False,
+            single_channel=True,
+            channel_window=(10.0, 400.0),
+            label_3d="nuclei",
+            label_opacity=0.6,
+            label_surface=True,
+            timeout_seconds=30.0,
+        )
+        requests = [{"requestId": 1, "orbitX": 4, "width": 400, "height": 300}]
+        sources = [{"layerId": 7, "source": {"sourceRevision": "sha256:x"}}]
+
+        result = benchmark.benchmark_configuration(args, requests, sources)
+
+        self.assertEqual(result["cameraTrace"], requests)
+        self.assertEqual(result["scene"]["channelWindow"], [10.0, 400.0])
+        self.assertEqual(result["scene"]["sources"], sources)
+        self.assertTrue(result["preview"]["burst"])
+
+    def test_http_configuration_records_every_measured_camera(self) -> None:
+        args = Namespace(
+            url="http://host/v1/frame",
+            dataset="cells",
+            width=320,
+            height=200,
+            orbit_x=3,
+            orbit_y=-2,
+            orbit_step_x=5,
+            orbit_step_y=4,
+            zoom=1.5,
+            requests=3,
+            warmup=2,
+            settle_final=True,
+            max_settle_requests=9,
+            timeout_seconds=45.0,
+            view_scope="scope",
+        )
+        payload = {"dataset": "cells", "width": 320, "height": 200}
+
+        result = http_benchmark.benchmark_configuration(args, payload)
+
+        self.assertEqual(
+            result["cameraTrace"],
+            [
+                {"orbitX": 3, "orbitY": -2, "zoom": 1.5},
+                {"orbitX": 8, "orbitY": 2, "zoom": 1.5},
+                {"orbitX": 13, "orbitY": 6, "zoom": 1.5},
+            ],
+        )
+        self.assertTrue(result["viewScoped"])
+
     def test_unattributed_render_formula_excludes_nested_gpu_phases(self) -> None:
         timings = [
             20.0,  # render

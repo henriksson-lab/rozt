@@ -478,7 +478,7 @@ be redesigned when their ownership shape prevents a zero-copy persistent path.
 
 ### Establish the regression, not an anecdote
 
-- [ ] Embed an exact build revision/profile identifier in the benchmark/server report. Binary
+- [x] Embed an exact build revision/profile identifier in the benchmark/server report. Binary
       timestamps and the nearest Git commit are useful context but are not sufficient provenance
       for a durable regression gate.
 - [ ] Run the same release binaries, server configuration, viewport sizes and camera traces on a
@@ -548,6 +548,16 @@ post-refactor host regression is therefore recovered. Tail latency is still vari
 31.79 ms in one repeat and 21.53 ms in the next, with the excess entirely in Palace
 resolve/readback (GPU p95 24.96 and 17.01 ms). It no longer correlates with session admission,
 scene lookup, planning or encoding, and remains a separate GPU/readback outlier investigation.
+
+Both frame benchmark clients now emit a versioned `provenance` record containing the complete
+viewport/camera trace/request configuration and its canonical SHA-256, the release profile, the
+benchmark source hashes and Git context, and an exact server identity. Pass `--server-binary` to
+hash the deployed executable (preferred for retained binaries) or `--server-build-id`/`ROZT_BUILD_ID`
+for a build-system revision. A report made without either remains usable for local timing but is
+explicitly marked `durableComparison: false`; the harness never guesses that a nearby checkout is
+the binary serving a remote URL. Full WebSocket reports retain their historical array shape and
+append one `benchmarkProvenance` record, while summary and HTTP reports expose `provenance` as a
+top-level member.
 
 ### Hot-path ownership/API target
 

@@ -16,6 +16,8 @@ import time
 import urllib.parse
 import urllib.request
 
+import benchmark_provenance as provenance
+
 
 def send_frame(stream: socket.socket, opcode: int, payload: bytes) -> None:
     mask = os.urandom(4)
@@ -327,7 +329,8 @@ def msgpack_value(value: object) -> bytes:
 def set_scene_message(dataset: str, sources: list[dict[str, object]], revision: int = 1,
                       label_3d: str | None = None,
                       label_opacity: float = 0.7, label_surface: bool = False,
-                      single_channel: bool = False, legacy_scene: bool = False) -> bytes:
+                      single_channel: bool = False, legacy_scene: bool = False,
+                      channel_window: tuple[float, float] = (0.0, 65535.0)) -> bytes:
     labels: list[dict[str, object]] = []
     if label_3d:
         labels.append({
@@ -348,7 +351,7 @@ def set_scene_message(dataset: str, sources: list[dict[str, object]], revision: 
             "channels": [{
                 "datasetId": dataset, "layerKey": "image:primary", "sourceIndexFallback": 0,
                 "enabled": True, "volumeEnabled": True, "color": [1.0, 1.0, 1.0],
-                "window": [0.0, 65535.0], "opacity": 1.0, "renderingMode": "volume",
+                "window": list(channel_window), "opacity": 1.0, "renderingMode": "volume",
                 "isosurfaceValue": 0.0,
             }],
             "layers": [{"stableKey": "image:primary", "kind": "image",
@@ -389,6 +392,38 @@ def render_message(request: dict[str, object], revision: int = 1) -> bytes:
         int(bool(request.get("lossyInteractive", False))),
     )
     return rozt_message(3, 0, header)
+
+
+def benchmark_configuration(
+    args: argparse.Namespace,
+    requests: list[dict[str, object]],
+    sources: list[dict[str, object]],
+) -> dict[str, object]:
+    return {
+        "transport": "binary-frame-websocket-v4",
+        "endpoint": args.url,
+        "dataset": args.dataset,
+        "viewport": {"width": args.width, "height": args.height},
+        "preview": {
+            "scale": args.preview_scale,
+            "count": args.preview_count,
+            "only": args.preview_only,
+            "burst": args.burst_previews,
+            "lossy": args.lossy_preview,
+        },
+        "cameraTrace": requests,
+        "scene": {
+            "legacy": args.legacy_scene,
+            "sources": sources,
+            "singleChannel": args.single_channel,
+            "channelWindow": list(args.channel_window),
+            "label3d": args.label_3d,
+            "labelOpacity": args.label_opacity,
+            "labelSurface": args.label_surface,
+        },
+        "timeoutSeconds": args.timeout_seconds,
+        "viewScoped": not args.legacy_scene,
+    }
 
 
 def main() -> int:
@@ -442,12 +477,38 @@ def main() -> int:
     parser.add_argument("--max-warm-median-wall-ms", type=float)
     parser.add_argument("--max-warm-median-render-ms", type=float)
     parser.add_argument(
+        "--server-build-id",
+        help="exact deployed revision/build ID (or set ROZT_BUILD_ID)",
+    )
+    parser.add_argument(
+        "--server-binary",
+        help="exact deployed executable; its SHA-256 becomes the build identity",
+    )
+    parser.add_argument(
+        "--build-profile",
+        default="release",
+        help="server build profile recorded in provenance (default: release)",
+    )
+    parser.add_argument(
         "--output-image",
         "--output-png",
         dest="output_image",
         help="write the last received encoded colour frame for codec measurements",
     )
     args = parser.parse_args()
+    if not args.build_profile.strip():
+        parser.error("--build-profile must not be empty")
+    try:
+        channel_window = tuple(float(value) for value in args.channel_window.split(","))
+    except ValueError:
+        parser.error("--channel-window must contain two finite comma-separated numbers")
+    if (
+        len(channel_window) != 2
+        or not all(math.isfinite(value) for value in channel_window)
+        or channel_window[0] >= channel_window[1]
+    ):
+        parser.error("--channel-window must contain two increasing finite values")
+    args.channel_window = channel_window
     for name in ("max_warm_median_wall_ms", "max_warm_median_render_ms"):
         value = getattr(args, name)
         if value is not None and (not math.isfinite(value) or value <= 0.0):
@@ -469,6 +530,7 @@ def main() -> int:
         label_surface=args.label_surface,
         single_channel=args.single_channel,
         legacy_scene=args.legacy_scene,
+        channel_window=args.channel_window,
     ))
     common = {
         "dataset": args.dataset,
@@ -552,10 +614,18 @@ def main() -> int:
     if not args.preview_only and visible[-1].get("progress") != "final":
         raise RuntimeError("final request did not converge to one final frame")
     summary = summarize_frames(report)
+    benchmark_identity = provenance.benchmark_provenance(
+        configuration=benchmark_configuration(args, requests, sources),
+        build_profile=args.build_profile,
+        server_build_id=args.server_build_id,
+        server_binary=args.server_binary,
+        harness_files=[__file__, provenance.__file__],
+    )
+    summary["provenance"] = benchmark_identity
     if args.summary_only:
         print(json.dumps(summary, indent=2, sort_keys=True))
     else:
-        print(json.dumps(report, indent=2, sort_keys=True))
+        print(json.dumps(report + [{"type": "benchmarkProvenance", "provenance": benchmark_identity}], indent=2, sort_keys=True))
     if args.require_renderer is not None and summary["renderers"] != [args.require_renderer]:
         raise RuntimeError(
             f"visible renderers {summary['renderers']!r} do not equal required "
