@@ -33,7 +33,7 @@ impl CatalogContext {
         }
     }
 
-    pub(super) fn snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, CatalogCommandError> {
+    pub(crate) fn snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, CatalogCommandError> {
         self.catalog
             .read()
             .map(|snapshot| snapshot.clone())
@@ -45,7 +45,7 @@ impl CatalogContext {
             })
     }
 
-    pub(super) fn install(
+    pub(crate) fn install(
         &self,
         mut snapshot: LiveCatalogSnapshot,
     ) -> Result<(), CatalogCommandError> {

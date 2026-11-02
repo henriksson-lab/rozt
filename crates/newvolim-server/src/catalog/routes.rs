@@ -1,19 +1,8 @@
 use crate::app_state::AppState;
-use crate::catalog::application::{
-    CatalogCommandError, CatalogCommandErrorKind, CatalogCommandFuture, CatalogCommandPort,
-    CatalogService,
-};
-use crate::catalog::discovery::hydrate_dataset_metadata;
+use crate::catalog::application::{CatalogCommandError, CatalogCommandErrorKind, CatalogService};
+use crate::catalog::command_adapter::CatalogCommandAdapter;
 use crate::catalog::lifecycle::context::CatalogContext;
-use crate::catalog::lifecycle::publication::publish_catalog_path_transaction;
-use crate::catalog::lifecycle::scan::{
-    invalidate_publication_authority, mark_catalog_scan_failed, rescan_datasets_impl,
-};
-use crate::catalog::lifecycle::snapshot::persist_catalog_generation;
-use crate::clock::unix_now_ms;
 use crate::http::error::CanonicalApiError;
-use crate::jobs::store::model::DatasetPublication;
-use crate::server_services::scoped_blocking;
 use axum::{
     extract::{Path as AxumPath, Query, State},
     http::StatusCode,
@@ -21,46 +10,21 @@ use axum::{
 };
 use newvolim_api_contracts::endpoints;
 use newvolim_protocol::{
-    CatalogScanMode, CatalogScanStatus, DatasetList, DatasetVersion, PlateDetail, PlateListEntry,
+    CatalogScanStatus, DatasetList, DatasetVersion, PlateDetail, PlateListEntry,
 };
-use std::collections::HashSet;
-
-#[derive(Clone)]
-struct AxumCatalogCommandAdapter {
-    lifecycle: CatalogContext,
-}
 
 pub(crate) fn catalog_command_error_to_api(error: CatalogCommandError) -> CanonicalApiError {
     let status = match error.kind() {
         CatalogCommandErrorKind::Invalid => StatusCode::BAD_REQUEST,
+        CatalogCommandErrorKind::NotFound => StatusCode::NOT_FOUND,
         CatalogCommandErrorKind::Conflict => StatusCode::CONFLICT,
         CatalogCommandErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
     };
     CanonicalApiError::new(status, error.into_message())
 }
 
-impl CatalogCommandPort for AxumCatalogCommandAdapter {
-    fn rescan(
-        &self,
-        invalidate_features: bool,
-        full_audit: bool,
-        mode: CatalogScanMode,
-    ) -> CatalogCommandFuture<CatalogScanStatus> {
-        let context = self.lifecycle.clone();
-        Box::pin(async move {
-            rescan_datasets_impl(context, invalidate_features, full_audit, mode).await
-        })
-    }
-
-    fn publish(&self, publication: DatasetPublication) -> CatalogCommandFuture<CatalogScanStatus> {
-        let context = self.lifecycle.clone();
-        Box::pin(async move { publish_catalog_path_transaction(context, publication).await })
-    }
-}
-
 pub(crate) fn catalog_service(state: AppState) -> CatalogService {
-    let lifecycle = CatalogContext::from_state(&state);
-    CatalogService::new(std::sync::Arc::new(AxumCatalogCommandAdapter { lifecycle }))
+    CatalogCommandAdapter::service(CatalogContext::from_state(&state))
 }
 
 pub(crate) async fn list_datasets(
@@ -74,58 +38,21 @@ pub(crate) async fn invalidate_dataset(
     State(state): State<AppState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
 ) -> Result<Json<DatasetVersion>, CanonicalApiError> {
-    let root = state.resolve_dataset(&dataset)?;
-    let changed = HashSet::from([root.clone()]);
-    let authorities = [(dataset.clone(), root)];
-    let context = CatalogContext::from_state(&state);
-    let version = invalidate_publication_authority(&context, &authorities, &changed, true)
-        .map_err(catalog_command_error_to_api)?
-        .pop()
-        .expect("one invalidated dataset")
-        .1;
-    Ok(Json(version))
+    catalog_service(state)
+        .invalidate_dataset(dataset)
+        .await
+        .map(Json)
+        .map_err(catalog_command_error_to_api)
 }
 
 pub(crate) async fn refresh_dataset_metadata_catalog(
     State(state): State<AppState>,
 ) -> Result<Json<DatasetList>, CanonicalApiError> {
-    let worker_state = state.clone();
-    scoped_blocking(move || {
-        let _gate = worker_state.catalog_scan.gate.lock().map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "catalog gate failed".into(),
-            )
-        })?;
-        let current = worker_state.catalog_snapshot()?;
-        let datasets = current.datasets.clone();
-        let mut entries = current.entries.clone();
-        hydrate_dataset_metadata(
-            &mut entries,
-            &datasets,
-            &worker_state.registry_config.catalog_index,
-            true,
-        );
-        let mut next = (*current).clone();
-        next.entries = entries;
-        next.revision = current.revision.saturating_add(1);
-        persist_catalog_generation(&CatalogContext::from_state(&worker_state), &next).map_err(
-            |message| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("persist metadata catalog: {message}"),
-                )
-            },
-        )?;
-        worker_state.install_catalog(next)?;
-        if let Ok(mut status) = worker_state.catalog_scan.status.write() {
-            status.catalog_revision = current.revision.saturating_add(1);
-        }
-        worker_state.dataset_list().map(Json)
-    })
-    .await
-    .map_err(|error| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
-    .map_err(Into::into)
+    catalog_service(state.clone())
+        .refresh_dataset_metadata()
+        .await
+        .map_err(catalog_command_error_to_api)?;
+    state.dataset_list().map(Json)
 }
 
 pub(crate) async fn list_plates(
@@ -146,51 +73,13 @@ pub(crate) async fn get_plate(
     State(state): State<AppState>,
     AxumPath(endpoints::PlatePath { id }): AxumPath<endpoints::PlatePath>,
 ) -> Result<Json<PlateDetail>, CanonicalApiError> {
-    let snapshot = state.catalog_snapshot()?;
-    let record = snapshot
-        .plates
-        .records
-        .iter()
-        .find(|record| record.summary.id == id)
-        .cloned()
-        .ok_or_else(|| {
-            CanonicalApiError::from((StatusCode::NOT_FOUND, "unknown plate".to_owned()))
-        })?;
-    if let Some(detail) = record.detail {
-        return Ok(Json(detail));
-    }
-    let datasets = snapshot.datasets.clone();
-    let overlays = snapshot.overlays.clone();
-    let computed = record.clone();
-    let detail = scoped_blocking(move || plate_detail(&computed, &datasets, &overlays))
+    catalog_service(state)
+        .plate_detail(id)
         .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "plate detail task failed".to_owned(),
-            )
-        })?;
-    let _gate = state.catalog_scan.gate.lock().map_err(|_| {
-        CanonicalApiError::from((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "catalog mutation gate failed".to_owned(),
-        ))
-    })?;
-    let current = state.catalog_snapshot()?;
-    let mut next = (*current).clone();
-    if let Some(record) = next
-        .plates
-        .records
-        .iter_mut()
-        .find(|record| record.summary.id == id)
-    {
-        record.detail = Some(detail.clone());
-    }
-    state.install_catalog(next)?;
-    Ok(Json(detail))
+        .map_err(catalog_command_error_to_api)?
+        .map(Json)
+        .ok_or_else(|| CanonicalApiError::new(StatusCode::NOT_FOUND, "unknown plate".into()))
 }
-
-use crate::plates::detail::plate_detail;
 
 pub(crate) async fn catalog_scan_status(
     State(state): State<AppState>,
@@ -202,44 +91,9 @@ pub(crate) async fn rescan_datasets(
     State(state): State<AppState>,
     Query(query): Query<newvolim_api_contracts::endpoints::CatalogRescanQuery>,
 ) -> Result<(StatusCode, Json<CatalogScanStatus>), CanonicalApiError> {
-    let now = unix_now_ms();
-    let scheduled_full = state
-        .catalog_scan
-        .status()
-        .next_full_audit_due_ms
-        .is_none_or(|due| due <= now);
-    let full_audit = query.full || scheduled_full;
-    let mode = if full_audit {
-        CatalogScanMode::FullAudit
-    } else {
-        CatalogScanMode::Incremental
-    };
-    {
-        let mut status = state.catalog_scan.status.write().map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "catalog scan lock failed".into(),
-            )
-        })?;
-        if status.running {
-            return Ok((StatusCode::ACCEPTED, Json(status.clone())));
-        }
-        status.running = true;
-        status.mode = mode;
-        status.phase = "queued".into();
-        status.started_at_ms = Some(now);
-        status.completed_at_ms = None;
-        status.elapsed_ms = None;
-        status.error = None;
-    }
-    let worker = state.clone();
-    tokio::spawn(async move {
-        if let Err(error) = catalog_service(worker.clone())
-            .rescan_now(true, full_audit, mode)
-            .await
-        {
-            mark_catalog_scan_failed(&CatalogContext::from_state(&worker), error.into_message());
-        }
-    });
-    Ok((StatusCode::ACCEPTED, Json(state.catalog_scan.status())))
+    let status = catalog_service(state)
+        .schedule_rescan(query.full)
+        .await
+        .map_err(catalog_command_error_to_api)?;
+    Ok((StatusCode::ACCEPTED, Json(status)))
 }

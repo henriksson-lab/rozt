@@ -1,10 +1,7 @@
-use crate::catalog::lifecycle::context::CatalogContext;
-use crate::catalog::lifecycle::snapshot::persist_catalog_generation;
-use crate::catalog::routes::catalog_service;
+use crate::catalog::routes::{catalog_command_error_to_api, catalog_service};
 use crate::collection_store::CollectionQueryEngine;
 use crate::{
     app_state::AppState,
-    dataset::metadata::{protocol_metadata_document, resolved_image_group},
     http::{error::CanonicalApiError, response::BinaryRouteResponse},
     server_services::scoped_blocking,
     view_routes::object_table_revision,
@@ -47,50 +44,12 @@ pub(super) async fn refresh_collection_metadata(
     State(state): State<AppState>,
     AxumPath(endpoints::CollectionPath { id }): AxumPath<endpoints::CollectionPath>,
 ) -> Result<Json<newvolim_protocol::CollectionManifest>, CanonicalApiError> {
-    let worker = state.clone();
-    scoped_blocking(move || {
-        let _gate = worker
-            .catalog_scan
-            .gate
-            .lock()
-            .map_err(|_| "catalog gate failed".to_owned())?;
-        let current = worker
-            .catalog_snapshot()
-            .map_err(CanonicalApiError::into_message)?;
-        let catalog = current.collections.detached_generation()?;
-        let manifest =
-            catalog.refresh_image_metadata(&newvolim_protocol::CollectionId(id), |dataset| {
-                let root = worker
-                    .resolve_dataset(dataset)
-                    .map_err(CanonicalApiError::into_message)?;
-                let image_group = resolved_image_group(&root)?;
-                let snapshot = blockflow::image_metadata::read_image_metadata(&image_group)
-                    .map_err(|error| error.to_string())?;
-                Ok((
-                    snapshot.revision,
-                    protocol_metadata_document(snapshot.document).properties,
-                ))
-            })?;
-        let Some(manifest) = manifest else {
-            return Ok(None);
-        };
-        let mut next = (*current).clone();
-        next.collections = catalog;
-        next.revision = current.revision.saturating_add(1);
-        persist_catalog_generation(&CatalogContext::from_state(&worker), &next)?;
-        worker
-            .install_catalog(next)
-            .map_err(CanonicalApiError::into_message)?;
-        if let Ok(mut status) = worker.catalog_scan.status.write() {
-            status.catalog_revision = current.revision.saturating_add(1);
-        }
-        Ok(Some(manifest))
-    })
-    .await
-    .map_err(|error| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
-    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?
-    .map(Json)
-    .ok_or_else(|| CanonicalApiError::new(StatusCode::NOT_FOUND, "collection not found".into()))
+    catalog_service(state)
+        .refresh_collection(newvolim_protocol::CollectionId(id))
+        .await
+        .map_err(catalog_command_error_to_api)?
+        .map(Json)
+        .ok_or_else(|| CanonicalApiError::new(StatusCode::NOT_FOUND, "collection not found".into()))
 }
 
 pub(super) async fn get_collection_embedding(
@@ -549,7 +508,7 @@ pub(super) async fn rescan_collections(
     catalog_service(state.clone())
         .rescan_now(false, true, CatalogScanMode::FullAudit)
         .await
-        .map_err(crate::catalog::routes::catalog_command_error_to_api)?;
+        .map_err(catalog_command_error_to_api)?;
     state
         .collection_catalog()?
         .summaries()

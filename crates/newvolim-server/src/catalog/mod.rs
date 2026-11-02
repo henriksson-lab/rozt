@@ -1,4 +1,5 @@
 pub(crate) mod application;
+pub(crate) mod command_adapter;
 pub(crate) mod coordinator;
 pub(crate) mod directories;
 pub(crate) mod lifecycle;
