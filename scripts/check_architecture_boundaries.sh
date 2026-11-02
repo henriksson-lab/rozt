@@ -805,6 +805,14 @@ if rg --files crates/newvolim-ui/src/app/application/session \
     status=1
 fi
 
+# Tracking views emit typed commands. CSV construction, download transport and failure reporting
+# stay behind TrackingPanelController rather than returning to the presentation component.
+if rg -n 'download_bytes|track_id,t,elapsed_seconds,value|tracking_(series_)?target|\b(get|post|patch|delete)_route(_abortable)?\b' \
+    crates/newvolim-ui/src/app/features/tracking/view.rs >/dev/null; then
+    echo 'tracking view owns export or HTTP transport instead of emitting a typed command' >&2
+    status=1
+fi
+
 if rg -n '^(struct (ClipboardViewPosition|CachedVolumeFrame|VolumeRequestStart|VolumeInteractionTelemetry|VolumeInteractionProfile|DatasetResourceKey)|enum VolumeFramePresentation|async fn (write_browser_clipboard|read_view_position_text|dispatch_on_gpu)|fn (write_legacy_browser_clipboard|install_shader|projected_annotations_from_words|should_present_server_volume_frame|unrenderable_text))\b' \
     crates/newvolim-ui/src/app.rs >/dev/null; then
     echo 'browser/render/resource implementation must not return to the UI composition root' >&2

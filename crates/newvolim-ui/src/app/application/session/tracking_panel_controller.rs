@@ -5,8 +5,11 @@ use crate::app::application::session::Session;
 use crate::app::core::browser_error::js_error;
 use crate::app::core::request_authority::RequestAuthority;
 use crate::app::services::feature_store::FeatureDomainCommand;
-use crate::app::services::http_client::{get_route, get_route_abortable, patch_route, post_route};
+use crate::app::services::http_client::{
+    download_bytes, get_route, get_route_abortable, patch_route, post_route,
+};
 use crate::tracking_lineage::LineageMutationSnapshot;
+use crate::tracking_state::SeriesState;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_protocol::{
@@ -61,6 +64,9 @@ pub(in crate::app) enum TrackingPanelCommand {
         query: TrackingOverviewQuery,
     },
     ClearOverview,
+    ExportSeries {
+        series: SeriesState,
+    },
     Retire,
 }
 
@@ -160,7 +166,36 @@ impl TrackingPanelController {
                 query,
             } => self.load_overview(dataset, objects, query),
             TrackingPanelCommand::ClearOverview => self.clear_overview(),
+            TrackingPanelCommand::ExportSeries { series } => self.export_series(&series),
             TrackingPanelCommand::Retire => self.retire(),
+        }
+    }
+
+    fn export_series(self, series: &SeriesState) {
+        let mut csv = String::from("track_id,t,elapsed_seconds,value\n");
+        for line in &series.lines {
+            for point in &line.points {
+                csv.push_str(&format!(
+                    "{},{},{},{}\n",
+                    line.track_id,
+                    point.t,
+                    point
+                        .elapsed
+                        .map(|value| value.to_string())
+                        .unwrap_or_default(),
+                    point
+                        .value
+                        .map(|value| value.to_string())
+                        .unwrap_or_default()
+                ));
+            }
+        }
+        let filename = format!(
+            "{}-time-series.csv",
+            series.column.clone().unwrap_or_else(|| "value".into())
+        );
+        if let Err(message) = download_bytes(csv.as_bytes(), &filename) {
+            self.session.fail(message);
         }
     }
 

@@ -17,7 +17,6 @@ use crate::app::application::session::tracking_panel_controller::{
 };
 use crate::app::application::session::Session;
 use crate::app::services::feature_store::{FeatureCommand, LayerId};
-use crate::app::services::http_client::download_bytes;
 use crate::label_presentation::Label3dMode;
 use crate::measurement_gate::ObjectDisplayMode;
 use crate::overlay_colors::hashed_color;
@@ -670,6 +669,7 @@ pub fn LineagePanel() -> impl IntoView {
 #[component]
 pub fn TimeSeriesPanel() -> impl IntoView {
     let session = expect_context::<Session>();
+    let controller = TrackingPanelController::new(session);
     let columns = move || {
         let objects = session
             .resources
@@ -703,28 +703,9 @@ pub fn TimeSeriesPanel() -> impl IntoView {
             .unwrap_or_default()
     };
     let export = move |_| {
-        let series = session.resources.features().series().get_untracked();
-        let mut csv = String::from("track_id,t,elapsed_seconds,value\n");
-        for line in &series.lines {
-            for p in &line.points {
-                csv.push_str(&format!(
-                    "{},{},{},{}\n",
-                    line.track_id,
-                    p.t,
-                    p.elapsed.map(|v| v.to_string()).unwrap_or_default(),
-                    p.value.map(|v| v.to_string()).unwrap_or_default()
-                ));
-            }
-        }
-        if let Err(message) = download_bytes(
-            csv.as_bytes(),
-            &format!(
-                "{}-time-series.csv",
-                series.column.unwrap_or_else(|| "value".into())
-            ),
-        ) {
-            session.fail(message.to_string());
-        }
+        controller.dispatch(TrackingPanelCommand::ExportSeries {
+            series: session.resources.features().series().get_untracked(),
+        });
     };
     view! {
            <section class="pane series-pane">
