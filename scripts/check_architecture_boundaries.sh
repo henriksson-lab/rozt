@@ -172,4 +172,16 @@ while IFS=: read -r source line content; do
 done < <(rg -n '^[[:space:]]*pub(\([^)]*\))?[[:space:]]+(pixels|packed_pages|portable_renderer):' \
     crates/newvolim-portable/src/session -g '*.rs' || true)
 
+# LayerSceneState atomically owns scene entries and the source/timeline identities behind them.
+# The former sibling fields must not return to LocalSession or another session-side owner.
+while IFS=: read -r source line content; do
+    case "$source" in
+        crates/newvolim-portable/src/session/model/layer_scene.rs) continue ;;
+    esac
+    printf '%s:%s: layer scene field must be owned by model/layer_scene.rs: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*pub(\([^)]*\))?[[:space:]]+(scene|layer_sources|layer_datasets|scene_time|time_selection_policy|next_layer_id):' \
+    crates/newvolim-portable/src/session -g '*.rs' || true)
+
 exit "$status"

@@ -1,0 +1,62 @@
+//! Catalog scan, publication, restoration, and snapshot lifecycle ownership.
+
+use std::sync::{Arc, RwLock};
+
+use crate::catalog::application::{CatalogCommandError, CatalogCommandErrorKind};
+use crate::catalog::identity_index::CatalogIdentityIndex;
+use crate::{
+    AnnotationStore, AppState, CatalogScanCoordinator, FeatureStore, LiveCatalogSnapshot,
+    RegistryConfig, SessionStore,
+};
+
+#[derive(Clone)]
+pub(crate) struct CatalogContext {
+    pub(super) catalog: Arc<RwLock<Arc<LiveCatalogSnapshot>>>,
+    pub(crate) catalog_scan: CatalogScanCoordinator,
+    pub(crate) registry_config: RegistryConfig,
+    pub(super) sessions: SessionStore,
+    pub(super) annotations: AnnotationStore,
+    pub(super) features: FeatureStore,
+}
+
+impl CatalogContext {
+    pub(crate) fn from_state(state: &AppState) -> Self {
+        Self {
+            catalog: state.catalog.clone(),
+            catalog_scan: state.catalog_scan.clone(),
+            registry_config: state.registry_config.clone(),
+            sessions: state.sessions.clone(),
+            annotations: state.annotations.clone(),
+            features: state.features.clone(),
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, CatalogCommandError> {
+        self.catalog
+            .read()
+            .map(|snapshot| snapshot.clone())
+            .map_err(|_| {
+                CatalogCommandError::new(
+                    CatalogCommandErrorKind::Internal,
+                    "catalog snapshot lock failed".into(),
+                )
+            })
+    }
+
+    pub(super) fn install(
+        &self,
+        mut snapshot: LiveCatalogSnapshot,
+    ) -> Result<(), CatalogCommandError> {
+        snapshot.identity = CatalogIdentityIndex::build(&snapshot.datasets, &snapshot.overlays)
+            .map_err(|message| {
+                CatalogCommandError::new(CatalogCommandErrorKind::Internal, message)
+            })?;
+        *self.catalog.write().map_err(|_| {
+            CatalogCommandError::new(
+                CatalogCommandErrorKind::Internal,
+                "catalog snapshot lock failed".into(),
+            )
+        })? = Arc::new(snapshot);
+        Ok(())
+    }
+}

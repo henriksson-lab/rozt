@@ -91,9 +91,7 @@ fn transient_overlay_source_failure_makes_catalog_candidate_partial() {
     ));
     assert!(catalog::discovery::overlay_authorization_failure_is_partial(&unavailable));
     let partial_errors = vec!["overlay source unavailable".to_owned()];
-    assert!(!crate::catalog::routes::catalog_candidate_is_installable(
-        &partial_errors
-    ));
+    assert!(!crate::catalog::lifecycle::scan::catalog_candidate_is_installable(&partial_errors));
     assert!(
         !catalog::discovery::overlay_authorization_failure_is_partial(
             &newvolim_io::SourcePolicyError::NotAllowed("/outside".into())
@@ -2277,10 +2275,8 @@ fn failed_catalog_source_is_surfaced_as_a_partial_scan() {
     assert!(datasets.contains_key("fallback"));
     assert_eq!(partial_errors.len(), 1);
     assert!(partial_errors[0].contains("Offline source"));
-    assert!(!crate::catalog::routes::catalog_candidate_is_installable(
-        &partial_errors
-    ));
-    assert!(crate::catalog::routes::catalog_candidate_is_installable(&[]));
+    assert!(!crate::catalog::lifecycle::scan::catalog_candidate_is_installable(&partial_errors));
+    assert!(crate::catalog::lifecycle::scan::catalog_candidate_is_installable(&[]));
 }
 
 #[cfg(unix)]
@@ -2337,13 +2333,15 @@ fn publication_collision_proof_covers_nested_images_and_overlays() {
     ]);
     let proposed_overlays =
         BTreeMap::from([("overlay".into(), PathBuf::from("/publication/overlay"))]);
-    assert!(crate::catalog::routes::validate_publication_identities(
-        &current_datasets,
-        &current_overlays,
-        &proposed_datasets,
-        &proposed_overlays,
-    )
-    .is_err());
+    assert!(
+        crate::catalog::lifecycle::publication::validate_publication_identities(
+            &current_datasets,
+            &current_overlays,
+            &proposed_datasets,
+            &proposed_overlays,
+        )
+        .is_err()
+    );
 }
 
 #[test]

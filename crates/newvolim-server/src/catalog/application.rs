@@ -63,6 +63,12 @@ impl CatalogCommandError {
     }
 }
 
+impl From<(CatalogCommandErrorKind, String)> for CatalogCommandError {
+    fn from((kind, message): (CatalogCommandErrorKind, String)) -> Self {
+        Self::new(kind, message)
+    }
+}
+
 impl CatalogService {
     pub(super) fn new(commands: std::sync::Arc<dyn CatalogCommandPort>) -> Self {
         Self { commands }

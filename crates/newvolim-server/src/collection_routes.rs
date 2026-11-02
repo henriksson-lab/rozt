@@ -4,7 +4,9 @@ use super::{
     CanonicalApiError, CatalogScanMode, ChannelStateInput, HeaderValue, Json, LocalSession, Query,
     State, StatusCode,
 };
-use crate::catalog::routes::{catalog_service, persist_catalog_generation};
+use crate::catalog::lifecycle::context::CatalogContext;
+use crate::catalog::lifecycle::snapshot::persist_catalog_generation;
+use crate::catalog::routes::catalog_service;
 use crate::collection_store::CollectionQueryEngine;
 use newvolim_portable::routes::ChannelStateInputExt;
 
@@ -64,7 +66,7 @@ pub(super) async fn refresh_collection_metadata(
         let mut next = (*current).clone();
         next.collections = catalog;
         next.revision = current.revision.saturating_add(1);
-        persist_catalog_generation(&worker, &next)?;
+        persist_catalog_generation(&CatalogContext::from_state(&worker), &next)?;
         worker
             .install_catalog(next)
             .map_err(CanonicalApiError::into_message)?;

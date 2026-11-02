@@ -300,19 +300,18 @@ use crate::catalog::directories::create_catalog_directory;
 use crate::catalog::directories::list_catalog_directories;
 #[cfg(test)]
 use crate::catalog::directories::validate_catalog_components;
+#[cfg(test)]
+use crate::catalog::lifecycle::scan::dataset_publication_changed;
+use crate::catalog::lifecycle::snapshot::restore_persisted_catalog;
 use crate::catalog::move_transaction::move_catalog_datasets;
 use crate::catalog::routes::catalog_scan_status;
 use crate::catalog::routes::catalog_service;
-#[cfg(test)]
-use crate::catalog::routes::dataset_publication_changed;
 use crate::catalog::routes::get_plate;
 use crate::catalog::routes::invalidate_dataset;
 use crate::catalog::routes::list_datasets;
 use crate::catalog::routes::list_plates;
-use crate::catalog::routes::mark_catalog_scan_failed;
 use crate::catalog::routes::refresh_dataset_metadata_catalog;
 use crate::catalog::routes::rescan_datasets;
-use crate::catalog::routes::restore_persisted_catalog;
 #[cfg(test)]
 use crate::catalog::storage::move_catalog_paths;
 #[cfg(test)]

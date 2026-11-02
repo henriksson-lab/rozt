@@ -32,9 +32,9 @@ use super::{
     job_projection, job_projection_notifications, job_stderr, job_stdout, landmark_surface_pick,
     list_annotation_snapshots, list_bookmarks, list_catalog_directories, list_collections,
     list_datasets, list_jobs, list_models, list_movies, list_plates, list_sam_work_areas,
-    list_shared_views, lookup_collection_objects, mark_catalog_scan_failed, merge_dataset_segments,
-    move_catalog_datasets, move_dataset_layer, movie_keyframe_thumbnail, mpsc,
-    mutate_dataset_label_review, mutate_dataset_lineage_annotations, mutate_dataset_object_review,
+    list_shared_views, lookup_collection_objects, merge_dataset_segments, move_catalog_datasets,
+    move_dataset_layer, movie_keyframe_thumbnail, mpsc, mutate_dataset_label_review,
+    mutate_dataset_lineage_annotations, mutate_dataset_object_review,
     mutate_dataset_object_review_from_gate, mutate_dataset_tracking, paint_dataset_label,
     parse_catalog_sources, parse_dataset_registry, parse_job_output_roots, patch_dataset_metadata,
     patch_job_launch_draft, patch_sam_mask_session, pause_job, physical_objects,
@@ -65,6 +65,8 @@ use super::{
     UploadStore, UserCommand, ViewStore, MAX_SAM_MASK_PATCH_BYTES, UPLOAD_CHUNK_SIZE,
 };
 use crate::catalog::identity_index::CatalogIdentityIndex;
+use crate::catalog::lifecycle::context::CatalogContext;
+use crate::catalog::lifecycle::scan::mark_catalog_scan_failed;
 use crate::http::contract::ContractRouterExt;
 use crate::render::context::SCIENTIFIC_SESSION_STORE;
 use axum::middleware;
@@ -536,7 +538,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let invalidating_annotations = state.annotations.clone();
     let managed_catalog_config = state.registry_config.clone();
     let dataset_change_hook = Arc::new(move |dataset: &DatasetId, root: &Path| {
-        crate::catalog::routes::mark_managed_catalog_generation(&managed_catalog_config, root)?;
+        crate::catalog::lifecycle::publication::mark_managed_catalog_generation(
+            &managed_catalog_config,
+            root,
+        )?;
         evicting_sessions.evict_dataset(dataset.as_str(), root)?;
         let changed = HashSet::from([root.to_owned()]);
         invalidating_features.invalidate_roots(&changed)?;
@@ -591,7 +596,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .rescan_now(false, false, CatalogScanMode::Incremental)
             .await
         {
-            mark_catalog_scan_failed(&registry_state, error.into_message());
+            mark_catalog_scan_failed(
+                &CatalogContext::from_state(&registry_state),
+                error.into_message(),
+            );
         } else {
             for root in registry_state
                 .registry_config
@@ -632,7 +640,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .rescan_now(true, true, CatalogScanMode::FullAudit)
                         .await
                     {
-                        mark_catalog_scan_failed(&registry_state, error.into_message());
+                        mark_catalog_scan_failed(
+                            &CatalogContext::from_state(&registry_state),
+                            error.into_message(),
+                        );
                     }
                 }
                 continue;
@@ -662,10 +673,16 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             .publication_coordinator()
                             .acknowledge(&publication_id)
                         {
-                            mark_catalog_scan_failed(&registry_state, message);
+                            mark_catalog_scan_failed(
+                                &CatalogContext::from_state(&registry_state),
+                                message,
+                            );
                         }
                     }
-                    Err(error) => mark_catalog_scan_failed(&registry_state, error.into_message()),
+                    Err(error) => mark_catalog_scan_failed(
+                        &CatalogContext::from_state(&registry_state),
+                        error.into_message(),
+                    ),
                 }
             }
         }

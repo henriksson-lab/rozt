@@ -1,4 +1,5 @@
-use crate::catalog::routes::persist_catalog_generation;
+use crate::catalog::lifecycle::context::CatalogContext;
+use crate::catalog::lifecycle::snapshot::persist_catalog_generation;
 use crate::{
     endpoints, portable_pyramid_shapes_xyz, scoped_blocking, AppState, AxumPath, BTreeMap,
     BulkImageMetadataPatchRequest, BulkImageMetadataPatchResponse, CanonicalApiError,
@@ -208,7 +209,7 @@ fn commit_catalog_metadata_updates(
         return Ok(current.revision);
     }
     next.revision = current.revision.saturating_add(1);
-    persist_catalog_generation(state, &next)
+    persist_catalog_generation(&CatalogContext::from_state(state), &next)
         .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
     state.install_catalog(next)?;
     if let Ok(mut status) = state.catalog_scan.status.write() {

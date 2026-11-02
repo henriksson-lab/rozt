@@ -1,6 +1,7 @@
 pub(crate) mod application;
 pub(crate) mod coordinator;
 pub(crate) mod directories;
+pub(crate) mod lifecycle;
 pub(crate) mod routes;
 
 pub(crate) mod index;
