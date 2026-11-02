@@ -16,11 +16,11 @@ ownership.
 - [x] Remove the remaining server-root application authority. Frame rendering, process render
       context, view-scope authority, and request limits now have explicit owners, and structural
       guards prevent their return to `newvolim-server/src/lib.rs`.
-- [ ] Give protocol contracts canonical owners. Move the remaining mixed root declarations into
+- [x] Give protocol contracts canonical owners. Move the remaining mixed root declarations into
       `common`, `coordinates`, `sources`, `labels`, `sam`, `objects`, `tracking`, and `render`;
       remove child-to-root imports and wildcard re-export chains.
-      Progress: problem/query, axis vectors, immutable source authority, and landmark/picking
-      contracts now have canonical owners; protocol SCC references fell from 135 to 120.
+      The root is a stable explicit export surface, internal imports use canonical owners, and the
+      protocol module graph has zero cycles (down from an 11-module/135-reference SCC).
 
 ## P1
 
@@ -35,10 +35,12 @@ ownership.
 - [ ] Replace scattered `JobStore` implementations with repository, recovery, execution, cleanup,
       and publication collaborators. Keep one canonical composition implementation.
       Progress: `JobRepository` now owns durable records, locking, and projections; `JobExecution`
-      owns all six execution operations; `JobRecovery` owns recovery and reconciliation. Cleanup
-      and publication remain.
+      owns all six execution operations; `JobRecovery` owns recovery and reconciliation; and
+      `JobCleanup` owns cancellation and cleanup. Publication remains.
 - [ ] Replace scattered `FeatureStore` implementations with label, tracking, segment-map, and query
       collaborators. Keep one canonical composition implementation.
+      Progress: `ReviewGateStore` now owns review-cache locking, revision-checked persistence, and
+      evaluated-gate token lifetime/scope. Label, tracking, segment-map, and query owners remain.
 - [x] Move job compatibility, batch admission, and operation use cases out of `jobs/routes` into
       application services returning typed domain errors.
 - [x] Move catalog rescan, publication-change processing, restore, and snapshot persistence out of
