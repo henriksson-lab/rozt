@@ -3,17 +3,18 @@ use crate::api;
 use crate::api::{
     job_artifact_url, BuildCollectionJobPayload, CellposeJobPayload,
     CollectionEmbeddingComputation, CollectionId, CollectionJobEmbedding, CollectionJobSource,
-    DatasetId, EmbeddingId, JobInputSelection, JobLaunchDraft, JobLifecycleState,
-    JobOutputConflictPolicy, JobOutputTarget, JobSummary, LocatorCoordinateSpace,
-    MeasureLabelsJobPayload, ModelTrainingScope, OrthogonalPlane, RegisterMergeJobPayload,
-    RequestedJobResources, RequestedOutputPlacement, SamWholeImageJobPayload, SamWorkArea,
-    StardistJobPayload, TrainSamDecoderJobPayload, UploadCreateRequest, UploadFileSpec,
-    UploadSessionSummary,
+    DatasetId, EmbeddingId, JobInputSelection, JobLifecycleState, JobOutputConflictPolicy,
+    JobOutputTarget, JobSummary, LocatorCoordinateSpace, MeasureLabelsJobPayload,
+    ModelTrainingScope, OrthogonalPlane, RegisterMergeJobPayload, RequestedJobResources,
+    RequestedOutputPlacement, SamWholeImageJobPayload, SamWorkArea, StardistJobPayload,
+    TrainSamDecoderJobPayload, UploadCreateRequest, UploadFileSpec, UploadSessionSummary,
 };
 use crate::app::application::session::Session;
 use crate::app::core::job_support::{
     dataset_ids_from_inputs, format_job_timestamp, job_state_name,
 };
+use crate::app::features::jobs::form_state::JobFormDraftState;
+use crate::app::features::jobs::launch_coordinator::JobLaunchCoordinator;
 use crate::app::services::http_client::{get_route, js_error, post_route, put_route_binary};
 use crate::catalog_choices::{image_dataset_choices, job_kind_for_definition};
 use crate::ui_capabilities::JobFormCapability;
@@ -106,27 +107,6 @@ fn unique_conversion_output_paths(names: &[String], directory: &str) -> bool {
     names
         .iter()
         .all(|name| paths.insert(conversion_output_path(directory, name)))
-}
-
-fn selected_job_output(
-    root: RwSignal<String>,
-    name: RwSignal<String>,
-    replace: RwSignal<bool>,
-) -> JobOutputTarget {
-    let configured_root_id = root.get_untracked();
-    if configured_root_id.is_empty() {
-        JobOutputTarget::default()
-    } else {
-        JobOutputTarget::SeparateDataset {
-            configured_root_id,
-            relative_name: name.get_untracked(),
-            conflict_policy: if replace.get_untracked() {
-                JobOutputConflictPolicy::Replace
-            } else {
-                JobOutputConflictPolicy::Fail
-            },
-        }
-    }
 }
 
 async fn upload_and_submit_conversion_v2(
@@ -439,15 +419,17 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                 .map(|choice| choice.dataset_id.clone())
         })
         .unwrap_or_default();
-    let selected_dataset = RwSignal::new(initial_dataset.clone());
-    let selected_inputs = RwSignal::new(if initial_dataset.is_empty() {
-        Vec::new()
-    } else {
-        vec![initial_dataset.clone()]
-    });
-    let launch_draft = RwSignal::new(None::<JobLaunchDraft>);
-    let launch_error = RwSignal::new(None::<String>);
-    let launch_loading = RwSignal::new(false);
+    let form = JobFormDraftState::new(initial_dataset.clone());
+    let selected_dataset = form.input.selected_dataset;
+    let selected_inputs = form.input.selected_inputs;
+    let output_root = form.output.root;
+    let output_name = form.output.name;
+    let output_replace = form.output.replace;
+    let conversion_files = form.conversion.files;
+    let conversion_file_names = form.conversion.file_names;
+    let conversion_busy = form.conversion.busy;
+    let conversion_progress = form.conversion.progress;
+    let launch = JobLaunchCoordinator::new();
     if !initial_dataset.is_empty() {
         session.refresh_annotation_snapshots(initial_dataset.clone());
     }
@@ -472,9 +454,6 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
     let cellpose_channel = RwSignal::new(0_u32);
     let stardist_result = RwSignal::new("stardist".to_owned());
     let stardist_channel = RwSignal::new(0_u32);
-    let output_root = RwSignal::new(String::new());
-    let output_name = RwSignal::new(String::new());
-    let output_replace = RwSignal::new(false);
     let training_snapshot = RwSignal::new(String::new());
     let training_parent = RwSignal::new(String::new());
     let training_model_id = RwSignal::new("sam-custom".to_owned());
@@ -507,61 +486,34 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
     let collection_umap_pca_dimensions = RwSignal::new(50_usize);
     let collection_embedding_dimensions = RwSignal::new(2_usize);
     let collection_pca_components = RwSignal::new(10_usize);
-    let conversion_files = StoredValue::new_local(Vec::<web_sys::File>::new());
-    let conversion_file_names = RwSignal::new(Vec::<String>::new());
-    let conversion_busy = RwSignal::new(false);
-    let conversion_progress = RwSignal::new(String::new());
     let new_job_kind = session.job_store.form_kind();
     if let Some(launch_id) =
         WorkspaceRoute::parse(&window().location().search().unwrap_or_default()).launch
     {
-        launch_loading.set(true);
         let origin = session.origin.get_untracked();
-        spawn_local(async move {
-            let result = async {
-                let target = api::route_target::<newvolim_api_contracts::endpoints::JobsDraftsGet>(
-                    &origin,
-                    &newvolim_api_contracts::endpoints::JobPath {
-                        id: launch_id.clone(),
-                    },
-                    &newvolim_protocol::NoParameters {},
-                )?;
-                get_route(&target).await
+        launch.load(origin.clone(), launch_id, move |draft| {
+            let dataset_ids = dataset_ids_from_inputs(&draft.inputs);
+            if let Some(kind) = job_kind_for_definition(&draft.definition_id.0) {
+                session.job_store.select_form(kind);
+            } else {
+                launch.fail(format!(
+                    "Job definition {} has no form in this viewer.",
+                    draft.definition_id.0
+                ));
             }
-            .await;
-            match result {
-                Ok(draft) => {
-                    let dataset_ids = dataset_ids_from_inputs(&draft.inputs);
-                    if let Some(kind) = job_kind_for_definition(&draft.definition_id.0) {
-                        session.job_store.select_form(kind);
-                    } else {
-                        launch_error.set(Some(format!(
-                            "Job definition {} has no form in this viewer.",
-                            draft.definition_id.0
-                        )));
-                    }
-                    selected_inputs.set(dataset_ids.clone());
-                    if let Some(first) = dataset_ids.first() {
-                        selected_dataset.set(first.clone());
-                        session.refresh_annotation_snapshots(first.clone());
-                    }
-                    if draft.definition_id.0 == "dataset.register-merge" {
-                        registration_moving.set(dataset_ids.iter().skip(1).cloned().collect());
-                        refresh_registration_channels(
-                            origin.clone(),
-                            dataset_ids,
-                            registration_channels,
-                            registration_channel,
-                            registration_channel_revision,
-                        );
-                    }
-                    launch_draft.set(Some(draft));
-                    launch_loading.set(false);
-                }
-                Err(message) => {
-                    launch_error.set(Some(message.to_string()));
-                    launch_loading.set(false);
-                }
+            form.input.replace_from_launch(dataset_ids.clone());
+            if let Some(first) = dataset_ids.first() {
+                session.refresh_annotation_snapshots(first.clone());
+            }
+            if draft.definition_id.0 == "dataset.register-merge" {
+                registration_moving.set(dataset_ids.iter().skip(1).cloned().collect());
+                refresh_registration_channels(
+                    origin,
+                    dataset_ids,
+                    registration_channels,
+                    registration_channel,
+                    registration_channel_revision,
+                );
             }
         });
     }
@@ -572,9 +524,8 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
             Some(JobFormCapability::Convert | JobFormCapability::Beads)
         ) && output_root.get().is_empty()
         {
-            if let Some(root) = session.job_store.output_roots().get().first() {
-                output_root.set(root.id.clone());
-            }
+            form.output
+                .ensure_root(&session.job_store.output_roots().get());
         }
     });
     view! {
@@ -590,47 +541,18 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                 <label class="new-job-picker"><span>"New job"</span>
                     <select prop:value=move || new_job_kind.get().map(JobFormCapability::key).unwrap_or_default() on:change=move |ev| {
                         let kind = event_target_value(&ev);
-                        if let Some(form) = job_form_for_key(&kind) {
-                            session.job_store.select_form(form);
+                        if let Some(selected_form) = job_form_for_key(&kind) {
+                            session.job_store.select_form(selected_form);
+                            form.select_form(
+                                selected_form,
+                                &session.job_store.output_roots().get_untracked(),
+                                &collection_id.get_untracked(),
+                            );
                         } else {
                             session.job_store.close_form();
                         }
                         if !kind.is_empty() {
                             session.job_store.clear_selection();
-                        }
-                        if kind == "beads" {
-                            if output_root.get_untracked().is_empty() {
-                                if let Some(root) = session.job_store.output_roots().get_untracked().first() {
-                                    output_root.set(root.id.clone());
-                                }
-                            }
-                            output_name.set("bead-analysis.ome.zarr".into());
-                        }
-                        if kind == "register" {
-                            if output_root.get_untracked().is_empty() {
-                                if let Some(root) = session.job_store.output_roots().get_untracked().first() {
-                                    output_root.set(root.id.clone());
-                                }
-                            }
-                            if output_name.get_untracked().is_empty() {
-                                output_name.set("merged_registered.ome.zarr".into());
-                            }
-                        }
-                        if kind == "collection" {
-                            if output_root.get_untracked().is_empty() {
-                                if let Some(root) = session.job_store.output_roots().get_untracked().first() {
-                                    output_root.set(root.id.clone());
-                                }
-                            }
-                            output_name.set(format!("{}.rozt-analysis", collection_id.get_untracked()));
-                        }
-                        if kind == "convert" {
-                            if output_root.get_untracked().is_empty() {
-                                if let Some(root) = session.job_store.output_roots().get_untracked().first() {
-                                    output_root.set(root.id.clone());
-                                }
-                            }
-                            output_name.set(String::new());
                         }
                     }>
                         <option value="">"Choose task…"</option>
@@ -721,11 +643,11 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                     }/>
                 </div>
                 <div class="job-detail">
-                    <Show when=move || launch_loading.get()>
+                    <Show when=move || launch.loading.get()>
                         <div class="job-new-detail"><p class="hint">"Loading selected images…"</p></div>
                     </Show>
-                    <Show when=move || launch_error.get().is_some()>
-                        <div class="error">{move || launch_error.get().unwrap_or_default()}</div>
+                    <Show when=move || launch.error.get().is_some()>
+                        <div class="error">{move || launch.error.get().unwrap_or_default()}</div>
                     </Show>
                     <Show when=move || session.error.get().is_some()>
                         <div class="error job-submission-error" role="alert">
@@ -743,10 +665,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                             <label class="job-wide-field">{move || if matches!(selected_job_form(), Some(JobFormCapability::Beads | JobFormCapability::Measure)) { "Add image" } else { "Dataset" }}
                                 <select on:change=move |ev| {
                                     let dataset = event_target_value(&ev);
-                                    selected_dataset.set(dataset.clone());
-                                    if matches!(new_job_kind.get_untracked(), Some(JobFormCapability::Beads | JobFormCapability::Measure)) && !dataset.is_empty() {
-                                        selected_inputs.update(|inputs| if !inputs.contains(&dataset) { inputs.push(dataset.clone()); });
-                                    }
+                                    form.input.select(dataset.clone(), matches!(new_job_kind.get_untracked(), Some(JobFormCapability::Beads | JobFormCapability::Measure)));
                                     if new_job_kind.get_untracked() == Some(JobFormCapability::Collection) {
                                         collection_sources.update(|sources| {
                                             if let Some(first) = sources.first_mut() { first.dataset = dataset.clone(); }
@@ -778,10 +697,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                                     .map(|choice| choice.label).unwrap_or_else(|| dataset_id.get_value())}
                                                 <button type="button" title="Remove input" on:click=move |_| {
                                                     let id = dataset_id.get_value();
-                                                    selected_inputs.update(|inputs| inputs.retain(|dataset| dataset != &id));
-                                                    if selected_dataset.get_untracked() == id {
-                                                        selected_dataset.set(selected_inputs.get_untracked().first().cloned().unwrap_or_default());
-                                                    }
+                                                    form.input.remove(&id);
                                                 }>"×"</button>
                                             </span>
                                         }
@@ -1015,7 +931,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                             additional_columns: coordinate_names.into_iter().skip(3).collect(),
                                             algorithm: imported.then(|| "external".into()), parameters: None, random_seed: None, computation },
                                         display_recipes: Vec::new(), dataset_display_recipes: Vec::new(),
-                                    }, selected_job_output(output_root, output_name, output_replace));
+                                    }, form.output.target());
                                 }>"Build analysis collection"</button>
                         </div>
                     </Show>
@@ -1154,7 +1070,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                         resolved_channel_indices: None,
                                         level: registration_level.get_untracked(), window: 512, step: 512,
                                         maximum_shift: 64, bspline_grid: 6, bspline_lambda: 0.001, chunk_size: 512,
-                                    }, selected_job_output(output_root, output_name, output_replace));
+                                    }, form.output.target());
                                 }>"Register and merge"</button>
                         </div>
                     </Show>
@@ -1298,7 +1214,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                         overlap: sam_overlap.get_untracked(), minimum_area: sam_minimum_area.get_untracked(),
                                         z_start: sam_z_start.get_untracked().parse().ok(), z_end: sam_z_end.get_untracked().parse().ok(),
                                         review_before_publish: sam_review_before_publish.get_untracked(),
-                                    }, selected_job_output(output_root, output_name, output_replace)); }
+                                    }, form.output.target()); }
                                 }>"Run whole-image SAM"</button>
                         </div>
                     </Show>
@@ -1321,7 +1237,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                         halo: 64, blocks: vec![512,1024,2048], diameter: None,
                                         cellprob_threshold: 0.0, flow_threshold: 0.4, minimum_size: 15,
                                         batch_size: 8, empty_below: 0.0, replace: false,
-                                    }, selected_job_output(output_root, output_name, output_replace)); }
+                                    }, form.output.target()); }
                                 }>"Run Cellpose"</button>
                         </div>
                     </Show>
@@ -1344,7 +1260,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                         halo: 64, blocks: vec![512,1024,2048], low: 0.0, high: 255.0,
                                         probability_threshold: None, nms_threshold: None,
                                         empty_below: 0.0, replace: false,
-                                    }, selected_job_output(output_root, output_name, output_replace)); }
+                                    }, form.output.target()); }
                                 }>"Run StarDist"</button>
                         </div>
                     </Show>
@@ -1367,7 +1283,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                         "analysis.bead-layer-distance",
                                         selected_inputs.get_untracked(),
                                         serde_json::json!({"distanceCapUm":bead_distance_cap.get_untracked(), "stainedEpithelium":bead_stained.get_untracked()}),
-                                        launch_draft.get_untracked(),
+                                        launch.draft.get_untracked(),
                                     );
                                 }>{move || format!("Analyze {} image{}", selected_inputs.get().len(), if selected_inputs.get().len() == 1 { "" } else { "s" })}</button>
                         </div>
@@ -1400,7 +1316,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                             "labels.measure",
                                             selected_inputs.get_untracked(),
                                             payload,
-                                            launch_draft.get_untracked(),
+                                            launch.draft.get_untracked(),
                                         ),
                                         Err(error) => session.fail(format!("Could not serialize measurement job: {error}")),
                                     }
