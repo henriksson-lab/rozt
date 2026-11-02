@@ -1118,27 +1118,27 @@ pub(super) fn app_router(
         .bound_json_route::<endpoints::AnnotationsRoiImport, _, _>(import_annotation_roi)
         .bound_transport_layered_route::<endpoints::AnnotationsLayer, _, _, _>(
             annotation_layer,
-            DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
+            DefaultBodyLimit::max(annotation_store::model::MAX_ANNOTATION_BYTES),
         )
         .bound_transport_layered_route::<endpoints::AnnotationsAdd, _, _, _>(
             add_annotation,
-            DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
+            DefaultBodyLimit::max(annotation_store::model::MAX_ANNOTATION_BYTES),
         )
         .bound_transport_layered_route::<endpoints::AnnotationsLayerDelete, _, _, _>(
             delete_annotation_layer,
-            DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
+            DefaultBodyLimit::max(annotation_store::model::MAX_ANNOTATION_BYTES),
         )
         .bound_transport_layered_route::<endpoints::AnnotationsGeojsonExport, _, _, _>(
             export_annotation_geojson,
-            DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
+            DefaultBodyLimit::max(annotation_store::model::MAX_ANNOTATION_BYTES),
         )
         .bound_transport_layered_route::<endpoints::AnnotationsGeojsonImport, _, _, _>(
             import_annotation_geojson,
-            DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
+            DefaultBodyLimit::max(annotation_store::model::MAX_ANNOTATION_BYTES),
         )
         .bound_transport_layered_route::<endpoints::AnnotationsStateReplace, _, _, _>(
             replace_annotation_state,
-            DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
+            DefaultBodyLimit::max(annotation_store::model::MAX_ANNOTATION_BYTES),
         )
         .bound_json_route::<endpoints::DisplayAnnotationVisibility, _, _>(set_annotation_visibility)
         .bound_json_route::<endpoints::AnnotationsSave, _, _>(save_annotation_layer)
@@ -1147,11 +1147,11 @@ pub(super) fn app_router(
         .bound_json_route::<endpoints::AnnotationsRenest, _, _>(renest_annotation_layer)
         .bound_transport_layered_route::<endpoints::AnnotationsUpdate, _, _, _>(
             update_annotation,
-            DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
+            DefaultBodyLimit::max(annotation_store::model::MAX_ANNOTATION_BYTES),
         )
         .bound_transport_layered_route::<endpoints::AnnotationsDelete, _, _, _>(
             delete_annotation,
-            DefaultBodyLimit::max(annotation_store::MAX_ANNOTATION_BYTES),
+            DefaultBodyLimit::max(annotation_store::model::MAX_ANNOTATION_BYTES),
         )
         .bound_json_route::<endpoints::AnnotationsDetach, _, _>(detach_annotation)
         .bound_json_route::<endpoints::GetSceneSettings, _, _>(dataset_settings)

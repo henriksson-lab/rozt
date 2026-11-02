@@ -9,9 +9,13 @@ use fs2::FileExt;
 use rayon::prelude::*;
 
 use super::{
-    interchange::qupath_geojson, layer::AnnotationLayer, AnnotationDataset,
-    AnnotationLayerDescriptor, MAX_ANNOTATION_BYTES, METADATA_TEMP_ID,
+    interchange::qupath_geojson,
+    layer::AnnotationLayer,
+    model::{AnnotationLayerDescriptor, MAX_ANNOTATION_BYTES},
+    state::AnnotationDataset,
 };
+
+static METADATA_TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub(super) fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path

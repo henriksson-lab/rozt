@@ -18,6 +18,10 @@ use super::{
     binding_cache::AnnotationBindingCache,
     interchange::qupath_geojson,
     layer::AnnotationLayer,
+    model::{
+        validate_annotation, validate_landmark_coordinate_system, AnnotationDatasetKey,
+        AnnotationDisplayItem, MAX_ANNOTATION_BYTES,
+    },
     persistence::{
         atomic_write_file, load_dataset, safe_name, with_retained_annotation_group,
         write_group_metadata_locked, write_roi_group_metadata_locked,
@@ -26,8 +30,7 @@ use super::{
         is_axis_aligned_roi, roi_backend, roi_row_to_annotation, roi_rows_from_csv,
         roi_rows_from_json, roi_rows_from_parquet, table_attributes, RoiScale,
     },
-    validate_annotation, validate_landmark_coordinate_system, AnnotationDataset,
-    AnnotationDatasetKey, AnnotationDisplayItem, MAX_ANNOTATION_BYTES,
+    state::AnnotationDataset,
 };
 
 #[derive(Clone, Default)]

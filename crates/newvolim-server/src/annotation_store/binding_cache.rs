@@ -3,7 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use super::AnnotationDisplayItem;
+use super::model::AnnotationDisplayItem;
 
 #[derive(Default)]
 pub(super) struct AnnotationBindingCache {

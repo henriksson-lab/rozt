@@ -4,7 +4,7 @@ use newvolim_protocol::{AnnotationLayerKind, LandmarkCoordinateSystem};
 use newvolim_scene::authoring::{containing_parent, Annotation};
 use serde::{Deserialize, Serialize};
 
-use super::{
+use super::model::{
     annotation_layer_schema_version, is_descendant, validate_annotation, validate_landmark,
     AnnotationLayerDescriptor,
 };

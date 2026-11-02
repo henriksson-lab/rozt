@@ -1,230 +1,28 @@
-//! Dataset-scoped editable QuPath annotation layers. Edits remain in memory until Save.
-
-use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    fs::{self, File, OpenOptions},
-    io::Write,
-    path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
-    },
-};
-
-use fs2::FileExt;
-use newvolim_portable::session::LocalSession;
-use newvolim_protocol::{AnnotationLayerKind, LandmarkCoordinateSystem};
-use newvolim_protocol::{AnnotationSaveReport, RoiSaveReport, RoiTableSummary};
-use newvolim_scene::{
-    authoring::{containing_parent, Annotation},
-    Annotation as SceneAnnotation,
-};
-use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
-
-use crate::session_store::SessionStore;
+//! Dataset-scoped editable annotation storage.
 
 mod anndata;
-pub(crate) mod interchange;
-mod roi_model;
-
-use interchange::qupath_geojson;
-
-use roi_model::RoiRow;
-
-pub(crate) const MAX_ANNOTATION_BYTES: usize = 128 * 1024 * 1024;
-
-pub(crate) mod layer;
-use layer::AnnotationLayer;
-
-pub(super) const fn annotation_layer_schema_version() -> u32 {
-    1
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct AnnotationLayerDescriptor {
-    pub(super) kind: AnnotationLayerKind,
-    pub(super) schema_version: u32,
-    pub(super) dataset_id: String,
-    pub(super) source_revision: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) coordinate_system: Option<LandmarkCoordinateSystem>,
-}
-
-pub(super) fn is_descendant(items: &[Annotation], child: u64, ancestor: u64) -> bool {
-    let mut current = Some(child);
-    for _ in 0..items.len() {
-        current = current
-            .and_then(|id| items.iter().find(|item| item.id == id))
-            .and_then(|item| item.parent);
-        if current == Some(ancestor) {
-            return true;
-        }
-        if current.is_none() {
-            break;
-        }
-    }
-    false
-}
-
-pub(super) fn validate_annotation(item: &Annotation) -> Result<(), String> {
-    if let Some(newvolim_protocol::AnnotationSemantic::Graph(graph)) = &item.semantic {
-        graph.validate()?;
-        if item.dense_region || item.stroke_width.is_some() {
-            return Err(
-                "trace graphs are network geometry, not dense regions or pixel-supervision strokes"
-                    .into(),
-            );
-        }
-    }
-    let mut count = 0;
-    let mut valid = true;
-    item.geometry.for_each_point(&mut |point| {
-        count += 1;
-        valid &= point.iter().all(|coordinate| coordinate.is_finite());
-    });
-    let limit = if matches!(
-        item.semantic,
-        Some(newvolim_protocol::AnnotationSemantic::Graph(_))
-    ) {
-        2_000_000
-    } else {
-        65_536
-    };
-    if !valid || count == 0 || count > limit {
-        return Err(
-            "annotation coordinates must be finite and within the annotation point budget".into(),
-        );
-    }
-    if item
-        .stroke_width
-        .is_some_and(|width| !width.is_finite() || width <= 0.0)
-    {
-        return Err("stroke width must be positive and finite".into());
-    }
-    if item.measurements.values().any(|value| !value.is_finite()) {
-        return Err("measurements must be finite".into());
-    }
-    Ok(())
-}
-
-pub(super) fn validate_landmark(
-    landmark: &newvolim_protocol::LandmarkData,
-    layer_coordinate_system: Option<&LandmarkCoordinateSystem>,
-) -> Result<(), String> {
-    let coordinates: &[f64] = match &landmark.position {
-        newvolim_protocol::LandmarkPosition::D2 { coordinates } => coordinates,
-        newvolim_protocol::LandmarkPosition::D3 { coordinates } => coordinates,
-    };
-    if coordinates.iter().any(|value| !value.is_finite()) {
-        return Err("landmark coordinates must be finite".into());
-    }
-    validate_landmark_coordinate_system(&landmark.coordinate_system)?;
-    if landmark.coordinate_system.axes.len() != coordinates.len() {
-        return Err("landmark coordinate axes and units must match its dimensionality".into());
-    }
-    if let Some(expected) = layer_coordinate_system {
-        if expected != &landmark.coordinate_system {
-            return Err("landmark coordinate system differs from its layer".into());
-        }
-    }
-    if landmark.confidence.is_some_and(|value| !value.is_finite()) {
-        return Err("landmark confidence must be finite".into());
-    }
-    Ok(())
-}
-
-pub(super) fn validate_landmark_coordinate_system(
-    coordinate_system: &LandmarkCoordinateSystem,
-) -> Result<(), String> {
-    use newvolim_protocol::Axis3;
-
-    if coordinate_system.id.trim().is_empty()
-        || coordinate_system.dataset_id.trim().is_empty()
-        || coordinate_system.source_revision.trim().is_empty()
-    {
-        return Err("landmark coordinate-system identity and source revision are required".into());
-    }
-    if coordinate_system.units.len() != coordinate_system.axes.len()
-        || !matches!(
-            coordinate_system.axes.as_slice(),
-            [Axis3::X, Axis3::Y] | [Axis3::X, Axis3::Y, Axis3::Z]
-        )
-    {
-        return Err("landmark coordinate systems must declare canonical XY or XYZ axes and one unit per axis".into());
-    }
-    Ok(())
-}
-
-#[derive(Default)]
-struct AnnotationDataset {
-    layers: Vec<AnnotationLayer>,
-    next_layer_id: u64,
-    revision: u64,
-}
-
-pub(crate) type AnnotationDisplayItem = (
-    SceneAnnotation,
-    bool,
-    Option<bool>,
-    newvolim_protocol::ImageAnnotationOwner,
-);
-
 mod binding_cache;
-use binding_cache::AnnotationBindingCache;
-
+pub(crate) mod interchange;
+pub(crate) mod layer;
+pub(crate) mod model;
 pub(crate) mod owner;
-#[cfg(test)]
-use owner::AnnotationStore;
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct AnnotationDatasetKey {
-    dataset: newvolim_protocol::CanonicalDatasetId,
-    canonical_root: PathBuf,
-    publication: newvolim_protocol::PinnedDatasetVersion,
-    source_revision: String,
-}
-
-impl AnnotationDatasetKey {
-    fn new(authority: &SessionStore, _dataset: &str, root: &Path) -> Result<Self, String> {
-        let canonical_root = root
-            .canonicalize()
-            .map_err(|error| format!("resolve annotation root {}: {error}", root.display()))?;
-        let dataset = crate::dataset_identity::stable_dataset_id(&canonical_root)?;
-        let (publication, source_revision) = authority.source_authority(dataset.as_str(), root)?;
-        Ok(Self {
-            dataset,
-            canonical_root,
-            publication,
-            source_revision,
-        })
-    }
-}
-
-mod roi;
-use roi::is_axis_aligned_roi;
-use roi::roi_backend;
-use roi::roi_row_to_annotation;
-use roi::roi_rows_from_csv;
-use roi::roi_rows_from_json;
-use roi::roi_rows_from_parquet;
-use roi::table_attributes;
-use roi::RoiScale;
-
-static METADATA_TEMP_ID: AtomicU64 = AtomicU64::new(1);
-
 mod persistence;
-use persistence::atomic_write_file;
-use persistence::load_dataset;
-use persistence::safe_name;
-use persistence::with_retained_annotation_group;
-use persistence::write_group_metadata_locked;
-use persistence::write_roi_group_metadata_locked;
+mod roi;
+mod roi_model;
+mod state;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::{collections::HashSet, fs};
+
+    use super::{
+        layer::AnnotationLayer,
+        model::{AnnotationDatasetKey, MAX_ANNOTATION_BYTES},
+        owner::AnnotationStore,
+        persistence::load_dataset,
+        roi::{roi_backend, roi_row_to_annotation, RoiScale},
+        roi_model::RoiRow,
+    };
     use newvolim_scene::authoring::{Geometry, Plane};
 
     #[test]
