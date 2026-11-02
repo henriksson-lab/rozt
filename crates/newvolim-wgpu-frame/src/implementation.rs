@@ -13,77 +13,14 @@ use newvolim_render::{
 use newvolim_scene::{LayerId, LayerTransform};
 use std::{sync::mpsc, time::Instant};
 
-const PAGE_COUNT: u32 = 4;
-const PAGE_BYTES: u64 = 4 * 1024 * 1024;
-const OFFSET_BITS: u32 = 20;
-const PAGE_WORDS: usize = PAGE_BYTES as usize / std::mem::size_of::<u32>();
-/// The first scene pass has a fixed work bound per physical camera ray. Inputs that exceed it
-/// must choose a coarser level or a smaller admitted region rather than silently truncating.
-pub const MAX_PORTABLE_SCENE_RAY_STEPS: u32 = 4_096;
-/// Four admitted layers can each retain four independently transferred channels. This is a
-/// record-table limit, not an implicit promise that their payloads evade the shared four-page
-/// residency bound.
-pub const MAX_PORTABLE_SCENE_CHANNELS: usize = PAGE_COUNT as usize * PAGE_COUNT as usize;
-
-/// Exact storage-buffer and uniform uploads consumed by the bounded scene compute pass. Keeping
-/// this packet host-testable prevents its layer/channel ordinal mapping from becoming shader-only
-/// behaviour.
-#[derive(Debug, PartialEq)]
-pub struct PortableSceneGpuPacket {
-    pub config: [u32; 264],
-    pub page_table: Vec<u32>,
-    pub rays: Vec<u32>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct TransferFunction {
-    color_linear: [f32; 3],
-    color_srgb: [u8; 3],
-    window: [f32; 2],
-    opacity: f32,
-    inverted: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RayAxis {
-    Z,
-    Y,
-    X,
-}
-
-impl RayAxis {
-    fn parse(value: &str) -> Result<Self, String> {
-        match value {
-            "z" | "Z" => Ok(Self::Z),
-            "y" | "Y" => Ok(Self::Y),
-            "x" | "X" => Ok(Self::X),
-            _ => Err(format!("--axis must be x, y, or z; got {value:?}")),
-        }
-    }
-
-    pub fn output_dimensions(self, [width, height, depth]: [usize; 3]) -> [usize; 2] {
-        match self {
-            Self::Z => [width, height],
-            Self::Y => [width, depth],
-            Self::X => [height, depth],
-        }
-    }
-
-    fn shader_value(self) -> u32 {
-        match self {
-            Self::Z => 0,
-            Self::Y => 1,
-            Self::X => 2,
-        }
-    }
-}
-
-mod cli;
-#[cfg(test)]
-use cli::parse_arguments;
-pub use cli::run;
-
-mod source;
+pub(crate) mod common;
+use common::{
+    buffer_entry, bytes_of_u32, srgb_to_linear, storage_buffer, storage_layout, uniform_layout,
+    ProjectionChannel, TransferFunction, PAGE_BYTES, PAGE_COUNT,
+};
+pub use common::{
+    PortableSceneGpuPacket, RayAxis, MAX_PORTABLE_SCENE_CHANNELS, MAX_PORTABLE_SCENE_RAY_STEPS,
+};
 
 pub fn render_portable_draw(
     input: &NativePortableDrawInput,
@@ -387,11 +324,6 @@ pub fn render_portable_scene_camera_draw(
     })
 }
 
-struct ProjectionChannel {
-    voxels: Vec<u16>,
-    transfer: TransferFunction,
-}
-
 mod scene_packet;
 pub use scene_packet::{
     pack_portable_scene_channels, pack_portable_scene_layers, portable_scene_ray_ranges,
@@ -454,7 +386,7 @@ fn portable_volume_u16_channels(
         .collect()
 }
 
-fn direct_volume_input(
+pub(crate) fn direct_volume_input(
     voxels: &[u16],
     dimensions_xyz: [usize; 3],
     transfer: TransferFunction,
@@ -497,97 +429,21 @@ fn direct_volume_input(
     .map_err(|error| error.to_string())
 }
 
-fn srgb_to_linear(value: f32) -> f32 {
-    if value <= 0.04045 {
-        value / 12.92
-    } else {
-        ((value + 0.055) / 1.055).powf(2.4)
-    }
-}
-
 /// Length in physical coordinate-system units travelled by one axis-aligned voxel step. The
 /// raw v3 reader is deliberately three-dimensional; composing the NGFF affine here means the
 /// depth attachment stays valid for anisotropic data and for a rotated physical coordinate frame.
-mod gpu;
+pub(crate) mod gpu;
 pub use gpu::RenderedProjection;
-use gpu::{render_projection, render_projection_channels, ProjectionRequest, RenderTiming};
+use gpu::{render_projection_channels, ProjectionRequest, RenderTiming};
 
-mod encoding;
+pub(crate) mod encoding;
 #[cfg(test)]
 use encoding::half_to_f32;
 pub use encoding::{encode_pfm, encode_pgm, encode_ppm};
 use encoding::{linear_to_srgb_byte, unpack_f16_pair};
 
-fn bytes_of_u32(values: &[u32]) -> Vec<u8> {
-    values
-        .iter()
-        .flat_map(|value| value.to_ne_bytes())
-        .collect()
-}
-
-fn pack_page_location(offset: usize) -> u32 {
-    let page = offset / PAGE_WORDS;
-    let page_offset = offset % PAGE_WORDS;
-    debug_assert!(page < PAGE_COUNT as usize);
-    ((page as u32) << OFFSET_BITS) | page_offset as u32
-}
-
-fn storage_buffer(
-    device: &wgpu::Device,
-    label: &'static str,
-    values: &[u32],
-    copy_src: bool,
-) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: (values.len() * 4) as u64,
-        usage: wgpu::BufferUsages::STORAGE
-            | wgpu::BufferUsages::COPY_DST
-            | if copy_src {
-                wgpu::BufferUsages::COPY_SRC
-            } else {
-                wgpu::BufferUsages::empty()
-            },
-        mapped_at_creation: false,
-    })
-}
-
-fn storage_layout(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
-}
-fn uniform_layout(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
-}
-fn buffer_entry<'a>(binding: u32, buffer: &'a wgpu::Buffer) -> wgpu::BindGroupEntry<'a> {
-    wgpu::BindGroupEntry {
-        binding,
-        resource: buffer.as_entire_binding(),
-    }
-}
-
 mod shader;
 use shader::SCENE_SHADER;
-
-#[cfg(test)]
-use source::{open_source, physical_ray_step, resolve_level, transfer_function, SourceArgument};
 
 #[cfg(test)]
 mod tests;

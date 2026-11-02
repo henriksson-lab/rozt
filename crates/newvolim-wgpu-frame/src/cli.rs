@@ -1,11 +1,13 @@
-use super::encoding::{encode_pfm, encode_pgm, encode_ppm};
-use super::source::{
+use crate::cli_source::{
     open_source, physical_ray_step, resolve_level, source_description, transfer_function,
     SourceArgument,
 };
-use super::{
-    direct_volume_input, render_portable_draw, render_projection, ProjectionRequest, RayAxis,
-    PAGE_BYTES, PAGE_COUNT, PAGE_WORDS,
+use crate::implementation::{
+    common::{RayAxis, PAGE_BYTES, PAGE_COUNT, PAGE_WORDS},
+    direct_volume_input,
+    encoding::{encode_pfm, encode_pgm, encode_ppm},
+    gpu::{render_projection, ProjectionRequest},
+    render_portable_draw,
 };
 use newvolim_io::read_v3_raw_u16_volume;
 use newvolim_render::{

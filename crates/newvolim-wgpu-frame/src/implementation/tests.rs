@@ -1,5 +1,10 @@
 // rust-refactor: test-only
 use super::*;
+use crate::cli::parse_arguments;
+use crate::cli_source::{
+    open_source, physical_ray_step, resolve_level, transfer_function, SourceArgument,
+};
+use std::path::PathBuf;
 #[test]
 fn parses_local_frame_command_and_encodes_pgm() {
     let arguments = parse_arguments(

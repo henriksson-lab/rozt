@@ -1,23 +1,23 @@
-use super::encoding::{linear_to_srgb_byte, unpack_f16_pair};
-use super::shader::SHADER;
-use super::{
+use super::common::{
     buffer_entry, bytes_of_u32, pack_page_location, storage_buffer, storage_layout, uniform_layout,
     ProjectionChannel, RayAxis, TransferFunction, PAGE_BYTES, PAGE_COUNT, PAGE_WORDS,
 };
+use super::encoding::{linear_to_srgb_byte, unpack_f16_pair};
+use super::shader::SHADER;
 use newvolim_render::NativePortableDrawInput;
 use std::{sync::mpsc, time::Instant};
 
-pub(super) struct ProjectionRequest<'a> {
-    pub(super) axis: RayAxis,
-    pub(super) ray_step: f32,
-    pub(super) transfer: TransferFunction,
-    pub(super) annotation_words: &'a [u32],
-    pub(super) camera_rays: Option<&'a [newvolim_render::PortableCameraRay]>,
-    pub(super) frame_extent: Option<[usize; 2]>,
-    pub(super) warm_iterations: u32,
+pub(crate) struct ProjectionRequest<'a> {
+    pub(crate) axis: RayAxis,
+    pub(crate) ray_step: f32,
+    pub(crate) transfer: TransferFunction,
+    pub(crate) annotation_words: &'a [u32],
+    pub(crate) camera_rays: Option<&'a [newvolim_render::PortableCameraRay]>,
+    pub(crate) frame_extent: Option<[usize; 2]>,
+    pub(crate) warm_iterations: u32,
 }
 
-pub(super) fn render_projection(
+pub(crate) fn render_projection(
     voxels: &[u16],
     dimensions_xyz: [usize; 3],
     request: ProjectionRequest<'_>,
@@ -423,23 +423,23 @@ pub struct RenderedProjection {
     pub pixels: Vec<u8>,
     pub rgba: Vec<[u8; 4]>,
     pub ray_distances: Vec<f32>,
-    pub(super) timing: RenderTiming,
+    pub(crate) timing: RenderTiming,
 }
 
 /// Cold-path timing boundaries plus optional completed warm dispatches. The warm series reuses
 /// the device, pipeline, bind group, and uploaded pages, but deliberately omits readback.
-pub(super) struct RenderTiming {
-    pub(super) adapter_device_ms: f64,
-    pub(super) setup_upload_ms: f64,
-    pub(super) dispatch_readback_ms: f64,
-    pub(super) warm_iterations: u32,
-    pub(super) warm_dispatch_ms: f64,
+pub(crate) struct RenderTiming {
+    pub(crate) adapter_device_ms: f64,
+    pub(crate) setup_upload_ms: f64,
+    pub(crate) dispatch_readback_ms: f64,
+    pub(crate) warm_iterations: u32,
+    pub(crate) warm_dispatch_ms: f64,
 }
 
 impl RenderTiming {
     /// Stable, dependency-free JSON for repeated local benchmark collection. Values are cold
     /// phase timings in milliseconds, while frame dimensions document the exact workload.
-    pub(super) fn as_json(&self, load_ms: f64, width: usize, height: usize) -> String {
+    pub(crate) fn as_json(&self, load_ms: f64, width: usize, height: usize) -> String {
         format!(
             concat!(
                 "{{\"kind\":\"newvolim-native-wgpu-frame\",",

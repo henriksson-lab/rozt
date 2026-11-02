@@ -1,4 +1,4 @@
-use super::{
+use super::common::{
     pack_page_location, srgb_to_linear, PortableSceneGpuPacket, MAX_PORTABLE_SCENE_CHANNELS,
     MAX_PORTABLE_SCENE_RAY_STEPS, PAGE_COUNT, PAGE_WORDS,
 };

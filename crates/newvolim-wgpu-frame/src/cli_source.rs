@@ -1,4 +1,6 @@
-use super::{srgb_to_linear, RayAxis, TransferFunction, PAGE_BYTES, PAGE_COUNT};
+use crate::implementation::common::{
+    srgb_to_linear, RayAxis, TransferFunction, PAGE_BYTES, PAGE_COUNT,
+};
 use newvolim_io::{
     level_transform, read_source_array_info, read_source_dataset_metadata, DatasetReadSource,
     LocalSourcePolicy, RemoteSourcePolicy, S3SourcePolicy, SourceRegistry, MAX_REMOTE_ASSET_BYTES,
@@ -6,7 +8,7 @@ use newvolim_io::{
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum SourceArgument {
+pub(crate) enum SourceArgument {
     Local(PathBuf),
     Https {
         root: String,
@@ -20,7 +22,7 @@ pub(super) enum SourceArgument {
     },
 }
 
-pub(super) fn transfer_function(
+pub(crate) fn transfer_function(
     source: &dyn DatasetReadSource,
 ) -> Result<TransferFunction, String> {
     let metadata = read_source_dataset_metadata(source).map_err(|error| {
@@ -69,7 +71,7 @@ pub(super) fn parse_srgb_hex_bytes(value: &str) -> Option<[u8; 3]> {
 /// and headless callers can submit the exact packet admitted by `newvolim-render`, including its
 /// annotation stream, without serializing it through a command-line-only format.
 
-pub(super) fn physical_ray_step(
+pub(crate) fn physical_ray_step(
     source: &dyn DatasetReadSource,
     level_path: &str,
     axis: RayAxis,
@@ -123,7 +125,7 @@ pub(super) fn physical_ray_step(
     Ok(step as f32)
 }
 
-pub(super) fn open_source(source: &SourceArgument) -> Result<Box<dyn DatasetReadSource>, String> {
+pub(crate) fn open_source(source: &SourceArgument) -> Result<Box<dyn DatasetReadSource>, String> {
     let local_roots = match source {
         SourceArgument::Local(root) => vec![root
             .parent()
@@ -175,7 +177,7 @@ pub(super) fn source_description(source: &SourceArgument) -> String {
 
 /// Resolve `--level auto` to the finest declared level whose uncompressed uint16 payload fits
 /// the fixed portable page pool. Explicit paths retain their exact caller-selected meaning.
-pub(super) fn resolve_level(
+pub(crate) fn resolve_level(
     source: &dyn DatasetReadSource,
     requested: &str,
 ) -> Result<String, String> {
