@@ -1,10 +1,10 @@
 //! Durable SAM work-area and editable-mask use cases.
 
 use super::{SamContext, SamError};
-use crate::{
+use newvolim_protocol::SamMaskPatch;
+use newvolim_protocol::{
     SamMaskSessionCreate, SamMaskSessionState, SamWorkArea, SamWorkAreaCreate, SamWorkAreaUpdate,
 };
-use newvolim_protocol::SamMaskPatch;
 
 pub(crate) fn list(
     context: &SamContext,

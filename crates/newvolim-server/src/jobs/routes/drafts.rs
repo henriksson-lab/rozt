@@ -8,7 +8,10 @@ use newvolim_protocol::{
     PatchJobLaunchDraftRequest,
 };
 
-use crate::{auth_store::Identity, bounded_storage, http::error::CanonicalApiError, AppState};
+use crate::{
+    app_state::AppState, auth_store::Identity, http::error::CanonicalApiError,
+    server_services::bounded_storage,
+};
 
 use crate::jobs::application::compatibility::{
     pin_current_dataset_versions, CompatibilityError, CompatibilityErrorKind,

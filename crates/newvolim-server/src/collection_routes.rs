@@ -1,14 +1,25 @@
-use super::{
-    endpoints, header, object_table_revision, portable_xy_crop_rgba, protocol_metadata_document,
-    resolved_image_group, scoped_blocking, AppState, AxumPath, BinaryRouteResponse,
-    CanonicalApiError, CatalogScanMode, ChannelStateInput, HeaderValue, Json, LocalSession, Query,
-    State, StatusCode,
-};
 use crate::catalog::lifecycle::context::CatalogContext;
 use crate::catalog::lifecycle::snapshot::persist_catalog_generation;
 use crate::catalog::routes::catalog_service;
 use crate::collection_store::CollectionQueryEngine;
-use newvolim_portable::routes::ChannelStateInputExt;
+use crate::{
+    app_state::AppState,
+    dataset::metadata::{protocol_metadata_document, resolved_image_group},
+    http::{error::CanonicalApiError, response::BinaryRouteResponse},
+    server_services::scoped_blocking,
+    view_routes::object_table_revision,
+};
+use axum::{
+    extract::{Path as AxumPath, Query, State},
+    http::{header, HeaderValue, StatusCode},
+    Json,
+};
+use newvolim_api_contracts::endpoints;
+use newvolim_portable::{
+    routes::{portable_xy_crop_rgba, ChannelStateInput, ChannelStateInputExt},
+    session::LocalSession,
+};
+use newvolim_protocol::CatalogScanMode;
 
 pub(super) async fn list_collections(
     State(state): State<AppState>,

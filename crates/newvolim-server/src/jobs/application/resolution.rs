@@ -7,8 +7,8 @@ use newvolim_protocol::{
 use sha2::{Digest, Sha256};
 
 use super::compatibility::{compatibility_for, CompatibilityError, CompatibilityErrorKind};
+use crate::app_state::AppState;
 use crate::jobs::admission::resolve_submission;
-use crate::AppState;
 
 fn compatibility_submission(
     state: &AppState,

@@ -1,10 +1,21 @@
+use crate::app_state::AppState;
+use crate::catalog::discovery::zarr_asset_path;
 use crate::http::limits::MAX_ZARR_ASSET_BYTES;
-use crate::{
-    endpoints, header, portable_plane_line_profile, portable_xy_crop_rgba, scoped_blocking,
-    zarr_asset_path, AppState, AxumPath, BinaryRouteResponse, CanonicalApiError, HashSet,
-    HeaderValue, Json, LocalSession, OrthogonalPlane, Query, State, StatusCode, TileDisplayRecipe,
+use crate::http::{error::CanonicalApiError, response::BinaryRouteResponse};
+use crate::server_services::scoped_blocking;
+use axum::{
+    extract::{Path as AxumPath, Query, State},
+    http::{header, HeaderValue, StatusCode},
+    Json,
 };
+use newvolim_api_contracts::endpoints;
 use newvolim_portable::routes::ChannelStateInputExt;
+use newvolim_portable::{
+    routes::{portable_plane_line_profile, portable_xy_crop_rgba},
+    session::LocalSession,
+};
+use newvolim_protocol::{OrthogonalPlane, TileDisplayRecipe};
+use std::collections::HashSet;
 
 pub(crate) const XY_TILE_EDGE: u32 = 512;
 

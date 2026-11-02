@@ -1,10 +1,16 @@
+use crate::app_state::AppState;
 use crate::features::store::FeatureStore;
-use crate::{
-    endpoints, scoped_blocking, AppState, AxumPath, CanonicalApiError, Json, Path, Query, State,
-    StatusCode,
+use crate::http::error::CanonicalApiError;
+use crate::server_services::scoped_blocking;
+use axum::{
+    extract::{Path as AxumPath, Query, State},
+    http::StatusCode,
+    Json,
 };
+use newvolim_api_contracts::endpoints;
 use newvolim_protocol as tracking;
 use newvolim_protocol as features;
+use std::path::Path;
 
 /// Run a feature-store call for a dataset's feature root on the blocking pool, answering its
 /// error as `400 Bad Request` (or `404` when `not_found`).

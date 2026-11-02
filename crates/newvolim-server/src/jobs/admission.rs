@@ -9,13 +9,13 @@ use newvolim_protocol::{
 use sha2::{Digest, Sha256};
 
 use crate::annotation_store::AnnotationLayer;
+use crate::app_state::AppState;
 use crate::dataset::metadata::{protocol_metadata_document, resolved_image_group};
 use crate::http::error::CanonicalApiError;
 use crate::jobs::application::compatibility::compatibility_for;
 use crate::jobs::store::JobStore;
 use crate::server_services::bounded_storage;
 use crate::view_routes::object_table_revision;
-use crate::AppState;
 
 /// The immutable result of definition evaluation.  No scheduler or persistence code is allowed
 /// to rediscover inputs from the JSON payload: it consumes this value verbatim.  Keeping the

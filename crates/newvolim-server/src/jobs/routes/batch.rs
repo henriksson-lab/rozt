@@ -7,13 +7,13 @@ use axum::{
 };
 use newvolim_protocol::{JobBatchSubmission, JobBatchSubmissionResult, JobBatchSummary};
 
+use crate::app_state::AppState;
 use crate::auth_store::Identity;
 use crate::http::error::CanonicalApiError;
 use crate::jobs::application::batch::{
     cancel_job_batch as cancel_batch, submit_job_batch as submit_batch, summarize_batch,
     BatchError, BatchErrorKind,
 };
-use crate::AppState;
 
 fn batch_error_to_api(error: BatchError) -> CanonicalApiError {
     let status = match error.kind {

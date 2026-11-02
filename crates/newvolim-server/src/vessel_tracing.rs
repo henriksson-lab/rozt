@@ -1,5 +1,12 @@
 //! Read-only bounded source-grid tracing adapter. Numerical work lives in Blockflow.
-use super::{scoped_blocking, AppState, AxumPath, CanonicalApiError, Json, State, StatusCode};
+use crate::{
+    app_state::AppState, http::error::CanonicalApiError, server_services::scoped_blocking,
+};
+use axum::{
+    extract::{Path as AxumPath, State},
+    http::StatusCode,
+    Json,
+};
 use blockflow::ops::vessel_trace::{
     candidate_branches, fit_paths_with_required_points, trace_with_required_points,
     wall_supported_mask, RequiredPoint, TraceConfig,

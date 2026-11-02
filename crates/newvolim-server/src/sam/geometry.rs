@@ -1,6 +1,6 @@
 //! Prompt geometry independent of HTTP transport and model execution.
 
-use crate::{SamPreviewRequest, SamPromptSet};
+use newvolim_protocol::{SamPreviewRequest, SamPromptSet};
 
 pub(crate) fn prompt_bounds(request: &SamPreviewRequest) -> Option<[f64; 4]> {
     prompt_bounds_for(&request.prompts)

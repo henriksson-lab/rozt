@@ -1,5 +1,6 @@
-use crate::{dataset_identity, HashMap, PathBuf};
+use crate::dataset_identity;
 use newvolim_protocol::CanonicalDatasetId;
+use std::{collections::HashMap, path::PathBuf};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CatalogIdentityIndex {

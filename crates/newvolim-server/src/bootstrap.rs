@@ -1,80 +1,172 @@
-use super::{
-    add_annotation, add_dataset_layer, annotation_layer, annotation_layers, annotation_projection,
-    annotation_roi_tables, annotation_store, append_upload, approve_job_review, auth_gate,
-    auth_guest_login, auth_login, auth_logout, auth_policy, auth_session, auth_store,
-    browser_scene_chunks, browser_scene_plan, browser_source_chunks, browser_source_plan,
-    cancel_job, cancel_job_batch, catalog_scan_status, catalog_service, clear_completed_jobs,
-    clear_job, clear_physical_objects, clear_sam_work_area, compatible_job_definitions,
-    complete_upload, create_annotation_layer, create_annotation_snapshot, create_bookmark,
-    create_catalog_directory, create_job_launch_draft, create_movie, create_sam_mask_session,
-    create_sam_work_area, create_upload, dataset_channels, dataset_features,
-    dataset_image_descriptor, dataset_image_group, dataset_image_metadata,
-    dataset_instance_overlays, dataset_label_plane_ids, dataset_label_review,
-    dataset_label_review_item, dataset_label_value, dataset_lineage_annotations,
-    dataset_list_entries, dataset_object_export, dataset_object_gate_evaluate,
-    dataset_object_gate_plot, dataset_object_item, dataset_object_markers, dataset_object_review,
-    dataset_object_row, dataset_objects, dataset_plane_profile, dataset_region_counts,
-    dataset_segment_info, dataset_segment_map, dataset_segmentation_trash, dataset_settings,
-    dataset_thumbnail, dataset_tracking_band, dataset_tracking_lineage, dataset_tracking_overview,
-    dataset_tracking_resolve, dataset_tracking_series, dataset_tracking_series_batch,
-    dataset_tracking_track, dataset_tracking_trails, delete_annotation, delete_annotation_layer,
-    delete_bookmark, delete_job_launch_draft, delete_movie, delete_sam_mask_session,
-    delete_sam_work_area, delete_upload, detach_annotation, detach_dataset_fragment,
-    edit_physical_object, endpoints, export_annotation_geojson, frame_socket,
-    get_annotation_snapshot, get_bookmark, get_collection, get_collection_embedding,
-    get_collection_object_crop, get_job_launch_draft, get_model_preview_artifact, get_movie,
-    get_plate, get_sam_work_area, get_sam_work_area_preview, get_shared_view, get_upload, header,
-    health, hydrate_dataset_metadata, import_annotation_geojson, import_annotation_roi,
-    import_physical_objects, instance_annotation_layers, instance_annotation_owners,
-    invalidate_dataset, isolate_view_recipe, job_artifact, job_batch_summary,
-    job_definition_compatibility, job_definitions, job_detail, job_events, job_label_preview,
-    job_label_preview_plane_tile, job_label_preview_tile, job_output_roots, job_progress,
-    job_projection, job_projection_notifications, job_stderr, job_stdout, landmark_surface_pick,
-    list_annotation_snapshots, list_bookmarks, list_catalog_directories, list_collections,
-    list_datasets, list_jobs, list_models, list_movies, list_plates, list_sam_work_areas,
-    list_shared_views, lookup_collection_objects, merge_dataset_segments, move_catalog_datasets,
-    move_dataset_layer, movie_keyframe_thumbnail, mpsc, mutate_dataset_label_review,
-    mutate_dataset_lineage_annotations, mutate_dataset_object_review,
-    mutate_dataset_object_review_from_gate, mutate_dataset_tracking, paint_dataset_label,
-    parse_catalog_sources, parse_dataset_registry, parse_job_output_roots, patch_dataset_metadata,
-    patch_job_launch_draft, patch_sam_mask_session, pause_job, physical_objects,
-    query_collection_embedding, query_collection_histogram, read_zarr_asset,
-    redo_dataset_segment_map, refresh_collection_metadata, refresh_dataset_metadata_catalog,
-    reject_job_review, remove_dataset_layer, remove_physical_object, render_dispatcher,
-    render_frame, renest_annotation_layer, replace_annotation_state,
-    replace_dataset_image_metadata, rescan_collections, rescan_datasets,
-    restore_dataset_segmentation, restore_image_comparison, restore_persisted_catalog, resume_job,
-    retire_source_stream, retry_job, retry_job_cleanup, revoke_shared_view, sam_accept,
-    sam_cancel_propagation, sam_commit_propagation, sam_correct_propagation, sam_preview,
-    sam_propagation_slice, sam_propagation_status, sam_start_propagation, save_annotation_layer,
-    save_annotation_roi, save_annotation_to, set_annotation_visibility, set_dataset_channel,
-    set_dataset_image_display_state, set_dataset_layer_placement, set_dataset_layer_transform,
-    set_dataset_layer_visibility, set_dataset_settings, set_model_alias, set_model_archived,
-    share_bookmark, share_current_view, split_dataset_segment, submit_job, submit_job_batch,
-    trash_dataset_segmentation, undo_dataset_segment_map, unique_catalog_source_id,
-    update_annotation, update_bookmark, update_movie, update_sam_work_area, vessel_tracing,
-    with_overlay_entries, AnnotationSnapshotStore, AnnotationStore, AppState, Arc, Args, AtomicU64,
-    AuthMode, AuthStore, BaseModelRuntime, CatalogIndex, CatalogScanCoordinator, CatalogScanMode,
-    CatalogSourceConfig, CheckpointDigestCache, CollectionCatalog, Command, CompressionLayer,
-    CompressionLevel, CorsLayer, DatasetId, DatasetPixels, DatasetVersionStore, DefaultBodyLimit,
-    Duration, FeatureStore, GuestCommand, HashMap, HashSet, HeaderName, HeaderValue,
-    JobBackendChoice, LiveCatalogSnapshot, LocalSourcePolicy, Method, ModelCatalog,
-    ModelJobConfig, MovieStore, PalaceNativeConfig, Path, PathBuf, PersistedCatalogSnapshot,
-    PlateCatalog, RegistryConfig, Router, RwLock, Sam2Variant, SamMaskStore, SamWorker,
-    SegmentationModelRevision, ServeDir, SessionStore, SetResponseHeaderLayer, SlurmBackendConfig,
-    UploadStore, UserCommand, ViewStore, MAX_SAM_MASK_PATCH_BYTES, UPLOAD_CHUNK_SIZE,
-};
 use crate::catalog::identity_index::CatalogIdentityIndex;
+use crate::catalog::index::CatalogIndex;
 use crate::catalog::lifecycle::context::CatalogContext;
 use crate::catalog::lifecycle::scan::mark_catalog_scan_failed;
 use crate::clock::unix_now_ms;
 use crate::http::contract::ContractRouterExt;
 use crate::scientific_session_registry;
-use axum::middleware;
+use crate::{
+    annotation_snapshot_store::AnnotationSnapshotStore,
+    annotation_store::{self, AnnotationStore},
+    app_state::{AppState, PersistedCatalogSnapshot},
+    auth_store::{self, AuthStore},
+    batch_backend::SlurmBackendConfig,
+    catalog::{
+        coordinator::CatalogScanCoordinator,
+        directories::{create_catalog_directory, list_catalog_directories},
+        discovery::{
+            dataset_list_entries, hydrate_dataset_metadata, parse_catalog_sources,
+            parse_dataset_registry, parse_job_output_roots, unique_catalog_source_id,
+            with_overlay_entries,
+        },
+        lifecycle::snapshot::restore_persisted_catalog,
+        move_transaction::move_catalog_datasets,
+        routes::{
+            catalog_scan_status, catalog_service, get_plate, invalidate_dataset, list_datasets,
+            list_plates, refresh_dataset_metadata_catalog, rescan_datasets,
+        },
+    },
+    checkpoint_digest_cache::CheckpointDigestCache,
+    cli::{Args, AuthMode, Command, GuestCommand, JobBackendChoice, UserCommand},
+    collection_routes::{
+        get_collection, get_collection_embedding, get_collection_object_crop, list_collections,
+        lookup_collection_objects, query_collection_embedding, query_collection_histogram,
+        refresh_collection_metadata, rescan_collections,
+    },
+    collection_store::CollectionCatalog,
+    config::{CatalogSourceConfig, LiveCatalogSnapshot, RegistryConfig},
+    dataset::{
+        annotations::{
+            add_annotation, annotation_layer, annotation_layers, annotation_projection,
+            annotation_roi_tables, clear_physical_objects, create_annotation_layer,
+            delete_annotation, delete_annotation_layer, detach_annotation, edit_physical_object,
+            export_annotation_geojson, import_annotation_geojson, import_annotation_roi,
+            import_physical_objects, instance_annotation_layers, instance_annotation_owners,
+            landmark_surface_pick, physical_objects, remove_physical_object,
+            renest_annotation_layer, replace_annotation_state, save_annotation_layer,
+            save_annotation_roi, save_annotation_to, set_annotation_visibility, update_annotation,
+        },
+        gating::{
+            dataset_object_export, dataset_object_gate_evaluate, dataset_object_gate_plot,
+            dataset_region_counts, dataset_segmentation_trash,
+            mutate_dataset_object_review_from_gate, restore_dataset_segmentation,
+            trash_dataset_segmentation,
+        },
+        image_group::{
+            add_dataset_layer, dataset_image_group, dataset_instance_overlays,
+            dataset_object_markers, move_dataset_layer, remove_dataset_layer,
+            restore_image_comparison, set_dataset_channel, set_dataset_image_display_state,
+            set_dataset_layer_placement, set_dataset_layer_transform, set_dataset_layer_visibility,
+        },
+        imaging::{dataset_plane_profile, dataset_thumbnail, read_zarr_asset},
+        labels::{dataset_features, dataset_label_plane_ids, dataset_label_value, dataset_objects},
+        metadata::{
+            dataset_channels, dataset_image_descriptor, dataset_image_metadata,
+            patch_dataset_metadata, replace_dataset_image_metadata,
+        },
+        proofreading::{
+            dataset_label_review, dataset_label_review_item, dataset_object_item,
+            dataset_object_review, dataset_object_row, dataset_segment_info, dataset_segment_map,
+            detach_dataset_fragment, merge_dataset_segments, mutate_dataset_label_review,
+            mutate_dataset_object_review, paint_dataset_label, redo_dataset_segment_map,
+            split_dataset_segment, undo_dataset_segment_map,
+        },
+        scene::{
+            browser_scene_chunks, browser_scene_plan, browser_source_chunks, browser_source_plan,
+            dataset_settings, retire_source_stream, set_dataset_settings,
+        },
+        tracking::{
+            dataset_lineage_annotations, dataset_tracking_band, dataset_tracking_lineage,
+            dataset_tracking_overview, dataset_tracking_resolve, dataset_tracking_series,
+            dataset_tracking_series_batch, dataset_tracking_track, dataset_tracking_trails,
+            mutate_dataset_lineage_annotations, mutate_dataset_tracking,
+        },
+    },
+    dataset_version_store::DatasetVersionStore,
+    features::store::FeatureStore,
+    http::health::health,
+    jobs::{
+        routes::{
+            admission::submit_job,
+            batch::{cancel_job_batch, job_batch_summary, submit_job_batch},
+            compatibility::{
+                compatible_job_definitions, job_definition_compatibility, job_definitions,
+            },
+            drafts::{
+                create_job_launch_draft, delete_job_launch_draft, get_job_launch_draft,
+                patch_job_launch_draft,
+            },
+            monitoring::{
+                job_output_roots, job_projection, job_projection_notifications, list_jobs,
+            },
+            operations::{
+                approve_job_review, cancel_job, clear_completed_jobs, clear_job, job_label_preview,
+                job_label_preview_plane_tile, job_label_preview_tile, pause_job, reject_job_review,
+                resume_job, retry_job, retry_job_cleanup,
+            },
+            status::{job_artifact, job_detail, job_events, job_progress, job_stderr, job_stdout},
+            uploads::{append_upload, complete_upload, create_upload, delete_upload, get_upload},
+        },
+        store::model::ModelJobConfig,
+    },
+    model_catalog::{BaseModelRuntime, ModelCatalog},
+    movie_store::MovieStore,
+    plates::model::PlateCatalog,
+    render::{
+        dispatcher::service::render_dispatcher,
+        native::service::PalaceNativeConfig,
+        routes::{frame_socket, render_frame},
+    },
+    sam::routes::{
+        clear_sam_work_area, create_sam_mask_session, create_sam_work_area,
+        delete_sam_mask_session, delete_sam_work_area, get_sam_work_area,
+        get_sam_work_area_preview, list_sam_work_areas, patch_sam_mask_session, sam_accept,
+        sam_cancel_propagation, sam_commit_propagation, sam_correct_propagation, sam_preview,
+        sam_propagation_slice, sam_propagation_status, sam_start_propagation, update_sam_work_area,
+    },
+    sam_mask_store::SamMaskStore,
+    sam_worker::SamWorker,
+    server_services::isolate_view_recipe,
+    session_store::SessionStore,
+    upload_store::{UploadStore, UPLOAD_CHUNK_SIZE},
+    vessel_tracing,
+    view_routes::{
+        auth_gate, auth_guest_login, auth_login, auth_logout, auth_policy, auth_session,
+        create_annotation_snapshot, create_bookmark, create_movie, delete_bookmark, delete_movie,
+        get_annotation_snapshot, get_bookmark, get_model_preview_artifact, get_movie,
+        get_shared_view, list_annotation_snapshots, list_bookmarks, list_models, list_movies,
+        list_shared_views, movie_keyframe_thumbnail, revoke_shared_view, set_model_alias,
+        set_model_archived, share_bookmark, share_current_view, update_bookmark, update_movie,
+    },
+    view_store::ViewStore,
+};
+use axum::{
+    extract::DefaultBodyLimit,
+    http::{header, HeaderName, HeaderValue, Method},
+    middleware, Router,
+};
+use blockflow::sam::Sam2Variant;
 use clap::Parser;
+use newvolim_api_contracts::endpoints;
+use newvolim_io::LocalSourcePolicy;
+use newvolim_portable::session::DatasetPixels;
 use newvolim_protocol::{
-    ModelTrainingScope, OrthogonalPlane, SegmentationDimensionality, SegmentationPromptCapability,
-    SegmentationTaskKind,
+    CatalogScanMode, DatasetId, ModelTrainingScope, OrthogonalPlane, SegmentationDimensionality,
+    SegmentationModelRevision, SegmentationPromptCapability, SegmentationTaskKind,
+    MAX_SAM_MASK_PATCH_BYTES,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{atomic::AtomicU64, Arc, RwLock},
+    time::Duration,
+};
+use tokio::sync::mpsc;
+use tower_http::{
+    compression::{CompressionLayer, CompressionLevel},
+    cors::CorsLayer,
+    services::ServeDir,
+    set_header::SetResponseHeaderLayer,
 };
 
 fn sam2_revision(

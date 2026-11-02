@@ -11,9 +11,9 @@ use newvolim_protocol::{
     RequestedOutputPlacement,
 };
 
+use crate::app_state::AppState;
 use crate::jobs::store::JobStore;
 use crate::server_services::bounded_storage;
-use crate::AppState;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BatchErrorKind {

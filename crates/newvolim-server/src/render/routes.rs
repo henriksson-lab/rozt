@@ -1,3 +1,5 @@
+#[cfg(test)]
+use crate::catalog::model::is_dataset_name;
 use crate::http::limits::MAX_SOCKET_REQUEST_BYTES;
 use crate::render::context::REQUEST_VIEW_SCOPE;
 use crate::render::dispatcher::pending::PENDING_SESSION_LIMIT_MESSAGE;
@@ -7,21 +9,44 @@ use crate::render::model::{
     DEFAULT_SLICE_AXIS,
 };
 use crate::render::validation::validate_render_extent;
-use crate::{apply_channel_edit, apply_layer_visibility, SocketRequest, PALACE_REFINEMENT_IDLE};
 use crate::{
-    current_view_scope, endpoints, header, is_unrenderable, mpsc, oneshot, AppState, Arc,
-    BinaryRouteResponse, BinaryVolumeFrame, CameraControls, CanonicalApiError, Duration,
-    FrameCacheTelemetry, FrameProgress, FrameRenderer, FrameRequest, FrameSize,
-    FrameSocketControlReply, FrameTimings, HashMap, HeaderValue, InstalledVolumeScene, Instant,
-    Json, Ordering, PreparedScientificScene, RefinementTelemetry, RenderDispatchCommand,
-    RenderOutput, RenderView, Response, SessionId, SocketRenderCompletion, State, StatusCode,
-    VolumeRenderIntent, VolumeRenderWork, WebSocket, WebSocketUpgrade,
+    app_state::AppState,
+    dataset::image_group::{apply_channel_edit, apply_layer_visibility},
+    http::{error::CanonicalApiError, response::BinaryRouteResponse},
+    render::{
+        context::current_view_scope,
+        model::{
+            InstalledVolumeScene, PreparedScientificScene, RenderDispatchCommand, RenderOutput,
+            SessionId, VolumeRenderWork, PALACE_REFINEMENT_IDLE,
+        },
+        socket_state::{RefinementTelemetry, SocketRenderCompletion},
+    },
 };
+use axum::{
+    extract::{
+        ws::{WebSocket, WebSocketUpgrade},
+        State,
+    },
+    http::{header, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use newvolim_api_contracts::endpoints;
+use newvolim_portable::render_budget::is_unrenderable;
+use newvolim_protocol::{
+    BinaryVolumeFrame, FrameCacheTelemetry, FrameProgress, FrameRenderer, FrameRequest,
+    FrameSocketControlReply, FrameSocketRequest as SocketRequest, FrameTimings, RenderView,
+    VolumeRenderIntent,
+};
+use palace_frame::{CameraControls, FrameSize};
 #[cfg(test)]
-use crate::PathBuf;
-#[cfg(test)]
-use crate::catalog::model::is_dataset_name;
-use axum::response::IntoResponse;
+use std::path::PathBuf;
+use std::{
+    collections::HashMap,
+    sync::{atomic::Ordering, Arc},
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, oneshot};
 
 fn volume_renderer_available() -> bool {
     newvolim_render::RendererRegistry::builtin()
@@ -498,7 +523,7 @@ async fn send_socket_volume(
             return Err(axum::Error::new(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("unsupported volume frame progress {other}"),
-            )))
+            )));
         }
     };
     let renderer = if rendered.renderer.starts_with("palace-vulkan") {

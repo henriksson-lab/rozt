@@ -6,7 +6,10 @@ use axum::{
 };
 use newvolim_protocol::{UploadCreateRequest, UploadSessionSummary};
 
-use crate::{auth_store::Identity, bounded_storage, http::error::CanonicalApiError, AppState};
+use crate::{
+    app_state::AppState, auth_store::Identity, http::error::CanonicalApiError,
+    server_services::bounded_storage,
+};
 
 pub(crate) async fn create_upload(
     State(state): State<AppState>,

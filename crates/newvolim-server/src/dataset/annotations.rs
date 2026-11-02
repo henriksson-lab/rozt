@@ -1,15 +1,38 @@
-use crate::{
-    apply_tile_recipe, endpoints, header, planned_scene_route_frame, qupath_geojson,
-    scoped_blocking, validate_render_extent, AnnotationDatasetSource, AnnotationImageInstance,
-    AnnotationLayer, AnnotationLayerCreateRequest, AnnotationSaveReport, AnnotationSaveTarget,
-    AnnotationSceneQuery, AnnotationStore, AnnotationVisibility, AppState, Arc, AxumPath,
-    BinaryRouteResponse, CameraControls, CanonicalApiError, FrameSize, HashMap, HashSet,
-    HeaderValue, InstanceAnnotationQuery, InstanceAnnotationSources, Instant, Json, LayerId,
-    LocalSession, MarkerSet, NativePortableDrawRequest, PathBuf, QuPathAnnotation, Query,
-    RenderView, RoiSaveReport, RoiTableSummary, SessionStore, State, StatusCode,
+use crate::annotation_store::{AnnotationLayer, AnnotationStore};
+use crate::app_state::AppState;
+use crate::dataset::imaging::apply_tile_recipe;
+use crate::http::{error::CanonicalApiError, response::BinaryRouteResponse};
+use crate::render::validation::validate_render_extent;
+use crate::server_services::scoped_blocking;
+use crate::session_store::SessionStore;
+use axum::{
+    extract::{Path as AxumPath, Query, State},
+    http::{header, HeaderValue, StatusCode},
+    Json,
+};
+use newvolim_api_contracts::endpoints::{
+    self, AnnotationDatasetSource, AnnotationImageInstance, AnnotationVisibility,
+    InstanceAnnotationQuery, InstanceAnnotationSources,
 };
 use newvolim_api_contracts::endpoints::{PhysicalObjectDisplayEdit, PhysicalObjectDocument};
+use newvolim_portable::{
+    routes::{planned_scene_route_frame, NativePortableDrawRequest},
+    session::LocalSession,
+};
+use newvolim_protocol::{
+    AnnotationLayerCreateRequest, AnnotationSaveTarget, AnnotationSceneQuery, RenderView,
+};
+use newvolim_protocol::{AnnotationSaveReport, RoiSaveReport, RoiTableSummary};
 use newvolim_render::planner::finish_composition;
+use newvolim_residency::points::MarkerSet;
+use newvolim_scene::{qupath::Annotation as QuPathAnnotation, qupath_geojson, LayerId};
+use palace_frame::{CameraControls, FrameSize};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+    time::Instant,
+};
 pub(crate) fn annotation_dataset(
     state: &AppState,
     dataset: &str,

@@ -1,11 +1,9 @@
 //! Sparse SAM-mask decoding, correction, coordinate conversion, and stable identity.
 
 use super::model::OwnedSamXySlice;
-use crate::{
-    apply_binary_mask_strokes, MaskRasterShape, OrthogonalPlane, SamMaskMode, SamMaskShape,
-    SamMaskStroke, SamRleMask, Sha256,
-};
-use sha2::Digest;
+use blockflow::sam::{apply_binary_mask_strokes, MaskRasterShape};
+use newvolim_protocol::{OrthogonalPlane, SamMaskMode, SamMaskShape, SamMaskStroke, SamRleMask};
+use sha2::{Digest, Sha256};
 
 pub(crate) fn apply_corrections(
     mask: &SamRleMask,

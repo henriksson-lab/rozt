@@ -1,10 +1,16 @@
 //! Bounded volume-frame encoding helpers.
-use crate::VolumeImageCodec;
+use crate::render::model::VolumeImageCodec;
 #[cfg(feature = "renderer-native")]
-use crate::{
-    FrameSize, LocalSession, MarkerSet, NativeMaskVolume, NativeProjectedMarker, PathBuf,
-    ScalarPlacement, ScalarRenderMode, ScalarTransfer, ScalarVolumeSelection, ScalarVolumeSource,
+use newvolim_portable::session::LocalSession;
+#[cfg(feature = "renderer-native")]
+use newvolim_residency::points::MarkerSet;
+#[cfg(feature = "renderer-native")]
+use palace_frame::{
+    FrameSize, NativeMaskVolume, NativeProjectedMarker, ScalarPlacement, ScalarRenderMode,
+    ScalarTransfer, ScalarVolumeSelection, ScalarVolumeSource,
 };
+#[cfg(feature = "renderer-native")]
+use std::path::PathBuf;
 
 pub(crate) fn encode_portable_volume_transport(
     attachments: &palace_core::gpu::PortableFrameAttachments,

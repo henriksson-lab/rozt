@@ -2,9 +2,10 @@
 
 use super::{SamContext, SamError, SamErrorKind};
 use crate::sam::geometry;
-use crate::{
-    portable_xy_crop_rgba, rgba_over_black_rgb, scoped_blocking, SamAcceptResponse, SamImage,
-    SamPreviewResponse, SamPropagationCommitRequest, SamPropagationCorrection,
+use crate::{sam_worker::SamImage, server_services::scoped_blocking};
+use newvolim_portable::routes::{portable_xy_crop_rgba, rgba_over_black_rgb};
+use newvolim_protocol::{
+    SamAcceptResponse, SamPreviewResponse, SamPropagationCommitRequest, SamPropagationCorrection,
     SamPropagationRequest, SamPropagationStatus,
 };
 

@@ -8,8 +8,9 @@ use axum::{
 use newvolim_protocol::{JobDetail, JobEventPage, JobLogSlice, JobRunProgress};
 use tokio_util::io::ReaderStream;
 
+use crate::app_state::AppState;
 use crate::http::{error::CanonicalApiError, response::BinaryRouteResponse};
-use crate::{endpoints, AppState};
+use newvolim_api_contracts::endpoints;
 pub(crate) async fn job_detail(
     State(state): State<AppState>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,

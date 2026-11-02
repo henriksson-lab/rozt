@@ -250,7 +250,7 @@ impl ChunkScheduler {
         stream: RenderStreamId,
         through_generation: Option<u64>,
     ) -> Result<(), String> {
-        let view_scope = crate::current_view_scope()
+        let view_scope = crate::render::context::current_view_scope()
             .ok_or("source stream requests require a bound view session")?;
         let workspace = stream.workspace_retirement_token();
         let mut latest = self
@@ -279,7 +279,7 @@ impl ChunkScheduler {
         generation: u64,
     ) -> Result<BatchLease<'_>, String> {
         let key = BatchKey {
-            view_scope: crate::current_view_scope()
+            view_scope: crate::render::context::current_view_scope()
                 .ok_or("source chunk requests require a bound view session")?,
             render_client,
             source: selector.source.clone(),
@@ -773,7 +773,7 @@ mod tests {
                 .retire(client, RenderStreamId::workspace_volume(21), Some(7))
                 .unwrap();
             assert!(scheduler.latest.lock().unwrap().contains_key(&BatchKey {
-                view_scope: crate::current_view_scope().unwrap(),
+                view_scope: crate::render::context::current_view_scope().unwrap(),
                 render_client: client,
                 source: selector.source.clone(),
                 layer_id: selector.layer_id,

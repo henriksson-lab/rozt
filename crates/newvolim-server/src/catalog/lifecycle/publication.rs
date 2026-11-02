@@ -4,15 +4,22 @@ use super::context::CatalogContext;
 use super::scan::invalidate_publication_authority;
 use super::snapshot::persisted_catalog_snapshot;
 
+use crate::app_state::PersistedCatalogSnapshot;
 use crate::catalog::application::{CatalogCommandError, CatalogCommandErrorKind};
+use crate::catalog::discovery::{
+    dataset_list_entries, hydrate_dataset_metadata, unified_dataset_name, walk_catalog_subtree,
+    with_overlay_entries,
+};
 use crate::catalog::identity_index::CatalogIdentityIndex;
 use crate::clock::unix_now_ms;
+use crate::config::LiveCatalogSnapshot;
 use crate::dataset_revision::zarr_metadata_revision;
-use crate::{
-    BTreeMap, CatalogScanMode, CatalogScanStatus, Component, DatasetPublication, HashMap, HashSet,
-    LiveCatalogSnapshot, Path, PathBuf, PersistedCatalogSnapshot, dataset_list_entries,
-    hydrate_dataset_metadata, scoped_blocking, unified_dataset_name, walk_catalog_subtree,
-    with_overlay_entries,
+use crate::jobs::store::model::DatasetPublication;
+use crate::server_services::scoped_blocking;
+use newvolim_protocol::{CatalogScanMode, CatalogScanStatus};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::{Component, Path, PathBuf},
 };
 
 #[derive(Clone)]
@@ -62,7 +69,7 @@ pub(crate) fn validate_publication_identities(
 /// Incremental discovery signs exactly this node, so deep chunk/metadata changes cannot remain
 /// hidden behind an unchanged ancestor mtime.
 pub(crate) fn mark_managed_catalog_generation(
-    config: &crate::RegistryConfig,
+    config: &crate::config::RegistryConfig,
     dataset_root: &Path,
 ) -> Result<(), String> {
     let root = config

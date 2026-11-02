@@ -4,22 +4,37 @@ use crate::render::model::{
     FrameJob, FrameSceneAuthority, RenderedFrame, RenderedFramePayload, RenderedFrameTelemetry,
     RenderedObjectCounts,
 };
-#[cfg(test)]
-use crate::{
-    movie_job, portable_orthogonal_slice_pngs_for_view, render_local_zarr_orthogonal_at_png,
-    RenderedOrthogonal,
-};
-use crate::{
-    mpsc, scoped_blocking, CameraControls, FrameSize, HashMap, HashSet, Instant, LocalSession,
-    PalaceNativeConfig, PalaceNativeService, PendingJobs, PersistentRefineResult,
-    PreparedSceneBuilder, PreparedScientificScene, RenderCompletion, RenderDispatchCommand,
-    RenderOutput, RenderStageRelease, RenderView, RenderedRefinement, SessionId, VolumeImageCodec,
-    VolumeRenderIntent, VolumeRenderWork,
-};
 #[cfg(feature = "renderer-native")]
-use crate::{palace_native_scalar_request, PALACE_REFINEMENT_BUDGET};
+use crate::render::{encoding::palace_native_scalar_request, model::PALACE_REFINEMENT_BUDGET};
+#[cfg(test)]
+use crate::{movie_job, render::model::RenderedOrthogonal};
+#[cfg(test)]
+use newvolim_portable::routes::portable_orthogonal_slice_pngs_for_view;
+#[cfg(test)]
+use palace_frame::render_local_zarr_orthogonal_at_png;
+use crate::{
+    render::{
+        completion::{RenderCompletion, RenderStageRelease},
+        dispatcher::pending::PendingJobs,
+        frame::prepared_scene::PreparedSceneBuilder,
+        model::{
+            PreparedScientificScene, RenderDispatchCommand, RenderOutput, RenderedRefinement,
+            SessionId, VolumeImageCodec, VolumeRenderWork,
+        },
+        native::service::{PalaceNativeConfig, PalaceNativeService},
+    },
+    server_services::scoped_blocking,
+};
 #[cfg(test)]
 use newvolim_portable::render_budget::is_unrenderable;
+use newvolim_portable::session::LocalSession;
+use newvolim_protocol::{RenderView, VolumeRenderIntent};
+use palace_frame::{CameraControls, FrameSize, PersistentRefineResult};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
+use tokio::sync::mpsc;
 
 #[cfg(test)]
 use crate::render::validation::dataset_xyz_extent;

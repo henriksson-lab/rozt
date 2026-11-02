@@ -1,6 +1,6 @@
-use crate::{
-    http::{contract::ContractOutput, error::canonical_internal},
-    CanonicalApiError,
+use crate::http::{
+    contract::ContractOutput,
+    error::{canonical_internal, CanonicalApiError},
 };
 use axum::{
     body::Body,

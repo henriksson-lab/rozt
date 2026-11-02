@@ -2,12 +2,14 @@
 
 use std::sync::{Arc, RwLock};
 
+use crate::annotation_store::AnnotationStore;
+use crate::app_state::AppState;
 use crate::catalog::application::{CatalogCommandError, CatalogCommandErrorKind};
+use crate::catalog::coordinator::CatalogScanCoordinator;
 use crate::catalog::identity_index::CatalogIdentityIndex;
-use crate::{
-    AnnotationStore, AppState, CatalogScanCoordinator, FeatureStore, LiveCatalogSnapshot,
-    RegistryConfig, SessionStore,
-};
+use crate::config::{LiveCatalogSnapshot, RegistryConfig};
+use crate::features::store::FeatureStore;
+use crate::session_store::SessionStore;
 
 #[derive(Clone)]
 pub(crate) struct CatalogContext {

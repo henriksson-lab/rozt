@@ -7,12 +7,12 @@ use newvolim_protocol::{
     JobCompatibilityRequest, JobCompatibilityResult,
 };
 
+use crate::app_state::AppState;
 use crate::auth_store::Identity;
 use crate::jobs::application::compatibility::{
     compatibility_for, compatible_job_definitions as compatible_definitions,
 };
 use crate::jobs::application::resolution::resolve_compatibility;
-use crate::AppState;
 
 pub(crate) async fn job_definitions(
     State(state): State<AppState>,

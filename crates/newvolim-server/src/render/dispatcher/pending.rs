@@ -1,5 +1,7 @@
+use crate::render::model::VolumeRenderWork;
 use crate::render::model::{FrameJob, SessionId};
-use crate::{HashMap, VecDeque, VolumeRenderIntent, VolumeRenderWork};
+use newvolim_protocol::VolumeRenderIntent;
+use std::collections::{HashMap, VecDeque};
 
 /// There is still only one non-cancellable Palace render at a time, but one noisy WebSocket
 /// client must not evict another client's newest pending view. Bound the number of independently

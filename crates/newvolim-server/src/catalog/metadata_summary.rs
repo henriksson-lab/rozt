@@ -11,8 +11,8 @@ use newvolim_protocol::{
 
 pub(crate) fn catalog_metadata(root: &Path) -> DatasetCatalogMetadata {
     let loaded = (|| -> Result<DatasetCatalogMetadata, String> {
-        let image_group =
-            blockflow::ome_zarr::resolve_ome_image_group(root).map_err(|error| error.to_string())?;
+        let image_group = blockflow::ome_zarr::resolve_ome_image_group(root)
+            .map_err(|error| error.to_string())?;
         let snapshot = blockflow::image_metadata::read_image_metadata(&image_group)
             .map_err(|error| error.to_string())?;
         let metadata_path = if image_group.join("zarr.json").is_file() {

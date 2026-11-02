@@ -1230,4 +1230,23 @@ if rg -n '\bDEFINITION_REGISTRY\b|^use[[:space:]]+super::(\{|\*)' \
     status=1
 fi
 
+# The server crate root is a module/composition surface, not a private dependency prelude. Stable
+# entrypoints may be explicitly re-exported, while bootstrap and child owners name dependencies at
+# their canonical modules. The size cap prevents a second handler/type proxy bag growing silently.
+server_root='crates/newvolim-server/src/lib.rs'
+if [ "$(wc -l < "$server_root")" -gt 90 ]; then
+    echo 'server lib.rs must remain a small module/composition surface (at most 90 lines)' >&2
+    status=1
+fi
+if rg -n '^[[:space:]]*(pub\(crate\)[[:space:]]+|pub\(super\)[[:space:]]+)?use[[:space:]]' \
+    "$server_root" >/dev/null; then
+    echo 'server lib.rs must not restore a private import/re-export dependency prelude' >&2
+    status=1
+fi
+if rg -n '^use[[:space:]]+super::' \
+    crates/newvolim-server/src/bootstrap.rs >/dev/null; then
+    echo 'server bootstrap must import canonical child owners, not the crate-root facade' >&2
+    status=1
+fi
+
 exit "$status"

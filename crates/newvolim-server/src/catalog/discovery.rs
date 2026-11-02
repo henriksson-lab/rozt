@@ -14,8 +14,8 @@ use crate::{
         index::CatalogIndex,
         metadata_summary::catalog_metadata,
         model::{
-            DiscoveredOverlay, NgffNodeClassifier, NgffNodeKind, UnifiedCatalogDiscovery,
-            is_dataset_name,
+            is_dataset_name, DiscoveredOverlay, NgffNodeClassifier, NgffNodeKind,
+            UnifiedCatalogDiscovery,
         },
     },
     config::{CatalogSourceConfig, RegistryConfig},

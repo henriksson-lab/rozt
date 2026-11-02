@@ -22,7 +22,7 @@ use newvolim_scene::{
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::SessionStore;
+use crate::session_store::SessionStore;
 
 mod anndata;
 mod roi_model;

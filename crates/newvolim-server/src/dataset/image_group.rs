@@ -1,11 +1,21 @@
+use crate::app_state::AppState;
 use crate::features::store::FeatureStore;
-use crate::{
-    dataset_identity, endpoints, header, image_group, movie_job, scoped_blocking, AppState,
-    AxumPath, BinaryRouteResponse, CanonicalApiError, ChannelEdit, HashMap, HeaderValue,
-    ImageInstanceAddRequest, ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit,
-    ImageInstanceTransformEdit, Instant, Json, LayerChannelSummary, LayerVisibility, LocalSession,
-    MarkerSet, PathBuf, Query, State, StatusCode,
+use crate::http::{error::CanonicalApiError, response::BinaryRouteResponse};
+use crate::server_services::scoped_blocking;
+use crate::{dataset_identity, image_group, movie_job};
+use axum::{
+    extract::{Path as AxumPath, Query, State},
+    http::{header, HeaderValue, StatusCode},
+    Json,
 };
+use newvolim_api_contracts::endpoints;
+use newvolim_portable::session::{LayerChannelSummary, LocalSession};
+use newvolim_protocol::{
+    ChannelEdit, ImageInstanceAddRequest, ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit,
+    ImageInstanceTransformEdit, LayerVisibility,
+};
+use newvolim_residency::points::MarkerSet;
+use std::{collections::HashMap, path::PathBuf, time::Instant};
 
 /// Siblings share a container, not necessarily a field of view. Offer explicit selection;
 /// never automatically overlay equal-shaped images from different sites.

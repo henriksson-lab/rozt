@@ -1,7 +1,10 @@
 use crate::{
-    catalog::identity_index::CatalogIdentityIndex, CatalogIndex, CollectionCatalog, JobOutputRoot,
-    LocalSourcePolicy, PlateCatalog,
+    catalog::{identity_index::CatalogIdentityIndex, index::CatalogIndex},
+    collection_store::CollectionCatalog,
+    jobs::store::model::JobOutputRoot,
+    plates::model::PlateCatalog,
 };
+use newvolim_io::LocalSourcePolicy;
 use newvolim_protocol::DatasetListEntry;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::PathBuf};

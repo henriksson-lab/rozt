@@ -1,8 +1,13 @@
-use crate::{
-    endpoints, header, scoped_blocking, AppState, AxumPath, BinaryRouteResponse, CanonicalApiError,
-    HeaderMap, HeaderValue, Json, Query, State, StatusCode,
-};
+use crate::app_state::AppState;
+use crate::http::{error::CanonicalApiError, response::BinaryRouteResponse};
+use crate::server_services::scoped_blocking;
 use axum::response::IntoResponse;
+use axum::{
+    extract::{Path as AxumPath, Query, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    Json,
+};
+use newvolim_api_contracts::endpoints;
 use newvolim_protocol as features;
 
 pub(crate) async fn dataset_object_gate_plot(

@@ -1,10 +1,17 @@
 //! Shared server service adapters and route registration helpers.
-use super::{
-    delete, get, patch, post, put, AuthStore, Body, Handler, HashMap, Request, Response, Router,
-    State, StatusCode,
-};
+use crate::auth_store::AuthStore;
 use crate::render::context::{current_view_scope, REQUEST_VIEW_SCOPE};
-use axum::{middleware, response::IntoResponse};
+use axum::{
+    body::Body,
+    extract::State,
+    handler::Handler,
+    http::{Request, StatusCode},
+    middleware,
+    response::{IntoResponse, Response},
+    routing::{delete, get, patch, post, put},
+    Router,
+};
+use std::collections::HashMap;
 
 /// The only method/path registration primitive. It is intentionally not a `Router` extension:
 /// production call sites can register contracts only through one of the signature-binding

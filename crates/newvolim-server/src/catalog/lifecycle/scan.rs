@@ -4,13 +4,19 @@ use super::context::CatalogContext;
 use super::snapshot::persisted_catalog_snapshot;
 
 use crate::catalog::application::{CatalogCommandError, CatalogCommandErrorKind};
+use crate::catalog::discovery::{
+    build_incremental_registry, dataset_list_entries, hydrate_dataset_metadata,
+    with_overlay_entries,
+};
 use crate::catalog::identity_index::CatalogIdentityIndex;
 use crate::clock::unix_now_ms;
+use crate::config::LiveCatalogSnapshot;
 use crate::dataset_revision::zarr_metadata_revision;
-use crate::{
-    CatalogScanMode, CatalogScanStatus, DatasetVersion, HashMap, HashSet, LiveCatalogSnapshot,
-    PathBuf, build_incremental_registry, dataset_list_entries, hydrate_dataset_metadata,
-    scoped_blocking, with_overlay_entries,
+use crate::server_services::scoped_blocking;
+use newvolim_protocol::{CatalogScanMode, CatalogScanStatus, DatasetVersion};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
 };
 
 pub(crate) fn invalidate_publication_authority(

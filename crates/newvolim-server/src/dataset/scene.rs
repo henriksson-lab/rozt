@@ -1,12 +1,25 @@
+use crate::app_state::AppState;
+use crate::dataset::imaging::apply_tile_recipe;
+use crate::http::{error::CanonicalApiError, response::BinaryRouteResponse};
+use crate::render::validation::validate_render_extent;
 use crate::scene_projection::scene_settings;
-use crate::{
-    AppState, AxumPath, BinaryRouteResponse, CanonicalApiError, HeaderMap, HeaderName, HeaderValue,
-    Instant, Json, LocalSession, NativePortableDrawRequest, Query, RenderView, SceneChunksRequest,
-    ScenePlanParameters, ScenePlanRequest, SceneSettings, SourceChunkScalar,
-    SourcePlaneChunksRequest, State, StatusCode, apply_tile_recipe, demand_scene_plan_only,
-    encode_source_chunks_binary, endpoints, header, is_unrenderable, scoped_blocking,
-    source_chunk_plan_only, validate_render_extent,
+use crate::server_services::scoped_blocking;
+use axum::{
+    extract::{Path as AxumPath, Query, State},
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
+    Json,
 };
+use newvolim_api_contracts::endpoints;
+use newvolim_portable::{
+    render_budget::is_unrenderable,
+    routes::{demand_scene_plan_only, source_chunk_plan_only, NativePortableDrawRequest},
+    session::LocalSession,
+};
+use newvolim_protocol::{
+    encode_source_chunks_binary, RenderView, SceneChunksRequest, ScenePlanParameters,
+    ScenePlanRequest, SceneSettings, SourceChunkScalar, SourcePlaneChunksRequest,
+};
+use std::time::Instant;
 
 pub(crate) async fn dataset_settings(
     State(state): State<AppState>,

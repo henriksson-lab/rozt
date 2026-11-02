@@ -1,18 +1,41 @@
-use super::{
-    access_policy, apply_sam_image_recipe, dataset_identity, endpoints, header, movie_job,
-    portable_plane_crop_rgba, rgba_over_black_rgb, scoped_blocking, AccessClass,
-    AnnotationSnapshot, AnnotationSnapshotCreate, AnnotationSnapshotSummary, AppState, AuthSession,
-    AuthStore, AxumPath, BinaryRouteResponse, Body, CameraControls, CanonicalApiError, Extension,
-    FrameSize, HeaderMap, HeaderValue, Identity, Json, LocalSession, LoginRequest, MatchedPath,
-    ModelAliasRequest, ModelArchiveRequest, MovieProject, MovieProjectCreate, MovieProjectSummary,
-    MovieProjectUpdate, Mutex, Next, OperationPolicy, Path, PathBuf, PreparedSceneBuilder,
-    RenderStageRelease, Request, Response, SamRleMask, SamWorkArea, SegmentationModelRevision,
-    Sha256, State, StatusCode, VolumeImageCodec, VolumeRenderIntent,
-};
 use crate::render::context::MOVIE_THUMBNAIL_RENDER_LOCK;
 use crate::render::frame::service::render_volume_frame;
-use axum::response::IntoResponse;
-use sha2::Digest;
+use crate::{
+    access_policy,
+    app_state::AppState,
+    auth_store::{AuthStore, Identity},
+    dataset_identity,
+    http::{error::CanonicalApiError, response::BinaryRouteResponse},
+    movie_job,
+    render::{
+        completion::RenderStageRelease, frame::prepared_scene::PreparedSceneBuilder,
+        model::VolumeImageCodec,
+    },
+    sam::application::preview::apply_sam_image_recipe,
+    server_services::scoped_blocking,
+};
+use axum::{
+    body::Body,
+    extract::{Extension, MatchedPath, Path as AxumPath, State},
+    http::{header, HeaderMap, HeaderValue, Request, StatusCode},
+    middleware::Next,
+    response::{IntoResponse, Response},
+    Json,
+};
+use newvolim_api_contracts::endpoints;
+use newvolim_portable::{
+    routes::{portable_plane_crop_rgba, rgba_over_black_rgb},
+    session::LocalSession,
+};
+use newvolim_protocol::{
+    AccessClass, AnnotationSnapshot, AnnotationSnapshotCreate, AnnotationSnapshotSummary,
+    AuthSession, LoginRequest, ModelAliasRequest, ModelArchiveRequest, MovieProject,
+    MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate, OperationPolicy, SamRleMask,
+    SamWorkArea, SegmentationModelRevision, VolumeRenderIntent,
+};
+use palace_frame::{CameraControls, FrameSize};
+use sha2::{Digest, Sha256};
+use std::{path::Path, sync::Mutex};
 
 /// The access gate: every routed request is checked against the whitelist in
 /// [`access_policy`] before its handler runs. Unlisted operations are refused, read-only

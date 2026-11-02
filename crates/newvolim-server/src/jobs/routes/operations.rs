@@ -7,6 +7,7 @@ use axum::{
 };
 use newvolim_protocol::{JobLabelPreviewSummary, JobSummary, LabelTileQuery, OrthogonalPlane};
 
+use crate::app_state::AppState;
 use crate::auth_store::Identity;
 use crate::http::{error::CanonicalApiError, response::BinaryRouteResponse};
 use crate::jobs::application::operations::{
@@ -14,7 +15,7 @@ use crate::jobs::application::operations::{
     label_preview_summary, label_preview_xy_tile, mutate_job, retry_job as retry, JobMutation,
     OperationsError, OperationsErrorKind,
 };
-use crate::{endpoints, AppState};
+use newvolim_api_contracts::endpoints;
 
 fn operation_error_to_api(error: OperationsError) -> CanonicalApiError {
     let status = match error.kind {

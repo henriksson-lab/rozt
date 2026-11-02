@@ -1,13 +1,15 @@
+use crate::app_state::AppState;
 use crate::catalog::directories::{catalog_directory, catalog_source_root, is_zarr_container};
 use crate::catalog::lifecycle::context::CatalogContext;
 use crate::catalog::lifecycle::scan::rescan_datasets_impl;
 use crate::catalog::storage::{
     commit_catalog_move, finish_catalog_move_journal, prepare_catalog_move,
 };
-use crate::{
-    scoped_blocking, AppState, CanonicalApiError, CatalogMoveDatasetsRequest, CatalogScanMode,
-    DatasetList, HashSet, Json, PathBuf, State, StatusCode,
-};
+use crate::http::error::CanonicalApiError;
+use crate::server_services::scoped_blocking;
+use axum::{extract::State, http::StatusCode, Json};
+use newvolim_protocol::{CatalogMoveDatasetsRequest, CatalogScanMode, DatasetList};
+use std::{collections::HashSet, path::PathBuf};
 
 fn spawn_catalog_move_reconciliation(state: AppState, root: PathBuf, journal_path: PathBuf) {
     tokio::spawn(async move {

@@ -2,9 +2,9 @@
 
 use super::{preview, SamContext, SamError, SamErrorKind};
 use crate::sam::mask_codec;
-use crate::{
-    scoped_blocking, OrthogonalPlane, SamAcceptMode, SamAcceptRequest, SamAcceptResponse,
-    SamWorkAreaPublishedResult,
+use crate::server_services::scoped_blocking;
+use newvolim_protocol::{
+    OrthogonalPlane, SamAcceptMode, SamAcceptRequest, SamAcceptResponse, SamWorkAreaPublishedResult,
 };
 
 pub(crate) async fn accept(

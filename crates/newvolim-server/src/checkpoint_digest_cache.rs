@@ -1,7 +1,11 @@
-use super::{CachedCheckpointDigest, HashMap, Path, PathBuf, Sha256};
+use crate::config::CachedCheckpointDigest;
 use serde::{Deserialize, Serialize};
-use sha2::Digest;
-use std::io::Read;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct CheckpointDigestCache {

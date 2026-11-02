@@ -1,7 +1,14 @@
-use crate::{
-    endpoints, scoped_blocking, AppState, AxumPath, CanonicalApiError,
-    CatalogCreateDirectoryRequest, CatalogDirectoryList, Json, Path, PathBuf, State, StatusCode,
+use crate::app_state::AppState;
+use crate::http::error::CanonicalApiError;
+use crate::server_services::scoped_blocking;
+use axum::{
+    extract::{Path as AxumPath, State},
+    http::StatusCode,
+    Json,
 };
+use newvolim_api_contracts::endpoints;
+use newvolim_protocol::{CatalogCreateDirectoryRequest, CatalogDirectoryList};
+use std::path::{Path, PathBuf};
 
 pub(super) fn catalog_source_root(
     state: &AppState,

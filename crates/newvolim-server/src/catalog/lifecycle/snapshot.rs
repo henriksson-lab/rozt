@@ -2,12 +2,17 @@
 
 use super::context::CatalogContext;
 
+use crate::app_state::{PersistedCatalogSnapshot, PersistedDatasetIdentity};
 use crate::catalog::identity_index::CatalogIdentityIndex;
 use crate::catalog::model::is_dataset_name;
 use crate::clock::unix_now_ms;
-use crate::{
-    BTreeMap, DatasetListEntry, HashMap, HashSet, LiveCatalogSnapshot, LocalSourcePolicy, PathBuf,
-    PersistedCatalogSnapshot, PersistedDatasetIdentity, PlateCatalog,
+use crate::config::LiveCatalogSnapshot;
+use crate::plates::model::PlateCatalog;
+use newvolim_io::LocalSourcePolicy;
+use newvolim_protocol::DatasetListEntry;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::PathBuf,
 };
 
 type RestoredCatalog = (

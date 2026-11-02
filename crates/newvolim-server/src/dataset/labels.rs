@@ -1,9 +1,15 @@
-use crate::{
-    endpoints, header, scoped_blocking, AppState, AxumPath, BinaryRouteResponse, CanonicalApiError,
-    HeaderName, HeaderValue, Instant, Json, LabelTileQuery, ObjectsQuery, OrthogonalPlane, Query,
-    State, StatusCode,
+use crate::app_state::AppState;
+use crate::http::{error::CanonicalApiError, response::BinaryRouteResponse};
+use crate::server_services::scoped_blocking;
+use axum::{
+    extract::{Path as AxumPath, Query, State},
+    http::{header, HeaderName, HeaderValue, StatusCode},
+    Json,
 };
+use newvolim_api_contracts::endpoints;
 use newvolim_protocol as features;
+use newvolim_protocol::{LabelTileQuery, ObjectsQuery, OrthogonalPlane};
+use std::time::Instant;
 
 pub(crate) const XY_TILE_EDGE: u32 = 512;
 

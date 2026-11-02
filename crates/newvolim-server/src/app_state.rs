@@ -1,15 +1,36 @@
 //! Application state and immutable service wiring.
-use super::{
-    mpsc, AnnotationSnapshotStore, AnnotationStore, Arc, AtomicU64, AuthStore, BTreeMap,
-    CanonicalApiError, CatalogScanCoordinator, CatalogSource, CatalogSourceCapabilities,
-    CatalogSourceKind, CollectionCatalog, DatasetId, DatasetKind, DatasetList, DatasetListEntry,
-    DatasetLocator, DatasetRecord, FeatureStore, HashMap, JobStore, LiveCatalogSnapshot,
-    ModelCatalog, MovieStore, PathBuf, PlateCatalog, RegistryConfig, RenderDispatchCommand, RwLock,
-    SamMaskStore, SamWorker, SessionStore, StatusCode, UploadStore, ViewStore,
-};
+use crate::annotation_snapshot_store::AnnotationSnapshotStore;
+use crate::annotation_store::AnnotationStore;
+use crate::auth_store::AuthStore;
+use crate::catalog::coordinator::CatalogScanCoordinator;
 use crate::catalog::identity_index::CatalogIdentityIndex;
 use crate::catalog::metadata_summary::metadata_key_summaries;
+use crate::collection_store::CollectionCatalog;
+use crate::config::{LiveCatalogSnapshot, RegistryConfig};
+use crate::features::store::FeatureStore;
+use crate::http::error::CanonicalApiError;
+use crate::jobs::store::JobStore;
+use crate::model_catalog::ModelCatalog;
+use crate::movie_store::MovieStore;
+use crate::plates::model::PlateCatalog;
+use crate::render::model::RenderDispatchCommand;
+use crate::sam_mask_store::SamMaskStore;
+use crate::sam_worker::SamWorker;
+use crate::session_store::SessionStore;
+use crate::upload_store::UploadStore;
+use crate::view_store::ViewStore;
+use axum::http::StatusCode;
+use newvolim_protocol::{
+    CatalogSource, CatalogSourceCapabilities, CatalogSourceKind, DatasetId, DatasetKind,
+    DatasetList, DatasetListEntry, DatasetLocator, DatasetRecord,
+};
 use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    sync::{atomic::AtomicU64, Arc, RwLock},
+};
+use tokio::sync::mpsc;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]

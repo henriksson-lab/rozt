@@ -1,7 +1,7 @@
 use axum::{extract::Extension, extract::State, http::StatusCode, Json};
 use newvolim_protocol::{JobSubmission, JobSummary};
 
-use crate::{auth_store::Identity, http::error::CanonicalApiError, AppState};
+use crate::{app_state::AppState, auth_store::Identity, http::error::CanonicalApiError};
 
 use crate::jobs::admission::{submit_job_impl, JobAdmissionError, JobAdmissionErrorKind};
 

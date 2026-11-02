@@ -9,7 +9,7 @@ use newvolim_protocol::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::AppState;
+use crate::app_state::AppState;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CompatibilityErrorKind {
@@ -408,13 +408,11 @@ fn compatibility_for_request(
         });
     }
     if definition.is_some() && validate_payload {
-        if let Err(message) = crate::jobs::store::DEFINITION_REGISTRY
-            .validate_launch_payload(
-                &request.definition_id.0,
-                request.definition_version,
-                request.payload.clone(),
-            )
-        {
+        if let Err(message) = crate::jobs::store::DEFINITION_REGISTRY.validate_launch_payload(
+            &request.definition_id.0,
+            request.definition_version,
+            request.payload.clone(),
+        ) {
             group_issues.push(CompatibilityIssue::IncompatibleGroup { message });
         }
     }
@@ -511,12 +509,11 @@ fn compatibility_for_request(
         })
         .collect::<Vec<_>>();
     let canonical_payload = if validate_payload {
-        match crate::jobs::store::DEFINITION_REGISTRY
-            .resolve_submission_payload(
-                &request.definition_id.0,
-                request.payload.clone(),
-                &datasets,
-            ) {
+        match crate::jobs::store::DEFINITION_REGISTRY.resolve_submission_payload(
+            &request.definition_id.0,
+            request.payload.clone(),
+            &datasets,
+        ) {
             Ok(payload) => Some(payload),
             Err(message) => {
                 group_issues.push(CompatibilityIssue::IncompatibleGroup { message });

@@ -1,7 +1,9 @@
+use crate::app_state::AppState;
 use crate::catalog::application::{
     CatalogCommandError, CatalogCommandErrorKind, CatalogCommandFuture, CatalogCommandPort,
     CatalogService,
 };
+use crate::catalog::discovery::hydrate_dataset_metadata;
 use crate::catalog::lifecycle::context::CatalogContext;
 use crate::catalog::lifecycle::publication::publish_catalog_path_transaction;
 use crate::catalog::lifecycle::scan::{
@@ -9,11 +11,19 @@ use crate::catalog::lifecycle::scan::{
 };
 use crate::catalog::lifecycle::snapshot::persist_catalog_generation;
 use crate::clock::unix_now_ms;
-use crate::{
-    endpoints, hydrate_dataset_metadata, scoped_blocking, AppState, AxumPath, CanonicalApiError,
-    CatalogScanMode, CatalogScanStatus, DatasetList, DatasetPublication, DatasetVersion, HashSet,
-    Json, PlateDetail, PlateListEntry, Query, State, StatusCode,
+use crate::http::error::CanonicalApiError;
+use crate::jobs::store::model::DatasetPublication;
+use crate::server_services::scoped_blocking;
+use axum::{
+    extract::{Path as AxumPath, Query, State},
+    http::StatusCode,
+    Json,
 };
+use newvolim_api_contracts::endpoints;
+use newvolim_protocol::{
+    CatalogScanMode, CatalogScanStatus, DatasetList, DatasetVersion, PlateDetail, PlateListEntry,
+};
+use std::collections::HashSet;
 
 #[derive(Clone)]
 struct AxumCatalogCommandAdapter {

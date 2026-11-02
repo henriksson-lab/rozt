@@ -1,11 +1,24 @@
+use crate::app_state::AppState;
 use crate::catalog::lifecycle::context::CatalogContext;
 use crate::catalog::lifecycle::snapshot::persist_catalog_generation;
-use crate::{
-    endpoints, portable_pyramid_shapes_xyz, scoped_blocking, AppState, AxumPath, BTreeMap,
-    BulkImageMetadataPatchRequest, BulkImageMetadataPatchResponse, CanonicalApiError,
-    DatasetCatalogMetadata, DatasetImageDescriptor, HashSet, ImageMetadataPatchOperation,
-    ImageMetadataPatchResult, ImageMetadataPatchStatus, Json, LayerChannelSummary, Mutex, Ordering,
-    Path, PathBuf, State, StatusCode,
+use crate::http::error::CanonicalApiError;
+use crate::server_services::scoped_blocking;
+use axum::{
+    extract::{Path as AxumPath, State},
+    http::StatusCode,
+    Json,
+};
+use newvolim_api_contracts::endpoints;
+use newvolim_portable::{routes::portable_pyramid_shapes_xyz, session::LayerChannelSummary};
+use newvolim_protocol::{
+    BulkImageMetadataPatchRequest, BulkImageMetadataPatchResponse, DatasetCatalogMetadata,
+    DatasetImageDescriptor, ImageMetadataPatchOperation, ImageMetadataPatchResult,
+    ImageMetadataPatchStatus,
+};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::{atomic::Ordering, Mutex},
 };
 
 use super::metadata_values::{blockflow_metadata_document, protocol_metadata_property};

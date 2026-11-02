@@ -18,10 +18,16 @@ impl Default for PalaceNativeConfig {
 }
 
 #[cfg(feature = "renderer-native")]
-use crate::{
-    Arc, CameraControls, Duration, FrameSize, NativeMaskVolume, NativeProjectedMarker, Path,
-    PathBuf, PersistentFrameRenderer, PersistentRefineResult, PersistentRenderResult,
-    ProgressiveFramePolicy, ScalarTransfer, ScalarVolumeSource,
+use palace_frame::{
+    CameraControls, FrameSize, NativeMaskVolume, NativeProjectedMarker, PersistentFrameRenderer,
+    PersistentRefineResult, PersistentRenderResult, ProgressiveFramePolicy, ScalarTransfer,
+    ScalarVolumeSource,
+};
+#[cfg(feature = "renderer-native")]
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
 };
 
 #[cfg(feature = "renderer-native")]

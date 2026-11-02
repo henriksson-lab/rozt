@@ -2,10 +2,10 @@
 
 use newvolim_protocol::{JobLabelPreviewSummary, JobSummary, LabelTileQuery, OrthogonalPlane};
 
+use crate::app_state::AppState;
 use crate::dataset::imaging::XY_TILE_EDGE;
 use crate::jobs::admission::resolve_submission;
 use crate::server_services::{bounded_storage, scoped_blocking};
-use crate::AppState;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum OperationsErrorKind {
@@ -93,7 +93,7 @@ pub(crate) async fn label_preview_summary(
         .review_label_staging(&id)
         .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
     let features = state.features.clone();
-    let levels = scoped_blocking(move || features.staged_label_levels(&staging))
+    let levels = scoped_blocking(move || features.labels().staged_label_levels(&staging))
         .await
         .map_err(|_| {
             OperationsError::new(
@@ -130,7 +130,7 @@ pub(crate) async fn label_preview_xy_tile(
         .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
     let features = state.features.clone();
     scoped_blocking(move || {
-        features.staged_label_tile(
+        features.labels().staged_label_tile(
             &staging,
             level,
             tile_x,
@@ -167,7 +167,7 @@ pub(crate) async fn label_preview_plane_tile(
         .map_err(|message| OperationsError::new(OperationsErrorKind::Invalid, message))?;
     let features = state.features.clone();
     scoped_blocking(move || {
-        features.staged_label_plane_tile(
+        features.labels().staged_label_plane_tile(
             &staging,
             plane,
             level,

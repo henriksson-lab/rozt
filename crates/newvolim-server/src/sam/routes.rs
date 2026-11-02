@@ -2,12 +2,23 @@ use super::application::{
     accept, preview, propagation, work_areas, SamContext, SamError, SamErrorKind,
 };
 use crate::{
-    decode_sam_mask_patch, encode_sam_preview_binary, endpoints, header, AppState, AxumPath,
-    BinaryRouteResponse, Bytes, CanonicalApiError, Extension, HeaderMap, HeaderValue, Identity,
-    Json, SamAcceptRequest, SamAcceptResponse, SamMaskSessionCreate, SamMaskSessionState,
-    SamPreviewRequest, SamPropagationCommitRequest, SamPropagationCorrection,
-    SamPropagationRequest, SamPropagationStatus, SamWorkArea, SamWorkAreaCreate, SamWorkAreaUpdate,
-    State, StatusCode, SAM_MASK_PATCH_CONTENT_TYPE, SAM_PREVIEW_BINARY_CONTENT_TYPE,
+    app_state::AppState,
+    auth_store::Identity,
+    http::{error::CanonicalApiError, response::BinaryRouteResponse},
+};
+use axum::{
+    extract::{Extension, Path as AxumPath, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    Json,
+};
+use bytes::Bytes;
+use newvolim_api_contracts::endpoints;
+use newvolim_protocol::{
+    decode_sam_mask_patch, encode_sam_preview_binary, SamAcceptRequest, SamAcceptResponse,
+    SamMaskSessionCreate, SamMaskSessionState, SamPreviewRequest, SamPropagationCommitRequest,
+    SamPropagationCorrection, SamPropagationRequest, SamPropagationStatus, SamWorkArea,
+    SamWorkAreaCreate, SamWorkAreaUpdate, SAM_MASK_PATCH_CONTENT_TYPE,
+    SAM_PREVIEW_BINARY_CONTENT_TYPE,
 };
 
 fn sam_application_error(error: SamError) -> CanonicalApiError {
