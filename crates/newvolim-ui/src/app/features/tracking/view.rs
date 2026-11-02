@@ -11,9 +11,7 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
 #[cfg(feature = "ui-pane-tracking")]
-use crate::app::application::session::tracking_panel_controller::{
-    TrackingPanelCommand, TrackingPanelController,
-};
+use crate::app::application::session::tracking_panel_controller::TrackingPanelCommand;
 use crate::app::application::session::Session;
 use crate::app::services::feature_store::{FeatureCommand, LayerId};
 use crate::label_presentation::Label3dMode;
@@ -194,11 +192,7 @@ fn property_value_text(value: &LineagePropertyValue) -> String {
 #[component]
 pub fn LineagePanel() -> impl IntoView {
     let session = expect_context::<Session>();
-    let controller = TrackingPanelController::new(
-        session.workspace_requests,
-        session.resources.features(),
-        session.shell,
-    );
+    let controller = session.tracking_panel_controller();
     let min_branches = RwSignal::new(1usize);
     let bubbles_only = RwSignal::new(false);
     let bubble_frames = RwSignal::new(3u32);
@@ -673,11 +667,7 @@ pub fn LineagePanel() -> impl IntoView {
 #[component]
 pub fn TimeSeriesPanel() -> impl IntoView {
     let session = expect_context::<Session>();
-    let controller = TrackingPanelController::new(
-        session.workspace_requests,
-        session.resources.features(),
-        session.shell,
-    );
+    let controller = session.tracking_panel_controller();
     let columns = move || {
         let objects = session
             .resources

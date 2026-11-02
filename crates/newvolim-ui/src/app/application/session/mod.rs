@@ -63,6 +63,8 @@ pub(in crate::app) mod tracking_panel_controller;
 mod tracking_request_controller;
 #[cfg(feature = "ui-ribbon-vessel")]
 mod vessel_tracing;
+#[cfg(feature = "ui-ribbon-vessel")]
+mod vessel_tracing_controller;
 
 use crate::app::core::camera::rotate_xyz;
 use crate::app::core::catalog_persistence::save_open_datasets;
@@ -168,6 +170,8 @@ pub(in crate::app) struct Session {
         feature = "ui-overlay-tracking"
     ))]
     tracking_requests: tracking_request_controller::TrackingRequestController,
+    #[cfg(feature = "ui-ribbon-vessel")]
+    vessel_tracing: vessel_tracing_controller::VesselTracingController,
     pub(in crate::app) shell: shell_controller::SessionShellController,
     pub(in crate::app) job_store: JobStore,
     /// A dataset may publish a bookmark named `Default view` as its canonical multi-image

@@ -237,9 +237,13 @@ impl Session {
         let render_lifecycle =
             super::render_lifecycle::RenderLifecycleController::new(dataset, resources);
         let annotations = super::annotation_controller::AnnotationController::new(resources);
-        let instance_overlay_render =
-            super::instance_overlays::InstanceOverlayRenderController::new();
         let shell = super::shell_controller::SessionShellController::new();
+        let instance_overlay_render =
+            super::instance_overlays::InstanceOverlayRenderController::new(
+                resources,
+                workspace_requests,
+                shell,
+            );
         let proofread = super::proofread_controller::ProofreadController::new(
             resources,
             workspace_requests,
@@ -259,6 +263,12 @@ impl Session {
                 resources,
                 workspace_requests,
             );
+        #[cfg(feature = "ui-ribbon-vessel")]
+        let vessel_tracing = super::vessel_tracing_controller::VesselTracingController::new(
+            workspace_requests,
+            resources.features(),
+            shell,
+        );
         #[cfg(any(
             feature = "ui-ribbon-tracking",
             feature = "ui-pane-gating",
@@ -366,6 +376,8 @@ impl Session {
                 feature = "ui-overlay-tracking"
             ))]
             tracking_requests,
+            #[cfg(feature = "ui-ribbon-vessel")]
+            vessel_tracing,
             shell,
             job_store: JobStore::new(),
             next_pane_id: StoredValue::new(128),

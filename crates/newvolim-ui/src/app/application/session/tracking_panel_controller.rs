@@ -470,3 +470,14 @@ impl TrackingPanelController {
         self.overview_loading.set(false);
     }
 }
+
+impl super::Session {
+    /// Compose tracking-panel authority inside the application layer.
+    pub(in crate::app) fn tracking_panel_controller(self) -> TrackingPanelController {
+        TrackingPanelController::new(
+            self.workspace_requests,
+            self.resources.features(),
+            self.shell,
+        )
+    }
+}

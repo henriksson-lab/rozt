@@ -2,7 +2,6 @@ use super::identity_store::SessionIdentityStore;
 use super::requests::SessionRequestAuthority;
 use super::resources::SessionResources;
 use super::shell_controller::SessionShellController;
-use super::Session;
 use crate::app::core::browser_error::js_error;
 use crate::app::core::request_authority::{RequestAuthority, RequestTicket};
 use crate::app::core::workspace_request::WorkspaceRequestIdentity;
@@ -165,33 +164,43 @@ struct InstanceOverlayRenderKey {
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct InstanceOverlayRenderController {
+    resources: SessionResources,
+    workspace_requests: super::requests::WorkspaceRequestController,
+    shell: SessionShellController,
     requests: RequestAuthority<InstanceOverlayRenderKey>,
     requested_key: StoredValue<Option<InstanceOverlayRenderKey>, LocalStorage>,
 }
 
 impl InstanceOverlayRenderController {
-    pub(in crate::app) fn new() -> Self {
+    pub(in crate::app) fn new(
+        resources: SessionResources,
+        workspace_requests: super::requests::WorkspaceRequestController,
+        shell: SessionShellController,
+    ) -> Self {
         Self {
+            resources,
+            workspace_requests,
+            shell,
             requests: RequestAuthority::new(),
             requested_key: StoredValue::new_local(None),
         }
     }
 
-    pub(in crate::app) fn refresh(self, session: Session) {
-        let Some(identity) = session.workspace_requests.identity() else {
+    pub(in crate::app) fn refresh(self, request_volume: Callback<()>) {
+        let Some(identity) = self.workspace_requests.identity() else {
             self.retire();
             return;
         };
-        let overlays = session.instance_overlay_requests();
+        let overlays = instance_overlay_requests(self.resources);
         if overlays.is_empty() {
             self.retire();
-            session.resources.placement().apply(
+            self.resources.placement().apply(
                 crate::app::services::placement_store::PlacementCommand::DisplayMarkersCleared,
             );
             return;
         }
         let overlay_key = InstanceOverlayKey(overlays.clone());
-        if session
+        if self
             .resources
             .placement()
             .display_markers()
@@ -204,7 +213,8 @@ impl InstanceOverlayRenderController {
         let request_json = match serde_json::to_string(&overlays) {
             Ok(request) => request,
             Err(error) => {
-                session.fail(format!("Could not identify source overlays: {error}"));
+                self.shell
+                    .fail(format!("Could not identify source overlays: {error}"));
                 return;
             }
         };
@@ -218,13 +228,12 @@ impl InstanceOverlayRenderController {
         let ticket = match self.requests.issue(request_key.clone()) {
             Ok(ticket) => ticket,
             Err(error) => {
-                session.fail(js_error(error));
+                self.shell.fail(js_error(error));
                 return;
             }
         };
         self.requested_key.set_value(Some(request_key.clone()));
-        session
-            .resources
+        self.resources
             .placement()
             .apply(crate::app::services::placement_store::PlacementCommand::DisplayMarkersCleared);
         let target = crate::transport::core::route_target::<
@@ -245,8 +254,8 @@ impl InstanceOverlayRenderController {
                 newvolim_residency::points::MarkerSet::decode(&bytes).map_err(Into::into)
             });
             if !self.requests.accepts(&ticket)
-                || !session.workspace_requests.accepts_metadata(&identity)
-                || session.instance_overlay_key() != overlay_key
+                || !self.workspace_requests.accepts_metadata(&identity)
+                || InstanceOverlayKey(instance_overlay_requests(self.resources)) != overlay_key
             {
                 return;
             }
@@ -254,15 +263,15 @@ impl InstanceOverlayRenderController {
             self.requested_key.set_value(None);
             match result {
                 Ok(markers) => {
-                    session.resources.placement().apply(
+                    self.resources.placement().apply(
                         crate::app::services::placement_store::PlacementCommand::DisplayMarkersLoaded {
                             key: overlay_key,
                             markers: Arc::new(markers),
                         },
                     );
-                    session.request_volume();
+                    request_volume.run(());
                 }
-                Err(error) => session.fail(error.to_string()),
+                Err(error) => self.shell.fail(error.to_string()),
             }
         });
     }
@@ -273,86 +282,91 @@ impl InstanceOverlayRenderController {
     }
 }
 
-impl Session {
-    pub(in crate::app) fn instance_overlay_requests(self) -> Vec<ImageInstanceOverlays> {
-        let states = self.resources.placement().overlay_states().get_untracked();
-        self.resources
-            .workspace()
-            .layers
-            .get_untracked()
-            .into_iter()
-            .filter_map(|image| {
-                let s = states.get(&image.instance_id)?;
-                if !image.visible || (s.labels.is_empty() && s.objects.is_empty()) {
-                    return None;
-                }
-                let color = image
-                    .channels
-                    .first()
-                    .map(|c| c.color_srgb)
-                    .unwrap_or([255; 3]);
-                let shape = image
-                    .storage
-                    .as_ref()
-                    .map(|s| s.level0_shape_zyx)
-                    .unwrap_or([1; 3]);
-                let placement = effective_placement(&image);
-                Some(ImageInstanceOverlays {
-                    instance_id: image.instance_id,
-                    source_revision: image.source_revision,
-                    placement,
-                    labels: s
-                        .labels
-                        .iter()
-                        .map(|name| SelectedLabel3dRequest {
-                            name: name.clone(),
-                            all: true,
-                            selections: Vec::new(),
-                            color_domain: None,
-                            shaded: true,
-                            opacity: s.opacity,
-                            surface_only: false,
-                            exclude_volume_boundary: false,
-                            t: self.resources.workspace().timepoint.get_untracked(),
-                            segment_map_revision: None,
-                        })
-                        .collect(),
-                    objects: s
-                        .objects
-                        .iter()
-                        .map(|name| ObjectOverlayRequest {
-                            name: name.clone(),
-                            color,
-                            opacity: s.opacity,
-                            bounds: [
-                                -1.,
-                                shape[2] as f64 + 1.,
-                                -1.,
-                                shape[1] as f64 + 1.,
-                                -1.,
-                                shape[0] as f64 + 1.,
-                            ],
-                            toggled_only: false,
-                            selected_id: None,
-                            gate: None,
-                            color_by: None,
-                            color_range: None,
-                            size_by: None,
-                            radius_pixels: Some(4.),
-                            t: Some(self.resources.workspace().timepoint.get_untracked()),
-                            categorical: false,
-                            trails: None,
-                        })
-                        .collect(),
-                })
+fn instance_overlay_requests(resources: SessionResources) -> Vec<ImageInstanceOverlays> {
+    let states = resources.placement().overlay_states().get_untracked();
+    resources
+        .workspace()
+        .layers
+        .get_untracked()
+        .into_iter()
+        .filter_map(|image| {
+            let s = states.get(&image.instance_id)?;
+            if !image.visible || (s.labels.is_empty() && s.objects.is_empty()) {
+                return None;
+            }
+            let color = image
+                .channels
+                .first()
+                .map(|c| c.color_srgb)
+                .unwrap_or([255; 3]);
+            let shape = image
+                .storage
+                .as_ref()
+                .map(|s| s.level0_shape_zyx)
+                .unwrap_or([1; 3]);
+            let placement = effective_placement(&image);
+            Some(ImageInstanceOverlays {
+                instance_id: image.instance_id,
+                source_revision: image.source_revision,
+                placement,
+                labels: s
+                    .labels
+                    .iter()
+                    .map(|name| SelectedLabel3dRequest {
+                        name: name.clone(),
+                        all: true,
+                        selections: Vec::new(),
+                        color_domain: None,
+                        shaded: true,
+                        opacity: s.opacity,
+                        surface_only: false,
+                        exclude_volume_boundary: false,
+                        t: resources.workspace().timepoint.get_untracked(),
+                        segment_map_revision: None,
+                    })
+                    .collect(),
+                objects: s
+                    .objects
+                    .iter()
+                    .map(|name| ObjectOverlayRequest {
+                        name: name.clone(),
+                        color,
+                        opacity: s.opacity,
+                        bounds: [
+                            -1.,
+                            shape[2] as f64 + 1.,
+                            -1.,
+                            shape[1] as f64 + 1.,
+                            -1.,
+                            shape[0] as f64 + 1.,
+                        ],
+                        toggled_only: false,
+                        selected_id: None,
+                        gate: None,
+                        color_by: None,
+                        color_range: None,
+                        size_by: None,
+                        radius_pixels: Some(4.),
+                        t: Some(resources.workspace().timepoint.get_untracked()),
+                        categorical: false,
+                        trails: None,
+                    })
+                    .collect(),
             })
-            .collect()
+        })
+        .collect()
+}
+
+impl super::Session {
+    pub(in crate::app) fn instance_overlay_requests(self) -> Vec<ImageInstanceOverlays> {
+        instance_overlay_requests(self.resources)
     }
     pub(in crate::app) fn instance_overlay_key(self) -> InstanceOverlayKey {
         InstanceOverlayKey(self.instance_overlay_requests())
     }
     pub(in crate::app) fn refresh_instance_overlays(self) {
-        self.instance_overlay_render.refresh(self);
+        self.instance_overlay_render
+            .refresh(Callback::new(move |_| self.request_volume()));
     }
     pub(in crate::app) fn set_instance_overlay(
         self,

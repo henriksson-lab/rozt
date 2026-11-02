@@ -110,8 +110,8 @@ impl RawPlaneController {
         }
     }
 
-    pub(in crate::app) fn error(self) -> RwSignal<Option<String>> {
-        self.error
+    pub(in crate::app) fn error(self) -> ReadSignal<Option<String>> {
+        self.error.read_only()
     }
 
     pub(in crate::app) fn dispatch(self, command: RawPlaneCommand) {

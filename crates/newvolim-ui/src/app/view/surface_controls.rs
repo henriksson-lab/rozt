@@ -1,19 +1,12 @@
 //! Physical mapped surface controls view.
-use crate::app::application::session::{
-    surface_controller::{SurfaceCommand, SurfaceController},
-    Session,
-};
+use crate::app::application::session::{surface_controller::SurfaceCommand, Session};
 use crate::overlay_colors::{color_hex, parse_color_hex};
 use leptos::prelude::*;
 use newvolim_scene::AnnotationGeometry;
 #[component]
 pub(in crate::app) fn SurfaceControls() -> impl IntoView {
     let session = expect_context::<Session>();
-    let controller = SurfaceController::new(
-        session.workspace_requests,
-        session.shell,
-        Callback::new(move |_| session.request_volume()),
-    );
+    let controller = session.surface_controller();
     let rows = controller.rows();
     let expanded = RwSignal::new(false);
     let selected = RwSignal::new(None::<u64>);

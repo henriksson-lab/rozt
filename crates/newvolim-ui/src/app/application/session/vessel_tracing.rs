@@ -2,11 +2,9 @@ use super::Session;
 use crate::app::core::annotation_geometry::annotation_svg_path;
 use crate::app::features::annotations::instance_annotations;
 use crate::app::services::feature_store::FeatureDomainCommand;
-use crate::app::services::http_client::post_route;
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use crate::vessel_workspace::TraceWorkspace;
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 use newvolim_protocol::{AnnotationLayerKind, OrthogonalPlane as Plane};
 use newvolim_protocol::{AnnotationSemantic, TraceGraphData};
 use newvolim_scene::authoring::Annotation;
@@ -72,15 +70,6 @@ impl Session {
         self.resources
             .features()
             .dispatch_domain(FeatureDomainCommand::BeginVesselPreview(generation));
-        let target = crate::transport::core::route_target::<
-            newvolim_api_contracts::endpoints::VesselTracingPreview,
-        >(
-            &self.identity.origin().get_untracked(),
-            &newvolim_api_contracts::endpoints::DatasetPath {
-                dataset: state.dataset.clone(),
-            },
-            &newvolim_protocol::NoParameters {},
-        );
         let existing = state
             .edit
             .as_ref()
@@ -104,41 +93,8 @@ impl Session {
             intensity_range: [low, high],
             background_threshold: threshold,
         };
-        spawn_local(async move {
-            let response = match target {
-                Ok(target) => post_route(&target, &body).await,
-                Err(error) => Err(error.into()),
-            };
-            let current = self.resources.features().vessel_trace().get_untracked();
-            if current.generation != generation
-                || current.dataset != state.dataset
-                || current.revision != state.revision
-            {
-                return;
-            }
-            match response {
-                Ok(graph) => {
-                    self.resources.features().dispatch_domain(
-                        FeatureDomainCommand::CompleteVesselPreview {
-                            generation,
-                            preview: Some(graph),
-                        },
-                    );
-                    self.set_ui_status(
-                        "Trace preview ready. Inspect all planes, then explicitly Apply.",
-                    );
-                }
-                Err(e) => {
-                    self.resources.features().dispatch_domain(
-                        FeatureDomainCommand::CompleteVesselPreview {
-                            generation,
-                            preview: None,
-                        },
-                    );
-                    self.fail(e.to_string())
-                }
-            }
-        });
+        self.vessel_tracing
+            .preview(generation, state.dataset, state.revision, body);
     }
     pub(in crate::app) fn trace_apply(self, replace: bool) {
         let state = self.resources.features().vessel_trace().get_untracked();

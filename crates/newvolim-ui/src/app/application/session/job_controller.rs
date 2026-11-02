@@ -48,7 +48,7 @@ pub(in crate::app) enum JobEffect {
 pub(in crate::app) struct JobController {
     origin: ReadSignal<String>,
     dataset: ReadSignal<Option<String>>,
-    auth_session: RwSignal<Option<AuthSession>>,
+    auth_session: ReadSignal<Option<AuthSession>>,
     requests: SessionRequestAuthority,
     resources: SessionResources,
     store: JobStore,
@@ -60,7 +60,7 @@ impl JobController {
     pub(in crate::app) fn new(
         origin: ReadSignal<String>,
         dataset: ReadSignal<Option<String>>,
-        auth_session: RwSignal<Option<AuthSession>>,
+        auth_session: ReadSignal<Option<AuthSession>>,
         requests: SessionRequestAuthority,
         resources: SessionResources,
         store: JobStore,
@@ -348,16 +348,27 @@ impl JobController {
 
     pub(in crate::app) fn set_model_alias(self, alias: String, revision_id: String) {
         let origin = self.origin.get_untracked();
+        let connection_generation = self.requests.connection_generation();
+        let mutation_generation = self.store.requests().begin_model_mutation();
         self.clear_ui_error();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
             let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::ModelsAliasSet,
             >(&origin, &empty, &empty);
-            match match target {
+            let result = match target {
                 Ok(target) => post_route(&target, &ModelAliasRequest { alias, revision_id }).await,
                 Err(error) => Err(error.into()),
-            } {
+            };
+            if !self.accepts_connection(connection_generation, &origin)
+                || !self
+                    .store
+                    .requests()
+                    .model_mutation_matches(mutation_generation)
+            {
+                return;
+            }
+            match result {
                 Ok(models) => self.resources.segmentation().apply(
                     crate::app::services::segmentation_store::SegmentationCommand::ModelsLoaded(
                         models,
@@ -375,6 +386,8 @@ impl JobController {
         archived: bool,
     ) {
         let origin = self.origin.get_untracked();
+        let connection_generation = self.requests.connection_generation();
+        let mutation_generation = self.store.requests().begin_model_mutation();
         self.clear_ui_error();
         spawn_local(async move {
             let empty = newvolim_protocol::NoParameters {};
@@ -388,10 +401,19 @@ impl JobController {
                 },
                 &empty,
             );
-            match match target {
+            let result = match target {
                 Ok(target) => post_route(&target, &ModelArchiveRequest { archived }).await,
                 Err(error) => Err(error.into()),
-            } {
+            };
+            if !self.accepts_connection(connection_generation, &origin)
+                || !self
+                    .store
+                    .requests()
+                    .model_mutation_matches(mutation_generation)
+            {
+                return;
+            }
+            match result {
                 Ok(models) => self.resources.segmentation().apply(
                     crate::app::services::segmentation_store::SegmentationCommand::ModelsLoaded(
                         models,

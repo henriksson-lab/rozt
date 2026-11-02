@@ -53,6 +53,7 @@ pub(in crate::app) struct JobRequestLifecycle {
     refresh_inflight: StoredValue<bool>,
     socket: StoredValue<Option<Rc<RefCell<Socket>>>, LocalStorage>,
     socket_generation: StoredValue<u64>,
+    model_mutation_generation: StoredValue<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -161,7 +162,22 @@ impl JobRequestLifecycle {
             refresh_inflight: StoredValue::new(false),
             socket: StoredValue::new_local(None),
             socket_generation: StoredValue::new(0),
+            model_mutation_generation: StoredValue::new(0),
         }
+    }
+
+    pub(in crate::app) fn begin_model_mutation(self) -> u64 {
+        let generation = self
+            .model_mutation_generation
+            .get_value()
+            .wrapping_add(1)
+            .max(1);
+        self.model_mutation_generation.set_value(generation);
+        generation
+    }
+
+    pub(in crate::app) fn model_mutation_matches(self, generation: u64) -> bool {
+        self.model_mutation_generation.get_value() == generation
     }
 
     pub(in crate::app) fn begin_selected_request(self, id: String) -> u64 {
