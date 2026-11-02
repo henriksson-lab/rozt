@@ -240,6 +240,14 @@ impl Session {
         let proofread = super::proofread_controller::ProofreadController::new(resources);
         let plate = PlateDomainStore::new();
         let shell = super::shell_controller::SessionShellController::new();
+        let annotation_mutations =
+            super::annotation_mutation_controller::AnnotationMutationController::new(
+                dataset,
+                resources,
+                workspace_requests,
+                annotations,
+                shell,
+            );
         let status = shell.status_projection();
         let error = shell.error_projection();
         let notice = shell.notice_projection();
@@ -269,6 +277,7 @@ impl Session {
             gates,
             render_lifecycle,
             annotations,
+            annotation_mutations,
             instance_overlay_render,
             proofread,
             shell,

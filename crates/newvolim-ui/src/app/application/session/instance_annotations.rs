@@ -3,10 +3,8 @@ use crate::api::{LandmarkPosition, LayerChannelSummary, OrthogonalPlane as Plane
 use crate::app::features::annotations::instance_annotations::AnnotationDatasetSource;
 use crate::app::features::annotations::placement::effective_placement;
 use crate::app::services::annotation_store::AnnotationCommand;
-use crate::app::services::http_client::get_route;
 use crate::ui_capabilities::ToolCapability as AnnotationTool;
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 use newvolim_scene::qupath::{Annotation, Geometry};
 use std::collections::HashMap;
 impl Session {
@@ -39,39 +37,7 @@ impl Session {
             .or_else(|| self.dataset.get_untracked())
     }
     pub(in crate::app) fn refresh_peer_annotations(self) {
-        let Some(context) = self.workspace_requests.context() else {
-            return;
-        };
-        let Some(resource_token) = self.resources.begin_request("peer-annotations") else {
-            return;
-        };
-        let annotations = self.resources.annotations();
-        let shell = self.shell;
-        spawn_local(async move {
-            let empty = newvolim_protocol::NoParameters {};
-            let target = crate::api::core::route_target::<
-                newvolim_api_contracts::endpoints::AnnotationsInstanceSources,
-            >(
-                context.origin(),
-                &newvolim_api_contracts::endpoints::DatasetPath {
-                    dataset: context.dataset().to_owned(),
-                },
-                &empty,
-            );
-            match match target {
-                Ok(target) => get_route(&target).await,
-                Err(error) => Err(error.into()),
-            } {
-                Ok(sources) if context.accepts_resource("peer-annotations", resource_token) => {
-                    annotations.refresh_peer_sources(sources.sources)
-                }
-                Ok(_) => {}
-                Err(e) if context.accepts_resource("peer-annotations", resource_token) => {
-                    shell.fail(e.to_string())
-                }
-                Err(_) => {}
-            }
-        });
+        self.annotation_mutations.refresh_peers();
     }
     pub(in crate::app) fn annotation_pointer_xyz(self, plane: Plane, uv: [f64; 2]) -> [f64; 3] {
         let cut = self.resources.workspace().crosshair.get_untracked()[plane.axes().2] as f64;

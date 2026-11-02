@@ -4,6 +4,7 @@
 pub(in crate::app) mod analysis_inspector_controller;
 mod annotation_controller;
 mod annotation_editors;
+mod annotation_mutation_controller;
 mod annotation_placement;
 mod annotations;
 mod capabilities;
@@ -128,6 +129,7 @@ pub(in crate::app) struct Session {
     pub(in crate::app) gates: gating::GateController,
     pub(in crate::app) render_lifecycle: render_lifecycle::RenderLifecycleController,
     pub(in crate::app) annotations: annotation_controller::AnnotationController,
+    annotation_mutations: annotation_mutation_controller::AnnotationMutationController,
     instance_overlay_render: instance_overlays::InstanceOverlayRenderController,
     pub(in crate::app) proofread: proofread_controller::ProofreadController,
     pub(in crate::app) shell: shell_controller::SessionShellController,
