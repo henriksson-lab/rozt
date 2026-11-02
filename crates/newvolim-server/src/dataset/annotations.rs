@@ -1,13 +1,14 @@
 use crate::{
-    apply_tile_recipe, endpoints, header, physical_object_store, planned_scene_route_frame,
-    qupath_geojson, scoped_blocking, validate_render_extent, AnnotationDatasetSource,
-    AnnotationImageInstance, AnnotationLayer, AnnotationLayerCreateRequest, AnnotationSaveReport,
-    AnnotationSaveTarget, AnnotationSceneQuery, AnnotationStore, AnnotationVisibility, AppState,
-    Arc, AxumPath, BinaryRouteResponse, CameraControls, CanonicalApiError, FrameSize, HashMap,
-    HashSet, HeaderValue, InstanceAnnotationQuery, InstanceAnnotationSources, Instant, Json,
-    LayerId, LocalSession, MarkerSet, NativePortableDrawRequest, PathBuf, QuPathAnnotation, Query,
+    apply_tile_recipe, endpoints, header, planned_scene_route_frame, qupath_geojson,
+    scoped_blocking, validate_render_extent, AnnotationDatasetSource, AnnotationImageInstance,
+    AnnotationLayer, AnnotationLayerCreateRequest, AnnotationSaveReport, AnnotationSaveTarget,
+    AnnotationSceneQuery, AnnotationStore, AnnotationVisibility, AppState, Arc, AxumPath,
+    BinaryRouteResponse, CameraControls, CanonicalApiError, FrameSize, HashMap, HashSet,
+    HeaderValue, InstanceAnnotationQuery, InstanceAnnotationSources, Instant, Json, LayerId,
+    LocalSession, MarkerSet, NativePortableDrawRequest, PathBuf, QuPathAnnotation, Query,
     RenderView, RoiSaveReport, RoiTableSummary, SessionStore, State, StatusCode,
 };
+use newvolim_api_contracts::endpoints::{PhysicalObjectDisplayEdit, PhysicalObjectDocument};
 use newvolim_render::planner::finish_composition;
 pub(crate) fn annotation_dataset(
     state: &AppState,
@@ -83,7 +84,7 @@ pub(crate) async fn delete_annotation_layer(
 pub(crate) async fn physical_objects(
     State(state): State<AppState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
-) -> Result<Json<physical_object_store::Document>, CanonicalApiError> {
+) -> Result<Json<PhysicalObjectDocument>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let session = state
         .sessions
@@ -100,8 +101,8 @@ pub(crate) async fn physical_objects(
 pub(crate) async fn import_physical_objects(
     State(state): State<AppState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
-    Json(document): Json<physical_object_store::Document>,
-) -> Result<Json<physical_object_store::Document>, CanonicalApiError> {
+    Json(document): Json<PhysicalObjectDocument>,
+) -> Result<Json<PhysicalObjectDocument>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let session = state
         .sessions
@@ -118,7 +119,7 @@ pub(crate) async fn import_physical_objects(
 pub(crate) async fn clear_physical_objects(
     State(state): State<AppState>,
     AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
-) -> Result<Json<physical_object_store::Document>, CanonicalApiError> {
+) -> Result<Json<PhysicalObjectDocument>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let session = state
         .sessions
@@ -137,8 +138,8 @@ pub(crate) async fn edit_physical_object(
     AxumPath(endpoints::DatasetObjectIdPath { dataset, id }): AxumPath<
         endpoints::DatasetObjectIdPath,
     >,
-    Json(edit): Json<physical_object_store::DisplayEdit>,
-) -> Result<Json<physical_object_store::Document>, CanonicalApiError> {
+    Json(edit): Json<PhysicalObjectDisplayEdit>,
+) -> Result<Json<PhysicalObjectDocument>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let session = state
         .sessions
@@ -157,7 +158,7 @@ pub(crate) async fn remove_physical_object(
     AxumPath(endpoints::DatasetObjectIdPath { dataset, id }): AxumPath<
         endpoints::DatasetObjectIdPath,
     >,
-) -> Result<Json<physical_object_store::Document>, CanonicalApiError> {
+) -> Result<Json<PhysicalObjectDocument>, CanonicalApiError> {
     let root = state.resolve_dataset(&dataset)?;
     let session = state
         .sessions

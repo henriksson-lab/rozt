@@ -1,7 +1,5 @@
 //! Dataset-bound physical surfaces, persisted independently of QuPath annotations.
-pub use newvolim_api_contracts::endpoints::{
-    PhysicalObjectDisplayEdit as DisplayEdit, PhysicalObjectDocument as Document,
-};
+use newvolim_api_contracts::endpoints::{PhysicalObjectDisplayEdit, PhysicalObjectDocument};
 use newvolim_portable::session::LocalSession;
 use newvolim_scene::{AnnotationGeometry, AnnotationId};
 use serde::{Deserialize, Serialize};
@@ -18,7 +16,7 @@ const MAX_PRIMITIVES: usize = 4_000;
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Stored {
-    document: Document,
+    document: PhysicalObjectDocument,
     next_id: u64,
 }
 #[derive(Clone, Default)]
@@ -57,7 +55,11 @@ impl PhysicalObjectStore {
             ))
         })
     }
-    fn validate(document: &Document, key: &Path, session: &LocalSession) -> Result<(), String> {
+    fn validate(
+        document: &PhysicalObjectDocument,
+        key: &Path,
+        session: &LocalSession,
+    ) -> Result<(), String> {
         if document.format_version != 2
             || document.dataset_root != key.display().to_string()
             || document.coordinate_units != Self::unit(session)?
@@ -121,7 +123,7 @@ impl PhysicalObjectStore {
             stored
         } else {
             Stored {
-                document: Document {
+                document: PhysicalObjectDocument {
                     format_version: 2,
                     dataset_root: key.display().to_string(),
                     coordinate_units: Self::unit(session)?,
@@ -138,7 +140,7 @@ impl PhysicalObjectStore {
         key: PathBuf,
         stored: Stored,
         values: &mut HashMap<PathBuf, Stored>,
-    ) -> Result<Document, String> {
+    ) -> Result<PhysicalObjectDocument, String> {
         if let Some(path) = self.file(&key) {
             fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
             let temp = path.with_extension("json.tmp");
@@ -153,7 +155,11 @@ impl PhysicalObjectStore {
         values.insert(key, stored);
         Ok(document)
     }
-    pub fn list(&self, root: &Path, session: &LocalSession) -> Result<Document, String> {
+    pub fn list(
+        &self,
+        root: &Path,
+        session: &LocalSession,
+    ) -> Result<PhysicalObjectDocument, String> {
         let key = Self::key(root)?;
         let mut values = self
             .values
@@ -165,8 +171,8 @@ impl PhysicalObjectStore {
         &self,
         root: &Path,
         session: &LocalSession,
-        document: Document,
-    ) -> Result<Document, String> {
+        document: PhysicalObjectDocument,
+    ) -> Result<PhysicalObjectDocument, String> {
         let key = Self::key(root)?;
         Self::validate(&document, &key, session)?;
         let mut values = self
@@ -185,7 +191,11 @@ impl PhysicalObjectStore {
         Self::validate(&stored.document, &key, session)?;
         self.commit(key, stored, &mut values)
     }
-    pub fn clear(&self, root: &Path, session: &LocalSession) -> Result<Document, String> {
+    pub fn clear(
+        &self,
+        root: &Path,
+        session: &LocalSession,
+    ) -> Result<PhysicalObjectDocument, String> {
         let key = Self::key(root)?;
         let mut values = self
             .values
@@ -195,7 +205,12 @@ impl PhysicalObjectStore {
         stored.document.annotations.clear();
         self.commit(key, stored, &mut values)
     }
-    pub fn remove(&self, root: &Path, session: &LocalSession, id: u64) -> Result<Document, String> {
+    pub fn remove(
+        &self,
+        root: &Path,
+        session: &LocalSession,
+        id: u64,
+    ) -> Result<PhysicalObjectDocument, String> {
         let key = Self::key(root)?;
         let mut values = self
             .values
@@ -216,8 +231,8 @@ impl PhysicalObjectStore {
         root: &Path,
         session: &LocalSession,
         id: u64,
-        edit: DisplayEdit,
-    ) -> Result<Document, String> {
+        edit: PhysicalObjectDisplayEdit,
+    ) -> Result<PhysicalObjectDocument, String> {
         let key = Self::key(root)?;
         let mut values = self
             .values
@@ -275,8 +290,8 @@ pub(crate) fn test_fixture(root: &Path) -> LocalSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn document(root: &Path) -> Document {
-        Document {
+    fn document(root: &Path) -> PhysicalObjectDocument {
+        PhysicalObjectDocument {
             format_version: 2,
             dataset_root: root.canonicalize().unwrap().display().to_string(),
             coordinate_units: "micrometer".into(),
@@ -333,7 +348,7 @@ mod tests {
                 data.path(),
                 &session,
                 id.0,
-                DisplayEdit {
+                PhysicalObjectDisplayEdit {
                     visible: Some(false),
                     wireframe: Some(false),
                     ..Default::default()
@@ -366,7 +381,7 @@ mod tests {
                 data.path(),
                 &session,
                 first,
-                DisplayEdit {
+                PhysicalObjectDisplayEdit {
                     label: Some("Renamed surface".into()),
                     color_srgb: Some([12, 34, 56]),
                     ..Default::default()
@@ -380,7 +395,7 @@ mod tests {
                 data.path(),
                 &session,
                 first,
-                DisplayEdit {
+                PhysicalObjectDisplayEdit {
                     label: Some("x".repeat(4097)),
                     ..Default::default()
                 }
@@ -441,7 +456,7 @@ mod tests {
                 data.path(),
                 &session,
                 id,
-                DisplayEdit {
+                PhysicalObjectDisplayEdit {
                     opacity: Some(0.35),
                     color_override_srgb: Some([100, 20, 30]),
                     ..Default::default()
@@ -463,7 +478,7 @@ mod tests {
                     data.path(),
                     &session,
                     id,
-                    DisplayEdit {
+                    PhysicalObjectDisplayEdit {
                         opacity: Some(opacity),
                         ..Default::default()
                     }
@@ -480,7 +495,7 @@ mod tests {
                 data.path(),
                 &session,
                 id,
-                DisplayEdit {
+                PhysicalObjectDisplayEdit {
                     reset_color: Some(true),
                     ..Default::default()
                 },
@@ -528,7 +543,8 @@ mod tests {
     #[ignore = "requires ROZT_SURFACE_TEST_DOCUMENT pointing to an existing subslice nativev2 export"]
     fn physical_surface_real_export_round_trip() {
         let path = std::env::var_os("ROZT_SURFACE_TEST_DOCUMENT").expect("set test document path");
-        let document: Document = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let document: PhysicalObjectDocument =
+            serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         let root = PathBuf::from(&document.dataset_root);
         let mut session = LocalSession::default();
         let summary = session.open_local_omezarr(&root).unwrap();

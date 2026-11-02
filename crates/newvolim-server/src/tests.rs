@@ -1604,13 +1604,13 @@ fn native_palace_route_keeps_annotations_and_object_markers() {
         },
     );
     eprintln!(
-            "categorical mask compositor: cold GPU {:.2} ms, warm GPU {:.2} ms + overlay {:.2} ms; CPU worker {:.2} ms + overlay {:.2} ms",
-            mask_frame.portable_gpu_ms,
-            warm_mask_frame.portable_gpu_ms,
-            warm_mask_frame.overlay_ms,
-            cpu_mask_frame.portable_gpu_ms,
-            cpu_mask_frame.overlay_ms,
-        );
+        "categorical mask compositor: cold GPU {:.2} ms, warm GPU {:.2} ms + overlay {:.2} ms; CPU worker {:.2} ms + overlay {:.2} ms",
+        mask_frame.portable_gpu_ms,
+        warm_mask_frame.portable_gpu_ms,
+        warm_mask_frame.overlay_ms,
+        cpu_mask_frame.portable_gpu_ms,
+        cpu_mask_frame.overlay_ms,
+    );
     assert!(
         cpu_mask_frame.overlay_ms > 0.0,
         "zero-id mask used CPU fallback"
@@ -1755,11 +1755,11 @@ fn native_palace_route_keeps_annotations_and_object_markers() {
         "the second source's rigid placement must affect native compositing"
     );
     eprintln!(
-            "two-source native scene: co-registered worker {:.2} ms; independently placed cold {:.2} ms, warm {:.2} ms",
-            aligned_frame.portable_gpu_ms,
-            independently_placed_frame.portable_gpu_ms,
-            warm_independently_placed_frame.portable_gpu_ms,
-        );
+        "two-source native scene: co-registered worker {:.2} ms; independently placed cold {:.2} ms, warm {:.2} ms",
+        aligned_frame.portable_gpu_ms,
+        independently_placed_frame.portable_gpu_ms,
+        warm_independently_placed_frame.portable_gpu_ms,
+    );
     let mut aligned_hidden = aligned_scene.clone();
     aligned_hidden.set_layer_visible(aligned_id, false).unwrap();
     let aligned_hidden_frame = render(&aligned_hidden, &MarkerSet::default());
@@ -3898,7 +3898,8 @@ async fn physical_surface_http_import_coexists_with_roi_refresh_and_persists() {
     let document = serde_json::json!({"formatVersion":2,"datasetRoot":root.display().to_string(),"coordinateUnits":"micrometer","annotations":[{"id":0,"label":"fit","geometry":{"TriangleMesh":{"vertices":[[10.,20.,30.],[11.5,20.,30.],[10.,26.,40.]],"triangles":[[0,1,2]],"wireframe":true}},"color_srgb":[0,255,255],"visible":true}]});
     let (status, body) = call(app.clone(), "POST", prefix.into(), Some(document.clone())).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    let saved: physical_object_store::Document = serde_json::from_slice(&body).unwrap();
+    let saved: newvolim_api_contracts::endpoints::PhysicalObjectDocument =
+        serde_json::from_slice(&body).unwrap();
     let id = saved.annotations[0].id.0;
     assert_eq!(id, physical_object_store::ID_BASE);
     let (status, body) = call(
@@ -3954,7 +3955,8 @@ async fn physical_surface_http_import_coexists_with_roi_refresh_and_persists() {
     );
     let (status, body) = call(app.clone(), "DELETE", format!("{prefix}/{id}"), None).await;
     assert_eq!(status, StatusCode::OK);
-    let remaining: physical_object_store::Document = serde_json::from_slice(&body).unwrap();
+    let remaining: newvolim_api_contracts::endpoints::PhysicalObjectDocument =
+        serde_json::from_slice(&body).unwrap();
     assert!(remaining.annotations.is_empty());
     let mut invalid = document;
     invalid["coordinateUnits"] = serde_json::json!("nanometer");
