@@ -1,22 +1,25 @@
 use crate::render::dispatcher::pending::SUPERSEDED_MESSAGE;
 use crate::render::frame::service::render_volume_frame;
+use crate::render::model::{
+    FrameJob, FrameSceneAuthority, RenderedFrame, RenderedFramePayload, RenderedFrameTelemetry,
+    RenderedObjectCounts,
+};
 #[cfg(test)]
 use crate::{
-    is_dataset_name, movie_job, portable_orthogonal_slice_pngs_for_view,
-    render_local_zarr_orthogonal_at_png, PathBuf, RenderedOrthogonal,
+    movie_job, portable_orthogonal_slice_pngs_for_view, render_local_zarr_orthogonal_at_png,
+    RenderedOrthogonal,
 };
 use crate::{
-    mpsc, scoped_blocking, Arc, CameraControls, FeatureStore, FrameJob, FrameSize, HashMap,
-    HashSet, Instant, LocalSession, MarkerSet, ObjectOverlayRequest, PalaceNativeConfig,
-    PalaceNativeService, Path, PendingJobs, PersistentRefineResult, PreparedSceneBuilder,
-    PreparedScientificScene, RenderCompletion, RenderDispatchCommand, RenderOutput,
-    RenderStageRelease, RenderView, RenderedFrame, RenderedRefinement, SelectedLabel3dRequest,
-    SessionId, VolumeImageCodec, VolumeRenderIntent, VolumeRenderWork,
+    mpsc, scoped_blocking, CameraControls, FrameSize, HashMap, HashSet, Instant, LocalSession,
+    PalaceNativeConfig, PalaceNativeService, PendingJobs, PersistentRefineResult,
+    PreparedSceneBuilder, PreparedScientificScene, RenderCompletion, RenderDispatchCommand,
+    RenderOutput, RenderStageRelease, RenderView, RenderedRefinement, SessionId, VolumeImageCodec,
+    VolumeRenderIntent, VolumeRenderWork,
 };
 #[cfg(feature = "renderer-native")]
 use crate::{palace_native_scalar_request, PALACE_REFINEMENT_BUDGET};
 #[cfg(test)]
-use newvolim_io::{read_array_info, read_dataset_metadata};
+use newvolim_portable::render_budget::is_unrenderable;
 
 #[cfg(test)]
 use crate::render::validation::dataset_xyz_extent;
@@ -73,12 +76,12 @@ pub(crate) async fn render_dispatcher(
         tokio::select! {
             command = jobs.recv(), if input_open => match command {
                 Some(RenderDispatchCommand::Render(job)) => {
-                    let latest = latest_request.entry(job.session_id).or_insert(job.request_generation);
-                    if job.request_generation < *latest {
-                        let _ = job.response.send(Err(SUPERSEDED_MESSAGE.to_owned()));
+                    let latest = latest_request.entry(job.session_id()).or_insert(job.request_generation());
+                    if job.request_generation() < *latest {
+                        job.reject(SUPERSEDED_MESSAGE);
                         continue;
                     }
-                    *latest = (*latest).max(job.request_generation);
+                    *latest = (*latest).max(job.request_generation());
                     if gpu_owner.is_none() && running.len() < 2 {
                     let dispatch_id = next_dispatch_id;
                     next_dispatch_id = next_dispatch_id.wrapping_add(1).max(1);
@@ -129,33 +132,6 @@ pub(crate) fn close_render_session(
     pending.close(session_id);
 }
 
-/// The 3D detection markers for a frame: every requested overlay over the session's level-zero
-/// spacing, decimated to the default budget.
-pub(crate) fn session_object_markers(
-    session: &LocalSession,
-    features: &FeatureStore,
-    root: &Path,
-    overlays: &[ObjectOverlayRequest],
-    selected_labels: &[SelectedLabel3dRequest],
-) -> Result<Arc<MarkerSet>, String> {
-    if overlays.is_empty() && selected_labels.is_empty() {
-        return Ok(Arc::new(MarkerSet::default()));
-    }
-    let spacing = session
-        .portable_level_spacings()
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .next()
-        .ok_or("object markers need level-zero spacing")?;
-    features.scene_markers(
-        root,
-        overlays,
-        selected_labels,
-        spacing.map(f64::from),
-        newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET,
-    )
-}
-
 fn refine_volume_frame(
     session: Option<&LocalSession>,
     size: FrameSize,
@@ -178,20 +154,20 @@ fn refine_volume_frame(
     }
 }
 
-fn prepare_volume_scene(job: &FrameJob) -> Result<PreparedScientificScene, String> {
+fn prepare_volume_scene(scene: &FrameSceneAuthority) -> Result<PreparedScientificScene, String> {
     PreparedSceneBuilder {
-        sessions: &job.sessions,
-        annotations: &job.annotations,
-        annotation_roots: &job.annotation_roots,
-        features: &job.features,
+        sessions: &scene.sessions,
+        annotations: &scene.annotations,
+        annotation_roots: &scene.annotation_roots,
+        features: &scene.features,
     }
     .prepare(
-        job.captured_session.clone(),
-        &job.feature_root,
-        job.movie_scene.as_ref(),
-        &job.object_overlays,
-        &job.selected_label_overlays,
-        &job.instance_overlays,
+        scene.captured_session.clone(),
+        &scene.feature_root,
+        scene.movie_scene.as_ref(),
+        &scene.object_overlays,
+        &scene.selected_label_overlays,
+        &scene.instance_overlays,
     )
 }
 
@@ -209,21 +185,26 @@ fn start_render(
         released: false,
     };
     scoped_blocking(move || {
-        let queue_ms = job.admitted_at.elapsed().as_secs_f64() * 1_000.0;
+        let FrameJob {
+            admission,
+            scene,
+            request,
+        } = job;
+        let queue_ms = admission.admitted_at.elapsed().as_secs_f64() * 1_000.0;
         let started = Instant::now();
-        let result = match job.view {
-            RenderView::Volume if job.render_work == VolumeRenderWork::Refine => {
-                let session = job
+        let result = match request.view {
+            RenderView::Volume if request.render_work == VolumeRenderWork::Refine => {
+                let session = scene
                     .prepared_scene
                     .as_ref()
                     .and_then(|cell| cell.get())
                     .map(|prepared| prepared.session.clone())
-                    .unwrap_or_else(|| job.captured_session.clone());
+                    .unwrap_or_else(|| scene.captured_session.clone());
                 {
                     refine_volume_frame(
                         session.as_ref(),
-                        job.size,
-                        job.controls,
+                        request.size,
+                        request.controls,
                         palace_native.as_ref(),
                     )
                     .map(|refined| {
@@ -245,11 +226,11 @@ fn start_render(
             }
             RenderView::Volume => {
                 let prepare_started = Instant::now();
-                let prepared = if let Some(cell) = &job.prepared_scene {
+                let prepared = if let Some(cell) = &scene.prepared_scene {
                     if let Some(prepared) = cell.get() {
                         Ok(prepared.clone())
                     } else {
-                        match prepare_volume_scene(&job) {
+                        match prepare_volume_scene(&scene) {
                             Ok(prepared) => {
                                 let _ = cell.set(prepared.clone());
                                 Ok(prepared)
@@ -258,26 +239,26 @@ fn start_render(
                         }
                     }
                 } else {
-                    prepare_volume_scene(&job)
+                    prepare_volume_scene(&scene)
                 };
                 prepared
                     .and_then(|prepared| {
                         let prepare_ms = prepare_started.elapsed().as_secs_f64() * 1_000.0;
                         render_volume_frame(
                             prepared.session.as_ref(),
-                            &job.root,
-                            job.size,
-                            job.controls,
+                            &scene.root,
+                            request.size,
+                            request.controls,
                             &prepared.markers,
                             palace_native.as_ref(),
-                            match job.render_work {
+                            match request.render_work {
                                 VolumeRenderWork::Present(intent) => intent,
                                 VolumeRenderWork::Refine => unreachable!(),
                             },
-                            job.wants_depth,
-                            match job.render_work {
+                            request.wants_depth,
+                            match request.render_work {
                                 VolumeRenderWork::Present(VolumeRenderIntent::Interactive)
-                                    if job.lossy_interactive =>
+                                    if request.lossy_interactive =>
                                 {
                                     VolumeImageCodec::LossyWebp
                                 }
@@ -302,30 +283,36 @@ fn start_render(
                     })
                     .map(|(frame, objects_shown, objects_total, prepare_ms)| {
                         RenderOutput::Volume(RenderedFrame {
-                            png: frame.png,
-                            mime_type: frame.mime_type,
-                            codec: frame.codec.wire_codec(),
-                            ray_distance_pfm: frame.ray_distance_pfm,
-                            render_ms: started.elapsed().as_secs_f64() * 1_000.0,
-                            objects_shown,
-                            objects_total,
+                            payload: RenderedFramePayload {
+                                color: frame.png,
+                                mime_type: frame.mime_type,
+                                codec: frame.codec.wire_codec(),
+                                depth: frame.ray_distance_pfm,
+                            },
+                            objects: RenderedObjectCounts {
+                                shown: objects_shown,
+                                total: objects_total,
+                            },
                             renderer: frame.renderer,
                             progress: if frame.renderer == "palace-vulkan-preview" {
                                 "preview"
                             } else {
                                 "final"
                             },
-                            prepare_ms,
-                            annotation_projection_ms: frame.annotation_projection_ms,
-                            native_timings: frame.native_timings,
-                            portable_gpu_ms: frame.portable_gpu_ms,
-                            attachment_ms: frame.attachment_ms,
-                            overlay_ms: frame.overlay_ms,
-                            encode_ms: frame.encode_ms,
-                            queue_ms,
-                            session_prepare_ms: job.session_prepare_ms,
-                            cache: frame.cache,
-                            portable_phases: frame.portable_phases,
+                            telemetry: RenderedFrameTelemetry {
+                                render_ms: started.elapsed().as_secs_f64() * 1_000.0,
+                                prepare_ms,
+                                annotation_projection_ms: frame.annotation_projection_ms,
+                                native_timings: frame.native_timings,
+                                portable_gpu_ms: frame.portable_gpu_ms,
+                                attachment_ms: frame.attachment_ms,
+                                overlay_ms: frame.overlay_ms,
+                                encode_ms: frame.encode_ms,
+                                queue_ms,
+                                session_prepare_ms: scene.session_prepare_ms,
+                                cache: frame.cache,
+                                portable_phases: frame.portable_phases,
+                            },
                         })
                     })
             }
@@ -333,23 +320,23 @@ fn start_render(
             RenderView::Orthogonal => {
                 // Select a level from pane size and 2D zoom, then slice the whole base layer on
                 // the CPU. Palace's Vulkan slicer remains the fallback for unsupported stores.
-                let session = job
+                let session = scene
                     .captured_session
                     .clone()
                     .ok_or_else(|| "frame has no captured image recipe".to_owned())
                     .and_then(|mut session| {
-                        if let Some(scene) = &job.movie_scene {
-                            movie_job::apply_scene(&mut session, scene)?;
+                        if let Some(movie_scene) = &scene.movie_scene {
+                            movie_job::apply_scene(&mut session, movie_scene)?;
                         }
                         Ok(session)
                     });
                 let portable = session.and_then(|session| {
                     portable_orthogonal_slice_pngs_for_view(
                         &session,
-                        job.crosshair,
-                        [job.size.width, job.size.height],
-                        job.slice_zooms,
-                        job.controls.focus_xyz,
+                        request.crosshair,
+                        [request.size.width, request.size.height],
+                        request.slice_zooms,
+                        request.controls.focus_xyz,
                     )
                 });
                 match portable {
@@ -363,21 +350,21 @@ fn start_render(
                     // Over the per-view decode budget: the Vulkan slicer would read even more.
                     Err(portable_error)
                         if is_unrenderable(&portable_error)
-                            || job.captured_session.as_ref().is_some_and(
+                            || scene.captured_session.as_ref().is_some_and(
                                 newvolim_portable::comparison_slice::needs_common_frame,
                             ) =>
                     {
                         Err(portable_error)
                     }
-                    Err(portable_error) => dataset_xyz_extent(&job.root).and_then(|shape| {
-                        let requested = job
+                    Err(portable_error) => dataset_xyz_extent(&scene.root).and_then(|shape| {
+                        let requested = request
                             .crosshair
                             .unwrap_or(std::array::from_fn(|axis| shape[axis] / 2));
                         let crosshair =
                             std::array::from_fn(|axis| requested[axis].min(shape[axis] - 1));
                         render_local_zarr_orthogonal_at_png(
-                            job.root,
-                            job.size,
+                            scene.root,
+                            request.size,
                             [crosshair[2], crosshair[1], crosshair[0]],
                         )
                         .map_err(|error| format!("{error} (portable slices: {portable_error})"))
@@ -400,7 +387,7 @@ fn start_render(
         };
         let _ = completed_tx.send(RenderCompletion {
             dispatch_id,
-            response: job.response,
+            response: admission.response,
             result,
         });
     });

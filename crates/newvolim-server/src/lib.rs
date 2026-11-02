@@ -118,8 +118,8 @@ use newvolim_protocol::{
     ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit, ImageInstanceTransformEdit,
     ImageMetadataPatchOperation, ImageMetadataPatchResult, ImageMetadataPatchStatus,
     LabelTileQuery, LayerVisibility, LoginRequest, ModelAliasRequest, ModelArchiveRequest,
-    MovieProject, MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate,
-    ObjectOverlayRequest, ObjectsQuery, OperationPolicy, OrthogonalPlane, PlateDetail,
+    MovieProject, MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate, ObjectsQuery,
+    OperationPolicy, OrthogonalPlane, PlateDetail,
     PlateListEntry, RenderView, SamAcceptMode, SamAcceptRequest, SamAcceptResponse,
     SamMaskCandidate, SamMaskMode, SamMaskSessionCreate, SamMaskSessionState, SamMaskShape,
     SamMaskStroke, SamPreviewRequest, SamPreviewResponse, SamPromptSet,
@@ -127,7 +127,7 @@ use newvolim_protocol::{
     SamPropagationStatus, SamRleMask, SamWorkArea, SamWorkAreaCreate, SamWorkAreaImageRecipe,
     SamWorkAreaPublishedResult, SamWorkAreaUpdate, SceneChunksRequest, ScenePlanParameters,
     ScenePlanRequest, SceneSettings, SegmentationModelRevision, SegmentationPromptCapability,
-    SelectedLabel3dRequest, SourceChunkScalar, SourcePlaneChunksRequest, TileDisplayRecipe,
+    SourceChunkScalar, SourcePlaneChunksRequest, TileDisplayRecipe,
     VolumeRenderIntent, MAX_SAM_MASK_PATCH_BYTES, SAM_MASK_PATCH_CONTENT_TYPE,
     SAM_PREVIEW_BINARY_CONTENT_TYPE,
 };
@@ -156,7 +156,6 @@ use cli::{Args, AuthMode, Command, GuestCommand, JobBackendChoice, UserCommand};
 mod bootstrap;
 #[cfg(test)]
 use bootstrap::app_router;
-use bootstrap::default_slice_axis;
 pub use bootstrap::run;
 
 mod config;
@@ -178,8 +177,8 @@ use session_store::SessionStore;
 #[cfg(feature = "renderer-native")]
 use render::model::PALACE_REFINEMENT_BUDGET;
 use render::model::{
-    FrameJob, InstalledVolumeScene, PreparedScientificScene, RenderDispatchCommand, RenderedFrame,
-    SessionId, VolumeImageCodec, VolumeRenderWork, PALACE_REFINEMENT_IDLE,
+    InstalledVolumeScene, PreparedScientificScene, RenderDispatchCommand, SessionId,
+    VolumeImageCodec, VolumeRenderWork, PALACE_REFINEMENT_IDLE,
 };
 
 #[cfg(feature = "renderer-native")]
@@ -196,7 +195,7 @@ mod dataset;
 use dataset::annotations::annotation_dataset;
 use dataset::annotations::{
     add_annotation, annotation_layer, annotation_layers, annotation_projection,
-    annotation_roi_tables, bind_instance_annotations, clear_physical_objects,
+    annotation_roi_tables, clear_physical_objects,
     create_annotation_layer, delete_annotation, delete_annotation_layer, detach_annotation,
     edit_physical_object, export_annotation_geojson, import_annotation_geojson,
     import_annotation_roi, import_physical_objects, instance_annotation_layers,
@@ -206,8 +205,8 @@ use dataset::annotations::{
 };
 use dataset::image_group::{
     add_dataset_layer, apply_channel_edit, apply_layer_visibility, dataset_image_group,
-    dataset_instance_overlays, dataset_object_markers, move_dataset_layer,
-    placed_instance_overlays, remove_dataset_layer, restore_image_comparison, set_dataset_channel,
+    dataset_instance_overlays, dataset_object_markers, move_dataset_layer, remove_dataset_layer,
+    restore_image_comparison, set_dataset_channel,
     set_dataset_image_display_state, set_dataset_layer_placement, set_dataset_layer_transform,
     set_dataset_layer_visibility, validated_image_placement,
 };
@@ -387,7 +386,6 @@ use catalog::discovery::zarr_asset_path;
 #[cfg(test)]
 use crate::render::dispatcher::service::close_render_session;
 use crate::render::dispatcher::service::render_dispatcher;
-use crate::render::dispatcher::service::session_object_markers;
 #[cfg(test)]
 use crate::render::routes::enqueue_render;
 use crate::render::routes::frame_socket;

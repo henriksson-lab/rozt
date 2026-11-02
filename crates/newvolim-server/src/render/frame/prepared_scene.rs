@@ -1,7 +1,20 @@
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use newvolim_portable::session::LocalSession;
+use newvolim_protocol::{ObjectOverlayRequest, SelectedLabel3dRequest};
+use newvolim_residency::points::MarkerSet;
+
 use crate::{
-    bind_instance_annotations, movie_job, placed_instance_overlays, session_object_markers,
-    AnnotationStore, Arc, FeatureStore, HashMap, LocalSession, MarkerSet, ObjectOverlayRequest,
-    Path, PathBuf, PreparedScientificScene, SelectedLabel3dRequest, SessionStore,
+    annotation_store::AnnotationStore,
+    dataset::{annotations::bind_instance_annotations, image_group::placed_instance_overlays},
+    features::store::FeatureStore,
+    movie_job,
+    render::model::PreparedScientificScene,
+    session_store::SessionStore,
 };
 
 /// Materialize every camera-independent part of an immutable socket scene exactly once.
@@ -60,4 +73,30 @@ impl PreparedSceneBuilder<'_> {
         };
         Ok(PreparedScientificScene { session, markers })
     }
+}
+
+/// Materialize the requested 3D object overlays over the session's level-zero spacing.
+fn session_object_markers(
+    session: &LocalSession,
+    features: &FeatureStore,
+    root: &Path,
+    overlays: &[ObjectOverlayRequest],
+    selected_labels: &[SelectedLabel3dRequest],
+) -> Result<Arc<MarkerSet>, String> {
+    if overlays.is_empty() && selected_labels.is_empty() {
+        return Ok(Arc::new(MarkerSet::default()));
+    }
+    let spacing = session
+        .portable_level_spacings()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .next()
+        .ok_or("object markers need level-zero spacing")?;
+    features.scene_markers(
+        root,
+        overlays,
+        selected_labels,
+        spacing.map(f64::from),
+        newvolim_protocol::DEFAULT_3D_OBJECT_BUDGET,
+    )
 }

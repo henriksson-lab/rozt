@@ -2,27 +2,24 @@ use crate::http::limits::MAX_SOCKET_REQUEST_BYTES;
 use crate::render::context::REQUEST_VIEW_SCOPE;
 use crate::render::dispatcher::pending::PENDING_SESSION_LIMIT_MESSAGE;
 use crate::render::dispatcher::pending::SUPERSEDED_MESSAGE;
-use crate::{
-    apply_channel_edit, apply_layer_visibility, default_slice_axis, SocketRequest,
-    PALACE_REFINEMENT_IDLE,
+use crate::render::model::{
+    FrameAdmission, FrameJob, FrameRenderRequest, FrameSceneAuthority, RenderedFrame,
+    DEFAULT_SLICE_AXIS,
 };
+use crate::render::validation::validate_render_extent;
+use crate::{apply_channel_edit, apply_layer_visibility, SocketRequest, PALACE_REFINEMENT_IDLE};
 use crate::{
     current_view_scope, endpoints, header, is_unrenderable, mpsc, oneshot, AppState, Arc,
     BinaryRouteResponse, BinaryVolumeFrame, CameraControls, CanonicalApiError, Duration,
-    FrameCacheTelemetry, FrameJob, FrameProgress, FrameRenderer, FrameRequest, FrameSize,
+    FrameCacheTelemetry, FrameProgress, FrameRenderer, FrameRequest, FrameSize,
     FrameSocketControlReply, FrameTimings, HashMap, HeaderValue, InstalledVolumeScene, Instant,
     Json, Ordering, PreparedScientificScene, RefinementTelemetry, RenderDispatchCommand,
-    RenderOutput, RenderView, RenderedFrame, Response, SessionId, SocketRenderCompletion, State,
-    StatusCode, VolumeRenderIntent, VolumeRenderWork, WebSocket, WebSocketUpgrade,
+    RenderOutput, RenderView, Response, SessionId, SocketRenderCompletion, State, StatusCode,
+    VolumeRenderIntent, VolumeRenderWork, WebSocket, WebSocketUpgrade,
 };
 #[cfg(test)]
-use crate::{
-    is_dataset_name, movie_job, portable_orthogonal_slice_pngs_for_view,
-    render_local_zarr_orthogonal_at_png, PathBuf, RenderedOrthogonal,
-};
+use crate::{is_dataset_name, PathBuf};
 use axum::response::IntoResponse;
-#[cfg(test)]
-use newvolim_io::{read_array_info, read_dataset_metadata};
 
 fn volume_renderer_available() -> bool {
     newvolim_render::RendererRegistry::builtin()
@@ -71,11 +68,14 @@ pub(crate) async fn render_frame(
     let RenderOutput::Volume(rendered) = rendered else {
         unreachable!("volume HTTP request cannot produce slices")
     };
-    let native_timing = rendered.native_timings.map_or_else(String::new, |timings| {
+    let native_timing = rendered
+        .telemetry
+        .native_timings
+        .map_or_else(String::new, |timings| {
         format!(
             ", prepare;dur={:.3}, annotation_projection;dur={:.3}, source;dur={:.3};desc=\"{}\", graph;dur={:.3}, overlay_prepare;dur={:.3}, annotation_project_bin_gpu;dur={:.3}, annotation_raster_gpu;dur={:.3}, annotation_resolve_gpu;dur={:.3}, gpu_resolve_readback;dur={:.3}, attachments;dur={:.3}, overlays;dur={:.3}, encode;dur={:.3}",
-            rendered.prepare_ms,
-            rendered.annotation_projection_ms,
+            rendered.telemetry.prepare_ms,
+            rendered.telemetry.annotation_projection_ms,
             timings.source_ms,
             if timings.source_cache_hit { "cache-hit" } else { "opened" },
             timings.frame_graph_ms,
@@ -84,20 +84,20 @@ pub(crate) async fn render_frame(
             timings.annotation_raster_gpu_ms,
             timings.annotation_resolve_gpu_ms,
             timings.resolve_readback_ms,
-            rendered.attachment_ms,
-            rendered.overlay_ms,
-            rendered.encode_ms,
+            rendered.telemetry.attachment_ms,
+            rendered.telemetry.overlay_ms,
+            rendered.telemetry.encode_ms,
         )
     });
     let server_timing = HeaderValue::try_from(format!(
         "render;dur={:.3}, session;dur={:.3}, queue;dur={:.3}, gpu_worker;dur={:.3}, route;desc=\"{}\", objects;desc=\"{}/{}\"{}",
-        rendered.render_ms,
-        rendered.session_prepare_ms,
-        rendered.queue_ms,
-        rendered.portable_gpu_ms,
+        rendered.telemetry.render_ms,
+        rendered.telemetry.session_prepare_ms,
+        rendered.telemetry.queue_ms,
+        rendered.telemetry.portable_gpu_ms,
         rendered.renderer,
-        rendered.objects_shown,
-        rendered.objects_total,
+        rendered.objects.shown,
+        rendered.objects.total,
         native_timing,
     ))
     .map_err(|_| {
@@ -110,14 +110,14 @@ pub(crate) async fn render_frame(
         [
             (
                 header::CONTENT_TYPE,
-                HeaderValue::from_static(rendered.mime_type),
+                HeaderValue::from_static(rendered.payload.mime_type),
             ),
             (
                 header::HeaderName::from_static("server-timing"),
                 server_timing,
             ),
         ],
-        rendered.png,
+        rendered.payload.color,
     )
 }
 
@@ -279,34 +279,40 @@ async fn enqueue_render_work(
     state
         .render_queue
         .try_send(RenderDispatchCommand::Render(FrameJob {
-            admitted_at: Instant::now(),
-            request_generation: request.request_id,
-            session_prepare_ms,
-            captured_session,
-            _dataset_read_leases: dataset_read_leases,
-            prepared_scene,
-            session_id,
-            sessions: state.sessions.clone(),
-            annotations: state.annotations.clone(),
-            annotation_roots: state.catalog_snapshot()?.overlays.clone(),
-            features: state.features.clone(),
-            object_overlays: request.object_overlays,
-            selected_label_overlays: request.selected_label_overlays,
-            instance_overlays: request.instance_overlays,
-            movie_scene: request.movie_scene,
-            root,
-            feature_root,
-            size,
-            controls,
-            render_work,
-            wants_depth: request.depth,
-            lossy_interactive: request.lossy_interactive,
-            view: request.view,
-            #[cfg(test)]
-            crosshair,
-            #[cfg(test)]
-            slice_zooms,
-            response,
+            admission: FrameAdmission {
+                admitted_at: Instant::now(),
+                request_generation: request.request_id,
+                session_id,
+                response,
+            },
+            scene: FrameSceneAuthority {
+                session_prepare_ms,
+                captured_session,
+                _dataset_read_leases: dataset_read_leases,
+                prepared_scene,
+                sessions: state.sessions.clone(),
+                annotations: state.annotations.clone(),
+                annotation_roots: state.catalog_snapshot()?.overlays.clone(),
+                features: state.features.clone(),
+                object_overlays: request.object_overlays,
+                selected_label_overlays: request.selected_label_overlays,
+                instance_overlays: request.instance_overlays,
+                movie_scene: request.movie_scene,
+                root,
+                feature_root,
+            },
+            request: FrameRenderRequest {
+                size,
+                controls,
+                render_work,
+                wants_depth: request.depth,
+                lossy_interactive: request.lossy_interactive,
+                view: request.view,
+                #[cfg(test)]
+                crosshair,
+                #[cfg(test)]
+                slice_zooms,
+            },
         }))
         .map_err(|error| match error {
             mpsc::error::TrySendError::Full(_) => (
@@ -479,9 +485,9 @@ async fn send_socket_volume(
     refinement: RefinementTelemetry,
 ) -> Result<(), axum::Error> {
     if !request.depth {
-        rendered.ray_distance_pfm = None;
+        rendered.payload.depth = None;
     }
-    let codec = rendered.codec;
+    let codec = rendered.payload.codec;
     let progress = match progress {
         "preview" => FrameProgress::Preview,
         "refining" => FrameProgress::Refining,
@@ -510,61 +516,69 @@ async fn send_socket_volume(
         progress,
         renderer,
         timings: FrameTimings {
-            render_ms: rendered.render_ms as f32,
-            session_ms: rendered.session_prepare_ms as f32,
-            scene_prepare_ms: rendered.prepare_ms as f32,
-            annotation_projection_ms: rendered.annotation_projection_ms as f32,
-            queue_ms: rendered.queue_ms as f32,
-            gpu_ms: rendered.portable_gpu_ms as f32,
+            render_ms: rendered.telemetry.render_ms as f32,
+            session_ms: rendered.telemetry.session_prepare_ms as f32,
+            scene_prepare_ms: rendered.telemetry.prepare_ms as f32,
+            annotation_projection_ms: rendered.telemetry.annotation_projection_ms as f32,
+            queue_ms: rendered.telemetry.queue_ms as f32,
+            gpu_ms: rendered.telemetry.portable_gpu_ms as f32,
             resolve_ms: rendered
+                .telemetry
                 .native_timings
                 .map_or(0.0, |timings| timings.resolve_readback_ms) as f32,
             source_ms: rendered
+                .telemetry
                 .native_timings
                 .map_or(0.0, |timings| timings.source_ms) as f32,
             frame_graph_ms: rendered
+                .telemetry
                 .native_timings
                 .map_or(0.0, |timings| timings.frame_graph_ms) as f32,
             overlay_prepare_ms: rendered
+                .telemetry
                 .native_timings
                 .map_or(0.0, |timings| timings.overlay_prepare_ms)
                 as f32,
             annotation_project_bin_gpu_ms: rendered
+                .telemetry
                 .native_timings
                 .map_or(0.0, |timings| timings.annotation_project_bin_gpu_ms)
                 as f32,
             annotation_raster_gpu_ms: rendered
+                .telemetry
                 .native_timings
                 .map_or(0.0, |timings| timings.annotation_raster_gpu_ms)
                 as f32,
             annotation_resolve_gpu_ms: rendered
+                .telemetry
                 .native_timings
                 .map_or(0.0, |timings| timings.annotation_resolve_gpu_ms)
                 as f32,
-            route_ms: rendered.attachment_ms as f32,
-            overlay_ms: rendered.overlay_ms as f32,
-            encode_ms: rendered.encode_ms as f32,
+            route_ms: rendered.telemetry.attachment_ms as f32,
+            overlay_ms: rendered.telemetry.overlay_ms as f32,
+            encode_ms: rendered.telemetry.encode_ms as f32,
             refinement_ms: refinement.render_ms as f32,
             refinement_gpu_ms: refinement.gpu_ms as f32,
             refinement_queue_ms: refinement.queue_ms as f32,
             package_ms: 0.0,
-            portable_pack_ms: rendered.portable_phases.pack_ms as f32,
-            portable_prepare_ms: rendered.portable_phases.prepare_ms as f32,
-            portable_submit_wait_ms: rendered.portable_phases.submit_wait_ms as f32,
-            portable_decode_ms: rendered.portable_phases.decode_ms as f32,
+            portable_pack_ms: rendered.telemetry.portable_phases.pack_ms as f32,
+            portable_prepare_ms: rendered.telemetry.portable_phases.prepare_ms as f32,
+            portable_submit_wait_ms: rendered.telemetry.portable_phases.submit_wait_ms as f32,
+            portable_decode_ms: rendered.telemetry.portable_phases.decode_ms as f32,
         },
         cache: FrameCacheTelemetry {
-            chunk_hits: rendered.cache.chunk_hits,
-            chunk_misses: rendered.cache.chunk_misses,
-            page_hits: rendered.cache.page_hits,
-            page_misses: rendered.cache.page_misses,
+            chunk_hits: rendered.telemetry.cache.chunk_hits,
+            chunk_misses: rendered.telemetry.cache.chunk_misses,
+            page_hits: rendered.telemetry.cache.page_hits,
+            page_misses: rendered.telemetry.cache.page_misses,
         },
-        portable_passes: u32::try_from(rendered.portable_phases.passes).unwrap_or(u32::MAX),
+        portable_passes: u32::try_from(rendered.telemetry.portable_phases.passes)
+            .unwrap_or(u32::MAX),
         refinement_passes: refinement.passes,
-        objects_shown: (rendered.objects_total > 0).then_some(rendered.objects_shown),
-        objects_total: (rendered.objects_total > 0).then_some(rendered.objects_total),
-        color: rendered.png,
-        depth: rendered.ray_distance_pfm,
+        objects_shown: (rendered.objects.total > 0).then_some(rendered.objects.shown),
+        objects_total: (rendered.objects.total > 0).then_some(rendered.objects.total),
+        color: rendered.payload.color,
+        depth: rendered.payload.depth,
     };
     crate::http::websocket::send_ws_binary::<endpoints::FrameSocket>(socket, &frame).await
 }
@@ -772,7 +786,7 @@ async fn serve_frame_socket(mut socket: WebSocket, state: AppState, session_id: 
                         x: None,
                         y: None,
                         z: None,
-                        slice_axis: default_slice_axis(),
+                        slice_axis: DEFAULT_SLICE_AXIS,
                         slice_zooms: None,
                         object_overlays: installed.scene.object_overlays,
                         selected_label_overlays: installed.scene.selected_label_overlays,
@@ -1163,7 +1177,3 @@ async fn send_socket_error(
     };
     crate::http::websocket::send_ws_text::<endpoints::FrameSocket>(socket, &error).await
 }
-
-#[cfg(test)]
-use crate::render::validation::dataset_xyz_extent;
-use crate::render::validation::validate_render_extent;

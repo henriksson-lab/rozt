@@ -18,6 +18,9 @@ use crate::{
     render::completion::RenderResult, session_store::SessionStore,
 };
 
+/// Default orthogonal slice axis for socket clients which have not selected a plane yet.
+pub(crate) const DEFAULT_SLICE_AXIS: u32 = 2;
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 /// Scheduler ownership identity. The variant is part of equality, so a socket counter can never
 /// alias a server-issued view UUID even if their numeric representations happen to match.
@@ -31,10 +34,27 @@ pub(crate) enum SessionId {
 }
 
 pub(crate) struct FrameJob {
+    pub(crate) admission: FrameAdmission,
+    pub(crate) scene: FrameSceneAuthority,
+    pub(crate) request: FrameRenderRequest,
+}
+
+/// Scheduling and completion authority for one admitted frame. Keeping this separate from scene
+/// data lets the newest-only queue reason about ordering without receiving dataset or renderer
+/// capabilities.
+pub(crate) struct FrameAdmission {
     pub(crate) admitted_at: Instant,
     /// Monotonic camera generation assigned by the client before concurrent scene preparation.
     /// Dispatcher ordering must use this value, never task/channel arrival order.
     pub(crate) request_generation: u64,
+    pub(crate) session_id: SessionId,
+    pub(crate) response: oneshot::Sender<RenderResult>,
+}
+
+/// Immutable dataset, overlay, and cache authority captured before a frame enters the renderer.
+/// The owned leases deliberately share this lifetime so publication cannot replace inputs during
+/// rendering even if the initiating socket task is cancelled.
+pub(crate) struct FrameSceneAuthority {
     pub(crate) session_prepare_ms: f64,
     pub(crate) captured_session: Option<LocalSession>,
     /// Owned read authority shared with batch writers; lives until the renderer has completed and
@@ -44,7 +64,6 @@ pub(crate) struct FrameJob {
     /// share this cell, so annotation binding, marker extraction and instance placement never
     /// run in the high-frequency camera path.
     pub(crate) prepared_scene: Option<Arc<std::sync::OnceLock<PreparedScientificScene>>>,
-    pub(crate) session_id: SessionId,
     pub(crate) sessions: SessionStore,
     pub(crate) annotations: AnnotationStore,
     pub(crate) annotation_roots: HashMap<String, PathBuf>,
@@ -56,6 +75,11 @@ pub(crate) struct FrameJob {
     pub(crate) root: PathBuf,
     /// Where the overlays' tables live: `root`, or an overlay dataset's own root.
     pub(crate) feature_root: PathBuf,
+}
+
+/// Camera and presentation request consumed by the renderer. This contains no service handles or
+/// publication authority, so renderer request handling cannot mutate server state accidentally.
+pub(crate) struct FrameRenderRequest {
     pub(crate) size: FrameSize,
     pub(crate) controls: CameraControls,
     pub(crate) render_work: VolumeRenderWork,
@@ -66,7 +90,24 @@ pub(crate) struct FrameJob {
     pub(crate) crosshair: Option<[u32; 3]>,
     #[cfg(test)]
     pub(crate) slice_zooms: [f64; 3],
-    pub(crate) response: oneshot::Sender<RenderResult>,
+}
+
+impl FrameJob {
+    pub(crate) fn session_id(&self) -> SessionId {
+        self.admission.session_id
+    }
+
+    pub(crate) fn request_generation(&self) -> u64 {
+        self.admission.request_generation
+    }
+
+    pub(crate) fn render_work(&self) -> VolumeRenderWork {
+        self.request.render_work
+    }
+
+    pub(crate) fn reject(self, message: &'static str) {
+        let _ = self.admission.response.send(Err(message.to_owned()));
+    }
 }
 
 pub(crate) enum RenderDispatchCommand {
@@ -122,18 +163,31 @@ impl VolumeImageCodec {
 }
 
 pub(crate) struct RenderedFrame {
-    pub(crate) png: Vec<u8>,
-    pub(crate) mime_type: &'static str,
-    pub(crate) codec: FrameCodec,
-    pub(crate) ray_distance_pfm: Option<Vec<u8>>,
-    pub(crate) render_ms: f64,
-    /// Detection markers drawn and the objects their overlays matched (before decimation).
-    pub(crate) objects_shown: u64,
-    pub(crate) objects_total: u64,
+    pub(crate) payload: RenderedFramePayload,
+    pub(crate) objects: RenderedObjectCounts,
+    pub(crate) telemetry: RenderedFrameTelemetry,
     /// Which route produced the frame, for the `Server-Timing` header and the socket reply.
     pub(crate) renderer: &'static str,
     /// Palace may return a usable preview while its residency loop is still refining.
     pub(crate) progress: &'static str,
+}
+
+pub(crate) struct RenderedFramePayload {
+    pub(crate) color: Vec<u8>,
+    pub(crate) mime_type: &'static str,
+    pub(crate) codec: FrameCodec,
+    pub(crate) depth: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RenderedObjectCounts {
+    /// Detection markers drawn and the objects their overlays matched (before decimation).
+    pub(crate) shown: u64,
+    pub(crate) total: u64,
+}
+
+pub(crate) struct RenderedFrameTelemetry {
+    pub(crate) render_ms: f64,
     pub(crate) prepare_ms: f64,
     pub(crate) annotation_projection_ms: f64,
     pub(crate) native_timings: Option<palace_frame::PersistentRenderTimings>,

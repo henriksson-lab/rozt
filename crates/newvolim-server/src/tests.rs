@@ -1,8 +1,16 @@
 // rust-refactor: test-only
 use super::*;
+use crate::catalog::{
+    identity_index::CatalogIdentityIndex,
+    model::{NgffNodeClassifier, NgffNodeKind},
+};
 use crate::http::limits::MAX_ZARR_ASSET_BYTES;
+use crate::render::completion::RenderResult;
 use crate::render::context::REQUEST_VIEW_SCOPE;
 use crate::render::frame::service::render_volume_frame;
+use crate::render::model::{FrameAdmission, FrameJob, FrameRenderRequest, FrameSceneAuthority};
+use newvolim_portable::routes::palace_annotation_primitives;
+use palace_frame::render_local_zarr_with_camera_attachments;
 
 #[test]
 fn route_adapters_do_not_own_job_clear_or_catalog_publication_transactions() {
@@ -566,7 +574,7 @@ async fn atomic_comparison_restore_preserves_pose_when_a_source_revision_is_reje
     .await
     .err()
     .unwrap();
-    assert_eq!(rejected.status, StatusCode::CONFLICT);
+    assert_eq!(rejected.into_parts().0, StatusCode::CONFLICT);
     assert_eq!(
         serde_json::to_value(
             state
@@ -670,32 +678,38 @@ fn test_job_with_work(
     response: oneshot::Sender<RenderResult>,
 ) -> FrameJob {
     FrameJob {
-        admitted_at: Instant::now(),
-        request_generation: session_id,
-        session_prepare_ms: 0.0,
-        captured_session: None,
-        _dataset_read_leases: Vec::new(),
-        prepared_scene: None,
-        session_id: SessionId::Socket(session_id),
-        sessions: SessionStore::default(),
-        annotations: AnnotationStore::default(),
-        annotation_roots: HashMap::new(),
-        features: FeatureStore::default(),
-        object_overlays: Vec::new(),
-        selected_label_overlays: Vec::new(),
-        instance_overlays: Vec::new(),
-        movie_scene: None,
-        root: PathBuf::from("/tmp/test.ome.zarr"),
-        feature_root: PathBuf::from("/tmp/test.ome.zarr"),
-        size: FrameSize::new(1, 1).unwrap(),
-        controls: CameraControls::default(),
-        render_work,
-        wants_depth: false,
-        lossy_interactive: false,
-        view: RenderView::Volume,
-        crosshair: None,
-        slice_zooms: [1.0; 3],
-        response,
+        admission: FrameAdmission {
+            admitted_at: Instant::now(),
+            request_generation: session_id,
+            session_id: SessionId::Socket(session_id),
+            response,
+        },
+        scene: FrameSceneAuthority {
+            session_prepare_ms: 0.0,
+            captured_session: None,
+            _dataset_read_leases: Vec::new(),
+            prepared_scene: None,
+            sessions: SessionStore::default(),
+            annotations: AnnotationStore::default(),
+            annotation_roots: HashMap::new(),
+            features: FeatureStore::default(),
+            object_overlays: Vec::new(),
+            selected_label_overlays: Vec::new(),
+            instance_overlays: Vec::new(),
+            movie_scene: None,
+            root: PathBuf::from("/tmp/test.ome.zarr"),
+            feature_root: PathBuf::from("/tmp/test.ome.zarr"),
+        },
+        request: FrameRenderRequest {
+            size: FrameSize::new(1, 1).unwrap(),
+            controls: CameraControls::default(),
+            render_work,
+            wants_depth: false,
+            lossy_interactive: false,
+            view: RenderView::Volume,
+            crosshair: None,
+            slice_zooms: [1.0; 3],
+        },
     }
 }
 
@@ -1954,11 +1968,11 @@ async fn newest_pending_request_replaces_only_its_own_session() {
         VecDeque::from([SessionId::Socket(3), SessionId::Socket(4)])
     );
     assert_eq!(
-        pending.take_next().unwrap().session_id,
+        pending.take_next().unwrap().session_id(),
         SessionId::Socket(3)
     );
     assert_eq!(
-        pending.take_next().unwrap().session_id,
+        pending.take_next().unwrap().session_id(),
         SessionId::Socket(4)
     );
 }
@@ -1986,12 +2000,12 @@ async fn pending_admission_uses_camera_generation_not_task_arrival_order() {
     let mut pending = PendingJobs::default();
     let (new_sender, _new_receiver) = oneshot::channel();
     let mut newer = test_job(7, new_sender);
-    newer.request_generation = 20;
+    newer.admission.request_generation = 20;
     pending.admit(newer);
 
     let (old_sender, old_receiver) = oneshot::channel();
     let mut older = test_job(7, old_sender);
-    older.request_generation = 2;
+    older.admission.request_generation = 2;
     pending.admit(older);
 
     assert!(matches!(
@@ -1999,7 +2013,7 @@ async fn pending_admission_uses_camera_generation_not_task_arrival_order() {
         Err(message) if message == SUPERSEDED_MESSAGE
     ));
     assert_eq!(
-        pending.take_next().unwrap().request_generation,
+        pending.take_next().unwrap().request_generation(),
         20,
         "late scene preparation must not replace a newer camera"
     );
@@ -2052,15 +2066,15 @@ async fn pending_interaction_outranks_settled_work_and_refinement_cannot_replace
     ));
 
     assert_eq!(
-        pending.take_next().unwrap().session_id,
+        pending.take_next().unwrap().session_id(),
         SessionId::Socket(3)
     );
     assert_eq!(
-        pending.take_next().unwrap().session_id,
+        pending.take_next().unwrap().session_id(),
         SessionId::Socket(1)
     );
     assert_eq!(
-        pending.take_next().unwrap().session_id,
+        pending.take_next().unwrap().session_id(),
         SessionId::Socket(2)
     );
 }
@@ -2113,13 +2127,15 @@ fn frame_dataset_resolution_never_accepts_a_client_path() {
     assert_eq!(
         resolve_frame_dataset(&datasets, "missing")
             .unwrap_err()
-            .status,
+            .into_parts()
+            .0,
         StatusCode::NOT_FOUND
     );
     assert_eq!(
         resolve_frame_dataset(&datasets, "../cells3d")
             .unwrap_err()
-            .status,
+            .into_parts()
+            .0,
         StatusCode::BAD_REQUEST
     );
 }
@@ -3626,7 +3642,7 @@ fn socket_frame_requests_ask_for_depth_explicitly() {
     // near the wire contract so moving modules cannot silently turn it into a stale text fixture.
     let source = include_str!("render/routes.rs");
     let branch = &source[source.find("if !request.depth {").unwrap()..];
-    assert!(branch[..160].contains("rendered.ray_distance_pfm = None;"));
+    assert!(branch[..160].contains("rendered.payload.depth = None;"));
 }
 
 #[tokio::test]
@@ -3767,10 +3783,10 @@ async fn named_local_frame_route_renders_a_real_palace_png_without_a_tcp_listene
     let RenderOutput::Volume(default_view) = default_view else {
         panic!("default volume request returned orthogonal panes")
     };
-    assert!(default_view.png.starts_with(b"\x89PNG\r\n\x1a\n"));
-    assert_eq!(png_dimensions(&default_view.png), [32, 24]);
+    assert!(default_view.payload.color.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(png_dimensions(&default_view.payload.color), [32, 24]);
     assert_ne!(
-        default_view.png,
+        default_view.payload.color,
         body.as_ref(),
         "non-default orbit/zoom must alter the rendered Palace frame"
     );

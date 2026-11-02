@@ -175,10 +175,6 @@ fn sam1_vit_b_revision(
     })
 }
 
-pub(super) fn default_slice_axis() -> u32 {
-    2
-}
-
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let auth_db = args
