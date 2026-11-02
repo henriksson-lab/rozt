@@ -72,9 +72,7 @@ impl PhysicalObjectStore {
         let mut primitives = 0;
         for item in &document.annotations {
             item.geometry.validate().map_err(|e| e.to_string())?;
-            if !item.opacity.is_finite() || !(0.0..=1.0).contains(&item.opacity) {
-                return Err("surface opacity must be between 0 and 1".into());
-            }
+            item.validate().map_err(|error| error.to_string())?;
             let AnnotationGeometry::TriangleMesh {
                 triangles,
                 wireframe,
@@ -249,7 +247,8 @@ impl PhysicalObjectStore {
             return Err("cannot set and reset a color override together".into());
         }
         if let Some(opacity) = edit.opacity {
-            item.opacity = opacity;
+            item.set_opacity(opacity)
+                .map_err(|error| error.to_string())?;
         }
         if let Some(color) = edit.color_override_srgb {
             item.color_override_srgb = Some(color);
@@ -450,7 +449,7 @@ mod tests {
             )
             .unwrap();
         let id = first.annotations[0].id.0;
-        assert_eq!(first.annotations[0].opacity, 1.0);
+        assert_eq!(first.annotations[0].opacity(), 1.0);
         let edited = store
             .edit(
                 data.path(),
@@ -471,7 +470,7 @@ mod tests {
             edited.annotations[0].color_override_srgb,
             Some([100, 20, 30])
         );
-        assert_eq!(edited.annotations[0].opacity, 0.35);
+        assert_eq!(edited.annotations[0].opacity(), 0.35);
         for opacity in [-0.01, 1.01, f32::NAN, f32::INFINITY] {
             assert!(store
                 .edit(
@@ -506,7 +505,7 @@ mod tests {
             reset.annotations[0].color_srgb,
             first.annotations[0].color_srgb
         );
-        assert_eq!(reset.annotations[0].opacity, 0.35);
+        assert_eq!(reset.annotations[0].opacity(), 0.35);
     }
     #[test]
     fn physical_surface_rejections_are_atomic() {

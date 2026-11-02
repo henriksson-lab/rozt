@@ -4052,7 +4052,7 @@ async fn physical_surface_http_import_coexists_with_roi_refresh_and_persists() {
     assert!(!reloaded.annotations[0].visible);
     assert_eq!(reloaded.annotations[0].label, "Renamed fit");
     assert_eq!(reloaded.annotations[0].color_srgb, [12, 34, 56]);
-    assert_eq!(reloaded.annotations[0].opacity, 0.4);
+    assert_eq!(reloaded.annotations[0].opacity(), 0.4);
     assert_eq!(
         reloaded.annotations[0].color_override_srgb,
         Some([70, 80, 90])

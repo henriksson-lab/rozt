@@ -23,7 +23,18 @@ mod packets;
 pub use packets::*;
 
 mod annotations;
-pub use annotations::*;
+#[cfg(test)]
+pub use annotations::{
+    annotation_overlay, pick_annotation_overlays, pick_annotation_overlays_at_depth,
+    project_annotation_overlays, AnnotationOverlay,
+};
+pub use annotations::{
+    annotation_primitive_batch, pick_annotation_primitive_batch,
+    project_annotation_primitive_span_into, AnnotationPick, AnnotationPrimitiveBatch,
+    AnnotationPrimitiveBatchBuilder, AnnotationPrimitiveSpan, AnnotationProjectionError,
+    AnnotationProjector, OverlayError, OverlayPrimitive, OverlayStyle, PickError, PickRay,
+    PortableAnnotationPrimitive, PortableAnnotationPrimitiveKind, ProjectedAnnotationVertex,
+};
 
 #[cfg(test)]
 mod tests {

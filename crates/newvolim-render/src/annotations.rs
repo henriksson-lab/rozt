@@ -1,6 +1,17 @@
-use crate::contracts::{PhysicalExtent, RayDistance};
-use newvolim_scene::{Annotation, AnnotationGeometry, AnnotationId, PhysicalVec3};
-use std::{fmt, ops::Range, sync::Arc};
+use crate::contracts::PhysicalExtent;
+#[cfg(test)]
+use crate::contracts::RayDistance;
+use newvolim_scene::{Annotation, AnnotationGeometry, AnnotationId, PhysicalVec3, SceneError};
+use std::{
+    fmt,
+    ops::Range,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
+
+static NEXT_ANNOTATION_BATCH_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Backend-neutral geometric packet for annotation compositing. Positions remain in physical
 /// `[x, y, z]` coordinates; a Vulkan or wgpu backend is responsible for camera-facing expansion
@@ -28,6 +39,7 @@ pub enum OverlayPrimitive {
 
 /// One annotation after expansion into draw-ready primitive intent. A renderer may batch packets
 /// by colour and primitive kind but must retain `annotation_id` for future picking.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct AnnotationOverlay {
     pub annotation_id: AnnotationId,
@@ -40,19 +52,45 @@ pub struct AnnotationOverlay {
 /// segment. `start..end` indexes [`AnnotationPrimitiveBatch::primitives`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AnnotationPrimitiveSpan {
-    pub annotation_id: AnnotationId,
-    pub start: usize,
-    pub end: usize,
-    pub opacity: f32,
-    pub draw_through_volume: bool,
+    batch_id: u64,
+    annotation_id: AnnotationId,
+    range: PrimitiveRange,
+    opacity: f32,
+    draw_through_volume: bool,
+}
+
+/// A non-empty range created only by [`AnnotationPrimitiveBatchBuilder`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PrimitiveRange {
+    start: usize,
+    end: usize,
+}
+
+impl AnnotationPrimitiveSpan {
+    pub fn annotation_id(self) -> AnnotationId {
+        self.annotation_id
+    }
+
+    pub fn opacity(self) -> f32 {
+        self.opacity
+    }
+
+    pub fn draw_through_volume(self) -> bool {
+        self.draw_through_volume
+    }
+
+    pub fn primitive_count(self) -> usize {
+        self.range.end - self.range.start
+    }
 }
 
 /// Revision-derived renderer input with one allocation for all points, segments, and triangles.
 ///
 /// The batch is immutable and cheap to share across frame/session clones. Dense label and mask
 /// volumes intentionally do not enter this representation; they remain texture/volume inputs.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct AnnotationPrimitiveBatch {
+    batch_id: u64,
     primitives: Arc<[OverlayPrimitive]>,
     spans: Arc<[AnnotationPrimitiveSpan]>,
 }
@@ -66,8 +104,37 @@ impl AnnotationPrimitiveBatch {
         &self.spans
     }
 
-    pub fn primitives_for(&self, span: AnnotationPrimitiveSpan) -> &[OverlayPrimitive] {
-        &self.primitives[span.start..span.end]
+    pub fn primitives_for(&self, span: AnnotationPrimitiveSpan) -> Option<&[OverlayPrimitive]> {
+        (span.batch_id == self.batch_id)
+            .then(|| self.primitives.get(span.range.start..span.range.end))
+            .flatten()
+    }
+}
+
+impl Default for AnnotationPrimitiveBatch {
+    fn default() -> Self {
+        Self {
+            batch_id: NEXT_ANNOTATION_BATCH_ID.fetch_add(1, Ordering::Relaxed),
+            primitives: Arc::default(),
+            spans: Arc::default(),
+        }
+    }
+}
+
+impl PartialEq for AnnotationPrimitiveBatch {
+    fn eq(&self, other: &Self) -> bool {
+        self.primitives == other.primitives
+            && self.spans.len() == other.spans.len()
+            && self
+                .spans
+                .iter()
+                .zip(other.spans.iter())
+                .all(|(left, right)| {
+                    left.annotation_id == right.annotation_id
+                        && left.range == right.range
+                        && left.opacity == right.opacity
+                        && left.draw_through_volume == right.draw_through_volume
+                })
     }
 }
 
@@ -89,7 +156,12 @@ impl AnnotationPrimitiveBatchBuilder {
         }
     }
 
-    pub fn append_annotation(&mut self, annotation: &Annotation, style: OverlayStyle) {
+    pub fn append_annotation(
+        &mut self,
+        annotation: &Annotation,
+        style: OverlayStyle,
+    ) -> Result<(), SceneError> {
+        annotation.validate()?;
         let color = annotation
             .color_override_srgb
             .unwrap_or(annotation.color_srgb);
@@ -97,11 +169,11 @@ impl AnnotationPrimitiveBatchBuilder {
             annotation.id,
             std::iter::once(&annotation.geometry),
             color,
-            annotation.opacity,
+            annotation.opacity(),
             annotation.label.starts_with("\0rozt-object:"),
             annotation.visible,
             style,
-        );
+        )
     }
 
     /// Append any number of geometries as one source/picking span.
@@ -117,24 +189,32 @@ impl AnnotationPrimitiveBatchBuilder {
         draw_through_volume: bool,
         visible: bool,
         style: OverlayStyle,
-    ) {
+    ) -> Result<(), SceneError> {
+        if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+            return Err(SceneError::InvalidOpacity(opacity));
+        }
         if !visible || opacity <= 0.0 {
-            return;
+            return Ok(());
         }
         let start = self.primitives.len();
         for geometry in geometries {
+            if let Err(error) = geometry.validate() {
+                self.primitives.truncate(start);
+                return Err(error);
+            }
             append_geometry_primitives(geometry, style, color_srgb, &mut self.primitives);
         }
         let end = self.primitives.len();
         if end != start {
             self.spans.push(AnnotationPrimitiveSpan {
+                batch_id: 0,
                 annotation_id,
-                start,
-                end,
+                range: PrimitiveRange { start, end },
                 opacity,
                 draw_through_volume,
             });
         }
+        Ok(())
     }
 
     /// Merge a previously cached revision projection. Primitive values are copied only while a
@@ -144,14 +224,21 @@ impl AnnotationPrimitiveBatchBuilder {
         self.primitives.extend_from_slice(batch.primitives());
         self.spans
             .extend(batch.spans().iter().map(|span| AnnotationPrimitiveSpan {
-                start: span.start + offset,
-                end: span.end + offset,
+                range: PrimitiveRange {
+                    start: span.range.start + offset,
+                    end: span.range.end + offset,
+                },
                 ..*span
             }));
     }
 
-    pub fn finish(self) -> AnnotationPrimitiveBatch {
+    pub fn finish(mut self) -> AnnotationPrimitiveBatch {
+        let batch_id = NEXT_ANNOTATION_BATCH_ID.fetch_add(1, Ordering::Relaxed);
+        for span in &mut self.spans {
+            span.batch_id = batch_id;
+        }
         AnnotationPrimitiveBatch {
+            batch_id,
             primitives: self.primitives.into(),
             spans: self.spans.into(),
         }
@@ -162,12 +249,12 @@ impl AnnotationPrimitiveBatchBuilder {
 pub fn annotation_primitive_batch(
     annotations: &[Annotation],
     style: OverlayStyle,
-) -> AnnotationPrimitiveBatch {
+) -> Result<AnnotationPrimitiveBatch, SceneError> {
     let mut builder = AnnotationPrimitiveBatchBuilder::with_source_capacity(annotations.len());
     for annotation in annotations {
-        builder.append_annotation(annotation, style);
+        builder.append_annotation(annotation, style)?;
     }
-    builder.finish()
+    Ok(builder.finish())
 }
 
 pub(crate) mod packet;
@@ -190,6 +277,7 @@ pub trait AnnotationProjector {
 /// Projection is all-or-nothing for invalid IDs and camera data. Finite off-target vertices are
 /// retained so the GPU can clip a partially visible line or polygon instead of silently dropping
 /// the whole editable annotation.
+#[cfg(test)]
 pub fn project_annotation_overlays<P: AnnotationProjector>(
     overlays: &[AnnotationOverlay],
     target: PhysicalExtent,
@@ -223,8 +311,10 @@ pub fn project_annotation_primitive_span_into<P: AnnotationProjector>(
 ) -> Result<Range<usize>, AnnotationProjectionError> {
     let start = output.len();
     let result = project_overlay_primitive_slice(
-        span.annotation_id,
-        batch.primitives_for(span),
+        span.annotation_id(),
+        batch
+            .primitives_for(span)
+            .ok_or(AnnotationProjectionError::InvalidPrimitiveSpan)?,
         target,
         projector,
         output,
@@ -376,6 +466,7 @@ pub struct AnnotationPick {
 /// Points are physical spheres, segments are physical capsules, and filled polygon packets use
 /// a two-sided triangle intersection. Equal-distance hits resolve by stable annotation ID so
 /// CPU and future GPU paths cannot flicker between candidates.
+#[cfg(test)]
 pub fn pick_annotation_overlays(
     overlays: &[AnnotationOverlay],
     ray: PickRay,
@@ -431,7 +522,10 @@ pub fn pick_annotation_primitive_batch(
     }
     let mut nearest = None;
     for span in batch.spans() {
-        for primitive in batch.primitives_for(*span) {
+        let Some(primitives) = batch.primitives_for(*span) else {
+            continue;
+        };
+        for primitive in primitives {
             let distance = match *primitive {
                 OverlayPrimitive::Point { center, radius, .. } => {
                     pick_point(ray, center, f64::from(radius))
@@ -445,7 +539,7 @@ pub fn pick_annotation_primitive_batch(
                 continue;
             };
             let candidate = AnnotationPick {
-                annotation_id: span.annotation_id,
+                annotation_id: span.annotation_id(),
                 distance,
             };
             if nearest.is_none_or(|current: AnnotationPick| {
@@ -462,6 +556,7 @@ pub fn pick_annotation_primitive_batch(
 
 /// As [`pick_annotation_overlays`], but accepts a validated renderer depth sample directly.
 /// This is the preferred call site for a CPU fallback reading the S8 ray-distance attachment.
+#[cfg(test)]
 pub fn pick_annotation_overlays_at_depth(
     overlays: &[AnnotationOverlay],
     ray: PickRay,
@@ -575,6 +670,7 @@ impl OverlayStyle {
 /// polygons additionally emit an ear-clipped triangle mesh; non-coplanar or degenerate polygons
 /// keep their closed boundary only. That makes a bad import visible without inventing a false
 /// filled surface.
+#[cfg(test)]
 pub fn annotation_overlay(annotation: &Annotation, style: OverlayStyle) -> AnnotationOverlay {
     let mut primitives = Vec::new();
     append_annotation_primitives(annotation, style, &mut primitives);
@@ -584,6 +680,7 @@ pub fn annotation_overlay(annotation: &Annotation, style: OverlayStyle) -> Annot
     }
 }
 
+#[cfg(test)]
 fn append_annotation_primitives(
     annotation: &Annotation,
     style: OverlayStyle,
@@ -592,7 +689,7 @@ fn append_annotation_primitives(
     let color = annotation
         .color_override_srgb
         .unwrap_or(annotation.color_srgb);
-    if annotation.visible && annotation.opacity > 0.0 {
+    if annotation.visible && annotation.opacity() > 0.0 {
         append_geometry_primitives(&annotation.geometry, style, color, primitives);
     }
 }
@@ -914,15 +1011,15 @@ mod batch_tests {
             .unwrap(),
         ];
         let style = OverlayStyle::new(1.5, 0.5).unwrap();
-        let batch = annotation_primitive_batch(&annotations, style);
+        let batch = annotation_primitive_batch(&annotations, style).unwrap();
         assert_eq!(batch.spans().len(), 2);
         assert_eq!(batch.primitives().len(), 3);
-        assert_eq!(batch.spans()[0].annotation_id, AnnotationId(4));
-        assert_eq!(batch.primitives_for(batch.spans()[0]).len(), 2);
-        assert_eq!(batch.spans()[1].annotation_id, AnnotationId(9));
-        assert_eq!(batch.primitives_for(batch.spans()[1]).len(), 1);
+        assert_eq!(batch.spans()[0].annotation_id(), AnnotationId(4));
+        assert_eq!(batch.primitives_for(batch.spans()[0]).unwrap().len(), 2);
+        assert_eq!(batch.spans()[1].annotation_id(), AnnotationId(9));
+        assert_eq!(batch.primitives_for(batch.spans()[1]).unwrap().len(), 1);
         assert_eq!(
-            batch.primitives_for(batch.spans()[0]),
+            batch.primitives_for(batch.spans()[0]).unwrap(),
             annotation_overlay(&annotations[0], style).primitives
         );
     }
@@ -936,7 +1033,8 @@ mod batch_tests {
             [1, 2, 3],
         )
         .unwrap();
-        let batch = annotation_primitive_batch(&[annotation], OverlayStyle::new(1.5, 0.5).unwrap());
+        let batch = annotation_primitive_batch(&[annotation], OverlayStyle::new(1.5, 0.5).unwrap())
+            .unwrap();
         let extent = PhysicalExtent::new(32, 32).unwrap();
         let sentinel = PortableAnnotationPrimitive {
             kind: PortableAnnotationPrimitiveKind::Point,
@@ -978,6 +1076,57 @@ mod batch_tests {
         assert_eq!(appended, 1..3);
         assert_eq!(output[0], sentinel);
     }
+
+    #[test]
+    fn batch_builder_rejects_invalid_style_state_without_partial_append() {
+        let geometry = AnnotationGeometry::Point([1.0, 2.0, 3.0]);
+        let mut builder = AnnotationPrimitiveBatchBuilder::default();
+        assert!(matches!(
+            builder.append_source(
+                AnnotationId(4),
+                std::iter::once(&geometry),
+                [1, 2, 3],
+                f32::NAN,
+                false,
+                true,
+                OverlayStyle::new(1.0, 1.0).unwrap(),
+            ),
+            Err(SceneError::InvalidOpacity(value)) if value.is_nan()
+        ));
+        let batch = builder.finish();
+        assert!(batch.primitives().is_empty());
+        assert!(batch.spans().is_empty());
+    }
+
+    #[test]
+    fn spans_cannot_be_applied_to_a_different_batch() {
+        let annotation = |id| {
+            Annotation::new(
+                AnnotationId(id),
+                "point",
+                AnnotationGeometry::Point([0.0, 0.0, 1.0]),
+                [1, 2, 3],
+            )
+            .unwrap()
+        };
+        let style = OverlayStyle::new(1.0, 1.0).unwrap();
+        let first = annotation_primitive_batch(&[annotation(1)], style).unwrap();
+        let second = annotation_primitive_batch(&[annotation(2)], style).unwrap();
+        let foreign = first.spans()[0];
+        assert_eq!(second.primitives_for(foreign), None);
+        assert_eq!(
+            project_annotation_primitive_span_into(
+                &second,
+                foreign,
+                PhysicalExtent::new(8, 8).unwrap(),
+                &TestProjector {
+                    reject_positive_x: false,
+                },
+                &mut Vec::new(),
+            ),
+            Err(AnnotationProjectionError::InvalidPrimitiveSpan)
+        );
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -988,6 +1137,7 @@ pub enum OverlayError {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AnnotationProjectionError {
+    InvalidPrimitiveSpan,
     InvalidAnnotationId(AnnotationId),
     InvalidRadius(f32),
     ProjectionUnavailable(PhysicalVec3),
@@ -1042,6 +1192,12 @@ impl std::error::Error for OverlayError {}
 impl fmt::Display for AnnotationProjectionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidPrimitiveSpan => {
+                write!(
+                    formatter,
+                    "annotation primitive span belongs to another batch"
+                )
+            }
             Self::InvalidAnnotationId(id) => write!(
                 formatter,
                 "annotation ID {id:?} cannot fit portable GPU record"

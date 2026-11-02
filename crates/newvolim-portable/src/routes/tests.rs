@@ -2685,20 +2685,23 @@ fn fitted_annotation_projection_matches_palace_file_projection() {
             ..CameraControls::default()
         },
     ] {
-        let direct = project_annotation_overlays(
-            &[annotation_overlay(
-                &session.annotations()[0],
-                ANNOTATION_PICK_STYLE,
-            )],
-            extent,
-            &DesktopAnnotationProjector {
-                session: &session,
-                root: &root,
-                size,
-                controls,
-            },
-        )
-        .unwrap();
+        let mut direct = Vec::new();
+        let projector = DesktopAnnotationProjector {
+            session: &session,
+            root: &root,
+            size,
+            controls,
+        };
+        for span in session.annotation_primitives().spans() {
+            project_annotation_primitive_span_into(
+                session.annotation_primitives(),
+                *span,
+                extent,
+                &projector,
+                &mut direct,
+            )
+            .unwrap();
+        }
         let fitted = project_session_annotation_records(&session, &root, size, controls).unwrap();
         assert_eq!(direct.len(), fitted.len());
         for (a, b) in direct.iter().zip(&fitted) {

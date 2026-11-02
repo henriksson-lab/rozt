@@ -8,15 +8,23 @@ use super::model::{
 use super::projector::FittedAnnotationProjector;
 use super::rays::fitted_session_basis;
 use crate::session::LocalSession;
-#[cfg(test)]
-use newvolim_render::{annotation_overlay, pick_annotation_overlays};
 use newvolim_render::{
     pick_annotation_primitive_batch, project_annotation_primitive_span_into, PhysicalExtent,
 };
 #[cfg(test)]
 use newvolim_scene::Annotation;
 use palace_frame::{camera_ray_for_local_zarr, CameraControls, FrameSize};
-use std::{collections::HashMap, path::Path};
+use std::path::Path;
+
+/// Reusable camera-projection storage owned by a renderer service.
+///
+/// Palace consumes a different final packet type, so one source span is projected here and
+/// immediately converted into the final packet. Capacity survives camera frames; no full-frame
+/// intermediate record vector or opacity lookup table is built.
+#[derive(Debug, Default)]
+pub struct AnnotationProjectionScratch {
+    records: Vec<newvolim_render::PortableAnnotationPrimitive>,
+}
 
 pub fn project_session_annotation_words(
     session: &LocalSession,
@@ -24,18 +32,27 @@ pub fn project_session_annotation_words(
     size: FrameSize,
     controls: CameraControls,
 ) -> Result<Vec<u32>, String> {
-    let opacities = annotation_opacities(session);
-    Ok(
-        project_session_annotation_records(session, root, size, controls)?
-            .into_iter()
-            .flat_map(|record| {
-                let mut words = record.words();
-                let opacity = opacities.get(&record.annotation_id).copied().unwrap_or(1.0);
-                words[2] |= (((1.0 - opacity) * 255.0).round() as u32) << 24;
-                words
-            })
-            .collect(),
-    )
+    let mut scratch = AnnotationProjectionScratch::default();
+    let mut words = Vec::new();
+    visit_projected_annotation_spans(
+        session,
+        root,
+        size,
+        controls,
+        true,
+        true,
+        &mut scratch,
+        |span, records| {
+            words.reserve(records.len() * newvolim_render::PortableAnnotationPrimitive::WORDS);
+            for record in records {
+                let mut encoded = record.words();
+                encoded[2] |= (((1.0 - span.opacity()) * 255.0).round() as u32) << 24;
+                words.extend(encoded);
+            }
+            Ok(())
+        },
+    )?;
+    Ok(words)
 }
 
 /// Convert the same projected records into Palace's annotation primitives.
@@ -61,87 +78,90 @@ pub(crate) fn palace_annotation_primitives_for_route(
     controls: CameraControls,
     native_world_graphs: bool,
 ) -> Result<Vec<palace_core::gpu::ProjectedAnnotationPrimitive>, String> {
+    let mut scratch = AnnotationProjectionScratch::default();
+    let mut output = Vec::new();
+    palace_annotation_primitives_for_route_into(
+        session,
+        root,
+        size,
+        controls,
+        native_world_graphs,
+        &mut scratch,
+        &mut output,
+    )?;
+    Ok(output)
+}
+
+pub fn palace_annotation_primitives_for_route_into(
+    session: &LocalSession,
+    root: &Path,
+    size: FrameSize,
+    controls: CameraControls,
+    native_world_graphs: bool,
+    scratch: &mut AnnotationProjectionScratch,
+    output: &mut Vec<palace_core::gpu::ProjectedAnnotationPrimitive>,
+) -> Result<(), String> {
+    output.clear();
     if native_world_graphs
         && session.world_graph_annotations().is_some()
         && !session.has_projected_annotation_fallback()
     {
-        return Ok(Vec::new());
+        return Ok(());
     }
     // Palace rasterizes variable-width segments directly on the GPU. Keep graph paths as one
     // record per segment here; ribbon triangles are only needed by the portable ray-surface lane
     // and double both the packet size and host preparation work.
-    let opacities = annotation_opacities(session);
-    project_session_annotation_records_impl(
+    visit_projected_annotation_spans(
         session,
         root,
         size,
         controls,
         false,
         !native_world_graphs || session.world_graph_annotations().is_none(),
-    )?
-    .into_iter()
-    .map(|record| {
-        let vertex = |index: usize| {
-            let vertex = record.vertices[index];
-            [vertex.pixel[0], vertex.pixel[1], vertex.ray_distance]
-        };
-        let id = u64::from(record.annotation_id);
-        match record.kind {
-            newvolim_render::PortableAnnotationPrimitiveKind::Point => {
-                palace_core::gpu::ProjectedAnnotationPrimitive::point(
-                    id,
-                    record.color_srgb,
-                    record.radius,
-                    vertex(0),
-                )
+        scratch,
+        |span, records| {
+            output.reserve(records.len());
+            for record in records {
+                let vertex = |index: usize| {
+                    let vertex = record.vertices[index];
+                    [vertex.pixel[0], vertex.pixel[1], vertex.ray_distance]
+                };
+                let id = u64::from(record.annotation_id);
+                let primitive = match record.kind {
+                    newvolim_render::PortableAnnotationPrimitiveKind::Point => {
+                        palace_core::gpu::ProjectedAnnotationPrimitive::point(
+                            id,
+                            record.color_srgb,
+                            record.radius,
+                            vertex(0),
+                        )
+                    }
+                    newvolim_render::PortableAnnotationPrimitiveKind::Segment => {
+                        palace_core::gpu::ProjectedAnnotationPrimitive::segment(
+                            id,
+                            record.color_srgb,
+                            record.radius,
+                            vertex(0),
+                            vertex(1),
+                        )
+                    }
+                    newvolim_render::PortableAnnotationPrimitiveKind::Triangle => {
+                        palace_core::gpu::ProjectedAnnotationPrimitive::triangle(
+                            id,
+                            record.color_srgb,
+                            [vertex(0), vertex(1), vertex(2)],
+                        )
+                    }
+                }
+                .and_then(|primitive| primitive.with_opacity(span.opacity()))
+                .ok_or_else(|| {
+                    "projected annotation record is not admitted by Palace".to_owned()
+                })?;
+                output.push(primitive);
             }
-            newvolim_render::PortableAnnotationPrimitiveKind::Segment => {
-                palace_core::gpu::ProjectedAnnotationPrimitive::segment(
-                    id,
-                    record.color_srgb,
-                    record.radius,
-                    vertex(0),
-                    vertex(1),
-                )
-            }
-            newvolim_render::PortableAnnotationPrimitiveKind::Triangle => {
-                palace_core::gpu::ProjectedAnnotationPrimitive::triangle(
-                    id,
-                    record.color_srgb,
-                    [vertex(0), vertex(1), vertex(2)],
-                )
-            }
-        }
-        .and_then(|primitive| {
-            primitive.with_opacity(opacities.get(&(id as u32)).copied().unwrap_or(1.0))
-        })
-        .ok_or_else(|| "projected annotation record is not admitted by Palace".to_owned())
-    })
-    .collect()
-}
-
-/// Resolve renderer IDs to style in one linear pass. Projected graph ribbons reserve the high
-/// bit while retaining the source annotation's low bits, so both IDs are indexed here. Keeping
-/// this lookup outside the primitive loop is important: a trace graph can contain tens of
-/// thousands of segments, and rescanning all annotations for every segment made camera rotation
-/// accidentally quadratic.
-fn annotation_opacities(session: &LocalSession) -> HashMap<u32, f32> {
-    let mut opacities = HashMap::with_capacity(session.annotations().len() * 2);
-    for annotation in session.annotations() {
-        let Some(renderer_id) = annotation
-            .id
-            .0
-            .checked_add(1)
-            .and_then(|id| u32::try_from(id).ok())
-        else {
-            continue;
-        };
-        opacities.insert(renderer_id, annotation.opacity);
-        if session.graph_volume_mode(annotation.id) == Some(false) {
-            opacities.insert(renderer_id | (1_u32 << 31), annotation.opacity);
-        }
-    }
-    opacities
+            Ok(())
+        },
+    )
 }
 
 /// The camera that 3D detection markers are projected with: the same level-zero fit as
@@ -223,17 +243,37 @@ pub fn project_session_annotation_records(
     size: FrameSize,
     controls: CameraControls,
 ) -> Result<Vec<newvolim_render::PortableAnnotationPrimitive>, String> {
-    project_session_annotation_records_impl(session, root, size, controls, true, true)
+    let mut scratch = AnnotationProjectionScratch::default();
+    let mut output = Vec::new();
+    visit_projected_annotation_spans(
+        session,
+        root,
+        size,
+        controls,
+        true,
+        true,
+        &mut scratch,
+        |_, records| {
+            output.extend_from_slice(records);
+            Ok(())
+        },
+    )?;
+    Ok(output)
 }
 
-fn project_session_annotation_records_impl(
+fn visit_projected_annotation_spans(
     session: &LocalSession,
     _root: &Path,
     size: FrameSize,
     controls: CameraControls,
     graph_ribbons: bool,
     include_graphs: bool,
-) -> Result<Vec<newvolim_render::PortableAnnotationPrimitive>, String> {
+    scratch: &mut AnnotationProjectionScratch,
+    mut visitor: impl FnMut(
+        newvolim_render::AnnotationPrimitiveSpan,
+        &[newvolim_render::PortableAnnotationPrimitive],
+    ) -> Result<(), String>,
+) -> Result<(), String> {
     let batch = session.annotation_primitives();
     let (basis, spacing) = fitted_session_basis(session, controls)?;
     let projector = FittedAnnotationProjector {
@@ -249,15 +289,20 @@ fn project_session_annotation_records_impl(
         size,
     };
     let extent = PhysicalExtent::new(size.width, size.height).map_err(|error| error.to_string())?;
-    let mut records = Vec::new();
     for span in batch.spans() {
-        if !include_graphs && session.graph_volume_mode(span.annotation_id).is_some() {
+        if !include_graphs && session.graph_volume_mode(span.annotation_id()).is_some() {
             continue;
         }
-        match project_annotation_primitive_span_into(batch, *span, extent, &projector, &mut records)
-        {
+        scratch.records.clear();
+        match project_annotation_primitive_span_into(
+            batch,
+            *span,
+            extent,
+            &projector,
+            &mut scratch.records,
+        ) {
             Ok(projected_range) => {
-                let projected = &mut records[projected_range.clone()];
+                let projected = &mut scratch.records[projected_range.clone()];
                 // Annotation strokes are navigation glyphs. A source calibrated in micrometres
                 // otherwise reduces the default 0.25-world-unit line to a few hundredths of
                 // a pixel, making a continuous graph appear as disconnected raster dots.
@@ -274,7 +319,7 @@ fn project_session_annotation_records_impl(
                         _ => {}
                     }
                 }
-                if session.is_landmark_annotation(span.annotation_id) {
+                if session.is_landmark_annotation(span.annotation_id()) {
                     for primitive in projected.iter_mut() {
                         if primitive.kind == newvolim_render::PortableAnnotationPrimitiveKind::Point
                         {
@@ -282,8 +327,8 @@ fn project_session_annotation_records_impl(
                         }
                     }
                 }
-                if session.graph_volume_mode(span.annotation_id) == Some(true)
-                    || span.draw_through_volume
+                if session.graph_volume_mode(span.annotation_id()) == Some(true)
+                    || span.draw_through_volume()
                 {
                     for primitive in projected.iter_mut() {
                         for vertex in &mut primitive.vertices {
@@ -291,9 +336,10 @@ fn project_session_annotation_records_impl(
                         }
                     }
                 }
-                if graph_ribbons && session.graph_volume_mode(span.annotation_id) == Some(false) {
-                    replace_tail_with_embedded_graph_ribbons(&mut records, projected_range);
+                if graph_ribbons && session.graph_volume_mode(span.annotation_id()) == Some(false) {
+                    replace_tail_with_embedded_graph_ribbons(&mut scratch.records, projected_range);
                 }
+                visitor(*span, &scratch.records)?;
             }
             // When a close camera crosses an annotation plane, a vertex can lie behind the
             // eye. The volume frame remains valid; only that overlay is unavailable.
@@ -304,7 +350,7 @@ fn project_session_annotation_records_impl(
             Err(error) => return Err(error.to_string()),
         }
     }
-    Ok(records)
+    Ok(())
 }
 
 /// Replace a just-appended projection range with camera-facing ribbon triangles in the same
@@ -383,26 +429,6 @@ pub(crate) fn embedded_graph_ribbons(
     output
 }
 
-#[cfg(test)]
-pub fn depth_aware_annotation_pick(
-    annotations: &[Annotation],
-    ray: newvolim_render::PickRay,
-    maximum_physical_distance: f64,
-) -> Result<Option<AnnotationPickPayload>, String> {
-    let overlays = annotations
-        .iter()
-        .map(|annotation| annotation_overlay(annotation, ANNOTATION_PICK_STYLE))
-        .collect::<Vec<_>>();
-    pick_annotation_overlays(&overlays, ray, maximum_physical_distance)
-        .map(|hit| {
-            hit.map(|hit| AnnotationPickPayload {
-                annotation_id: hit.annotation_id.0,
-                distance: hit.distance,
-            })
-        })
-        .map_err(|error| error.to_string())
-}
-
 pub fn depth_aware_annotation_batch_pick(
     batch: &newvolim_render::AnnotationPrimitiveBatch,
     ray: newvolim_render::PickRay,
@@ -416,6 +442,17 @@ pub fn depth_aware_annotation_batch_pick(
             })
         })
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+pub fn depth_aware_annotation_pick(
+    annotations: &[Annotation],
+    ray: newvolim_render::PickRay,
+    maximum_physical_distance: f64,
+) -> Result<Option<AnnotationPickPayload>, String> {
+    let batch = newvolim_render::annotation_primitive_batch(annotations, ANNOTATION_PICK_STYLE)
+        .map_err(|error| error.to_string())?;
+    depth_aware_annotation_batch_pick(&batch, ray, maximum_physical_distance)
 }
 
 pub fn pick_local_dataset_annotation(

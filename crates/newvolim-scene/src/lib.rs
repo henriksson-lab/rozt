@@ -51,7 +51,7 @@ mod layer;
 pub use layer::Layer;
 
 mod scene;
-pub use scene::Scene;
+pub use scene::{Scene, ValidatedAnnotations};
 
 mod error;
 pub use error::SceneError;

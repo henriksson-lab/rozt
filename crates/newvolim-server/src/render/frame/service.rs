@@ -4,7 +4,8 @@ use newvolim_portable::{
     render_budget::is_unrenderable,
     routes::{
         composite_scene_overlays, empty_scene_frame, execute_portable_render_plan,
-        palace_annotation_primitives, scene_render_plan, NativePortableDrawRequest, RouteRenderer,
+        palace_annotation_primitives_for_route_into, scene_render_plan, NativePortableDrawRequest,
+        RouteRenderer,
     },
     session::LocalSession,
 };
@@ -128,7 +129,19 @@ pub(crate) fn render_volume_frame(
             (palace_native, native_request, native_admitted)
         {
             let annotation_projection_started = Instant::now();
-            let annotations = palace_annotation_primitives(session, root, size, controls)?;
+            let annotations = service.with_annotation_projection_scratch(|scratch| {
+                let mut annotations = Vec::new();
+                palace_annotation_primitives_for_route_into(
+                    session,
+                    root,
+                    size,
+                    controls,
+                    true,
+                    scratch,
+                    &mut annotations,
+                )?;
+                Ok(annotations)
+            })?;
             let world_annotations = session.world_graph_annotations().cloned();
             let projected_on_gpu = !annotations.is_empty();
             let world_on_gpu = world_annotations.is_some();

@@ -257,11 +257,13 @@ fn pick_in_route_frame_uses_the_pixels_own_ray_and_depth() {
     let batch = newvolim_render::annotation_primitive_batch(
         &all,
         newvolim_render::OverlayStyle::new(0.5, 0.25).unwrap(),
-    );
+    )
+    .unwrap();
     let behind_batch = newvolim_render::annotation_primitive_batch(
         &[behind],
         newvolim_render::OverlayStyle::new(0.5, 0.25).unwrap(),
-    );
+    )
+    .unwrap();
     let hit = pick_in_route_frame(&frame, 0, &batch).unwrap().unwrap();
     assert_eq!((hit.annotation_id, hit.distance), (1, 3.0));
     assert_eq!(pick_in_route_frame(&frame, 0, &behind_batch).unwrap(), None);

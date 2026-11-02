@@ -311,3 +311,39 @@ fn scene_owns_annotations_independently_of_image_layers() {
         .is_err());
     assert!(scene.remove_annotation(AnnotationId(9)).is_some());
 }
+
+#[test]
+fn persisted_annotations_are_validated_before_entering_a_scene() {
+    let invalid_opacity = serde_json::json!({
+        "id": 1,
+        "label": "bad",
+        "geometry": { "Point": [1.0, 2.0, 3.0] },
+        "color_srgb": [1, 2, 3],
+        "visible": true,
+        "opacity": 1.5
+    });
+    assert!(serde_json::from_value::<Annotation>(invalid_opacity).is_err());
+
+    let duplicate_scene = serde_json::json!({
+        "layers": [],
+        "annotations": [
+            {
+                "id": 4,
+                "label": "a",
+                "geometry": { "Point": [0.0, 0.0, 0.0] },
+                "color_srgb": [1, 2, 3],
+                "visible": true,
+                "opacity": 1.0
+            },
+            {
+                "id": 4,
+                "label": "b",
+                "geometry": { "Point": [1.0, 0.0, 0.0] },
+                "color_srgb": [1, 2, 3],
+                "visible": true,
+                "opacity": 1.0
+            }
+        ]
+    });
+    assert!(serde_json::from_value::<Scene>(duplicate_scene).is_err());
+}

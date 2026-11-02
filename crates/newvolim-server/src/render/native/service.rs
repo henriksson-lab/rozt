@@ -59,6 +59,7 @@ enum PalaceNativeRequest {
 struct PalaceNativeWorker {
     requests: std::sync::mpsc::Sender<PalaceNativeRequest>,
     thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    annotation_projection: std::sync::Mutex<newvolim_portable::routes::AnnotationProjectionScratch>,
 }
 
 #[cfg(feature = "renderer-native")]
@@ -207,8 +208,25 @@ impl PalaceNativeService {
             worker: Arc::new(PalaceNativeWorker {
                 requests,
                 thread: std::sync::Mutex::new(Some(thread)),
+                annotation_projection: std::sync::Mutex::new(Default::default()),
             }),
         })
+    }
+
+    /// Reuse the camera-projection buffer across frames. The final Palace packet is moved to its
+    /// dedicated worker, but the portable intermediate never needs a frame-sized allocation.
+    pub(crate) fn with_annotation_projection_scratch<T>(
+        &self,
+        project: impl FnOnce(
+            &mut newvolim_portable::routes::AnnotationProjectionScratch,
+        ) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut scratch = self
+            .worker
+            .annotation_projection
+            .lock()
+            .map_err(|_| "Palace annotation projection scratch lock poisoned".to_owned())?;
+        project(&mut scratch)
     }
 
     pub(crate) fn render(

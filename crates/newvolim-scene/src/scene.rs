@@ -7,11 +7,35 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, sync::Arc};
 
+/// Immutable annotation lane which has passed geometry, opacity, and identity validation.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ValidatedAnnotations(Arc<Vec<Annotation>>);
+
 /// Ordered session state. Later image layers are composited over earlier ones.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(try_from = "SceneWire")]
 pub struct Scene {
     pub(super) layers: Vec<Layer>,
     pub(super) annotations: Arc<Vec<Annotation>>,
+}
+
+#[derive(Deserialize)]
+struct SceneWire {
+    layers: Vec<Layer>,
+    annotations: Vec<Annotation>,
+}
+
+impl TryFrom<SceneWire> for Scene {
+    type Error = SceneError;
+
+    fn try_from(value: SceneWire) -> Result<Self, Self::Error> {
+        let mut scene = Self {
+            layers: value.layers,
+            annotations: Arc::default(),
+        };
+        scene.replace_annotations(value.annotations)?;
+        Ok(scene)
+    }
 }
 
 impl Scene {
@@ -37,6 +61,7 @@ impl Scene {
     }
 
     pub fn insert_annotation(&mut self, annotation: Annotation) -> Result<(), SceneError> {
+        annotation.validate()?;
         if self.annotation(annotation.id).is_some() {
             return Err(SceneError::DuplicateAnnotationId(annotation.id));
         }
@@ -50,6 +75,9 @@ impl Scene {
     /// `insert_annotation` for each path would repeatedly scan the growing vector and turn a
     /// valid graph into quadratic preparation work.
     pub fn replace_annotations(&mut self, annotations: Vec<Annotation>) -> Result<(), SceneError> {
+        for annotation in &annotations {
+            annotation.validate()?;
+        }
         let mut ids = HashSet::with_capacity(annotations.len());
         if let Some(duplicate) = annotations
             .iter()
@@ -64,12 +92,12 @@ impl Scene {
 
     /// Install a previously validated immutable annotation lane in O(1). Untrusted documents
     /// must pass through `replace_annotations` before entering a shared binding cache.
-    pub fn replace_annotations_shared(&mut self, annotations: Arc<Vec<Annotation>>) {
-        self.annotations = annotations;
+    pub fn replace_annotations_shared(&mut self, annotations: ValidatedAnnotations) {
+        self.annotations = annotations.0;
     }
 
-    pub fn shared_annotations(&self) -> Arc<Vec<Annotation>> {
-        self.annotations.clone()
+    pub fn shared_annotations(&self) -> ValidatedAnnotations {
+        ValidatedAnnotations(self.annotations.clone())
     }
 
     pub fn remove_annotation(&mut self, id: AnnotationId) -> Option<Annotation> {

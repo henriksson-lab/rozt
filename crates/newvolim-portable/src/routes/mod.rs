@@ -2,6 +2,8 @@
 //! demand-driven scene rendering, picking and the payload contract.
 
 #[cfg(test)]
+pub use crate::render::overlays::depth_aware_annotation_pick;
+#[cfg(test)]
 use crate::render_budget::{orthogonal_decode_message, MAX_ORTHOGONAL_VIEW_DECODE_BYTES};
 #[cfg(test)]
 use crate::session::{
@@ -13,8 +15,8 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use newvolim_protocol::{Axis3, OrthogonalPlane, PlaneFrame, Xyz};
 #[cfg(test)]
 use newvolim_render::{
-    annotation_overlay, pick_annotation_overlays, project_annotation_overlays, ColorEncoding,
-    ColorFormat, DepthAttachment, FrameProgress, LayerRenderLimits, PhysicalExtent,
+    project_annotation_primitive_span_into, ColorEncoding, ColorFormat, DepthAttachment,
+    FrameProgress, LayerRenderLimits, PhysicalExtent,
 };
 #[cfg(test)]
 use newvolim_scene::{Annotation, ChannelState, ChannelWindow};
@@ -54,12 +56,11 @@ pub use crate::render::model::{
     PortableXyCrop, RouteBackendFailure, RouteFrame, RouteRenderer, ANNOTATION_PICK_STYLE,
     DEMAND_SCENE_MAX_ITERATIONS, LANDMARK_MIN_SCREEN_RADIUS, MAX_DESKTOP_FRAME_PIXELS,
 };
-#[cfg(test)]
-pub use crate::render::overlays::depth_aware_annotation_pick;
 pub use crate::render::overlays::{
     annotation_placements, empty_scene_frame, palace_annotation_primitives,
-    pick_local_dataset_annotation, project_session_annotation_records,
-    project_session_annotation_words, session_marker_camera,
+    palace_annotation_primitives_for_route_into, pick_local_dataset_annotation,
+    project_session_annotation_records, project_session_annotation_words, session_marker_camera,
+    AnnotationProjectionScratch,
 };
 pub use crate::render::palace::{
     palace_demand_scene_feedback_on_adapter, palace_demand_scene_on_adapter,

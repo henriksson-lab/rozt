@@ -50,7 +50,7 @@ pub(in crate::app) fn SurfaceControls() -> impl IntoView {
                     let original_color = item.color_srgb;
                     let override_color = item.color_override_srgb;
                     let color = override_color.unwrap_or(original_color);
-                    let opacity = RwSignal::new((item.opacity * 100.0).round() as u32);
+                    let opacity = RwSignal::new((item.opacity() * 100.0).round() as u32);
                     view! {
                         <div class="row"><label>"Name "<input type="text" aria-label="Surface name" prop:value=name disabled=move || session.readonly()
                             on:change=move |ev| controller.dispatch(SurfaceCommand::Edit { id, body: newvolim_api_contracts::endpoints::PhysicalObjectDisplayEdit { label:Some(event_target_value(&ev)), ..Default::default() } })/></label></div>

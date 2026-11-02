@@ -21,7 +21,14 @@ type.
 The immutable physical batch is the cache unit. It changes when annotation geometry or its derived
 style changes, not when the camera moves. Camera projection may change every frame, so the caller
 owns and reuses its output buffer. Frame-path code must use the append API rather than allocating a
-vector per source span.
+vector per source span. The native Palace service retains `AnnotationProjectionScratch` across
+frames; each source span is converted immediately into the final Palace packet. Opacity comes from
+that span, so the hot path builds neither a full-frame intermediate record vector nor an ID map.
+
+Persisted annotations validate geometry and opacity during deserialization and again when entering
+a `Scene`. Shared annotation lanes are represented by the opaque `ValidatedAnnotations` handle.
+Primitive spans also keep their ranges private and can only be created by the transactional batch
+builder, so a renderer cannot fabricate an out-of-bounds span.
 
 ## What belongs in the primitive batch
 

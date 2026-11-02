@@ -1680,7 +1680,8 @@ impl LocalSession {
             line_radius: 0.25,
         };
         let scene_batch =
-            annotation_primitive_batch(self.annotation_scene.scene.annotations(), STYLE);
+            annotation_primitive_batch(self.annotation_scene.scene.annotations(), STYLE)
+                .expect("Scene stores only validated annotations");
         let mut combined = AnnotationPrimitiveBatchBuilder::with_source_capacity(
             scene_batch.spans().len() + self.annotation_scene.authored_overlays.spans().len(),
         );
@@ -1740,10 +1741,13 @@ impl LocalSession {
         };
         let mut words = Vec::new();
         for span in self.annotation_scene.overlays.spans() {
-            let id = u32::try_from(span.annotation_id.0.checked_add(1)?).ok()?;
-            let show = self.graph_volume_mode(span.annotation_id) == Some(true)
-                || span.draw_through_volume;
-            for primitive in self.annotation_scene.overlays.primitives_for(*span) {
+            let id = u32::try_from(span.annotation_id().0.checked_add(1)?).ok()?;
+            let show = self.graph_volume_mode(span.annotation_id()) == Some(true)
+                || span.draw_through_volume();
+            let Some(primitives) = self.annotation_scene.overlays.primitives_for(*span) else {
+                continue;
+            };
+            for primitive in primitives {
                 let (kind, color, radius, a, b, c) = match *primitive {
                     OverlayPrimitive::Point {
                         center,
@@ -1763,13 +1767,13 @@ impl LocalSession {
                 };
                 let flags = kind
                     | if show { SHOW_THROUGH_VOLUME } else { 0 }
-                    | if kind == 1 && self.is_landmark_annotation(span.annotation_id) {
+                    | if kind == 1 && self.is_landmark_annotation(span.annotation_id()) {
                         LANDMARK_GLYPH
                     } else {
                         0
                     };
                 let color = u32::from_be_bytes([
-                    ((1. - span.opacity) * 255.).round() as u8,
+                    ((1. - span.opacity()) * 255.).round() as u8,
                     color[0],
                     color[1],
                     color[2],
@@ -1801,16 +1805,19 @@ impl LocalSession {
         let mut words = Vec::new();
         let mut count = 0_u32;
         for span in self.annotation_scene.overlays.spans() {
-            let Some(show_through) = self.graph_volume_mode(span.annotation_id) else {
+            let Some(show_through) = self.graph_volume_mode(span.annotation_id()) else {
                 continue;
             };
             let renderer_id = span
-                .annotation_id
+                .annotation_id()
                 .0
                 .checked_add(1)
                 .and_then(|id| u32::try_from(id).ok())?;
-            let transparency = ((1.0 - span.opacity) * 255.0).round() as u8;
-            for primitive in self.annotation_scene.overlays.primitives_for(*span) {
+            let transparency = ((1.0 - span.opacity()) * 255.0).round() as u8;
+            let Some(primitives) = self.annotation_scene.overlays.primitives_for(*span) else {
+                continue;
+            };
+            for primitive in primitives {
                 let (kind, color, radius, a, b) = match *primitive {
                     OverlayPrimitive::Point {
                         center, color_srgb, ..
@@ -1926,18 +1933,20 @@ impl LocalSession {
                         ));
                     }
                     let id = AnnotationId(next_id);
-                    authored_overlays.append_source(
-                        id,
-                        geometries.iter(),
-                        item.effective_color().unwrap_or([51, 230, 255]),
-                        1.0,
-                        graph.show_through_volume,
-                        true,
-                        OverlayStyle {
-                            point_radius: 0.5,
-                            line_radius: 0.25,
-                        },
-                    );
+                    authored_overlays
+                        .append_source(
+                            id,
+                            geometries.iter(),
+                            item.effective_color().unwrap_or([51, 230, 255]),
+                            1.0,
+                            graph.show_through_volume,
+                            true,
+                            OverlayStyle {
+                                point_radius: 0.5,
+                                line_radius: 0.25,
+                            },
+                        )
+                        .map_err(|error| SessionError::Annotation(error.to_string()))?;
                     Arc::make_mut(&mut self.annotation_scene.source_ids).insert(id, item.id);
                     Arc::make_mut(&mut self.annotation_scene.graph_volume_modes)
                         .insert(id, graph.show_through_volume);
