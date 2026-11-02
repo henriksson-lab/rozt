@@ -67,6 +67,7 @@ pub mod resource_cache;
 pub mod scene_requests;
 pub mod segmentation_state;
 pub mod session_shell;
+pub(crate) mod slice_pane_model;
 pub mod tracking_lineage;
 pub mod tracking_state;
 pub mod ui_capabilities;
