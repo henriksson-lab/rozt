@@ -1,4 +1,4 @@
-use super::{
+use crate::{
     apply_binary_mask_strokes, decode_sam_mask_patch, encode_sam_preview_binary, endpoints, header,
     portable_plane_crop_rgba, portable_xy_crop_rgba, rgba_over_black_rgb, scoped_blocking,
     AppState, AxumPath, BinaryRouteResponse, Bytes, CanonicalApiError, ChannelStateInput,
@@ -17,7 +17,7 @@ use sha2::Digest;
 /// Deterministic phase-1 predictor. It exercises the complete prompt transport and stale-revision
 /// handling without coupling the editor to a model runtime. The real SAM worker implements this
 /// same contract and replaces this predictor when a checkpoint is configured.
-pub(super) async fn list_sam_work_areas(
+pub(crate) async fn list_sam_work_areas(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
@@ -30,7 +30,7 @@ pub(super) async fn list_sam_work_areas(
         .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))
 }
 
-pub(super) async fn create_sam_work_area(
+pub(crate) async fn create_sam_work_area(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
@@ -64,7 +64,7 @@ pub(super) async fn create_sam_work_area(
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
-pub(super) async fn get_sam_work_area(
+pub(crate) async fn get_sam_work_area(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
@@ -77,7 +77,7 @@ pub(super) async fn get_sam_work_area(
         .map_err(|message| CanonicalApiError::new(StatusCode::NOT_FOUND, message))
 }
 
-pub(super) async fn update_sam_work_area(
+pub(crate) async fn update_sam_work_area(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
@@ -98,7 +98,7 @@ pub(super) async fn update_sam_work_area(
         })
 }
 
-pub(super) async fn delete_sam_work_area(
+pub(crate) async fn delete_sam_work_area(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
@@ -119,7 +119,7 @@ pub(super) async fn delete_sam_work_area(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(super) async fn get_sam_work_area_preview(
+pub(crate) async fn get_sam_work_area_preview(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
@@ -138,7 +138,7 @@ pub(super) async fn get_sam_work_area_preview(
     )
 }
 
-pub(super) async fn clear_sam_work_area(
+pub(crate) async fn clear_sam_work_area(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
@@ -151,7 +151,7 @@ pub(super) async fn clear_sam_work_area(
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
-pub(super) async fn create_sam_mask_session(
+pub(crate) async fn create_sam_mask_session(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
@@ -165,7 +165,7 @@ pub(super) async fn create_sam_mask_session(
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
-pub(super) async fn patch_sam_mask_session(
+pub(crate) async fn patch_sam_mask_session(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
@@ -199,7 +199,7 @@ pub(super) async fn patch_sam_mask_session(
         })
 }
 
-pub(super) async fn delete_sam_mask_session(
+pub(crate) async fn delete_sam_mask_session(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
@@ -212,7 +212,7 @@ pub(super) async fn delete_sam_mask_session(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(super) async fn sam_preview(
+pub(crate) async fn sam_preview(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
@@ -497,7 +497,7 @@ async fn compute_sam_preview(
     Ok(response)
 }
 
-pub(super) fn apply_sam_image_recipe(
+pub(crate) fn apply_sam_image_recipe(
     session: &mut LocalSession,
     recipe: &SamWorkAreaImageRecipe,
 ) -> Result<(), String> {
@@ -571,7 +571,7 @@ pub(super) fn apply_sam_image_recipe(
     Ok(())
 }
 
-pub(super) async fn sam_start_propagation(
+pub(crate) async fn sam_start_propagation(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
@@ -669,7 +669,7 @@ pub(super) async fn sam_start_propagation(
     Ok((StatusCode::ACCEPTED, Json(status)))
 }
 
-pub(super) async fn sam_propagation_status(
+pub(crate) async fn sam_propagation_status(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
@@ -687,7 +687,7 @@ pub(super) async fn sam_propagation_status(
     Ok(Json(status))
 }
 
-pub(super) async fn sam_propagation_slice(
+pub(crate) async fn sam_propagation_slice(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id, z)): AxumPath<(String, String, u32)>,
@@ -720,7 +720,7 @@ pub(super) async fn sam_propagation_slice(
     )
 }
 
-pub(super) async fn sam_correct_propagation(
+pub(crate) async fn sam_correct_propagation(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
@@ -743,7 +743,7 @@ pub(super) async fn sam_correct_propagation(
     Ok(Json(status))
 }
 
-pub(super) async fn sam_commit_propagation(
+pub(crate) async fn sam_commit_propagation(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
@@ -853,7 +853,7 @@ pub(super) async fn sam_commit_propagation(
     }
 }
 
-pub(super) async fn sam_cancel_propagation(
+pub(crate) async fn sam_cancel_propagation(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath((dataset, id)): AxumPath<(String, String)>,
@@ -1110,7 +1110,7 @@ fn sam_correction_counts(
     ))
 }
 
-pub(super) async fn sam_accept(
+pub(crate) async fn sam_accept(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
