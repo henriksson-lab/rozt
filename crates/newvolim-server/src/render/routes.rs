@@ -5,7 +5,6 @@ use crate::render::admission::{
     enqueue_render, enqueue_render_work, RenderAdmissionError, RenderAdmissionErrorKind,
 };
 use crate::render::context::REQUEST_VIEW_SCOPE;
-use crate::render::dispatcher::pending::SUPERSEDED_MESSAGE;
 use crate::render::encoding::RenderedFrame;
 use crate::{
     http::{error::CanonicalApiError, response::BinaryRouteResponse},
@@ -30,7 +29,6 @@ use axum::{
     Json,
 };
 use newvolim_api_contracts::endpoints;
-use newvolim_portable::render_budget::is_unrenderable;
 use newvolim_protocol::{
     BinaryVolumeFrame, FrameCacheTelemetry, FrameProgress, FrameRenderer, FrameRequest,
     FrameSocketControlReply, FrameSocketRequest as SocketRequest, FrameTimings, RenderView,
@@ -328,7 +326,12 @@ async fn present_socket_action(
         None => true,
         Some(SocketPresentation::Error { request_id, error }) => {
             let status = render_error_status(error.kind);
-            send_socket_error(socket, request_id, status, &error.message)
+            let code = match error.kind {
+                RenderAdmissionErrorKind::Unrenderable => Some("unrenderable"),
+                RenderAdmissionErrorKind::Conflict => Some("superseded"),
+                _ => None,
+            };
+            send_socket_error(socket, request_id, status, &error.message, code)
                 .await
                 .is_ok()
         }
@@ -447,7 +450,7 @@ async fn serve_frame_socket(mut socket: WebSocket, state: RenderRouteState, sess
                             .is_ok(),
                             Err((request_id, error)) => {
                                 let (status, message) = error.into_parts();
-                                send_socket_error(&mut socket, request_id, status, &message)
+                                send_socket_error(&mut socket, request_id, status, &message, None)
                                     .await
                                     .is_ok()
                             }
@@ -462,6 +465,7 @@ async fn serve_frame_socket(mut socket: WebSocket, state: RenderRouteState, sess
                             None,
                             StatusCode::BAD_REQUEST,
                             &error,
+                            None,
                         )
                         .await
                         .is_err()
@@ -488,18 +492,13 @@ async fn send_socket_error(
     request_id: Option<u64>,
     status: StatusCode,
     message: &str,
+    code: Option<&str>,
 ) -> Result<(), axum::Error> {
     let error = FrameSocketControlReply::Error {
         request_id,
         status: status.as_u16(),
         message: message.to_owned(),
-        code: if is_unrenderable(message) {
-            Some("unrenderable".to_owned())
-        } else if message == SUPERSEDED_MESSAGE {
-            Some("superseded".to_owned())
-        } else {
-            None
-        },
+        code: code.map(str::to_owned),
     };
     crate::http::websocket::send_ws_text::<endpoints::FrameSocket>(socket, &error).await
 }

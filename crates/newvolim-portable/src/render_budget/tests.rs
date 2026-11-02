@@ -31,7 +31,6 @@ fn single_level_with_huge_shards_cannot_render_3d_and_says_why() {
     assert!(message.contains("4 MiB GPU page"), "{message}");
     assert!(message.contains("Rechunk to ≤64×128×128"), "{message}");
     assert!(message.contains("add a pyramid"), "{message}");
-    assert!(is_unrenderable(message));
 }
 
 #[test]

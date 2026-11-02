@@ -503,9 +503,9 @@ pub fn portable_orthogonal_slice_pngs_for_view(
     pane_size: [u32; 2],
     zooms: [f64; 3],
     focus_normalized_xyz: Option<[f32; 3]>,
-) -> Result<([Vec<u8>; 3], PortableOrthogonalViewSlices), String> {
+) -> Result<([Vec<u8>; 3], PortableOrthogonalViewSlices), super::error::PortableRenderFailure> {
     if !session.has_visible_image_layer() {
-        return hidden_orthogonal_slices(session, crosshair_xyz, pane_size);
+        return hidden_orthogonal_slices(session, crosshair_xyz, pane_size).map_err(Into::into);
     }
     if crate::comparison_slice::needs_common_frame(session) {
         let shape = session

@@ -45,6 +45,7 @@ pub use crate::render::demand_runtime::prepare::{
     demand_scene_layer_pages, demand_scene_step_size, prepare_demand_scene, PreparedDemandScene,
     DEMAND_SCENE_OWNERS_PER_CHANNEL,
 };
+pub use crate::render::error::{PortableRenderFailure, PortableRenderFailureKind};
 pub use crate::render::geometry::layer_world_box;
 pub use crate::render::model::{
     desktop_frame_size, AnnotationPickPayload, AnnotationPickRequest, AnnotationPlacement,

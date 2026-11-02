@@ -26,16 +26,9 @@ pub const GPU_PAGE_VOXELS: u64 = GPU_PAGE_BYTES / GPU_WORD_BYTES;
 /// view takes tens of seconds and gigabytes of transient memory, and showing why is better.
 pub const MAX_ORTHOGONAL_VIEW_DECODE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// Stable message prefixes: transports map them to a structured "unrenderable" error, and no
-/// caller falls back to another route on them.
+/// Stable public message prefixes. Control flow uses typed render failures, never these strings.
 pub const UNRENDERABLE_3D: &str = "Cannot render 3D:";
 pub const UNRENDERABLE_2D: &str = "Cannot render 2D:";
-
-/// True for a message produced here: a property of the store, not of a route, so no fallback
-/// route can succeed either.
-pub fn is_unrenderable(message: &str) -> bool {
-    message.contains(UNRENDERABLE_3D) || message.contains(UNRENDERABLE_2D)
-}
 
 /// One pyramid level's spatial geometry, XYZ, as the renderers see it (a shard is the chunk).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

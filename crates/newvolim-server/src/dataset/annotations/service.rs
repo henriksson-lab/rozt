@@ -114,8 +114,9 @@ pub(super) fn pick_surface(
         let mut candidate = session.clone();
         if let Err(error) = candidate.retain_isosurface_target(
             LayerId(target.layer_id),
-            usize::try_from(target.channel)
-                .map_err(|_| AnnotationError::bad_request("isosurface channel index exceeds this platform"))?,
+            usize::try_from(target.channel).map_err(|_| {
+                AnnotationError::bad_request("isosurface channel index exceeds this platform")
+            })?,
             target.isosurface_value,
         ) {
             failures.push(error.to_string());
@@ -126,7 +127,7 @@ pub(super) fn pick_surface(
             match planned_scene_route_frame(&candidate, draw, &markers, true, false) {
                 Ok(frame) => frame,
                 Err(error) => {
-                    failures.push(error);
+                    failures.push(error.to_string());
                     continue;
                 }
             };

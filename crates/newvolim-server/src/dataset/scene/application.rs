@@ -9,8 +9,10 @@ use crate::{
     session_store::SessionStore,
 };
 use newvolim_portable::{
-    render_budget::is_unrenderable,
-    routes::{demand_scene_plan_only, source_chunk_plan_only, NativePortableDrawRequest},
+    routes::{
+        demand_scene_plan_only, source_chunk_plan_only, NativePortableDrawRequest,
+        PortableRenderFailureKind,
+    },
     session::LocalSession,
 };
 use newvolim_protocol::{
@@ -54,17 +56,6 @@ impl SceneError {
         Self {
             kind: SceneErrorKind::Internal,
             message: message.into(),
-        }
-    }
-
-    fn plan(message: String) -> Self {
-        Self {
-            kind: if is_unrenderable(&message) {
-                SceneErrorKind::Unrenderable
-            } else {
-                SceneErrorKind::Invalid
-            },
-            message,
         }
     }
 
@@ -149,20 +140,25 @@ impl SceneApplication {
         let (request, levels, excluded, isosurfaces) =
             scene_plan_request(&query).map_err(SceneError::invalid)?;
         let authorities = query.authorities.clone();
-        let result = self
-            .run("plan", move |sessions| {
-                let mut session = sessions.session_for(&dataset, &root)?;
-                Self::prepare_session(&mut session, &query, &excluded, &isosurfaces, &authorities)?;
-                demand_scene_plan_only(&session, request, levels.as_deref())
-            })
-            .await;
-        result.map_err(|error| {
-            if error.kind == SceneErrorKind::Invalid {
-                SceneError::plan(error.message)
-            } else {
-                error
-            }
+        let sessions = self.sessions.clone();
+        let result = scoped_blocking(move || {
+            let mut session = sessions.session_for(&dataset, &root)?;
+            Self::prepare_session(&mut session, &query, &excluded, &isosurfaces, &authorities)?;
+            demand_scene_plan_only(&session, request, levels.as_deref())
         })
+        .await;
+        match result {
+            Err(_) => Err(SceneError::task_failed("plan")),
+            Ok(Ok(plan)) => Ok(plan),
+            Ok(Err(error)) => Err(SceneError {
+                kind: if error.kind() == PortableRenderFailureKind::Unrenderable {
+                    SceneErrorKind::Unrenderable
+                } else {
+                    SceneErrorKind::Invalid
+                },
+                message: error.to_string(),
+            }),
+        }
     }
 
     pub(crate) async fn source_plan(

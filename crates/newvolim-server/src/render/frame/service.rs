@@ -1,11 +1,10 @@
 use std::{path::Path, time::Instant};
 
 use newvolim_portable::{
-    render_budget::is_unrenderable,
     routes::{
         composite_scene_overlays, empty_scene_frame, execute_portable_render_plan,
         palace_annotation_primitives_for_route_into, scene_render_plan, NativePortableDrawRequest,
-        RouteRenderer,
+        PortableRenderFailureKind, RouteRenderer,
     },
     session::LocalSession,
 };
@@ -23,6 +22,7 @@ use crate::render::encoding::{
     encode_palace_volume_transport, palace_native_markers, palace_native_masks,
     palace_native_scalar_request,
 };
+use crate::render::frame::model::{FrameRenderFailure, FrameRenderFailureKind};
 use crate::render::{
     completion::RenderStageRelease,
     encoding::encode_portable_volume_transport,
@@ -47,7 +47,7 @@ pub(crate) fn render_volume_frame(
     wants_depth: bool,
     image_codec: VolumeImageCodec,
     stage: &mut RenderStageRelease,
-) -> Result<VolumeRenderFrame, String> {
+) -> Result<VolumeRenderFrame, FrameRenderFailure> {
     if let Some(session) = session {
         #[cfg(feature = "renderer-native")]
         let native_request = palace_native_scalar_request(session);
@@ -353,7 +353,8 @@ pub(crate) fn render_volume_frame(
                             "renderer receipt backend {} differs from admitted {}",
                             executed_frame.execution.backend.name(),
                             plan.backend.name()
-                        ));
+                        )
+                        .into());
                     }
                     let route = executed_frame.renderer;
                     let mut executed_composition = executed_frame.backend_composition;
@@ -430,10 +431,13 @@ pub(crate) fn render_volume_frame(
                 }
                 // The store's chunks defeat every route, Vulkan included: report it, do not try.
                 Err(portable_error)
-                    if is_unrenderable(&portable_error)
+                    if portable_error.kind() == PortableRenderFailureKind::Unrenderable
                         || newvolim_portable::comparison_slice::needs_common_frame(session) =>
                 {
-                    return Err(portable_error);
+                    return Err(FrameRenderFailure::new(
+                        FrameRenderFailureKind::Unrenderable,
+                        portable_error.to_string(),
+                    ));
                 }
                 Err(portable_error) => {
                     // A root-only Vulkan retry cannot preserve the selected source channel, LUT,
@@ -441,7 +445,8 @@ pub(crate) fn render_volume_frame(
                     // preferable to a plausible-looking but scientifically different frame.
                     return Err(format!(
                         "{portable_error} (no semantics-preserving fallback was admitted)"
-                    ));
+                    )
+                    .into());
                 }
             }
         }

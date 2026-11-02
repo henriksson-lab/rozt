@@ -6,7 +6,6 @@ use std::{
     time::Instant,
 };
 
-use newvolim_portable::render_budget::is_unrenderable;
 use newvolim_protocol::{FrameRequest, RenderView};
 use palace_frame::{CameraControls, FrameSize};
 use tokio::sync::{mpsc, oneshot};
@@ -20,13 +19,10 @@ use crate::{
     features::store::FeatureStore,
     jobs::store::owner::JobStore,
     render::{
-        dispatcher::{
-            model::{FrameAdmission, FrameJob, RenderDispatchCommand, SessionId},
-            pending::{PENDING_SESSION_LIMIT_MESSAGE, SUPERSEDED_MESSAGE},
-        },
+        dispatcher::model::{FrameAdmission, FrameJob, RenderDispatchCommand, SessionId},
         frame::model::{
-            FrameRenderRequest, FrameSceneAuthority, PreparedScientificScene, RenderOutput,
-            VolumeRenderWork,
+            FrameRenderFailureKind, FrameRenderRequest, FrameSceneAuthority,
+            PreparedScientificScene, RenderOutput, VolumeRenderWork,
         },
         validation::validate_render_extent,
     },
@@ -61,6 +57,17 @@ impl RenderAdmissionError {
 
     pub(crate) fn invalid(message: impl Into<String>) -> Self {
         Self::new(RenderAdmissionErrorKind::Invalid, message)
+    }
+}
+
+fn admission_kind_for_frame(kind: FrameRenderFailureKind) -> RenderAdmissionErrorKind {
+    match kind {
+        FrameRenderFailureKind::Invalid => RenderAdmissionErrorKind::Invalid,
+        FrameRenderFailureKind::Conflict => RenderAdmissionErrorKind::Conflict,
+        FrameRenderFailureKind::Capacity => RenderAdmissionErrorKind::Capacity,
+        FrameRenderFailureKind::Unavailable => RenderAdmissionErrorKind::Unavailable,
+        FrameRenderFailureKind::Unrenderable => RenderAdmissionErrorKind::Unrenderable,
+        FrameRenderFailureKind::Internal => RenderAdmissionErrorKind::Internal,
     }
 }
 
@@ -398,19 +405,49 @@ pub(crate) async fn enqueue_render_work(
             )
         })?
         .map_err(|error| {
-            let kind = if error == SUPERSEDED_MESSAGE {
-                RenderAdmissionErrorKind::Conflict
-            } else if error == PENDING_SESSION_LIMIT_MESSAGE {
-                RenderAdmissionErrorKind::Capacity
-            } else if is_unrenderable(&error) {
-                RenderAdmissionErrorKind::Unrenderable
-            } else {
-                RenderAdmissionErrorKind::Internal
-            };
-            RenderAdmissionError::new(kind, error)
+            let kind = admission_kind_for_frame(error.kind);
+            RenderAdmissionError::new(kind, error.message)
         })?;
 
     Ok(rendered)
+}
+
+#[cfg(test)]
+mod typed_failure_tests {
+    use super::*;
+
+    #[test]
+    fn frame_failure_kinds_map_without_inspecting_public_messages() {
+        let cases = [
+            (
+                FrameRenderFailureKind::Invalid,
+                RenderAdmissionErrorKind::Invalid,
+            ),
+            (
+                FrameRenderFailureKind::Conflict,
+                RenderAdmissionErrorKind::Conflict,
+            ),
+            (
+                FrameRenderFailureKind::Capacity,
+                RenderAdmissionErrorKind::Capacity,
+            ),
+            (
+                FrameRenderFailureKind::Unavailable,
+                RenderAdmissionErrorKind::Unavailable,
+            ),
+            (
+                FrameRenderFailureKind::Unrenderable,
+                RenderAdmissionErrorKind::Unrenderable,
+            ),
+            (
+                FrameRenderFailureKind::Internal,
+                RenderAdmissionErrorKind::Internal,
+            ),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(admission_kind_for_frame(source), expected);
+        }
+    }
 }
 
 /// Crosshair coordinates are meaningful only for orthogonal views. Accepting a partial tuple

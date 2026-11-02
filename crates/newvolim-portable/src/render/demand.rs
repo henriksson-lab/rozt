@@ -1,8 +1,8 @@
 use super::demand_runtime::execute::{
-    coarsen_levels, demand_scene_level_counts, demand_scene_levels_fitting,
-    full_level_scene_inputs, DEMAND_EXCEEDS_PAGE_BOUND,
+    coarsen_levels, demand_scene_level_counts, demand_scene_levels_fitting, full_level_scene_inputs,
 };
 use super::demand_runtime::prepare::prepare_demand_scene_inner;
+use super::error::PortableRenderFailure;
 use super::geometry::{scene_to_source_rows, source_layer_world_box};
 use super::model::{desktop_frame_size, NativePortableDrawRequest};
 use super::overlays::hidden_scene_plan;
@@ -29,7 +29,7 @@ pub fn full_level_scene_inputs_fitting(
         Vec<palace_core::gpu::PortableRayInterval>,
         Vec<u32>,
     ),
-    String,
+    PortableRenderFailure,
 > {
     let size = desktop_frame_size(request.width, request.height, 1)?;
     let controls = CameraControls {
@@ -44,11 +44,15 @@ pub fn full_level_scene_inputs_fitting(
     loop {
         match full_level_scene_inputs(session, request, &levels) {
             Ok((input, table, rays)) => return Ok((input, table, rays, levels)),
-            Err(error) if error.starts_with(DEMAND_EXCEEDS_PAGE_BOUND) => {
+            Err(error) if error.is_resource_bound() => {
                 let counts = demand_scene_level_counts(session)?;
                 match coarsen_levels(&levels, &counts) {
                     Some(coarser) => levels = coarser,
-                    None => return Err(format!("{error} at the coarsest levels {levels:?}")),
+                    None => {
+                        return Err(PortableRenderFailure::resource_bound(format!(
+                            "{error} at the coarsest levels {levels:?}"
+                        )))
+                    }
                 }
             }
             Err(error) => return Err(error),
@@ -69,7 +73,7 @@ pub fn demand_scene_plan(
         newvolim_residency::ScenePlan,
         Vec<palace_core::gpu::PortableRayInterval>,
     ),
-    String,
+    PortableRenderFailure,
 > {
     demand_scene_plan_inner(session, request, levels, true, true)
 }
@@ -79,7 +83,7 @@ pub fn demand_scene_plan_only(
     session: &LocalSession,
     request: NativePortableDrawRequest,
     levels: Option<&[u32]>,
-) -> Result<newvolim_residency::ScenePlan, String> {
+) -> Result<newvolim_residency::ScenePlan, PortableRenderFailure> {
     demand_scene_plan_inner(session, request, levels, false, true).map(|(plan, _)| plan)
 }
 
@@ -196,15 +200,15 @@ fn demand_scene_plan_inner(
         newvolim_residency::ScenePlan,
         Vec<palace_core::gpu::PortableRayInterval>,
     ),
-    String,
+    PortableRenderFailure,
 > {
     if enforce_three_d_admission {
         if let Some(reason) = session.three_d_unrenderable() {
-            return Err(reason);
+            return Err(PortableRenderFailure::unrenderable(reason));
         }
     }
     if !session.has_visible_image_layer() {
-        return hidden_scene_plan(session, request).map(|plan| (plan, Vec::new()));
+        return Ok(hidden_scene_plan(session, request).map(|plan| (plan, Vec::new()))?);
     }
     let size = desktop_frame_size(request.width, request.height, 1)?;
     let controls = CameraControls {

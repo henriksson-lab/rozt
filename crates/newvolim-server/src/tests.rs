@@ -66,8 +66,8 @@ use crate::{
         encoding::VolumeImageCodec,
         frame::{
             model::{
-                FrameRenderRequest, FrameSceneAuthority, RenderOutput, RenderResult,
-                VolumeRenderWork,
+                FrameRenderFailureKind, FrameRenderRequest, FrameSceneAuthority, RenderOutput,
+                RenderResult, VolumeRenderWork,
             },
             prepared_scene::PreparedSceneBuilder,
         },
@@ -2098,7 +2098,8 @@ async fn newest_pending_request_replaces_only_its_own_session() {
 
     assert!(matches!(
         first_receiver.await.unwrap(),
-        Err(message) if message == SUPERSEDED_MESSAGE
+        Err(error) if error.kind == FrameRenderFailureKind::Conflict
+            && error.message == SUPERSEDED_MESSAGE
     ));
     assert!(other_session_receiver.try_recv().is_err());
     assert_eq!(
@@ -2127,7 +2128,8 @@ async fn cancelling_a_superseded_waiter_drops_only_its_pending_job() {
 
     assert!(matches!(
         cancelled_receiver.await.unwrap(),
-        Err(message) if message == SUPERSEDED_MESSAGE
+        Err(error) if error.kind == FrameRenderFailureKind::Conflict
+            && error.message == SUPERSEDED_MESSAGE
     ));
     assert!(other_receiver.try_recv().is_err());
     assert_eq!(pending.order, VecDeque::from([SessionId::Socket(4)]));
@@ -2148,7 +2150,8 @@ async fn pending_admission_uses_camera_generation_not_task_arrival_order() {
 
     assert!(matches!(
         old_receiver.await.unwrap(),
-        Err(message) if message == SUPERSEDED_MESSAGE
+        Err(error) if error.kind == FrameRenderFailureKind::Conflict
+            && error.message == SUPERSEDED_MESSAGE
     ));
     assert_eq!(
         pending.take_next().unwrap().request_generation(),
@@ -2169,7 +2172,8 @@ async fn closing_render_session_prunes_pending_work_explicitly() {
     assert!(pending.order.is_empty());
     assert!(matches!(
         receiver.await.unwrap(),
-        Err(message) if message == SESSION_CLOSED_MESSAGE
+        Err(error) if error.kind == FrameRenderFailureKind::Unavailable
+            && error.message == SESSION_CLOSED_MESSAGE
     ));
 }
 
@@ -2187,7 +2191,8 @@ async fn pending_interaction_outranks_settled_work_and_refinement_cannot_replace
     ));
     assert!(matches!(
         rejected_refine_receiver.await.unwrap(),
-        Err(message) if message == SUPERSEDED_MESSAGE
+        Err(error) if error.kind == FrameRenderFailureKind::Conflict
+            && error.message == SUPERSEDED_MESSAGE
     ));
 
     let (refine_sender, _refine_receiver) = oneshot::channel();
@@ -2229,7 +2234,8 @@ async fn pending_session_bound_rejects_a_new_session_without_evicting_another() 
 
     assert!(matches!(
         receiver.await.unwrap(),
-        Err(message) if message == PENDING_SESSION_LIMIT_MESSAGE
+        Err(error) if error.kind == FrameRenderFailureKind::Capacity
+            && error.message == PENDING_SESSION_LIMIT_MESSAGE
     ));
     assert_eq!(pending.by_session.len(), MAX_PENDING_SESSIONS);
     assert!(!pending.by_session.contains_key(&SessionId::Socket(99)));

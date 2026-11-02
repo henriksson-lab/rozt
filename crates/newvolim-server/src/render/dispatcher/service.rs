@@ -4,8 +4,8 @@ use crate::render::dispatcher::pending::SUPERSEDED_MESSAGE;
 use crate::render::encoding::palace_native_scalar_request;
 use crate::render::encoding::{RenderedFrame, RenderedFramePayload, VolumeImageCodec};
 use crate::render::frame::model::{
-    FrameSceneAuthority, PreparedScientificScene, RenderOutput, RenderedRefinement,
-    VolumeRenderWork,
+    FrameRenderFailure, FrameRenderFailureKind, FrameSceneAuthority, PreparedScientificScene,
+    RenderOutput, RenderedRefinement, VolumeRenderWork,
 };
 use crate::render::frame::service::render_volume_frame;
 use crate::render::telemetry::{RenderedFrameTelemetry, RenderedObjectCounts};
@@ -21,9 +21,9 @@ use crate::{
     server_services::scoped_blocking,
 };
 #[cfg(test)]
-use newvolim_portable::render_budget::is_unrenderable;
-#[cfg(test)]
-use newvolim_portable::routes::portable_orthogonal_slice_pngs_for_view;
+use newvolim_portable::routes::{
+    portable_orthogonal_slice_pngs_for_view, PortableRenderFailure, PortableRenderFailureKind,
+};
 use newvolim_portable::session::LocalSession;
 use newvolim_protocol::{RenderView, VolumeRenderIntent};
 #[cfg(test)]
@@ -95,7 +95,7 @@ pub(crate) async fn render_dispatcher(
                 Some(RenderDispatchCommand::Render(job)) => {
                     let latest = latest_request.entry(job.session_id()).or_insert(job.request_generation());
                     if job.request_generation() < *latest {
-                        job.reject(SUPERSEDED_MESSAGE);
+                        job.reject(FrameRenderFailureKind::Conflict, SUPERSEDED_MESSAGE);
                         continue;
                     }
                     *latest = (*latest).max(job.request_generation());
@@ -240,6 +240,7 @@ fn start_render(
                             _source_read_leases: scene.source_read_leases.clone(),
                         })
                     })
+                    .map_err(FrameRenderFailure::internal)
                 }
             }
             RenderView::Volume => {
@@ -260,6 +261,7 @@ fn start_render(
                     prepare_volume_scene(&scene)
                 };
                 prepared
+                    .map_err(FrameRenderFailure::internal)
                     .and_then(|prepared| {
                         let prepare_ms = prepare_started.elapsed().as_secs_f64() * 1_000.0;
                         render_volume_frame(
@@ -350,15 +352,18 @@ fn start_render(
                         }
                         Ok(session)
                     });
-                let portable = session.and_then(|session| {
-                    portable_orthogonal_slice_pngs_for_view(
-                        &session,
-                        request.crosshair,
-                        [request.size.width, request.size.height],
-                        request.slice_zooms,
-                        request.controls.focus_xyz,
-                    )
-                });
+                let portable =
+                    session
+                        .map_err(PortableRenderFailure::internal)
+                        .and_then(|session| {
+                            portable_orthogonal_slice_pngs_for_view(
+                                &session,
+                                request.crosshair,
+                                [request.size.width, request.size.height],
+                                request.slice_zooms,
+                                request.controls.focus_xyz,
+                            )
+                        });
                 match portable {
                     Ok((png, slices)) => Ok(RenderOutput::Orthogonal(RenderedOrthogonal {
                         png,
@@ -370,42 +375,51 @@ fn start_render(
                     })),
                     // Over the per-view decode budget: the Vulkan slicer would read even more.
                     Err(portable_error)
-                        if is_unrenderable(&portable_error)
+                        if portable_error.kind() == PortableRenderFailureKind::Unrenderable
                             || scene.captured_session.as_deref().is_some_and(
                                 newvolim_portable::comparison_slice::needs_common_frame,
                             ) =>
                     {
-                        Err(portable_error)
+                        Err(FrameRenderFailure::new(
+                            FrameRenderFailureKind::Unrenderable,
+                            portable_error.to_string(),
+                        ))
                     }
-                    Err(portable_error) => dataset_xyz_extent(&scene.root).and_then(|shape| {
-                        let requested = request
-                            .crosshair
-                            .unwrap_or(std::array::from_fn(|axis| shape[axis] / 2));
-                        let crosshair =
-                            std::array::from_fn(|axis| requested[axis].min(shape[axis] - 1));
-                        render_local_zarr_orthogonal_at_png(
-                            scene.root,
-                            request.size,
-                            [crosshair[2], crosshair[1], crosshair[0]],
-                        )
-                        .map_err(|error| format!("{error} (portable slices: {portable_error})"))
-                        .map(|png| {
-                            RenderOutput::Orthogonal(RenderedOrthogonal {
-                                png,
-                                voxel_shape_xyz: shape,
-                                crosshair_xyz: crosshair,
-                                viewport: false,
-                                _source_read_leases: scene.source_read_leases.clone(),
-                                render_ms: started.elapsed().as_secs_f64() * 1_000.0,
+                    Err(portable_error) => dataset_xyz_extent(&scene.root)
+                        .map_err(FrameRenderFailure::internal)
+                        .and_then(|shape| {
+                            let requested = request
+                                .crosshair
+                                .unwrap_or(std::array::from_fn(|axis| shape[axis] / 2));
+                            let crosshair =
+                                std::array::from_fn(|axis| requested[axis].min(shape[axis] - 1));
+                            render_local_zarr_orthogonal_at_png(
+                                scene.root,
+                                request.size,
+                                [crosshair[2], crosshair[1], crosshair[0]],
+                            )
+                            .map_err(|error| {
+                                FrameRenderFailure::internal(format!(
+                                    "{error} (portable slices: {portable_error})"
+                                ))
                             })
-                        })
-                    }),
+                            .map(|png| {
+                                RenderOutput::Orthogonal(RenderedOrthogonal {
+                                    png,
+                                    voxel_shape_xyz: shape,
+                                    crosshair_xyz: crosshair,
+                                    viewport: false,
+                                    _source_read_leases: scene.source_read_leases.clone(),
+                                    render_ms: started.elapsed().as_secs_f64() * 1_000.0,
+                                })
+                            })
+                        }),
                 }
             }
             #[cfg(not(test))]
-            RenderView::Orthogonal => Err(
-                "orthogonal socket rendering was retired; 2D panes use raw source chunks".into(),
-            ),
+            RenderView::Orthogonal => Err(FrameRenderFailure::internal(
+                "orthogonal socket rendering was retired; 2D panes use raw source chunks",
+            )),
         };
         let _ = completed_tx.send(RenderCompletion {
             dispatch_id,

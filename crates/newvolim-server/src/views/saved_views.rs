@@ -375,6 +375,7 @@ pub(crate) async fn movie_keyframe_thumbnail(
             &mut stage,
         )
         .map(|value| value.png)
+        .map_err(|error| error.to_string())
     })
     .await
     .map_err(|error| {

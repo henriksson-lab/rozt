@@ -1,4 +1,5 @@
 use crate::render::dispatcher::model::{FrameJob, SessionId};
+use crate::render::frame::model::FrameRenderFailureKind;
 use crate::render::frame::model::VolumeRenderWork;
 use newvolim_protocol::VolumeRenderIntent;
 use std::collections::{HashMap, VecDeque};
@@ -24,38 +25,41 @@ impl PendingJobs {
         let session_id = job.session_id();
         if let Some(existing) = self.by_session.get(&session_id) {
             if job.request_generation() < existing.request_generation() {
-                job.reject(SUPERSEDED_MESSAGE);
+                job.reject(FrameRenderFailureKind::Conflict, SUPERSEDED_MESSAGE);
                 return;
             }
             if job.render_work() == VolumeRenderWork::Refine
                 && existing.render_work() != VolumeRenderWork::Refine
             {
-                job.reject(SUPERSEDED_MESSAGE);
+                job.reject(FrameRenderFailureKind::Conflict, SUPERSEDED_MESSAGE);
                 return;
             }
         }
         if let Some(replaced) = self.by_session.remove(&session_id) {
             self.by_session.insert(session_id, job);
-            replaced.reject(SUPERSEDED_MESSAGE);
+            replaced.reject(FrameRenderFailureKind::Conflict, SUPERSEDED_MESSAGE);
         } else if self.by_session.len() < MAX_PENDING_SESSIONS {
             self.by_session.insert(session_id, job);
             self.order.push_back(session_id);
         } else {
-            job.reject(PENDING_SESSION_LIMIT_MESSAGE);
+            job.reject(
+                FrameRenderFailureKind::Capacity,
+                PENDING_SESSION_LIMIT_MESSAGE,
+            );
         }
     }
 
     pub(crate) fn close(&mut self, session_id: SessionId) {
         self.order.retain(|queued| *queued != session_id);
         if let Some(job) = self.by_session.remove(&session_id) {
-            job.reject(SESSION_CLOSED_MESSAGE);
+            job.reject(FrameRenderFailureKind::Unavailable, SESSION_CLOSED_MESSAGE);
         }
     }
 
     pub(crate) fn cancel(&mut self, session_id: SessionId) {
         self.order.retain(|queued| *queued != session_id);
         if let Some(job) = self.by_session.remove(&session_id) {
-            job.reject(SUPERSEDED_MESSAGE);
+            job.reject(FrameRenderFailureKind::Conflict, SUPERSEDED_MESSAGE);
         }
     }
 

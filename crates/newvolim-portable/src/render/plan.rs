@@ -1,3 +1,4 @@
+use super::error::PortableRenderFailure;
 use super::projection::portable_linear_premultiplied_to_srgb8;
 use crate::render_budget::{orthogonal_decode_message, MAX_ORTHOGONAL_VIEW_DECODE_BYTES};
 use crate::session::{LocalLayerRenderRequest, LocalSession};
@@ -40,7 +41,7 @@ pub(crate) fn plan_orthogonal_views_within_budget(
     focus_xyz: [f64; 3],
     pane_size: [u32; 2],
     planes: &[(usize, f64)],
-) -> Result<Vec<OrthogonalPlanePlan>, String> {
+) -> Result<Vec<OrthogonalPlanePlan>, PortableRenderFailure> {
     let plan = |(plane_index, zoom): (usize, f64), coarsen: u32| {
         plan_orthogonal_view_plane_coarsened(
             session,
@@ -254,7 +255,7 @@ fn plan_orthogonal_view_plane_coarsened(
 pub(crate) fn check_orthogonal_view_decode(
     session: &LocalSession,
     plans: &[OrthogonalPlanePlan],
-) -> Result<(), String> {
+) -> Result<(), PortableRenderFailure> {
     let Some(first) = plans.first() else {
         return Ok(());
     };
@@ -283,13 +284,15 @@ pub(crate) fn check_orthogonal_view_decode(
     let (levels, budget) = session
         .layer_storage(first.request.layer.layer_id)
         .map_err(|error| error.to_string())?;
-    Err(orthogonal_decode_message(
-        &budget,
-        &levels,
-        distinct.len() as u64,
-        [largest_chunk[2], largest_chunk[1], largest_chunk[0]],
-        largest_chunk.iter().product::<u64>() * width,
-        decode_bytes,
+    Err(PortableRenderFailure::unrenderable(
+        orthogonal_decode_message(
+            &budget,
+            &levels,
+            distinct.len() as u64,
+            [largest_chunk[2], largest_chunk[1], largest_chunk[0]],
+            largest_chunk.iter().product::<u64>() * width,
+            decode_bytes,
+        ),
     ))
 }
 

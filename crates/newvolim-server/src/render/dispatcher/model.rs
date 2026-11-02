@@ -3,7 +3,8 @@ use std::time::Instant;
 use tokio::sync::oneshot;
 
 use crate::render::frame::model::{
-    FrameRenderRequest, FrameSceneAuthority, RenderResult, VolumeRenderWork,
+    FrameRenderFailure, FrameRenderFailureKind, FrameRenderRequest, FrameSceneAuthority,
+    RenderResult, VolumeRenderWork,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -39,8 +40,11 @@ impl FrameJob {
     pub(crate) fn render_work(&self) -> VolumeRenderWork {
         self.request.render_work
     }
-    pub(crate) fn reject(self, message: &'static str) {
-        let _ = self.admission.response.send(Err(message.to_owned()));
+    pub(crate) fn reject(self, kind: FrameRenderFailureKind, message: &'static str) {
+        let _ = self
+            .admission
+            .response
+            .send(Err(FrameRenderFailure::new(kind, message)));
     }
 }
 

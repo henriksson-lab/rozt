@@ -1,4 +1,5 @@
 use super::demand_runtime::execute::demand_driven_scene_camera_draw_with_rays;
+use super::error::{PortableRenderFailure, PortableRenderFailureKind};
 use super::geometry::{layer_world_box, scene_to_source_rows, source_layer_world_box};
 use super::model::{
     desktop_frame_size, AnnotationPickPayload, BinaryFrameAttachments, ExecutedRenderReceipt,
@@ -251,7 +252,7 @@ fn execute_palace_direct(
     physical_rays: &[crate::session::PalacePhysicalRay],
 ) -> Result<RouteFrame, RouteBackendFailure> {
     let renderer = RouteRenderer::Palace;
-    let fail = |message: String| RouteBackendFailure { renderer, message };
+    let fail = |message: String| RouteBackendFailure::internal(renderer, message);
     let rays = physical_rays.iter().map(|ray| ray.ray).collect::<Vec<_>>();
     if !packet.draw.annotation_words.is_empty() {
         return Err(fail("projected annotation records are unsupported".into()));
@@ -271,7 +272,7 @@ fn execute_wgpu_direct(
     physical_rays: &[crate::session::PalacePhysicalRay],
 ) -> Result<RouteFrame, RouteBackendFailure> {
     let renderer = RouteRenderer::Native;
-    let fail = |message: String| RouteBackendFailure { renderer, message };
+    let fail = |message: String| RouteBackendFailure::internal(renderer, message);
     let frame = newvolim_wgpu_frame::render_portable_camera_draw(packet, 0).map_err(fail)?;
     let distances = frame
         .ray_distances
@@ -394,14 +395,9 @@ pub fn execute_scene_route_frame_for_display_with_markers(
     let registry = newvolim_render::RenderExtensions::builtin().renderers();
     let descriptor = registry
         .by_backend(plan.backend)
-        .map_err(|error| RouteBackendFailure {
-            renderer: RouteRenderer::Native,
-            message: error.to_string(),
-        })?;
-    let adapter = portable_adapter(descriptor).map_err(|message| RouteBackendFailure {
-        renderer: RouteRenderer::Native,
-        message,
-    })?;
+        .map_err(|error| RouteBackendFailure::internal(RouteRenderer::Native, error.to_string()))?;
+    let adapter = portable_adapter(descriptor)
+        .map_err(|message| RouteBackendFailure::internal(RouteRenderer::Native, message))?;
     let renderer = adapter.renderer;
     let prepared_session = if plan.intent.overlay_free() {
         session.with_deferred_portable_annotations()
@@ -409,11 +405,11 @@ pub fn execute_scene_route_frame_for_display_with_markers(
         session.clone()
     } else if has_portable_recorder(session) {
         let controls = overlay_camera_controls(request)
-            .map_err(|message| RouteBackendFailure { renderer, message })?;
+            .map_err(|message| RouteBackendFailure::internal(renderer, message))?;
         let camera = session_marker_camera(session, controls)
-            .map_err(|message| RouteBackendFailure { renderer, message })?;
+            .map_err(|message| RouteBackendFailure::internal(renderer, message))?;
         let packet = prepare_palace_scene_overlay(request.width, request.height, &camera, markers)
-            .map_err(|message| RouteBackendFailure { renderer, message })?;
+            .map_err(|message| RouteBackendFailure::internal(renderer, message))?;
         session.with_prepared_scene_overlay(packet)
     } else {
         session.with_deferred_portable_annotations()
@@ -422,9 +418,11 @@ pub fn execute_scene_route_frame_for_display_with_markers(
     let backend_composition = backend_composition(session, markers, &frame.attachments);
     let execution = plan
         .executed_receipt(registry, renderer.backend(), backend_composition.clone())
-        .map_err(|error| RouteBackendFailure {
-            renderer,
-            message: format!("invalid renderer execution receipt: {error:?}"),
+        .map_err(|error| {
+            RouteBackendFailure::internal(
+                renderer,
+                format!("invalid renderer execution receipt: {error:?}"),
+            )
         })?;
     let renderer = frame.renderer;
     Ok(ExecutedRenderReceipt {
@@ -513,8 +511,11 @@ pub fn execute_portable_render_plan(
         newvolim_render::planner::PlannedRender,
         ExecutedRenderReceipt,
     ),
-    String,
+    PortableRenderFailure,
 > {
+    if let Some(reason) = session.three_d_unrenderable() {
+        return Err(PortableRenderFailure::unrenderable(reason));
+    }
     let mut failures = render_plan
         .rejections
         .iter()
@@ -528,17 +529,26 @@ pub fn execute_portable_render_plan(
         })
         .map(ToString::to_string)
         .collect::<Vec<_>>();
+    let mut failure_kinds = Vec::new();
     for plan in render_plan.portable_attempts() {
         match execute_scene_route_frame_for_display_with_markers(session, request, markers, plan) {
             Ok(receipt) => return Ok((plan.clone(), receipt)),
-            Err(failure) => failures.push(failure.to_string()),
+            Err(failure) => {
+                failure_kinds.push(failure.kind);
+                failures.push(failure.to_string());
+            }
         }
     }
-    Err(if failures.is_empty() {
+    let message = if failures.is_empty() {
         "no portable backend was admitted".to_owned()
     } else {
         failures.join("; ")
-    })
+    };
+    let kind = failure_kinds
+        .into_iter()
+        .find(|kind| *kind == PortableRenderFailureKind::ResourceBound)
+        .unwrap_or(PortableRenderFailureKind::Internal);
+    Err(PortableRenderFailure::new(kind, message))
 }
 
 /// Build the complete scientific intent once, then admit and execute portable backends in the
@@ -555,7 +565,7 @@ pub fn planned_scene_route_frame(
         newvolim_render::planner::PlannedRender,
         ExecutedRenderReceipt,
     ),
-    String,
+    PortableRenderFailure,
 > {
     let render_plan = scene_render_plan(
         session,
@@ -650,17 +660,17 @@ fn scene_route_frame_inner(
             match native_portable_scene_camera_draw_for_session(request, session) {
                 Ok(prepared) => packet = Some(prepared),
                 Err(message) => {
-                    failures.push(RouteBackendFailure {
+                    failures.push(RouteBackendFailure::internal(
                         renderer,
-                        message: format!("static scene preparation failed: {message}"),
-                    });
+                        format!("static scene preparation failed: {message}"),
+                    ));
                     // Palace and native WGPU consume the same immutable prepared packet. If its
                     // construction failed, neither executor can legally run.
                     if renderer == RouteRenderer::Palace {
-                        failures.push(RouteBackendFailure {
-                            renderer: RouteRenderer::Native,
-                            message: format!("static scene preparation failed: {message}"),
-                        });
+                        failures.push(RouteBackendFailure::internal(
+                            RouteRenderer::Native,
+                            format!("static scene preparation failed: {message}"),
+                        ));
                     }
                     break;
                 }
@@ -691,10 +701,10 @@ fn execute_scene_route_backend_planned(
     } else {
         Some(
             native_portable_scene_camera_draw_for_session(request, session).map_err(|message| {
-                RouteBackendFailure {
+                RouteBackendFailure::internal(
                     renderer,
-                    message: format!("static scene preparation failed: {message}"),
-                }
+                    format!("static scene preparation failed: {message}"),
+                )
             })?,
         )
     };
@@ -709,9 +719,9 @@ fn execute_demand_scene(
     _packet: Option<&newvolim_render::NativePortableSceneCameraDrawInput>,
 ) -> Result<RouteFrame, RouteBackendFailure> {
     let renderer = RouteRenderer::Demand;
-    let fail = |message: String| RouteBackendFailure { renderer, message };
-    let (attachments, rays) =
-        demand_driven_scene_camera_draw_with_rays(session, request).map_err(fail)?;
+    let fail = |message: String| RouteBackendFailure::internal(renderer, message);
+    let (attachments, rays) = demand_driven_scene_camera_draw_with_rays(session, request)
+        .map_err(|failure| RouteBackendFailure::from_failure(renderer, failure))?;
     let rays = if include_pick_rays {
         rays.iter()
             .map(|ray| {
@@ -740,7 +750,7 @@ fn execute_palace_scene(
     packet: Option<&newvolim_render::NativePortableSceneCameraDrawInput>,
 ) -> Result<RouteFrame, RouteBackendFailure> {
     let renderer = RouteRenderer::Palace;
-    let fail = |message: String| RouteBackendFailure { renderer, message };
+    let fail = |message: String| RouteBackendFailure::internal(renderer, message);
     let packet = packet.ok_or_else(|| fail("prepared scene packet is absent".into()))?;
     let scene = palace_dvr_scene_from_native_camera(packet).map_err(fail)?;
     let (attachments, _, _) =
@@ -760,7 +770,7 @@ fn execute_wgpu_scene(
     packet: Option<&newvolim_render::NativePortableSceneCameraDrawInput>,
 ) -> Result<RouteFrame, RouteBackendFailure> {
     let renderer = RouteRenderer::Native;
-    let fail = |message: String| RouteBackendFailure { renderer, message };
+    let fail = |message: String| RouteBackendFailure::internal(renderer, message);
     let packet = packet.ok_or_else(|| fail("prepared scene packet is absent".into()))?;
     let frame = newvolim_wgpu_frame::render_portable_scene_camera_draw(packet, 0).map_err(fail)?;
     let attachments = palace_core::gpu::PortableFrameAttachments::new(

@@ -2,6 +2,7 @@
 
 pub(super) mod demand;
 pub(super) mod demand_runtime;
+pub(super) mod error;
 pub(super) mod geometry;
 pub(super) mod model;
 pub(super) mod overlays;

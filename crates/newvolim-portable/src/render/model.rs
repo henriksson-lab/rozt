@@ -272,7 +272,29 @@ pub enum RouteRenderer {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RouteBackendFailure {
     pub renderer: RouteRenderer,
+    pub kind: super::error::PortableRenderFailureKind,
     pub message: String,
+}
+
+impl RouteBackendFailure {
+    pub fn internal(renderer: RouteRenderer, message: impl Into<String>) -> Self {
+        Self {
+            renderer,
+            kind: super::error::PortableRenderFailureKind::Internal,
+            message: message.into(),
+        }
+    }
+
+    pub fn from_failure(
+        renderer: RouteRenderer,
+        failure: super::error::PortableRenderFailure,
+    ) -> Self {
+        Self {
+            renderer,
+            kind: failure.kind(),
+            message: failure.to_string(),
+        }
+    }
 }
 
 impl std::fmt::Display for RouteBackendFailure {

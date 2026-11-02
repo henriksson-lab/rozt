@@ -8,6 +8,7 @@ use super::super::palace::{
 use super::super::rays::demand_world_ray;
 use super::assemble::assemble_demand_scene;
 use super::prepare::{prepare_demand_scene, PreparedDemandScene};
+use crate::render::error::PortableRenderFailure;
 use crate::session::LocalSession;
 use newvolim_render::LayerRenderLimits;
 use palace_frame::{CameraControls, FrameSize};
@@ -15,7 +16,7 @@ use palace_frame::{CameraControls, FrameSize};
 pub fn render_demand_driven_scene_camera_draw(
     session: &LocalSession,
     request: NativePortableDrawRequest,
-) -> Result<palace_core::gpu::PortableFrameAttachments, String> {
+) -> Result<palace_core::gpu::PortableFrameAttachments, PortableRenderFailure> {
     demand_driven_scene_camera_draw_with_rays(session, request).map(|(frame, _)| frame)
 }
 
@@ -30,7 +31,7 @@ pub fn demand_driven_scene_camera_draw_with_rays(
         palace_core::gpu::PortableFrameAttachments,
         Vec<palace_core::gpu::PortableRayInterval>,
     ),
-    String,
+    PortableRenderFailure,
 > {
     let size = desktop_frame_size(request.width, request.height, 1)?;
     let controls = CameraControls {
@@ -52,11 +53,15 @@ pub fn demand_driven_scene_camera_draw_with_rays(
     loop {
         match demand_driven_scene_camera_draw_with_rays_at_levels(session, request, &levels) {
             Ok(frame) => return Ok(frame),
-            Err(error) if error.starts_with(DEMAND_EXCEEDS_PAGE_BOUND) => {
+            Err(error) if error.is_resource_bound() => {
                 let counts = demand_scene_level_counts(session)?;
                 match coarsen_levels(&levels, &counts) {
                     Some(coarser) => levels = coarser,
-                    None => return Err(format!("{error} at the coarsest levels {levels:?}")),
+                    None => {
+                        return Err(PortableRenderFailure::resource_bound(format!(
+                            "{error} at the coarsest levels {levels:?}"
+                        )))
+                    }
                 }
             }
             Err(error) => return Err(error),
@@ -165,7 +170,7 @@ pub fn render_demand_driven_scene_camera_draw_at_level(
     session: &LocalSession,
     request: NativePortableDrawRequest,
     level: u32,
-) -> Result<palace_core::gpu::PortableFrameAttachments, String> {
+) -> Result<palace_core::gpu::PortableFrameAttachments, PortableRenderFailure> {
     let layers = session
         .layer_render_plan(LayerRenderLimits::new(4, 4))
         .map_err(|error| error.to_string())?
@@ -185,7 +190,7 @@ pub fn demand_driven_scene_camera_draw_with_rays_at_levels(
         palace_core::gpu::PortableFrameAttachments,
         Vec<palace_core::gpu::PortableRayInterval>,
     ),
-    String,
+    PortableRenderFailure,
 > {
     // A camera at or beyond the fitted distance sees the whole level. The level chooser has
     // already coarsened it to the page budget, so plan every chunk directly and dispatch once.
@@ -200,7 +205,7 @@ pub fn demand_driven_scene_camera_draw_with_rays_at_levels(
                 }
                 return Ok((frame, rays));
             }
-            Err(error) if error.starts_with(DEMAND_EXCEEDS_PAGE_BOUND) => {}
+            Err(error) if error.is_resource_bound() => {}
             Err(error) => return Err(error),
         }
     }
@@ -216,16 +221,16 @@ pub(crate) fn demand_scene_feedback_at_levels(
         palace_core::gpu::PortableFrameAttachments,
         Vec<palace_core::gpu::PortableRayInterval>,
     ),
-    String,
+    PortableRenderFailure,
 > {
     let mut scene = prepare_demand_scene(session, request, levels)?;
     // Probe a subset of the exact full-size rays before paying for a full feedback pass. If
     // these rays alone need more than four pages, the full pass cannot fit either. A probe
     // that fits changes nothing: the ordinary full-size feedback still decides the frame.
     if sparse_feedback_exceeds_page_bound(session, &scene)? {
-        return Err(format!(
+        return Err(PortableRenderFailure::resource_bound(format!(
             "{DEMAND_EXCEEDS_PAGE_BOUND}: sampled rays alone exceed four pages"
-        ));
+        )));
     }
     let mut pass = 0_usize;
     while pass <= DEMAND_SCENE_MAX_ITERATIONS {
@@ -265,11 +270,11 @@ pub(crate) fn demand_scene_feedback_at_levels(
                         retry_without_seed = true;
                         break;
                     }
-                    return Err(format!(
+                    return Err(PortableRenderFailure::resource_bound(format!(
                         "{DEMAND_EXCEEDS_PAGE_BOUND}: {required_pages} pages needed"
-                    ));
+                    )));
                 }
-                other => return Err(format!("demand-driven scene stopped: {other:?}")),
+                other => return Err(format!("demand-driven scene stopped: {other:?}").into()),
             }
         }
         if retry_without_seed {
@@ -368,7 +373,7 @@ pub fn full_level_scene_inputs(
         palace_core::gpu::PortablePageTable,
         Vec<palace_core::gpu::PortableRayInterval>,
     ),
-    String,
+    PortableRenderFailure,
 > {
     let mut scene = prepare_demand_scene(session, request, levels)?;
     for (layer_index, _, tag, residency) in scene.loops.iter_mut() {
@@ -393,11 +398,11 @@ pub fn full_level_scene_inputs(
             palace_core::gpu::PortableResidencyStep::Planned
             | palace_core::gpu::PortableResidencyStep::Complete => {}
             palace_core::gpu::PortableResidencyStep::ExceedsPortableBound { required_pages } => {
-                return Err(format!(
+                return Err(PortableRenderFailure::resource_bound(format!(
                     "{DEMAND_EXCEEDS_PAGE_BOUND}: {required_pages} pages needed"
-                ));
+                )));
             }
-            other => return Err(format!("full-level planning stopped: {other:?}")),
+            other => return Err(format!("full-level planning stopped: {other:?}").into()),
         }
     }
     let (input, table) = assemble_demand_scene(session, &scene)?;

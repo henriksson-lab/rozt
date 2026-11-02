@@ -1522,7 +1522,7 @@ fn real_clearmap_store_with_added_levels_renders_from_its_coarse_levels() {
 
 #[test]
 fn huge_shards_without_a_pyramid_are_refused_up_front_in_3d_and_2d() {
-    use crate::render_budget::{is_unrenderable, UNRENDERABLE_2D, UNRENDERABLE_3D};
+    use crate::render_budget::{UNRENDERABLE_2D, UNRENDERABLE_3D};
     let dir = tempfile::tempdir().unwrap();
     let root = huge_shard_single_level_store(dir.path());
     let mut session = LocalSession::default();
@@ -1564,9 +1564,9 @@ fn huge_shards_without_a_pyramid_are_refused_up_front_in_3d_and_2d() {
         portable_orthogonal_slice_pngs_for_view(&session, None, [256, 256], [1.0; 3], None)
             .err()
             .unwrap();
-    assert!(fitted.starts_with(UNRENDERABLE_2D), "{fitted}");
-    assert!(fitted.contains("48 chunks"), "{fitted}");
-    assert!(is_unrenderable(&fitted));
+    assert_eq!(fitted.kind(), PortableRenderFailureKind::Unrenderable);
+    assert!(fitted.message().starts_with(UNRENDERABLE_2D), "{fitted}");
+    assert!(fitted.message().contains("48 chunks"), "{fitted}");
     let base = session
         .local_layer_render_requests(LayerRenderLimits::new(4, 4))
         .unwrap()
@@ -1613,7 +1613,11 @@ fn full_level_planning_coarsens_the_level_when_the_pages_cannot_hold_it() {
         zoom: 1.0,
     };
     let refused = full_level_scene_inputs(&session, request, &[0]).unwrap_err();
-    assert!(refused.starts_with(DEMAND_EXCEEDS_PAGE_BOUND), "{refused}");
+    assert_eq!(refused.kind(), PortableRenderFailureKind::ResourceBound);
+    assert!(
+        refused.message().starts_with(DEMAND_EXCEEDS_PAGE_BOUND),
+        "{refused}"
+    );
     let (_, _, rays, levels) = full_level_scene_inputs_fitting(&session, request).unwrap();
     assert_eq!(levels, vec![1]);
     assert_eq!(rays.len(), 640 * 480);
@@ -1660,7 +1664,11 @@ fn demand_route_coarsens_the_level_when_the_pages_cannot_hold_it() {
     );
     let at_zero =
         demand_driven_scene_camera_draw_with_rays_at_levels(&session, request, &[0]).unwrap_err();
-    assert!(at_zero.starts_with(DEMAND_EXCEEDS_PAGE_BOUND), "{at_zero}");
+    assert_eq!(at_zero.kind(), PortableRenderFailureKind::ResourceBound);
+    assert!(
+        at_zero.message().starts_with(DEMAND_EXCEEDS_PAGE_BOUND),
+        "{at_zero}"
+    );
     let (attachments, rays) = demand_driven_scene_camera_draw_with_rays(&session, request).unwrap();
     assert_eq!(rays.len(), 640 * 480);
     let hits = attachments

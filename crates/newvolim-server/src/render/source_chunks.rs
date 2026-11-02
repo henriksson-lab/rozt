@@ -62,8 +62,28 @@ struct BatchLease<'a> {
     generation: u64,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum ChunkSchedulerError {
+    Superseded,
+    Capacity,
+    Internal(String),
+}
+
+impl ChunkSchedulerError {
+    #[cfg(test)]
+    fn message(&self) -> &str {
+        match self {
+            Self::Superseded => SUPERSEDED_BATCH,
+            Self::Capacity => {
+                "source batch stream registry is at capacity; retry after stale streams expire"
+            }
+            Self::Internal(message) => message,
+        }
+    }
+}
+
 impl BatchLease<'_> {
-    fn current(&self) -> Result<(), String> {
+    fn current(&self) -> Result<(), ChunkSchedulerError> {
         self.scheduler.current(&self.key, self.generation)
     }
 }
@@ -189,13 +209,14 @@ impl SourceChunkError {
         }
     }
 
-    fn scheduler(message: String) -> Self {
-        if message == SUPERSEDED_BATCH {
-            Self::Superseded
-        } else if message.contains("registry is at capacity") {
-            Self::Overloaded(message)
-        } else {
-            Self::Internal(message)
+    fn scheduler(error: ChunkSchedulerError) -> Self {
+        match error {
+            ChunkSchedulerError::Superseded => Self::Superseded,
+            ChunkSchedulerError::Capacity => Self::Overloaded(
+                "source batch stream registry is at capacity; retry after stale streams expire"
+                    .to_owned(),
+            ),
+            ChunkSchedulerError::Internal(message) => Self::Internal(message),
         }
     }
 }
@@ -339,29 +360,28 @@ impl ChunkScheduler {
         render_client: newvolim_protocol::RenderClientId,
         stream: RenderStreamId,
         generation: u64,
-    ) -> Result<BatchLease<'_>, String> {
+    ) -> Result<BatchLease<'_>, ChunkSchedulerError> {
         let key = BatchKey {
-            view_scope: crate::render::context::current_view_scope()
-                .ok_or("source chunk requests require a bound view session")?,
+            view_scope: crate::render::context::current_view_scope().ok_or_else(|| {
+                ChunkSchedulerError::Internal(
+                    "source chunk requests require a bound view session".into(),
+                )
+            })?,
             render_client,
             source: selector.source.clone(),
             layer_id: selector.layer_id,
             source_index: selector.source_index,
             stream,
         };
-        let mut latest = self
-            .latest
-            .lock()
-            .map_err(|_| "source batch registry lock was poisoned")?;
+        let mut latest = self.latest.lock().map_err(|_| {
+            ChunkSchedulerError::Internal("source batch registry lock was poisoned".into())
+        })?;
         let now = Instant::now();
         latest.retain(|_, batch| {
             batch.active != 0 || now.duration_since(batch.last_seen) <= LATEST_BATCH_TTL
         });
         if latest.len() >= LATEST_BATCH_LIMIT && !latest.contains_key(&key) {
-            return Err(
-                "source batch stream registry is at capacity; retry after stale streams expire"
-                    .into(),
-            );
+            return Err(ChunkSchedulerError::Capacity);
         }
         let known = latest.entry(key.clone()).or_insert(LatestBatch {
             generation,
@@ -374,14 +394,13 @@ impl ChunkScheduler {
                 .retired_through
                 .is_some_and(|cutoff| generation <= cutoff)
         {
-            return Err(SUPERSEDED_BATCH.into());
+            return Err(ChunkSchedulerError::Superseded);
         }
         known.generation = generation;
         known.last_seen = now;
-        known.active = known
-            .active
-            .checked_add(1)
-            .ok_or("source batch lease count overflow")?;
+        known.active = known.active.checked_add(1).ok_or_else(|| {
+            ChunkSchedulerError::Internal("source batch lease count overflow".into())
+        })?;
         Ok(BatchLease {
             scheduler: self,
             key,
@@ -389,20 +408,19 @@ impl ChunkScheduler {
         })
     }
 
-    fn current(&self, key: &BatchKey, generation: u64) -> Result<(), String> {
-        let mut latest = self
-            .latest
-            .lock()
-            .map_err(|_| "source batch registry lock was poisoned")?;
+    fn current(&self, key: &BatchKey, generation: u64) -> Result<(), ChunkSchedulerError> {
+        let mut latest = self.latest.lock().map_err(|_| {
+            ChunkSchedulerError::Internal("source batch registry lock was poisoned".into())
+        })?;
         let Some(known) = latest.get_mut(key) else {
-            return Err(SUPERSEDED_BATCH.into());
+            return Err(ChunkSchedulerError::Superseded);
         };
         if known.generation > generation
             || known
                 .retired_through
                 .is_some_and(|cutoff| generation <= cutoff)
         {
-            Err(SUPERSEDED_BATCH.into())
+            Err(ChunkSchedulerError::Superseded)
         } else {
             known.last_seen = Instant::now();
             Ok(())
@@ -789,7 +807,7 @@ mod tests {
             scheduler
                 .begin(&selector, client, RenderStreamId::pane(0), 5)
                 .unwrap();
-            assert_eq!(old.current().unwrap_err(), SUPERSEDED_BATCH);
+            assert_eq!(old.current().unwrap_err().message(), SUPERSEDED_BATCH);
             // Plane and volume streams share decode flights but not cancellation generations.
             assert!(scheduler
                 .begin(&selector, client, RenderStreamId::VOLUME, 1)
@@ -919,10 +937,14 @@ mod tests {
             let stream = RenderStreamId::pane(0);
             let lease = scheduler.begin(&selector, client, stream, 4).unwrap();
             scheduler.retire(client, stream, Some(4)).unwrap();
-            assert_eq!(lease.current().unwrap_err(), SUPERSEDED_BATCH);
+            assert_eq!(lease.current().unwrap_err().message(), SUPERSEDED_BATCH);
             drop(lease);
             assert_eq!(
-                scheduler.begin(&selector, client, stream, 4).err().unwrap(),
+                scheduler
+                    .begin(&selector, client, stream, 4)
+                    .err()
+                    .unwrap()
+                    .message(),
                 SUPERSEDED_BATCH
             );
         });
@@ -959,7 +981,10 @@ mod tests {
             let first_lease = scheduler.begin(&selector, first, stream, 1).unwrap();
             let second_lease = scheduler.begin(&selector, second, stream, 1).unwrap();
             scheduler.retire(first, stream, None).unwrap();
-            assert_eq!(first_lease.current().unwrap_err(), SUPERSEDED_BATCH);
+            assert_eq!(
+                first_lease.current().unwrap_err().message(),
+                SUPERSEDED_BATCH
+            );
             second_lease.current().unwrap();
         });
     }

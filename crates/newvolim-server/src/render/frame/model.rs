@@ -66,7 +66,62 @@ pub(crate) enum RenderOutput {
     Refinement(RenderedRefinement),
 }
 
-pub(crate) type RenderResult = Result<RenderOutput, String>;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FrameRenderFailureKind {
+    Invalid,
+    Conflict,
+    Capacity,
+    Unavailable,
+    Unrenderable,
+    Internal,
+}
+
+#[derive(Debug)]
+pub(crate) struct FrameRenderFailure {
+    pub(crate) kind: FrameRenderFailureKind,
+    pub(crate) message: String,
+}
+
+impl FrameRenderFailure {
+    pub(crate) fn new(kind: FrameRenderFailureKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn internal(message: impl Into<String>) -> Self {
+        Self::new(FrameRenderFailureKind::Internal, message)
+    }
+}
+
+impl std::fmt::Display for FrameRenderFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for FrameRenderFailure {}
+
+impl From<String> for FrameRenderFailure {
+    fn from(message: String) -> Self {
+        Self::internal(message)
+    }
+}
+
+impl From<&str> for FrameRenderFailure {
+    fn from(message: &str) -> Self {
+        Self::internal(message)
+    }
+}
+
+impl From<FrameRenderFailure> for String {
+    fn from(error: FrameRenderFailure) -> Self {
+        error.message
+    }
+}
+
+pub(crate) type RenderResult = Result<RenderOutput, FrameRenderFailure>;
 
 pub(crate) struct RenderedRefinement {
     pub(crate) render_ms: f64,
