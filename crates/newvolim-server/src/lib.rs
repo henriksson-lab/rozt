@@ -83,10 +83,6 @@ mod server_services;
 use render::context::current_view_scope;
 use server_services::bounded_storage;
 use server_services::isolate_view_recipe;
-pub(crate) use server_services::prepare_frozen_scientific_scene;
-pub(crate) use server_services::published_scientific_revision;
-use server_services::published_scientific_session;
-pub(crate) use server_services::published_scientific_source_identity;
 use server_services::scoped_blocking;
 
 mod http;
