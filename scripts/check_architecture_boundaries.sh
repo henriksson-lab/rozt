@@ -726,6 +726,13 @@ if rg -n '\b(get_route|post_route|put_route|patch_route|delete_route|route_targe
     status=1
 fi
 
+# Gating endpoints receive only catalog resolution plus feature authority. Restoring AppState here
+# would silently grant jobs, uploads, auth, models, SAM and render-queue access to this family.
+if rg -n 'State<AppState>' crates/newvolim-server/src/dataset/gating.rs >/dev/null; then
+    echo 'dataset gating routes must use FeatureRouteState, not the server service locator' >&2
+    status=1
+fi
+
 # Shell presentation state has one reactive owner. Session and feature code receives read-only
 # projections and emits typed shell commands, so a new feature cannot bypass transition ownership
 # by retaining a raw writer for status/error/notice/busy/layout state.
@@ -1096,7 +1103,7 @@ while IFS=: read -r source line content; do
 done < <(rg -n '^[[:space:]]*(pub\([^)]*\)[[:space:]]+)?fn[[:space:]]+zarr_metadata_revision\b' \
     crates/newvolim-server/src -g '*.rs' || true)
 
-if rg -n 'crate::(dataset::scene|views::routes)' \
+if rg -n 'crate::(dataset::scene|views::(auth|models|saved_views|annotation_snapshots))' \
     crates/newvolim-server/src/session_store.rs >/dev/null; then
     echo 'SessionStore must not depend on dataset or view route adapters' >&2
     status=1
