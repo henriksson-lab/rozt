@@ -3,42 +3,23 @@
 //! The image renderer treats intensities as floats. Labels deliberately use a separate path so
 //! an id above 2^24 is never rounded on its way to picking, outlining, or an atlas lookup.
 
-use std::hash::Hash;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    fs::{self, File, OpenOptions},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fs,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
-    },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    sync::{atomic::AtomicU64, Arc},
+    time::Instant,
 };
 
-use fs2::FileExt;
-use newvolim_io::{read_array_info, ArrayInfo, LocalArrayReader};
 use newvolim_protocol::{
-    DaughterOutcome, DivisionAnnotation, DivisionOutcome, FeatureMetadata,
-    LineageAnnotationMutation, LineageAnnotationOperation, LineageAnnotationSnapshot,
-    LineagePropertyTarget, ObjectOverlayRequest, OrthogonalPlane, ReviewMutation, ReviewOperation,
-    SelectedLabel3dRequest, TrackingEditRequest, TrackingEditResponse,
-};
-use newvolim_protocol::{
-    ExportPopulation, ExportRequest, FeatureManifest, GateClause, GateDefinition,
-    GateEvaluateRequest, GateEvaluateResponse, GatePlotRequest, GatePlotResponse,
-    GateReviewMutation, GateReviewOperation, HistogramBin, LabelInspection, LabelSummary,
-    MeasurementSummary, ObjectColumn, ObjectPoint, ObjectQueryResult, ObjectSummary, RegionCount,
-    ReviewSummary, ScatterPoint, SegmentationSummary, TrashEntry, TypedPopulation,
+    FeatureMetadata, GateDefinition, MeasurementSummary, ObjectColumn, ObjectSummary,
+    OrthogonalPlane, SegmentationSummary,
 };
 #[cfg(test)]
 use newvolim_protocol::{FrameGate, GatePlotKind, PolygonGate, RangeGate, TrackGate};
-use newvolim_residency::points::{
-    MarkerLayerStats, MarkerPoint, MarkerSegment, MarkerSet, MaskVolume,
-};
 use ngff_label_map::{
     DomainId, EntityKey, Error as IdentityError, IdScope, IdentityGraph, IdentityResolver,
     LoadedSegmentMap, RelationDescriptor, RelationKind, RelationPath, ScopedId, ScopedRelation,
-    TrackingIdentityState,
 };
 use ngff_object_table::{DType as NativeDType, TableReader as NativeTableReader};
 use serde::{Deserialize, Serialize};
@@ -46,7 +27,7 @@ use serde::{Deserialize, Serialize};
 mod dense_label_edits;
 mod measured_features;
 mod overlay_loader;
-mod segment_map;
+use store::segment_map;
 
 /// Stable only for this server process, exactly matching the lifetime of Palace's GPU caches.
 /// Zero remains reserved for masks decoded from an external wire payload without cache identity.
@@ -483,11 +464,12 @@ impl LabelIdentityResolver<'_> {
                     .contains_key(&self.graph().metadata().relations[*index].name)
         });
         if needs_map {
-            if let Some(result) = self
-                .store
-                .with_segment_map(self.root, self.label, |loaded| {
-                    self.resolve_tile_ids_with_map(ids, timepoint, &path, Some(loaded))
-                })?
+            if let Some(result) =
+                self.store
+                    .segment_maps()
+                    .with_segment_map(self.root, self.label, |loaded| {
+                        self.resolve_tile_ids_with_map(ids, timepoint, &path, Some(loaded))
+                    })?
             {
                 return result;
             }
@@ -511,6 +493,7 @@ impl IdentityResolver for LabelIdentityResolver<'_> {
         match relation.kind {
             RelationKind::Partition => self
                 .store
+                .segment_maps()
                 .with_segment_map(self.root, self.label, |map| map.revision())
                 .map_err(Self::invalid)
                 .map(|revision| revision.unwrap_or(0)),
@@ -533,6 +516,7 @@ impl IdentityResolver for LabelIdentityResolver<'_> {
         let mapped = match relation.kind {
             RelationKind::Partition => self
                 .store
+                .segment_maps()
                 .with_segment_map(self.root, self.label, |map| map.map().get(source.local_id))
                 .map_err(Self::invalid)?
                 .unwrap_or(source.local_id),
@@ -581,6 +565,7 @@ impl IdentityResolver for LabelIdentityResolver<'_> {
         let ids = match relation.kind {
             RelationKind::Partition => self
                 .store
+                .segment_maps()
                 .with_segment_map(self.root, self.label, |map| {
                     map.map().fragments_of(target.local_id)
                 })
@@ -638,66 +623,6 @@ struct EvaluatedGate {
     review_revision: u64,
     gate: GateDefinition,
     expires: Instant,
-}
-
-struct CachedLabelArray {
-    info: ArrayInfo,
-    reader: LocalArrayReader,
-}
-
-type DatasetFeatureSlot = Arc<Mutex<Option<Arc<DatasetFeatures>>>>;
-
-/// Small exact LRU used for caches whose values may retain complete object tables or 3D masks.
-/// Values are generally `Arc`s: eviction only removes the cache's ownership, while requests that
-/// already cloned a value remain valid. Keeping this implementation local also makes the limits
-/// visible beside the data they protect instead of hiding policy in a general cache dependency.
-struct BoundedLru<K, V> {
-    entries: HashMap<K, V>,
-    policy: newvolim_cache::BoundedCachePolicy<K>,
-}
-
-impl<K: Clone + Eq + Hash, V> BoundedLru<K, V> {
-    fn new(capacity: usize) -> Self {
-        assert!(capacity > 0);
-        Self {
-            entries: HashMap::new(),
-            policy: newvolim_cache::BoundedCachePolicy::new(capacity),
-        }
-    }
-
-    fn get_cloned(&mut self, key: &K) -> Option<V>
-    where
-        V: Clone,
-    {
-        let value = self.entries.get(key).cloned()?;
-        self.policy.touch(key);
-        Some(value)
-    }
-
-    fn insert(&mut self, key: K, value: V) {
-        let evicted = self.policy.preload(key.clone(), 1);
-        self.entries.insert(key, value);
-        for key in evicted {
-            self.entries.remove(&key);
-        }
-    }
-
-    fn remove(&mut self, key: &K) {
-        self.entries.remove(key);
-        self.policy.remove(key);
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.policy.clear();
-    }
-
-    fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
-        let removed = self.policy.retain(|key| keep(key));
-        for key in removed {
-            self.entries.remove(&key);
-        }
-    }
 }
 
 pub(crate) mod store;

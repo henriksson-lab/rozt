@@ -10,7 +10,7 @@ pub(crate) async fn dataset_object_row(
 ) -> Result<Json<serde_json::Value>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
-    scoped_blocking(move || features.inspect_object(&root, &objects, row))
+    scoped_blocking(move || features.tracking().inspect_object(&root, &objects, row))
         .await
         .map_err(|_| {
             (
@@ -28,7 +28,7 @@ pub(crate) async fn dataset_object_item(
 ) -> Result<Json<serde_json::Value>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
-    scoped_blocking(move || features.inspect_object_id(&root, &objects, id))
+    scoped_blocking(move || features.tracking().inspect_object_id(&root, &objects, id))
         .await
         .map_err(|_| {
             (
@@ -136,7 +136,7 @@ pub(crate) async fn dataset_segment_map(
 ) -> Result<Json<features::SegmentMapStatus>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
-    scoped_blocking(move || features.segment_map_status(&root, &label))
+    scoped_blocking(move || features.segment_maps().segment_map_status(&root, &label))
         .await
         .map_err(|_| {
             (
@@ -188,14 +188,18 @@ pub(crate) async fn merge_dataset_segments(
     let event_label = label.clone();
     let features = state.features.clone();
     let author = identity.map(|Extension(identity)| identity.0);
-    let result = scoped_blocking(move || features.merge_segments(&root, &label, request, author))
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "segment merge task failed".into(),
-            )
-        })?;
+    let result = scoped_blocking(move || {
+        features
+            .segment_maps()
+            .merge_segments(&root, &label, request, author)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "segment merge task failed".into(),
+        )
+    })?;
     publish_segment_edit(&state, &event_dataset, event_label, result)
 }
 
@@ -211,14 +215,18 @@ pub(crate) async fn undo_dataset_segment_map(
     let event_label = label.clone();
     let features = state.features.clone();
     let author = identity.map(|Extension(identity)| identity.0);
-    let result = scoped_blocking(move || features.undo_segment_map(&root, &label, request, author))
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "segment map undo task failed".into(),
-            )
-        })?;
+    let result = scoped_blocking(move || {
+        features
+            .segment_maps()
+            .undo_segment_map(&root, &label, request, author)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "segment map undo task failed".into(),
+        )
+    })?;
     publish_segment_edit(&state, &event_dataset, event_label, result)
 }
 
@@ -234,14 +242,18 @@ pub(crate) async fn redo_dataset_segment_map(
     let event_label = label.clone();
     let features = state.features.clone();
     let author = identity.map(|Extension(identity)| identity.0);
-    let result = scoped_blocking(move || features.redo_segment_map(&root, &label, request, author))
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "segment map redo task failed".into(),
-            )
-        })?;
+    let result = scoped_blocking(move || {
+        features
+            .segment_maps()
+            .redo_segment_map(&root, &label, request, author)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "segment map redo task failed".into(),
+        )
+    })?;
     publish_segment_edit(&state, &event_dataset, event_label, result)
 }
 
@@ -258,14 +270,18 @@ pub(crate) async fn split_dataset_segment(
     let event_label = label.clone();
     let features = state.features.clone();
     let author = identity.map(|Extension(identity)| identity.0);
-    let result = scoped_blocking(move || features.split_segment(&root, &label, request, author))
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "segment split task failed".into(),
-            )
-        })?;
+    let result = scoped_blocking(move || {
+        features
+            .segment_maps()
+            .split_segment(&root, &label, request, author)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "segment split task failed".into(),
+        )
+    })?;
     publish_segment_edit(&state, &event_dataset, event_label, result)
 }
 
@@ -281,14 +297,18 @@ pub(crate) async fn detach_dataset_fragment(
     let event_label = label.clone();
     let features = state.features.clone();
     let author = identity.map(|Extension(identity)| identity.0);
-    let result = scoped_blocking(move || features.detach_fragment(&root, &label, request, author))
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "fragment detach task failed".into(),
-            )
-        })?;
+    let result = scoped_blocking(move || {
+        features
+            .segment_maps()
+            .detach_fragment(&root, &label, request, author)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "fragment detach task failed".into(),
+        )
+    })?;
     publish_segment_edit(&state, &event_dataset, event_label, result)
 }
 
@@ -305,14 +325,18 @@ pub(crate) async fn paint_dataset_label(
     let event_label = label.clone();
     let features = state.features.clone();
     let author = identity.map(|Extension(identity)| identity.0);
-    let result = scoped_blocking(move || features.paint_fragments(&root, &label, request, author))
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "label paint task failed".into(),
-            )
-        })?;
+    let result = scoped_blocking(move || {
+        features
+            .segment_maps()
+            .paint_fragments(&root, &label, request, author)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "label paint task failed".into(),
+        )
+    })?;
     publish_segment_edit(&state, &event_dataset, event_label, result)
 }
 
@@ -327,7 +351,7 @@ pub(crate) async fn dataset_segment_info(
 ) -> Result<Json<features::SegmentInfo>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
-    scoped_blocking(move || features.segment_info(&root, &label, segment))
+    scoped_blocking(move || features.segment_maps().segment_info(&root, &label, segment))
         .await
         .map_err(|_| {
             (

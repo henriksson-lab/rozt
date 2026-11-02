@@ -182,14 +182,18 @@ pub(crate) async fn dataset_region_counts(
 ) -> Result<Json<Vec<features::RegionCount>>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
-    scoped_blocking(move || features.region_counts(&root, &query.label, &query.objects))
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "region count task failed".into(),
-            )
-        })?
-        .map(Json)
-        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
+    scoped_blocking(move || {
+        features
+            .tracking()
+            .region_counts(&root, &query.label, &query.objects)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "region count task failed".into(),
+        )
+    })?
+    .map(Json)
+    .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }

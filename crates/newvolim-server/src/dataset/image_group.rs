@@ -1,8 +1,9 @@
 use super::metadata_values::physical_length_scale;
+use crate::features::store::FeatureStore;
 use crate::{
     dataset_identity, endpoints, header, image_group, movie_job, scoped_blocking, AppState,
-    AxumPath, BinaryRouteResponse, CanonicalApiError, ChannelEdit, FeatureStore, HashMap,
-    HeaderValue, ImageInstanceAddRequest, ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit,
+    AxumPath, BinaryRouteResponse, CanonicalApiError, ChannelEdit, HashMap, HeaderValue,
+    ImageInstanceAddRequest, ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit,
     ImageInstanceTransformEdit, Instant, Json, LayerChannelSummary, LayerVisibility, LocalSession,
     MarkerSet, PathBuf, Query, State, StatusCode,
 };

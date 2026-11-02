@@ -1,12 +1,35 @@
-use super::{
-    decimation_key, decimation_threshold, fs, logical_review_flags, splitmix64, Arc, BTreeMap,
-    BTreeSet, ColumnValues, DatasetFeatures, DaughterOutcome, DivisionAnnotation, DivisionOutcome,
-    FeatureStore, GateDefinition, HashMap, LineageAnnotationMutation, LineageAnnotationOperation,
-    LineageAnnotationSnapshot, LineagePropertyTarget, ObjectPoint, ObjectQueryResult, ObjectTable,
-    Path, PathBuf, RegionCount,
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
 };
 
-impl FeatureStore {
+use newvolim_protocol::{
+    DaughterOutcome, DivisionAnnotation, DivisionOutcome, GateDefinition,
+    LineageAnnotationMutation, LineageAnnotationOperation, LineageAnnotationSnapshot,
+    LineagePropertyTarget, ObjectPoint, ObjectQueryResult, RegionCount,
+};
+
+use crate::features::store::FeatureStore;
+use crate::features::{
+    decimation_key, decimation_threshold, logical_review_flags, splitmix64, ColumnValues,
+    DatasetFeatures, ObjectTable,
+};
+
+pub(super) mod state;
+
+pub(crate) struct TrackingFeatures<'a> {
+    store: &'a FeatureStore,
+}
+
+impl<'a> TrackingFeatures<'a> {
+    pub(super) fn new(store: &'a FeatureStore) -> Self {
+        Self { store }
+    }
+}
+
+impl TrackingFeatures<'_> {
     #[cfg(test)]
     pub fn query_objects(
         &self,
@@ -31,14 +54,16 @@ impl FeatureStore {
         include_values: bool,
         time: Option<u32>,
     ) -> Result<ObjectQueryResult, String> {
-        let data = self.dataset(root)?;
+        let data = self.store.dataset(root)?;
         let table = data
             .objects
             .iter()
             .find(|item| item.name == name)
             .ok_or("unknown object table")?;
-        let review = self.review(root, table)?;
-        let mut matches = self.matching_rows(root, table, bounds, toggled_only, gate, time)?;
+        let review = self.store.review(root, table)?;
+        let mut matches =
+            self.store
+                .matching_rows(root, table, bounds, toggled_only, gate, time)?;
         let total = matches.len();
         // Above `max`, show the same deterministic, unbiased subset the 3D view uses instead of
         // nothing: an identity hash below a quantized keep fraction (see `decimation_threshold`).
@@ -79,7 +104,7 @@ impl FeatureStore {
     }
 
     /// The detections table `name` and its tracking set.
-    pub(in super::super) fn tracked(
+    pub(in crate::features) fn tracked(
         &self,
         root: &Path,
         name: &str,
@@ -91,7 +116,7 @@ impl FeatureStore {
         ),
         String,
     > {
-        let data = self.dataset(root)?;
+        let data = self.store.dataset(root)?;
         let index = data
             .objects
             .iter()
@@ -104,7 +129,7 @@ impl FeatureStore {
         Ok((data, index, set))
     }
 
-    pub(in super::super) fn detection_point(
+    pub(in crate::features) fn detection_point(
         table: &ObjectTable,
         set: &crate::tracking::TrackingSet,
         row: usize,
@@ -162,25 +187,28 @@ impl FeatureStore {
         Ok(set.lineage(track, up, down, 2_000))
     }
 
-    pub(in super::super) fn lineage_annotation_path(&self, root: &Path, name: &str) -> PathBuf {
+    pub(in crate::features) fn lineage_annotation_path(&self, root: &Path, name: &str) -> PathBuf {
         let mut hash = 0xcbf29ce484222325_u64;
         for byte in name.as_bytes() {
             hash ^= u64::from(*byte);
             hash = hash.wrapping_mul(0x100000001b3);
         }
-        self.state_dataset_dir(root)
+        self.store
+            .state_dataset_dir(root)
             .unwrap_or_else(|| root.join(".rozt-state"))
             .join("lineage-annotations")
             .join(format!("{hash:016x}.json"))
     }
 
-    pub(in super::super) fn read_lineage_annotations(
+    pub(in crate::features) fn read_lineage_annotations(
         &self,
         root: &Path,
         name: &str,
     ) -> Result<LineageAnnotationSnapshot, String> {
         let key = (root.to_owned(), name.to_owned());
         let mut cache = self
+            .store
+            .tracking
             .lineage_annotations
             .lock()
             .map_err(|_| "lineage annotation cache lock was poisoned")?;
@@ -198,7 +226,7 @@ impl FeatureStore {
         Ok(snapshot)
     }
 
-    pub(in super::super) fn write_lineage_annotations(
+    pub(in crate::features) fn write_lineage_annotations(
         &self,
         root: &Path,
         name: &str,
@@ -226,7 +254,7 @@ impl FeatureStore {
         self.read_lineage_annotations(root, name)
     }
 
-    pub(in super::super) fn division_outcome(
+    pub(in crate::features) fn division_outcome(
         daughters: &[u64],
         calls: &BTreeMap<u64, DaughterOutcome>,
     ) -> DivisionOutcome {
@@ -266,6 +294,8 @@ impl FeatureStore {
         let (_, _, tracking) = self.tracked(root, name)?;
         let key = (root.to_owned(), name.to_owned());
         let mut cache = self
+            .store
+            .tracking
             .lineage_annotations
             .lock()
             .map_err(|_| "lineage annotation cache lock was poisoned")?;
@@ -552,12 +582,14 @@ impl FeatureStore {
                 .collect(),
             // Every track with a detection in view anywhere in the window.
             None if any_time => self
+                .store
                 .matching_rows(root, table, bounds, false, None, None)?
                 .into_iter()
                 .filter(|&row| (lo..=hi).contains(&set.time_of_row[row]))
                 .filter_map(|row| set.track_of(row))
                 .collect(),
             None => self
+                .store
                 .matching_rows(root, table, bounds, false, None, Some(t))?
                 .into_iter()
                 .filter_map(|row| set.track_of(row))
@@ -678,11 +710,11 @@ impl FeatureStore {
     ) -> Result<Vec<newvolim_protocol::TrackSeries>, String> {
         let (data, index, set) = self.tracked(root, name)?;
         let table = &data.objects[index];
-        let values = Self::numeric_column(table, column)?;
+        let values = FeatureStore::numeric_column(table, column)?;
         let elapsed = set
             .elapsed_column
             .as_deref()
-            .and_then(|c| Self::numeric_column(table, c).ok());
+            .and_then(|c| FeatureStore::numeric_column(table, c).ok());
         tracks
             .iter()
             .map(|track| {
@@ -723,8 +755,9 @@ impl FeatureStore {
     ) -> Result<newvolim_protocol::BandResponse, String> {
         let (data, index, set) = self.tracked(root, name)?;
         let table = &data.objects[index];
-        let values = Self::numeric_column(table, column)?;
+        let values = FeatureStore::numeric_column(table, column)?;
         let tracks: BTreeSet<u64> = self
+            .store
             .matching_rows(root, table, bounds, false, gate, Some(t))?
             .into_iter()
             .filter_map(|row| set.track_of(row))
@@ -771,7 +804,7 @@ impl FeatureStore {
         name: &str,
         row: usize,
     ) -> Result<serde_json::Value, String> {
-        let data = self.dataset(root)?;
+        let data = self.store.dataset(root)?;
         let table = data
             .objects
             .iter()
@@ -781,7 +814,7 @@ impl FeatureStore {
             .positions
             .get(row)
             .ok_or("object row is outside the table")?;
-        let review = self.review(root, table)?;
+        let review = self.store.review(root, table)?;
         let id = table.ids.as_ref().and_then(|ids| ids.get(row)).copied();
         let (toggled, deleted) = logical_review_flags(table, &review, row);
         let mut columns = serde_json::Map::new();
@@ -809,8 +842,8 @@ impl FeatureStore {
         name: &str,
         id: u64,
     ) -> Result<serde_json::Value, String> {
-        let data = self.dataset(root)?;
-        let table = Self::table(&data, name)?;
+        let data = self.store.dataset(root)?;
+        let table = FeatureStore::table(&data, name)?;
         let row = table
             .rows_by_id
             .get(&id)
@@ -825,7 +858,7 @@ impl FeatureStore {
         label_name: &str,
         object_name: &str,
     ) -> Result<Vec<RegionCount>, String> {
-        let data = self.dataset(root)?;
+        let data = self.store.dataset(root)?;
         let label = data
             .labels
             .iter()
@@ -860,7 +893,10 @@ impl FeatureStore {
                 let y0 = key.1 * EDGE;
                 let w = EDGE.min(shape[0] - x0);
                 let h = EDGE.min(shape[1] - y0);
-                let (ids, _, _) = self.read_label_region(label, 0, x0, y0, w, h, z, 0)?;
+                let (ids, _, _) = self
+                    .store
+                    .labels()
+                    .read_label_region(label, 0, x0, y0, w, h, z, 0)?;
                 entry.insert((ids, w));
             }
             let (ids, w) = &tiles[&key];

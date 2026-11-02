@@ -1,5 +1,43 @@
-use super::discovery::{declares_overlay, overlay_source};
+use super::discovery::{
+    declares_overlay, hashed_domain_color, length_unit_meters, overlay_source, physical_column_unit,
+};
 use super::*;
+use newvolim_protocol::{
+    DaughterOutcome, DivisionOutcome, ExportPopulation, ExportRequest, GateClause,
+    GateEvaluateRequest, GatePlotRequest, GateReviewMutation, GateReviewOperation,
+    LineageAnnotationMutation, LineageAnnotationOperation, LineagePropertyTarget,
+    ObjectOverlayRequest, ReviewMutation, ReviewOperation, SelectedLabel3dRequest,
+    TrackingEditRequest,
+};
+
+#[test]
+fn feature_store_keeps_typed_collaborators_and_exact_child_dependencies() {
+    let store = include_str!("store.rs");
+    for collaborator in [
+        "fn labels(&self) -> LabelFeatures<'_>",
+        "fn tracking(&self) -> TrackingFeatures<'_>",
+        "fn segment_maps(&self) -> segment_map::SegmentMapFeatures<'_>",
+    ] {
+        assert!(store.contains(collaborator), "missing {collaborator}");
+    }
+
+    for (name, source) in [
+        ("catalog", include_str!("store/catalog.rs")),
+        ("query store", include_str!("store/query_store.rs")),
+        ("label state", include_str!("store/labels/state.rs")),
+        ("tracking state", include_str!("store/tracking/state.rs")),
+        (
+            "review/gate store",
+            include_str!("store/review_gate_store.rs"),
+        ),
+    ] {
+        assert!(
+            !source.contains("use super::super::{")
+                && !source.contains("use super::super::super::{"),
+            "{name} rebuilt a parent-module prelude"
+        );
+    }
+}
 
 fn fixture() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
@@ -101,6 +139,7 @@ fn a_timed_label_follows_the_requested_timepoint() {
     );
     for t in 0..3u32 {
         let picked = store
+            .labels()
             .inspect_label_at(root.path(), "cells", 1, 0, 0, t)
             .unwrap();
         assert_eq!(picked.id, 100 * (u64::from(t) + 1) + 1);
@@ -108,6 +147,7 @@ fn a_timed_label_follows_the_requested_timepoint() {
     // Beyond the extent clamps to the last frame; a timeless request reads frame 0.
     assert_eq!(
         store
+            .labels()
             .inspect_label_at(root.path(), "cells", 1, 0, 0, 9)
             .unwrap()
             .id,
@@ -115,6 +155,7 @@ fn a_timed_label_follows_the_requested_timepoint() {
     );
     assert_eq!(
         store
+            .labels()
             .inspect_label(root.path(), "cells", 1, 0, 0)
             .unwrap()
             .id,
@@ -123,6 +164,7 @@ fn a_timed_label_follows_the_requested_timepoint() {
     // Tiles differ between frames.
     let tile = |t| {
         store
+            .labels()
             .label_tile_at(
                 root.path(),
                 "cells",
@@ -158,6 +200,7 @@ fn a_timed_object_table_answers_one_timepoint_at_a_time() {
     let everywhere = [-10.0, 10.0, -10.0, 10.0, -10.0, 10.0];
     let ids = |time| {
         store
+            .tracking()
             .query_objects_filtered(
                 root.path(),
                 "detections",
@@ -193,6 +236,7 @@ fn a_timed_object_table_answers_one_timepoint_at_a_time() {
     // A table without time ignores the timepoint.
     let timeless = fixture();
     let all = store
+        .tracking()
         .query_objects_filtered(
             timeless.path(),
             "cells",
@@ -252,6 +296,7 @@ fn a_native_table_takes_time_from_its_t_index_coordinate() {
     assert_eq!(summary.time_column.as_deref(), Some("t"));
     assert_eq!(summary.timepoints, Some(2));
     let frame1 = store
+        .tracking()
         .query_objects_filtered(
             root.path(),
             "cells",
@@ -389,6 +434,7 @@ fn detection_masks_can_be_colored_by_track_or_lineage_without_a_track_raster() {
         .is_err());
     let render = |t, color_domain| {
         store
+            .labels()
             .label_plane_rgba_at(
                 root.path(),
                 "cells",
@@ -430,9 +476,11 @@ fn detection_masks_can_be_colored_by_track_or_lineage_without_a_track_raster() {
         .iter()
         .any(|relation| relation.kind == RelationKind::Column));
     let at_t0 = store
+        .labels()
         .inspect_label_at(root.path(), "cells", 0, 0, 0, 0)
         .unwrap();
     let at_t1 = store
+        .labels()
         .inspect_label_at(root.path(), "cells", 0, 0, 0, 1)
         .unwrap();
     assert_eq!(at_t0.display_entity.as_ref().unwrap().id.local_id, 1);
@@ -496,8 +544,14 @@ fn tracking_edits_are_revisioned_persisted_and_rebuild_durable_tracks() {
         .unwrap();
     assert_eq!(edit.revision, 1);
     assert_eq!(edit.edit.transaction_id.as_deref(), Some("split-at-1"));
-    let first = store.tracking_resolve(root.path(), "cells", 1).unwrap();
-    let second = store.tracking_resolve(root.path(), "cells", 2).unwrap();
+    let first = store
+        .tracking()
+        .tracking_resolve(root.path(), "cells", 1)
+        .unwrap();
+    let second = store
+        .tracking()
+        .tracking_resolve(root.path(), "cells", 2)
+        .unwrap();
     assert_ne!(first.track_id, second.track_id);
     assert!(store
         .mutate_tracking_identity(
@@ -539,6 +593,7 @@ fn trails_dash_gaps_inside_a_track_and_mark_merges() {
     let store = FeatureStore::default();
     let everywhere = [0.0, 100.0, 0.0, 100.0, -1.0, 1.0];
     let gap = store
+        .tracking()
         .tracking_trails(
             root.path(),
             "cells",
@@ -595,6 +650,7 @@ fn trails_dash_gaps_inside_a_track_and_mark_merges() {
     // From either side of the merge, it is marked once at track 20's first detection.
     for only in [[3u64], [20]] {
         let merge = store
+            .tracking()
             .tracking_trails(
                 root.path(),
                 "cells",
@@ -616,6 +672,7 @@ fn trails_dash_gaps_inside_a_track_and_mark_merges() {
     }
     // A division outside the time window is not marked.
     let late = store
+        .tracking()
         .tracking_trails(
             root.path(),
             "cells",
@@ -654,7 +711,10 @@ fn a_tracking_result_is_recognised_and_its_lineage_answered() {
     );
     assert_eq!(summary.linker.as_deref(), Some("segment-lap"));
 
-    let track = store.tracking_track(root.path(), "cells", 1).unwrap();
+    let track = store
+        .tracking()
+        .tracking_track(root.path(), "cells", 1)
+        .unwrap();
     assert_eq!(
         track.detections.iter().map(|d| d.id).collect::<Vec<_>>(),
         [Some(1), Some(2)]
@@ -662,6 +722,7 @@ fn a_tracking_result_is_recognised_and_its_lineage_answered() {
     assert_eq!(track.children.len(), 2);
     assert_eq!(track.end_reason, Some(3));
     let lineage = store
+        .tracking()
         .tracking_lineage(root.path(), "cells", 3, None, None)
         .unwrap();
     assert_eq!(
@@ -673,15 +734,20 @@ fn a_tracking_result_is_recognised_and_its_lineage_answered() {
         [1, 3, 4]
     );
     let overview = store
+        .tracking()
         .tracking_overview(root.path(), "cells", 1, false, 3, 10)
         .unwrap();
     assert_eq!((overview.len(), overview[0].root), (1, 1));
-    let resolved = store.tracking_resolve(root.path(), "cells", 10).unwrap();
+    let resolved = store
+        .tracking()
+        .tracking_resolve(root.path(), "cells", 10)
+        .unwrap();
     assert_eq!((resolved.track_id, resolved.t), (9, 1));
 
     // Trails at t=2 over the left half: tracks 3 and 4, each with a connector from 1.
     let left = [0.0, 30.0, 0.0, 30.0, -1.0, 1.0];
     let trails = store
+        .tracking()
         .tracking_trails(root.path(), "cells", 2, 5, 0, left, false, 100, None, false)
         .unwrap();
     let tracks: BTreeSet<u64> = trails.segments.iter().map(|s| s.track).collect();
@@ -701,6 +767,7 @@ fn a_tracking_result_is_recognised_and_its_lineage_answered() {
     );
     // Over the whole window, track 1 (in view only at t 0-1) is drawn too.
     let any_time = store
+        .tracking()
         .tracking_trails(root.path(), "cells", 2, 5, 0, left, false, 100, None, true)
         .unwrap();
     let tracks: BTreeSet<u64> = any_time.segments.iter().map(|s| s.track).collect();
@@ -708,6 +775,7 @@ fn a_tracking_result_is_recognised_and_its_lineage_answered() {
     // With drift removal, frame 1's point (x=12, drift 2) moves into frame 2's position
     // (drift 4): x = 12 - 2 + 4 = 14.
     let drifted = store
+        .tracking()
         .tracking_trails(root.path(), "cells", 2, 5, 0, left, true, 100, None, false)
         .unwrap();
     assert!(drifted.drift_applied);
@@ -715,6 +783,7 @@ fn a_tracking_result_is_recognised_and_its_lineage_answered() {
     assert_eq!(connector.points[0], [1.0, 0.0, 10.0, 14.0]);
     // Selected tracks only, wherever they are.
     let only = store
+        .tracking()
         .tracking_trails(
             root.path(),
             "cells",
@@ -732,6 +801,7 @@ fn a_tracking_result_is_recognised_and_its_lineage_answered() {
     assert_eq!(only.segments[0].points.len(), 3);
 
     let series = store
+        .tracking()
         .tracking_series(root.path(), "cells", &[1, 9], "signal")
         .unwrap();
     assert_eq!(
@@ -739,6 +809,7 @@ fn a_tracking_result_is_recognised_and_its_lineage_answered() {
         [Some(1.0), Some(2.0)]
     );
     let band = store
+        .tracking()
         .tracking_band(root.path(), "cells", "signal", 2, left, None, 10)
         .unwrap();
     assert_eq!(band.tracks, 2);
@@ -778,7 +849,7 @@ fn lineage_classifications_are_validated_revisioned_and_persisted() {
     let state = tempfile::tempdir().unwrap();
     let store = FeatureStore::with_state_root(Some(state.path().to_owned()));
     let set = |store: &FeatureStore, revision, daughter, outcome| {
-        store.mutate_lineage_annotations(
+        store.tracking().mutate_lineage_annotations(
             root.path(),
             "cells",
             LineageAnnotationMutation {
@@ -803,6 +874,7 @@ fn lineage_classifications_are_validated_revisioned_and_persisted() {
         .contains("does not belong"));
 
     let tagged = store
+        .tracking()
         .mutate_lineage_annotations(
             root.path(),
             "cells",
@@ -818,6 +890,7 @@ fn lineage_classifications_are_validated_revisioned_and_persisted() {
         .unwrap();
     assert_eq!(tagged.revision, 3);
     let overview = store
+        .tracking()
         .tracking_overview(root.path(), "cells", 1, false, 3, 10)
         .unwrap();
     assert_eq!((overview[0].annotated_divisions, overview[0].one), (1, 1));
@@ -827,6 +900,7 @@ fn lineage_classifications_are_validated_revisioned_and_persisted() {
     );
 
     let suggested = store
+        .tracking()
         .mutate_lineage_annotations(
             root.path(),
             "cells",
@@ -857,7 +931,10 @@ fn lineage_classifications_are_validated_revisioned_and_persisted() {
 
     let reopened = FeatureStore::with_state_root(Some(state.path().to_owned()));
     assert_eq!(
-        reopened.lineage_annotations(root.path(), "cells").unwrap(),
+        reopened
+            .tracking()
+            .lineage_annotations(root.path(), "cells")
+            .unwrap(),
         suggested
     );
 }
@@ -957,17 +1034,22 @@ fn labels_objects_and_atlas_share_exact_coordinates_and_ids() {
     assert_eq!(manifest.tables[0].region.as_deref(), Some("nuclei"));
     assert_eq!(manifest.tables[0].columns[0].range, Some([9.0, 42.0]));
     assert!(manifest.labels[0].has_color_table);
-    let picked = store.inspect_label(root.path(), "nuclei", 1, 0, 0).unwrap();
+    let picked = store
+        .labels()
+        .inspect_label(root.path(), "nuclei", 1, 0, 0)
+        .unwrap();
     assert_eq!(
         picked.id, 16_777_217,
         "u32 label IDs must not pass through f32"
     );
     assert_eq!(picked.name.as_deref(), Some("Exact region"));
     let queried = store
+        .tracking()
         .query_objects(root.path(), "cells", [0.5, 2.5, -0.5, 1.5, -1.0, 1.0], 10)
         .unwrap();
     assert_eq!(queried.total, 2);
     let dense = store
+        .tracking()
         .query_objects(root.path(), "cells", [0.5, 2.5, -0.5, 1.5, -1.0, 1.0], 1)
         .unwrap();
     assert!(dense.decimated && !dense.too_dense);
@@ -975,18 +1057,25 @@ fn labels_objects_and_atlas_share_exact_coordinates_and_ids() {
     assert!(dense.points.len() <= 1);
     assert_eq!(queried.points[0].values[1], Some(0.25));
     assert_eq!(queried.points[0].id, Some(7));
-    let row = store.inspect_object(root.path(), "cells", 0).unwrap();
+    let row = store
+        .tracking()
+        .inspect_object(root.path(), "cells", 0)
+        .unwrap();
     assert_eq!(
         row.pointer("/columns/class").and_then(|v| v.as_str()),
         Some("A")
     );
-    let counts = store.region_counts(root.path(), "nuclei", "cells").unwrap();
+    let counts = store
+        .tracking()
+        .region_counts(root.path(), "nuclei", "cells")
+        .unwrap();
     assert_eq!(
         counts.iter().find(|v| v.id == 16_777_217).map(|v| v.count),
         Some(2)
     );
     assert_eq!(counts.iter().find(|v| v.id == 2).map(|v| v.count), Some(1));
     let png = store
+        .labels()
         .label_tile(
             root.path(),
             "nuclei",
@@ -1068,6 +1157,7 @@ fn review_state_defaults_included_and_persists_exclusion_and_deletion_by_id() {
         (2, 1, 1)
     );
     let visible = reopened
+        .tracking()
         .query_objects(root.path(), "cells", [-1.0, 3.0, -1.0, 3.0, -1.0, 1.0], 10)
         .unwrap();
     assert_eq!(visible.total, 2);
@@ -1080,6 +1170,7 @@ fn review_state_defaults_included_and_persists_exclusion_and_deletion_by_id() {
         Some(false)
     );
     let toggled = reopened
+        .tracking()
         .query_objects_filtered(
             root.path(),
             "cells",
@@ -1106,6 +1197,7 @@ fn toggled_label_tiles_apply_the_same_review_membership_as_markers() {
     .unwrap();
     let store = FeatureStore::default();
     let all = store
+        .labels()
         .label_tile(
             root.path(),
             "nuclei",
@@ -1135,6 +1227,7 @@ fn toggled_label_tiles_apply_the_same_review_membership_as_markers() {
         )
         .unwrap();
     let toggled = store
+        .labels()
         .label_tile(
             root.path(),
             "nuclei",
@@ -1481,6 +1574,7 @@ fn source_toggle_and_delete_columns_are_defaults_overridden_by_review_state() {
     let summary = store.review_summary(root.path(), "cells").unwrap();
     assert_eq!((summary.total, summary.toggled, summary.deleted), (3, 1, 1));
     let visible = store
+        .tracking()
         .query_objects_filtered(
             root.path(),
             "cells",
@@ -1855,6 +1949,7 @@ fn physical_coordinate_tables_are_converted_to_level_zero_voxels() {
     let store = FeatureStore::default();
     let point = |name: &str| {
         let result = store
+            .tracking()
             .query_objects(root.path(), name, [-1e9, 1e9, -1e9, 1e9, -1e9, 1e9], 10)
             .unwrap();
         let p = &result.points[0];

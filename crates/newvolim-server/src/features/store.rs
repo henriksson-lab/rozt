@@ -1,91 +1,103 @@
-use super::discovery::{
-    decode_ids, discover, hashed_color, hashed_domain_color, open_staged_label,
-};
+use super::discovery::{discover, hashed_color, hashed_domain_color};
 use super::{
-    decimation_key, decimation_threshold, dense_label_edits, logical_review_flags,
-    normalize_review_overlay, object_measurement_color, point_in_polygon, read_array_info,
-    rebuild_review_bitsets, render_staged_label_plane_tile, segment_map, segmentation_summaries,
-    splitmix64, trail_event_color, Arc, BTreeMap, BTreeSet, BoundedLru, CachedLabelArray,
-    ColumnValues, DatasetFeatureSlot, DatasetFeatures, DaughterOutcome, DivisionAnnotation,
-    DivisionOutcome, DomainId, EntityKey, ExportPopulation, ExportRequest, FeatureManifest, File,
-    FileExt, GateClause, GateDefinition, GateEvaluateRequest, GateEvaluateResponse,
-    GatePlotRequest, GatePlotResponse, GateReviewMutation, GateReviewOperation, HashMap, HashSet,
-    HistogramBin, IdScope, LabelIdentityResolver, LabelInspection, LabelLayer, LabelSummary,
-    LineageAnnotationMutation, LineageAnnotationOperation, LineageAnnotationSnapshot,
-    LineagePropertyTarget, LocalArrayReader, MarkerLayerStats, MarkerPoint, MarkerSegment,
-    MarkerSet, MaskVolume, MeasurementTable, Mutex, ObjectOverlayRequest, ObjectPoint,
-    ObjectQueryResult, ObjectTable, OpenOptions, Ordering, OrthogonalPlane, Path, PathBuf,
-    RegionCount, ReviewDisk, ReviewFlags, ReviewMutation, ReviewOperation, ReviewSummary,
-    ScatterPoint, ScopedId, SelectedLabel3dRequest, SystemTime, TrackingEditRequest,
-    TrackingEditResponse, TrackingIdentityState, TrashEntry, TypedPopulation, NEXT_MASK_CACHE_ID,
-    UNIX_EPOCH,
+    decimation_key, decimation_threshold, logical_review_flags, normalize_review_overlay,
+    object_measurement_color, point_in_polygon, rebuild_review_bitsets, segmentation_summaries,
+    trail_event_color, ColumnValues, DatasetFeatures, LabelIdentityResolver, MeasurementTable,
+    ObjectTable, ReviewDisk, ReviewFlags, NEXT_MASK_CACHE_ID,
 };
-use newvolim_protocol::GatePlotKind;
-use ngff_label_map::IdentityResolver;
-use std::{fs, io::Write};
+use fs2::FileExt;
+use newvolim_protocol::{
+    ExportPopulation, ExportRequest, FeatureManifest, GateClause, GateDefinition,
+    GateEvaluateRequest, GateEvaluateResponse, GatePlotKind, GatePlotRequest, GatePlotResponse,
+    GateReviewMutation, GateReviewOperation, HistogramBin, LabelSummary, ObjectOverlayRequest,
+    OrthogonalPlane, ReviewMutation, ReviewOperation, ReviewSummary, ScatterPoint,
+    SelectedLabel3dRequest, TrackingEditRequest, TrackingEditResponse, TrashEntry, TypedPopulation,
+};
+use newvolim_residency::points::{
+    MarkerLayerStats, MarkerPoint, MarkerSegment, MarkerSet, MaskVolume,
+};
+#[cfg(test)]
+use ngff_label_map::DomainId;
+use ngff_label_map::{EntityKey, IdScope, IdentityResolver, ScopedId, TrackingIdentityState};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{atomic::Ordering, Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 #[derive(Clone)]
 pub struct FeatureStore {
-    /// Complete parsed object/measurement tables can be hundreds of MiB per dataset. Retain a
-    /// modest active working set rather than every dataset visited since server start.
-    pub(super) datasets: Arc<Mutex<BoundedLru<PathBuf, DatasetFeatureSlot>>>,
-    review_gates: ReviewGateStore,
-    pub(super) lineage_annotations:
-        Arc<Mutex<HashMap<(PathBuf, String), LineageAnnotationSnapshot>>>,
-    /// Parsed array metadata and codec pipelines for interactive label tiles. The old free
-    /// helper reopened the same Zarr array for every 512-pixel tile.
-    pub(super) label_arrays: Arc<Mutex<BoundedLru<(PathBuf, String), Arc<CachedLabelArray>>>>,
-    pub(super) state_root: Option<Arc<PathBuf>>,
-    /// The last 3D marker set per dataset, keyed by everything it was built from: a camera
-    /// move re-renders with the same overlays, so only the first frame pays for the build.
-    pub(super) markers: Arc<Mutex<BoundedLru<PathBuf, (String, Arc<MarkerSet>)>>>,
-    /// Loaded segment maps, refreshed from disk on use.
-    pub(super) segment_maps: segment_map::SegmentMapCache,
-    /// Region graphs of label layers, loaded once (they can be gigabytes) and kept.
-    pub(super) region_graphs: segment_map::RegionGraphCache,
-    /// Sparse level-zero corrections for ordinary dense label images.
-    pub(super) dense_label_edits: dense_label_edits::DenseLabelEdits,
+    catalog: FeatureCatalog,
+    labels: LabelFeatureStore,
+    tracking: TrackingFeatureStore,
+    queries: ObjectQueryStore,
 }
 
 impl Default for FeatureStore {
     fn default() -> Self {
         Self {
-            datasets: Arc::new(Mutex::new(BoundedLru::new(8))),
-            review_gates: ReviewGateStore::default(),
-            lineage_annotations: Arc::default(),
-            label_arrays: Arc::new(Mutex::new(BoundedLru::new(128))),
-            state_root: None,
-            markers: Arc::new(Mutex::new(BoundedLru::new(8))),
-            segment_maps: Default::default(),
-            region_graphs: Default::default(),
-            dense_label_edits: Default::default(),
+            catalog: FeatureCatalog::default(),
+            labels: LabelFeatureStore::default(),
+            tracking: TrackingFeatureStore::default(),
+            queries: ObjectQueryStore::with_marker_capacity(8),
         }
     }
 }
 
+mod catalog;
+use catalog::FeatureCatalog;
+
+mod cache;
+
 mod labels;
+use labels::state::LabelFeatureStore;
+use labels::LabelFeatures;
+
+mod query_store;
+use query_store::ObjectQueryStore;
 
 mod review_gate_store;
-use review_gate_store::ReviewGateStore;
+
+pub(super) use labels::segment_map;
 
 mod tracking;
+use tracking::state::TrackingFeatureStore;
+use tracking::TrackingFeatures;
 
 impl FeatureStore {
+    pub(crate) fn labels(&self) -> LabelFeatures<'_> {
+        LabelFeatures::new(self)
+    }
+
+    pub(crate) fn tracking(&self) -> TrackingFeatures<'_> {
+        TrackingFeatures::new(self)
+    }
+
+    pub(crate) fn segment_maps(&self) -> segment_map::SegmentMapFeatures<'_> {
+        segment_map::SegmentMapFeatures::new(self)
+    }
+
     pub fn invalidate_discovery(&self) -> Result<(), String> {
-        self.datasets
+        self.catalog
+            .datasets
             .lock()
             .map_err(|_| "feature cache lock was poisoned")?
             .clear();
-        self.markers
+        self.queries
+            .markers
             .lock()
             .map_err(|_| "marker cache lock was poisoned")?
             .clear();
-        self.review_gates.clear_gate_tokens()?;
-        self.label_arrays
+        self.queries.review_gates.clear_gate_tokens()?;
+        self.labels
+            .arrays
             .lock()
             .map_err(|_| "label array cache lock was poisoned")?
             .clear();
-        self.segment_maps.clear()?;
+        self.labels.segment_maps.clear()?;
         Ok(())
     }
 
@@ -96,21 +108,26 @@ impl FeatureStore {
         if roots.is_empty() {
             return Ok(());
         }
-        self.datasets
+        self.catalog
+            .datasets
             .lock()
             .map_err(|_| "feature cache lock was poisoned")?
             .retain(|root| !roots.contains(root));
-        self.markers
+        self.queries
+            .markers
             .lock()
             .map_err(|_| "marker cache lock was poisoned")?
             .retain(|root| !roots.contains(root));
-        self.review_gates.retain_gate_tokens_for_roots(roots)?;
-        self.label_arrays
+        self.queries
+            .review_gates
+            .retain_gate_tokens_for_roots(roots)?;
+        self.labels
+            .arrays
             .lock()
             .map_err(|_| "label array cache lock was poisoned")?
             .retain(|(root, _)| !roots.contains(root));
-        self.segment_maps.remove_roots(roots)?;
-        self.region_graphs.remove_roots(roots)?;
+        self.labels.segment_maps.remove_roots(roots)?;
+        self.labels.region_graphs.remove_roots(roots)?;
         Ok(())
     }
 
@@ -162,6 +179,7 @@ impl FeatureStore {
             key.push_str(&format!("|{}", self.review(root, table)?.revision));
         }
         if let Some((cached_key, set)) = self
+            .queries
             .markers
             .lock()
             .map_err(|_| "marker cache lock was poisoned")?
@@ -181,7 +199,8 @@ impl FeatureStore {
         set.segments.append(&mut objects.segments);
         set.masks.append(&mut objects.masks);
         let set = Arc::new(super::overlay_loader::load_marker_payloads(set)?);
-        self.markers
+        self.queries
+            .markers
             .lock()
             .map_err(|_| "marker cache lock was poisoned")?
             .insert(root.to_owned(), (key, set.clone()));
@@ -310,13 +329,14 @@ impl FeatureStore {
         let mut occupied_min_xyz = shape;
         let mut occupied_max_xyz = [0_u32; 3];
         for z in 0..shape[2] {
-            let (mut ids, width, height) =
-                self.read_label_region(label, level, 0, 0, shape[0], shape[1], z, request.t)?;
+            let (mut ids, width, height) = self
+                .labels()
+                .read_label_region(label, level, 0, 0, shape[0], shape[1], z, request.t)?;
             if width != shape[0] || height != shape[1] || ids.len() != plane_len {
                 return Err("selected label plane has an unexpected shape".into());
             }
             if label.segment_map.is_none() && label.region_graph.is_none() {
-                self.dense_label_edits.apply_plane(
+                self.labels.dense_edits.apply_plane(
                     self,
                     root,
                     label,
@@ -579,7 +599,7 @@ impl FeatureStore {
         spacing_xyz: [f64; 3],
         set: &mut MarkerSet,
     ) -> Result<(), String> {
-        let response = self.tracking_trails(
+        let response = self.tracking().tracking_trails(
             root,
             &request.name,
             t,
@@ -866,16 +886,16 @@ impl FeatureStore {
         self.label_review_summary(root, name)
     }
     pub fn with_state_root(state_root: Option<PathBuf>) -> Self {
-        Self {
-            state_root: state_root.map(Arc::new),
-            ..Self::default()
-        }
+        let mut store = Self::default();
+        store.catalog.state_root = state_root.map(Arc::new);
+        store
     }
 
     pub(super) fn dataset(&self, root: &Path) -> Result<Arc<DatasetFeatures>, String> {
         let key = root.to_owned();
         let slot = {
             let mut datasets = self
+                .catalog
                 .datasets
                 .lock()
                 .map_err(|_| "feature cache lock was poisoned")?;
@@ -1181,7 +1201,7 @@ impl FeatureStore {
     /// This dataset's directory in the server state root, when one is configured. Edits go
     /// there instead of into the dataset (which may be read-only).
     pub(super) fn state_dataset_dir(&self, root: &Path) -> Option<PathBuf> {
-        let state_root = self.state_root.as_ref()?;
+        let state_root = self.catalog.state_root.as_ref()?;
         let canonical = root.canonicalize().unwrap_or_else(|_| root.to_owned());
         let mut hash = 0xcbf29ce484222325_u64;
         for byte in canonical.to_string_lossy().as_bytes() {
@@ -1247,7 +1267,7 @@ impl FeatureStore {
         } else if legacy.is_file() {
             serde_json::from_slice(&fs::read(&legacy).map_err(|e| e.to_string())?)
                 .map_err(|e| format!("read {}: {e}", legacy.display()))?
-        } else if self.state_root.is_some()
+        } else if self.catalog.state_root.is_some()
             && root
                 .join("tables")
                 .join(&table.name)
@@ -1442,7 +1462,8 @@ impl FeatureStore {
     }
 
     pub(super) fn review(&self, root: &Path, table: &ObjectTable) -> Result<ReviewDisk, String> {
-        self.review_gates
+        self.queries
+            .review_gates
             .review_or_load(root, &table.name, || self.load_review_disk(root, table))
     }
 
@@ -1465,15 +1486,17 @@ impl FeatureStore {
     }
 
     pub(super) fn invalidate(&self, root: &Path) -> Result<(), String> {
-        self.datasets
+        self.catalog
+            .datasets
             .lock()
             .map_err(|_| "feature cache lock was poisoned")?
             .remove(&root.to_owned());
-        self.markers
+        self.queries
+            .markers
             .lock()
             .map_err(|_| "marker cache lock was poisoned")?
             .remove(&root.to_owned());
-        self.review_gates.invalidate_dataset(root)?;
+        self.queries.review_gates.invalidate_dataset(root)?;
         Ok(())
     }
 
@@ -1696,7 +1719,8 @@ impl FeatureStore {
         let data = self.dataset(root)?;
         let table = Self::table(&data, name)?;
         let review = self.load_review_disk(root, table)?;
-        self.review_gates
+        self.queries
+            .review_gates
             .replace_review((root.to_owned(), name.to_owned()), review.clone())?;
         let deleted = table
             .ids
@@ -1805,7 +1829,7 @@ impl FeatureStore {
         let latest = self.load_review_disk(root, table)?;
         let expected_revision = mutation.expected_revision;
         let operation = mutation.operation;
-        self.review_gates.update_review(
+        self.queries.review_gates.update_review(
             key,
             latest,
             expected_revision,
@@ -2113,7 +2137,8 @@ impl FeatureStore {
             })
             .count();
         let (token, expires_in_seconds) =
-            self.review_gates
+            self.queries
+                .review_gates
                 .issue_gate(root, name, review.revision, request.gate)?;
         Ok(GateEvaluateResponse {
             matching,
@@ -2146,7 +2171,8 @@ impl FeatureStore {
         let expected_revision = mutation.expected_revision;
         let operation = mutation.operation;
         let gate = if let Some(token) = mutation.gate_token.as_deref() {
-            self.review_gates
+            self.queries
+                .review_gates
                 .resolve_gate(token, root, name, expected_revision)?
         } else {
             mutation.gate.ok_or("gate or gateToken is required")?
@@ -2154,7 +2180,7 @@ impl FeatureStore {
         let mask = Self::gate_mask(table, &gate)?;
         let key = (root.to_owned(), name.to_owned());
         let latest = self.load_review_disk(root, table)?;
-        self.review_gates.update_review(
+        self.queries.review_gates.update_review(
             key,
             latest,
             expected_revision,

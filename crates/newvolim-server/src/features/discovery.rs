@@ -1015,7 +1015,8 @@ fn hashed_seed_color(seed: u64) -> [u8; 4] {
     ]
 }
 #[cfg(test)]
-fn measurement_color(value: f64) -> [u8; 4] {
+#[cfg(test)]
+pub(super) fn measurement_color(value: f64) -> [u8; 4] {
     let t = value.clamp(0.0, 1.0);
     let stops = [
         [68., 1., 84.],

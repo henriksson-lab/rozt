@@ -1,7 +1,13 @@
-use super::super::{
-    Arc, Duration, EvaluatedGate, GateDefinition, HashMap, Instant, Mutex, Path, PathBuf,
-    ReviewDisk, SystemTime, UNIX_EPOCH,
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+use newvolim_protocol::GateDefinition;
+
+use crate::features::{EvaluatedGate, ReviewDisk};
 
 type ReviewKey = (PathBuf, String);
 

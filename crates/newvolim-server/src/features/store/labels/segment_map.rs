@@ -24,7 +24,7 @@ use std::time::SystemTime;
 use blockflow::ops::rag::Rag;
 use blockflow::ops::segment_split::{split_segment, RagIndex, SplitOptions};
 
-use super::{FeatureStore, LabelLayer};
+use crate::features::{store::FeatureStore, LabelLayer};
 use blockflow_label_edit::{dirty_tiles, pixel_bounds, rasterize_brush, BrushStroke, Plane};
 use newvolim_protocol::{
     LabelPaintConflictPolicy, LabelPaintRequest, LabelPaintResponse, LabelPaintTarget,
@@ -46,7 +46,7 @@ type Slot = Arc<Mutex<Option<CachedMap>>>;
 /// different labels never wait for each other; tiles of one label hold it only to refresh
 /// (one `stat` when nothing changed) and remap their distinct ids.
 #[derive(Clone, Default)]
-pub(super) struct SegmentMapCache {
+pub(in crate::features::store) struct SegmentMapCache {
     slots: Arc<Mutex<HashMap<(PathBuf, String), Slot>>>,
 }
 
@@ -56,7 +56,7 @@ struct CachedMap {
 }
 
 impl SegmentMapCache {
-    pub(super) fn clear(&self) -> Result<(), String> {
+    pub(in crate::features::store) fn clear(&self) -> Result<(), String> {
         self.slots
             .lock()
             .map_err(|_| "segment map cache lock was poisoned")?
@@ -64,7 +64,7 @@ impl SegmentMapCache {
         Ok(())
     }
 
-    pub(super) fn remove_roots(
+    pub(in crate::features::store) fn remove_roots(
         &self,
         roots: &std::collections::HashSet<PathBuf>,
     ) -> Result<(), String> {
@@ -87,7 +87,7 @@ impl SegmentMapCache {
 }
 
 /// The `attributes.region_graph` of a label group, resolved to the file, if declared and valid.
-pub(super) fn discover_region_graph(label_dir: &Path) -> Option<PathBuf> {
+pub(in crate::features) fn discover_region_graph(label_dir: &Path) -> Option<PathBuf> {
     let attributes = [label_dir.join("zarr.json"), label_dir.join(".zattrs")]
         .into_iter()
         .filter_map(|path| std::fs::read(path).ok())
@@ -130,12 +130,12 @@ type GraphSlot = Arc<Mutex<Option<Arc<RegionGraph>>>>;
 /// Region graphs by file. Each has its own lock, so loading one (seconds for gigabytes) does
 /// not block another layer; a changed file (size or mtime) is reloaded on next use.
 #[derive(Clone, Default)]
-pub(super) struct RegionGraphCache {
+pub(in crate::features::store) struct RegionGraphCache {
     slots: Arc<Mutex<HashMap<PathBuf, GraphSlot>>>,
 }
 
 impl RegionGraphCache {
-    pub(super) fn remove_roots(
+    pub(in crate::features::store) fn remove_roots(
         &self,
         roots: &std::collections::HashSet<PathBuf>,
     ) -> Result<(), String> {
@@ -198,7 +198,17 @@ fn invalid(message: impl Into<String>) -> ngff_label_map::Error {
     ngff_label_map::Error::Invalid(message.into())
 }
 
-impl FeatureStore {
+pub(crate) struct SegmentMapFeatures<'a> {
+    store: &'a FeatureStore,
+}
+
+impl<'a> SegmentMapFeatures<'a> {
+    pub(in crate::features::store) fn new(store: &'a FeatureStore) -> Self {
+        Self { store }
+    }
+}
+
+impl SegmentMapFeatures<'_> {
     /// Paint a fragment partition by collecting the exact stored fragments under one continuous
     /// brush path and assigning them in one append-only map transaction.
     pub fn paint_fragments(
@@ -297,7 +307,7 @@ impl FeatureStore {
         let bounds = pixel_bounds(&pixels).ok_or("the brush lies outside the label")?;
         let width = bounds.max[0] - bounds.min[0];
         let height = bounds.max[1] - bounds.min[1];
-        let (stored, stored_width, _) = super::discovery::read_label_plane_region(
+        let (stored, stored_width, _) = super::super::super::discovery::read_label_plane_region(
             &label,
             0,
             request.plane,
@@ -404,15 +414,19 @@ impl FeatureStore {
             ],
             request.timepoint,
         )?;
-        let sampled = self.dense_label_edits.value(
-            self,
+        let sampled = self.store.labels.dense_edits.value(
+            self.store,
             root,
             label,
             request.timepoint,
             request.sample_xyz,
             sample_base,
         )?;
-        let current_revision = self.dense_label_edits.revision(self, root, label)?;
+        let current_revision = self
+            .store
+            .labels
+            .dense_edits
+            .revision(self.store, root, label)?;
         if current_revision != request.expected_revision {
             return Err(format!(
                 "revision conflict: expected {}, current {current_revision}",
@@ -446,7 +460,7 @@ impl FeatureStore {
         );
         let bounds = pixel_bounds(&pixels).ok_or("the brush lies outside the label")?;
         let size = [bounds.max[0] - bounds.min[0], bounds.max[1] - bounds.min[1]];
-        let (base, width, _) = super::discovery::read_label_plane_region(
+        let (base, width, _) = super::super::super::discovery::read_label_plane_region(
             label,
             0,
             request.plane,
@@ -458,8 +472,8 @@ impl FeatureStore {
             request.timepoint,
         )?;
         let mut current = base.clone();
-        self.dense_label_edits.apply_plane(
-            self,
+        self.store.labels.dense_edits.apply_plane(
+            self.store,
             root,
             label,
             request.plane,
@@ -494,9 +508,13 @@ impl FeatureStore {
                 target,
             ));
         }
-        let (revision, changed) =
-            self.dense_label_edits
-                .commit(self, root, label, request.expected_revision, &edits)?;
+        let (revision, changed) = self.store.labels.dense_edits.commit(
+            self.store,
+            root,
+            label,
+            request.expected_revision,
+            &edits,
+        )?;
         let min = plane.point_to_xyz(bounds.min, request.cut);
         let max = plane
             .point_to_xyz([bounds.max[0] - 1, bounds.max[1] - 1], request.cut)
@@ -524,14 +542,14 @@ impl FeatureStore {
         if entity.id.timepoint.is_some_and(|time| time != timepoint) {
             return Err("the locked target belongs to another timepoint".into());
         }
-        let data = self.dataset(root)?;
+        let data = self.store.dataset(root)?;
         let authoritative = data
             .labels
             .iter()
             .find(|item| item.name == label.name)
             .ok_or("unknown label layer")?;
         let resolver = super::LabelIdentityResolver {
-            store: self,
+            store: self.store,
             root,
             data: &data,
             label: authoritative,
@@ -561,9 +579,9 @@ impl FeatureStore {
 
     /// The writable location in the state root (when configured).
     fn state_segment_map(&self, root: &Path, label: &LabelLayer) -> Option<SegmentMapStore> {
-        self.state_dataset_dir(root).map(|dir| {
+        self.store.state_dataset_dir(root).map(|dir| {
             SegmentMapStore::new(
-                dir.join(Self::label_review_name(&label.name))
+                dir.join(FeatureStore::label_review_name(&label.name))
                     .join(store::DEFAULT_DIR),
             )
         })
@@ -585,7 +603,7 @@ impl FeatureStore {
     }
 
     /// Run `f` on the label's current segment map; `None` when it has none.
-    pub(super) fn with_segment_map<R>(
+    pub(in crate::features) fn with_segment_map<R>(
         &self,
         root: &Path,
         label: &LabelLayer,
@@ -594,7 +612,7 @@ impl FeatureStore {
         let Some((store, _)) = self.active_segment_map(root, label) else {
             return Ok(None);
         };
-        let slot = self.segment_maps.slot(root, &label.name)?;
+        let slot = self.store.labels.segment_maps.slot(root, &label.name)?;
         let mut cached = slot.lock().map_err(|_| "segment map lock was poisoned")?;
         let loaded = Self::current(&mut cached, &store)?;
         Ok(Some(f(loaded)))
@@ -622,8 +640,9 @@ impl FeatureStore {
     }
 
     fn label_layer(&self, root: &Path, name: &str) -> Result<LabelLayer, String> {
-        Self::validate_feature_name(name)?;
-        self.dataset(root)?
+        FeatureStore::validate_feature_name(name)?;
+        self.store
+            .dataset(root)?
             .labels
             .iter()
             .find(|label| label.name == name)
@@ -639,7 +658,10 @@ impl FeatureStore {
             Self::status_of(loaded.state(), storage.unwrap_or("none"), region_graph)
         })?;
         let dense_status = if status.is_none() {
-            self.dense_label_edits.status(self, root, &label)?
+            self.store
+                .labels
+                .dense_edits
+                .status(self.store, root, &label)?
         } else {
             (0, false, false)
         };
@@ -722,7 +744,7 @@ impl FeatureStore {
     ) -> Result<SegmentMapEditResponse, String> {
         let label = self.label_layer(root, name)?;
         let (store, storage) = self.writable_segment_map(root, &label)?;
-        let slot = self.segment_maps.slot(root, &label.name)?;
+        let slot = self.store.labels.segment_maps.slot(root, &label.name)?;
         let mut cached = slot.lock().map_err(|_| "segment map lock was poisoned")?;
         let loaded = Self::current(&mut cached, &store)?;
         let record = store
@@ -771,8 +793,10 @@ impl FeatureStore {
         redo: bool,
     ) -> Result<SegmentMapEditResponse, String> {
         let (revision, changed) = self
-            .dense_label_edits
-            .history(self, root, label, expected, redo)?;
+            .store
+            .labels
+            .dense_edits
+            .history(self.store, root, label, expected, redo)?;
         let status = self.segment_map_status(root, &label.name)?;
         Ok(SegmentMapEditResponse {
             edit: SegmentMapEdit {
@@ -797,7 +821,8 @@ impl FeatureStore {
         if x >= shape[0] || y >= shape[1] || z >= shape[2] {
             return Err(format!("voxel [{z}, {y}, {x}] lies outside the label"));
         }
-        let (values, _, _) = super::discovery::read_label_region(label, 0, x, y, 1, 1, z, t)?;
+        let (values, _, _) =
+            super::super::super::discovery::read_label_region(label, 0, x, y, 1, 1, z, t)?;
         Ok(values[0])
     }
 
@@ -873,7 +898,7 @@ impl FeatureStore {
         if seeds_a.is_empty() || seeds_b.is_empty() {
             return Err("a split needs at least one seed on each side".into());
         }
-        let graph = self.region_graphs.get(&graph_path)?;
+        let graph = self.store.labels.region_graphs.get(&graph_path)?;
         let graph_max = u64::from(graph.index.max_label());
         let mut outcome = None;
         let response = self.edit_segment_map(
@@ -945,7 +970,7 @@ impl FeatureStore {
             return Err("background cannot be detached".into());
         }
         let graph_max = match &label.region_graph {
-            Some(path) => u64::from(self.region_graphs.get(path)?.index.max_label()),
+            Some(path) => u64::from(self.store.labels.region_graphs.get(path)?.index.max_label()),
             None => 0,
         };
         self.edit_segment_map(root, name, request.expected_revision, author, |state| {
@@ -987,7 +1012,9 @@ impl FeatureStore {
             .and_then(|_| store::write_attribute(&label.root, store::DEFAULT_DIR))
             .map_err(|error| error.to_string())?;
         // The label's metadata now declares the map: rediscover so tiles and the manifest see it.
-        self.datasets
+        self.store
+            .catalog
+            .datasets
             .lock()
             .map_err(|_| "feature cache lock was poisoned")?
             .remove(&root.to_owned());
@@ -1105,6 +1132,7 @@ pub(crate) fn split_fixture() -> tempfile::TempDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::features::discovery::hashed_color;
     use newvolim_protocol::OrthogonalPlane;
 
     fn split(a: Vec<SeedRef>, b: Vec<SeedRef>, expected_revision: u64) -> SegmentSplitRequest {
@@ -1121,11 +1149,15 @@ mod tests {
     fn split_cuts_the_strong_membrane_and_redo_reapplies_it() {
         let root = split_fixture();
         let store = FeatureStore::default();
-        let status = store.segment_map_status(root.path(), "frag").unwrap();
+        let status = store
+            .segment_maps()
+            .segment_map_status(root.path(), "frag")
+            .unwrap();
         assert!(status.region_graph);
         assert!(store.manifest(root.path()).unwrap().labels[0].has_region_graph);
         assert_eq!(
             store
+                .segment_maps()
                 .segment_info(root.path(), "frag", 10)
                 .unwrap()
                 .fragment_count,
@@ -1133,6 +1165,7 @@ mod tests {
         );
         // seeds: fragment 1 by id, and the voxel z=0, y=0, x=6 (fragment 4)
         let response = store
+            .segment_maps()
             .split_segment(
                 root.path(),
                 "frag",
@@ -1154,6 +1187,7 @@ mod tests {
         assert_eq!(response.status.revision, 1);
         let at = |x, y| {
             store
+                .labels()
                 .inspect_label(root.path(), "frag", x, y, 0)
                 .unwrap()
                 .id
@@ -1161,6 +1195,7 @@ mod tests {
         assert_eq!((at(0, 0), at(3, 0), at(4, 0), at(7, 3)), (10, 10, 11, 11));
         // stale revision is a conflict
         let stale = store
+            .segment_maps()
             .split_segment(
                 root.path(),
                 "frag",
@@ -1171,6 +1206,7 @@ mod tests {
         assert!(stale.contains("revision conflict"), "{stale}");
         // seeds in different segments are refused
         let mixed = store
+            .segment_maps()
             .split_segment(
                 root.path(),
                 "frag",
@@ -1180,6 +1216,7 @@ mod tests {
             .unwrap_err();
         assert!(mixed.contains("belongs to segment 11"), "{mixed}");
         let undone = store
+            .segment_maps()
             .undo_segment_map(
                 root.path(),
                 "frag",
@@ -1192,6 +1229,7 @@ mod tests {
         assert!(undone.status.can_redo);
         assert_eq!(at(4, 0), 10);
         let redone = store
+            .segment_maps()
             .redo_segment_map(
                 root.path(),
                 "frag",
@@ -1211,6 +1249,7 @@ mod tests {
         let root = split_fixture();
         let store = FeatureStore::default();
         let response = store
+            .segment_maps()
             .detach_fragment(
                 root.path(),
                 "frag",
@@ -1226,15 +1265,20 @@ mod tests {
         assert_eq!(response.edit.segments, vec![11]);
         let at = |x, y| {
             store
+                .labels()
                 .inspect_label(root.path(), "frag", x, y, 0)
                 .unwrap()
                 .id
         };
         assert_eq!((at(1, 1), at(2, 1), at(4, 1)), (10, 11, 10));
-        let info = store.segment_info(root.path(), "frag", 11).unwrap();
+        let info = store
+            .segment_maps()
+            .segment_info(root.path(), "frag", 11)
+            .unwrap();
         assert_eq!((info.fragment_count, info.fragments), (1, vec![2]));
         // a lone fragment cannot be detached from itself
         let alone = store
+            .segment_maps()
             .detach_fragment(
                 root.path(),
                 "frag",
@@ -1283,6 +1327,7 @@ mod tests {
         height: u32,
     ) -> Vec<[u8; 4]> {
         let frame = store
+            .labels()
             .label_plane_rgba_at(
                 root,
                 "frag",
@@ -1316,7 +1361,7 @@ mod tests {
         let root = fixture(true);
         let store = FeatureStore::default();
         let filled = rgba(&store, root.path(), false);
-        let colour = |id| super::super::hashed_color(id);
+        let colour = |id| hashed_color(id);
         assert_eq!(at(&filled, 0, 0), colour(10));
         assert_eq!(
             at(&filled, 5, 0),
@@ -1345,13 +1390,19 @@ mod tests {
     fn inspection_reports_fragment_and_segment() {
         let root = fixture(true);
         let store = FeatureStore::default();
-        let picked = store.inspect_label(root.path(), "frag", 4, 1, 0).unwrap();
+        let picked = store
+            .labels()
+            .inspect_label(root.path(), "frag", 4, 1, 0)
+            .unwrap();
         assert_eq!(
             (picked.id, picked.fragment, picked.segment_map_revision),
             (10, Some(2), Some(0))
         );
         let plain = fixture(false);
-        let picked = store.inspect_label(plain.path(), "frag", 4, 1, 0).unwrap();
+        let picked = store
+            .labels()
+            .inspect_label(plain.path(), "frag", 4, 1, 0)
+            .unwrap();
         assert_eq!((picked.id, picked.fragment), (2, None));
         let manifest = store.manifest(root.path()).unwrap();
         assert!(manifest.labels[0].has_segment_map);
@@ -1361,13 +1412,17 @@ mod tests {
     fn merge_conflict_and_undo_in_the_dataset_redraw_tiles() {
         let root = fixture(true);
         let store = FeatureStore::default();
-        let status = store.segment_map_status(root.path(), "frag").unwrap();
+        let status = store
+            .segment_maps()
+            .segment_map_status(root.path(), "frag")
+            .unwrap();
         assert_eq!(
             (status.present, status.revision, status.storage.as_str()),
             (true, 0, "dataset")
         );
         let before = rgba(&store, root.path(), true);
         let merged = store
+            .segment_maps()
             .merge_segments(
                 root.path(),
                 "frag",
@@ -1384,7 +1439,7 @@ mod tests {
         let survivor = merged.edit.segments[0];
         let after = rgba(&store, root.path(), false);
         assert_eq!(at(&after, 0, 3), at(&after, 5, 3));
-        assert_eq!(at(&after, 0, 3), super::super::hashed_color(survivor));
+        assert_eq!(at(&after, 0, 3), hashed_color(survivor));
         assert_ne!(
             rgba(&store, root.path(), true),
             before,
@@ -1392,6 +1447,7 @@ mod tests {
         );
         // A second client still at revision 0 is refused.
         let stale = store
+            .segment_maps()
             .merge_segments(
                 root.path(),
                 "frag",
@@ -1405,6 +1461,7 @@ mod tests {
             .unwrap_err();
         assert!(stale.contains("revision conflict"), "{stale}");
         let undone = store
+            .segment_maps()
             .undo_segment_map(
                 root.path(),
                 "frag",
@@ -1425,6 +1482,7 @@ mod tests {
         let fresh = FeatureStore::default();
         assert_eq!(
             fresh
+                .segment_maps()
                 .segment_map_status(root.path(), "frag")
                 .unwrap()
                 .revision,
@@ -1439,12 +1497,14 @@ mod tests {
         let store = FeatureStore::with_state_root(Some(state.path().to_owned()));
         assert_eq!(
             store
+                .segment_maps()
                 .segment_map_status(root.path(), "frag")
                 .unwrap()
                 .storage,
             "dataset"
         );
         store
+            .segment_maps()
             .merge_segments(
                 root.path(),
                 "frag",
@@ -1456,12 +1516,18 @@ mod tests {
                 None,
             )
             .unwrap();
-        let status = store.segment_map_status(root.path(), "frag").unwrap();
+        let status = store
+            .segment_maps()
+            .segment_map_status(root.path(), "frag")
+            .unwrap();
         assert_eq!((status.revision, status.storage.as_str()), (1, "state"));
         let dataset_log =
             std::fs::read(root.path().join("labels/frag/segment-map/edits.jsonl")).unwrap();
         assert!(dataset_log.is_empty(), "the dataset map is untouched");
-        let picked = store.inspect_label(root.path(), "frag", 0, 3, 0).unwrap();
+        let picked = store
+            .labels()
+            .inspect_label(root.path(), "frag", 0, 3, 0)
+            .unwrap();
         assert_eq!(
             picked.id, 10,
             "segment 20 merged into the larger segment 10"
@@ -1470,6 +1536,7 @@ mod tests {
         let plain = FeatureStore::default();
         assert_eq!(
             plain
+                .labels()
                 .inspect_label(root.path(), "frag", 0, 3, 0)
                 .unwrap()
                 .id,
@@ -1481,9 +1548,13 @@ mod tests {
     fn the_first_merge_on_a_plain_label_creates_its_map() {
         let root = fixture(false);
         let store = FeatureStore::default();
-        let status = store.segment_map_status(root.path(), "frag").unwrap();
+        let status = store
+            .segment_maps()
+            .segment_map_status(root.path(), "frag")
+            .unwrap();
         assert_eq!((status.present, status.storage.as_str()), (false, "none"));
         store
+            .segment_maps()
             .merge_segments(
                 root.path(),
                 "frag",
@@ -1499,9 +1570,13 @@ mod tests {
             .unwrap()
             .is_some());
         assert!(store.manifest(root.path()).unwrap().labels[0].has_segment_map);
-        let picked = store.inspect_label(root.path(), "frag", 5, 3, 0).unwrap();
+        let picked = store
+            .labels()
+            .inspect_label(root.path(), "frag", 5, 3, 0)
+            .unwrap();
         assert_eq!((picked.id, picked.fragment), (3, Some(4)));
         assert!(store
+            .segment_maps()
             .merge_segments(
                 root.path(),
                 "frag",

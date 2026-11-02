@@ -1,15 +1,44 @@
 #[cfg(test)]
-use super::super::{measurement_color, LabelReviewFilter, RelationKind};
-use super::{
-    decode_ids, open_staged_label, read_array_info, render_staged_label_plane_tile, Arc, BTreeMap,
-    CachedLabelArray, DomainId, EntityKey, FeatureStore, IdScope, IdentityResolver,
-    LabelIdentityResolver, LabelInspection, LabelLayer, LocalArrayReader, OrthogonalPlane, Path,
-    ScopedId,
-};
+use crate::features::logical_review_flags;
 #[cfg(test)]
-use super::{hashed_domain_color, logical_review_flags, BTreeSet, GateDefinition, HashMap};
+use crate::features::{discovery::measurement_color, LabelReviewFilter};
 
-impl FeatureStore {
+use std::{collections::BTreeMap, path::Path, sync::Arc};
+
+#[cfg(test)]
+use std::collections::{BTreeSet, HashMap};
+
+use newvolim_io::{read_array_info, LocalArrayReader};
+#[cfg(test)]
+use newvolim_protocol::GateDefinition;
+use newvolim_protocol::{LabelInspection, OrthogonalPlane};
+#[cfg(test)]
+use ngff_label_map::RelationKind;
+use ngff_label_map::{DomainId, EntityKey, IdScope, IdentityResolver, ScopedId};
+
+#[cfg(test)]
+use crate::features::discovery::hashed_domain_color;
+use crate::features::store::FeatureStore;
+use crate::features::{
+    discovery::{decode_ids, open_staged_label},
+    render_staged_label_plane_tile, LabelIdentityResolver, LabelLayer,
+};
+use state::CachedLabelArray;
+
+pub(in crate::features) mod segment_map;
+pub(super) mod state;
+
+pub(crate) struct LabelFeatures<'a> {
+    store: &'a FeatureStore,
+}
+
+impl<'a> LabelFeatures<'a> {
+    pub(super) fn new(store: &'a FeatureStore) -> Self {
+        Self { store }
+    }
+}
+
+impl LabelFeatures<'_> {
     #[cfg(test)]
     pub fn label_tile(
         &self,
@@ -155,7 +184,7 @@ impl FeatureStore {
         t: u32,
         color_domain: Option<&DomainId>,
     ) -> Result<newvolim_protocol::BinaryLabelTile, String> {
-        let data = self.dataset(root)?;
+        let data = self.store.dataset(root)?;
         let label = data
             .labels
             .iter()
@@ -189,8 +218,8 @@ impl FeatureStore {
             t,
         )?;
         if label.segment_map.is_none() && label.region_graph.is_none() {
-            self.dense_label_edits.apply_plane(
-                self,
+            self.store.labels.dense_edits.apply_plane(
+                self.store,
                 root,
                 label,
                 plane,
@@ -203,7 +232,7 @@ impl FeatureStore {
             )?;
         }
         let resolver = LabelIdentityResolver {
-            store: self,
+            store: self.store,
             root,
             data: &data,
             label,
@@ -233,7 +262,7 @@ impl FeatureStore {
     /// between two fragments of one segment.
     #[allow(clippy::too_many_arguments)]
     #[cfg(test)]
-    pub(in super::super) fn label_plane_rgba_at(
+    pub(in crate::features) fn label_plane_rgba_at(
         &self,
         root: &Path,
         name: &str,
@@ -253,14 +282,14 @@ impl FeatureStore {
         review_filter: Option<(&str, bool, Option<&GateDefinition>, Option<&GateDefinition>)>,
         color_domain: Option<&DomainId>,
     ) -> Result<palace_png::RgbaFrame, String> {
-        let data = self.dataset(root)?;
+        let data = self.store.dataset(root)?;
         let label = data
             .labels
             .iter()
             .find(|item| item.name == name)
             .ok_or("unknown label layer")?;
         let identity_resolver = LabelIdentityResolver {
-            store: self,
+            store: self.store,
             root,
             data: &data,
             label,
@@ -318,8 +347,8 @@ impl FeatureStore {
             t,
         )?;
         if label.segment_map.is_none() && label.region_graph.is_none() {
-            self.dense_label_edits.apply_plane(
-                self,
+            self.store.labels.dense_edits.apply_plane(
+                self.store,
                 root,
                 label,
                 plane,
@@ -345,9 +374,11 @@ impl FeatureStore {
                 == RelationKind::Partition
             && label.scoped_relations.is_empty();
         if is_legacy_partition {
-            self.with_segment_map(root, label, |map| {
-                ngff_label_map::remap_ids_in_place(&mut ids, &[map.map()])
-            })?;
+            self.store
+                .segment_maps()
+                .with_segment_map(root, label, |map| {
+                    ngff_label_map::remap_ids_in_place(&mut ids, &[map.map()])
+                })?;
         } else if stored_domain != display_domain {
             let mut displayed = HashMap::<u64, u64>::new();
             for id in &mut ids {
@@ -391,15 +422,19 @@ impl FeatureStore {
             .map(
                 |(name, toggled_only, gate, highlight_gate)| -> Result<_, String> {
                     if let Some(label_name) = name.strip_prefix("@label:") {
-                        let review =
-                            self.load_sparse_review(root, &Self::label_review_name(label_name))?;
+                        let review = self.store.load_sparse_review(
+                            root,
+                            &FeatureStore::label_review_name(label_name),
+                        )?;
                         return Ok(LabelReviewFilter::Labels(review, toggled_only));
                     }
-                    let table = Self::table(&data, name)?;
-                    let review = self.review(root, table)?;
-                    let gate = gate.map(|gate| Self::gate_mask(table, gate)).transpose()?;
+                    let table = FeatureStore::table(&data, name)?;
+                    let review = self.store.review(root, table)?;
+                    let gate = gate
+                        .map(|gate| FeatureStore::gate_mask(table, gate))
+                        .transpose()?;
                     let highlight_gate = highlight_gate
-                        .map(|gate| Self::gate_mask(table, gate))
+                        .map(|gate| FeatureStore::gate_mask(table, gate))
                         .transpose()?;
                     Ok(LabelReviewFilter::Objects(
                         table,
@@ -634,7 +669,7 @@ impl FeatureStore {
         z: u32,
         t: u32,
     ) -> Result<LabelInspection, String> {
-        let data = self.dataset(root)?;
+        let data = self.store.dataset(root)?;
         let label = data
             .labels
             .iter()
@@ -642,13 +677,15 @@ impl FeatureStore {
             .ok_or("unknown label layer")?;
         let (values, _, _) = self.read_label_region(label, 0, x, y, 1, 1, z, t)?;
         let fragment = if label.segment_map.is_none() && label.region_graph.is_none() {
-            self.dense_label_edits
-                .value(self, root, label, t, [x, y, z], values[0])?
+            self.store
+                .labels
+                .dense_edits
+                .value(self.store, root, label, t, [x, y, z], values[0])?
         } else {
             values[0]
         };
         let resolver = LabelIdentityResolver {
-            store: self,
+            store: self.store,
             root,
             data: &data,
             label,
@@ -675,7 +712,10 @@ impl FeatureStore {
             .as_ref()
             .map_or(0, |entity| entity.id.local_id);
         let atlas = label.properties.get(&id).or_else(|| data.atlas.get(&id));
-        let segment_map_revision = self.with_segment_map(root, label, |map| map.revision())?;
+        let segment_map_revision =
+            self.store
+                .segment_maps()
+                .with_segment_map(root, label, |map| map.revision())?;
         let mut related_entities = BTreeMap::new();
         if let Some(display) = display_entity.clone() {
             for (domain, description) in &metadata.domains {
@@ -708,7 +748,7 @@ impl FeatureStore {
         })
     }
 
-    pub(in super::super) fn label_array(
+    pub(in crate::features) fn label_array(
         &self,
         label: &LabelLayer,
         level: usize,
@@ -716,7 +756,9 @@ impl FeatureStore {
         let path = label.paths[level].clone();
         let key = (label.root.clone(), path.clone());
         if let Some(array) = self
-            .label_arrays
+            .store
+            .labels
+            .arrays
             .lock()
             .map_err(|_| "label array cache lock was poisoned")?
             .get_cloned(&key)
@@ -728,7 +770,9 @@ impl FeatureStore {
             reader: LocalArrayReader::open(&label.root, &path)?,
         });
         let mut arrays = self
-            .label_arrays
+            .store
+            .labels
+            .arrays
             .lock()
             .map_err(|_| "label array cache lock was poisoned")?;
         if let Some(existing) = arrays.get_cloned(&key) {
@@ -739,7 +783,7 @@ impl FeatureStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(in super::super) fn read_label_plane_region(
+    pub(in crate::features) fn read_label_plane_region(
         &self,
         label: &LabelLayer,
         level: usize,
@@ -782,7 +826,7 @@ impl FeatureStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(in super::super) fn read_label_region(
+    pub(in crate::features) fn read_label_region(
         &self,
         label: &LabelLayer,
         level: usize,

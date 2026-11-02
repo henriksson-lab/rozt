@@ -1,6 +1,7 @@
+use crate::features::store::FeatureStore;
 use crate::{
-    endpoints, scoped_blocking, AppState, AxumPath, CanonicalApiError, FeatureStore, Json, Path,
-    Query, State, StatusCode,
+    endpoints, scoped_blocking, AppState, AxumPath, CanonicalApiError, Json, Path, Query, State,
+    StatusCode,
 };
 use newvolim_protocol as tracking;
 use newvolim_protocol as features;
@@ -49,7 +50,7 @@ pub(crate) async fn dataset_tracking_track(
     }): AxumPath<endpoints::DatasetTrackPath>,
 ) -> Result<Json<tracking::TrackDetail>, CanonicalApiError> {
     tracking_call(state, dataset, true, move |features, root| {
-        features.tracking_track(root, &objects, track)
+        features.tracking().tracking_track(root, &objects, track)
     })
     .await
 }
@@ -77,7 +78,9 @@ pub(crate) async fn dataset_tracking_lineage(
     Query(query): Query<newvolim_protocol::TrackingLineageQuery>,
 ) -> Result<Json<tracking::LineageResponse>, CanonicalApiError> {
     tracking_call(state, dataset, true, move |features, root| {
-        features.tracking_lineage(root, &objects, track, query.up, query.down)
+        features
+            .tracking()
+            .tracking_lineage(root, &objects, track, query.up, query.down)
     })
     .await
 }
@@ -89,7 +92,7 @@ pub(crate) async fn dataset_lineage_annotations(
     >,
 ) -> Result<Json<newvolim_protocol::LineageAnnotationSnapshot>, CanonicalApiError> {
     tracking_call(state, dataset, false, move |features, root| {
-        features.lineage_annotations(root, &objects)
+        features.tracking().lineage_annotations(root, &objects)
     })
     .await
 }
@@ -103,23 +106,27 @@ pub(crate) async fn mutate_dataset_lineage_annotations(
 ) -> Result<Json<newvolim_protocol::LineageAnnotationSnapshot>, CanonicalApiError> {
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
-    scoped_blocking(move || features.mutate_lineage_annotations(&root, &objects, request))
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "lineage annotation task failed".into(),
-            )
-        })?
-        .map(Json)
-        .map_err(|message| {
-            let status = if message.starts_with("revision conflict:") {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            (status, message).into()
-        })
+    scoped_blocking(move || {
+        features
+            .tracking()
+            .mutate_lineage_annotations(&root, &objects, request)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "lineage annotation task failed".into(),
+        )
+    })?
+    .map(Json)
+    .map_err(|message| {
+        let status = if message.starts_with("revision conflict:") {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        (status, message).into()
+    })
 }
 
 pub(crate) async fn dataset_tracking_overview(
@@ -130,7 +137,7 @@ pub(crate) async fn dataset_tracking_overview(
     Query(query): Query<newvolim_protocol::TrackingOverviewQuery>,
 ) -> Result<Json<Vec<tracking::LineageComponent>>, CanonicalApiError> {
     tracking_call(state, dataset, false, move |features, root| {
-        features.tracking_overview(
+        features.tracking().tracking_overview(
             root,
             &objects,
             query.min_branches,
@@ -151,7 +158,7 @@ pub(crate) async fn dataset_tracking_resolve(
     }): AxumPath<endpoints::DatasetTrackingObjectPath>,
 ) -> Result<Json<tracking::ResolvedTrackingObject>, CanonicalApiError> {
     tracking_call(state, dataset, true, move |features, root| {
-        features.tracking_resolve(root, &objects, id)
+        features.tracking().tracking_resolve(root, &objects, id)
     })
     .await
 }
@@ -189,7 +196,7 @@ pub(crate) async fn dataset_tracking_trails(
         .transpose()
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     tracking_call(state, dataset, false, move |features, root| {
-        features.tracking_trails(
+        features.tracking().tracking_trails(
             root,
             &objects,
             query.t,
@@ -221,7 +228,9 @@ pub(crate) async fn dataset_tracking_series(
         )));
     }
     tracking_call(state, dataset, false, move |features, root| {
-        features.tracking_series(root, &objects, &tracks, &query.column)
+        features
+            .tracking()
+            .tracking_series(root, &objects, &tracks, &query.column)
     })
     .await
 }
@@ -247,7 +256,12 @@ pub(crate) async fn dataset_tracking_series_batch(
             .map(|column| {
                 Ok(features::FeatureSeries {
                     column: column.clone(),
-                    lines: features.tracking_series(root, &objects, &query.tracks, column)?,
+                    lines: features.tracking().tracking_series(
+                        root,
+                        &objects,
+                        &query.tracks,
+                        column,
+                    )?,
                 })
             })
             .collect()
@@ -272,7 +286,7 @@ pub(crate) async fn dataset_tracking_band(
     ];
     let gate = query.gate.map(|value| value.0);
     tracking_call(state, dataset, false, move |features, root| {
-        features.tracking_band(
+        features.tracking().tracking_band(
             root,
             &objects,
             &query.column,

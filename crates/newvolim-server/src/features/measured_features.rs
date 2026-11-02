@@ -274,6 +274,7 @@ mod tests {
             "Green total"
         );
         let lines = store
+            .tracking()
             .tracking_series(root.path(), "cells", &[1, 3], "fluorescence::green_sum")
             .unwrap();
         assert_eq!(

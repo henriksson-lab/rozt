@@ -90,7 +90,7 @@ pub(crate) async fn dataset_label_plane_ids(
         if summary.content_revision != authority.content_revision {
             return Err("label content revision changed; refresh the layer".into());
         }
-        features.label_plane_id_tile_at(
+        features.labels().label_plane_id_tile_at(
             &root,
             &label,
             plane,
@@ -146,7 +146,9 @@ pub(crate) async fn dataset_label_value(
     let root = state.resolve_features(&dataset)?;
     let features = state.features.clone();
     scoped_blocking(move || {
-        features.inspect_label_at(&root, &label, query.x, query.y, query.z, query.t)
+        features
+            .labels()
+            .inspect_label_at(&root, &label, query.x, query.y, query.z, query.t)
     })
     .await
     .map_err(|_| {
@@ -176,7 +178,7 @@ pub(crate) async fn dataset_objects(
     ];
     let gate = query.gate.map(|value| value.0);
     scoped_blocking(move || {
-        features.query_objects_filtered(
+        features.tracking().query_objects_filtered(
             &root,
             &objects,
             bounds,
