@@ -1,13 +1,11 @@
-use std::path::{Path, PathBuf};
+use std::{
+    io::BufReader,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    catalog::discovery::{
-        facts_declare_multiscales, facts_declare_overlay, facts_overlay_source, read_group_facts,
-    },
-    plates::model::PlateRecord,
-};
+use crate::plates::model::PlateRecord;
 
 /// Everything discoverable during one filesystem pass. Paths, rather than browser IDs, are
 /// cached so naming and authorization remain deterministic when configuration changes.
@@ -69,6 +67,81 @@ pub(crate) enum NgffNodeKind {
 }
 
 pub(crate) struct NgffNodeClassifier;
+
+pub(crate) fn read_group_facts(
+    directory: &Path,
+) -> Result<Option<GroupFacts>, Box<dyn std::error::Error>> {
+    for (file, nested) in [("zarr.json", true), (".zattrs", false)] {
+        let path = directory.join(file);
+        if !path.is_file() {
+            continue;
+        }
+        let document: serde_json::Value =
+            serde_json::from_reader(BufReader::new(std::fs::File::open(path)?))?;
+        let node_type = document
+            .get("node_type")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let attributes = if nested {
+            document
+                .get("attributes")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null)
+        } else {
+            document
+        };
+        return Ok(Some(GroupFacts {
+            attributes,
+            node_type,
+        }));
+    }
+    Ok(None)
+}
+
+pub(crate) fn facts_declare_multiscales(facts: &GroupFacts) -> bool {
+    facts
+        .attributes
+        .get("multiscales")
+        .or_else(|| {
+            facts
+                .attributes
+                .get("ome")
+                .and_then(|ome| ome.get("multiscales"))
+        })
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|items| !items.is_empty())
+}
+
+pub(crate) fn facts_declare_overlay(facts: &GroupFacts) -> bool {
+    facts
+        .attributes
+        .get("overlay")
+        .and_then(|overlay| overlay.get("version"))
+        .and_then(serde_json::Value::as_u64)
+        == Some(1)
+}
+
+pub(crate) fn facts_overlay_source(directory: &Path, facts: &GroupFacts) -> Option<PathBuf> {
+    let overlay = facts.attributes.get("overlay")?;
+    if overlay.get("version").and_then(serde_json::Value::as_u64) != Some(1) {
+        return None;
+    }
+    let source = PathBuf::from(overlay.get("source")?.as_str()?);
+    let source = if source.is_absolute() {
+        source
+    } else {
+        directory.join(source)
+    };
+    source.canonicalize().ok()
+}
+
+pub(crate) fn is_dataset_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
 
 impl NgffNodeClassifier {
     pub(crate) fn classify(

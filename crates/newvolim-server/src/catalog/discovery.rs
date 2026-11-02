@@ -1,6 +1,5 @@
 use std::{
     collections::{HashMap, HashSet},
-    io::BufReader,
     path::{Component, Path, PathBuf},
     sync::{atomic::Ordering, Mutex},
 };
@@ -13,13 +12,13 @@ use sha2::Sha256;
 use crate::{
     catalog::{
         index::CatalogIndex,
+        metadata_summary::catalog_metadata,
         model::{
-            DiscoveredOverlay, GroupFacts, NgffNodeClassifier, NgffNodeKind,
-            UnifiedCatalogDiscovery,
+            DiscoveredOverlay, NgffNodeClassifier, NgffNodeKind, UnifiedCatalogDiscovery,
+            is_dataset_name,
         },
     },
     config::{CatalogSourceConfig, RegistryConfig},
-    dataset::metadata::catalog_metadata,
     dataset_identity, image_group,
     jobs::store::model::JobOutputRoot,
     plates::model::{PlateCatalog, PlateRecord},
@@ -441,73 +440,6 @@ pub(crate) fn parse_job_output_roots(
         });
     }
     Ok(roots)
-}
-
-pub(crate) fn read_group_facts(
-    directory: &Path,
-) -> Result<Option<GroupFacts>, Box<dyn std::error::Error>> {
-    for (file, nested) in [("zarr.json", true), (".zattrs", false)] {
-        let path = directory.join(file);
-        if !path.is_file() {
-            continue;
-        }
-        let document: serde_json::Value =
-            serde_json::from_reader(BufReader::new(std::fs::File::open(path)?))?;
-        let node_type = document
-            .get("node_type")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
-        let attributes = if nested {
-            document
-                .get("attributes")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null)
-        } else {
-            document
-        };
-        return Ok(Some(GroupFacts {
-            attributes,
-            node_type,
-        }));
-    }
-    Ok(None)
-}
-
-pub(crate) fn facts_declare_multiscales(facts: &GroupFacts) -> bool {
-    facts
-        .attributes
-        .get("multiscales")
-        .or_else(|| {
-            facts
-                .attributes
-                .get("ome")
-                .and_then(|ome| ome.get("multiscales"))
-        })
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|items| !items.is_empty())
-}
-
-pub(crate) fn facts_declare_overlay(facts: &GroupFacts) -> bool {
-    facts
-        .attributes
-        .get("overlay")
-        .and_then(|overlay| overlay.get("version"))
-        .and_then(serde_json::Value::as_u64)
-        == Some(1)
-}
-
-pub(crate) fn facts_overlay_source(directory: &Path, facts: &GroupFacts) -> Option<PathBuf> {
-    let overlay = facts.attributes.get("overlay")?;
-    if overlay.get("version").and_then(serde_json::Value::as_u64) != Some(1) {
-        return None;
-    }
-    let source = PathBuf::from(overlay.get("source")?.as_str()?);
-    let source = if source.is_absolute() {
-        source
-    } else {
-        directory.join(source)
-    };
-    source.canonicalize().ok()
 }
 
 fn plate_record_from_metadata(
@@ -1006,14 +938,6 @@ fn stable_dataset_name(source: &str) -> String {
         (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
     });
     format!("{}-{hash:08x}", &name[..47], hash = hash as u32)
-}
-
-pub(crate) fn is_dataset_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
 pub(crate) fn zarr_asset_path(root: &Path, asset: &str) -> Result<PathBuf, String> {

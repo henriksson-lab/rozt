@@ -132,34 +132,6 @@ pub(crate) fn resolved_image_group(root: &Path) -> Result<PathBuf, String> {
     blockflow::ome_zarr::resolve_ome_image_group(root).map_err(|error| error.to_string())
 }
 
-pub(crate) fn catalog_metadata(root: &Path) -> DatasetCatalogMetadata {
-    let loaded = (|| -> Result<DatasetCatalogMetadata, String> {
-        let image_group = resolved_image_group(root)?;
-        let snapshot = blockflow::image_metadata::read_image_metadata(&image_group)
-            .map_err(|error| error.to_string())?;
-        let metadata_path = if image_group.join("zarr.json").is_file() {
-            image_group.join("zarr.json")
-        } else {
-            image_group.join(".zattrs")
-        };
-        let writable = std::fs::metadata(metadata_path)
-            .map(|metadata| !metadata.permissions().readonly())
-            .unwrap_or(false);
-        Ok(DatasetCatalogMetadata {
-            revision: snapshot.revision,
-            writable,
-            properties: protocol_metadata_document(snapshot.document).properties,
-            error: None,
-        })
-    })();
-    loaded.unwrap_or_else(|error| DatasetCatalogMetadata {
-        revision: String::new(),
-        writable: false,
-        properties: BTreeMap::new(),
-        error: Some(error),
-    })
-}
-
 fn commit_catalog_metadata_updates(
     state: &AppState,
     updates: impl IntoIterator<Item = (String, DatasetCatalogMetadata)>,

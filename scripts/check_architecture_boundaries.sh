@@ -770,4 +770,39 @@ if rg -n 'crate::(dataset::scene|view_routes)' \
     status=1
 fi
 
+# NGFF node facts/name validation and catalog metadata summaries are data owners below discovery.
+# Lifecycle snapshot persistence may consume those owners but must not call back through discovery.
+if rg -n 'catalog::discovery' \
+    crates/newvolim-server/src/catalog/model.rs \
+    crates/newvolim-server/src/catalog/lifecycle/snapshot.rs >/dev/null; then
+    echo 'catalog model and snapshot persistence must not depend on discovery orchestration' >&2
+    status=1
+fi
+
+if rg -n 'dataset::metadata' \
+    crates/newvolim-server/src/catalog/discovery.rs >/dev/null; then
+    echo 'catalog discovery must consume lower metadata summaries, not dataset routes' >&2
+    status=1
+fi
+
+while IFS=: read -r source line content; do
+    case "$source" in
+        crates/newvolim-server/src/catalog/model.rs) continue ;;
+    esac
+    printf '%s:%s: NGFF classification helper escaped catalog/model.rs: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*(pub\([^)]*\)[[:space:]]+)?fn[[:space:]]+(read_group_facts|facts_declare_multiscales|facts_declare_overlay|facts_overlay_source|is_dataset_name)\b' \
+    crates/newvolim-server/src -g '*.rs' || true)
+
+while IFS=: read -r source line content; do
+    case "$source" in
+        crates/newvolim-server/src/catalog/metadata_summary.rs) continue ;;
+    esac
+    printf '%s:%s: catalog_metadata escaped catalog metadata owner: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '^[[:space:]]*(pub\([^)]*\)[[:space:]]+)?fn[[:space:]]+catalog_metadata\b' \
+    crates/newvolim-server/src -g '*.rs' || true)
+
 exit "$status"

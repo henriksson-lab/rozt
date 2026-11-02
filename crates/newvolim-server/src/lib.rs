@@ -379,7 +379,7 @@ use catalog::discovery::dataset_list_entries;
 #[cfg(test)]
 use catalog::discovery::discover_catalog_source;
 use catalog::discovery::hydrate_dataset_metadata;
-use catalog::discovery::is_dataset_name;
+use catalog::model::is_dataset_name;
 use catalog::discovery::parse_catalog_sources;
 use catalog::discovery::parse_dataset_registry;
 use catalog::discovery::parse_job_output_roots;
