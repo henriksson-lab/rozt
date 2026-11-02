@@ -5,6 +5,8 @@
 
 pub(in crate::app) mod analysis_store;
 pub(in crate::app) mod annotation_store;
+pub(in crate::app) mod browser_clipboard;
+pub(in crate::app) mod browser_gpu;
 pub(in crate::app) mod catalog_view_store;
 pub(in crate::app) mod dataset_resource_pool;
 pub(in crate::app) mod dataset_tab_session;

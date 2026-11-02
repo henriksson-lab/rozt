@@ -156,33 +156,6 @@ const INTERACTION_SCALE_BUCKETS: [f64; 6] = [0.20, 0.25, 1.0 / 3.0, 0.50, 2.0 / 
 /// One fifth of the old logarithmic 1.1× wheel step. Five detents now produce approximately the
 /// zoom change one detent produced before, while reciprocal in/out steps still cancel cleanly.
 
-#[wasm_bindgen]
-extern "C" {
-    /// `scene-webgpu.js`: one pass of the scene shader over packed inputs; resolves to
-    /// `{ output, requests }`.
-    #[wasm_bindgen(js_namespace = ["window", "newvolimSceneWebGpu"], js_name = dispatch, catch)]
-    async fn scene_webgpu_dispatch(
-        pages: js_sys::Array,
-        scene_data: js_sys::Uint32Array,
-        rays: js_sys::Uint32Array,
-        params: js_sys::Uint32Array,
-        request_capacity: u32,
-        output_words: u32,
-        workgroups: u32,
-    ) -> Result<JsValue, JsValue>;
-    /// `scene-webgpu.js`: blit RGBA bytes to the canvas.
-    #[wasm_bindgen(js_namespace = ["window", "newvolimSceneWebGpu"], js_name = present, catch)]
-    async fn scene_webgpu_present(
-        canvas: &web_sys::HtmlCanvasElement,
-        rgba: js_sys::Uint8ClampedArray,
-        width: u32,
-        height: u32,
-    ) -> Result<(), JsValue>;
-}
-
-/// The chunk cache the browser renderer keeps across camera moves: 64 M words, 256 MiB.
-const CHUNK_CACHE_WORDS: usize = 64 * 1024 * 1024;
-const RAW_CHUNK_CACHE_BYTES: usize = 256 * 1024 * 1024;
 // Start with four centre-first fragments so a cold pane obtains useful pixels promptly, then
 // amortize HTTP/session/packing overhead over a larger bulk request. A fixed tiny batch made a
 // 50-chunk side plane pay the route overhead 13 times; a fixed large batch delayed first paint.
@@ -201,127 +174,6 @@ impl AnnotationTool {
 mod tool_icon;
 
 pub use core::Camera;
-
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-#[serde(tag = "view", rename_all = "camelCase", deny_unknown_fields)]
-enum ClipboardViewPosition {
-    #[serde(rename = "2d")]
-    TwoD {
-        plane: Plane,
-        focus: [f64; 3],
-        zoom: f64,
-        timepoint: u32,
-    },
-    #[serde(rename = "3d")]
-    ThreeD {
-        focus: [f64; 3],
-        zoom: f32,
-        orientation: [f32; 4],
-        roll_degrees: f32,
-        timepoint: u32,
-    },
-}
-
-fn js_message(value: JsValue) -> String {
-    value.as_string().unwrap_or_else(|| format!("{value:?}"))
-}
-
-async fn write_browser_clipboard(text: &str) -> Result<(), String> {
-    let window = web_sys::window().ok_or_else(|| "browser window is unavailable".to_owned())?;
-    let navigator = js_sys::Reflect::get(window.as_ref(), &JsValue::from_str("navigator"))
-        .map_err(js_message)?;
-    let clipboard =
-        js_sys::Reflect::get(&navigator, &JsValue::from_str("clipboard")).map_err(js_message)?;
-    if clipboard.is_null() || clipboard.is_undefined() {
-        return Err("browser clipboard is unavailable".into());
-    }
-    let method = js_sys::Reflect::get(&clipboard, &JsValue::from_str("writeText"))
-        .map_err(js_message)?
-        .dyn_into::<js_sys::Function>()
-        .map_err(|_| "browser clipboard cannot write text".to_owned())?;
-    let promise = method
-        .call1(&clipboard, &JsValue::from_str(text))
-        .map_err(js_message)?
-        .dyn_into::<js_sys::Promise>()
-        .map_err(|_| "browser clipboard write did not return a promise".to_owned())?;
-    wasm_bindgen_futures::JsFuture::from(promise)
-        .await
-        .map_err(js_message)?;
-    Ok(())
-}
-
-/// Compatibility path for plain-HTTP deployments where the modern Clipboard API is deliberately
-/// unavailable. The temporary textarea is selected only for the duration of `execCommand`; the
-/// user never has to select or copy the JSON manually.
-fn write_legacy_browser_clipboard(text: &str) -> Result<(), String> {
-    let document = web_sys::window()
-        .and_then(|window| window.document())
-        .ok_or_else(|| "browser document is unavailable".to_owned())?;
-    let textarea = document
-        .create_element("textarea")
-        .map_err(js_message)?
-        .dyn_into::<web_sys::HtmlTextAreaElement>()
-        .map_err(|_| "could not create clipboard field".to_owned())?;
-    textarea.set_value(text);
-    textarea.set_attribute("readonly", "").map_err(js_message)?;
-    textarea
-        .set_attribute(
-            "style",
-            "position:fixed;left:-10000px;top:0;width:1px;height:1px;opacity:0",
-        )
-        .map_err(js_message)?;
-    let body = document
-        .body()
-        .ok_or_else(|| "browser document has no body".to_owned())?;
-    body.append_child(&textarea).map_err(js_message)?;
-    textarea.select();
-    let copied = document
-        .dyn_into::<web_sys::HtmlDocument>()
-        .map_err(|_| "browser does not expose clipboard compatibility support".to_owned())?
-        .exec_command("copy")
-        .map_err(js_message);
-    textarea.remove();
-    match copied {
-        Ok(true) => Ok(()),
-        Ok(false) => Err("browser refused clipboard access".into()),
-        Err(message) => Err(message),
-    }
-}
-
-async fn read_browser_clipboard() -> Result<String, String> {
-    let window = web_sys::window().ok_or_else(|| "browser window is unavailable".to_owned())?;
-    let navigator = js_sys::Reflect::get(window.as_ref(), &JsValue::from_str("navigator"))
-        .map_err(js_message)?;
-    let clipboard =
-        js_sys::Reflect::get(&navigator, &JsValue::from_str("clipboard")).map_err(js_message)?;
-    if clipboard.is_null() || clipboard.is_undefined() {
-        return Err("browser clipboard is unavailable".into());
-    }
-    let method = js_sys::Reflect::get(&clipboard, &JsValue::from_str("readText"))
-        .map_err(js_message)?
-        .dyn_into::<js_sys::Function>()
-        .map_err(|_| "browser clipboard cannot read text".to_owned())?;
-    let promise = method
-        .call0(&clipboard)
-        .map_err(js_message)?
-        .dyn_into::<js_sys::Promise>()
-        .map_err(|_| "browser clipboard read did not return a promise".to_owned())?;
-    wasm_bindgen_futures::JsFuture::from(promise)
-        .await
-        .map_err(js_message)?
-        .as_string()
-        .ok_or_else(|| "browser clipboard did not contain text".to_owned())
-}
-
-async fn read_view_position_text() -> Result<Option<String>, String> {
-    match read_browser_clipboard().await {
-        Ok(text) => Ok(Some(text)),
-        Err(_) => web_sys::window()
-            .ok_or_else(|| "browser window is unavailable".to_owned())?
-            .prompt_with_message("Paste one-line ROZT view JSON")
-            .map_err(js_message),
-    }
-}
 
 /// Rotate a physical XYZ vector by the camera's XYZW orientation.
 fn rotate_xyz(quaternion: [f32; 4], vector: [f32; 3]) -> [f32; 3] {
@@ -355,19 +207,6 @@ use object_ui_state::{
 use object_ui_state::{object_supports_cut, selected_object_id};
 
 pub use measurement_ui_state::MeasurementUiState;
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct DatasetResourceKey {
-    authority: crate::dataset_workspace::DatasetAuthority,
-}
-
-#[derive(Clone)]
-struct DatasetResource {
-    descriptor: Option<DatasetImageDescriptor>,
-    raw_chunks: RawChunkCache,
-    label_tiles: RawLabelTileCache,
-    source_plans: RawSourcePlanCache,
-}
 
 use application::session;
 use core::render_identity;
@@ -406,71 +245,6 @@ fn saved_grid_split_ratio() -> [f64; 2] {
 
 use core::job_support::BUILD_PYRAMID_DEFINITION;
 
-/// The last encoded server frame for a tab. The canvas DOM node is destroyed when the viewer is
-/// replaced by Jobs, Analysis, Plates, or another dataset, so pixels cannot be cached by merely
-/// retaining presentation state. Keeping the already-compressed frame makes remount repaint
-/// immediate while a fresh request validates the current scene.
-#[derive(Clone)]
-struct CachedVolumeFrame {
-    color: Arc<[u8]>,
-    codec: newvolim_protocol::FrameCodec,
-    width: u32,
-    height: u32,
-    presentation_key: VolumePresentationKey,
-    markers: Option<(u64, u64)>,
-}
-
-enum VolumeFramePresentation {
-    Drawn { decode_ms: f64, draw_ms: f64 },
-    Superseded,
-    CanvasPending,
-}
-
-#[derive(Clone, Debug)]
-struct VolumeRequestStart {
-    request_id: u64,
-    lifecycle_token: RequestToken,
-    owner_token: CancellationToken,
-    presentation_key: VolumePresentationKey,
-    /// Timestamp of the most recent input which selected this camera, before RAF coalescing.
-    input_started_ms: f64,
-    started_ms: f64,
-    interactive: bool,
-    scale: f64,
-    profile_key: VolumeProfileKey,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct VolumeInteractionTelemetry {
-    wall_ms: f64,
-    server_ms: f64,
-    delivery_ms: f64,
-    scale: f64,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct VolumeInteractionProfile {
-    scale: f64,
-    telemetry: Option<VolumeInteractionTelemetry>,
-    /// End-to-end cost of the most recent full-quality convergence. Expensive scenes need a
-    /// longer quiet period before starting this work, otherwise short pauses while dragging
-    /// repeatedly launch refinements that the next pointer event immediately supersedes.
-    settled_ms: Option<f64>,
-}
-
-/// Interactive replies are a monotonic animation stream, even when a newer camera was queued
-/// while one Palace pass was already running. Settled refinement checkpoints are deliberately
-/// hidden after the first image; the final image must always replace that preview.
-fn should_present_server_volume_frame(
-    progress: newvolim_protocol::FrameProgress,
-    first_frame_for_key: bool,
-) -> bool {
-    matches!(
-        progress,
-        newvolim_protocol::FrameProgress::Preview | newvolim_protocol::FrameProgress::Final
-    ) || first_frame_for_key
-}
-
 fn default_sam_label_schema() -> AnnotationClassSchema {
     AnnotationClassSchema {
         schema_id: "rozt-annotation-types".into(),
@@ -492,61 +266,6 @@ use dataset_tab_session::DatasetRuntimeCommand;
 pub(in crate::app) use session::Session;
 use session::SessionUiCommand;
 
-// ---- the browser renderer's plumbing -------------------------------------------------------
-
-/// Hand the desktop's WGSL to the script once; it is the same constant the server dispatches.
-fn install_shader() -> Result<(), String> {
-    let module = js_sys::Reflect::get(&window(), &JsValue::from_str("newvolimSceneWebGpu"))
-        .map_err(js_error)?;
-    if module.is_undefined() {
-        return Err("scene-webgpu.js did not load".into());
-    }
-    let installed =
-        js_sys::Reflect::get(&module, &JsValue::from_str("shader")).map_err(js_error)?;
-    if installed.is_null() || installed.is_undefined() {
-        js_sys::Reflect::set(
-            &module,
-            &JsValue::from_str("shader"),
-            &JsValue::from_str(palace_core::gpu::SCENE_DVR_SHADER),
-        )
-        .map_err(js_error)?;
-    }
-    Ok(())
-}
-
-async fn dispatch_on_gpu(
-    dispatch: &palace_core::gpu::SceneDvrDispatch,
-) -> Result<(Vec<u32>, Vec<u32>), String> {
-    let pages = js_sys::Array::new();
-    for page in &dispatch.pages {
-        pages.push(&js_sys::Uint32Array::from(&page[..]));
-    }
-    let result = scene_webgpu_dispatch(
-        pages,
-        js_sys::Uint32Array::from(&dispatch.scene_data[..]),
-        js_sys::Uint32Array::from(&dispatch.rays[..]),
-        js_sys::Uint32Array::from(&dispatch.params[..]),
-        dispatch.request_capacity as u32,
-        dispatch.output_words as u32,
-        dispatch.workgroups,
-    )
-    .await
-    .map_err(js_error)?;
-    let field = |name: &str| -> Result<Vec<u32>, String> {
-        js_sys::Reflect::get(&result, &JsValue::from_str(name))
-            .map_err(js_error)?
-            .dyn_into::<js_sys::Uint32Array>()
-            .map(|array| array.to_vec())
-            .map_err(|_| format!("dispatch result has no {name} words"))
-    };
-    let output = field("output")?;
-    let requests = field("requests")?;
-    if output.len() != dispatch.output_words || requests.len() != dispatch.request_capacity {
-        return Err("dispatch returned buffers of the wrong size".into());
-    }
-    Ok((output, requests))
-}
-
 /// Browser 3D joins the same in-flight fetches and decoded cache as every 2D pane.
 async fn fetch_chunks(
     origin: &str,
@@ -567,62 +286,6 @@ async fn fetch_chunks(
         render_stream,
     )
     .await
-}
-
-/// The server's storage refusals (`newvolim_portable::render_budget`) start with these; an HTTP
-/// error carries one somewhere in its text.
-use crate::lifecycle::is_unrenderable_message;
-
-/// The refusal itself, without whatever transport prefix an HTTP error put before it.
-fn unrenderable_text(message: &str) -> String {
-    ["Cannot render 3D:", "Cannot render 2D:"]
-        .iter()
-        .find_map(|prefix| message.find(prefix))
-        .map(|start| message[start..].to_owned())
-        .unwrap_or_else(|| message.to_owned())
-}
-
-use services::http_client::js_error;
-
-fn projected_annotations_from_words(
-    words: &[u32],
-) -> Result<Vec<palace_core::gpu::ProjectedAnnotationPrimitive>, String> {
-    if !words.len().is_multiple_of(13) {
-        return Err("annotation projection has an incomplete record".into());
-    }
-    words
-        .chunks_exact(13)
-        .map(|record| {
-            let color = record[2].to_be_bytes();
-            let color = [color[1], color[2], color[3]];
-            let vertices: [[f32; 3]; 3] = std::array::from_fn(|index| {
-                std::array::from_fn(|axis| f32::from_bits(record[4 + index * 3 + axis]))
-            });
-            let id = u64::from(record[1]);
-            let primitive = match record[0] {
-                1 => palace_core::gpu::ProjectedAnnotationPrimitive::point(
-                    id,
-                    color,
-                    f32::from_bits(record[3]),
-                    vertices[0],
-                ),
-                2 => palace_core::gpu::ProjectedAnnotationPrimitive::segment(
-                    id,
-                    color,
-                    f32::from_bits(record[3]),
-                    vertices[0],
-                    vertices[1],
-                ),
-                3 => palace_core::gpu::ProjectedAnnotationPrimitive::triangle(id, color, vertices),
-                _ => return Err("annotation projection has an unknown primitive kind".into()),
-            };
-            primitive
-                .and_then(|primitive| {
-                    primitive.with_opacity(1.0 - (record[2] >> 24) as f32 / 255.0)
-                })
-                .ok_or_else(|| "annotation projection contains invalid coordinates".into())
-        })
-        .collect()
 }
 
 fn save_pane_preset(

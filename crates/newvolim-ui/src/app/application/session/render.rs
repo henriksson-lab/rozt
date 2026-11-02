@@ -20,19 +20,26 @@ use crate::app::render_identity::{
     VolumeChannelProfileKey, VolumeLayerProfileId, VolumePresentationKey, VolumeProfileKey,
     VolumeRenderingMode,
 };
+use crate::app::services::browser_clipboard::{
+    read_view_position_text, write_browser_clipboard, write_legacy_browser_clipboard,
+    ClipboardViewPosition,
+};
+use crate::app::services::browser_gpu::{
+    dispatch_on_gpu, install_shader, projected_annotations_from_words, scene_webgpu_present,
+};
 use crate::app::services::http_client::{
     delete_route, get_route, get_route_bytes, js_error, post_route, put_route,
 };
 use crate::app::services::measurement_store::ObjectMarkerCacheKey;
+use crate::app::services::render_store::{
+    should_present_server_volume_frame, unrenderable_text, CachedVolumeFrame,
+    VolumeFramePresentation, VolumeInteractionProfile, VolumeInteractionTelemetry,
+    VolumeRequestStart, CHUNK_CACHE_WORDS,
+};
 use crate::app::services::socket::Socket;
 use crate::app::view::browser_geometry::physical_size;
 use crate::app::{
-    dispatch_on_gpu, fetch_chunks, install_shader, interaction_settle_delay_ms,
-    projected_annotations_from_words, read_view_position_text, scaled_preview_size,
-    scene_webgpu_present, should_present_server_volume_frame, unrenderable_text,
-    write_browser_clipboard, write_legacy_browser_clipboard, CachedVolumeFrame,
-    ClipboardViewPosition, VolumeFramePresentation, VolumeInteractionProfile,
-    VolumeInteractionTelemetry, VolumeRequestStart, CHUNK_CACHE_WORDS, INTERACTION_SCALE_RANGE,
+    fetch_chunks, interaction_settle_delay_ms, scaled_preview_size, INTERACTION_SCALE_RANGE,
     INTERACTION_TARGET_MS, MIN_VOLUME_ZOOM,
 };
 use crate::dataset_workspace::DatasetCommand;

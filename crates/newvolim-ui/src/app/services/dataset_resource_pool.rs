@@ -1,15 +1,30 @@
 //! Authority-keyed shared decoded resource service.
 use crate::api::DatasetImageDescriptor;
-use crate::app::{
-    DatasetResource, DatasetResourceKey, HashMap, RawChunkCache, RawLabelTileCache,
-    RawSourcePlanCache, SharedPlaneCaches, RAW_CHUNK_CACHE_BYTES,
-};
 use crate::dataset_workspace::DatasetAuthority;
 use crate::plane_loading::LABEL_TILE_CACHE_BYTES;
+use crate::plane_loading::{
+    RawChunkCache, RawLabelTileCache, RawSourcePlanCache, SharedPlaneCaches,
+};
+use std::collections::HashMap;
+
+const RAW_CHUNK_CACHE_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(in crate::app) struct DatasetResourceKey {
+    authority: DatasetAuthority,
+}
+
+#[derive(Clone)]
+struct DatasetResource {
+    descriptor: Option<DatasetImageDescriptor>,
+    raw_chunks: RawChunkCache,
+    label_tiles: RawLabelTileCache,
+    source_plans: RawSourcePlanCache,
+}
 
 pub(in crate::app) struct DatasetResourcePool {
-    pub(in crate::app) resources: HashMap<DatasetResourceKey, DatasetResource>,
-    pub(in crate::app) current_by_authority: HashMap<DatasetAuthority, DatasetResourceKey>,
+    resources: HashMap<DatasetResourceKey, DatasetResource>,
+    current_by_authority: HashMap<DatasetAuthority, DatasetResourceKey>,
     policy: newvolim_cache::BoundedCachePolicy<DatasetResourceKey>,
     plane_caches: SharedPlaneCaches,
 }

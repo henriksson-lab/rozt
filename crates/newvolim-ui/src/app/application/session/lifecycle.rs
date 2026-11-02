@@ -7,12 +7,12 @@ use crate::app::core::catalog_persistence::{
 use crate::app::core::route_store::RouteStore;
 use crate::app::services::analysis_store::AnalysisDomainStore;
 use crate::app::services::catalog_view_store::{CatalogViewCommand, CatalogViewStore};
-use crate::app::services::dataset_resource_pool::DatasetResourcePool;
+use crate::app::services::dataset_resource_pool::{DatasetResourceKey, DatasetResourcePool};
 use crate::app::services::http_client::{delete_route, post_route};
 use crate::app::services::image_view::PendingImageView;
 use crate::app::services::job_store::JobStore;
 use crate::app::services::plate_store::PlateDomainStore;
-use crate::app::{spawn_local, DatasetResourceKey};
+use crate::app::spawn_local;
 use crate::catalog::CatalogStore;
 use crate::dataset_workspace::{DatasetAuthority, DatasetCommand};
 use crate::lifecycle::ResourcePhase;

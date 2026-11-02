@@ -53,14 +53,14 @@ use crate::app::services::{
     placement_store::PlacementDomainStore,
     plate_store::PlateDomainStore,
     presentation_store::{PresentationCommand, PresentationDomainStore},
-    render_store::{RenderCommand, RenderStore},
+    render_store::{RenderCommand, RenderStore, VolumeInteractionProfile, VolumeRequestStart},
     segmentation_store::{SegmentationCommand, SegmentationDomainStore},
 };
 use crate::app::{
     css_display_size, drag_orientation, fit_size_to_aspect, nearest_interaction_scale_bucket,
     normalized_focus_xyz, physical_size, roll_orientation, rotate_xyz, save_open_datasets,
-    scaled_preview_size, spawn_local, update_workspace_url, VolumeInteractionProfile,
-    VolumeRequestStart, INTERACTION_SCALE_RANGE, MIN_VOLUME_ZOOM,
+    scaled_preview_size, spawn_local, update_workspace_url, INTERACTION_SCALE_RANGE,
+    MIN_VOLUME_ZOOM,
 };
 use crate::catalog::CatalogStore;
 use crate::dataset_workspace::DatasetCommand;

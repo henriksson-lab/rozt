@@ -12,12 +12,75 @@ use crate::scene_requests::{
 };
 use leptos::prelude::*;
 
-use crate::app::{
-    CachedVolumeFrame, Socket, VolumeInteractionProfile, VolumeInteractionTelemetry,
-    VolumePresentationKey, VolumeProfileKey, VolumeRequestStart, CHUNK_CACHE_WORDS,
-    INTERACTION_SCALE_RANGE,
-};
+use crate::app::render_identity::{VolumePresentationKey, VolumeProfileKey};
+use crate::app::services::socket::Socket;
+use crate::app::INTERACTION_SCALE_RANGE;
 use crate::scene_requests::{SceneMutation, SceneMutationTicket};
+
+/// The browser renderer's decoded scene cache, retained across camera moves.
+pub(in crate::app) const CHUNK_CACHE_WORDS: usize = 64 * 1024 * 1024;
+
+#[derive(Clone)]
+pub(in crate::app) struct CachedVolumeFrame {
+    pub(in crate::app) color: std::sync::Arc<[u8]>,
+    pub(in crate::app) codec: newvolim_protocol::FrameCodec,
+    pub(in crate::app) width: u32,
+    pub(in crate::app) height: u32,
+    pub(in crate::app) presentation_key: VolumePresentationKey,
+    pub(in crate::app) markers: Option<(u64, u64)>,
+}
+
+pub(in crate::app) enum VolumeFramePresentation {
+    Drawn { decode_ms: f64, draw_ms: f64 },
+    Superseded,
+    CanvasPending,
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::app) struct VolumeRequestStart {
+    pub(in crate::app) request_id: u64,
+    pub(in crate::app) lifecycle_token: RequestToken,
+    pub(in crate::app) owner_token: CancellationToken,
+    pub(in crate::app) presentation_key: VolumePresentationKey,
+    pub(in crate::app) input_started_ms: f64,
+    pub(in crate::app) started_ms: f64,
+    pub(in crate::app) interactive: bool,
+    pub(in crate::app) scale: f64,
+    pub(in crate::app) profile_key: VolumeProfileKey,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::app) struct VolumeInteractionTelemetry {
+    pub(in crate::app) wall_ms: f64,
+    pub(in crate::app) server_ms: f64,
+    pub(in crate::app) delivery_ms: f64,
+    pub(in crate::app) scale: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::app) struct VolumeInteractionProfile {
+    pub(in crate::app) scale: f64,
+    pub(in crate::app) telemetry: Option<VolumeInteractionTelemetry>,
+    pub(in crate::app) settled_ms: Option<f64>,
+}
+
+pub(in crate::app) fn should_present_server_volume_frame(
+    progress: newvolim_protocol::FrameProgress,
+    first_frame_for_key: bool,
+) -> bool {
+    matches!(
+        progress,
+        newvolim_protocol::FrameProgress::Preview | newvolim_protocol::FrameProgress::Final
+    ) || first_frame_for_key
+}
+
+pub(in crate::app) fn unrenderable_text(message: &str) -> String {
+    ["Cannot render 3D:", "Cannot render 2D:"]
+        .iter()
+        .find_map(|prefix| message.find(prefix))
+        .map(|start| message[start..].to_owned())
+        .unwrap_or_else(|| message.to_owned())
+}
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct VolumeTransportState {
