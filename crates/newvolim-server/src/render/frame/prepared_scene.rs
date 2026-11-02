@@ -4,6 +4,7 @@ use std::{
     sync::Arc,
 };
 
+use newvolim_portable::render::payload::scene_render_plan;
 use newvolim_portable::session::LocalSession;
 use newvolim_protocol::{ObjectOverlayRequest, SelectedLabel3dRequest};
 use newvolim_render::overlay::MarkerSet;
@@ -81,11 +82,28 @@ impl PreparedSceneBuilder<'_> {
         let native_volume = session
             .as_ref()
             .and_then(crate::render::encoding::palace_native_scalar_request);
+        #[cfg(feature = "renderer-native")]
+        let native_masks: Arc<[palace_frame::NativeMaskVolume]> =
+            crate::render::encoding::palace_native_masks(&markers)
+                .unwrap_or_default()
+                .into();
+        #[cfg(feature = "renderer-native")]
+        let native_available = native_volume.is_some();
+        #[cfg(not(feature = "renderer-native"))]
+        let native_available = false;
+        let render_plans = session.as_ref().map(|session| {
+            [false, true].map(|wants_depth| {
+                scene_render_plan(session, &markers, wants_depth, true, native_available)
+            })
+        });
         Ok(PreparedScientificScene {
             session,
             markers,
+            render_plans,
             #[cfg(feature = "renderer-native")]
             native_volume,
+            #[cfg(feature = "renderer-native")]
+            native_masks,
         })
     }
 }

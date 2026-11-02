@@ -758,14 +758,14 @@ fn test_job(session_id: u64, response: oneshot::Sender<RenderResult>) -> FrameJo
 }
 
 #[test]
-fn socket_completion_policy_never_publishes_superseded_generations() {
-    assert!(crate::render::socket_state::socket_completion_is_current(
+fn socket_completion_policy_only_accepts_the_active_generation() {
+    assert!(crate::render::socket_state::socket_completion_is_active(
         7, 7
     ));
-    assert!(!crate::render::socket_state::socket_completion_is_current(
+    assert!(!crate::render::socket_state::socket_completion_is_active(
         6, 7
     ));
-    assert!(!crate::render::socket_state::socket_completion_is_current(
+    assert!(!crate::render::socket_state::socket_completion_is_active(
         8, 7
     ));
 }
@@ -1915,7 +1915,17 @@ fn native_warm_camera_frame_attributes_allocations() {
     let prepared = crate::render::frame::model::PreparedScientificScene {
         session: Some(session.clone()),
         markers: std::sync::Arc::new(MarkerSet::default()),
+        render_plans: Some([false, true].map(|wants_depth| {
+            newvolim_portable::render::payload::scene_render_plan(
+                &session,
+                &MarkerSet::default(),
+                wants_depth,
+                true,
+                true,
+            )
+        })),
         native_volume: Some(native.clone()),
+        native_masks: std::sync::Arc::from([]),
     };
     let service = PalaceNativeService::start(PalaceNativeConfig::default()).unwrap();
     let size = FrameSize::new(128, 96).unwrap();
@@ -1937,6 +1947,7 @@ fn native_warm_camera_frame_attributes_allocations() {
 
     let cold = render(CameraControls::default());
     assert!(cold.renderer.starts_with("palace-vulkan"));
+    let counters_before = service.revision_counters(native.transfers.as_ref(), &[], None);
     let before = AllocationProfile::snapshot();
     let warm = render(
         CameraControls {
@@ -1947,9 +1958,10 @@ fn native_warm_camera_frame_attributes_allocations() {
         .unwrap(),
     );
     let profile = AllocationProfile::snapshot().since(before);
+    let counters_after = service.revision_counters(native.transfers.as_ref(), &[], None);
     let timings = warm.native_timings.expect("native timings");
     eprintln!(
-        "warm camera allocation profile: {profile}; source={:.3} ms graph={:.3} ms GPU/readback={:.3} ms encode={:.3} ms",
+        "warm camera allocation profile: {profile}; source={:.3} ms graph={:.3} ms GPU/readback={:.3} ms encode={:.3} ms; Palace revision counters {counters_before:?} -> {counters_after:?}",
         timings.source_ms,
         timings.frame_graph_ms,
         timings.resolve_readback_ms,
@@ -1959,6 +1971,18 @@ fn native_warm_camera_frame_attributes_allocations() {
     assert!(
         timings.source_cache_hit,
         "warm camera reopened source metadata"
+    );
+    assert_eq!(
+        counters_after.metadata_reads, counters_before.metadata_reads,
+        "camera-only render performed a source metadata read"
+    );
+    assert_eq!(
+        counters_after.content_uploads, counters_before.content_uploads,
+        "settled tiny-volume camera render re-uploaded immutable content"
+    );
+    assert_eq!(
+        counters_after.content_upload_bytes, counters_before.content_upload_bytes,
+        "settled tiny-volume camera render copied immutable content bytes"
     );
     assert_eq!(
         profile.phase(AllocationPhase::ScenePrepare).calls,

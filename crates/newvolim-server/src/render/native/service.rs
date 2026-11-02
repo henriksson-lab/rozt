@@ -24,7 +24,41 @@ use palace_frame::{
     ScalarVolumeSource,
 };
 #[cfg(feature = "renderer-native")]
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+
+#[cfg(feature = "renderer-native")]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct NativeContentRevision {
+    sources: Vec<ScalarVolumeSource>,
+    label_revisions: Vec<u64>,
+    world_revision: Option<u64>,
+}
+
+#[cfg(feature = "renderer-native")]
+impl NativeContentRevision {
+    fn new(
+        transfers: &[(ScalarVolumeSource, ScalarTransfer)],
+        masks: &[NativeMaskVolume],
+        world: Option<&palace_frame::NativeWorldAnnotationPacket>,
+    ) -> Self {
+        Self {
+            sources: transfers.iter().map(|(source, _)| source.clone()).collect(),
+            label_revisions: masks.iter().map(|mask| mask.cache_id).collect(),
+            world_revision: world.map(|packet| packet.cache_id),
+        }
+    }
+}
+
+/// Authoritative Palace work attributed to one immutable volume/label/world revision tuple.
+/// Uploads count actual runtime copy commands, rather than inferred cache misses.
+#[cfg(feature = "renderer-native")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct NativeRevisionCounters {
+    pub(crate) renders: u64,
+    pub(crate) metadata_reads: u64,
+    pub(crate) content_uploads: u64,
+    pub(crate) content_upload_bytes: u64,
+}
 
 #[cfg(feature = "renderer-native")]
 enum PalaceNativeRequest {
@@ -61,6 +95,8 @@ struct PalaceNativeWorker {
     annotation_projection:
         std::sync::Mutex<newvolim_portable::render::overlays::AnnotationProjectionScratch>,
     annotation_packets: std::sync::Mutex<Vec<palace_frame::ProjectedAnnotationPrimitive>>,
+    revision_counters:
+        Arc<std::sync::Mutex<HashMap<NativeContentRevision, NativeRevisionCounters>>>,
 }
 
 #[cfg(feature = "renderer-native")]
@@ -95,6 +131,10 @@ pub(crate) struct PalaceNativeService {
 impl PalaceNativeService {
     pub(crate) fn start(config: PalaceNativeConfig) -> Result<Self, String> {
         let (requests, receiver) = std::sync::mpsc::channel::<PalaceNativeRequest>();
+        let revision_counters: Arc<
+            std::sync::Mutex<HashMap<NativeContentRevision, NativeRevisionCounters>>,
+        > = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let worker_revision_counters = Arc::clone(&revision_counters);
         let thread = std::thread::Builder::new()
             .name("rozt-palace-vulkan".into())
             .spawn(move || {
@@ -127,8 +167,15 @@ impl PalaceNativeService {
                             policy,
                             response,
                         } => {
+                            let revision = NativeContentRevision::new(
+                                transfers.as_ref(),
+                                &masks,
+                                world_annotations.as_ref(),
+                            );
                             let result = match renderer.as_mut() {
-                                Ok(renderer) => match transfers.as_ref() {
+                                Ok(renderer) => {
+                                    let transfers_before = renderer.transfer_stats();
+                                    let result = match transfers.as_ref() {
                                     [(source, transfer)] if !annotations.is_empty() || world_annotations.is_some() || !masks.is_empty() || !markers.is_empty() => renderer
                                         .render_local_zarr_scalar_selection_with_annotations_versioned_using(
                                             &source.root, source.selection.clone(), size, controls, *transfer, &annotations,
@@ -158,9 +205,31 @@ impl PalaceNativeService {
                                             controls,
                                             palace_frame::CameraRenderOptions::default(),
                                         ),
-                                    _ => Err(palace_frame::FrameError::InvalidTransfer),
+                                        _ => Err(palace_frame::FrameError::InvalidTransfer),
+                                    }
+                                    .map_err(|error| error.to_string());
+                                    let transfers_after = renderer.transfer_stats();
+                                    if let Ok(rendered) = &result {
+                                        if let Ok(mut counters) = worker_revision_counters.lock() {
+                                            let counters = counters.entry(revision).or_default();
+                                            counters.renders = counters.renders.saturating_add(1);
+                                            counters.metadata_reads = counters.metadata_reads.saturating_add(
+                                                u64::from(!rendered.timings.source_cache_hit),
+                                            );
+                                            counters.content_uploads = counters.content_uploads.saturating_add(
+                                                transfers_after.cpu_to_gpu_copies.saturating_sub(
+                                                    transfers_before.cpu_to_gpu_copies,
+                                                ),
+                                            );
+                                            counters.content_upload_bytes = counters.content_upload_bytes.saturating_add(
+                                                transfers_after.cpu_to_gpu_bytes.saturating_sub(
+                                                    transfers_before.cpu_to_gpu_bytes,
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    result
                                 }
-                                .map_err(|error| error.to_string()),
                                 Err(error) => Err(error.clone()),
                             };
                             if result.is_err() {
@@ -211,8 +280,25 @@ impl PalaceNativeService {
                 thread: std::sync::Mutex::new(Some(thread)),
                 annotation_projection: std::sync::Mutex::new(Default::default()),
                 annotation_packets: std::sync::Mutex::new(Vec::new()),
+                revision_counters,
             }),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn revision_counters(
+        &self,
+        transfers: &[(ScalarVolumeSource, ScalarTransfer)],
+        masks: &[NativeMaskVolume],
+        world: Option<&palace_frame::NativeWorldAnnotationPacket>,
+    ) -> NativeRevisionCounters {
+        let revision = NativeContentRevision::new(transfers, masks, world);
+        self.worker
+            .revision_counters
+            .lock()
+            .ok()
+            .and_then(|counters| counters.get(&revision).copied())
+            .unwrap_or_default()
     }
 
     /// Reuse the camera-projection buffer across frames. The final Palace packet is moved to its

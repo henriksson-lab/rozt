@@ -51,8 +51,26 @@ pub(crate) struct FrameRenderRequest {
 pub(crate) struct PreparedScientificScene {
     pub(crate) session: Option<LocalSession>,
     pub(crate) markers: Arc<MarkerSet>,
+    /// Complete backend/composition decisions for this immutable scene revision. Camera-only
+    /// requests select the depth variant and never reconstruct the plan.
+    pub(crate) render_plans: Option<[newvolim_render::planner::RenderPlan; 2]>,
     #[cfg(feature = "renderer-native")]
     pub(crate) native_volume: Option<crate::render::encoding::PreparedNativeVolume>,
+    /// Immutable categorical geometry expanded once per scene revision. Camera renders clone
+    /// only descriptors; the voxel and palette arrays remain shared.
+    #[cfg(feature = "renderer-native")]
+    pub(crate) native_masks: Arc<[palace_frame::NativeMaskVolume]>,
+}
+
+impl PreparedScientificScene {
+    pub(crate) fn render_plan(
+        &self,
+        wants_depth: bool,
+    ) -> Option<&newvolim_render::planner::RenderPlan> {
+        self.render_plans
+            .as_ref()
+            .map(|plans| &plans[usize::from(wants_depth)])
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

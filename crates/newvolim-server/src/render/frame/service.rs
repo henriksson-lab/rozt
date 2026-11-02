@@ -13,6 +13,7 @@ use newvolim_protocol::VolumeRenderIntent;
 use newvolim_render::overlay::MarkerSet;
 use newvolim_render::planner::{
     finish_composition, CompositionSemantic, ExecutedComposition, OverlayOwner, RenderBackend,
+    RenderPlan,
 };
 #[cfg(feature = "renderer-native")]
 use palace_frame::{render_local_zarr_with_camera_attachments, ProgressiveFramePolicy};
@@ -63,6 +64,8 @@ pub(crate) fn render_volume_frame(
         image_codec,
         stage,
         None,
+        None,
+        None,
     )
 }
 
@@ -92,6 +95,11 @@ pub(crate) fn render_prepared_volume_frame(
         prepared.native_volume.clone(),
         #[cfg(not(feature = "renderer-native"))]
         None,
+        prepared.render_plan(wants_depth),
+        #[cfg(feature = "renderer-native")]
+        Some(&prepared.native_masks),
+        #[cfg(not(feature = "renderer-native"))]
+        None,
     )
 }
 
@@ -108,19 +116,28 @@ fn render_volume_frame_with_prepared_native(
     stage: &mut RenderStageRelease,
     #[cfg(feature = "renderer-native")] prepared_native: Option<PreparedNativeVolume>,
     #[cfg(not(feature = "renderer-native"))] _prepared_native: Option<()>,
+    prepared_plan: Option<&RenderPlan>,
+    #[cfg(feature = "renderer-native")] prepared_masks: Option<&[palace_frame::NativeMaskVolume]>,
+    #[cfg(not(feature = "renderer-native"))] _prepared_masks: Option<&[()]>,
 ) -> Result<VolumeRenderFrame, FrameRenderFailure> {
     if let Some(session) = session {
-        let plan_allocation_phase = crate::render::allocation_probe::AllocationPhaseGuard::enter(
-            crate::render::allocation_probe::AllocationPhase::Plan,
-        );
         #[cfg(feature = "renderer-native")]
         let native_request = prepared_native.or_else(|| palace_native_scalar_request(session));
         #[cfg(feature = "renderer-native")]
         let native_available = palace_native.is_some() && native_request.is_some();
         #[cfg(not(feature = "renderer-native"))]
         let native_available = false;
-        let render_plan = scene_render_plan(session, markers, wants_depth, true, native_available);
-        drop(plan_allocation_phase);
+        let rebuilt_plan;
+        let render_plan = if let Some(plan) = prepared_plan {
+            plan
+        } else {
+            let _plan_allocation_phase =
+                crate::render::allocation_probe::AllocationPhaseGuard::enter(
+                    crate::render::allocation_probe::AllocationPhase::Plan,
+                );
+            rebuilt_plan = scene_render_plan(session, markers, wants_depth, true, native_available);
+            &rebuilt_plan
+        };
         let semantics = render_plan.intent;
         #[cfg(not(feature = "overlay-scientific"))]
         if semantics.projected_annotations
@@ -223,7 +240,10 @@ fn render_volume_frame_with_prepared_native(
             let native_masks = if mixed_depth_overlays {
                 Vec::new()
             } else {
-                palace_native_masks(markers).unwrap_or_default()
+                prepared_masks.map_or_else(
+                    || palace_native_masks(markers).unwrap_or_default(),
+                    <[palace_frame::NativeMaskVolume]>::to_vec,
+                )
             };
             let masks_on_gpu = native_masks.len() == markers.masks.len();
             // Points and masks each stay on the GPU independently. Their mixed three-fragment

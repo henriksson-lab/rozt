@@ -26,8 +26,31 @@ const DEFAULT_SLICE_AXIS: u32 = 2;
 const PALACE_REFINEMENT_IDLE: Duration = Duration::from_millis(120);
 
 #[cfg(test)]
-pub(crate) const fn socket_completion_is_current(completed: u64, current: u64) -> bool {
-    completed == current
+pub(crate) const fn socket_completion_is_active(completed: u64, active: u64) -> bool {
+    completed == active
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScheduleDecision {
+    Start,
+    RetainActiveAndReplacePending,
+    PreemptActive,
+}
+
+const fn schedule_decision(
+    active: Option<VolumeRenderWork>,
+    incoming: VolumeRenderWork,
+) -> ScheduleDecision {
+    match (active, incoming) {
+        (None, _) => ScheduleDecision::Start,
+        (Some(VolumeRenderWork::Present(VolumeRenderIntent::Interactive)), _) => {
+            ScheduleDecision::RetainActiveAndReplacePending
+        }
+        (_, VolumeRenderWork::Present(VolumeRenderIntent::Interactive)) => {
+            ScheduleDecision::PreemptActive
+        }
+        (Some(_), _) => ScheduleDecision::PreemptActive,
+    }
 }
 
 #[derive(Clone)]
@@ -124,8 +147,17 @@ pub(crate) struct SocketRenderSession {
     spawn_render: SocketRenderSpawner,
     completed: mpsc::UnboundedSender<SocketRenderCompletion>,
     generation: u64,
-    active: Option<tokio::task::JoinHandle<()>>,
+    active: Option<ActiveSocketRender>,
+    /// Exactly one newest camera waits behind the useful interactive frame already in flight.
+    /// Replacing this slot prevents both encode storms and starvation during pointer bursts.
+    pending: Option<SocketRenderTask>,
     scenes: HashMap<u64, InstalledVolumeScene>,
+}
+
+struct ActiveSocketRender {
+    generation: u64,
+    work: VolumeRenderWork,
+    handle: tokio::task::JoinHandle<()>,
 }
 
 impl SocketRenderSession {
@@ -143,6 +175,7 @@ impl SocketRenderSession {
                 completed,
                 generation: 0,
                 active: None,
+                pending: None,
                 scenes: HashMap::new(),
             },
             receiver,
@@ -270,7 +303,7 @@ impl SocketRenderSession {
                 } else {
                     VolumeRenderWork::Present(request.render_intent)
                 };
-                self.replace(SocketRenderTask {
+                self.schedule(SocketRenderTask {
                     generation: self.generation,
                     request,
                     preview_sent: false,
@@ -292,12 +325,16 @@ impl SocketRenderSession {
         &mut self,
         completion: SocketRenderCompletion,
     ) -> SocketAction {
-        if completion.generation != self.generation {
+        let Some(active) = self.active.take() else {
+            return SocketAction::default();
+        };
+        if completion.generation != active.generation {
+            self.active = Some(active);
             return SocketAction::default();
         }
-        self.active = None;
+        let pending = self.pending.take();
         let request_id = completion.request.request_id;
-        match completion.result {
+        let mut action = match completion.result {
             Ok(RenderOutput::Volume(rendered)) => {
                 let final_frame = rendered.progress == "final";
                 let interactive = matches!(
@@ -305,7 +342,7 @@ impl SocketRenderSession {
                     VolumeRenderWork::Present(VolumeRenderIntent::Interactive)
                 );
                 if final_frame || interactive {
-                    return SocketAction::present(SocketPresentation::Frame {
+                    SocketAction::present(SocketPresentation::Frame {
                         request: completion.request,
                         rendered,
                         progress: if final_frame {
@@ -314,35 +351,37 @@ impl SocketRenderSession {
                             FrameProgress::Preview
                         },
                         refinement: completion.refinement,
-                    });
-                }
-                let checkpoint = completion.preview_sent
-                    && matches!(
-                        completion.work,
-                        VolumeRenderWork::Present(VolumeRenderIntent::Settled)
+                    })
+                } else {
+                    let checkpoint = completion.preview_sent
+                        && matches!(
+                            completion.work,
+                            VolumeRenderWork::Present(VolumeRenderIntent::Settled)
+                        );
+                    let presentation = (!completion.preview_sent || checkpoint).then_some(
+                        SocketPresentation::Frame {
+                            request: completion.request.clone(),
+                            rendered,
+                            progress: FrameProgress::Refining,
+                            refinement: completion.refinement,
+                        },
                     );
-                let presentation =
-                    (!completion.preview_sent || checkpoint).then_some(SocketPresentation::Frame {
-                        request: completion.request.clone(),
-                        rendered,
-                        progress: FrameProgress::Refining,
-                        refinement: completion.refinement,
-                    });
-                SocketAction::continuing(
-                    presentation,
-                    SocketRenderTask {
-                        generation: self.generation,
-                        request: completion.request,
-                        preview_sent: true,
-                        refinement_passes: completion.refinement_passes,
-                        refinement: completion.refinement,
-                        work: VolumeRenderWork::Refine,
-                        prepared_scene: completion.prepared_scene,
-                        source_authorities: completion.source_authorities,
-                        captured_session: completion.captured_session,
-                        delay: Some(PALACE_REFINEMENT_IDLE),
-                    },
-                )
+                    SocketAction::continuing(
+                        presentation,
+                        SocketRenderTask {
+                            generation: completion.generation,
+                            request: completion.request,
+                            preview_sent: true,
+                            refinement_passes: completion.refinement_passes,
+                            refinement: completion.refinement,
+                            work: VolumeRenderWork::Refine,
+                            prepared_scene: completion.prepared_scene,
+                            source_authorities: completion.source_authorities,
+                            captured_session: completion.captured_session,
+                            delay: Some(PALACE_REFINEMENT_IDLE),
+                        },
+                    )
+                }
             }
             Ok(RenderOutput::Refinement(refined)) => {
                 let mut refinement = completion.refinement;
@@ -369,7 +408,7 @@ impl SocketRenderSession {
                 SocketAction::continuing(
                     None,
                     SocketRenderTask {
-                        generation: self.generation,
+                        generation: completion.generation,
                         request: completion.request,
                         preview_sent: true,
                         refinement_passes: completion.refinement_passes.saturating_add(1),
@@ -394,7 +433,7 @@ impl SocketRenderSession {
                 SocketAction::continuing(
                     None,
                     SocketRenderTask {
-                        generation: self.generation,
+                        generation: completion.generation,
                         request: completion.request,
                         preview_sent: true,
                         refinement_passes: 0,
@@ -408,19 +447,28 @@ impl SocketRenderSession {
                 )
             }
             Err(error) => Self::error(Some(request_id), error),
+        };
+        if let Some(pending) = pending {
+            // A failed superseded pose is not user-visible; the newest pose is already admitted.
+            if matches!(action.presentation, Some(SocketPresentation::Error { .. })) {
+                action.presentation = None;
+            }
+            action.continuation = Some(pending);
         }
+        action
     }
 
     pub(crate) async fn resume(&mut self, action: SocketAction) {
         if let Some(task) = action.continuation {
-            self.replace(task).await;
+            self.schedule(task).await;
         }
     }
 
     pub(crate) async fn close(mut self) {
         if let Some(active) = self.active.take() {
-            active.abort();
+            active.handle.abort();
         }
+        self.pending = None;
         let _ = self
             .state
             .render_queue
@@ -428,17 +476,37 @@ impl SocketRenderSession {
             .await;
     }
 
-    async fn replace(&mut self, task: SocketRenderTask) {
-        if let Some(previous) = self.active.take() {
-            previous.abort();
-            let _ = previous.await;
-            let _ = self
-                .state
-                .render_queue
-                .send(RenderDispatchCommand::CancelPending(self.session_id))
-                .await;
+    async fn schedule(&mut self, task: SocketRenderTask) {
+        match schedule_decision(self.active.as_ref().map(|active| active.work), task.work) {
+            ScheduleDecision::Start => self.start(task),
+            ScheduleDecision::RetainActiveAndReplacePending => self.pending = Some(task),
+            ScheduleDecision::PreemptActive => {
+                let previous = self
+                    .active
+                    .take()
+                    .expect("schedule decision has active render");
+                previous.handle.abort();
+                let _ = previous.handle.await;
+                self.pending = None;
+                let _ = self
+                    .state
+                    .render_queue
+                    .send(RenderDispatchCommand::CancelPending(self.session_id))
+                    .await;
+                self.start(task);
+            }
         }
-        self.active = Some((self.spawn_render)(task, self.completed.clone()));
+    }
+
+    fn start(&mut self, task: SocketRenderTask) {
+        let generation = task.generation;
+        let work = task.work;
+        let handle = (self.spawn_render)(task, self.completed.clone());
+        self.active = Some(ActiveSocketRender {
+            generation,
+            work,
+            handle,
+        });
     }
 
     fn scene_is_current(
@@ -485,5 +553,47 @@ impl SocketRenderSession {
         message: &str,
     ) -> SocketAction {
         Self::error(request_id, RenderAdmissionError::new(kind, message))
+    }
+}
+
+#[cfg(test)]
+mod cadence_tests {
+    use super::{schedule_decision, ScheduleDecision};
+    use crate::render::frame::model::VolumeRenderWork;
+    use newvolim_protocol::VolumeRenderIntent;
+
+    #[test]
+    fn sixty_camera_burst_presents_useful_monotonic_frames_and_newest_final() {
+        let interactive = VolumeRenderWork::Present(VolumeRenderIntent::Interactive);
+        let final_work = VolumeRenderWork::Present(VolumeRenderIntent::Final);
+        let mut active = None;
+        let mut pending = None;
+        let mut presented = Vec::new();
+
+        for request_id in 1_u64..=60 {
+            match schedule_decision(active.map(|(_, work)| work), interactive) {
+                ScheduleDecision::Start => active = Some((request_id, interactive)),
+                ScheduleDecision::RetainActiveAndReplacePending => {
+                    pending = Some((request_id, interactive));
+                }
+                ScheduleDecision::PreemptActive => active = Some((request_id, interactive)),
+            }
+        }
+        let completed = active.take().expect("first camera is in flight");
+        presented.push(completed.0);
+        active = pending.take();
+
+        let completed = active.take().expect("newest camera follows first preview");
+        presented.push(completed.0);
+        assert_eq!(
+            schedule_decision(None, final_work),
+            ScheduleDecision::Start
+        );
+        active = Some((61, final_work));
+        presented.push(active.take().unwrap().0);
+
+        assert_eq!(presented, vec![1, 60, 61]);
+        assert!(presented.windows(2).all(|ids| ids[0] < ids[1]));
+        assert!(presented.len() < 61, "intermediate poses must be coalesced");
     }
 }

@@ -27,18 +27,22 @@ impl ProofreadEditFailure {
     fn from_request(error: RouteClientError<newvolim_protocol::ApiProblem>) -> Self {
         match error {
             RouteClientError::Status {
-                status, problem, ..
-            } if status == 409 && problem.is_revision_conflict() => {
-                match problem.current_revision {
-                    Some(current_revision) => Self::RevisionConflict {
-                        current_revision,
-                        message: problem.message,
-                    },
-                    None => Self::Request(RouteClientError::Contract(
-                        "revision-conflict response omitted currentRevision".into(),
-                    )),
-                }
-            }
+                method,
+                url,
+                status,
+                problem,
+            } => match crate::proofread_failure::classify_revision_conflict(status, &problem) {
+                Some(conflict) => Self::RevisionConflict {
+                    current_revision: conflict.current_revision,
+                    message: conflict.message,
+                },
+                None => Self::Request(RouteClientError::Status {
+                    method,
+                    url,
+                    status,
+                    problem,
+                }),
+            },
             other => Self::Request(other),
         }
     }
@@ -377,50 +381,5 @@ impl ProofreadController {
                 done.run(result);
             }
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn status_problem(
-        code: &str,
-        current_revision: Option<u64>,
-    ) -> RouteClientError<newvolim_protocol::ApiProblem> {
-        RouteClientError::Status {
-            method: "POST",
-            url: "/proofread".into(),
-            status: 409,
-            problem: newvolim_protocol::ApiProblem {
-                code: code.into(),
-                message: "conflict".into(),
-                details: None,
-                current_revision,
-            },
-        }
-    }
-
-    #[test]
-    fn only_typed_revision_conflict_requests_refresh() {
-        let revision = ProofreadEditFailure::from_request(status_problem(
-            newvolim_protocol::REVISION_CONFLICT_PROBLEM_CODE,
-            Some(23),
-        ));
-        assert_eq!(revision.current_revision(), Some(23));
-
-        let unrelated = ProofreadEditFailure::from_request(status_problem("conflict", None));
-        assert_eq!(unrelated.current_revision(), None);
-        assert!(matches!(unrelated, ProofreadEditFailure::Request(_)));
-    }
-
-    #[test]
-    fn malformed_revision_conflict_is_not_retryable() {
-        let failure = ProofreadEditFailure::from_request(status_problem(
-            newvolim_protocol::REVISION_CONFLICT_PROBLEM_CODE,
-            None,
-        ));
-        assert_eq!(failure.current_revision(), None);
-        assert!(matches!(failure, ProofreadEditFailure::Request(_)));
     }
 }

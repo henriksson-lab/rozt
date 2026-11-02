@@ -407,11 +407,32 @@ fn prepare_frozen_scientific_scene(
     )?;
     #[cfg(feature = "renderer-native")]
     let native_volume = crate::render::encoding::palace_native_scalar_request(&session);
+    #[cfg(feature = "renderer-native")]
+    let native_masks: std::sync::Arc<[palace_frame::NativeMaskVolume]> =
+        crate::render::encoding::palace_native_masks(&markers)
+            .unwrap_or_default()
+            .into();
+    #[cfg(feature = "renderer-native")]
+    let native_available = native_volume.is_some();
+    #[cfg(not(feature = "renderer-native"))]
+    let native_available = false;
+    let render_plans = Some([false, true].map(|wants_depth| {
+        newvolim_portable::render::payload::scene_render_plan(
+            &session,
+            &markers,
+            wants_depth,
+            true,
+            native_available,
+        )
+    }));
     Ok(PreparedScientificScene {
         session: Some(session),
         markers,
+        render_plans,
         #[cfg(feature = "renderer-native")]
         native_volume,
+        #[cfg(feature = "renderer-native")]
+        native_masks,
     })
 }
 
