@@ -762,7 +762,7 @@ done < <(rg -n '\bDatasetTabOwner\b' crates/newvolim-ui/src/app -g '*.rs' || tru
 # Ordered annotation CRUD is an independently owned application workflow. Session keeps only
 # UI-friendly delegators; transport, write-lane ordering, stale admission, peer refresh, and shell
 # effects stay in the mutation controller rather than spreading across Session impl blocks.
-if rg -n 'endpoints::Annotations(Add|Update|Delete|SaveTo|InstanceSources)\b' \
+if rg -n 'endpoints::Annotations(Add|Update|Delete|SaveTo|InstanceSources|Layers|RoiTables|LayerCreate|LayerDelete|StateReplace|SaveRoi|RoiImport|GeojsonImport|Renest|Detach)\b' \
     crates/newvolim-ui/src/app/application/session/annotations.rs \
     crates/newvolim-ui/src/app/application/session/instance_annotations.rs >/dev/null; then
     echo 'annotation CRUD transport must remain in AnnotationMutationController' >&2

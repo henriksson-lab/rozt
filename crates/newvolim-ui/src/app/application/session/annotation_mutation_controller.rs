@@ -4,12 +4,22 @@ use super::annotation_controller::AnnotationController;
 use super::requests::WorkspaceRequestController;
 use super::resources::SessionResources;
 use super::shell_controller::SessionShellController;
-use crate::api::{AnnotationLayer, AnnotationLayerCreateRequest, AnnotationLayerKind};
-use crate::app::services::annotation_store::{AnnotationCommand, AnnotationDomainStore};
-use crate::app::services::http_client::{delete_route, get_route, post_route, put_route};
-use leptos::prelude::{Callable, Callback, GetUntracked, RwSignal};
+use crate::api::{
+    AnnotationLayer, AnnotationLayerCreateRequest, AnnotationLayerKind, Axis3,
+    LandmarkCoordinateSpace, LandmarkCoordinateSystem,
+};
+use crate::app::services::annotation_store::{
+    AnnotationCommand, AnnotationDomainStore, AnnotationViewStyle,
+};
+use crate::app::services::http_client::{
+    delete_route, get_route, post_route, put_route, put_route_binary,
+};
+use crate::overlay_colors::assign_distinct_colors;
+use crate::ui_capabilities::ToolCapability as AnnotationTool;
+use leptos::prelude::{request_animation_frame, Callable, Callback, GetUntracked, RwSignal};
 use leptos::task::spawn_local;
 use newvolim_scene::qupath::{Annotation, Geometry};
+use std::collections::HashMap;
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct AnnotationMutationController {
@@ -73,6 +83,231 @@ impl AnnotationMutationController {
         annotations.upsert_layer(updated);
     }
 
+    fn reserved_overlay_colors(self) -> Vec<[u8; 3]> {
+        let mut colors = self
+            .resources
+            .workspace()
+            .layers
+            .get_untracked()
+            .into_iter()
+            .flat_map(|layer| layer.channels)
+            .map(|channel| channel.color_srgb)
+            .collect::<Vec<_>>();
+        colors.extend(
+            self.resources
+                .measurements()
+                .object_layers()
+                .get_untracked()
+                .into_iter()
+                .map(|layer| layer.color),
+        );
+        colors.extend(
+            self.resources
+                .annotations()
+                .styles()
+                .values()
+                .map(|style| style.class_color),
+        );
+        colors
+    }
+
+    pub(in crate::app) fn refresh(self, render: Callback<()>, update_busy: Callback<()>) {
+        let annotations_enabled =
+            crate::ui_capabilities::compiled(crate::ui_capabilities::UiCapability::Overlay(
+                crate::ui_capabilities::OverlayCapability::Annotations,
+            ));
+        let landmarks_enabled =
+            crate::ui_capabilities::compiled(crate::ui_capabilities::UiCapability::Overlay(
+                crate::ui_capabilities::OverlayCapability::Landmarks,
+            ));
+        if !annotations_enabled && !landmarks_enabled {
+            return;
+        }
+        let Some(dataset) = self.dataset_id() else {
+            return;
+        };
+        if annotations_enabled {
+            self.refresh_peers();
+        }
+        let annotations = self.resources.annotations();
+        let Some(identity) = self.requests.identity() else {
+            return;
+        };
+        let Some(resource_token) = self.resources.begin_request("annotations") else {
+            return;
+        };
+        annotations.change_loading_state(true);
+        annotations.change_loading_progress(None);
+        update_busy.run(());
+        spawn_local(async move {
+            let empty = newvolim_protocol::NoParameters {};
+            let target = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::AnnotationsLayers,
+            >(
+                identity.origin.as_str(),
+                &newvolim_api_contracts::endpoints::DatasetPath {
+                    dataset: dataset.clone(),
+                },
+                &empty,
+            );
+            match match target {
+                Ok(target) => get_route(&target).await,
+                Err(error) => Err(error.into()),
+            } {
+                Ok(mut layers)
+                    if self
+                        .requests
+                        .accepts_resource(&identity, "annotations", resource_token)
+                        && self.dataset_id().as_ref() == Some(&dataset) =>
+                {
+                    layers.retain(|layer| match layer.kind {
+                        AnnotationLayerKind::Annotation => annotations_enabled,
+                        AnnotationLayerKind::Landmark => landmarks_enabled,
+                    });
+                    let mut dirty = annotations
+                        .layers
+                        .get_untracked()
+                        .into_iter()
+                        .filter(|layer| {
+                            layer.dirty
+                                && match layer.kind {
+                                    AnnotationLayerKind::Annotation => annotations_enabled,
+                                    AnnotationLayerKind::Landmark => landmarks_enabled,
+                                }
+                        })
+                        .map(|layer| (layer.id, layer))
+                        .collect::<HashMap<_, _>>();
+                    for layer in &mut layers {
+                        if let Some(local) = dirty.remove(&layer.id) {
+                            if !layer.dirty {
+                                *layer = local;
+                            }
+                        }
+                    }
+                    layers.extend(dirty.into_values());
+                    let instance = annotations.instance.get_untracked();
+                    for layer in &mut layers {
+                        let key = format!("annotation:{instance}:{}", layer.id);
+                        layer.visible = annotations
+                            .visibility
+                            .get_untracked()
+                            .get(&key)
+                            .copied()
+                            .unwrap_or(layer.visible);
+                    }
+                    let annotation_count = layers.iter().map(|layer| layer.annotations.len()).sum();
+                    let has_annotations = layers
+                        .iter()
+                        .any(|layer| layer.visible && !layer.annotations.is_empty());
+                    let active = annotations.layer.get_untracked();
+                    if let Some(id) = active {
+                        annotations.change_style(id, self.annotations.current_style());
+                    }
+                    let color_keys = layers
+                        .iter()
+                        .map(|layer| format!("{}:{}", layer.id, layer.name))
+                        .collect::<Vec<_>>();
+                    let defaults = assign_distinct_colors(
+                        color_keys.iter().map(String::as_str),
+                        self.reserved_overlay_colors(),
+                    );
+                    for (layer, key) in layers.iter().zip(&color_keys) {
+                        annotations.ensure_style(
+                            layer.id,
+                            AnnotationViewStyle {
+                                class_color: defaults[key],
+                                ..AnnotationViewStyle::default()
+                            },
+                        );
+                    }
+                    self.annotations.select_store(
+                        annotations,
+                        active
+                            .filter(|id| {
+                                layers.iter().any(|layer| {
+                                    layer.id == *id
+                                        && (layer.kind == AnnotationLayerKind::Landmark)
+                                            == (annotations.editor_active.get_untracked() == 0)
+                                })
+                            })
+                            .or_else(|| {
+                                layers
+                                    .iter()
+                                    .find(|layer| {
+                                        (layer.kind == AnnotationLayerKind::Landmark)
+                                            == (annotations.editor_active.get_untracked() == 0)
+                                    })
+                                    .map(|layer| layer.id)
+                            }),
+                    );
+                    annotations.load_layers(layers);
+                    annotations.change_loading_progress(Some(annotation_count));
+                    if has_annotations
+                        && self
+                            .resources
+                            .workspace()
+                            .voxel_shape
+                            .get_untracked()
+                            .is_some_and(|shape| shape[2] > 1)
+                    {
+                        render.run(());
+                    }
+                    request_animation_frame(move || {
+                        request_animation_frame(move || {
+                            if self.requests.accepts_resource(
+                                &identity,
+                                "annotations",
+                                resource_token,
+                            ) && self.dataset_id().as_ref() == Some(&dataset)
+                            {
+                                annotations.change_loading_state(false);
+                                annotations.change_loading_progress(None);
+                                update_busy.run(());
+                            }
+                        })
+                    });
+                }
+                Ok(_) => {}
+                Err(error)
+                    if self
+                        .requests
+                        .accepts_resource(&identity, "annotations", resource_token)
+                        && self.dataset_id().as_ref() == Some(&dataset) =>
+                {
+                    annotations.change_loading_state(false);
+                    annotations.change_loading_progress(None);
+                    update_busy.run(());
+                    self.shell.fail(error.to_string());
+                }
+                Err(_) => {}
+            }
+        });
+
+        let annotations = self.resources.annotations();
+        if let Some(context) = self.requests.context() {
+            spawn_local(async move {
+                let empty = newvolim_protocol::NoParameters {};
+                let target = crate::api::core::route_target::<
+                    newvolim_api_contracts::endpoints::AnnotationsRoiTables,
+                >(
+                    context.origin(),
+                    &newvolim_api_contracts::endpoints::DatasetPath {
+                        dataset: context.dataset().to_owned(),
+                    },
+                    &empty,
+                );
+                if let Ok(tables) = match target {
+                    Ok(target) => get_route(&target).await,
+                    Err(error) => Err(error.into()),
+                } {
+                    if context.accepts() {
+                        annotations.load_roi_tables(tables);
+                    }
+                }
+            });
+        }
+    }
+
     pub(in crate::app) fn refresh_peers(self) {
         let Some(context) = self.requests.context() else {
             return;
@@ -103,6 +338,185 @@ impl AnnotationMutationController {
                 Ok(_) => {}
                 Err(error) if context.accepts_resource("peer-annotations", resource_token) => {
                     shell.fail(error.to_string())
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    pub(in crate::app) fn create_layer(self, name: String, kind: AnnotationLayerKind) {
+        let Some(dataset) = self.dataset_id() else {
+            return;
+        };
+        let coordinate_system = (kind == AnnotationLayerKind::Landmark).then(|| {
+            let dimensions = if self
+                .resources
+                .workspace()
+                .voxel_shape
+                .get_untracked()
+                .is_some_and(|shape| shape[2] > 1)
+            {
+                3
+            } else {
+                2
+            };
+            let axes = if dimensions == 3 {
+                vec![Axis3::X, Axis3::Y, Axis3::Z]
+            } else {
+                vec![Axis3::X, Axis3::Y]
+            };
+            let instance = self.resources.annotations().instance.get_untracked();
+            let source_revision = self
+                .resources
+                .workspace()
+                .layers
+                .get_untracked()
+                .into_iter()
+                .find(|layer| layer.instance_id == instance)
+                .map(|layer| layer.source_revision)
+                .unwrap_or_default();
+            LandmarkCoordinateSystem {
+                id: format!("dataset:{dataset}:level-zero-voxel-centres"),
+                dataset_id: dataset.clone(),
+                source_revision,
+                axes,
+                units: vec![None; dimensions],
+                space: LandmarkCoordinateSpace::LevelZeroVoxelCenter,
+            }
+        });
+        let Some(identity) = self.requests.identity() else {
+            return;
+        };
+        let annotations = self.resources.annotations();
+        spawn_local(async move {
+            let body = AnnotationLayerCreateRequest {
+                name,
+                kind,
+                coordinate_system,
+            };
+            let empty = newvolim_protocol::NoParameters {};
+            let target = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::AnnotationsLayerCreate,
+            >(
+                identity.origin.as_str(),
+                &newvolim_api_contracts::endpoints::DatasetPath {
+                    dataset: dataset.clone(),
+                },
+                &empty,
+            );
+            match match target {
+                Ok(target) => post_route(&target, &body).await,
+                Err(error) => Err(error.into()),
+            } {
+                Ok(layer)
+                    if self.requests.accepts(&identity)
+                        && self.dataset_id().as_deref() == Some(dataset.as_str()) =>
+                {
+                    self.refresh_peers();
+                    let key = format!("{}:{}", layer.id, layer.name);
+                    let color = assign_distinct_colors(
+                        std::iter::once(key.as_str()),
+                        self.reserved_overlay_colors(),
+                    )[&key];
+                    annotations.change_style(
+                        layer.id,
+                        AnnotationViewStyle {
+                            class_color: color,
+                            point_size: if kind == AnnotationLayerKind::Landmark {
+                                13.0
+                            } else {
+                                AnnotationViewStyle::default().point_size
+                            },
+                            slab: if kind == AnnotationLayerKind::Landmark {
+                                8.0
+                            } else {
+                                AnnotationViewStyle::default().slab
+                            },
+                            ..AnnotationViewStyle::default()
+                        },
+                    );
+                    self.annotations.select_store(annotations, Some(layer.id));
+                    self.set_layer(annotations, &dataset, layer);
+                    if kind == AnnotationLayerKind::Landmark {
+                        annotations
+                            .dispatch(AnnotationCommand::SelectTool(AnnotationTool::LandmarkPlace));
+                    }
+                    self.shell.clear_error();
+                }
+                Ok(_) => {}
+                Err(error) if self.requests.accepts(&identity) => {
+                    self.shell.fail(error.to_string())
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    pub(in crate::app) fn selected_layer_requires_removal_confirmation(self) -> bool {
+        let selected = self.resources.annotations().layer.get_untracked();
+        self.resources
+            .annotations()
+            .layers
+            .get_untracked()
+            .into_iter()
+            .any(|layer| Some(layer.id) == selected && layer.dirty)
+    }
+
+    pub(in crate::app) fn remove_layer(self, render: Callback<()>) {
+        let (Some(dataset), Some(id)) = (
+            self.dataset_id(),
+            self.resources.annotations().layer.get_untracked(),
+        ) else {
+            return;
+        };
+        let Some(identity) = self.requests.identity() else {
+            return;
+        };
+        let annotations = self.resources.annotations();
+        spawn_local(async move {
+            let empty = newvolim_protocol::NoParameters {};
+            let target = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::AnnotationsLayerDelete,
+            >(
+                identity.origin.as_str(),
+                &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                    dataset: dataset.clone(),
+                    layer: id,
+                },
+                &empty,
+            );
+            match match target {
+                Ok(target) => delete_route(&target).await,
+                Err(error) => Err(error.into()),
+            } {
+                Ok(_)
+                    if self.requests.accepts(&identity)
+                        && self.dataset_id().as_deref() == Some(dataset.as_str()) =>
+                {
+                    annotations.remove_peer_layer(dataset.clone(), id);
+                    self.refresh_peers();
+                    annotations.remove_layer(id);
+                    self.annotations.select_store(
+                        annotations,
+                        annotations
+                            .layers
+                            .get_untracked()
+                            .iter()
+                            .find(|layer| {
+                                (layer.kind == AnnotationLayerKind::Landmark)
+                                    == (annotations.editor_active.get_untracked() == 0)
+                            })
+                            .map(|layer| layer.id),
+                    );
+                    annotations.remove_style(id);
+                    annotations.dispatch(AnnotationCommand::SelectObject(None));
+                    annotations.remove_layer_undo(id);
+                    self.shell.clear_error();
+                    render.run(());
+                }
+                Ok(_) => {}
+                Err(error) if self.requests.accepts(&identity) => {
+                    self.shell.fail(error.to_string())
                 }
                 Err(_) => {}
             }
@@ -323,6 +737,264 @@ impl AnnotationMutationController {
                     annotations.dispatch(AnnotationCommand::SelectObject(None));
                     self.shell.clear_error();
                     render.run(());
+                }
+                Ok(_) => {}
+                Err(error) if self.requests.accepts(&identity) => {
+                    self.shell.fail(error.to_string())
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    pub(in crate::app) fn undo(self, render: Callback<()>) {
+        let Some((layer, rows)) = self.resources.annotations().undo().last().cloned() else {
+            return;
+        };
+        let Some(dataset) = self.dataset_id() else {
+            return;
+        };
+        let Some(identity) = self.requests.identity() else {
+            return;
+        };
+        let annotations = self.resources.annotations();
+        let Some(write_lock) = self.resources.annotation_write_lock(layer) else {
+            return;
+        };
+        spawn_local(async move {
+            let _write = write_lock.lock().await;
+            if !self.requests.accepts(&identity) {
+                return;
+            }
+            let empty = newvolim_protocol::NoParameters {};
+            let target = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::AnnotationsStateReplace,
+            >(
+                identity.origin.as_str(),
+                &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                    dataset: dataset.clone(),
+                    layer,
+                },
+                &empty,
+            );
+            match match target {
+                Ok(target) => put_route(&target, &rows).await,
+                Err(error) => Err(error.into()),
+            } {
+                Ok(updated)
+                    if self.requests.accepts(&identity)
+                        && self.dataset_id().as_deref() == Some(dataset.as_str()) =>
+                {
+                    self.refresh_peers();
+                    annotations.pop_undo();
+                    self.annotations.select_store(annotations, Some(layer));
+                    self.set_layer(annotations, &dataset, updated);
+                    annotations.dispatch(AnnotationCommand::SelectObject(None));
+                    self.shell.clear_error();
+                    render.run(());
+                }
+                Ok(_) => {}
+                Err(error) if self.requests.accepts(&identity) => {
+                    self.shell.fail(error.to_string())
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    pub(in crate::app) fn save_roi(self, render: Callback<()>, update_busy: Callback<()>) {
+        let (Some(dataset), Some(layer)) = (
+            self.dataset_id(),
+            self.resources.annotations().layer.get_untracked(),
+        ) else {
+            return;
+        };
+        let Some(identity) = self.requests.identity() else {
+            return;
+        };
+        spawn_local(async move {
+            let empty = newvolim_protocol::NoParameters {};
+            let route = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::AnnotationsSaveRoi,
+            >(
+                identity.origin.as_str(),
+                &newvolim_api_contracts::endpoints::DatasetLayerPath { dataset, layer },
+                &empty,
+            );
+            match match route {
+                Ok(route) => post_route(&route, &()).await,
+                Err(error) => Err(error.into()),
+            } {
+                Ok(report) if self.requests.accepts(&identity) => {
+                    self.refresh_peers();
+                    self.shell.status(format!(
+                        "ROI table saved to {}; {} shapes reduced to boxes",
+                        report.target, report.flattened
+                    ));
+                    self.refresh(render, update_busy);
+                }
+                Ok(_) => {}
+                Err(error) if self.requests.accepts(&identity) => {
+                    self.shell.fail(error.to_string())
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    pub(in crate::app) fn import_roi(self, name: String, render: Callback<()>) {
+        let Some(dataset) = self.dataset_id() else {
+            return;
+        };
+        let Some(identity) = self.requests.identity() else {
+            return;
+        };
+        let annotations = self.resources.annotations();
+        spawn_local(async move {
+            let empty = newvolim_protocol::NoParameters {};
+            let route = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::AnnotationsRoiImport,
+            >(
+                identity.origin.as_str(),
+                &newvolim_api_contracts::endpoints::DatasetNamePath {
+                    dataset: dataset.clone(),
+                    name,
+                },
+                &empty,
+            );
+            match match route {
+                Ok(route) => post_route(&route, &()).await,
+                Err(error) => Err(error.into()),
+            } {
+                Ok(layer)
+                    if self.requests.accepts(&identity)
+                        && self.dataset_id().as_deref() == Some(dataset.as_str()) =>
+                {
+                    self.refresh_peers();
+                    self.annotations.select_store(annotations, Some(layer.id));
+                    self.set_layer(annotations, &dataset, layer);
+                    debug_assert_eq!(annotations.identity().workspace, identity.workspace);
+                    self.shell.clear_error();
+                    render.run(());
+                }
+                Ok(_) => {}
+                Err(error) if self.requests.accepts(&identity) => {
+                    self.shell.fail(error.to_string())
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    pub(in crate::app) fn import_geojson(self, text: String, render: Callback<()>) {
+        let (Some(dataset), Some(layer)) = (
+            self.dataset_id(),
+            self.resources.annotations().layer.get_untracked(),
+        ) else {
+            return;
+        };
+        self.annotations.remember();
+        let Some(identity) = self.requests.identity() else {
+            return;
+        };
+        let annotations = self.resources.annotations();
+        let Some(write_lock) = self.resources.annotation_write_lock(layer) else {
+            return;
+        };
+        spawn_local(async move {
+            let _write = write_lock.lock().await;
+            if !self.requests.accepts(&identity) {
+                return;
+            }
+            let empty = newvolim_protocol::NoParameters {};
+            let route = crate::api::core::route_target::<
+                newvolim_api_contracts::endpoints::AnnotationsGeojsonImport,
+            >(
+                identity.origin.as_str(),
+                &newvolim_api_contracts::endpoints::DatasetLayerPath {
+                    dataset: dataset.clone(),
+                    layer,
+                },
+                &empty,
+            );
+            match match route {
+                Ok(route) => put_route_binary(&route, text.into_bytes()).await,
+                Err(error) => Err(error.into()),
+            } {
+                Ok(updated)
+                    if self.requests.accepts(&identity)
+                        && self.dataset_id().as_deref() == Some(dataset.as_str()) =>
+                {
+                    self.refresh_peers();
+                    self.set_layer(annotations, &dataset, updated);
+                    annotations.dispatch(AnnotationCommand::SelectObject(None));
+                    self.shell.clear_error();
+                    render.run(());
+                }
+                Ok(_) => {}
+                Err(error) if self.requests.accepts(&identity) => {
+                    self.shell.fail(error.to_string())
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    pub(in crate::app) fn action(
+        self,
+        suffix: String,
+        render: Callback<()>,
+        update_busy: Callback<()>,
+    ) {
+        let (Some(dataset), Some(layer)) = (
+            self.dataset_id(),
+            self.resources.annotations().layer.get_untracked(),
+        ) else {
+            return;
+        };
+        self.annotations.remember();
+        let Some(identity) = self.requests.identity() else {
+            return;
+        };
+        spawn_local(async move {
+            let empty = newvolim_protocol::NoParameters {};
+            let result = if suffix == "renest" {
+                match crate::api::core::route_target::<
+                    newvolim_api_contracts::endpoints::AnnotationsRenest,
+                >(
+                    identity.origin.as_str(),
+                    &newvolim_api_contracts::endpoints::DatasetLayerPath { dataset, layer },
+                    &empty,
+                ) {
+                    Ok(route) => post_route(&route, &()).await,
+                    Err(error) => Err(error.into()),
+                }
+            } else if let Some(id) = suffix
+                .strip_suffix("/detach")
+                .and_then(|id| id.parse::<u64>().ok())
+            {
+                match crate::api::core::route_target::<
+                    newvolim_api_contracts::endpoints::AnnotationsDetach,
+                >(
+                    identity.origin.as_str(),
+                    &newvolim_api_contracts::endpoints::DatasetAnnotationPath {
+                        dataset,
+                        layer,
+                        id,
+                    },
+                    &empty,
+                ) {
+                    Ok(route) => post_route(&route, &()).await,
+                    Err(error) => Err(error.into()),
+                }
+            } else {
+                Err(format!("unknown annotation action: {suffix}").into())
+            };
+            match result {
+                Ok(_) if self.requests.accepts(&identity) => {
+                    self.refresh_peers();
+                    self.refresh(render, update_busy);
+                    self.shell.clear_error();
                 }
                 Ok(_) => {}
                 Err(error) if self.requests.accepts(&identity) => {
