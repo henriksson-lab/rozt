@@ -62,7 +62,8 @@ enum PalaceNativeRequest {
 struct PalaceNativeWorker {
     requests: std::sync::mpsc::Sender<PalaceNativeRequest>,
     thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
-    annotation_projection: std::sync::Mutex<newvolim_portable::routes::AnnotationProjectionScratch>,
+    annotation_projection:
+        std::sync::Mutex<newvolim_portable::render::overlays::AnnotationProjectionScratch>,
     annotation_packets: std::sync::Mutex<Vec<palace_frame::ProjectedAnnotationPrimitive>>,
 }
 
@@ -223,7 +224,7 @@ impl PalaceNativeService {
     pub(crate) fn with_annotation_projection_scratch<T>(
         &self,
         project: impl FnOnce(
-            &mut newvolim_portable::routes::AnnotationProjectionScratch,
+            &mut newvolim_portable::render::overlays::AnnotationProjectionScratch,
         ) -> Result<T, String>,
     ) -> Result<T, String> {
         let mut scratch = self

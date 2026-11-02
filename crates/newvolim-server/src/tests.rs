@@ -88,17 +88,17 @@ use axum::{
 };
 use newvolim_api_contracts::endpoints;
 use newvolim_io::LocalSourcePolicy;
-use newvolim_portable::routes::palace_annotation_primitives;
 use newvolim_portable::{
-    routes::{
-        planned_scene_route_frame, ChannelStateInput, ChannelStateInputExt,
-        NativePortableDrawRequest,
+    render::{
+        model::NativePortableDrawRequest, overlays::palace_annotation_primitives,
+        payload::planned_scene_route_frame, transfer::ChannelStateInputExt,
     },
     session::LocalSession,
 };
 use newvolim_protocol::{
-    AnnotationLayerCreateRequest, CatalogScanStatus, DatasetList, DatasetListEntry, FrameRequest,
-    FrameSocketRequest as SocketRequest, OperationPolicy, RenderView, VolumeRenderIntent,
+    AnnotationLayerCreateRequest, CatalogScanStatus, ChannelStateInput, DatasetList,
+    DatasetListEntry, FrameRequest, FrameSocketRequest as SocketRequest, OperationPolicy,
+    RenderView, VolumeRenderIntent,
 };
 use newvolim_render::overlay::MarkerSet;
 use newvolim_scene::authoring::Annotation as QuPathAnnotation;
@@ -1602,7 +1602,7 @@ fn native_palace_route_keeps_annotations_and_object_markers() {
     assert!(annotation_frame.native_timings.is_some());
 
     let marker_camera =
-        newvolim_portable::routes::session_marker_camera(&session, controls).unwrap();
+        newvolim_portable::render::overlays::session_marker_camera(&session, controls).unwrap();
     let marker_position =
         std::array::from_fn(|axis| marker_camera.origin[axis] + marker_camera.forward[axis]);
     let markers = MarkerSet {

@@ -4,14 +4,15 @@ use super::{SamContext, SamError, SamErrorKind};
 use crate::sam::geometry;
 use crate::{sam_worker::SamImage, server_services::scoped_blocking};
 use newvolim_portable::{
-    routes::{
-        portable_plane_crop_rgba, rgba_over_black_rgb, ChannelStateInput, ChannelStateInputExt,
+    render::{
+        slices::{portable_plane_crop_rgba, rgba_over_black_rgb},
+        transfer::ChannelStateInputExt,
     },
     session::LocalSession,
 };
 use newvolim_protocol::{
-    SamMaskCandidate, SamPreviewRequest, SamPreviewResponse, SamWorkAreaImageRecipe,
-    SegmentationPromptCapability,
+    ChannelStateInput, SamMaskCandidate, SamPreviewRequest, SamPreviewResponse,
+    SamWorkAreaImageRecipe, SegmentationPromptCapability,
 };
 
 pub(crate) async fn compute(

@@ -9,8 +9,9 @@ use crate::{
     render::validation::validate_render_extent, session_store::SessionStore,
 };
 use newvolim_portable::{
-    routes::{
-        planned_scene_route_frame, project_session_annotation_words, NativePortableDrawRequest,
+    render::{
+        model::NativePortableDrawRequest, overlays::project_session_annotation_words,
+        payload::planned_scene_route_frame,
     },
     session::LocalSession,
 };

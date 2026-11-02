@@ -507,7 +507,6 @@ pub use gpu::{RenderTiming, RenderedProjection};
 pub(crate) mod encoding;
 #[cfg(test)]
 use encoding::half_to_f32;
-pub use encoding::{encode_pfm, encode_pgm, encode_ppm};
 use encoding::{linear_to_srgb_byte, unpack_f16_pair};
 
 mod shader;

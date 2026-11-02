@@ -3,10 +3,15 @@
 //! Tauri commands; the server wraps them in HTTP and WebSocket handlers.
 
 pub mod render_budget;
-pub mod routes;
 pub mod session;
 
-mod render;
+pub mod render;
+
+// The historical `routes` namespace was a forwarding-only facade over `render`. Tests remain in
+// that source tree until their fixtures are split by renderer owner, but production callers use
+// the canonical implementation modules directly.
+#[cfg(test)]
+mod routes;
 
 pub mod comparison_slice;
 

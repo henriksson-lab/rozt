@@ -13,7 +13,7 @@ use blockflow::sam::{AutomaticGenerator, AutomaticInstance, Sam2Variant};
 #[cfg(feature = "job-collection")]
 use blockflow_embedding::{DenseFeatures, EmbeddingResult, UmapOptions};
 use newvolim_portable::{
-    routes::{portable_xy_crop_rgba, rgba_over_black_rgb},
+    render::slices::{portable_xy_crop_rgba, rgba_over_black_rgb},
     session::{DatasetPixels, LocalSession},
 };
 use newvolim_protocol::{
@@ -479,7 +479,7 @@ fn run_whole_image_sam(
     let [width, height, depth] = summary
         .voxel_shape_xyz
         .ok_or("dataset has no spatial volume")?;
-    let spacing_xyz = newvolim_portable::routes::level_zero_spacing_xyz(&session)?;
+    let spacing_xyz = newvolim_portable::render::rays::level_zero_spacing_xyz(&session)?;
     select_single_channel(&mut session, payload.channel as usize)?;
     let z0 = u64::from(payload.z_start.unwrap_or(0)).min(depth) as usize;
     let z1 = u64::from(payload.z_end.unwrap_or(depth as u32)).min(depth) as usize;
@@ -765,7 +765,7 @@ fn select_single_channel(session: &mut LocalSession, selected: usize) -> Result<
 
 fn render_core_labels(
     masks: &[AutomaticInstance],
-    crop: &newvolim_portable::routes::PortableXyCrop,
+    crop: &newvolim_portable::render::model::PortableXyCrop,
     core: [usize; 4],
     z: usize,
     accepted: &mut Vec<AcceptedInstance>,

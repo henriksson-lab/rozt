@@ -14,7 +14,7 @@ use blockflow::sam_training::{
 };
 use clap::Parser;
 use newvolim_portable::{
-    routes::{portable_xy_crop_rgba, rgba_over_black_rgb},
+    render::slices::{portable_xy_crop_rgba, rgba_over_black_rgb},
     session::{DatasetPixels, LocalSession},
 };
 use newvolim_scene::{ChannelState, ChannelWindow, LayerId};

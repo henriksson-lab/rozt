@@ -9,9 +9,10 @@ use crate::{
     session_store::SessionStore,
 };
 use newvolim_portable::{
-    routes::{
-        demand_scene_plan_only, source_chunk_plan_only, NativePortableDrawRequest,
-        PortableRenderFailureKind,
+    render::{
+        demand::{demand_scene_plan_only, source_chunk_plan_only},
+        error::PortableRenderFailureKind,
+        model::NativePortableDrawRequest,
     },
     session::LocalSession,
 };

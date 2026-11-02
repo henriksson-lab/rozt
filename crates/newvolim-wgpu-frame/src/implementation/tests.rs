@@ -1,6 +1,6 @@
 // rust-refactor: test-only
-use super::*;
 use super::common::{pack_page_location, OFFSET_BITS, PAGE_WORDS};
+use super::*;
 use newvolim_render::{
     NativePortableSceneInput, PortableAnnotationPrimitive, PortableAnnotationPrimitiveKind,
     PortableCameraControls, ProjectedAnnotationVertex,
@@ -14,28 +14,6 @@ fn renderer_encodings_and_layout_invariants_hold() {
         pack_page_location(PAGE_WORDS * 3 + 12),
         (3 << OFFSET_BITS) | 12
     );
-    assert_eq!(
-        encode_pgm(2, 1, &[1, 2]).unwrap(),
-        b"P5\n2 1\n255\n\x01\x02"
-    );
-    assert_eq!(
-        encode_ppm(1, 1, &[[1, 2, 3, 4]]).unwrap(),
-        b"P6\n1 1\n255\n\x01\x02\x03"
-    );
-    assert_eq!(
-        encode_pfm(1, 1, &[f32::INFINITY]).unwrap(),
-        [b"Pf\n1 1\n-1.0\n".as_slice(), &f32::INFINITY.to_le_bytes()].concat()
-    );
-    let depth = encode_pfm(2, 2, &[1.0, 2.0, 3.0, f32::INFINITY]).unwrap();
-    let header = b"Pf\n2 2\n-1.0\n";
-    assert_eq!(&depth[..header.len()], header);
-    let (value_bytes, remainder) = depth[header.len()..].as_chunks::<4>();
-    assert!(remainder.is_empty());
-    let values = value_bytes
-        .iter()
-        .map(|bytes| f32::from_le_bytes(*bytes))
-        .collect::<Vec<_>>();
-    assert_eq!(values, vec![3.0, f32::INFINITY, 1.0, 2.0]);
     assert_eq!(unpack_f16_pair(0x3c00_0000), [0.0, 1.0]);
     assert_eq!(unpack_f16_pair(0x3c00_3c00), [1.0, 1.0]);
     assert!(half_to_f32(0x7c00).is_infinite());

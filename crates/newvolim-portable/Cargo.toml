@@ -11,9 +11,9 @@ default = [
     "renderer-empty", "renderer-palace", "renderer-demand", "renderer-static", "renderer-wgpu",
     "overlay-projected", "overlay-world", "overlay-markers", "overlay-masks",
 ]
-source-local = ["newvolim-io/source-local", "newvolim-wgpu-frame?/source-local"]
-source-http = ["newvolim-io/source-http", "newvolim-wgpu-frame?/source-http"]
-source-s3 = ["newvolim-io/source-s3", "newvolim-wgpu-frame?/source-s3"]
+source-local = ["newvolim-io/source-local"]
+source-http = ["newvolim-io/source-http"]
+source-s3 = ["newvolim-io/source-s3"]
 renderer-empty = ["newvolim-render/renderer-empty"]
 renderer-palace = ["newvolim-render/renderer-palace", "gpu-runtime"]
 renderer-demand = ["newvolim-render/renderer-demand", "gpu-runtime"]

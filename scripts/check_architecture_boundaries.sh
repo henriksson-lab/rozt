@@ -293,8 +293,20 @@ while IFS=: read -r source line content; do
 done < <(rg -n '^[[:space:]]*impl[[:space:]]+JobStore' \
     crates/newvolim-server/src/jobs/cleanup/service.rs || true)
 
-# Portable rendering has one canonical implementation owner. `routes` is only the stable public
-# facade, so an implementation subtree or module declaration must not grow back underneath it.
+# Portable rendering has one canonical implementation owner. The former `routes` forwarding
+# facade is test-only while its historical invariant fixtures are redistributed by render owner;
+# it must never return to the production crate graph or downstream callers.
+if rg -n '^[[:space:]]*pub[[:space:]]+mod[[:space:]]+routes[[:space:]]*;' \
+    crates/newvolim-portable/src/lib.rs >/dev/null; then
+    echo 'portable routes forwarding facade returned to the production API' >&2
+    status=1
+fi
+while IFS=: read -r source line content; do
+    printf '%s:%s: workspace caller depends on removed portable routes facade: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n 'newvolim_portable::routes' crates \
+    -g '*.rs' -g '!newvolim-portable/**' || true)
 if [[ -e crates/newvolim-portable/src/routes/render \
     || -e crates/newvolim-portable/src/routes/render.rs ]]; then
     echo 'portable render implementation returned beneath the routes facade' >&2
@@ -314,6 +326,31 @@ while IFS=: read -r source line content; do
     status=1
 done < <(rg -n '\b(crate|super(::super)*)::routes(::|[;{])|^[[:space:]]*use[[:space:]]+super::engine(::|[;{])' \
     crates/newvolim-portable/src/render -g '*.rs' || true)
+
+# WGPU library code consumes validated in-memory packets. Source IO and diagnostic image/file
+# encodings belong to the opt-in command-line edge and must not leak into reusable implementation.
+if ! rg -n '^cli[[:space:]]*=[[:space:]]*\["dep:newvolim-io"\]' \
+    crates/newvolim-wgpu-frame/Cargo.toml >/dev/null; then
+    echo 'WGPU CLI must explicitly own its optional newvolim-io dependency' >&2
+    status=1
+fi
+if ! rg -n '^newvolim-io[[:space:]]*=.*optional[[:space:]]*=[[:space:]]*true' \
+    crates/newvolim-wgpu-frame/Cargo.toml >/dev/null; then
+    echo 'WGPU dataset IO must remain optional for library consumers' >&2
+    status=1
+fi
+if rg -n 'newvolim-wgpu-frame\?/source-(local|http|s3)' \
+    crates/newvolim-portable/Cargo.toml >/dev/null; then
+    echo 'portable source features must not activate WGPU CLI-only IO features' >&2
+    status=1
+fi
+while IFS=: read -r source line content; do
+    printf '%s:%s: CLI image/file encoding leaked into WGPU library implementation: %s\n' \
+        "$source" "$line" "$content" >&2
+    status=1
+done < <(rg -n '\bencode_(pgm|ppm|pfm)\b|\b(std::fs|newvolim_io)\b' \
+    crates/newvolim-wgpu-frame/src/lib.rs crates/newvolim-wgpu-frame/src/implementation \
+    -g '*.rs' || true)
 
 # The render owner is a private crate-root sibling. A direct child reaching above it is coupled to
 # crate composition rather than its canonical render siblings.

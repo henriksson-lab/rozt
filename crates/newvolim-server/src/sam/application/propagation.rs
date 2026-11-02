@@ -3,7 +3,7 @@
 use super::{SamContext, SamError, SamErrorKind};
 use crate::sam::geometry;
 use crate::{sam_worker::SamImage, server_services::scoped_blocking};
-use newvolim_portable::routes::{portable_xy_crop_rgba, rgba_over_black_rgb};
+use newvolim_portable::render::slices::{portable_xy_crop_rgba, rgba_over_black_rgb};
 use newvolim_protocol::{
     SamAcceptResponse, SamPreviewResponse, SamPropagationCommitRequest, SamPropagationCorrection,
     SamPropagationRequest, SamPropagationStatus,

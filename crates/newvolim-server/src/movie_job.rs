@@ -12,9 +12,10 @@ use std::{
 };
 
 use newvolim_portable::{
-    routes::{
-        composite_scene_overlays, planned_scene_route_frame, session_marker_camera,
-        NativePortableDrawRequest, RouteRenderer,
+    render::{
+        model::{NativePortableDrawRequest, RouteRenderer},
+        overlays::session_marker_camera,
+        payload::{composite_scene_overlays, planned_scene_route_frame},
     },
     session::LocalSession,
 };

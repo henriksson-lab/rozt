@@ -13,6 +13,7 @@ tauri-build = "2.6.3"
 base64 = "0.22"
 newvolim-io = { path = "../newvolim-io" }
 newvolim-portable = { path = "../newvolim-portable" }
+newvolim-protocol = { path = "../newvolim-protocol" }
 newvolim-render = { path = "../newvolim-render" }
 newvolim-wgpu-frame = { path = "../newvolim-wgpu-frame", default-features = false }
 newvolim-scene = { path = "../newvolim-scene" }

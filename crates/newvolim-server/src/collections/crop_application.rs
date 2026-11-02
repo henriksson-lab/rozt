@@ -3,10 +3,10 @@
 use std::path::PathBuf;
 
 use newvolim_portable::{
-    routes::{portable_xy_crop_rgba, ChannelStateInput, ChannelStateInputExt},
+    render::{slices::portable_xy_crop_rgba, transfer::ChannelStateInputExt},
     session::LocalSession,
 };
-use newvolim_protocol::{CollectionId, DatasetId, ObjectRef};
+use newvolim_protocol::{ChannelStateInput, CollectionId, DatasetId, ObjectRef};
 
 use crate::{
     collections::store::CollectionCatalog, server_services::scoped_blocking,
@@ -202,7 +202,7 @@ fn auto_contrast_crop(
     side: u32,
     contrast: [f64; 2],
     invert: bool,
-) -> Result<newvolim_portable::routes::PortableXyCrop, String> {
+) -> Result<newvolim_portable::render::model::PortableXyCrop, String> {
     let Some(layer) = session.layer_channels().into_iter().next() else {
         return Err("source dataset has no image layer".into());
     };

@@ -7,12 +7,18 @@ description = "Native WGPU raw-OME-Zarr frame proof for newvolim"
 
 [features]
 default = ["source-local", "source-http", "source-s3"]
-source-local = ["newvolim-io/source-local"]
-source-http = ["newvolim-io/source-http"]
-source-s3 = ["newvolim-io/source-s3"]
+cli = ["dep:newvolim-io"]
+source-local = ["cli", "newvolim-io/source-local"]
+source-http = ["cli", "newvolim-io/source-http"]
+source-s3 = ["cli", "newvolim-io/source-s3"]
+
+[[bin]]
+name = "newvolim-wgpu-frame"
+path = "src/main.rs"
+required-features = ["cli"]
 
 [dependencies]
-newvolim-io = { path = "../newvolim-io", default-features = false }
+newvolim-io = { path = "../newvolim-io", default-features = false, optional = true }
 newvolim-render = { path = "../newvolim-render", default-features = false }
 newvolim-scene = { path = "../newvolim-scene" }
 pollster = "1"

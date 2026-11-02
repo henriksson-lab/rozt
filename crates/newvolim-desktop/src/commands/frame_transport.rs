@@ -4,7 +4,7 @@
 //! Base64/data-URL JSON contract consumed by the CSR webview.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use newvolim_portable::routes::{BinaryFrameAttachments, BinaryOrthogonalAttachments};
+use newvolim_portable::render::model::{BinaryFrameAttachments, BinaryOrthogonalAttachments};
 use newvolim_render::{FrameProgress, RenderTarget};
 use serde::Serialize;
 

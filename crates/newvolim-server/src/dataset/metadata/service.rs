@@ -5,7 +5,9 @@ use std::{
     sync::{atomic::Ordering, Mutex},
 };
 
-use newvolim_portable::{routes::portable_pyramid_shapes_xyz, session::LayerChannelSummary};
+use newvolim_portable::{
+    render::slices::portable_pyramid_shapes_xyz, session::LayerChannelSummary,
+};
 use newvolim_protocol::{
     BulkImageMetadataPatchRequest, BulkImageMetadataPatchResponse, DatasetCatalogMetadata,
     DatasetImageDescriptor, DatasetImageMetadata, ImageMetadataPatchOperation,

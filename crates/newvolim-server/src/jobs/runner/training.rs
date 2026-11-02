@@ -23,7 +23,7 @@ use blockflow::sam_training::{
     Sam2DecoderTrainingSession, Sam2TrainingCheckpointMetadata, Sam2TrainingDevice,
 };
 use newvolim_portable::{
-    routes::{portable_xy_crop_rgba, rgba_over_black_rgb},
+    render::slices::{portable_xy_crop_rgba, rgba_over_black_rgb},
     session::{DatasetPixels, LocalSession},
 };
 use newvolim_protocol::{
@@ -49,7 +49,7 @@ struct TrainingCheckpointPointer {
 
 struct CachedTrainingImage {
     encoded: NativeSamEncodedImage,
-    crop: newvolim_portable::routes::PortableXyCrop,
+    crop: newvolim_portable::render::model::PortableXyCrop,
     bytes: u64,
 }
 
@@ -984,7 +984,10 @@ fn load_training_image(
     })
 }
 
-fn training_image_digest(crop: &newvolim_portable::routes::PortableXyCrop, rgb: &[u8]) -> String {
+fn training_image_digest(
+    crop: &newvolim_portable::render::model::PortableXyCrop,
+    rgb: &[u8],
+) -> String {
     let mut digest = Sha256::new();
     digest.update(b"rozt.training-rgb-crop/v1\0");
     digest.update(crop.width.to_le_bytes());

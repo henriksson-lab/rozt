@@ -6,7 +6,7 @@ mod smoke;
 use std::{path::Path, sync::Mutex};
 
 use commands::{render::*, session::*};
-use newvolim_portable::{routes::PickableDepthCache, session::LocalSession};
+use newvolim_portable::{render::picking::PickableDepthCache, session::LocalSession};
 use smoke::smoke_local_dataset;
 
 fn main() {

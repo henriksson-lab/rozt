@@ -1,10 +1,11 @@
 use std::{path::Path, time::Instant};
 
 use newvolim_portable::{
-    routes::{
-        composite_scene_overlays, empty_scene_frame, execute_portable_render_plan,
-        palace_annotation_primitives_for_route_into, scene_render_plan, NativePortableDrawRequest,
-        PortableRenderFailureKind, RouteRenderer,
+    render::{
+        error::PortableRenderFailureKind,
+        model::{NativePortableDrawRequest, RouteRenderer},
+        overlays::{empty_scene_frame, palace_annotation_primitives_for_route_into},
+        payload::{composite_scene_overlays, execute_portable_render_plan, scene_render_plan},
     },
     session::LocalSession,
 };
@@ -148,7 +149,7 @@ pub(crate) fn render_volume_frame(
             let annotation_projection_ms =
                 annotation_projection_started.elapsed().as_secs_f64() * 1_000.0;
             let marker_camera =
-                newvolim_portable::routes::session_marker_camera(session, controls)?;
+                newvolim_portable::render::overlays::session_marker_camera(session, controls)?;
             let mixed_depth_overlays = !markers.masks.is_empty()
                 && (!markers.points.is_empty() || !markers.segments.is_empty());
             let native_masks = if mixed_depth_overlays {

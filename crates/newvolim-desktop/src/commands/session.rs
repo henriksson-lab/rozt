@@ -2,14 +2,16 @@
 
 use std::sync::Mutex;
 
-use newvolim_portable::routes::{
-    annotation_placements, AnnotationPlacement, ChannelStateInput, ChannelStateInputExt,
-    NativeLayerAdmission,
+use newvolim_portable::render::{
+    model::{AnnotationPlacement, NativeLayerAdmission},
+    overlays::annotation_placements,
+    transfer::ChannelStateInputExt,
 };
 use newvolim_portable::session::{
     LoadedLocalChunk, LocalLayerChunkPlan, LocalLayerRenderRequest, LocalSession, SessionSummary,
     SpatialChunkRegion,
 };
+use newvolim_protocol::ChannelStateInput;
 use newvolim_render::{LayerRenderLimits, LayerRenderPlan};
 
 #[tauri::command]

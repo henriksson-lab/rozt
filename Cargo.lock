@@ -5351,6 +5351,7 @@ dependencies = [
  "base64 0.22.1",
  "newvolim-io",
  "newvolim-portable",
+ "newvolim-protocol",
  "newvolim-render",
  "newvolim-scene",
  "newvolim-wgpu-frame",

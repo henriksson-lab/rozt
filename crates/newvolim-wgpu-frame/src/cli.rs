@@ -1,3 +1,4 @@
+use crate::cli_encoding::{encode_pfm, encode_pgm, encode_ppm};
 use crate::cli_source::{
     open_source, physical_ray_step, resolve_level, source_description, transfer_function,
     SourceArgument,
@@ -7,8 +8,7 @@ use newvolim_render::{
     PortableAnnotationPrimitive, PortableAnnotationPrimitiveKind, ProjectedAnnotationVertex,
 };
 use newvolim_wgpu_frame::{
-    encode_pfm, encode_pgm, encode_ppm, render_u16_orthogonal, OrthogonalVolumeInput, RayAxis,
-    MAX_ORTHOGONAL_VOLUME_BYTES,
+    render_u16_orthogonal, OrthogonalVolumeInput, RayAxis, MAX_ORTHOGONAL_VOLUME_BYTES,
 };
 use std::{env, fs, path::PathBuf, time::Instant};
 

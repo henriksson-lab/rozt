@@ -4,10 +4,12 @@ use crate::render::context::current_view_scope;
 use crate::scene_projection::scene_settings;
 use crate::{dataset_identity, dataset_version_store::DatasetVersionStore, physical_object_store};
 use newvolim_portable::{
-    routes::{ChannelStateInput, ChannelStateInputExt},
+    render::transfer::ChannelStateInputExt,
     session::{DatasetPixels, LayerChannelSummary, LocalSession, PortableRendererContext},
 };
-use newvolim_protocol::{DatasetVersion, ImageInstanceDisplayStateRequest, SceneSettings};
+use newvolim_protocol::{
+    ChannelStateInput, DatasetVersion, ImageInstanceDisplayStateRequest, SceneSettings,
+};
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},

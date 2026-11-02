@@ -10,7 +10,7 @@ use axum::{
     Json,
 };
 use newvolim_portable::{
-    routes::{portable_plane_crop_rgba, rgba_over_black_rgb},
+    render::slices::{portable_plane_crop_rgba, rgba_over_black_rgb},
     session::LocalSession,
 };
 use newvolim_protocol::{

@@ -3,16 +3,27 @@
 use std::sync::Mutex;
 
 use super::frame_transport::{FramePayload, OrthogonalPayload};
-use newvolim_portable::routes::{
-    annotation_placements, cache_pickable_depth, desktop_frame_size,
-    direct_route_frame_with_receipt, direct_route_physical_rays,
-    native_portable_camera_draw_for_session, native_portable_draw_for_session,
-    native_portable_scene_camera_draw_for_session, palace_scene_slice_rgba,
-    palace_slice_aspect_ratios, palace_slice_payload, pick_local_dataset_annotation,
-    pick_native_portable_annotation_for_session, pick_native_portable_scene_annotation_for_session,
-    project_session_annotation_words, render_native_portable_scene_camera_draw_for_session,
-    AnnotationPickPayload, AnnotationPickRequest, AnnotationPlacement, NativePortableDrawRequest,
-    NativePortablePickRequest, NativePortableScenePickRequest, PickableDepthCache,
+use newvolim_portable::render::{
+    model::{
+        desktop_frame_size, AnnotationPickPayload, AnnotationPickRequest, AnnotationPlacement,
+        NativePortableDrawRequest, NativePortablePickRequest, NativePortableScenePickRequest,
+    },
+    overlays::{
+        annotation_placements, pick_local_dataset_annotation, project_session_annotation_words,
+    },
+    payload::{
+        direct_route_frame_with_receipt, direct_route_physical_rays,
+        render_native_portable_scene_camera_draw_for_session,
+    },
+    picking::{
+        cache_pickable_depth, pick_native_portable_annotation_for_session,
+        pick_native_portable_scene_annotation_for_session, PickableDepthCache,
+    },
+    projection::{
+        native_portable_camera_draw_for_session, native_portable_draw_for_session,
+        native_portable_scene_camera_draw_for_session, palace_scene_slice_rgba,
+        palace_slice_aspect_ratios, palace_slice_payload,
+    },
 };
 use newvolim_portable::session::{LocalSession, SpatialChunkRegion};
 use newvolim_render::LayerRenderLimits;

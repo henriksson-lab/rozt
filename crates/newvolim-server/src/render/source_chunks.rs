@@ -13,7 +13,7 @@ use std::{
 
 use axum::body::{Body, Bytes};
 use newvolim_portable::{
-    routes::{layer_chunk_native_plane, layer_chunk_words},
+    render::demand::{layer_chunk_native_plane, layer_chunk_words},
     session::{LocalSession, NativeChunkScalar},
 };
 use newvolim_protocol::{

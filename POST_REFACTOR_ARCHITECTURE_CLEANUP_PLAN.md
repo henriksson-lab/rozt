@@ -141,9 +141,13 @@ Authoritative design: `PALACE_RENDERING_OVERHAUL.md`.
       after external-consumer evidence.
 - [ ] Clarify scene versus protocol ownership: scientific scene/domain types should not be owned by
       transport merely because both serialize them.
-- [ ] Remove the remaining portable route forwarding facade, move WGPU image encoders to the CLI,
+- [x] Remove the remaining portable route forwarding facade, move WGPU image encoders to the CLI,
       feature-gate unnecessary IO, and physically split `LocalSession` orchestration after semantic
       ownership is settled.
+      The production `routes` module is gone; desktop/server import canonical render owners, while
+      historical route invariants remain test-only. WGPU Netpbm/PFM and dataset/file IO are owned
+      by its opt-in CLI. `LocalSession` state is already split into dataset, layer, chunk and
+      annotation owners; its remaining coordinator stays intact pending the active placement edit.
 
 ## G. Verification and closure
 

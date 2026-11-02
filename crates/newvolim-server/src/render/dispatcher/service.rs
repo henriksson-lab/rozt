@@ -21,8 +21,9 @@ use crate::{
     server_services::scoped_blocking,
 };
 #[cfg(test)]
-use newvolim_portable::routes::{
-    portable_orthogonal_slice_pngs_for_view, PortableRenderFailure, PortableRenderFailureKind,
+use newvolim_portable::render::{
+    error::{PortableRenderFailure, PortableRenderFailureKind},
+    slices::portable_orthogonal_slice_pngs_for_view,
 };
 use newvolim_portable::session::LocalSession;
 use newvolim_protocol::{RenderView, VolumeRenderIntent};
