@@ -1,20 +1,18 @@
-//! Cohesive authority for job transports and job application services.
+//! Cohesive authority required by job application services.
 
 use std::{path::PathBuf, sync::Arc};
 
 use crate::{
     annotation_snapshot_store::AnnotationSnapshotStore,
     annotation_store::owner::AnnotationStore,
-    app_state::AppState,
     auth_store::AuthStore,
     catalog::{
         config::RegistryConfig,
         coordinator::CatalogScanCoordinator,
         model::LiveCatalogSnapshot,
-        service::{CatalogAccess, CatalogSnapshotStore},
+        service::{CatalogAccess, CatalogAccessError, CatalogSnapshotStore},
     },
     features::store::FeatureStore,
-    http::error::CanonicalApiError,
     jobs::store::owner::JobStore,
     model_catalog::ModelCatalog,
     movie_store::MovieStore,
@@ -23,10 +21,10 @@ use crate::{
 };
 
 #[derive(Clone)]
-pub(crate) struct JobRouteState {
-    catalog: CatalogSnapshotStore,
-    catalog_scan: CatalogScanCoordinator,
-    registry_config: RegistryConfig,
+pub(crate) struct JobApplicationContext {
+    pub(crate) catalog: CatalogSnapshotStore,
+    pub(crate) catalog_scan: CatalogScanCoordinator,
+    pub(crate) registry_config: RegistryConfig,
     pub(crate) sessions: SessionStore,
     pub(crate) features: FeatureStore,
     pub(crate) jobs: JobStore,
@@ -38,26 +36,7 @@ pub(crate) struct JobRouteState {
     pub(crate) movies: MovieStore,
 }
 
-impl axum::extract::FromRef<AppState> for JobRouteState {
-    fn from_ref(state: &AppState) -> Self {
-        Self {
-            catalog: state.catalog.clone(),
-            catalog_scan: state.catalog_scan.clone(),
-            registry_config: state.registry_config.clone(),
-            sessions: state.sessions.clone(),
-            features: state.features.clone(),
-            jobs: state.jobs.clone(),
-            uploads: state.uploads.clone(),
-            auth: state.auth.clone(),
-            annotations: state.annotations.clone(),
-            annotation_snapshots: state.annotation_snapshots.clone(),
-            model_catalog: state.model_catalog.clone(),
-            movies: state.movies.clone(),
-        }
-    }
-}
-
-impl JobRouteState {
+impl JobApplicationContext {
     fn catalog_access(&self) -> CatalogAccess<'_> {
         CatalogAccess::new(
             &self.catalog,
@@ -67,18 +46,20 @@ impl JobRouteState {
         )
     }
 
-    pub(crate) fn catalog_snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, CanonicalApiError> {
+    pub(crate) fn catalog_snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, CatalogAccessError> {
         self.catalog_access().snapshot()
     }
 
-    pub(crate) fn dataset_list(&self) -> Result<newvolim_protocol::DatasetList, CanonicalApiError> {
+    pub(crate) fn dataset_list(
+        &self,
+    ) -> Result<newvolim_protocol::DatasetList, CatalogAccessError> {
         self.catalog_access().dataset_list()
     }
 
     pub(crate) fn resolve_canonical_dataset_record(
         &self,
         locator: impl AsRef<str>,
-    ) -> Result<(newvolim_protocol::CanonicalDatasetId, String, PathBuf), CanonicalApiError> {
+    ) -> Result<(newvolim_protocol::CanonicalDatasetId, String, PathBuf), CatalogAccessError> {
         self.catalog_access()
             .resolve_canonical_dataset_record(locator)
     }
@@ -86,21 +67,21 @@ impl JobRouteState {
     pub(crate) fn resolve_dataset_record(
         &self,
         locator: impl AsRef<str>,
-    ) -> Result<(newvolim_protocol::DatasetId, String, PathBuf), CanonicalApiError> {
+    ) -> Result<(newvolim_protocol::DatasetId, String, PathBuf), CatalogAccessError> {
         self.catalog_access().resolve_dataset_record(locator)
     }
 
     pub(crate) fn resolve_dataset(
         &self,
         locator: impl AsRef<str>,
-    ) -> Result<PathBuf, CanonicalApiError> {
+    ) -> Result<PathBuf, CatalogAccessError> {
         self.catalog_access().resolve_dataset(locator)
     }
 
     pub(crate) fn resolve_features(
         &self,
         locator: impl AsRef<str>,
-    ) -> Result<PathBuf, CanonicalApiError> {
+    ) -> Result<PathBuf, CatalogAccessError> {
         self.catalog_access().resolve_features(locator)
     }
 }

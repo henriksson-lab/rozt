@@ -11,17 +11,17 @@ use crate::auth_store::Identity;
 use crate::jobs::application::compatibility::{
     compatibility_for, compatible_job_definitions as compatible_definitions,
 };
-use crate::jobs::application::context::JobRouteState;
+use crate::jobs::application::context::JobApplicationContext;
 use crate::jobs::application::resolution::resolve_compatibility;
 
 pub(crate) async fn job_definitions(
-    State(state): State<JobRouteState>,
+    State(state): State<JobApplicationContext>,
 ) -> Json<Vec<newvolim_protocol::JobDefinitionSummary>> {
     Json(state.jobs.definitions())
 }
 
 pub(crate) async fn job_definition_compatibility(
-    State(state): State<JobRouteState>,
+    State(state): State<JobApplicationContext>,
     Extension(identity): Extension<Identity>,
     Json(request): Json<JobCompatibilityRequest>,
 ) -> Json<JobCompatibilityResult> {
@@ -43,7 +43,7 @@ pub(crate) async fn job_definition_compatibility(
 }
 
 pub(crate) async fn compatible_job_definitions(
-    State(state): State<JobRouteState>,
+    State(state): State<JobApplicationContext>,
     Json(request): Json<CompatibleJobDefinitionsRequest>,
 ) -> Json<CompatibleJobDefinitions> {
     Json(compatible_definitions(&state, &request))

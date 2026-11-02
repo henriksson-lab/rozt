@@ -6,7 +6,6 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use axum::http::StatusCode;
 use newvolim_protocol::{
     CatalogSource, CatalogSourceCapabilities, CatalogSourceKind, DatasetId, DatasetKind,
     DatasetList, DatasetLocator, DatasetRecord,
@@ -17,10 +16,39 @@ use super::{
     identity_index::CatalogIdentityIndex, metadata_summary::metadata_key_summaries,
     model::LiveCatalogSnapshot,
 };
-use crate::{
-    collections::store::CollectionCatalog, http::error::CanonicalApiError,
-    session_store::SessionStore,
-};
+use crate::{collections::store::CollectionCatalog, session_store::SessionStore};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CatalogAccessErrorKind {
+    NotFound,
+    Internal,
+}
+
+#[derive(Debug)]
+pub(crate) struct CatalogAccessError {
+    pub(crate) kind: CatalogAccessErrorKind,
+    pub(crate) message: String,
+}
+
+impl CatalogAccessError {
+    fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            kind: CatalogAccessErrorKind::NotFound,
+            message: message.into(),
+        }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            kind: CatalogAccessErrorKind::Internal,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn into_message(self) -> String {
+        self.message
+    }
+}
 
 pub(crate) type CatalogSnapshotStore = Arc<RwLock<Arc<LiveCatalogSnapshot>>>;
 
@@ -48,43 +76,35 @@ impl<'a> CatalogAccess<'a> {
         }
     }
 
-    pub(crate) fn snapshot(self) -> Result<Arc<LiveCatalogSnapshot>, CanonicalApiError> {
+    pub(crate) fn snapshot(self) -> Result<Arc<LiveCatalogSnapshot>, CatalogAccessError> {
         self.catalog
             .read()
             .map(|snapshot| snapshot.clone())
-            .map_err(|_| {
-                CanonicalApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "catalog snapshot lock failed".into(),
-                )
-            })
+            .map_err(|_| CatalogAccessError::internal("catalog snapshot lock failed"))
     }
 
     pub(crate) fn install(
         self,
         mut snapshot: LiveCatalogSnapshot,
-    ) -> Result<(), CanonicalApiError> {
+    ) -> Result<(), CatalogAccessError> {
         snapshot.identity = CatalogIdentityIndex::build(&snapshot.datasets, &snapshot.overlays)
-            .map_err(|message| {
-                CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
-            })?;
-        *self.catalog.write().map_err(|_| {
-            CanonicalApiError::from((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "catalog snapshot lock failed".to_owned(),
-            ))
-        })? = Arc::new(snapshot);
+            .map_err(CatalogAccessError::internal)?;
+        *self
+            .catalog
+            .write()
+            .map_err(|_| CatalogAccessError::internal("catalog snapshot lock failed"))? =
+            Arc::new(snapshot);
         Ok(())
     }
 
-    pub(crate) fn collections(self) -> Result<CollectionCatalog, CanonicalApiError> {
+    pub(crate) fn collections(self) -> Result<CollectionCatalog, CatalogAccessError> {
         self.snapshot().map(|snapshot| snapshot.collections.clone())
     }
 
     pub(crate) fn resolve_canonical_dataset_record(
         self,
         locator: impl AsRef<str>,
-    ) -> Result<(newvolim_protocol::CanonicalDatasetId, String, PathBuf), CanonicalApiError> {
+    ) -> Result<(newvolim_protocol::CanonicalDatasetId, String, PathBuf), CatalogAccessError> {
         let snapshot = self.snapshot()?;
         Self::resolve_canonical_dataset_record_in(&snapshot, locator.as_ref())
     }
@@ -92,7 +112,7 @@ impl<'a> CatalogAccess<'a> {
     fn resolve_canonical_dataset_record_in(
         snapshot: &LiveCatalogSnapshot,
         locator: &str,
-    ) -> Result<(newvolim_protocol::CanonicalDatasetId, String, PathBuf), CanonicalApiError> {
+    ) -> Result<(newvolim_protocol::CanonicalDatasetId, String, PathBuf), CatalogAccessError> {
         let qualified = locator
             .split_once("::")
             .and_then(|(source_id, dataset_id)| {
@@ -114,9 +134,8 @@ impl<'a> CatalogAccess<'a> {
                     .filter(|id| snapshot.identity.by_id.contains_key(id))
             });
         let Some(id) = id else {
-            return Err(CanonicalApiError::new(
-                StatusCode::NOT_FOUND,
-                "unknown configured dataset identity or legacy name".into(),
+            return Err(CatalogAccessError::not_found(
+                "unknown configured dataset identity or legacy name",
             ));
         };
         snapshot
@@ -125,17 +144,14 @@ impl<'a> CatalogAccess<'a> {
             .get(&id)
             .map(|(legacy_name, image_root, _)| (id, legacy_name.clone(), image_root.clone()))
             .ok_or_else(|| {
-                CanonicalApiError::from((
-                    StatusCode::NOT_FOUND,
-                    "unknown configured dataset identity or legacy name".to_owned(),
-                ))
+                CatalogAccessError::not_found("unknown configured dataset identity or legacy name")
             })
     }
 
     pub(crate) fn resolve_dataset_record(
         self,
         locator: impl AsRef<str>,
-    ) -> Result<(DatasetId, String, PathBuf), CanonicalApiError> {
+    ) -> Result<(DatasetId, String, PathBuf), CatalogAccessError> {
         self.resolve_canonical_dataset_record(locator)
             .map(|(id, name, root)| (DatasetId::from(id.as_str()), name, root))
     }
@@ -143,7 +159,7 @@ impl<'a> CatalogAccess<'a> {
     pub(crate) fn resolve_dataset(
         self,
         locator: impl AsRef<str>,
-    ) -> Result<PathBuf, CanonicalApiError> {
+    ) -> Result<PathBuf, CatalogAccessError> {
         self.resolve_canonical_dataset_record(locator)
             .map(|(_, _, root)| root)
     }
@@ -151,7 +167,7 @@ impl<'a> CatalogAccess<'a> {
     pub(crate) fn resolve_features(
         self,
         locator: impl AsRef<str>,
-    ) -> Result<PathBuf, CanonicalApiError> {
+    ) -> Result<PathBuf, CatalogAccessError> {
         let snapshot = self.snapshot()?;
         let (id, _, _) = Self::resolve_canonical_dataset_record_in(&snapshot, locator.as_ref())?;
         snapshot
@@ -159,12 +175,10 @@ impl<'a> CatalogAccess<'a> {
             .by_id
             .get(&id)
             .map(|(_, _, feature_root)| feature_root.clone())
-            .ok_or_else(|| {
-                CanonicalApiError::new(StatusCode::NOT_FOUND, "unknown dataset identity".into())
-            })
+            .ok_or_else(|| CatalogAccessError::not_found("unknown dataset identity"))
     }
 
-    pub(crate) fn dataset_list(self) -> Result<DatasetList, CanonicalApiError> {
+    pub(crate) fn dataset_list(self) -> Result<DatasetList, CatalogAccessError> {
         let snapshot = self.snapshot()?;
         let mut entries = snapshot.entries.clone();
         let entry_by_name = entries
@@ -186,13 +200,9 @@ impl<'a> CatalogAccess<'a> {
                 .sessions
                 .dataset_versions
                 .version(id.as_str())
-                .map_err(|message| {
-                    CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
-                })?
+                .map_err(CatalogAccessError::internal)?
                 .try_into()
-                .map_err(|message: &'static str| {
-                    CanonicalApiError::from((StatusCode::INTERNAL_SERVER_ERROR, message.to_owned()))
-                })?;
+                .map_err(CatalogAccessError::internal)?;
             let record = records.entry(id.clone()).or_insert_with(|| DatasetRecord {
                 id: id.clone(),
                 source_id: entry.source_id.clone(),

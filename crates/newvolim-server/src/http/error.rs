@@ -55,6 +55,18 @@ impl From<(StatusCode, String)> for CanonicalApiError {
     }
 }
 
+impl From<crate::catalog::service::CatalogAccessError> for CanonicalApiError {
+    fn from(error: crate::catalog::service::CatalogAccessError) -> Self {
+        let status = match error.kind {
+            crate::catalog::service::CatalogAccessErrorKind::NotFound => StatusCode::NOT_FOUND,
+            crate::catalog::service::CatalogAccessErrorKind::Internal => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        };
+        Self::new(status, error.message)
+    }
+}
+
 impl IntoResponse for CanonicalApiError {
     fn into_response(self) -> Response {
         (self.status, Json(self.problem)).into_response()

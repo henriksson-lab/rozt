@@ -13,7 +13,7 @@ use crate::dataset::metadata::document::{protocol_metadata_document, resolved_im
 use crate::features::table_revision::object_table_revision;
 use crate::http::error::CanonicalApiError;
 use crate::jobs::application::compatibility::compatibility_for;
-use crate::jobs::application::context::JobRouteState;
+use crate::jobs::application::context::JobApplicationContext;
 use crate::jobs::store::owner::JobStore;
 use crate::server_services::bounded_storage;
 
@@ -120,7 +120,7 @@ impl JobAdmissionService {
 }
 
 pub(crate) async fn resolve_submission(
-    state: JobRouteState,
+    state: JobApplicationContext,
     actor: &str,
     mut request: JobSubmission,
 ) -> Result<ResolvedSubmission, CanonicalApiError> {
@@ -752,7 +752,7 @@ pub(crate) async fn resolve_submission(
 }
 
 pub(crate) async fn submit_job_impl(
-    state: JobRouteState,
+    state: JobApplicationContext,
     actor: String,
     request: JobSubmission,
     deferred: bool,

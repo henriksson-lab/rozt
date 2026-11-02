@@ -4,7 +4,7 @@ use newvolim_protocol::{JobLabelPreviewSummary, JobSummary, LabelTileQuery, Orth
 
 use crate::dataset::imaging::XY_TILE_EDGE;
 use crate::jobs::admission::service::resolve_submission;
-use crate::jobs::application::context::JobRouteState;
+use crate::jobs::application::context::JobApplicationContext;
 use crate::server_services::{bounded_storage, scoped_blocking};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,7 +53,7 @@ impl JobMutation {
 }
 
 pub(crate) async fn mutate_job(
-    state: &JobRouteState,
+    state: &JobApplicationContext,
     actor: String,
     id: String,
     mutation: JobMutation,
@@ -108,7 +108,7 @@ pub(crate) async fn mutate_job(
 }
 
 pub(crate) async fn label_preview_summary(
-    state: &JobRouteState,
+    state: &JobApplicationContext,
     id: String,
 ) -> Result<JobLabelPreviewSummary, OperationsError> {
     let (staging, input_dataset) =
@@ -141,7 +141,7 @@ pub(crate) async fn label_preview_summary(
 }
 
 pub(crate) async fn label_preview_xy_tile(
-    state: &JobRouteState,
+    state: &JobApplicationContext,
     id: String,
     level: usize,
     tile_x: u32,
@@ -176,7 +176,7 @@ pub(crate) async fn label_preview_xy_tile(
 }
 
 pub(crate) async fn label_preview_plane_tile(
-    state: &JobRouteState,
+    state: &JobApplicationContext,
     id: String,
     plane: OrthogonalPlane,
     level: usize,
@@ -214,7 +214,7 @@ pub(crate) async fn label_preview_plane_tile(
 }
 
 pub(crate) async fn retry_job(
-    state: JobRouteState,
+    state: JobApplicationContext,
     actor: String,
     id: String,
 ) -> Result<JobSummary, OperationsError> {
@@ -255,7 +255,7 @@ pub(crate) async fn retry_job(
 }
 
 pub(crate) async fn clear_job(
-    state: &JobRouteState,
+    state: &JobApplicationContext,
     actor: String,
     id: String,
 ) -> Result<(), OperationsError> {
@@ -281,7 +281,7 @@ pub(crate) async fn clear_job(
 }
 
 pub(crate) async fn clear_completed_jobs(
-    state: &JobRouteState,
+    state: &JobApplicationContext,
     actor: String,
 ) -> Result<Vec<String>, OperationsError> {
     let coordinator =
