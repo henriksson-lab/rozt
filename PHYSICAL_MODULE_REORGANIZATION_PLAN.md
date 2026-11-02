@@ -1,7 +1,7 @@
 # Physical module reorganization plan
 
-Status: active. Tooling and server-root prerequisites were completed on 2026-11-02; namespace and
-ownership migration is in progress under the goal created for this plan.
+Status: complete as of 2026-11-02. The final release matrices and three independent clean-room
+audits passed after every actionable finding was fixed.
 
 Progress checkpoints:
 
@@ -19,14 +19,13 @@ Progress checkpoints:
 - [x] Complete the first production semantic relocation (`sam_routes` to `sam/routes`).
 - [x] Finish server application/storage separation and namespace relocation.
 - [x] Finish the Session ownership overhaul and capability adapters.
-- [ ] Normalize portable, protocol, residency, I/O, UI, app, and tool layouts.
-- [ ] Remove forwarding facades and dependency bags.
-- [ ] Pass the final release matrices and three clean parallel audits.
+- [x] Normalize portable, protocol, residency, I/O, UI, app, and tool layouts.
+- [x] Remove forwarding facades and dependency bags.
+- [x] Pass the final release matrices and three clean parallel audits.
 
-This plan follows the modular-capability refactor. That work improved correctness, typed
-capability dispatch, feature gating, recovery, and ownership boundaries, but it deliberately did
-not finish the physical file and namespace reorganization. Much code therefore remains in its
-original crate-root or mega-file location.
+This plan followed the modular-capability refactor. The completed work carried those correctness,
+feature-gating, recovery, and ownership boundaries through the physical file and namespace
+organization without changing stable wire or persistence contracts.
 
 ## 1. Governing rules
 

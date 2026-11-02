@@ -2,8 +2,8 @@
 
 ## Why this handover exists
 
-The active goal is to finish `PHYSICAL_MODULE_REORGANIZATION_PLAN.md` and every tracked finding in
-`PHYSICAL_MODULE_AUDIT_ROUND1.md`. The owner asked for a modular/plugin-like codebase that is
+The completed goal implemented `PHYSICAL_MODULE_REORGANIZATION_PLAN.md` and every tracked finding
+in `PHYSICAL_MODULE_AUDIT_ROUND1.md`. The owner asked for a modular/plugin-like codebase that is
 correct by design, keeps data/operations separate from GUI plumbing, avoids forwarding facades and
 broad service locators, and uses one clear physical owner per type. Files must remain below 5,000
 lines; one struct per file is preferred when the struct is substantial.
@@ -13,8 +13,8 @@ render primitives is acceptable only when the API supports a performant renderer
 masks, scalar fields, and volumes must stay on chunk/texture/volume paths rather than expanding to
 one primitive per voxel.
 
-The goal is paused at the owner's request after this handover. Do not infer that the refactor is
-complete.
+The refactor is complete. This document now records the final verified state and invariants for
+future work rather than an unfinished task list.
 
 ## Repository and execution constraints
 
@@ -24,7 +24,7 @@ complete.
 - Release builds only. Do not create or use debug builds.
 - Batch edits and avoid recompiling after every small change.
 - Use parallel workers when tasks are disjoint.
-- Preserve unrelated/user work; do not reset or discard the dirty tree.
+- Preserve unrelated/user work; do not reset or discard future dirty-tree changes.
 - Do not restart the ROZT server merely for this refactor. If explicitly requested later, follow
   `AGENTS.md` and use `scripts/serve-teresa.sh`.
 
@@ -85,7 +85,7 @@ c242f15 Own session identity transitions explicitly
 
 Use `git log --oneline` for the full sequence; many earlier checkpoints are intentionally small.
 
-## Last verified audit state
+## Final verified audit state
 
 - UI post-fix audit was clean: native, default WASM, and no-default WASM release checks passed; no
   presentation-owned request authority, no controller retaining/capturing `Session`, no writable
@@ -97,20 +97,20 @@ Use `git log --oneline` for the full sequence; many earlier checkpoints are inte
   `FromRef<AppState>` impl remains on the stores.
 - The WGPU SCC removal landed in `cc91d54`; CLI/source plumbing is outside the implementation
   family and shared renderer internals have a lower `implementation/common.rs` owner.
-- The complete structural guard suite now passes: 672 modules, 1,681 edges, zero SCCs; ownership,
+- The complete structural guard suite now passes: 674 modules, 1,682 edges, zero SCCs; ownership,
   architecture, physical-layout, module-size, and diff guards are clean.
 - No source file exceeded 5,000 lines.
 
-## Current dirty tree
+The final follow-up also removed job capability `Deref` chains, made compatibility resolution
+query-only by type, fixed publication pinning when draft inputs are replaced, moved upload durable
+operations behind typed application commands, narrowed desktop imports, and made WGPU CLI/source
+ownership binary-only. Three independent clean-room audits (UI, server/render/portable, and
+workspace/tools) reported no remaining actionable defect.
 
-All code batches are committed. Only the two tracking/handover Markdown files should be dirty:
+## Final checkpoint state
 
-- `PHYSICAL_MODULE_AUDIT_ROUND1.md`
-- `REFACTOR_HANDOVER_2026-11-02.md`
-
-Do not reset them. The audit document records completed rounds and the final workspace findings.
-Update its final checkboxes only after the release matrix and final parallel clean audit pass.
-`PHYSICAL_MODULE_REORGANIZATION_PLAN.md` still has its three top-level completion boxes unchecked.
+All implementation batches are committed. This document and the two final tracking documents are
+the last checkpoint commit. Both ROZT and `rust_refactor` must be clean after it lands.
 
 At handover time, inspect the exact tree with:
 
@@ -121,9 +121,9 @@ git diff --check
 
 Do not assume this document's path list supersedes `git status`.
 
-## Remaining work in order
+## Completed closure
 
-1. Re-run the structural guards if any code changes:
+The closure used these structural guards after the last code change:
 
    ```bash
    bash scripts/check_module_cycles.sh
@@ -134,9 +134,9 @@ Do not assume this document's path list supersedes `git status`.
    git diff --check
    ```
 
-   Current expected outcome is already achieved: zero SCCs and no ownership/architecture findings.
+The outcome was zero SCCs and no ownership/architecture findings.
 
-2. Run the final release matrix, avoiding duplicate concurrent Cargo invocations:
+The release matrix covered:
 
    ```bash
    cargo check --release -p newvolim-scene
@@ -153,20 +153,9 @@ Do not assume this document's path list supersedes `git status`.
    cargo check --release -p newvolim-desktop
    ```
 
-   If desktop is blocked by host GUI system libraries, distinguish that external dependency from a
-   Rust compile error and still compile its library/dependencies where possible.
-
-3. Perform one final parallel clean audit across:
-
-   - server/render/data authority and performance;
-   - UI request/state/feature-boundary correctness;
-   - workspace physical layout/plugin boundaries.
-
-   Fix any concrete finding and repeat the affected audit. Earlier audit rounds are documented in
-   `PHYSICAL_MODULE_AUDIT_ROUND1.md`; the final result must actually be clean, not merely marked.
-
-4. Mark the remaining tracking checkboxes complete, commit the tracking/handover documents and any formatting
-   cleanup, ensure a clean worktree, then mark the active goal complete.
+All listed configurations passed. The final three parallel audits covered server/render/data
+authority, UI request/state/feature correctness, and workspace/tool organization; every finding
+was fixed and the affected audit repeated cleanly. No implementation work remains under this plan.
 
 ## Performance-sensitive annotation API contract
 

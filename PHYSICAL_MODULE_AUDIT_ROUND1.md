@@ -261,6 +261,34 @@ remaining authority and correctness gaps:
 - [x] Consolidate the remaining scattered annotation/session-state impl blocks under their owners.
 - [x] Remove the UI crate-wide label-map alias/wildcard compatibility export.
 
+## Final clean-room audit closure
+
+All actionable findings from the final independent UI, server/render, and workspace/tool audits
+were fixed and the affected audit was repeated to a clean result:
+
+- [x] Keep the optional label identity graph behind its feature in the minimal WASM build.
+- [x] Make desktop and WGPU ownership one-way: the binary owns source/CLI/output plumbing and the
+      library owns only the in-memory renderer API; narrow mechanically copied desktop imports.
+- [x] Replace the job-resolution dependency bundle and `Deref` authority chains with private,
+      query-only resolution capabilities and exact typed application capabilities.
+- [x] Pin replacement draft inputs before compatibility resolution and persistence, with a focused
+      publication-version regression test.
+- [x] Move durable upload operations out of HTTP routes into typed application commands and guard
+      the route boundary against persistence orchestration.
+- [x] Keep render admission/socket errors transport-neutral and map them to HTTP only in routes.
+- [x] Keep portable render imports canonical and allocation-heavy annotation compatibility helpers
+      test-only.
+- [x] Repair all release test-compilation regressions exposed by the stricter module boundaries.
+- [x] Make `rust_refactor` CI and executable documentation consistently release-only.
+
+Final evidence: `cargo check --release --workspace --all-targets` passed; native UI, default WASM,
+minimal WASM, default server, and minimal server release checks passed; UI tests passed 96/96;
+server, portable, and scene release test targets compiled; the draft pinning regression passed;
+architecture, ownership, physical-layout, module-size, cycle, and diff guards passed. The final
+module graph contains 674 modules and 1,682 edges with zero cyclic components, and no production
+file exceeds 5,000 lines. The unrestricted all-features build still requires an installed CUDA
+`nvcc`; that is an optional toolchain dependency, not a source or organization defect.
+
 ## Rendering/data-path correctness follow-up
 
 The parallel data-path audit found additional ownership defects that must be fixed before round two:
