@@ -1,9 +1,55 @@
-use super::{JobDetail, JobStore, JobSubmission, JobSummary, PinnedDatasetInput};
+use super::{JobDetail, JobSubmission, JobSummary, PinnedDatasetInput};
 use std::path::PathBuf;
+use std::sync::Arc;
+
+pub(super) struct CoordinatorSubmission {
+    pub(super) request: JobSubmission,
+    pub(super) input_root: PathBuf,
+    pub(super) feature_root: PathBuf,
+    pub(super) additional_input_roots: Vec<PathBuf>,
+    pub(super) additional_inputs: Vec<PinnedDatasetInput>,
+    pub(super) movie_annotations: Option<Vec<crate::annotation_store::AnnotationLayer>>,
+    pub(super) submitter: String,
+    pub(super) retry_of: Option<String>,
+    pub(super) deferred: bool,
+    pub(super) reserved_job_id: Option<String>,
+}
+
+pub(super) trait CoordinatorPort: Send + Sync + 'static {
+    fn cancel(&self, id: &str) -> Result<JobSummary, String>;
+    fn prepare_batch_cancellation(&self, owner: &str, id: &str) -> Result<Vec<String>, String>;
+    fn detail(&self, id: &str) -> Result<JobDetail, String>;
+    fn record_batch_cancellation_dispatched(&self, batch: &str, child: &str) -> Result<(), String>;
+    fn pause(&self, id: &str) -> Result<JobSummary, String>;
+    fn resume(&self, id: &str) -> Result<JobSummary, String>;
+    fn approve_review(&self, id: &str) -> Result<JobSummary, String>;
+    fn reject_review(&self, id: &str) -> Result<JobSummary, String>;
+    fn retry_cleanup(&self, id: &str) -> Result<JobSummary, String>;
+    fn review_label_staging(&self, id: &str) -> Result<(PathBuf, String), String>;
+    fn retry_request(
+        &self,
+        id: &str,
+    ) -> Result<(JobSubmission, String, Vec<PinnedDatasetInput>), String>;
+    fn submit(&self, submission: CoordinatorSubmission) -> Result<JobSummary, String>;
+    fn completed_details_for_clear(&self) -> Result<Vec<JobDetail>, String>;
+    fn prepare_clear(&self, planned: &[JobDetail]) -> Result<String, String>;
+    fn abort_prepared_clear(&self, clear_id: &str) -> Result<(), String>;
+    fn commit_prepared_clear(
+        &self,
+        clear_id: &str,
+        planned: &[JobDetail],
+    ) -> Result<(String, Vec<JobDetail>, Vec<PathBuf>), String>;
+    fn resume_prepared_clear(
+        &self,
+        clear_id: &str,
+    ) -> Result<(String, Vec<JobDetail>, Vec<PathBuf>), String>;
+    fn finish_clear(&self, clear_id: &str, retired: &[PathBuf]) -> Result<(), String>;
+    fn prepared_clear_intents(&self) -> Result<Vec<(String, Vec<String>)>, String>;
+}
 
 #[derive(Clone)]
 pub struct JobCoordinator {
-    store: JobStore,
+    port: Arc<dyn CoordinatorPort>,
 }
 
 pub struct ClearCommit {
@@ -13,61 +59,63 @@ pub struct ClearCommit {
 }
 
 impl JobCoordinator {
-    pub(super) fn new(store: JobStore) -> Self {
-        Self { store }
+    pub(super) fn new(port: impl CoordinatorPort) -> Self {
+        Self {
+            port: Arc::new(port),
+        }
     }
 
     pub fn cancel(&self, id: &str) -> Result<JobSummary, String> {
-        self.store.cancel(id)
+        self.port.cancel(id)
     }
 
     /// Durably request cancellation for every child before dispatching any individual request.
     /// Progress is checkpointed child-by-child, so replay after a crash is idempotent.
     pub fn cancel_batch(&self, owner: &str, id: &str) -> Result<(), String> {
-        let remaining = self.store.prepare_batch_cancellation(owner, id)?;
+        let remaining = self.port.prepare_batch_cancellation(owner, id)?;
         for child_id in remaining {
             if self
-                .store
+                .port
                 .detail(&child_id)
                 .is_ok_and(|detail| !detail.summary.state.terminal())
             {
-                self.store.cancel(&child_id)?;
+                self.port.cancel(&child_id)?;
             }
-            self.store
+            self.port
                 .record_batch_cancellation_dispatched(id, &child_id)?;
         }
         Ok(())
     }
 
     pub fn pause(&self, id: &str) -> Result<JobSummary, String> {
-        self.store.pause(id)
+        self.port.pause(id)
     }
 
     pub fn resume(&self, id: &str) -> Result<JobSummary, String> {
-        self.store.resume(id)
+        self.port.resume(id)
     }
 
     pub fn approve_review(&self, id: &str) -> Result<JobSummary, String> {
-        self.store.approve_review(id)
+        self.port.approve_review(id)
     }
 
     pub fn reject_review(&self, id: &str) -> Result<JobSummary, String> {
-        self.store.reject_review(id)
+        self.port.reject_review(id)
     }
 
     pub fn retry_cleanup(&self, id: &str) -> Result<JobSummary, String> {
-        self.store.retry_cleanup(id)
+        self.port.retry_cleanup(id)
     }
 
     pub fn review_label_staging(&self, id: &str) -> Result<(PathBuf, String), String> {
-        self.store.review_label_staging(id)
+        self.port.review_label_staging(id)
     }
 
     pub fn retry_request(
         &self,
         id: &str,
     ) -> Result<(JobSubmission, String, Vec<PinnedDatasetInput>), String> {
-        self.store.retry_request(id)
+        self.port.retry_request(id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -82,7 +130,7 @@ impl JobCoordinator {
         submitter: String,
         retry_of: Option<String>,
     ) -> Result<JobSummary, String> {
-        self.store.submit(
+        self.port.submit(CoordinatorSubmission {
             request,
             input_root,
             feature_root,
@@ -91,7 +139,9 @@ impl JobCoordinator {
             movie_annotations,
             submitter,
             retry_of,
-        )
+            deferred: false,
+            reserved_job_id: None,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -108,40 +158,21 @@ impl JobCoordinator {
         deferred: bool,
         reserved_job_id: Option<String>,
     ) -> Result<JobSummary, String> {
-        match (deferred, reserved_job_id) {
-            (true, Some(id)) => self.store.submit_deferred_for_batch(
-                request,
-                input_root,
-                feature_root,
-                additional_input_roots,
-                additional_inputs,
-                movie_annotations,
-                submitter,
-                retry_of,
-                id,
-            ),
-            (true, None) => self.store.submit_deferred(
-                request,
-                input_root,
-                feature_root,
-                additional_input_roots,
-                additional_inputs,
-                movie_annotations,
-                submitter,
-                retry_of,
-            ),
-            (false, None) => self.submit(
-                request,
-                input_root,
-                feature_root,
-                additional_input_roots,
-                additional_inputs,
-                movie_annotations,
-                submitter,
-                retry_of,
-            ),
-            (false, Some(_)) => Err("a reserved job ID requires deferred admission".into()),
+        if !deferred && reserved_job_id.is_some() {
+            return Err("a reserved job ID requires deferred admission".into());
         }
+        self.port.submit(CoordinatorSubmission {
+            request,
+            input_root,
+            feature_root,
+            additional_input_roots,
+            additional_inputs,
+            movie_annotations,
+            submitter,
+            retry_of,
+            deferred,
+            reserved_job_id,
+        })
     }
 
     pub fn clear_one(
@@ -149,7 +180,7 @@ impl JobCoordinator {
         id: &str,
         record_tombstones: impl FnOnce(&str, &[JobDetail]) -> Result<(), String>,
     ) -> Result<ClearCommit, String> {
-        let detail = self.store.detail(id)?;
+        let detail = self.port.detail(id)?;
         self.clear_planned(vec![detail], record_tombstones)
     }
 
@@ -157,7 +188,7 @@ impl JobCoordinator {
         &self,
         record_tombstones: impl FnOnce(&str, &[JobDetail]) -> Result<(), String>,
     ) -> Result<ClearCommit, String> {
-        self.clear_planned(self.store.completed_details_for_clear()?, record_tombstones)
+        self.clear_planned(self.port.completed_details_for_clear()?, record_tombstones)
     }
 
     fn clear_planned(
@@ -165,7 +196,7 @@ impl JobCoordinator {
         planned: Vec<JobDetail>,
         record_tombstones: impl FnOnce(&str, &[JobDetail]) -> Result<(), String>,
     ) -> Result<ClearCommit, String> {
-        let clear_id = self.store.prepare_clear(&planned)?;
+        let clear_id = self.port.prepare_clear(&planned)?;
         if clear_id.is_empty() {
             return Ok(ClearCommit {
                 clear_id,
@@ -174,10 +205,10 @@ impl JobCoordinator {
             });
         }
         if let Err(error) = record_tombstones(&clear_id, &planned) {
-            let _ = self.store.abort_prepared_clear(&clear_id);
+            let _ = self.port.abort_prepared_clear(&clear_id);
             return Err(error);
         }
-        match self.store.commit_prepared_clear(&clear_id, &planned) {
+        match self.port.commit_prepared_clear(&clear_id, &planned) {
             Ok((clear_id, cleared, retired)) => Ok(ClearCommit {
                 clear_id,
                 cleared,
@@ -200,12 +231,12 @@ impl JobCoordinator {
         if commit.clear_id.is_empty() {
             return;
         }
-        let store = self.store.clone();
+        let port = self.port.clone();
         tokio::spawn(async move {
             let mut attempts = 0_u32;
             let mut retired = commit.retired;
             loop {
-                let worker = store.clone();
+                let worker = port.clone();
                 let transaction = commit.clear_id.clone();
                 let known_retired = retired.clone();
                 let result = tokio::task::spawn_blocking(move || {
@@ -245,7 +276,7 @@ impl JobCoordinator {
     }
 
     pub fn prepared_clear_intents(&self) -> Result<Vec<(String, Vec<String>)>, String> {
-        self.store.prepared_clear_intents()
+        self.port.prepared_clear_intents()
     }
 
     pub fn reconcile_prepared_clear(
@@ -254,10 +285,10 @@ impl JobCoordinator {
         tombstone_authorized: bool,
     ) -> Result<(), String> {
         if tombstone_authorized {
-            let (transaction, _, retired) = self.store.resume_prepared_clear(clear_id)?;
-            self.store.finish_clear(&transaction, &retired)
+            let (transaction, _, retired) = self.port.resume_prepared_clear(clear_id)?;
+            self.port.finish_clear(&transaction, &retired)
         } else {
-            self.store.abort_prepared_clear(clear_id)
+            self.port.abort_prepared_clear(clear_id)
         }
     }
 }

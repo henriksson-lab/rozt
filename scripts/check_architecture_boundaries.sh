@@ -856,4 +856,12 @@ if rg -n '\bJobStore\b|impl[[:space:]]+Deref' \
     status=1
 fi
 
+# The public job coordinator is a lifecycle/admission orchestration boundary. Its object-safe port
+# keeps background clear reconciliation and submission ordering independent of concrete storage.
+if rg -n '\bJobStore\b|impl[[:space:]]+Deref' \
+    crates/newvolim-server/src/jobs/store/coordinator.rs >/dev/null; then
+    echo 'job coordinator must depend on CoordinatorPort, not concrete JobStore' >&2
+    status=1
+fi
+
 exit "$status"

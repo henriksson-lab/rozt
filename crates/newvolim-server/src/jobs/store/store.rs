@@ -4,6 +4,7 @@ use super::definition_model::{
     JobAvailability, JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy,
     JobResourcePolicy,
 };
+use super::coordinator::{CoordinatorPort, CoordinatorSubmission};
 use super::definition_registry::{DEFINITION_REGISTRY, definition_descriptor};
 use super::model::{
     DatasetChangeHook, DatasetPublication, DatasetVersionValidator, JobOutputRoot, ModelJobConfig,
@@ -101,6 +102,133 @@ use execution::{ExecutionJob, ExecutionPort, JobExecution};
 mod repository;
 mod repository_owner;
 use repository_owner::JobRepository;
+
+impl CoordinatorPort for JobStore {
+    fn cancel(&self, id: &str) -> Result<JobSummary, String> {
+        JobStore::cancel(self, id)
+    }
+
+    fn prepare_batch_cancellation(&self, owner: &str, id: &str) -> Result<Vec<String>, String> {
+        JobStore::prepare_batch_cancellation(self, owner, id)
+    }
+
+    fn detail(&self, id: &str) -> Result<JobDetail, String> {
+        self.repository.detail(id)
+    }
+
+    fn record_batch_cancellation_dispatched(
+        &self,
+        batch: &str,
+        child: &str,
+    ) -> Result<(), String> {
+        self.repository
+            .record_batch_cancellation_dispatched(batch, child)
+    }
+
+    fn pause(&self, id: &str) -> Result<JobSummary, String> {
+        JobStore::pause(self, id)
+    }
+
+    fn resume(&self, id: &str) -> Result<JobSummary, String> {
+        JobStore::resume(self, id)
+    }
+
+    fn approve_review(&self, id: &str) -> Result<JobSummary, String> {
+        JobStore::approve_review(self, id)
+    }
+
+    fn reject_review(&self, id: &str) -> Result<JobSummary, String> {
+        JobStore::reject_review(self, id)
+    }
+
+    fn retry_cleanup(&self, id: &str) -> Result<JobSummary, String> {
+        JobStore::retry_cleanup(self, id)
+    }
+
+    fn review_label_staging(&self, id: &str) -> Result<(PathBuf, String), String> {
+        JobStore::review_label_staging(self, id)
+    }
+
+    fn retry_request(
+        &self,
+        id: &str,
+    ) -> Result<(JobSubmission, String, Vec<PinnedDatasetInput>), String> {
+        JobStore::retry_request(self, id)
+    }
+
+    fn submit(&self, submission: CoordinatorSubmission) -> Result<JobSummary, String> {
+        match (submission.deferred, submission.reserved_job_id) {
+            (true, Some(id)) => self.submit_deferred_for_batch(
+                submission.request,
+                submission.input_root,
+                submission.feature_root,
+                submission.additional_input_roots,
+                submission.additional_inputs,
+                submission.movie_annotations,
+                submission.submitter,
+                submission.retry_of,
+                id,
+            ),
+            (true, None) => self.submit_deferred(
+                submission.request,
+                submission.input_root,
+                submission.feature_root,
+                submission.additional_input_roots,
+                submission.additional_inputs,
+                submission.movie_annotations,
+                submission.submitter,
+                submission.retry_of,
+            ),
+            (false, None) => JobStore::submit(
+                self,
+                submission.request,
+                submission.input_root,
+                submission.feature_root,
+                submission.additional_input_roots,
+                submission.additional_inputs,
+                submission.movie_annotations,
+                submission.submitter,
+                submission.retry_of,
+            ),
+            (false, Some(_)) => Err("a reserved job ID requires deferred admission".into()),
+        }
+    }
+
+    fn completed_details_for_clear(&self) -> Result<Vec<JobDetail>, String> {
+        JobStore::completed_details_for_clear(self)
+    }
+
+    fn prepare_clear(&self, planned: &[JobDetail]) -> Result<String, String> {
+        JobStore::prepare_clear(self, planned)
+    }
+
+    fn abort_prepared_clear(&self, clear_id: &str) -> Result<(), String> {
+        JobStore::abort_prepared_clear(self, clear_id)
+    }
+
+    fn commit_prepared_clear(
+        &self,
+        clear_id: &str,
+        planned: &[JobDetail],
+    ) -> Result<(String, Vec<JobDetail>, Vec<PathBuf>), String> {
+        JobStore::commit_prepared_clear(self, clear_id, planned)
+    }
+
+    fn resume_prepared_clear(
+        &self,
+        clear_id: &str,
+    ) -> Result<(String, Vec<JobDetail>, Vec<PathBuf>), String> {
+        JobStore::resume_prepared_clear(self, clear_id)
+    }
+
+    fn finish_clear(&self, clear_id: &str, retired: &[PathBuf]) -> Result<(), String> {
+        JobStore::finish_clear(self, clear_id, retired)
+    }
+
+    fn prepared_clear_intents(&self) -> Result<Vec<(String, Vec<String>)>, String> {
+        JobStore::prepared_clear_intents(self)
+    }
+}
 
 impl ExecutionPort for JobStore {
     fn root(&self) -> &Path {
@@ -1871,6 +1999,7 @@ impl JobStore {
     ) -> Result<Vec<String>, String> {
         self.repository.prepare_batch_cancellation(owner, id)
     }
+    #[cfg(test)]
     pub(in super::super) fn record_batch_cancellation_dispatched(
         &self,
         id: &str,
