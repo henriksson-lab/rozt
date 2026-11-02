@@ -26,6 +26,7 @@ mod resources;
 mod sam;
 mod scene;
 mod shell_effects;
+pub(in crate::app) mod surface_controller;
 #[cfg(any(
     feature = "ui-ribbon-tracking",
     feature = "ui-pane-gating",

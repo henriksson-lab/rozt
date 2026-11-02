@@ -345,6 +345,27 @@ where
     send_json::<R>("PATCH", request, url).await
 }
 
+pub(in crate::app) async fn patch_route_abortable<R>(
+    target: &crate::api::core::RouteTarget<R>,
+    body: &R::Body,
+    signal: &web_sys::AbortSignal,
+) -> Result<R::Response, RouteClientError<R::Error>>
+where
+    R: crate::api::core::JsonRoute + newvolim_api_contracts::PatchRouteContract,
+    R::Path: serde::Serialize,
+    R::Query: serde::Serialize,
+    R::Body: serde::Serialize,
+    R::Response: serde::de::DeserializeOwned,
+    R::Error: serde::de::DeserializeOwned,
+{
+    let url = target.as_str();
+    let request = mutation_request(gloo_net::http::Request::patch(url))
+        .abort_signal(Some(signal))
+        .json(body)
+        .map_err(|error| transport_error("PATCH", url, error))?;
+    send_json::<R>("PATCH", request, url).await
+}
+
 pub(in crate::app) async fn delete_route<R>(
     target: &crate::api::core::RouteTarget<R>,
 ) -> Result<R::Response, RouteClientError<R::Error>>
@@ -358,6 +379,26 @@ where
 {
     let url = target.as_str();
     let request = mutation_request(gloo_net::http::Request::delete(url))
+        .build()
+        .map_err(|error| transport_error("DELETE", url, error))?;
+    send_json::<R>("DELETE", request, url).await
+}
+
+pub(in crate::app) async fn delete_route_abortable<R>(
+    target: &crate::api::core::RouteTarget<R>,
+    signal: &web_sys::AbortSignal,
+) -> Result<R::Response, RouteClientError<R::Error>>
+where
+    R: crate::api::core::JsonRoute + newvolim_api_contracts::DeleteRouteContract,
+    R::Path: serde::Serialize,
+    R::Query: serde::Serialize,
+    R::Body: serde::Serialize,
+    R::Response: serde::de::DeserializeOwned,
+    R::Error: serde::de::DeserializeOwned,
+{
+    let url = target.as_str();
+    let request = mutation_request(gloo_net::http::Request::delete(url))
+        .abort_signal(Some(signal))
         .build()
         .map_err(|error| transport_error("DELETE", url, error))?;
     send_json::<R>("DELETE", request, url).await
