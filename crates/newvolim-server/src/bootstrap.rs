@@ -25,7 +25,8 @@ use crate::{
         move_transaction::move_catalog_datasets,
         routes::{
             catalog_scan_status, catalog_service, get_plate, invalidate_dataset, list_datasets,
-            list_plates, refresh_dataset_metadata_catalog, rescan_datasets,
+            list_plates, refresh_collection_metadata, refresh_dataset_metadata_catalog,
+            rescan_collections, rescan_datasets,
         },
         storage::PersistedCatalogSnapshot,
     },
@@ -34,7 +35,6 @@ use crate::{
     collections::routes::{
         get_collection, get_collection_embedding, get_collection_object_crop, list_collections,
         lookup_collection_objects, query_collection_embedding, query_collection_histogram,
-        refresh_collection_metadata, rescan_collections,
     },
     collections::store::CollectionCatalog,
     dataset::{

@@ -79,6 +79,88 @@ impl axum::extract::FromRef<AppState> for ModelRouteState {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct CollectionRouteState {
+    catalog: CatalogSnapshotStore,
+    catalog_scan: CatalogScanCoordinator,
+    registry_config: RegistryConfig,
+    pub(super) sessions: SessionStore,
+}
+
+impl axum::extract::FromRef<AppState> for CollectionRouteState {
+    fn from_ref(state: &AppState) -> Self {
+        Self {
+            catalog: state.catalog.clone(),
+            catalog_scan: state.catalog_scan.clone(),
+            registry_config: state.registry_config.clone(),
+            sessions: state.sessions.clone(),
+        }
+    }
+}
+
+impl CollectionRouteState {
+    fn catalog_access(&self) -> CatalogAccess<'_> {
+        CatalogAccess::new(
+            &self.catalog,
+            &self.catalog_scan,
+            &self.registry_config,
+            &self.sessions,
+        )
+    }
+
+    pub(super) fn collection_catalog(&self) -> Result<CollectionCatalog, CanonicalApiError> {
+        self.catalog_access().collections()
+    }
+
+    pub(super) fn resolve_dataset(&self, locator: &str) -> Result<PathBuf, CanonicalApiError> {
+        self.catalog_access().resolve_dataset(locator)
+    }
+
+    pub(super) fn resolve_features(&self, locator: &str) -> Result<PathBuf, CanonicalApiError> {
+        self.catalog_access().resolve_features(locator)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct AnnotationSnapshotRouteState {
+    catalog: CatalogSnapshotStore,
+    catalog_scan: CatalogScanCoordinator,
+    registry_config: RegistryConfig,
+    pub(super) sessions: SessionStore,
+    pub(super) annotation_snapshots: AnnotationSnapshotStore,
+    pub(super) sam_masks: SamMaskStore,
+    pub(super) auth: AuthStore,
+}
+
+impl axum::extract::FromRef<AppState> for AnnotationSnapshotRouteState {
+    fn from_ref(state: &AppState) -> Self {
+        Self {
+            catalog: state.catalog.clone(),
+            catalog_scan: state.catalog_scan.clone(),
+            registry_config: state.registry_config.clone(),
+            sessions: state.sessions.clone(),
+            annotation_snapshots: state.annotation_snapshots.clone(),
+            sam_masks: state.sam_masks.clone(),
+            auth: state.auth.clone(),
+        }
+    }
+}
+
+impl AnnotationSnapshotRouteState {
+    fn catalog_access(&self) -> CatalogAccess<'_> {
+        CatalogAccess::new(
+            &self.catalog,
+            &self.catalog_scan,
+            &self.registry_config,
+            &self.sessions,
+        )
+    }
+
+    pub(super) fn resolve_dataset(&self, locator: &str) -> Result<PathBuf, CanonicalApiError> {
+        self.catalog_access().resolve_dataset(locator)
+    }
+}
+
 impl AppState {
     fn catalog_access(&self) -> CatalogAccess<'_> {
         CatalogAccess::new(

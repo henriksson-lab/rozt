@@ -1,7 +1,7 @@
 //! Annotation-training snapshot transport and image-digest application helper.
 
 use crate::{
-    app_state::AppState, auth_store::Identity, http::error::CanonicalApiError,
+    app_state::AnnotationSnapshotRouteState, auth_store::Identity, http::error::CanonicalApiError,
     sam::application::preview::apply_sam_image_recipe, server_services::scoped_blocking,
 };
 use axum::{
@@ -20,7 +20,7 @@ use newvolim_protocol::{
 use sha2::{Digest, Sha256};
 
 pub(crate) async fn get_annotation_snapshot(
-    State(state): State<AppState>,
+    State(state): State<AnnotationSnapshotRouteState>,
     AxumPath(path): AxumPath<newvolim_api_contracts::endpoints::JobPath>,
 ) -> Result<Json<AnnotationSnapshot>, CanonicalApiError> {
     state
@@ -31,7 +31,7 @@ pub(crate) async fn get_annotation_snapshot(
 }
 
 pub(crate) async fn list_annotation_snapshots(
-    State(state): State<AppState>,
+    State(state): State<AnnotationSnapshotRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
 ) -> Result<Json<Vec<AnnotationSnapshotSummary>>, CanonicalApiError> {
@@ -44,7 +44,7 @@ pub(crate) async fn list_annotation_snapshots(
 }
 
 pub(crate) async fn create_annotation_snapshot(
-    State(state): State<AppState>,
+    State(state): State<AnnotationSnapshotRouteState>,
     Extension(identity): Extension<Identity>,
     AxumPath(dataset): AxumPath<String>,
     Json(request): Json<AnnotationSnapshotCreate>,

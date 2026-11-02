@@ -32,6 +32,32 @@ pub(crate) async fn list_datasets(
 ) -> Result<Json<DatasetList>, CanonicalApiError> {
     state.dataset_list().map(Json).map_err(Into::into)
 }
+
+pub(crate) async fn refresh_collection_metadata(
+    State(state): State<AppState>,
+    AxumPath(endpoints::CollectionPath { id }): AxumPath<endpoints::CollectionPath>,
+) -> Result<Json<newvolim_protocol::CollectionManifest>, CanonicalApiError> {
+    catalog_service(state)
+        .refresh_collection(newvolim_protocol::CollectionId(id))
+        .await
+        .map_err(catalog_command_error_to_api)?
+        .map(Json)
+        .ok_or_else(|| CanonicalApiError::new(StatusCode::NOT_FOUND, "collection not found".into()))
+}
+
+pub(crate) async fn rescan_collections(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<newvolim_protocol::CollectionSummary>>, CanonicalApiError> {
+    catalog_service(state.clone())
+        .rescan_now(false, true, newvolim_protocol::CatalogScanMode::FullAudit)
+        .await
+        .map_err(catalog_command_error_to_api)?;
+    state
+        .collection_catalog()?
+        .summaries()
+        .map(Json)
+        .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))
+}
 /// Publication boundary for writers outside ROZT. NGFF metadata cannot reveal an in-place chunk
 /// replacement, so external tools call this after atomically publishing pixel content.
 pub(crate) async fn invalidate_dataset(
