@@ -9,22 +9,22 @@ use newvolim_protocol::{
 };
 use serde_json::Value;
 
-use super::model::{ModelJobConfig, OwnedArtifactInventory, ResolvedJobInput};
+use crate::jobs::store::model::{ModelJobConfig, OwnedArtifactInventory, ResolvedJobInput};
 
 /// Immutable runtime inputs exposed to definition callbacks during admission. Keeping this record
 /// below the registry prevents a definition from acquiring storage or lifecycle authority merely
 /// because it needs one configured executable or model path.
 pub(crate) struct DefinitionRuntime<'a> {
-    pub(super) job_root: &'a Path,
-    pub(super) sam_checkpoint: Option<&'a Path>,
-    pub(super) sam2_small_checkpoint: Option<&'a Path>,
-    pub(super) sam2_base_plus_checkpoint: Option<&'a Path>,
-    pub(super) sam2_large_checkpoint: Option<&'a Path>,
-    pub(super) sam1_checkpoint: Option<&'a Path>,
-    pub(super) cellpose: Option<&'a ModelJobConfig>,
-    pub(super) stardist: Option<&'a ModelJobConfig>,
-    pub(super) registration_executable: Option<&'a Path>,
-    pub(super) bead_executable: Option<&'a Path>,
+    pub(crate) job_root: &'a Path,
+    pub(crate) sam_checkpoint: Option<&'a Path>,
+    pub(crate) sam2_small_checkpoint: Option<&'a Path>,
+    pub(crate) sam2_base_plus_checkpoint: Option<&'a Path>,
+    pub(crate) sam2_large_checkpoint: Option<&'a Path>,
+    pub(crate) sam1_checkpoint: Option<&'a Path>,
+    pub(crate) cellpose: Option<&'a ModelJobConfig>,
+    pub(crate) stardist: Option<&'a ModelJobConfig>,
+    pub(crate) registration_executable: Option<&'a Path>,
+    pub(crate) bead_executable: Option<&'a Path>,
 }
 
 pub(crate) type EmbeddedExecutionFuture<'a> =
@@ -60,37 +60,37 @@ pub(crate) type EmbeddedExecution = for<'a> fn(
 pub(crate) type ExternalExecution =
     for<'a> fn(&crate::jobs::execution_contract::RunnerContext<'a>) -> Result<(), String>;
 
-pub(super) type ValidationCallback = fn(Value) -> Result<Value, String>;
-pub(super) type LaunchValidationCallback = fn(&str, Value) -> Result<Value, String>;
-pub(super) type ContractCallback =
+pub(crate) type ValidationCallback = fn(Value) -> Result<Value, String>;
+pub(crate) type LaunchValidationCallback = fn(&str, Value) -> Result<Value, String>;
+pub(crate) type ContractCallback =
     fn(
         JobDefinitionDescriptor,
     ) -> Result<(JobInputContract, JobOutputContract, JobBatchMode), String>;
-pub(super) type ArtifactCallback = fn(&JobManifest) -> Result<OwnedArtifactInventory, String>;
-pub(super) type ResultDecoderCallback = fn(Value) -> Result<JobResultDocument, String>;
-pub(super) type EnvironmentCallback = fn(
+pub(crate) type ArtifactCallback = fn(&JobManifest) -> Result<OwnedArtifactInventory, String>;
+pub(crate) type ResultDecoderCallback = fn(Value) -> Result<JobResultDocument, String>;
+pub(crate) type EnvironmentCallback = fn(
     &DefinitionRuntime<'_>,
     &JobManifest,
     &ResolvedJobInput,
     &mut Vec<(OsString, OsString)>,
 ) -> Result<(), String>;
-pub(super) type ResolvePayloadCallback =
+pub(crate) type ResolvePayloadCallback =
     fn(Value, &[DatasetCompatibility]) -> Result<Value, String>;
-pub(super) type ModelArtifactCallback =
+pub(crate) type ModelArtifactCallback =
     fn(
         &DefinitionRuntime<'_>,
         &Value,
     ) -> Result<(Option<JobArtifact>, Option<JobArtifact>), String>;
-pub(super) type PayloadBindingsCallback = fn(&Value) -> Result<PayloadBindingHints, String>;
+pub(crate) type PayloadBindingsCallback = fn(&Value) -> Result<PayloadBindingHints, String>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum JobExecutionClass {
+pub(crate) enum JobExecutionClass {
     Embedded,
     Batch,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum JobAvailability {
+pub(crate) enum JobAvailability {
     Always,
     BeadExecutable,
     RegistrationExecutable,
@@ -102,14 +102,14 @@ pub(super) enum JobAvailability {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum JobResourcePolicy {
+pub(crate) enum JobResourcePolicy {
     Default,
     EmbeddedShort,
     BeadCpu,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum JobImplementationPolicy {
+pub(crate) enum JobImplementationPolicy {
     None,
     Bead,
     Registration,
@@ -131,7 +131,7 @@ pub struct MutationContract {
 }
 
 impl MutationContract {
-    pub(super) const fn new(
+    pub(crate) const fn new(
         in_place_namespaces: &'static [&'static str],
         separate_output_publication: PublicationMode,
     ) -> Self {
@@ -166,10 +166,10 @@ pub struct JobDefinitionDescriptor {
     pub name: &'static str,
     pub description: &'static str,
     pub supports_pause: bool,
-    pub(super) execution: JobExecutionClass,
-    pub(super) availability: JobAvailability,
-    pub(super) resources: JobResourcePolicy,
-    pub(super) implementation: JobImplementationPolicy,
+    pub(crate) execution: JobExecutionClass,
+    pub(crate) availability: JobAvailability,
+    pub(crate) resources: JobResourcePolicy,
+    pub(crate) implementation: JobImplementationPolicy,
     pub mutation: MutationContract,
     pub retry_policy: JobRetryPolicy,
     pub pins_catalog_input: bool,
@@ -196,11 +196,11 @@ pub enum JobPreviewPolicy {
 }
 
 impl JobDefinitionDescriptor {
-    pub(super) fn access_for(self, output: &JobOutputTarget) -> DatasetAccess {
+    pub(crate) fn access_for(self, output: &JobOutputTarget) -> DatasetAccess {
         self.mutation.access_for(output)
     }
 
-    pub(super) fn mutates_input(self, output: &JobOutputTarget) -> bool {
+    pub(crate) fn mutates_input(self, output: &JobOutputTarget) -> bool {
         matches!(self.access_for(output), DatasetAccess::Write { .. })
     }
 }

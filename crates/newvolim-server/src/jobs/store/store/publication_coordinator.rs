@@ -3,8 +3,8 @@ use super::{
     stable_output_dataset_name, validate_output_paths, HashSet, JobEvent, JobOutputConflictPolicy,
     JobOutputTarget, JobProgress, JobStateMachine, JobSubmission, Ordering, Path, PathBuf, Value,
 };
-use crate::jobs::store::definition_model::JobDefinitionDescriptor;
-use crate::jobs::store::definition_registry::DefinitionRegistry;
+use crate::jobs::definitions::model::JobDefinitionDescriptor;
+use crate::jobs::definitions::registry::DefinitionRegistry;
 use crate::jobs::store::model::{
     DatasetPublication, DatasetPublicationPhase, JobOutputRoot, ResolvedJobInput,
     ResolvedSeparateOutput,

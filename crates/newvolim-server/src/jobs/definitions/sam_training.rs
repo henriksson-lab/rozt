@@ -8,21 +8,21 @@ use newvolim_protocol::{
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::artifact_identity::model_artifact;
-use super::definition_model::{
+use super::model::{
     DefinitionRuntime, JobAvailability, JobDefinitionDescriptor, JobExecutionClass,
     JobImplementationPolicy, JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract,
     PayloadBindingHints, SeparateOutputStaging, SubmissionPolicy,
 };
-use super::legacy_result::{legacy_string, legacy_u64};
-use super::model::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
-use super::persistence::read_json;
 use super::{
     decode_job_payload, decode_labels, descriptor, push_owned, validate_training_payload,
     ArtifactCallback, EnvironmentCallback, LaunchValidationCallback, ModelArtifactCallback,
     PayloadBindingsCallback, ResultDecoderCallback, ServerJobDefinition, ValidationCallback,
     TRAIN_SAM_DECODER_DEFINITION,
 };
+use crate::jobs::store::artifact_identity::model_artifact;
+use crate::jobs::store::legacy_result::{legacy_string, legacy_u64};
+use crate::jobs::store::model::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
+use crate::jobs::store::persistence::read_json;
 
 #[cfg(feature = "job-sam")]
 impl ServerJobDefinition for SamWholeImageJob {
@@ -67,7 +67,26 @@ impl ServerJobDefinition for TrainSamDecoderJob {
     ) -> Result<(), String> {
         crate::jobs::runner::execute_train_sam_decoder(context, payload)
     }
-    const DESCRIPTOR: JobDefinitionDescriptor = descriptor!(TrainSamDecoder, 1, "Train SAM mask decoder", "Fine-tune the selected native SAM mask decoder and publish an immutable child model revision.", true, Batch, SamTraining, Default, None, &[], true, true, true, ".zarr", CloneInput, None, None, false);
+    const DESCRIPTOR: JobDefinitionDescriptor = descriptor!(
+        TrainSamDecoder,
+        1,
+        "Train SAM mask decoder",
+        "Fine-tune the selected native SAM mask decoder and publish an immutable child model revision.",
+        true,
+        Batch,
+        SamTraining,
+        Default,
+        None,
+        &[],
+        true,
+        true,
+        true,
+        ".zarr",
+        CloneInput,
+        None,
+        None,
+        false
+    );
     const VALIDATE: ValidationCallback = validate_training;
     const VALIDATE_LAUNCH: LaunchValidationCallback = training_launch_validation;
     const ARTIFACTS: ArtifactCallback = training_artifacts;

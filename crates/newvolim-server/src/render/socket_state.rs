@@ -91,7 +91,7 @@ pub(crate) enum SocketPresentation {
         rendered: RenderedFrame,
         progress: FrameProgress,
         refinement: RefinementTelemetry,
-        _presentation_lease: Vec<crate::jobs::store::DatasetLeaseGuard>,
+        _presentation_lease: Vec<crate::jobs::store::dataset_lease_manager::DatasetLeaseGuard>,
     },
 }
 
@@ -472,7 +472,8 @@ impl SocketRenderSession {
     async fn validate_presentation(
         &self,
         sources: &[LayerSourceAuthority],
-    ) -> Result<Vec<crate::jobs::store::DatasetLeaseGuard>, CanonicalApiError> {
+    ) -> Result<Vec<crate::jobs::store::dataset_lease_manager::DatasetLeaseGuard>, CanonicalApiError>
+    {
         let lease = self
             .state
             .jobs

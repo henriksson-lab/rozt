@@ -5,7 +5,7 @@ use super::{
     broadcast, write_json_atomic, Arc, AtomicU64, HashMap, JobId, JobProjectionEvent, JobSummary,
     Mutex, Ordering, Path, PathBuf,
 };
-use crate::jobs::store::definition_registry::DefinitionRegistry;
+use crate::jobs::definitions::registry::DefinitionRegistry;
 use crate::jobs::store::legacy_result::LegacyDefinitionAuthority;
 
 /// Definition capabilities used by durable repository projections and compatibility decoding.

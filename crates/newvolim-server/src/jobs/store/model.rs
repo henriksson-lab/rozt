@@ -65,11 +65,11 @@ pub(super) struct PublicationFinalization {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ResolvedJobInput {
-    pub(super) input_root: PathBuf,
+    pub(crate) input_root: PathBuf,
     #[serde(default)]
     pub(super) feature_root: PathBuf,
     #[serde(default)]
-    pub(super) additional_input_roots: Vec<PathBuf>,
+    pub(crate) additional_input_roots: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) movie_annotations: Option<Vec<crate::annotation_store::AnnotationLayer>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,7 +92,7 @@ pub(super) struct ResolvedSeparateOutput {
 pub(crate) struct OwnedArtifactInventory {
     pub(super) schema_version: u32,
     pub(super) job_id: String,
-    pub(super) artifacts: Vec<OwnedArtifact>,
+    pub(crate) artifacts: Vec<OwnedArtifact>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -132,7 +132,7 @@ pub(super) enum DurableClearPhase {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
-pub(super) enum OwnedArtifact {
+pub(crate) enum OwnedArtifact {
     JobFile { relative_path: String },
     JobDirectory { relative_path: String },
     SeparateDatasetAttempt { configured_root_id: String },

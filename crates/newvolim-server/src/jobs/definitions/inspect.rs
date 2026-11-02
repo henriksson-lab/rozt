@@ -1,10 +1,10 @@
-use super::definition_model::{
+use super::model::{
     EmbeddedExecution, EmbeddedExecutionFuture, EmbeddedExecutionPort, JobAvailability,
     JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy, JobPreviewPolicy,
     JobResourcePolicy, JobRetryPolicy, MutationContract, SeparateOutputStaging,
 };
-use super::legacy_result::legacy_u64;
-use super::model::ResolvedJobInput;
+use crate::jobs::store::legacy_result::legacy_u64;
+use crate::jobs::store::model::ResolvedJobInput;
 use newvolim_protocol::{
     BuiltinJobDefinition, InspectDatasetJob, InspectDatasetProcessJob, JobResultDocument,
     PublicationMode,

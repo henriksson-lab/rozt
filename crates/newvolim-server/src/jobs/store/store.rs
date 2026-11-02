@@ -1,11 +1,6 @@
 use super::artifact_identity::compiled_in_server_artifact;
-use super::coordinator::{CoordinatorPort, CoordinatorSubmission};
+use super::coordinator::{CoordinatorPort, CoordinatorSubmission, JobCoordinator};
 use super::dataset_lease_manager::{DatasetLeaseGuard, DatasetLeaseManager};
-use super::definition_model::{
-    DefinitionRuntime, EmbeddedExecutionFuture, EmbeddedExecutionPort, JobAvailability,
-    JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy, JobResourcePolicy,
-};
-use super::definition_registry::DefinitionRegistry;
 use super::legacy_result::LegacyDefinitionAuthority;
 use super::model::{
     DatasetChangeHook, DatasetPublication, DatasetVersionValidator, JobOutputRoot, ModelJobConfig,
@@ -15,6 +10,11 @@ use super::output_reservation::{create_durable_reservation, OutputReservationGua
 use super::persistence::{now_ms, read_json, sync_directory, validate_store_id, write_json_atomic};
 use super::store_policy::{memory_permits, MANIFEST_SCHEMA_VERSION};
 use super::upload_lease::{acquire_upload_lease, release_upload_lease};
+use crate::jobs::definitions::model::{
+    DefinitionRuntime, EmbeddedExecutionFuture, EmbeddedExecutionPort, JobAvailability,
+    JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy, JobResourcePolicy,
+};
+use crate::jobs::definitions::registry::DefinitionRegistry;
 pub(super) mod repository_model;
 #[cfg(feature = "job-convert")]
 use super::ConvertOmeZarrJobPayload;
@@ -31,16 +31,15 @@ use super::{
     ComputeBackendRegistry, CreateJobLaunchDraftRequest, DatasetId, HashMap, HashSet,
     InspectDatasetJobPayload, JobArtifact, JobBatchChild, JobBatchId, JobBatchMode, JobBatchState,
     JobBatchSubmissionResult, JobBatchSummary, JobCleanupStatus, JobCompatibilityResult,
-    JobCoordinator, JobDefinitionId, JobDefinitionSummary, JobDefinitionVersion, JobDetail,
-    JobEvent, JobEventPage, JobExecutionBackend, JobId, JobLaunchDraft, JobLaunchDraftId,
-    JobLifecycleState, JobLogSlice, JobManifest, JobMonitor, JobOutputConflictPolicy,
-    JobOutputRootSummary, JobOutputTarget, JobPhaseProgress, JobProgress, JobProgressTile,
-    JobProjectionEvent, JobResources, JobRunProgress, JobStateMachine, JobSubmission, JobSummary,
-    JobTileState, LocalProcessBackend, MovieRenderJobPayload, Mutex, OnceLock, OpenOptions,
-    OsString, OwnedSemaphorePermit, PatchJobLaunchDraftRequest, Path, PathBuf, PinnedDatasetInput,
-    PinnedDatasetLocator, SamJobReview, SamWholeImageJobPayload, Semaphore,
-    SequencedJobExecutionEvent, SlurmBackend, SlurmBackendConfig, Uuid, Value,
-    SAM_REVIEW_SCHEMA_VERSION,
+    JobDefinitionId, JobDefinitionSummary, JobDefinitionVersion, JobDetail, JobEvent, JobEventPage,
+    JobExecutionBackend, JobId, JobLaunchDraft, JobLaunchDraftId, JobLifecycleState, JobLogSlice,
+    JobManifest, JobMonitor, JobOutputConflictPolicy, JobOutputRootSummary, JobOutputTarget,
+    JobPhaseProgress, JobProgress, JobProgressTile, JobProjectionEvent, JobResources,
+    JobRunProgress, JobStateMachine, JobSubmission, JobSummary, JobTileState, LocalProcessBackend,
+    MovieRenderJobPayload, Mutex, OnceLock, OpenOptions, OsString, OwnedSemaphorePermit,
+    PatchJobLaunchDraftRequest, Path, PathBuf, PinnedDatasetInput, PinnedDatasetLocator,
+    SamJobReview, SamWholeImageJobPayload, Semaphore, SequencedJobExecutionEvent, SlurmBackend,
+    SlurmBackendConfig, Uuid, Value, SAM_REVIEW_SCHEMA_VERSION,
 };
 use repository_model::StoredJob;
 use std::{
@@ -147,11 +146,7 @@ impl CoordinatorPort for JobStore {
         self.repository.detail(id)
     }
 
-    fn record_batch_cancellation_dispatched(
-        &self,
-        batch: &str,
-        child: &str,
-    ) -> Result<(), String> {
+    fn record_batch_cancellation_dispatched(&self, batch: &str, child: &str) -> Result<(), String> {
         self.repository
             .record_batch_cancellation_dispatched(batch, child)
     }
@@ -520,9 +515,7 @@ impl PublicationPort for JobStore {
         mutate: impl FnOnce(&mut JobSummary) -> Result<R, String>,
     ) -> Result<R, String> {
         self.repository
-            .commit_summary_change(id, Some(phase), Some(message), None, |_, next| {
-                mutate(next)
-            })
+            .commit_summary_change(id, Some(phase), Some(message), None, |_, next| mutate(next))
     }
 
     fn complete_failed_attempt(&self, id: &str, message: String) -> Result<(), String> {
@@ -1786,7 +1779,6 @@ impl JobStore {
         }
         self.notify();
     }
-
 }
 impl JobStore {
     pub(in super::super) fn cancel(&self, id: &str) -> Result<JobSummary, String> {

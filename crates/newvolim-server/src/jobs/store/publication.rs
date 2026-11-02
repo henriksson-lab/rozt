@@ -7,8 +7,8 @@ use super::persistence::{
 };
 use super::upload_lease::release_upload_lease;
 use super::{
-    JobEvent, JobLifecycleState, JobProgress, JobStateMachine, JobSummary, broadcast,
-    quarantine_corrupt_record,
+    broadcast, quarantine_corrupt_record, JobEvent, JobLifecycleState, JobProgress,
+    JobStateMachine, JobSummary,
 };
 use std::{fs, path::Path};
 

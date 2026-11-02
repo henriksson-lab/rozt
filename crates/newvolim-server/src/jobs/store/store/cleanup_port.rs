@@ -9,8 +9,8 @@ use std::{
 use newvolim_protocol::{DatasetId, JobDetail, JobEvent, JobManifest, JobSummary};
 
 use crate::batch_backend::{BackendHandle, BatchBackend};
-use crate::jobs::store::definition_model::{JobPreviewPolicy, JobRetryPolicy};
-use crate::jobs::store::definition_registry::DefinitionRegistry;
+use crate::jobs::definitions::model::{JobPreviewPolicy, JobRetryPolicy};
+use crate::jobs::definitions::registry::DefinitionRegistry;
 use crate::jobs::store::legacy_result::LegacyDefinitionAuthority;
 use crate::jobs::store::model::{
     DatasetPublication, JobOutputRoot, OwnedArtifactInventory, ResolvedSeparateOutput,

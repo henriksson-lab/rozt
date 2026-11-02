@@ -15,7 +15,8 @@ use crate::{
 pub(crate) struct FrameSceneAuthority {
     pub(crate) session_prepare_ms: f64,
     pub(crate) captured_session: Option<LocalSession>,
-    pub(crate) _dataset_read_leases: Vec<crate::jobs::store::DatasetLeaseGuard>,
+    pub(crate) _dataset_read_leases:
+        Vec<crate::jobs::store::dataset_lease_manager::DatasetLeaseGuard>,
     pub(crate) prepared_scene: Option<Arc<std::sync::OnceLock<PreparedScientificScene>>>,
     pub(crate) sessions: SessionStore,
     pub(crate) annotations: AnnotationStore,

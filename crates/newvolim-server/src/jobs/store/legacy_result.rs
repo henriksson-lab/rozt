@@ -5,7 +5,7 @@ use newvolim_protocol::{
 };
 use serde_json::Value;
 
-use super::definition_registry::DefinitionRegistry;
+use crate::jobs::definitions::registry::DefinitionRegistry;
 
 /// The deliberately narrow installed-definition authority needed while reading V1 records.
 ///
@@ -63,15 +63,15 @@ pub(super) fn viewer_links(
     }]
 }
 
-pub(super) fn legacy_string(value: &Value, field: &str) -> Option<String> {
+pub(crate) fn legacy_string(value: &Value, field: &str) -> Option<String> {
     value.get(field).and_then(Value::as_str).map(str::to_owned)
 }
 
-pub(super) fn legacy_u64(value: &Value, field: &str) -> Option<u64> {
+pub(crate) fn legacy_u64(value: &Value, field: &str) -> Option<u64> {
     value.get(field).and_then(Value::as_u64)
 }
 
-pub(super) fn legacy_dataset(value: &Value, field: &str) -> Option<DatasetId> {
+pub(crate) fn legacy_dataset(value: &Value, field: &str) -> Option<DatasetId> {
     legacy_string(value, field).map(DatasetId)
 }
 
@@ -93,7 +93,7 @@ pub(super) fn decode_legacy_result(
     })
 }
 
-pub(super) fn legacy_viewer_links(value: &Value) -> Result<Vec<JobViewerLink>, String> {
+pub(crate) fn legacy_viewer_links(value: &Value) -> Result<Vec<JobViewerLink>, String> {
     value
         .get("viewerLinks")
         .and_then(Value::as_array)

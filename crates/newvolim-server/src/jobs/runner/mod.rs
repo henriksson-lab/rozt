@@ -65,8 +65,8 @@ fn run() -> Result<(), String> {
     validate_compute_environment(&manifest)?;
     validate_artifact(&manifest)?;
 
-    let definition = crate::jobs::definition_catalog::definition(&manifest.definition_id)?;
-    if !crate::jobs::definition_catalog::accepts_persisted_version(
+    let definition = crate::jobs::definitions::catalog::definition(&manifest.definition_id)?;
+    if !crate::jobs::definitions::catalog::accepts_persisted_version(
         definition,
         manifest.definition_version,
     ) {
@@ -81,7 +81,7 @@ fn run() -> Result<(), String> {
         manifest: &manifest,
         input_root: &input_root,
     };
-    crate::jobs::store::external_execution_for(&manifest.definition_id)?.ok_or_else(|| {
+    crate::jobs::definitions::external_execution_for(&manifest.definition_id)?.ok_or_else(|| {
         format!(
             "definition {} is registered as embedded-only and cannot run in rozt-job-runner",
             manifest.definition_id

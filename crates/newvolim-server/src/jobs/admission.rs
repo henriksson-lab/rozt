@@ -122,10 +122,10 @@ pub(crate) async fn resolve_submission(
     actor: &str,
     mut request: JobSubmission,
 ) -> Result<ResolvedSubmission, CanonicalApiError> {
-    let policy = crate::jobs::store::DEFINITION_REGISTRY
+    let policy = crate::jobs::definitions::DEFINITION_REGISTRY
         .submission_policy(&request.definition_id)
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
-    if policy == crate::jobs::store::definition_model::SubmissionPolicy::Movie {
+    if policy == crate::jobs::definitions::model::SubmissionPolicy::Movie {
         let mut payload: MovieRenderJobPayload =
             serde_json::from_value(request.payload).map_err(|error| {
                 (
@@ -158,7 +158,7 @@ pub(crate) async fn resolve_submission(
             )
         })?;
     }
-    if policy == crate::jobs::store::definition_model::SubmissionPolicy::Training {
+    if policy == crate::jobs::definitions::model::SubmissionPolicy::Training {
         let mut payload: TrainSamDecoderJobPayload = serde_json::from_value(request.payload)
             .map_err(|error| {
                 (
@@ -209,7 +209,7 @@ pub(crate) async fn resolve_submission(
             )
         })?;
     }
-    if policy == crate::jobs::store::definition_model::SubmissionPolicy::Collection {
+    if policy == crate::jobs::definitions::model::SubmissionPolicy::Collection {
         if !matches!(request.output, JobOutputTarget::SeparateDataset { .. }) {
             return Err(CanonicalApiError::from((
                 StatusCode::BAD_REQUEST,
@@ -411,7 +411,7 @@ pub(crate) async fn resolve_submission(
         })?;
     }
     let conversion_upload =
-        if policy == crate::jobs::store::definition_model::SubmissionPolicy::Conversion {
+        if policy == crate::jobs::definitions::model::SubmissionPolicy::Conversion {
             if !matches!(request.output, JobOutputTarget::SeparateDataset { .. }) {
                 return Err(CanonicalApiError::from((
                     StatusCode::BAD_REQUEST,
@@ -462,7 +462,7 @@ pub(crate) async fn resolve_submission(
         );
     }
     let (additional_roots, additional_dataset_ids) =
-        if policy == crate::jobs::store::definition_model::SubmissionPolicy::Collection {
+        if policy == crate::jobs::definitions::model::SubmissionPolicy::Collection {
             let payload: newvolim_protocol::BuildCollectionJobPayload =
                 serde_json::from_value(request.payload.clone()).map_err(|error| {
                     (
@@ -483,7 +483,7 @@ pub(crate) async fn resolve_submission(
                 .map(|source| state.resolve_features(&source.dataset_id.0))
                 .collect::<Result<Vec<_>, _>>()?;
             (roots, dataset_ids)
-        } else if policy == crate::jobs::store::definition_model::SubmissionPolicy::Registration {
+        } else if policy == crate::jobs::definitions::model::SubmissionPolicy::Registration {
             if !matches!(request.output, JobOutputTarget::SeparateDataset { .. }) {
                 return Err(CanonicalApiError::from((
                     StatusCode::BAD_REQUEST,
@@ -522,7 +522,7 @@ pub(crate) async fn resolve_submission(
                 )
             })?;
             (roots, moving_dataset_ids)
-        } else if policy == crate::jobs::store::definition_model::SubmissionPolicy::Movie {
+        } else if policy == crate::jobs::definitions::model::SubmissionPolicy::Movie {
             let payload: MovieRenderJobPayload = serde_json::from_value(request.payload.clone())
                 .map_err(|error| {
                     (
@@ -597,25 +597,23 @@ pub(crate) async fn resolve_submission(
             })
         })
         .collect::<Result<Vec<_>, CanonicalApiError>>()?;
-    let feature_root =
-        if policy == crate::jobs::store::definition_model::SubmissionPolicy::Conversion {
-            root.clone()
-        } else {
-            state.resolve_features(&request.input_dataset)?
-        };
-    let movie_annotations =
-        if policy == crate::jobs::store::definition_model::SubmissionPolicy::Movie {
-            Some(
-                state
-                    .annotations
-                    .layers(request.input_dataset.as_str(), &feature_root)
-                    .map_err(|message| {
-                        CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
-                    })?,
-            )
-        } else {
-            None
-        };
+    let feature_root = if policy == crate::jobs::definitions::model::SubmissionPolicy::Conversion {
+        root.clone()
+    } else {
+        state.resolve_features(&request.input_dataset)?
+    };
+    let movie_annotations = if policy == crate::jobs::definitions::model::SubmissionPolicy::Movie {
+        Some(
+            state
+                .annotations
+                .layers(request.input_dataset.as_str(), &feature_root)
+                .map_err(|message| {
+                    CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+                })?,
+        )
+    } else {
+        None
+    };
     let definition = state
         .jobs
         .definitions()
@@ -673,7 +671,7 @@ pub(crate) async fn resolve_submission(
                 .unwrap_or_else(|_| "resolved inputs are incompatible".into()),
         )));
     }
-    let resolved_payload = crate::jobs::store::DEFINITION_REGISTRY
+    let resolved_payload = crate::jobs::definitions::DEFINITION_REGISTRY
         .resolve_submission_payload(
             &request.definition_id,
             request.payload.clone(),

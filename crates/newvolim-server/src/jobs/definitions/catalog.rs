@@ -49,7 +49,7 @@ macro_rules! for_each_job_definition {
             #[cfg(feature = "job-movie")]
             newvolim_protocol::RenderMovieJob,
             #[cfg(feature = "job-bead")]
-            $crate::jobs::definition_catalog::BeadLayerDistanceJob,
+            $crate::jobs::definitions::catalog::BeadLayerDistanceJob,
             #[cfg(feature = "job-registration")]
             newvolim_protocol::RegisterMergeJob,
             #[cfg(feature = "job-pyramid")]

@@ -7,15 +7,15 @@ use newvolim_protocol::{
 };
 use serde_json::{json, Value};
 
-use super::definition_model::{
+use super::model::{
     DefinitionRuntime, JobAvailability, JobDefinitionDescriptor, JobExecutionClass,
     JobImplementationPolicy, JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract,
     PayloadBindingHints, SeparateOutputStaging, SubmissionPolicy,
 };
-use super::legacy_result::{legacy_dataset, legacy_string, legacy_viewer_links};
-use super::model::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
 #[cfg(feature = "job-bead")]
-use crate::jobs::definition_catalog::BeadLayerDistanceJob;
+use crate::jobs::definitions::catalog::BeadLayerDistanceJob;
+use crate::jobs::store::legacy_result::{legacy_dataset, legacy_string, legacy_viewer_links};
+use crate::jobs::store::model::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
 
 use super::{
     contract_result, dataset_input_contract, decode_job_payload, descriptor, push_owned,
@@ -32,7 +32,26 @@ impl ServerJobDefinition for BeadLayerDistanceJob {
     ) -> Result<(), String> {
         crate::jobs::runner::execute_bead_layer_distance(context, payload)
     }
-    const DESCRIPTOR: JobDefinitionDescriptor = descriptor!(BeadLayerDistance, rozt_bead_job::DEFINITION_VERSION, "Bead to epithelium distance", "Fit mucus and epithelium surfaces, detect beads and publish labels, tables and reports into each input image.", true, Batch, BeadExecutable, BeadCpu, Bead, &["labels", "tables", "reports"], true, true, true, ".zarr", BeadOverlay, None, None, true);
+    const DESCRIPTOR: JobDefinitionDescriptor = descriptor!(
+        BeadLayerDistance,
+        rozt_bead_job::DEFINITION_VERSION,
+        "Bead to epithelium distance",
+        "Fit mucus and epithelium surfaces, detect beads and publish labels, tables and reports into each input image.",
+        true,
+        Batch,
+        BeadExecutable,
+        BeadCpu,
+        Bead,
+        &["labels", "tables", "reports"],
+        true,
+        true,
+        true,
+        ".zarr",
+        BeadOverlay,
+        None,
+        None,
+        true
+    );
     const VALIDATE: ValidationCallback = validate_bead;
     const CONTRACTS: ContractCallback = bead_contracts;
     const ARTIFACTS: ArtifactCallback = bead_artifacts;
@@ -48,7 +67,26 @@ impl ServerJobDefinition for RegisterMergeJob {
     ) -> Result<(), String> {
         crate::jobs::runner::execute_register_merge(context, payload)
     }
-    const DESCRIPTOR: JobDefinitionDescriptor = descriptor!(RegisterMerge, 1, "Register and merge rounds", "Align consecutive datasets on a shared channel, then write their channels into one merged OME-Zarr.", true, Batch, RegistrationExecutable, Default, Registration, &[], true, true, true, ".zarr", Empty, None, None, false);
+    const DESCRIPTOR: JobDefinitionDescriptor = descriptor!(
+        RegisterMerge,
+        1,
+        "Register and merge rounds",
+        "Align consecutive datasets on a shared channel, then write their channels into one merged OME-Zarr.",
+        true,
+        Batch,
+        RegistrationExecutable,
+        Default,
+        Registration,
+        &[],
+        true,
+        true,
+        true,
+        ".zarr",
+        Empty,
+        None,
+        None,
+        false
+    );
     const VALIDATE: ValidationCallback = validate_registration;
     const VALIDATE_LAUNCH: LaunchValidationCallback = registration_launch_validation;
     const CONTRACTS: ContractCallback = registration_contracts;

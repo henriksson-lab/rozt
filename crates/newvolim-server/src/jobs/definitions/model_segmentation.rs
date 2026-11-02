@@ -1,12 +1,14 @@
 use std::ffi::OsString;
 
-use super::artifact_identity::model_artifact;
-use super::definition_model::{
+use super::model::{
     DefinitionRuntime, JobAvailability, JobDefinitionDescriptor, JobExecutionClass,
     JobImplementationPolicy, JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract,
     PayloadBindingHints, SeparateOutputStaging,
 };
-use super::model::{ModelJobConfig, OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
+use crate::jobs::store::artifact_identity::model_artifact;
+use crate::jobs::store::model::{
+    ModelJobConfig, OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput,
+};
 use newvolim_protocol::{
     BuiltinJobDefinition, CellposeJob, CellposeJobPayload, JobArtifact,
     JobDefinition as TypedJobDefinition, JobManifest, PublicationMode, StardistJob,

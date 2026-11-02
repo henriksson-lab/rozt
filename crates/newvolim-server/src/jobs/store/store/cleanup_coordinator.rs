@@ -8,7 +8,7 @@ use super::{
     JobSubmission, JobSummary, OpenOptions, Ordering, PathBuf, PinnedDatasetInput, SamJobReview,
     SamWholeImageJobPayload, Uuid, Value, SAM_REVIEW_SCHEMA_VERSION,
 };
-use crate::jobs::store::definition_model::{JobPreviewPolicy, JobRetryPolicy};
+use crate::jobs::definitions::model::{JobPreviewPolicy, JobRetryPolicy};
 use crate::jobs::store::legacy_result::decode_legacy_result;
 use crate::jobs::store::model::lifecycle_state_name;
 use crate::jobs::store::model::{

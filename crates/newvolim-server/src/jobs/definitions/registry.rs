@@ -7,32 +7,32 @@ use newvolim_protocol::{
 };
 use serde_json::Value;
 
-use super::definition_model::{
+use super::model::{
     ArtifactCallback, ContractCallback, DefinitionRuntime, EmbeddedExecution, EnvironmentCallback,
     ExternalExecution, JobDefinitionDescriptor, JobExecutionClass, LaunchValidationCallback,
     ModelArtifactCallback, PayloadBindingHints, PayloadBindingsCallback, ResolvePayloadCallback,
     ResultDecoderCallback, SubmissionPolicy, ValidationCallback,
 };
-use super::model::{OwnedArtifactInventory, ResolvedJobInput};
+use crate::jobs::store::model::{OwnedArtifactInventory, ResolvedJobInput};
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct RegisteredDefinition {
-    pub(super) descriptor: JobDefinitionDescriptor,
-    pub(super) summary:
+pub(crate) struct RegisteredDefinition {
+    pub(crate) descriptor: JobDefinitionDescriptor,
+    pub(crate) summary:
         fn(JobDefinitionDescriptor, JobResources, Option<JobArtifact>) -> JobDefinitionSummary,
-    pub(super) validate: ValidationCallback,
-    pub(super) validate_launch: LaunchValidationCallback,
-    pub(super) contracts: ContractCallback,
-    pub(super) artifacts: ArtifactCallback,
-    pub(super) decode_result: ResultDecoderCallback,
-    pub(super) environment: EnvironmentCallback,
-    pub(super) execute_embedded: Option<EmbeddedExecution>,
-    pub(super) execute_external: Option<ExternalExecution>,
-    pub(super) catalog_advertised: bool,
-    pub(super) resolve_payload: ResolvePayloadCallback,
-    pub(super) submission_policy: SubmissionPolicy,
-    pub(super) model_artifacts: ModelArtifactCallback,
-    pub(super) payload_bindings: PayloadBindingsCallback,
+    pub(crate) validate: ValidationCallback,
+    pub(crate) validate_launch: LaunchValidationCallback,
+    pub(crate) contracts: ContractCallback,
+    pub(crate) artifacts: ArtifactCallback,
+    pub(crate) decode_result: ResultDecoderCallback,
+    pub(crate) environment: EnvironmentCallback,
+    pub(crate) execute_embedded: Option<EmbeddedExecution>,
+    pub(crate) execute_external: Option<ExternalExecution>,
+    pub(crate) catalog_advertised: bool,
+    pub(crate) resolve_payload: ResolvePayloadCallback,
+    pub(crate) submission_policy: SubmissionPolicy,
+    pub(crate) model_artifacts: ModelArtifactCallback,
+    pub(crate) payload_bindings: PayloadBindingsCallback,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -48,7 +48,7 @@ pub enum JobPluginResolution {
 
 #[derive(Clone, Copy, Debug)]
 pub struct DefinitionRegistry {
-    pub(super) entries: &'static [RegisteredDefinition],
+    pub(crate) entries: &'static [RegisteredDefinition],
 }
 
 impl DefinitionRegistry {
@@ -106,14 +106,14 @@ impl DefinitionRegistry {
         }
     }
 
-    pub(super) fn entry(self, id: &str) -> Result<&'static RegisteredDefinition, String> {
+    pub(crate) fn entry(self, id: &str) -> Result<&'static RegisteredDefinition, String> {
         self.entries
             .iter()
             .find(|entry| entry.descriptor.kind.id() == id)
             .ok_or_else(|| format!("unknown job definition {id}"))
     }
 
-    pub(super) fn entry_for_kind(
+    pub(crate) fn entry_for_kind(
         self,
         kind: BuiltinJobDefinition,
     ) -> Result<&'static RegisteredDefinition, String> {
@@ -135,7 +135,7 @@ impl DefinitionRegistry {
         Ok(self.entry(id)?.submission_policy)
     }
 
-    pub(super) fn model_artifacts(
+    pub(crate) fn model_artifacts(
         self,
         runtime: &DefinitionRuntime<'_>,
         id: &str,
@@ -161,11 +161,11 @@ impl DefinitionRegistry {
         (self.entry(id)?.resolve_payload)(payload, datasets)
     }
 
-    pub(super) fn descriptors(self) -> impl Iterator<Item = JobDefinitionDescriptor> {
+    pub(crate) fn descriptors(self) -> impl Iterator<Item = JobDefinitionDescriptor> {
         self.entries.iter().map(|entry| entry.descriptor)
     }
 
-    pub(super) fn summary(
+    pub(crate) fn summary(
         self,
         descriptor: JobDefinitionDescriptor,
         profile: JobResources,
@@ -221,7 +221,7 @@ impl DefinitionRegistry {
         (entry.contracts)(entry.descriptor)
     }
 
-    pub(super) fn owned_artifacts(
+    pub(crate) fn owned_artifacts(
         self,
         id: &str,
         manifest: &JobManifest,
@@ -229,11 +229,11 @@ impl DefinitionRegistry {
         (self.entry(id)?.artifacts)(manifest)
     }
 
-    pub(super) fn decode_result(self, id: &str, value: Value) -> Result<JobResultDocument, String> {
+    pub(crate) fn decode_result(self, id: &str, value: Value) -> Result<JobResultDocument, String> {
         (self.entry(id)?.decode_result)(value)
     }
 
-    pub(super) fn append_environment(
+    pub(crate) fn append_environment(
         self,
         runtime: &DefinitionRuntime<'_>,
         manifest: &JobManifest,
@@ -243,11 +243,11 @@ impl DefinitionRegistry {
         (self.entry(&manifest.definition_id)?.environment)(runtime, manifest, input, environment)
     }
 
-    pub(super) fn embedded_execution(self, id: &str) -> Result<Option<EmbeddedExecution>, String> {
+    pub(crate) fn embedded_execution(self, id: &str) -> Result<Option<EmbeddedExecution>, String> {
         Ok(self.entry(id)?.execute_embedded)
     }
 
-    pub(super) fn external_execution(self, id: &str) -> Result<Option<ExternalExecution>, String> {
+    pub(crate) fn external_execution(self, id: &str) -> Result<Option<ExternalExecution>, String> {
         Ok(self.entry(id)?.execute_external)
     }
 }

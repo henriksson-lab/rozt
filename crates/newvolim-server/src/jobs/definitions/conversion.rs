@@ -1,12 +1,12 @@
 use std::path::{Component, Path};
 
-use super::definition_model::{
+use super::model::{
     EmbeddedExecution, EmbeddedExecutionFuture, EmbeddedExecutionPort, JobAvailability,
     JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy, JobPreviewPolicy,
     JobResourcePolicy, JobRetryPolicy, MutationContract, SeparateOutputStaging, SubmissionPolicy,
 };
-use super::legacy_result::legacy_string;
-use super::model::ResolvedJobInput;
+use crate::jobs::store::legacy_result::legacy_string;
+use crate::jobs::store::model::ResolvedJobInput;
 use newvolim_protocol::{
     BuiltinJobDefinition, ConvertOmeZarrJob, CountRange, JobBatchMode,
     JobDefinition as TypedJobDefinition, JobInputContract, JobOutputContract, JobResultDocument,

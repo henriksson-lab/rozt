@@ -27,7 +27,7 @@ fn make_owner_writable(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("make copied metadata writable {}: {error}", path.display()))
 }
 
-pub(super) fn common_owned_artifacts(
+pub(crate) fn common_owned_artifacts(
     manifest: &JobManifest,
 ) -> Result<OwnedArtifactInventory, String> {
     let mut artifacts = vec![

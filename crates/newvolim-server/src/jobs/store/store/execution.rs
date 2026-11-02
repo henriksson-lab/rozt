@@ -7,10 +7,12 @@ use super::{
 };
 #[cfg(feature = "job-convert")]
 use super::{AtomicU64, ConvertOmeZarrJobPayload};
+use crate::jobs::definitions::{
+    model::{ExternalExecution, JobDefinitionDescriptor, SeparateOutputStaging},
+    registry::DefinitionRegistry,
+};
 use crate::jobs::store::{
     dataset_lease_manager::DatasetLeaseGuard,
-    definition_model::{ExternalExecution, JobDefinitionDescriptor, SeparateOutputStaging},
-    definition_registry::DefinitionRegistry,
     model::ResolvedJobInput,
     persistence::{append_text, now_ms, write_json_atomic},
     store_policy::OUTPUT_OWNER_FILE,

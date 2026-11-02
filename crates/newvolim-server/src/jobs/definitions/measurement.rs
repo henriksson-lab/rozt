@@ -1,10 +1,10 @@
-use super::definition_model::{
+use super::model::{
     JobAvailability, JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy,
     JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract, PayloadBindingHints,
     SeparateOutputStaging,
 };
-use super::legacy_result::{legacy_dataset, legacy_string, legacy_u64};
-use super::model::{OwnedArtifact, OwnedArtifactInventory};
+use crate::jobs::store::legacy_result::{legacy_dataset, legacy_string, legacy_u64};
+use crate::jobs::store::model::{OwnedArtifact, OwnedArtifactInventory};
 use newvolim_protocol::{
     BuiltinJobDefinition, JobDefinition as TypedJobDefinition, JobManifest, JobResultDocument,
     MeasureLabelsJob, MeasureLabelsJobPayload, PublicationMode,

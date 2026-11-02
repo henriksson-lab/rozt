@@ -9,7 +9,7 @@ use newvolim_protocol::{JobArtifact, JobArtifactKind};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-pub(super) fn payload_schema<T: schemars::JsonSchema>() -> Value {
+pub(crate) fn payload_schema<T: schemars::JsonSchema>() -> Value {
     serde_json::to_value(schemars::schema_for!(T)).unwrap_or_else(|error| {
         json!({
             "type":"object",
@@ -18,7 +18,7 @@ pub(super) fn payload_schema<T: schemars::JsonSchema>() -> Value {
     })
 }
 
-pub(super) fn model_artifact(path: &Path) -> Result<JobArtifact, String> {
+pub(crate) fn model_artifact(path: &Path) -> Result<JobArtifact, String> {
     fn entries(root: &Path, at: &Path, output: &mut Vec<PathBuf>) -> Result<(), String> {
         for entry in fs::read_dir(at).map_err(|error| format!("read {}: {error}", at.display()))? {
             let entry = entry.map_err(|error| error.to_string())?;

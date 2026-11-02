@@ -1,13 +1,13 @@
 use std::ffi::OsString;
 
-use super::definition_model::{
+use super::model::{
     DefinitionRuntime, EmbeddedExecution, EmbeddedExecutionFuture, EmbeddedExecutionPort,
     JobAvailability, JobDefinitionDescriptor, JobExecutionClass, JobImplementationPolicy,
     JobPreviewPolicy, JobResourcePolicy, JobRetryPolicy, MutationContract, SeparateOutputStaging,
     SubmissionPolicy,
 };
-use super::legacy_result::{legacy_string, legacy_u64, legacy_viewer_links};
-use super::model::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
+use crate::jobs::store::legacy_result::{legacy_string, legacy_u64, legacy_viewer_links};
+use crate::jobs::store::model::{OwnedArtifact, OwnedArtifactInventory, ResolvedJobInput};
 use newvolim_protocol::{
     BuildCollectionJob, BuildCollectionJobPayload, BuildPyramidJob, BuiltinJobDefinition,
     CountRange, DatasetCardinality, JobBatchMode, JobDefinition as TypedJobDefinition,
@@ -30,7 +30,26 @@ impl ServerJobDefinition for BuildCollectionJob {
     ) -> Result<(), String> {
         crate::jobs::runner::execute_build_collection(context, payload)
     }
-    const DESCRIPTOR: JobDefinitionDescriptor = descriptor!(BuildCollection, 2, "Build cross-dataset analysis", "Materialize selected object tables and compute or import a PCA/UMAP embedding into a portable cross-dataset analysis collection.", true, Batch, Always, Default, None, &[], true, true, true, ".rozt-analysis", Empty, None, None, false);
+    const DESCRIPTOR: JobDefinitionDescriptor = descriptor!(
+        BuildCollection,
+        2,
+        "Build cross-dataset analysis",
+        "Materialize selected object tables and compute or import a PCA/UMAP embedding into a portable cross-dataset analysis collection.",
+        true,
+        Batch,
+        Always,
+        Default,
+        None,
+        &[],
+        true,
+        true,
+        true,
+        ".rozt-analysis",
+        Empty,
+        None,
+        None,
+        false
+    );
     const VALIDATE: ValidationCallback = validate_collection;
     const CONTRACTS: ContractCallback = collection_contracts;
     const DECODE_RESULT: ResultDecoderCallback = decode_collection;
@@ -83,7 +102,26 @@ impl ServerJobDefinition for BuildPyramidJob {
     ) -> Result<(), String> {
         crate::jobs::runner::execute_build_pyramid(context, payload)
     }
-    const DESCRIPTOR: JobDefinitionDescriptor = descriptor!(BuildPyramid, 1, "Build image pyramid", "Append coarser intensity levels with renderable (unsharded, page-sized) chunks to the dataset image; existing levels are not modified.", true, Batch, Always, Default, None, &["image"], true, true, true, ".zarr", CloneInput, None, None, false);
+    const DESCRIPTOR: JobDefinitionDescriptor = descriptor!(
+        BuildPyramid,
+        1,
+        "Build image pyramid",
+        "Append coarser intensity levels with renderable (unsharded, page-sized) chunks to the dataset image; existing levels are not modified.",
+        true,
+        Batch,
+        Always,
+        Default,
+        None,
+        &["image"],
+        true,
+        true,
+        true,
+        ".zarr",
+        CloneInput,
+        None,
+        None,
+        false
+    );
     const VALIDATE: ValidationCallback = validate_pyramid;
     const CONTRACTS: ContractCallback = pyramid_contracts;
     const ARTIFACTS: ArtifactCallback = pyramid_artifacts;
